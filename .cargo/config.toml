@@ -4,3 +4,7 @@ rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 
 [env]
 RUST_BACKTRACE = "1"
+
+# Several agents build in parallel worktrees; cap jobs per build so they share the 24 cores.
+[build]
+jobs = 6
