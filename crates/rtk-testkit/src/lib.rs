@@ -2,8 +2,9 @@
 //!
 //! PRD: §21.2 (harness fakes: conforming and non-conforming external systems, webhook sinks),
 //! §21.3–§21.4 (real-runtime suite on real PostgreSQL and real TLS), §19 and Appendix C3
-//! (PostgreSQL primary with two synchronous standbys), §10.2 (the E2 idempotency and outcome
-//! lookup contract), §17.3 (HTTPS-only sinks; deliveries, failures, slow responses).
+//! (a local stand-in for C3's replication settings: primary with two synchronous standbys and
+//! fenced failover; not the C3 deployment), §10.2 (the E2 idempotency and outcome lookup
+//! contract), §17.3 (HTTPS-only sinks; deliveries, failures, slow responses).
 //!
 //! Public API:
 //! - [`bin_path`]`(package, bin)`: builds a workspace binary once per test process with the
@@ -11,7 +12,8 @@
 //! - [`free_port`]: an unused loopback TCP port.
 //! - [`PgCluster`]: a temporary PostgreSQL cluster — [`PgCluster::start`] (one server) or
 //!   [`PgCluster::start_replicated`] (primary + synchronous standbys `s1`, `s2`) — with
-//!   per-test databases, connection helpers, and `stop`/`restart`/`promote` for failover tests.
+//!   per-test databases, connection helpers, and `stop`/`restart`/`promote` for failover tests
+//!   (promotion requires a stopped primary and the most advanced standby).
 //!   Missing PostgreSQL panics unless `RTK_ALLOW_SKIP_PG=1`, which yields a [`Skip`].
 //! - [`TestCa`] and [`ServerCert`]: a throwaway CA issuing `localhost` server certificates,
 //!   with TLS 1.3-only rustls client and server configurations.

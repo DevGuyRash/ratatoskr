@@ -42,11 +42,20 @@ impl fmt::Display for Skip {
 
 /// A temporary PostgreSQL cluster of one server, or of a primary and two synchronous standbys.
 ///
-/// [`PgCluster::start`] runs one server; [`PgCluster::start_replicated`] runs the C3 reference
-/// layout on loopback: a primary and two streaming-replication standbys `s1` and `s2` with
-/// `synchronous_commit = on` and `synchronous_standby_names = 'ANY 1 (s1, s2)'`, so a commit is
-/// acknowledged only once one standby has it durably. Servers listen on `127.0.0.1` only (no
-/// Unix sockets), trust local connections as user `postgres`, and run with data checksums on.
+/// [`PgCluster::start`] runs one server. [`PgCluster::start_replicated`] runs the replication
+/// settings of the C3 reference layout as three local processes on loopback: a primary and two
+/// streaming-replication standbys `s1` and `s2` with `synchronous_commit = on` and
+/// `synchronous_standby_names = 'ANY 1 (s1, s2)'`, so a commit is acknowledged only once one
+/// standby has it durably. It is not the C3 deployment: there is no Patroni, etcd, watchdog,
+/// WAL archive or second failure domain, and [`PgCluster::promote`] plays the failover
+/// manager's part. Tests on it show how code behaves under synchronous replication and
+/// failover; they are not the `operationally-tested` evidence (drills on a real deployment)
+/// that C3 failover and restore claims need. An independent journal cluster, which shares
+/// nothing with the primary database, is a second `PgCluster`: each has its own processes,
+/// ports and directories.
+///
+/// Servers listen on `127.0.0.1` only (no Unix sockets), trust local connections as user
+/// `postgres`, and run with data checksums on.
 ///
 /// PostgreSQL is required: the binaries come from `RTK_PG_BIN` (a bin directory) or `PATH`, and
 /// must be version 17 or later. When they are missing the constructors panic with instructions,
@@ -181,27 +190,62 @@ impl PgCluster {
     }
 
     /// Starts a stopped node again with its current configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the node is running, or is a primary deposed by [`PgCluster::promote`]
+    /// (restarting it would make a second primary).
     pub async fn restart(&mut self, name: &str) {
         let i = self.index(name);
         assert!(!self.nodes[i].running, "{name} is already running");
+        assert!(
+            !self.nodes[i].deposed,
+            "{name} was deposed by a promotion; restarting it would make a second primary"
+        );
         self.nodes[i].start().await;
     }
 
-    /// Promotes standby `name` to primary, points the other standbys at it, and returns once
-    /// the running ones stream from it.
+    /// Fails over to standby `name` as a fencing failover manager would, points the other
+    /// standbys at it, and returns once the running ones stream from it.
     ///
-    /// With `ANY 1` only one standby is guaranteed to hold every acknowledged commit; a failover
-    /// test promotes the standby with the highest `pg_last_wal_receive_lsn()`. A standby that is
-    /// ahead of the promoted one cannot follow it, and this call then panics.
+    /// The current primary must already be stopped, since two primaries would both accept
+    /// writes; it is then deposed, and [`PgCluster::restart`] refuses it. With `ANY 1` only the
+    /// most advanced standby is sure to hold every acknowledged commit, so `name` must have
+    /// received at least as much WAL as every other running standby. A stopped standby is not
+    /// compared; if it is ahead, it cannot follow the new primary.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the primary is running, when `name` is not a running standby, or when
+    /// another running standby is ahead of it.
     pub async fn promote(&mut self, name: &str) {
         let i = self.index(name);
-        let node = &mut self.nodes[i];
+        let old = self.primary;
         assert!(
-            node.standby && node.running,
+            !self.nodes[old].running,
+            "stop the primary {} before promoting {name}: two primaries would both accept writes",
+            self.nodes[old].name
+        );
+        assert!(
+            self.nodes[i].standby && self.nodes[i].running,
             "{name} is not a running standby"
         );
-        node.pg_ctl(&["promote", "-w", "-t", "120"]).await;
-        node.standby = false;
+        let reached = self.nodes[i].wal_reached().await;
+        for other in self
+            .nodes
+            .iter()
+            .filter(|n| n.standby && n.running && n.name != name)
+        {
+            let ahead = other.wal_reached().await;
+            assert!(
+                ahead <= reached,
+                "{name} is behind standby {} ({reached} < {ahead} WAL bytes); promoting it would lose acknowledged commits",
+                other.name
+            );
+        }
+        self.nodes[i].pg_ctl(&["promote", "-w", "-t", "120"]).await;
+        self.nodes[i].standby = false;
+        self.nodes[old].deposed = true;
         self.primary = i;
         let primary_port = self.nodes[i].port;
         let mut followers = Vec::new();
@@ -264,6 +308,7 @@ pub struct PgNode {
     pg_ctl: PathBuf,
     running: bool,
     standby: bool,
+    deposed: bool,
 }
 
 impl PgNode {
@@ -374,6 +419,7 @@ impl PgNode {
             pg_ctl: bins.pg_ctl.clone(),
             running: false,
             standby: false,
+            deposed: false,
         }
     }
 
@@ -410,6 +456,21 @@ impl PgNode {
             self.log_tail()
         );
         self.running = true;
+    }
+
+    /// How far this server's WAL reaches (received or replayed, whichever is further), in
+    /// bytes from the start of WAL.
+    async fn wal_reached(&self) -> i64 {
+        let row = self
+            .connect("postgres")
+            .await
+            .query_one(
+                "SELECT pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0')::bigint",
+                &[],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("cannot read the WAL position of {}: {}", self.name, describe(&e)));
+        row.get::<_, Option<i64>>(0).unwrap_or(0)
     }
 
     async fn stop(&mut self) {

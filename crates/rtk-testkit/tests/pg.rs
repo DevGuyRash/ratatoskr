@@ -42,6 +42,44 @@ fn accepts_tcp(port: u16) -> bool {
     TcpStream::connect(("127.0.0.1", port)).is_ok()
 }
 
+/// Runs `work` as a task and returns the message it panics with.
+async fn panic_message(work: impl Future<Output = ()> + Send + 'static) -> String {
+    let payload = tokio::spawn(work)
+        .await
+        .expect_err("the task panics")
+        .into_panic();
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => payload
+            .downcast::<&str>()
+            .map(|m| (*m).to_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// A replicated cluster where `s1` missed the last acknowledged commit (`t` holds 1 and 2;
+/// `s1` stopped before 2 was written, so only `s2` acknowledged it), with the primary stopped
+/// and `s1` running again. Returns the database name.
+async fn s1_misses_a_commit(pg: &mut PgCluster) -> String {
+    let db = pg.create_database().await;
+    let client = pg.connect(&db).await;
+    client
+        .batch_execute("CREATE TABLE t (v int); INSERT INTO t VALUES (1)")
+        .await
+        .expect("write");
+    for standby in ["s1", "s2"] {
+        wait_for_count(pg.node(standby), &db, "SELECT count(*) FROM t", 1).await;
+    }
+    pg.stop("s1").await;
+    client
+        .execute("INSERT INTO t VALUES (2)", &[])
+        .await
+        .expect("acknowledged by s2");
+    pg.stop("primary").await;
+    pg.restart("s1").await;
+    db
+}
+
 #[tokio::test]
 async fn single_server_gives_each_test_its_own_database() {
     let pg = cluster!(PgCluster::start());
@@ -181,6 +219,49 @@ async fn promoted_standby_takes_writes_and_the_other_standby_follows_it() {
         .await
         .expect("synchronous commit on the new primary");
     wait_for_count(pg.node("s2"), &db, "SELECT count(*) FROM t", 2).await;
+
+    let message = panic_message(async move { pg.restart("primary").await }).await;
+    assert!(
+        message.contains("primary was deposed by a promotion"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn promotion_while_the_primary_runs_is_refused() {
+    let mut pg = cluster!(PgCluster::start_replicated());
+
+    let message = panic_message(async move { pg.promote("s1").await }).await;
+
+    assert!(message.contains("stop the primary primary"), "{message}");
+}
+
+#[tokio::test]
+async fn promotion_of_a_standby_missing_an_acknowledged_commit_is_refused() {
+    let mut pg = cluster!(PgCluster::start_replicated());
+    s1_misses_a_commit(&mut pg).await;
+
+    let message = panic_message(async move { pg.promote("s1").await }).await;
+
+    assert!(message.contains("s1 is behind standby s2"), "{message}");
+}
+
+#[tokio::test]
+async fn promoting_the_most_advanced_standby_keeps_every_acknowledged_commit() {
+    let mut pg = cluster!(PgCluster::start_replicated());
+    let db = s1_misses_a_commit(&mut pg).await;
+
+    pg.promote("s2").await;
+
+    let count: i64 = pg
+        .connect(&db)
+        .await
+        .query_one("SELECT count(*) FROM t", &[])
+        .await
+        .expect("read")
+        .get(0);
+    assert_eq!(count, 2);
+    wait_for_count(pg.node("s1"), &db, "SELECT count(*) FROM t", 2).await;
 }
 
 /// Runs this test binary's ignored `skip_probe` test with PostgreSQL made unfindable.
