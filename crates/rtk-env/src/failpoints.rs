@@ -1,0 +1,212 @@
+//! Named failpoints at persistence boundaries (§15.4 real-runtime fault injection).
+//!
+//! A failpoint is compiled into every build and is inert until configured. Configuration
+//! comes from `RTK_FAILPOINTS`, read once on first use, as a comma-separated list of
+//! `name=action` entries:
+//!
+//! - `crash`: write a line naming the failpoint to stderr, flush it, and
+//!   `std::process::abort()`. Nothing else runs, as with `kill -9`.
+//! - `error`: return [`FailpointError`]; the caller maps it to the typed failure that site
+//!   produces in reality (for example `journal-unavailable`).
+//! - `sleep(ms)`: block the calling thread for `ms` milliseconds, then continue.
+//!
+//! Example: `RTK_FAILPOINTS=executor.after_journal=crash,journal.append=sleep(250)`.
+//! A malformed `RTK_FAILPOINTS` aborts the process at first use with a message, so a typo
+//! in a fault-injection run is never mistaken for a pass.
+//!
+//! Tests running in one process can also [`set`] and [`remove`] single entries.
+//!
+//! A crash raises `SIGABRT`; harnesses that crash child processes on purpose should run
+//! them with a zero core-file limit (`ulimit -c 0`) so no core dumps accumulate.
+
+use rtk_types::{HasOutcome, Outcome};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, RwLock};
+use std::time::Duration;
+
+/// The environment variable holding the failpoint configuration.
+pub const ENV_VAR: &str = "RTK_FAILPOINTS";
+
+const MAX_NAME_LEN: usize = 128;
+
+/// What a configured failpoint does when reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Abort the process after flushing a line to stderr.
+    Crash,
+    /// Return [`FailpointError`] to the caller.
+    Error,
+    /// Block the thread for this many milliseconds, then continue.
+    Sleep(u64),
+}
+
+/// The error a failpoint configured with `error` returns.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("failpoint {name} injected an error")]
+pub struct FailpointError {
+    name: String,
+}
+
+impl FailpointError {
+    /// The failpoint that fired.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl HasOutcome for FailpointError {
+    /// `failed`. Callers normally map the error to the outcome their site produces.
+    fn outcome(&self) -> Outcome {
+        Outcome::Failed
+    }
+}
+
+/// A malformed failpoint configuration.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("malformed {ENV_VAR} entry {entry}: {reason}")]
+pub struct ConfigError {
+    entry: usize,
+    reason: &'static str,
+}
+
+impl HasOutcome for ConfigError {
+    fn outcome(&self) -> Outcome {
+        Outcome::Malformed
+    }
+}
+
+/// Evaluates the failpoint `name`: `Ok(())` unless it is configured to fail here.
+///
+/// ```
+/// fn append() -> Result<(), rtk_env::FailpointError> {
+///     rtk_env::failpoint!("journal.append")?;
+///     Ok(())
+/// }
+/// assert!(append().is_ok());
+/// ```
+#[macro_export]
+macro_rules! failpoint {
+    ($name:expr) => {
+        $crate::failpoints::eval($name)
+    };
+}
+
+static ENV_LOADED: Once = Once::new();
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static TABLE: RwLock<BTreeMap<String, Action>> = RwLock::new(BTreeMap::new());
+
+/// Parses a configuration string into `(name, action)` entries. An empty string is an empty
+/// configuration.
+pub fn parse(spec: &str) -> Result<Vec<(String, Action)>, ConfigError> {
+    spec.split(',')
+        .map(str::trim)
+        .enumerate()
+        .filter(|(_, entry)| !entry.is_empty())
+        .map(|(index, entry)| {
+            parse_entry(entry).map_err(|reason| ConfigError {
+                entry: index,
+                reason,
+            })
+        })
+        .collect()
+}
+
+fn parse_entry(entry: &str) -> Result<(String, Action), &'static str> {
+    let (name, action) = entry.split_once('=').ok_or("expected name=action")?;
+    let (name, action) = (name.trim(), action.trim());
+    let valid_name = !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid_name {
+        return Err("invalid failpoint name");
+    }
+    let action = match action {
+        "crash" => Action::Crash,
+        "error" => Action::Error,
+        other => {
+            let ms = other
+                .strip_prefix("sleep(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .ok_or("unknown action")?;
+            Action::Sleep(ms.parse().map_err(|_| "invalid sleep milliseconds")?)
+        }
+    };
+    Ok((name.to_owned(), action))
+}
+
+fn load_env() {
+    let Ok(spec) = std::env::var(ENV_VAR) else {
+        return;
+    };
+    match parse(&spec) {
+        Ok(entries) => {
+            for (name, action) in entries {
+                insert(name, action);
+            }
+        }
+        Err(err) => {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "rtk failpoints: {err}");
+            let _ = stderr.flush();
+            std::process::abort();
+        }
+    }
+}
+
+fn insert(name: String, action: Action) {
+    let mut table = TABLE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.insert(name, action);
+    ACTIVE.store(true, Ordering::Release);
+}
+
+/// Configures `name` in this process, replacing any earlier action for it.
+pub fn set(name: &str, action: Action) {
+    ENV_LOADED.call_once(load_env);
+    insert(name.to_owned(), action);
+}
+
+/// Clears `name` in this process.
+pub fn remove(name: &str) {
+    ENV_LOADED.call_once(load_env);
+    let mut table = TABLE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.remove(name);
+}
+
+/// Evaluates a failpoint; use the [`failpoint!`](crate::failpoint) macro at call sites.
+/// When nothing is configured this is two atomic loads.
+pub fn eval(name: &str) -> Result<(), FailpointError> {
+    ENV_LOADED.call_once(load_env);
+    if !ACTIVE.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let action = {
+        let table = TABLE
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.get(name).copied()
+    };
+    match action {
+        None => Ok(()),
+        Some(Action::Error) => Err(FailpointError {
+            name: name.to_owned(),
+        }),
+        Some(Action::Sleep(ms)) => {
+            std::thread::sleep(Duration::from_millis(ms));
+            Ok(())
+        }
+        Some(Action::Crash) => {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "rtk failpoint {name}: crash");
+            let _ = stderr.flush();
+            std::process::abort()
+        }
+    }
+}
