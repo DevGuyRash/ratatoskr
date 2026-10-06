@@ -1,5 +1,6 @@
 //! HPKE envelopes, X25519 agreement, and ChaCha20-Poly1305 (§7.1, §7.11, §22.3).
 
+use proptest::prelude::*;
 use rtk_crypto::{
     AeadKey, AeadNonce, CryptoError, HpkeEnvelope, SeededRng, X25519Public, X25519Secret,
     hpke_open, hpke_seal,
@@ -122,4 +123,18 @@ fn aead_round_trips_and_detects_tampering() {
     flipped[1] ^= 0x80;
     assert!(key.open(&nonce, b"header", &flipped).is_err());
     assert!(key.open(&nonce, b"header", &sealed[..3]).is_err());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn hostile_envelopes_never_open_or_panic(
+        enc in any::<[u8; 32]>(),
+        ciphertext in proptest::collection::vec(any::<u8>(), 0..80),
+    ) {
+        let recipient = X25519Secret::generate(&mut SeededRng::from_u64(14));
+        let envelope = HpkeEnvelope { enc, ciphertext };
+        prop_assert!(hpke_open(&recipient, b"info", b"aad", &envelope).is_err());
+    }
 }

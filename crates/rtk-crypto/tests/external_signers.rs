@@ -31,11 +31,44 @@ fn the_fixtures_sign_exactly_the_domain_separated_statement() {
     );
 }
 
+/// Wrap arbitrary bytes in an armor block, so hostile input reaches the packet parsers.
+fn armor(label: &str, bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut body = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                body.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                body.push('=');
+            }
+        }
+    }
+    format!("-----BEGIN {label}-----\n\n{body}\n-----END {label}-----\n")
+}
+
 #[cfg(feature = "sshsig")]
 mod sshsig {
+    use proptest::prelude::*;
     use rtk_crypto::{CryptoError, SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, verify_sshsig};
 
     use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn hostile_ssh_input_never_panics(
+            line in ".{0,200}",
+            bytes in proptest::collection::vec(any::<u8>(), 0..400),
+        ) {
+            let _ = SshPublicKey::from_openssh(&line);
+            let key = SshPublicKey::from_openssh(&fixture("ssh-ed25519.pub")).unwrap();
+            let armored = armor("SSH SIGNATURE", &bytes);
+            prop_assert!(verify_sshsig(&key, SSHSIG_CONTROLLER_NAMESPACE, CONTROLLER_TEST, &statement(), &armored).is_err());
+        }
+    }
 
     #[test]
     fn an_openssh_signature_verifies_in_the_controller_namespace() {
@@ -112,9 +145,60 @@ mod sshsig {
 
 #[cfg(feature = "openpgp")]
 mod openpgp {
+    use proptest::prelude::*;
     use rtk_crypto::{CryptoError, OpenPgpCert, verify_openpgp_detached};
 
     use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn hostile_openpgp_input_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..600)) {
+            let _ = OpenPgpCert::from_armored(&armor("PGP PUBLIC KEY BLOCK", &bytes));
+            let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+            let primary = cert.fingerprint();
+            let armored = armor("PGP SIGNATURE", &bytes);
+            prop_assert!(verify_openpgp_detached(&cert, &primary, CONTROLLER_TEST, &statement(), &armored).is_err());
+        }
+
+        #[test]
+        fn mutated_real_signatures_never_panic(index in any::<usize>(), byte in any::<u8>()) {
+            let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+            let primary = cert.fingerprint();
+            let mut mutated = dearmor(&fixture("openpgp-sig-primary.asc"));
+            let at = index % mutated.len();
+            mutated[at] = byte;
+            // A v4 signature's unhashed subpackets (such as the issuer key ID) are not signed, so
+            // some single-byte edits still verify; they cannot change what was signed. The
+            // property here is only that no edit panics.
+            let _ = verify_openpgp_detached(&cert, &primary, CONTROLLER_TEST, &statement(), &armor("PGP SIGNATURE", &mutated));
+        }
+    }
+
+    /// The packet bytes inside an armored block (base64 body, without the CRC24 footer).
+    fn dearmor(text: &str) -> Vec<u8> {
+        let body: String = text
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('=') && !line.starts_with("-----"))
+            .collect();
+        let value = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        let mut out = Vec::new();
+        for chunk in body.trim_end_matches('=').as_bytes().chunks(4) {
+            let n = chunk
+                .iter()
+                .fold(0u32, |n, c| (n << 6) | u32::from(value(*c)))
+                << (6 * (4 - chunk.len()));
+            out.extend_from_slice(&n.to_be_bytes()[1..chunk.len()]);
+        }
+        out
+    }
 
     fn fingerprints() -> Vec<Vec<u8>> {
         fixture("openpgp-fingerprints.txt")

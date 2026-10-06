@@ -14,7 +14,8 @@
 //! and is not prevented (§4.4).
 //!
 //! Every write replaces the file atomically (write to a temporary file, `fsync`, rename, `fsync`
-//! the directory). One process owns a key file at a time.
+//! the directory). One process owns a key file at a time. Salts, nonces and the machine key come
+//! from the operating system's generator: this is an I/O adapter, not decision code.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
