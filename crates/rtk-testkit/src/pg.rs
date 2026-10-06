@@ -278,6 +278,11 @@ impl PgNode {
         self.standby
     }
 
+    /// The server's data directory (removed when the cluster is dropped).
+    pub fn data_dir(&self) -> &Path {
+        &self.data
+    }
+
     /// Connection settings for database `db` on this server.
     pub fn config(&self, db: &str) -> Config {
         let mut config = Config::new();
