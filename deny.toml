@@ -19,9 +19,18 @@ allow = [
     "Unlicense",
     "OpenSSL",
     "CDLA-Permissive-2.0",
+    # 0BSD is public-domain-equivalent (the "public domain" class of §22.1).
+    "0BSD",
 ]
 confidence-threshold = 0.9
-exceptions = []
+# MPL-2.0 is "case by case" under §22.1 (file-level copyleft). These are OpenMLS's own
+# HPKE provider crates (§22.6 predicted "may be MPL-2.0"); Ratatoskr does not modify them,
+# and every artifact carries their license and source location (decision B1).
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "hpke-rs" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs-rust-crypto" },
+]
 
 [bans]
 multiple-versions = "warn"
