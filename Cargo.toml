@@ -61,6 +61,7 @@ rtk-e2e = { path = "crates/rtk-e2e" }
 # External crates. Versions verified to build together and to pass `cargo deny check licenses`.
 # Every entry is justified in docs/DEPENDENCIES.md.
 serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
