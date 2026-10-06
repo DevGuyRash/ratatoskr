@@ -1,4 +1,82 @@
 //! Contracts: typed wrappers over adopted cryptographic primitives.
 //!
-//! PRD: §7, §10.3, §9.4, §22.3.
+//! PRD: §4.1 and §12.9 (key classes; domain-separated statements no other key class can sign),
+//! §4.4 (the key file: mode 0600, Argon2id wrap with parameters beside it, machine-binding
+//! record, monotonic state counter), §4.11 and §3.9 (passphrases: Argon2id ≥ 64 MiB and ≥ 3
+//! passes, default 256 MiB / 3; generated passphrases 96 bits, never fewer than 80; the exact
+//! weak-passphrase warning), §7.1 and §7.11 (HPKE from the MLS provider), §7.9 (attachments:
+//! per-attachment keys, STREAM chunks with authenticated index and final flag, ciphertext hash),
+//! §9.4 (franking), §10.3 (`effect_id`, `ext_key`, `args_commitment`), §15.1 and §22.8 ED-16
+//! (bounded compute pool), §22.3 (adopted primitives; Ratatoskr compositions stay
+//! `unreviewed`), §22.8 ED-6 (zeroizing secret containers without `Debug`, `Display` or
+//! serialization).
+//!
+//! # Public API
+//!
+//! - Randomness: every generator takes `&mut dyn` [`Rng`] (`rand_core` 0.6 `CryptoRng +
+//!   RngCore`); drivers pass [`OsRng`], harnesses and tests a [`SeededRng`].
+//! - Signatures: [`SigningKey`] (of one [`KeyClass`]) signs `RCE(tag) ‖ RCE(value)` for a
+//!   [`StatementClass`]; [`VerifyingKey::verify`] checks strictly; [`signed_bytes`] gives the
+//!   exact signed bytes for external signers. [`Signature`] and [`VerifyingKey`] serialize.
+//! - Key agreement and envelopes: [`X25519Secret`]/[`X25519Public`], [`hpke_seal`] /
+//!   [`hpke_open`] producing an [`HpkeEnvelope`] (RFC 9180 base mode with `info` and `aad`).
+//! - AEAD: [`AeadKey`] with [`AeadNonce`] (ChaCha20-Poly1305).
+//! - Attachments: [`AttachmentSealer`] / [`AttachmentOpener`] for streaming, or
+//!   [`seal_attachment`] / [`open_attachment`] in memory; [`SealedAttachment`] is what the body
+//!   carries.
+//! - Hashes and KDFs: [`sha256`], [`hmac_sha256`], [`verify_hmac_sha256`], [`hkdf_sha256`].
+//! - Passphrases: [`Passphrase`] (generate, entropy, [`WEAK_PASSPHRASE_WARNING`]),
+//!   [`Argon2Params`] (bound-checked), [`wrap_with_passphrase`] / [`unwrap_with_passphrase`].
+//! - Effects (§10.3): [`EffectKey`], [`effect_id`], [`ext_key`], [`args_commitment`].
+//! - Franking (§9.4): [`FrankingKey`], [`commit`], [`verify_opening`], [`BrokerFrankingKey`],
+//!   [`broker_tag`], [`verify_broker_tag`].
+//! - [`ComputePool`]: bounded std-thread pool; [`ComputePool::submit`] returns an awaitable
+//!   [`Pending`], [`ComputePool::run`] and [`ComputePool::run_batch`] block.
+//! - Key storage: the [`KeyStore`] trait, [`MemoryKeyStore`], and the §4.4 [`FileKeyStore`]
+//!   ([`MachineId`], [`MachineKey`], [`Unlock`]).
+//!
+//! Errors are typed: [`CryptoError`], [`KeyStoreError`], [`PoolError`]. Their mapping to
+//! `rtk_types::Outcome` belongs to the crates that report outcomes; for example
+//! [`CryptoError::BoundViolated`] displays as the PRD's `bound-violated:<parameter>`.
 #![forbid(unsafe_code)]
+
+mod aead;
+mod effect;
+mod error;
+mod franking;
+mod hash;
+mod hpke;
+mod keyfile;
+mod keystore;
+mod passphrase;
+mod pool;
+mod rng;
+mod sign;
+mod stream;
+mod x25519;
+
+pub use aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadKey, AeadNonce};
+pub use effect::{EffectKey, args_commitment, effect_id, ext_key};
+pub use error::CryptoError;
+pub use franking::{
+    BrokerFrankingKey, ContentCommitment, FrankingContext, FrankingKey, FrankingTag, broker_tag,
+    commit, verify_broker_tag, verify_opening,
+};
+pub use hash::{hkdf_sha256, hmac_sha256, sha256, verify_hmac_sha256};
+pub use hpke::{HpkeEnvelope, hpke_open, hpke_seal};
+pub use keyfile::{FileKeyStore, MachineId, MachineKey, Unlock};
+pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
+pub use passphrase::{
+    ARGON2ID_COST, Argon2Params, DEFAULT_PASSPHRASE_BITS, MIN_PASSPHRASE_BITS, PASSPHRASE_ENTROPY,
+    Passphrase, PassphraseWrapped, WEAK_PASSPHRASE_WARNING, unwrap_with_passphrase,
+    wrap_with_passphrase,
+};
+pub use pool::{ComputePool, Pending, PoolError};
+pub use rand_core;
+pub use rng::{OsRng, Rng, SeededRng};
+pub use sign::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, signed_bytes};
+pub use stream::{
+    AttachmentKey, AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE,
+    SealedAttachment, open_attachment, seal_attachment,
+};
+pub use x25519::{X25519Public, X25519Secret};

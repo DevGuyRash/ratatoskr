@@ -1,0 +1,449 @@
+//! The §4.4 key file, for machines with neither an OS keystore nor a TPM.
+//!
+//! - The key file is mode `0600` and is refused if group or others can read it.
+//! - Its contents are wrapped with ChaCha20-Poly1305 under a key stretched by Argon2id from a
+//!   passphrase or a machine-bound key; the Argon2id parameters and salt are recorded beside it
+//!   in `<file>.params` and checked against the §3.9 bound before any stretching.
+//! - It carries a machine-binding record (a hash of this machine's identity). On a mismatch the
+//!   store refuses to open, so a copied workspace never yields a live clone (§4.4).
+//! - It carries a monotonic state counter (§4.6), advanced durably on request.
+//!
+//! The binding record, counter, parameters and salt are all authenticated as associated data, so
+//! editing any of them makes the file fail to unlock. A party with root on the machine can copy
+//! the key file, its parameters and the machine identity together; that is endpoint compromise
+//! and is not prevented (§4.4).
+//!
+//! Every write replaces the file atomically (write to a temporary file, `fsync`, rename, `fsync`
+//! the directory). One process owns a key file at a time.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::hash::sha256;
+use crate::keystore::{Entry, KeyStore, KeyStoreError, State, lock};
+use crate::passphrase::Passphrase;
+use crate::{AeadKey, AeadNonce, Argon2Params, CryptoError, KeyClass, SigningKey, X25519Secret};
+
+const FORMAT: u32 = 1;
+const AAD_TAG: &str = "ratatoskr.key-file";
+const BINDING_TAG: &[u8] = b"ratatoskr.machine-binding";
+const PARAMS_SUFFIX: &str = ".params";
+const SMALL_FILE: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: 1024 * 1024,
+    max_depth: 8,
+    max_seq_len: 4096,
+};
+
+/// This machine's identity, from which the key file's machine-binding record is derived.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MachineId(Vec<u8>);
+
+impl MachineId {
+    /// A machine identity from platform-specific bytes (tests, or platforms detected elsewhere).
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        MachineId(bytes)
+    }
+
+    /// Detect this machine's identity: the systemd/D-Bus machine ID on Linux. Other platforms
+    /// report [`KeyStoreError::MachineIdUnavailable`] (their keystores are used instead).
+    pub fn detect() -> Result<Self, KeyStoreError> {
+        if cfg!(target_os = "linux") {
+            for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+                if let Ok(text) = fs::read_to_string(path) {
+                    let id = text.trim();
+                    if !id.is_empty() {
+                        return Ok(MachineId(id.as_bytes().to_vec()));
+                    }
+                }
+            }
+        }
+        Err(KeyStoreError::MachineIdUnavailable)
+    }
+
+    fn binding(&self) -> [u8; 32] {
+        let mut input = Vec::with_capacity(BINDING_TAG.len() + self.0.len() + 4);
+        rtk_codec::write_bytes(&mut input, BINDING_TAG);
+        rtk_codec::write_bytes(&mut input, &self.0);
+        sha256(&input)
+    }
+}
+
+/// A random machine-bound key kept outside the workspace (mode `0600`), used to wrap a key file
+/// on a machine where nobody types a passphrase. Zeroized on drop; no `Debug`.
+pub struct MachineKey(Zeroizing<[u8; 32]>);
+
+impl MachineKey {
+    /// Load the machine key at `path`, creating it with fresh randomness if it does not exist.
+    pub fn load_or_create(path: &Path) -> Result<Self, KeyStoreError> {
+        match read_private(path) {
+            Ok(bytes) => {
+                let key: [u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| KeyStoreError::Malformed)?;
+                Ok(MachineKey(Zeroizing::new(key)))
+            }
+            Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut key = Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(key.as_mut());
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                match options.open(path) {
+                    Ok(mut file) => {
+                        file.write_all(key.as_ref())?;
+                        file.sync_all()?;
+                        Ok(MachineKey(key))
+                    }
+                    // Another process created it first: use theirs.
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        MachineKey::load_or_create(path)
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The secret a key file is wrapped under.
+pub enum Unlock<'a> {
+    /// A passphrase the owner types.
+    Passphrase(&'a Passphrase),
+    /// This machine's machine-bound key.
+    MachineKey(&'a MachineKey),
+}
+
+impl Unlock<'_> {
+    fn secret(&self) -> &[u8] {
+        match self {
+            Unlock::Passphrase(passphrase) => passphrase.as_bytes(),
+            Unlock::MachineKey(key) => key.0.as_ref(),
+        }
+    }
+}
+
+/// `<file>.params`: the Argon2id parameters and salt, recorded beside the key file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ParamsFile {
+    argon2id: Argon2Params,
+    salt: [u8; 16],
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyFile {
+    format: u32,
+    machine_binding: [u8; 32],
+    state_counter: u64,
+    nonce: [u8; 12],
+    ciphertext: Vec<u8>,
+}
+
+/// The wrapped contents: `Vec<(name, StoredKey)>` in RCE.
+#[derive(Serialize, Deserialize)]
+enum StoredKey {
+    Signing(KeyClass, [u8; 32]),
+    Agreement([u8; 32]),
+}
+
+impl Drop for StoredKey {
+    fn drop(&mut self) {
+        match self {
+            StoredKey::Signing(_, seed) => seed.zeroize(),
+            StoredKey::Agreement(secret) => secret.zeroize(),
+        }
+    }
+}
+
+/// The §4.4 key file store. See the module documentation.
+pub struct FileKeyStore {
+    path: PathBuf,
+    params: ParamsFile,
+    machine_binding: [u8; 32],
+    wrap_key: AeadKey,
+    state: Mutex<State>,
+}
+
+impl FileKeyStore {
+    /// Create an empty key file at `path` (and `<path>.params`), bound to `machine` and wrapped
+    /// under `unlock` with `params`. Refuses parameters outside the §3.9 bound.
+    pub fn create(
+        path: &Path,
+        unlock: Unlock<'_>,
+        params: Argon2Params,
+        machine: &MachineId,
+    ) -> Result<Self, KeyStoreError> {
+        params.check()?;
+        if path.exists() {
+            return Err(KeyStoreError::AlreadyExists);
+        }
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let params = ParamsFile {
+            argon2id: params,
+            salt,
+        };
+        let wrap_key = params.argon2id.derive_key(unlock.secret(), &salt)?;
+        let store = FileKeyStore {
+            path: path.to_owned(),
+            params,
+            machine_binding: machine.binding(),
+            wrap_key,
+            state: Mutex::new(State::default()),
+        };
+        write_atomically(
+            &params_path(path),
+            &rtk_codec::to_vec(&store.params).map_err(CryptoError::from)?,
+        )?;
+        store.persist(&State::default())?;
+        Ok(store)
+    }
+
+    /// Open the key file at `path` on `machine` with `unlock`.
+    ///
+    /// Refuses, before any stretching, a file that is readable by others, bound to another
+    /// machine, or whose recorded parameters are outside the §3.9 bound.
+    pub fn open(
+        path: &Path,
+        unlock: Unlock<'_>,
+        machine: &MachineId,
+    ) -> Result<Self, KeyStoreError> {
+        let params: ParamsFile = decode(&read_private(&params_path(path))?)?;
+        params.argon2id.check()?;
+        let file: KeyFile = decode(&read_private(path)?)?;
+        if file.format != FORMAT {
+            return Err(KeyStoreError::UnsupportedFormat(file.format));
+        }
+        let machine_binding = machine.binding();
+        if file.machine_binding != machine_binding {
+            return Err(KeyStoreError::MachineBindingMismatch);
+        }
+        let wrap_key = params.argon2id.derive_key(unlock.secret(), &params.salt)?;
+        let aad = associated_data(&params, &machine_binding, file.state_counter)?;
+        let payload = wrap_key
+            .open(&AeadNonce(file.nonce), &aad, &file.ciphertext)
+            .map_err(|_| KeyStoreError::UnlockFailed)?;
+        let stored: Vec<(String, StoredKey)> = decode(&payload)?;
+        let mut entries = std::collections::BTreeMap::new();
+        for (name, key) in &stored {
+            let entry = match key {
+                StoredKey::Signing(class, seed) => {
+                    Entry::Signing(SigningKey::from_seed(seed, *class))
+                }
+                StoredKey::Agreement(secret) => Entry::Agreement(X25519Secret::from_bytes(secret)),
+            };
+            if entries.insert(name.clone(), entry).is_some() {
+                return Err(KeyStoreError::Malformed);
+            }
+        }
+        Ok(FileKeyStore {
+            path: path.to_owned(),
+            params,
+            machine_binding,
+            wrap_key,
+            state: Mutex::new(State {
+                counter: file.state_counter,
+                entries,
+            }),
+        })
+    }
+
+    /// The Argon2id parameters this key file is wrapped with.
+    pub fn params(&self) -> Argon2Params {
+        self.params.argon2id
+    }
+
+    /// Seal `state` and atomically replace the key file with it.
+    fn persist(&self, state: &State) -> Result<(), KeyStoreError> {
+        let payload = encode_entries(state)?;
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let aad = associated_data(&self.params, &self.machine_binding, state.counter)?;
+        let ciphertext = self.wrap_key.seal(&AeadNonce(nonce), &aad, &payload)?;
+        let file = KeyFile {
+            format: FORMAT,
+            machine_binding: self.machine_binding,
+            state_counter: state.counter,
+            nonce,
+            ciphertext,
+        };
+        let bytes = rtk_codec::to_vec(&file).map_err(CryptoError::from)?;
+        write_atomically(&self.path, &bytes)
+    }
+
+    /// Apply `change` to a copy of the state, persist it, and only then make it current.
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut State) -> Result<T, KeyStoreError>,
+    ) -> Result<T, KeyStoreError> {
+        let mut current = lock(&self.state);
+        let mut next = current.clone();
+        let result = change(&mut next)?;
+        self.persist(&next)?;
+        *current = next;
+        Ok(result)
+    }
+}
+
+impl KeyStore for FileKeyStore {
+    fn signing_key(&self, name: &str) -> Result<Option<SigningKey>, KeyStoreError> {
+        lock(&self.state).signing_key(name)
+    }
+
+    fn agreement_key(&self, name: &str) -> Result<Option<X25519Secret>, KeyStoreError> {
+        lock(&self.state).agreement_key(name)
+    }
+
+    fn put_signing_key(&self, name: &str, key: &SigningKey) -> Result<(), KeyStoreError> {
+        self.update(|state| {
+            state
+                .entries
+                .insert(name.to_owned(), Entry::Signing(key.clone()));
+            Ok(())
+        })
+    }
+
+    fn put_agreement_key(&self, name: &str, key: &X25519Secret) -> Result<(), KeyStoreError> {
+        self.update(|state| {
+            state
+                .entries
+                .insert(name.to_owned(), Entry::Agreement(key.clone()));
+            Ok(())
+        })
+    }
+
+    fn remove(&self, name: &str) -> Result<bool, KeyStoreError> {
+        if !lock(&self.state).entries.contains_key(name) {
+            return Ok(false);
+        }
+        self.update(|state| Ok(state.entries.remove(name).is_some()))
+    }
+
+    fn state_counter(&self) -> u64 {
+        lock(&self.state).counter
+    }
+
+    fn advance_state_counter(&self) -> Result<u64, KeyStoreError> {
+        self.update(|state| {
+            state.counter = state
+                .counter
+                .checked_add(1)
+                .ok_or(KeyStoreError::Malformed)?;
+            Ok(state.counter)
+        })
+    }
+}
+
+fn params_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(PARAMS_SUFFIX);
+    PathBuf::from(name)
+}
+
+fn associated_data(
+    params: &ParamsFile,
+    binding: &[u8; 32],
+    counter: u64,
+) -> Result<Vec<u8>, KeyStoreError> {
+    rtk_codec::to_vec(&(AAD_TAG, FORMAT, params, binding, counter))
+        .map_err(|error| KeyStoreError::Crypto(error.into()))
+}
+
+fn decode<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, KeyStoreError> {
+    rtk_codec::from_slice_with_limits(bytes, SMALL_FILE).map_err(|_| KeyStoreError::Malformed)
+}
+
+/// RCE of `Vec<(String, StoredKey)>`, written by hand into one pre-sized zeroizing buffer so no
+/// key bytes are left behind in reallocated or intermediate buffers.
+fn encode_entries(state: &State) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+    let capacity = 10
+        + state
+            .entries
+            .keys()
+            .map(|name| name.len() + 10 + 16 + 24 + 32)
+            .sum::<usize>();
+    let mut out = Zeroizing::new(Vec::with_capacity(capacity));
+    rtk_codec::write_uvarint(&mut out, state.entries.len() as u64);
+    for (name, entry) in &state.entries {
+        rtk_codec::write_bytes(&mut out, name.as_bytes());
+        match entry {
+            Entry::Signing(key) => {
+                rtk_codec::write_bytes(&mut out, b"Signing");
+                let class = rtk_codec::to_vec(&key.class()).map_err(CryptoError::from)?;
+                out.extend_from_slice(&class);
+                out.extend_from_slice(key.seed().as_ref());
+            }
+            Entry::Agreement(secret) => {
+                rtk_codec::write_bytes(&mut out, b"Agreement");
+                out.extend_from_slice(secret.bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_private(path: &Path) -> Result<Vec<u8>, KeyStoreError> {
+    let mut file = File::open(path)?;
+    check_private(&file)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn check_private(file: &File) -> Result<(), KeyStoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(KeyStoreError::InsecurePermissions { mode });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_private(_file: &File) -> Result<(), KeyStoreError> {
+    Ok(())
+}
+
+/// Replace `path` with `bytes`: temporary file (mode 0600), `fsync`, rename, `fsync` directory.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}

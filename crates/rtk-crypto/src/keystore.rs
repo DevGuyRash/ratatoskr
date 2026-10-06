@@ -1,0 +1,164 @@
+//! Key stores: where a device keeps its private keys and its monotonic state counter (§4.4,
+//! §4.6).
+//!
+//! [`KeyStore`] is the interface the endpoint uses. [`MemoryKeyStore`] holds keys in process
+//! memory (tests, ephemeral agents); [`FileKeyStore`](crate::FileKeyStore) is the §4.4 key file
+//! for machines without an OS keystore or TPM.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::{CryptoError, SigningKey, X25519Secret};
+
+/// Why a key store operation failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum KeyStoreError {
+    /// The key file was made on another machine. `rtk` refuses to run and offers
+    /// `rtk enroll --new-device` (§4.4).
+    #[error("machine binding does not match this machine")]
+    MachineBindingMismatch,
+    /// The passphrase or machine key is wrong, or the file was altered.
+    #[error("key file could not be unlocked")]
+    UnlockFailed,
+    /// A key file or machine key readable by other users (mode must be 0600).
+    #[error("key file permissions {mode:o} are too open; expected 600")]
+    InsecurePermissions {
+        /// The file's permission bits.
+        mode: u32,
+    },
+    /// A key file already exists where one was to be created.
+    #[error("key file already exists")]
+    AlreadyExists,
+    /// The key file, its parameters file or the machine key is malformed.
+    #[error("key file is malformed")]
+    Malformed,
+    /// A key file format this build does not read.
+    #[error("unsupported key file format {0}")]
+    UnsupportedFormat(u32),
+    /// The named entry holds a different kind of key.
+    #[error("key `{0}` is not of the requested kind")]
+    WrongKeyKind(String),
+    /// No machine identity is available on this platform.
+    #[error("machine identity unavailable")]
+    MachineIdUnavailable,
+    /// The stretching parameters were refused, or another cryptographic failure.
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    /// Reading or writing the file failed.
+    #[error("key file I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// A device's private keys, by name, and its monotonic state counter.
+pub trait KeyStore: Send + Sync {
+    /// The signing key stored under `name`, if any.
+    fn signing_key(&self, name: &str) -> Result<Option<SigningKey>, KeyStoreError>;
+
+    /// The X25519 (HPKE) secret stored under `name`, if any.
+    fn agreement_key(&self, name: &str) -> Result<Option<X25519Secret>, KeyStoreError>;
+
+    /// Store `key` under `name`, replacing any previous entry, durably before returning.
+    fn put_signing_key(&self, name: &str, key: &SigningKey) -> Result<(), KeyStoreError>;
+
+    /// Store `key` under `name`, replacing any previous entry, durably before returning.
+    fn put_agreement_key(&self, name: &str, key: &X25519Secret) -> Result<(), KeyStoreError>;
+
+    /// Destroy the entry under `name`; returns whether one existed.
+    fn remove(&self, name: &str) -> Result<bool, KeyStoreError>;
+
+    /// The current value of the monotonic state counter.
+    fn state_counter(&self) -> u64;
+
+    /// Increase the state counter by one, durably, and return the new value.
+    fn advance_state_counter(&self) -> Result<u64, KeyStoreError>;
+}
+
+/// One stored key.
+#[derive(Clone)]
+pub(crate) enum Entry {
+    Signing(SigningKey),
+    Agreement(X25519Secret),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct State {
+    pub(crate) counter: u64,
+    pub(crate) entries: BTreeMap<String, Entry>,
+}
+
+impl State {
+    pub(crate) fn signing_key(&self, name: &str) -> Result<Option<SigningKey>, KeyStoreError> {
+        match self.entries.get(name) {
+            None => Ok(None),
+            Some(Entry::Signing(key)) => Ok(Some(key.clone())),
+            Some(Entry::Agreement(_)) => Err(KeyStoreError::WrongKeyKind(name.to_owned())),
+        }
+    }
+
+    pub(crate) fn agreement_key(&self, name: &str) -> Result<Option<X25519Secret>, KeyStoreError> {
+        match self.entries.get(name) {
+            None => Ok(None),
+            Some(Entry::Agreement(key)) => Ok(Some(key.clone())),
+            Some(Entry::Signing(_)) => Err(KeyStoreError::WrongKeyKind(name.to_owned())),
+        }
+    }
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A key store in process memory. Keys are zeroized when removed or when the store is dropped.
+#[derive(Default)]
+pub struct MemoryKeyStore {
+    state: Mutex<State>,
+}
+
+impl MemoryKeyStore {
+    /// An empty store with the state counter at zero.
+    pub fn new() -> Self {
+        MemoryKeyStore::default()
+    }
+}
+
+impl KeyStore for MemoryKeyStore {
+    fn signing_key(&self, name: &str) -> Result<Option<SigningKey>, KeyStoreError> {
+        lock(&self.state).signing_key(name)
+    }
+
+    fn agreement_key(&self, name: &str) -> Result<Option<X25519Secret>, KeyStoreError> {
+        lock(&self.state).agreement_key(name)
+    }
+
+    fn put_signing_key(&self, name: &str, key: &SigningKey) -> Result<(), KeyStoreError> {
+        lock(&self.state)
+            .entries
+            .insert(name.to_owned(), Entry::Signing(key.clone()));
+        Ok(())
+    }
+
+    fn put_agreement_key(&self, name: &str, key: &X25519Secret) -> Result<(), KeyStoreError> {
+        lock(&self.state)
+            .entries
+            .insert(name.to_owned(), Entry::Agreement(key.clone()));
+        Ok(())
+    }
+
+    fn remove(&self, name: &str) -> Result<bool, KeyStoreError> {
+        Ok(lock(&self.state).entries.remove(name).is_some())
+    }
+
+    fn state_counter(&self) -> u64 {
+        lock(&self.state).counter
+    }
+
+    fn advance_state_counter(&self) -> Result<u64, KeyStoreError> {
+        let mut state = lock(&self.state);
+        state.counter = state
+            .counter
+            .checked_add(1)
+            .ok_or(KeyStoreError::Malformed)?;
+        Ok(state.counter)
+    }
+}
