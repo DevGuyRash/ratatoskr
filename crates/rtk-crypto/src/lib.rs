@@ -1,6 +1,7 @@
 //! Contracts: typed wrappers over adopted cryptographic primitives.
 //!
 //! PRD: §4.1 and §12.9 (key classes; domain-separated statements no other key class can sign),
+//! §4.11 (external keys as controllers via sshsig or OpenPGP; OPAQUE for its two uses),
 //! §4.4 (the key file: mode 0600, Argon2id wrap with parameters beside it, machine-binding
 //! record, monotonic state counter), §4.11 and §3.9 (passphrases: Argon2id ≥ 64 MiB and ≥ 3
 //! passes, default 256 MiB / 3; generated passphrases 96 bits, never fewer than 80; the exact
@@ -34,6 +35,11 @@
 //!   [`Pending`], [`ComputePool::run`] and [`ComputePool::run_batch`] block.
 //! - Key storage: the [`KeyStore`] trait, [`MemoryKeyStore`], and the §4.4 [`FileKeyStore`]
 //!   ([`MachineId`], [`MachineKey`], [`Unlock`]).
+//! - External keys and OPAQUE (§4.11), each behind a feature: `sshsig` (`SshPublicKey`,
+//!   `verify_sshsig`, namespace `ratatoskr-controller`), `openpgp` (`OpenPgpCert`,
+//!   `verify_openpgp_detached`, with subkey binding and back-signature checks), and `opaque`
+//!   (`OpaqueServerSetup`, `OpaqueRecord`, `OpaqueClientRegistration`, `OpaqueClientLogin`,
+//!   `OpaqueServerLogin`). External signers sign the same [`signed_bytes`] a native key signs.
 //!
 //! Errors are typed: [`CryptoError`], [`KeyStoreError`], [`PoolError`]. Their mapping to
 //! `rtk_types::Outcome` belongs to the crates that report outcomes; for example
@@ -48,10 +54,16 @@ mod hash;
 mod hpke;
 mod keyfile;
 mod keystore;
+#[cfg(feature = "opaque")]
+mod opaque;
+#[cfg(feature = "openpgp")]
+mod openpgp;
 mod passphrase;
 mod pool;
 mod rng;
 mod sign;
+#[cfg(feature = "sshsig")]
+mod sshsig;
 mod stream;
 mod x25519;
 
@@ -66,6 +78,13 @@ pub use hash::{hkdf_sha256, hmac_sha256, sha256, verify_hmac_sha256};
 pub use hpke::{HpkeEnvelope, hpke_open, hpke_seal};
 pub use keyfile::{FileKeyStore, MachineId, MachineKey, Unlock};
 pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
+#[cfg(feature = "opaque")]
+pub use opaque::{
+    OpaqueClientLogin, OpaqueClientRegistration, OpaqueRecord, OpaqueSecret, OpaqueServerLogin,
+    OpaqueServerSetup,
+};
+#[cfg(feature = "openpgp")]
+pub use openpgp::{OpenPgpCert, verify_openpgp_detached};
 pub use passphrase::{
     ARGON2ID_COST, Argon2Params, DEFAULT_PASSPHRASE_BITS, MIN_PASSPHRASE_BITS, PASSPHRASE_ENTROPY,
     Passphrase, PassphraseWrapped, WEAK_PASSPHRASE_WARNING, unwrap_with_passphrase,
@@ -75,6 +94,8 @@ pub use pool::{ComputePool, Pending, PoolError};
 pub use rand_core;
 pub use rng::{OsRng, Rng, SeededRng};
 pub use sign::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, signed_bytes};
+#[cfg(feature = "sshsig")]
+pub use sshsig::{SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, verify_sshsig};
 pub use stream::{
     AttachmentKey, AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE,
     SealedAttachment, open_attachment, seal_attachment,

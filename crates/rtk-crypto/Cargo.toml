@@ -26,6 +26,18 @@ zeroize.workspace = true
 subtle.workspace = true
 rand_core.workspace = true
 rand_chacha.workspace = true
+opaque-ke = { workspace = true, optional = true }
+ssh-key = { workspace = true, optional = true }
+pgp = { workspace = true, optional = true }
+rsa = { workspace = true, optional = true }
+
+[features]
+# OPAQUE (RFC 9807) for the two §4.11 uses: bridge/gateway web sign-in and backup retrieval.
+opaque = ["dep:opaque-ke", "opaque-ke/argon2"]
+# sshsig verification of domain-separated statements (SSH keys as controller keys, §4.11).
+sshsig = ["dep:ssh-key"]
+# OpenPGP detached-signature verification with subkey binding and back-signature checks (§4.11).
+openpgp = ["dep:pgp", "dep:rsa"]
 
 [dev-dependencies]
 proptest.workspace = true

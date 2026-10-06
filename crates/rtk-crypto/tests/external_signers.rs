@@ -1,0 +1,310 @@
+//! External keys as signers of domain-separated statements (§4.11), checked against signatures
+//! made by the reference tools: OpenSSH's `ssh-keygen -Y sign` and GnuPG. The fixtures and the
+//! script that regenerates them are in `tests/fixtures/`.
+#![cfg(any(feature = "sshsig", feature = "openpgp"))]
+
+use rtk_crypto::{KeyClass, StatementClass, signed_bytes};
+
+const CONTROLLER_TEST: StatementClass =
+    StatementClass::new("ratatoskr.controller-test", KeyClass::Controller);
+const OTHER_CLASS: StatementClass =
+    StatementClass::new("ratatoskr.other-test", KeyClass::Controller);
+
+fn statement() -> (&'static str, u64) {
+    ("principal-P", 1_700_000_000)
+}
+
+fn fixture(name: &str) -> String {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+#[test]
+fn the_fixtures_sign_exactly_the_domain_separated_statement() {
+    let path = format!(
+        "{}/tests/fixtures/statement.bin",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    assert_eq!(
+        signed_bytes(CONTROLLER_TEST, &statement()).unwrap(),
+        std::fs::read(path).unwrap()
+    );
+}
+
+#[cfg(feature = "sshsig")]
+mod sshsig {
+    use rtk_crypto::{CryptoError, SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, verify_sshsig};
+
+    use super::*;
+
+    #[test]
+    fn an_openssh_signature_verifies_in_the_controller_namespace() {
+        let key = SshPublicKey::from_openssh(&fixture("ssh-ed25519.pub")).unwrap();
+        assert!(key.fingerprint().starts_with("SHA256:"));
+        let signature = fixture("sshsig-controller.sig");
+        assert_eq!(
+            verify_sshsig(
+                &key,
+                SSHSIG_CONTROLLER_NAMESPACE,
+                CONTROLLER_TEST,
+                &statement(),
+                &signature
+            ),
+            Ok(())
+        );
+        // Another statement class, another value, or another namespace fails.
+        let refused = Err(CryptoError::VerificationFailed);
+        assert_eq!(
+            verify_sshsig(
+                &key,
+                SSHSIG_CONTROLLER_NAMESPACE,
+                OTHER_CLASS,
+                &statement(),
+                &signature
+            ),
+            refused
+        );
+        assert_eq!(
+            verify_sshsig(
+                &key,
+                SSHSIG_CONTROLLER_NAMESPACE,
+                CONTROLLER_TEST,
+                &("principal-Q", 1_700_000_000u64),
+                &signature
+            ),
+            refused
+        );
+        assert_eq!(
+            verify_sshsig(
+                &key,
+                SSHSIG_CONTROLLER_NAMESPACE,
+                CONTROLLER_TEST,
+                &statement(),
+                &fixture("sshsig-wrong-namespace.sig")
+            ),
+            refused
+        );
+    }
+
+    #[test]
+    fn keys_off_the_allowed_list_and_garbage_are_refused() {
+        assert_eq!(
+            SshPublicKey::from_openssh(&fixture("ssh-ecdsa.pub")),
+            Err(CryptoError::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            SshPublicKey::from_openssh("ssh-ed25519 not-base64"),
+            Err(CryptoError::Malformed)
+        );
+        let key = SshPublicKey::from_openssh(&fixture("ssh-ed25519.pub")).unwrap();
+        assert_eq!(
+            verify_sshsig(
+                &key,
+                "ratatoskr-controller",
+                CONTROLLER_TEST,
+                &statement(),
+                "x"
+            ),
+            Err(CryptoError::Malformed)
+        );
+    }
+}
+
+#[cfg(feature = "openpgp")]
+mod openpgp {
+    use rtk_crypto::{CryptoError, OpenPgpCert, verify_openpgp_detached};
+
+    use super::*;
+
+    fn fingerprints() -> Vec<Vec<u8>> {
+        fixture("openpgp-fingerprints.txt")
+            .lines()
+            .map(hex)
+            .collect()
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        let text = text.trim();
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn signatures_by_the_primary_or_a_cross_certified_signing_subkey_verify() {
+        let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+        let [primary, signing_subkey, _, _] = fingerprints().try_into().unwrap();
+        assert_eq!(cert.fingerprint(), primary);
+        assert!(cert.subkey_fingerprints().contains(&signing_subkey));
+
+        let by_primary = fixture("openpgp-sig-primary.asc");
+        assert_eq!(
+            verify_openpgp_detached(&cert, &primary, CONTROLLER_TEST, &statement(), &by_primary),
+            Ok(())
+        );
+        let by_subkey = fixture("openpgp-sig-subkey.asc");
+        assert_eq!(
+            verify_openpgp_detached(
+                &cert,
+                &signing_subkey,
+                CONTROLLER_TEST,
+                &statement(),
+                &by_subkey
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_binding_names_exactly_one_signing_key() {
+        let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+        let [
+            primary,
+            signing_subkey,
+            encryption_subkey,
+            authentication_subkey,
+        ] = fingerprints().try_into().unwrap();
+        let refused = Err(CryptoError::VerificationFailed);
+        let by_subkey = fixture("openpgp-sig-subkey.asc");
+        // A subkey's signature does not verify as the primary's, and vice versa.
+        assert_eq!(
+            verify_openpgp_detached(&cert, &primary, CONTROLLER_TEST, &statement(), &by_subkey),
+            refused
+        );
+        assert_eq!(
+            verify_openpgp_detached(
+                &cert,
+                &signing_subkey,
+                CONTROLLER_TEST,
+                &statement(),
+                &fixture("openpgp-sig-primary.asc")
+            ),
+            refused
+        );
+        // An encryption-only subkey is not a signing algorithm at all; an authentication-only
+        // Ed25519 subkey has a signing algorithm but no signing flag.
+        assert_eq!(
+            verify_openpgp_detached(
+                &cert,
+                &encryption_subkey,
+                CONTROLLER_TEST,
+                &statement(),
+                &by_subkey
+            ),
+            Err(CryptoError::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            verify_openpgp_detached(
+                &cert,
+                &authentication_subkey,
+                CONTROLLER_TEST,
+                &statement(),
+                &fixture("openpgp-sig-auth-subkey.asc")
+            ),
+            refused
+        );
+        // An unknown fingerprint, another class, or another value fails.
+        assert_eq!(
+            verify_openpgp_detached(&cert, &[0; 20], CONTROLLER_TEST, &statement(), &by_subkey),
+            refused
+        );
+        assert_eq!(
+            verify_openpgp_detached(
+                &cert,
+                &signing_subkey,
+                OTHER_CLASS,
+                &statement(),
+                &by_subkey
+            ),
+            refused
+        );
+    }
+
+    #[test]
+    fn revoked_keys_text_signatures_and_small_rsa_keys_are_refused() {
+        let primary = fingerprints().remove(0);
+        let revoked = OpenPgpCert::from_armored(&fixture("openpgp-cert-revoked.asc")).unwrap();
+        assert_eq!(
+            verify_openpgp_detached(
+                &revoked,
+                &primary,
+                CONTROLLER_TEST,
+                &statement(),
+                &fixture("openpgp-sig-primary.asc")
+            ),
+            Err(CryptoError::VerificationFailed)
+        );
+
+        let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+        assert_eq!(
+            verify_openpgp_detached(
+                &cert,
+                &primary,
+                CONTROLLER_TEST,
+                &statement(),
+                &fixture("openpgp-sig-textmode.asc")
+            ),
+            Err(CryptoError::VerificationFailed)
+        );
+
+        let small = OpenPgpCert::from_armored(&fixture("openpgp-cert-rsa2048.asc")).unwrap();
+        assert_eq!(
+            verify_openpgp_detached(
+                &small,
+                &hex(&fixture("openpgp-rsa2048-fingerprint.txt")),
+                CONTROLLER_TEST,
+                &statement(),
+                &fixture("openpgp-sig-rsa2048.asc")
+            ),
+            Err(CryptoError::UnsupportedAlgorithm)
+        );
+        let rsa = OpenPgpCert::from_armored(&fixture("openpgp-cert-rsa3072.asc")).unwrap();
+        assert_eq!(
+            verify_openpgp_detached(
+                &rsa,
+                &hex(&fixture("openpgp-rsa3072-fingerprint.txt")),
+                CONTROLLER_TEST,
+                &statement(),
+                &fixture("openpgp-sig-rsa3072.asc")
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn garbage_is_refused_without_panicking() {
+        assert_eq!(
+            OpenPgpCert::from_armored("not a key").map(|_| ()),
+            Err(CryptoError::Malformed)
+        );
+        let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+        let primary = cert.fingerprint();
+        assert_eq!(
+            verify_openpgp_detached(&cert, &primary, CONTROLLER_TEST, &statement(), "garbage"),
+            Err(CryptoError::Malformed)
+        );
+        // Corrupting any line never panics; corrupting the packet data (not the optional CRC24
+        // footer, which RFC 9580 tells receivers to ignore) never verifies.
+        let signature = fixture("openpgp-sig-primary.asc");
+        let lines: Vec<&str> = signature.lines().collect();
+        for index in 0..lines.len() {
+            let reversed: String = lines[index].chars().rev().collect();
+            let mut corrupted: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+            corrupted[index] = reversed.clone();
+            let result = verify_openpgp_detached(
+                &cert,
+                &primary,
+                CONTROLLER_TEST,
+                &statement(),
+                &corrupted.join("\n"),
+            );
+            let packet_data = !lines[index].is_empty()
+                && !lines[index].starts_with('=')
+                && !lines[index].starts_with("-----");
+            if packet_data && reversed != lines[index] {
+                assert!(result.is_err(), "line {index}");
+            }
+        }
+    }
+}

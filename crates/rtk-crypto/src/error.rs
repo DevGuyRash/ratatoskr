@@ -47,4 +47,10 @@ pub enum CryptoError {
     /// The HPKE provider failed for a reason other than authentication.
     #[error("hpke provider error")]
     Hpke,
+    /// A key, signature or protocol message that does not parse.
+    #[error("malformed input")]
+    Malformed,
+    /// An external key whose algorithm or size is not on the allowed list (§4.11).
+    #[error("key algorithm or size not allowed")]
+    UnsupportedAlgorithm,
 }

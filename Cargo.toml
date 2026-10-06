@@ -90,6 +90,7 @@ age = "0.11"
 pgp = { version = "0.21", default-features = false }
 ssh-key = { version = "0.6", features = ["ed25519"] }
 opaque-ke = "3"
+rsa = { version = "0.9", default-features = false }
 # Async, HTTP, WebSocket, TLS.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
