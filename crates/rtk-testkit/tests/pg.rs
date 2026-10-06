@@ -16,18 +16,22 @@ macro_rules! cluster {
     };
 }
 
-/// Polls `query` (returning one bigint) on `node` until it yields `want`.
+/// Polls `query` (returning one bigint) on `node` until it yields `want`; on a standby the
+/// table may not be replayed yet, so errors count as "not yet".
 async fn wait_for_count(node: &PgNode, db: &str, query: &str, want: i64) {
     let client = node.connect(db).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let got: i64 = client.query_one(query, &[]).await.expect(query).get(0);
-        if got == want {
+        let got = client
+            .query_one(query, &[])
+            .await
+            .map(|row| row.get::<_, i64>(0));
+        if matches!(got, Ok(n) if n == want) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "{} still answers {got}, want {want}",
+            "{} still answers {got:?}, want {want}",
             node.name()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;

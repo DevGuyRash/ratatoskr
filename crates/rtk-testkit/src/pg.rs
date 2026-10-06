@@ -150,7 +150,9 @@ impl PgCluster {
         self.primary().connect(db).await
     }
 
-    /// Creates a fresh, uniquely named database on the primary and returns its name.
+    /// Creates a fresh, uniquely named database on the primary and returns its name once every
+    /// running standby has replayed it (a synchronous commit only waits for one standby to
+    /// flush it).
     pub async fn create_database(&self) -> String {
         let name = format!(
             "test_{}",
@@ -160,7 +162,19 @@ impl PgCluster {
             .await
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .await
-            .unwrap_or_else(|e| panic!("CREATE DATABASE {name} failed: {e}"));
+            .unwrap_or_else(|e| panic!("CREATE DATABASE {name} failed: {}", describe(&e)));
+        for standby in self.nodes.iter().filter(|n| n.standby && n.running) {
+            let deadline = Instant::now() + READY_TIMEOUT;
+            while let Err(e) = standby.config(&name).connect(NoTls).await {
+                assert!(
+                    Instant::now() < deadline,
+                    "standby {} has not replayed database {name}: {}",
+                    standby.name,
+                    describe(&e)
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         name
     }
 
@@ -226,7 +240,7 @@ impl PgCluster {
                     &[],
                 )
                 .await
-                .unwrap_or_else(|e| panic!("cannot read pg_stat_replication: {e}"));
+                .unwrap_or_else(|e| panic!("cannot read pg_stat_replication: {}", describe(&e)));
             let streaming: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
             if names.iter().all(|n| streaming.iter().any(|s| s == n)) {
                 return;
@@ -302,11 +316,9 @@ impl PgNode {
     ///
     /// Panics when the connection fails; use [`PgNode::config`] to test connection failures.
     pub async fn connect(&self, db: &str) -> Client {
-        let (client, connection) = self
-            .config(db)
-            .connect(NoTls)
-            .await
-            .unwrap_or_else(|e| panic!("cannot connect to {db} on {}: {e}", self.name));
+        let (client, connection) = self.config(db).connect(NoTls).await.unwrap_or_else(|e| {
+            panic!("cannot connect to {db} on {}: {}", self.name, describe(&e))
+        });
         tokio::spawn(connection);
         client
     }
@@ -546,4 +558,12 @@ async fn run(command: &mut Command, what: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// A PostgreSQL error with the server's message (its `Display` says only "db error").
+fn describe(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(db) => format!("{}: {}", db.severity(), db.message()),
+        None => e.to_string(),
+    }
 }
