@@ -311,6 +311,10 @@ outcome_enum! {
             DecryptFailed => "decrypt-failed",
             /// The uniform acknowledgment of every cross-register import submission.
             ImportedPendingActivation => "imported, pending-activation",
+            /// An issuance instance whose policy was revoked or narrowed was aborted: the
+            /// created authority was sealed into the closure and revoked. One charged C3
+            /// symbol.
+            IssuanceAborted => "issuance-aborted",
 
             // Implementation-local: the PRD requires a typed error here but names no string.
             /// Uniform not-found for unknown, private, or invisible identifiers (§13.4, §13.9).

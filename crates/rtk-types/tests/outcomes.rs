@@ -82,6 +82,7 @@ const PRD_OUTCOMES: &[&str] = &[
     "twin-not-independent",
     "decrypt-failed",
     "imported, pending-activation",
+    "issuance-aborted",
 ];
 
 #[test]
@@ -130,6 +131,10 @@ fn parameterized_outcomes_carry_their_data() {
     assert_eq!(
         "timed-out (state unknown)".parse::<Outcome>(),
         Ok(Outcome::TimedOut)
+    );
+    assert_eq!(
+        "issuance-aborted".parse::<Outcome>(),
+        Ok(Outcome::IssuanceAborted)
     );
 }
 
