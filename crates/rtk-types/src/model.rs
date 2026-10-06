@@ -320,8 +320,11 @@ impl BurnTrigger {
 
 /// The `burn_class` header field: the triggers a message carries, sorted and deduplicated so
 /// equal classes encode identically. Empty means the message carries no burn class.
+///
+/// [`BurnClass::new`] normalizes; decoding accepts only the normalized form (strictly
+/// ascending triggers), so a signed header has exactly one encoding of its class.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(from = "Vec<BurnTrigger>", into = "Vec<BurnTrigger>")]
+#[serde(try_from = "Vec<BurnTrigger>", into = "Vec<BurnTrigger>")]
 pub struct BurnClass(Vec<BurnTrigger>);
 
 impl BurnClass {
@@ -349,9 +352,17 @@ impl BurnClass {
     }
 }
 
-impl From<Vec<BurnTrigger>> for BurnClass {
-    fn from(triggers: Vec<BurnTrigger>) -> Self {
-        Self::new(triggers)
+impl TryFrom<Vec<BurnTrigger>> for BurnClass {
+    type Error = ParseError;
+
+    /// Accepts only strictly ascending triggers: unsorted or repeated triggers are a
+    /// non-canonical encoding and are rejected, not repaired.
+    fn try_from(triggers: Vec<BurnTrigger>) -> Result<Self, Self::Error> {
+        if triggers.windows(2).all(|pair| pair[0] < pair[1]) {
+            Ok(Self(triggers))
+        } else {
+            Err(ParseError::new("BurnClass"))
+        }
     }
 }
 

@@ -23,15 +23,16 @@
 //! - **Classes:** [`EnforcementClass`] (X0–X2), [`CustodianClass`] (SC-1–SC-3),
 //!   [`ControllerSeparation`] (CC-1–CC-3), [`DelegateClass`] (D1, D2, D3, GD), [`WakeTier`]
 //!   (A–G), [`ReachClass`] (R0–R3), [`LinkLevel`] (L0–L3), [`MraClass`] (MRA-1–MRA-5),
-//!   [`UseClass`], [`ClientClass`], [`KeyCustody`], [`SecretKind`],
+//!   [`UseClass`], [`ClientClass`], [`KeyCustody`] with its [`OperatingParty`], [`SecretKind`],
 //!   [`ConfidentialityLabel`], [`EvidenceStatus`].
 //! - **Bounds registry:** [`defaults`]: [`Param`] with [`Param::spec`] and [`Param::check`]
 //!   (yields `bound-violated:⟨parameter⟩`), typed default constants such as
-//!   [`defaults::KT_MAX_STALENESS`], and [`defaults::check_q_l`], [`defaults::l_cap`],
+//!   [`defaults::KT_MAX_STALENESS`], and, for the rows whose bound needs context and which
+//!   `Param::check` therefore always refuses, [`defaults::check_q_l`], [`defaults::l_cap`],
 //!   [`defaults::check_v_quorum`], [`defaults::check_dedup_retention`].
 //! - **Capability registry:** [`capabilities`]: [`CapabilityId`], [`CapabilityKind`],
-//!   [`capabilities::CapabilityDef`], [`capabilities::lookup`],
-//!   [`capabilities::check_required`].
+//!   [`capabilities::CapabilityDef`] (read-only; only the registry defines entries),
+//!   [`capabilities::lookup`], [`capabilities::check_required`].
 //! - **Secrets:** [`SecretHandle`] and [`HandleUse`]. The secret value type is not here.
 #![forbid(unsafe_code)]
 
@@ -50,8 +51,8 @@ mod time;
 pub use capabilities::{CapabilityId, CapabilityKind};
 pub use classes::{
     ClientClass, ConfidentialityLabel, ControllerSeparation, CustodianClass, DelegateClass,
-    EnforcementClass, EvidenceStatus, KeyCustody, LinkLevel, MraClass, ReachClass, SecretKind,
-    UseClass, WakeTier,
+    EnforcementClass, EvidenceStatus, KeyCustody, LinkLevel, MraClass, OperatingParty, ReachClass,
+    SecretKind, UseClass, WakeTier,
 };
 pub use defaults::Param;
 pub use error::ParseError;

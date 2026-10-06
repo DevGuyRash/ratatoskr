@@ -18,7 +18,7 @@ fn registered_definitions_never_change() {
         .map(|line| (line.split(" | ").next().unwrap_or(line), line))
         .collect();
     let current: BTreeMap<&str, String> = capabilities::all()
-        .map(|def| (def.id, def.definition()))
+        .map(|def| (def.id(), def.definition()))
         .collect();
 
     for (id, line) in &golden {
@@ -53,12 +53,16 @@ fn identifiers_are_valid_and_unique() {
     let mut seen = HashSet::new();
     for def in capabilities::all() {
         let id: CapabilityId = def
-            .id
+            .id()
             .parse()
-            .unwrap_or_else(|_| panic!("invalid id {}", def.id));
+            .unwrap_or_else(|_| panic!("invalid id {}", def.id()));
         assert_eq!(def.capability_id(), id);
-        assert!(seen.insert(def.id), "duplicate id {}", def.id);
-        assert!(!def.semantics.is_empty());
+        assert_eq!(
+            def.capability_id().to_string().parse::<CapabilityId>(),
+            Ok(id)
+        );
+        assert!(seen.insert(def.id()), "duplicate id {}", def.id());
+        assert!(!def.semantics().is_empty());
     }
 }
 
@@ -93,22 +97,22 @@ fn the_prd_example_identifiers_are_registered() {
         "ceremony.cli",
     ] {
         let def = capabilities::lookup(id).unwrap_or_else(|| panic!("{id} not registered"));
-        assert!(!def.withdrawn, "{id}");
+        assert!(!def.is_withdrawn(), "{id}");
     }
 }
 
 #[test]
 fn mandatory_security_capabilities_cover_the_prd_list() {
     let mandatory: Vec<&str> = capabilities::all()
-        .filter(|def| def.kind == CapabilityKind::MandatorySecurity)
-        .map(|def| def.id)
+        .filter(|def| def.kind() == CapabilityKind::MandatorySecurity)
+        .map(|def| def.id())
         .collect();
     assert_eq!(mandatory.len(), 9, "{mandatory:?}");
     let bounds = capabilities::lookup("core.security-bounds").unwrap();
     for spec in rtk_types::defaults::all() {
         if spec.kind == rtk_types::defaults::BoundKind::Security {
             assert!(
-                bounds.bounds.contains(&spec.param),
+                bounds.bounds().contains(&spec.param),
                 "{} not enforced",
                 spec.param
             );
@@ -135,7 +139,7 @@ fn a_missing_requirement_is_unsupported_and_never_substituted() {
         "unsupported-requirement:space.unheard-of"
     );
     let register: CapabilityId = "register".parse().unwrap();
-    assert_eq!(check_required(&register).unwrap().id, "register");
+    assert_eq!(check_required(&register).unwrap().id(), "register");
 }
 
 #[test]

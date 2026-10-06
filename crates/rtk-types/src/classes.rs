@@ -170,13 +170,50 @@ string_enum! {
     }
 }
 
+/// The third party named in `operated-by ⟨party⟩` (§4.1): 1 to 128 bytes with no control
+/// characters and no surrounding whitespace. Built only by parsing, so every value displays
+/// and parses back unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OperatingParty(String);
+
+impl OperatingParty {
+    /// The party's name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for OperatingParty {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let valid = !s.is_empty()
+            && s.len() <= MAX_PARTY_LEN
+            && s.trim() == s
+            && !s.chars().any(char::is_control);
+        if valid {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(ParseError::new("OperatingParty"))
+        }
+    }
+}
+
+impl fmt::Display for OperatingParty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+serde_via_str!(OperatingParty);
+
 /// Device key custody (§4.1): who holds a device's keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeyCustody {
     /// The principal holds them. Required for direct and solo spaces (§6.11).
     PrincipalHeld,
     /// A third party holds them, as for gateways and bridges: `operated-by ⟨party⟩`.
-    OperatedBy(String),
+    OperatedBy(OperatingParty),
 }
 
 impl fmt::Display for KeyCustody {
@@ -191,24 +228,15 @@ impl fmt::Display for KeyCustody {
 impl FromStr for KeyCustody {
     type Err = ParseError;
 
-    /// `principal-held`, or `operated-by <party>` where the party is 1 to 128 characters with
-    /// no control characters and no surrounding whitespace.
+    /// `principal-held`, or `operated-by <party>` with a valid [`OperatingParty`].
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if s == "principal-held" {
             return Ok(KeyCustody::PrincipalHeld);
         }
-        let party = s
-            .strip_prefix("operated-by ")
-            .ok_or(ParseError::new("KeyCustody"))?;
-        let valid = !party.is_empty()
-            && party.len() <= MAX_PARTY_LEN
-            && party.trim() == party
-            && !party.chars().any(char::is_control);
-        if valid {
-            Ok(KeyCustody::OperatedBy(party.to_owned()))
-        } else {
-            Err(ParseError::new("KeyCustody"))
-        }
+        s.strip_prefix("operated-by ")
+            .and_then(|party| party.parse().ok())
+            .map(KeyCustody::OperatedBy)
+            .ok_or(ParseError::new("KeyCustody"))
     }
 }
 

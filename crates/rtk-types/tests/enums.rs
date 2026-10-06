@@ -5,7 +5,8 @@ use rtk_types::{
     BurnClass, BurnTrigger, ClientClass, Confidentiality, ConfidentialityLabel,
     ControllerSeparation, CustodianClass, DelegateClass, Discoverability, DurationMs, E3Stance,
     EffectClass, EnforcementClass, EvidenceStatus, KeyCustody, Kind, LinkLevel, MraClass, OpClass,
-    ReachClass, RetentionClass, SecretKind, Timestamp, UseClass, WakeLevel, WakeTier,
+    OperatingParty, ReachClass, RetentionClass, SecretKind, Timestamp, UseClass, WakeLevel,
+    WakeTier,
 };
 use std::fmt::Display;
 use std::str::FromStr;
@@ -182,7 +183,8 @@ fn use_classes_show_the_mra_class_or_veiled() {
 fn key_custody_names_a_third_party_holder() {
     assert_eq!(KeyCustody::PrincipalHeld.to_string(), "principal-held");
     let operated: KeyCustody = "operated-by Acme Gateway Ops".parse().unwrap();
-    assert_eq!(operated, KeyCustody::OperatedBy("Acme Gateway Ops".into()));
+    let party: OperatingParty = "Acme Gateway Ops".parse().unwrap();
+    assert_eq!(operated, KeyCustody::OperatedBy(party.clone()));
     assert_eq!(operated.to_string(), "operated-by Acme Gateway Ops");
     for bad in [
         "operated-by ",
@@ -193,6 +195,14 @@ fn key_custody_names_a_third_party_holder() {
     ] {
         assert!(bad.parse::<KeyCustody>().is_err(), "{bad:?} parsed");
     }
+    // A party exists only through parsing, so every custody value built in code serializes
+    // to a string that parses back.
+    for bad in ["", " padded", "line\nbreak", &"x".repeat(129)] {
+        assert!(bad.parse::<OperatingParty>().is_err(), "{bad:?} parsed");
+    }
+    let built = KeyCustody::OperatedBy(party);
+    let json = serde_json::to_string(&built).unwrap();
+    assert_eq!(serde_json::from_str::<KeyCustody>(&json).unwrap(), built);
 }
 
 #[test]
@@ -211,10 +221,21 @@ fn burn_class_is_a_normalized_set_of_triggers() {
     assert!(BurnClass::none().is_none());
 
     let json = serde_json::to_string(&class).unwrap();
+    assert_eq!(json, r#"["view-once","after-ack"]"#);
     assert_eq!(serde_json::from_str::<BurnClass>(&json).unwrap(), class);
-    // Deserializing unsorted, duplicated triggers yields the same normalized class.
-    let messy = r#"["after-ack","view-once","view-once"]"#;
-    assert_eq!(serde_json::from_str::<BurnClass>(messy).unwrap(), class);
+    // A decoded class has one encoding: unsorted or repeated triggers are rejected.
+    for non_canonical in [
+        r#"["after-ack","view-once"]"#,
+        r#"["view-once","after-ack","after-ack"]"#,
+        r#"["view-once","view-once"]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<BurnClass>(non_canonical).is_err(),
+            "{non_canonical} decoded"
+        );
+    }
+    let err = BurnClass::try_from(vec![BurnTrigger::AfterAck, BurnTrigger::ViewOnce]).unwrap_err();
+    assert_eq!(err.what(), "BurnClass");
 
     assert!(BurnTrigger::ViewOnce.is_per_principal());
     assert!(BurnTrigger::AfterNReads { n: 3 }.is_per_principal());

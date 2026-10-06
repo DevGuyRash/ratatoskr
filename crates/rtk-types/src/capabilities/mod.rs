@@ -92,26 +92,49 @@ string_enum! {
 }
 
 /// One registry entry. The definition is permanent once registered.
+///
+/// Only the registry in this module defines entries (the fields are private), and the
+/// registry tests check every identifier, so each entry's identifier is a valid
+/// [`CapabilityId`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapabilityDef {
-    /// The identifier text.
-    pub id: &'static str,
-    /// Its kind.
-    pub kind: CapabilityKind,
-    /// One sentence stating the semantics the identifier names.
-    pub semantics: &'static str,
-    /// Registry parameters whose bounds are part of the semantics (§3.9: a bound is part of
-    /// the capability's identifier).
-    pub bounds: &'static [Param],
-    /// Withdrawn identifiers are refused wherever they appear (§23.4).
-    pub withdrawn: bool,
+    id: &'static str,
+    kind: CapabilityKind,
+    semantics: &'static str,
+    bounds: &'static [Param],
+    withdrawn: bool,
 }
 
 impl CapabilityDef {
+    /// The identifier text.
+    pub const fn id(&self) -> &'static str {
+        self.id
+    }
+
     /// The identifier as a typed value.
     pub fn capability_id(&self) -> CapabilityId {
-        // Registry identifiers are checked by the registry tests.
         CapabilityId(self.id.to_owned())
+    }
+
+    /// Its kind.
+    pub const fn kind(&self) -> CapabilityKind {
+        self.kind
+    }
+
+    /// One sentence stating the semantics the identifier names.
+    pub const fn semantics(&self) -> &'static str {
+        self.semantics
+    }
+
+    /// Registry parameters whose bounds are part of the semantics (§3.9: a bound is part of
+    /// the capability's identifier).
+    pub const fn bounds(&self) -> &'static [Param] {
+        self.bounds
+    }
+
+    /// Withdrawn identifiers are refused wherever they appear (§23.4).
+    pub const fn is_withdrawn(&self) -> bool {
+        self.withdrawn
     }
 
     /// The canonical one-line definition: identifier, kind, status, every bound with its
