@@ -1,0 +1,494 @@
+# Dependency manifest
+
+Every external entry of the root `[workspace.dependencies]` has one section here (PRD §22.2, §22.8 ED-20; docs/ARCHITECTURE.md §3.1 rule 9): why it is needed, what was considered instead, its attack-surface assessment on the six §22.2 dimensions, the features enabled, and its license as resolved by `cargo-deny`. `cargo xtask deps` fails when an entry has no section, or a section names a crate that is no longer an entry. A section is a heading whose whole text is the crate name in backticks.
+
+## How the facts were gathered
+
+- **Versions and licenses.** A probe crate depending on every entry, with the features declared in the root `Cargo.toml`, was resolved on 2026-10-06 and checked with `cargo deny check licenses bans sources` under this repository's `deny.toml`; all three passed for the whole tree (596 crates). The license shown is the crate's SPDX expression; `cargo-deny` accepted each one under §22.1 (dual-licensed crates pass on an allowed alternative). Re-verify at integration: §22.6 says none of these is a settled fact.
+- **Crates beneath it** counts the distinct crates reachable through normal and build edges on `x86_64-unknown-linux-gnu` in that unified graph. It is the "publisher count" input of §22.2, not a risk metric, and it is inflated where other entries enable extra features of shared crates.
+- **`unsafe` sites** counts `unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait` and `unsafe extern` in the crate's own `src/` at that version. It is an indicator for review, not an audit.
+- **Maintenance and ownership** are assessments of the upstream project as of these versions; no §22.4 vetting record exists yet for any security component, so none is "vetted".
+
+## Policy notes
+
+- **MPL-2.0 exception (§22.1 case by case).** `hpke-rs`, `hpke-rs-crypto` and `hpke-rs-rust-crypto` are MPL-2.0. They are the MLS provider's own HPKE (§22.6 row "HPKE: the MLS provider's HPKE — verify, may be MPL-2.0"), and Ratatoskr uses them instead of a second HPKE implementation (docs/ARCHITECTURE.md, `rtk-crypto`). MPL-2.0 is file-level copyleft: Ratatoskr does not modify those files, any modification would have to be published under MPL-2.0, and every artifact carries their license text and states where their source is available (decision B1). The exception is recorded per crate in `deny.toml`; no other MPL-2.0 crate is allowed.
+- **`pgp` without `bzip2`.** `pgp`'s default `bzip2` feature pulls `bzip2` 0.6 and through it `libbz2-rs-sys`, licensed `bzip2-1.0.6`, which is not in §22.1's allowed set. The entry sets `default-features = false`, so OpenPGP packets compressed with BZip2 are not supported.
+- **Default features (ED-20).** §22.8 requires default features off. These entries still take their crate's non-empty default set: `serde`, `serde_json`, `thiserror`, `tracing`, `tracing-subscriber`, `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `sha2`, `argon2`, `zeroize`, `subtle`, `rand_chacha`, `biscuit-auth`, `ssh-key`, `opaque-ke`, `futures`, `bytes`, `axum`, `tokio-tungstenite`, `rcgen`, `str0m`, `mdns-sd`, `rusqlite`, `tokio-postgres`, `deadpool-postgres`, `wasmi`, `clap`, `toml`, `data-encoding`, `proptest`, `tempfile`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section; the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `str0m`'s `examples`, `rcgen`'s `ring`, `rustls`'s TLS 1.2 code compiled in through other dependents).
+- **Native code (§22.2 inventory INV-1).** aws-lc (`aws-lc-sys`, C and assembly) through `rustls`/`tokio-rustls` and every TLS-using entry; `ring` (C and assembly) through `rcgen`'s default and `rustls-webpki` features enabled by other dependents; SQLite's C core through `rusqlite`'s `bundled` feature. Build scripts and proc macros (INV-2) are named per section where the crate has them.
+- **Duplicates.** `cargo deny check bans` warns (it does not fail; `multiple-versions = "warn"`) on 60 crates present in two versions, mostly two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`). The entries pin the generation that `openmls_rust_crypto` 0.6 uses; converging is an integration task, not a policy failure.
+
+## Serialization, errors, logging
+
+### `serde`
+
+- **Version · license:** 1.0.229 · `MIT OR Apache-2.0`
+- **Why:** the RCE canonical encoding is a serde `Serializer`/`Deserializer` (`rtk-codec`, §4.2 of the architecture), and DTOs, configuration and `cargo metadata` parsing derive through it.
+- **Alternatives considered:** hand-written encoders per type (rejected: every wire and journal type would need two hand-kept codecs); `bincode`/`postcard` (rejected: their formats are not the canonical sorted-map RCE the protocol signs).
+- **Attack surface:** privileged position — it drives the parsing of untrusted bytes, but the format logic that bounds sizes lives in first-party `rtk-codec` and `serde_json`; unsafe/native — 2 `unsafe` sites, a build script, and the `serde_derive` proc macro (INV-2); reachable code — the derive-generated visitors for every wire type; publishers — 6 crates beneath it, one maintainer group (dtolnay); maintenance — very active, ubiquitous; ownership — serde-rs project.
+- **Features:** defaults (`std`) plus `derive`.
+
+### `serde_json`
+
+- **Version · license:** 1.0.151 · `MIT OR Apache-2.0`
+- **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `xtask` reads `cargo metadata`.
+- **Alternatives considered:** `simd-json` (more `unsafe`, no need for its speed); a first-party JSON parser (rejected by P16: a complex format).
+- **Attack surface:** privileged position — parses untrusted JSON on the gateway, local API and MCP surfaces; unsafe/native — 14 `unsafe` sites and a build script; reachable code — the whole parser, fuzzed upstream; recursion is limited by default (keep `unbounded_depth` off); publishers — 4 crates beneath it, dtolnay; maintenance — very active; ownership — serde-rs project.
+- **Features:** defaults (`std`).
+
+### `thiserror`
+
+- **Version · license:** 2.0.21 · `MIT OR Apache-2.0`
+- **Why:** typed error enums that implement `HasOutcome` (architecture §3.1 rule 2) without boilerplate `Display`/`Error` impls.
+- **Alternatives considered:** hand-written `impl Display` and `impl Error` (viable but noisy across about 40 crates); `snafu` (heavier API).
+- **Attack surface:** privileged position — none (compile-time code generation); unsafe/native — none in the runtime crate; a build script and the `thiserror-impl` proc macro run at build time (INV-2); reachable code — only generated `Display`; publishers — 5 crates beneath it, dtolnay; maintenance — active; ownership — dtolnay.
+- **Features:** defaults (`std`).
+
+### `tracing`
+
+- **Version · license:** 0.1.44 · `MIT`
+- **Why:** structured logging and spans everywhere (architecture §3.1 rule 7), with secret-bearing types kept out of fields by construction.
+- **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
+- **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
+- **Features:** defaults (`std`, `attributes`).
+
+### `tracing-subscriber`
+
+- **Version · license:** 0.3.23 · `MIT`
+- **Why:** the binaries' log output (human and JSON) and `RUST_LOG`-style filtering.
+- **Alternatives considered:** a first-party subscriber (rejected: filtering and formatting are not a few lines); `env_logger` (no spans).
+- **Attack surface:** privileged position — parses the log filter from the environment or configuration (operator-controlled, not remote input); unsafe/native — 27 `unsafe` sites; reachable code — formatting and filter matching (`matchers`/`regex` for `env-filter`); publishers — 32 crates beneath it; maintenance — active; ownership — tokio-rs organization.
+- **Features:** defaults (`smallvec`, `fmt`, `ansi`, `tracing-log`, `std`) plus `env-filter`, `fmt`, `json`.
+
+## MLS and the cryptographic stack
+
+### `openmls`
+
+- **Version · license:** 0.9.0 · `MIT`
+- **Why:** group E2EE (§22.6 A-01, `rtk-mls`): RFC 9420 MLS with a staged-commit API that lets Ratatoskr run its own checks before merging.
+- **Alternatives considered:** `mls-rs` (AWS; also mature, Apache-2.0/MIT — OpenMLS was chosen for its provider/storage traits that the endpoint store implements inside one SQLite transaction); a first-party MLS (rejected by P16).
+- **Attack surface:** privileged position — parses MLS messages relayed by the untrusted broker and holds group secrets; unsafe/native — no `unsafe` sites in its own source; `rayon` is reachable for parallel tree hashing; reachable code — the full TLS-presentation decoder and tree validation; publishers — 23 crates beneath it; maintenance — active, with protocol interop testing; ownership — OpenMLS project (Phoenix R&D and Cryspen maintainers).
+- **Features:** none (its defaults are empty).
+
+### `openmls_rust_crypto`
+
+- **Version · license:** 0.6.0 · `MIT`
+- **Why:** OpenMLS's RustCrypto-based crypto provider; `rtk-mls` wraps it so the RNG is injected through `rtk-crypto::Rng`.
+- **Alternatives considered:** `openmls_libcrux_crypto` (formally verified primitives, but a younger provider); a first-party provider over `rtk-crypto` (rejected for now: the provider is security-relevant glue better taken from the MLS project).
+- **Attack surface:** privileged position — performs every MLS cryptographic operation and holds keys; unsafe/native — none in its own source; RustCrypto and libcrux code beneath; reachable code — AEAD, HPKE, signatures on attacker-supplied ciphertexts; publishers — 129 crates beneath it in the unified graph; maintenance — released with OpenMLS; ownership — OpenMLS project.
+- **Features:** none.
+
+### `openmls_basic_credential`
+
+- **Version · license:** 0.6.0 · `MIT`
+- **Why:** the basic credential type and its signature keypair for MLS leaves; Ratatoskr binds it to device certificates.
+- **Alternatives considered:** X.509 credentials (heavier, and Ratatoskr's device certificates are its own signed statements).
+- **Attack surface:** privileged position — holds the leaf signing key; unsafe/native — none in its own source; reachable code — credential encoding; publishers — 75 crates beneath it (shared with the provider); maintenance — released with OpenMLS; ownership — OpenMLS project.
+- **Features:** none.
+
+### `openmls_traits`
+
+- **Version · license:** 0.6.0 · `MIT`
+- **Why:** the provider, storage and crypto traits that `rtk-mls` implements (the `MlsStorage` adapter inside the endpoint's SQLite transaction).
+- **Alternatives considered:** none; it is the interface of the adopted MLS library.
+- **Attack surface:** privileged position — none (traits); unsafe/native — none; reachable code — type definitions; publishers — 12 crates beneath it; maintenance — released with OpenMLS; ownership — OpenMLS project.
+- **Features:** none (its defaults are empty).
+
+### `hpke-rs`
+
+- **Version · license:** 0.7.0 · `MPL-2.0` (allowed by the recorded exception)
+- **Why:** HPKE (RFC 9180) from the MLS provider (§22.6 A-03), used by `rtk-crypto` for custodian envelopes and link-adjacent sealing so there is one HPKE implementation in the tree.
+- **Alternatives considered:** the `hpke` crate (MIT/Apache, used by `ohttp`, but a second HPKE implementation beside the MLS one); a first-party HPKE (rejected by P16).
+- **Attack surface:** privileged position — opens attacker-supplied encapsulations and holds private keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); `libcrux-sha3` beneath it; reachable code — KEM decapsulation and AEAD open; publishers — 121 crates beneath it in the unified graph; maintenance — active (Cryspen); ownership — Cryspen (libcrux repository).
+- **Features:** none declared (its defaults are empty); OpenMLS's provider enables `serialization`, `std` and `rustcrypto`.
+
+### `hpke-rs-crypto`
+
+- **Version · license:** 0.7.0 · `MPL-2.0` (allowed by the recorded exception)
+- **Why:** the crypto-provider trait of `hpke-rs`, needed to name the provider types that `rtk-crypto` wraps.
+- **Alternatives considered:** none; it comes with `hpke-rs`.
+- **Attack surface:** privileged position — none (traits and algorithm identifiers); unsafe/native — none; reachable code — small; publishers — 22 crates beneath it; maintenance — Cryspen; ownership — Cryspen.
+- **Features:** none.
+
+### `hpke-rs-rust-crypto`
+
+- **Version · license:** 0.7.0 · `MPL-2.0` (allowed by the recorded exception)
+- **Why:** the RustCrypto backend of `hpke-rs`, the same one `openmls_rust_crypto` uses.
+- **Alternatives considered:** the libcrux backend (`hpke-rs-libcrux`), kept as an option when the hybrid post-quantum profile needs it.
+- **Attack surface:** privileged position — runs the HPKE primitives on attacker-supplied input; unsafe/native — none in its own source; reachable code — X25519/P-256 KEMs, AES-GCM and ChaCha20-Poly1305; publishers — 94 crates beneath it; maintenance — Cryspen; ownership — Cryspen.
+- **Features:** none declared; OpenMLS enables `std` and `experimental` (X-Wing).
+
+### `ed25519-dalek`
+
+- **Version · license:** 2.2.0 · `BSD-3-Clause`
+- **Why:** Ed25519 signatures with domain-separated statement classes (`rtk-crypto`), the same major version OpenMLS's provider uses.
+- **Alternatives considered:** `ring` (no batch verification, opaque key handling); `ed25519-zebra` (consensus-oriented validation rules).
+- **Attack surface:** privileged position — holds device and controller signing keys, verifies attacker-supplied signatures; unsafe/native — no `unsafe` sites in its own source; `curve25519-dalek` beneath uses SIMD backends; reachable code — verification of untrusted signatures (strict verification available); publishers — 36 crates beneath it; maintenance — active; ownership — dalek-cryptography organization.
+- **Features:** defaults (`fast`, `std`, `zeroize`) plus `rand_core`, `zeroize`.
+
+### `x25519-dalek`
+
+- **Version · license:** 2.0.1 · `BSD-3-Clause`
+- **Why:** X25519 key agreement in `rtk-crypto` (e.g., ephemeral exchanges outside HPKE), aligned with the MLS provider's version.
+- **Alternatives considered:** `ring`'s agreement API (ephemeral-only keys; Ratatoskr needs static secrets).
+- **Attack surface:** privileged position — holds static Diffie-Hellman secrets; unsafe/native — none in its own source; reachable code — scalar multiplication on attacker-chosen points; publishers — 26 crates beneath it; maintenance — active; ownership — dalek-cryptography organization.
+- **Features:** defaults (`alloc`, `precomputed-tables`, `zeroize`) plus `static_secrets`, `zeroize`.
+
+### `chacha20poly1305`
+
+- **Version · license:** 0.10.1 · `Apache-2.0 OR MIT`
+- **Why:** the AEAD for sealed content and the STREAM construction for chunked attachments (`rtk-crypto`).
+- **Alternatives considered:** AES-GCM (hardware-dependent constant time; ChaCha20 is constant-time in software everywhere); `ring`'s AEAD (no STREAM helper).
+- **Attack surface:** privileged position — decrypts attacker-supplied ciphertext under held keys; unsafe/native — none in its own source; SIMD backends in `chacha20`; reachable code — tag verification before plaintext release; publishers — 27 crates beneath it; maintenance — active; ownership — RustCrypto organization.
+- **Features:** defaults (`alloc`, `getrandom`) plus `stream`.
+
+### `hkdf`
+
+- **Version · license:** 0.13.0 · `MIT OR Apache-2.0`
+- **Why:** HKDF-SHA-256 for key derivations (`rtk-crypto`), the version OpenMLS's provider uses.
+- **Alternatives considered:** a first-party HKDF over `hmac` (a few lines, but cryptography is adopted under P16).
+- **Attack surface:** privileged position — handles key material; unsafe/native — none; reachable code — small; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
+- **Features:** none (its defaults are empty).
+
+### `hmac`
+
+- **Version · license:** 0.13.0 · `MIT OR Apache-2.0`
+- **Why:** HMAC-SHA-256 for `ext_key` and `args_commitment` (§10.3) and franking commitments.
+- **Alternatives considered:** `ring::hmac` (would add a second crypto library for one primitive).
+- **Attack surface:** privileged position — keyed with `effect_key` and other secrets; unsafe/native — none; reachable code — small; publishers — 19 crates beneath it; maintenance — active; ownership — RustCrypto organization.
+- **Features:** none (its defaults are empty).
+
+### `sha2`
+
+- **Version · license:** 0.11.0 · `MIT OR Apache-2.0`
+- **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3).
+- **Alternatives considered:** `ring::digest` (second crypto library); `aws-lc-rs` digest (native code for a pure-Rust-available primitive).
+- **Attack surface:** privileged position — hashes untrusted input; unsafe/native — 53 `unsafe` sites (CPU-feature-dispatched assembly-like intrinsics); reachable code — compression function; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
+- **Features:** defaults (`alloc`, `oid`).
+
+### `argon2`
+
+- **Version · license:** 0.5.3 · `MIT OR Apache-2.0`
+- **Why:** Argon2id for passphrase wraps within the §3.9 bounds (default 256 MiB, 3 passes; at least 64 MiB and 3 passes) and the key-file KeyStore (SP-3).
+- **Alternatives considered:** `rust-argon2` (less maintained); scrypt/bcrypt (bcrypt is excluded by SP-3).
+- **Attack surface:** privileged position — derives keys from passphrases, with parameters read from wrapped key files that callers must bound to §3.9 before use; unsafe/native — 2 `unsafe` sites; reachable code — memory-hard loop sized by parameters; publishers — 25 crates beneath it; maintenance — active; ownership — RustCrypto organization.
+- **Features:** defaults (`alloc`, `password-hash`, `rand`) plus `zeroize`.
+
+### `zeroize`
+
+- **Version · license:** 1.9.1 · `Apache-2.0 OR MIT`
+- **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20).
+- **Alternatives considered:** `secrecy` (named in §22.6 A-20; it wraps `zeroize` with a `Debug`-redacting box — Ratatoskr's own secret types already refuse `Debug`/`Display`/`Serialize`, so the extra wrapper adds nothing yet); hand-written volatile writes (would need `unsafe`).
+- **Attack surface:** privileged position — touches every secret buffer; unsafe/native — 18 `unsafe` sites (volatile writes and fences, its purpose); reachable code — small; publishers — 5 crates beneath it (`zeroize_derive` proc macro); maintenance — active; ownership — RustCrypto organization.
+- **Features:** defaults (`alloc`) plus `derive`.
+
+### `subtle`
+
+- **Version · license:** 2.6.1 · `BSD-3-Clause`
+- **Why:** constant-time comparisons of MACs, tokens and commitments.
+- **Alternatives considered:** `constant_time_eq` (narrower API); first-party comparison loops (easy to get optimized into early exits).
+- **Attack surface:** privileged position — compares secret-dependent values; unsafe/native — 2 `unsafe` sites (optimization barriers); reachable code — tiny; publishers — no crates beneath it; maintenance — stable, low churn; ownership — dalek-cryptography organization.
+- **Features:** defaults (`std`, `i128`).
+
+### `rand_core`
+
+- **Version · license:** 0.6.4 · `MIT OR Apache-2.0`
+- **Why:** the `CryptoRngCore` trait behind `rtk-crypto::Rng` (injected randomness, architecture §3.1 rule 5) and `OsRng` through `getrandom` at the edges; the version the MLS provider and dalek crates use.
+- **Alternatives considered:** `rand` (larger; only the core traits and the OS source are needed).
+- **Attack surface:** privileged position — the source of all key material at the edges; unsafe/native — 2 `unsafe` sites; `getrandom` calls the OS; reachable code — small; publishers — 3 crates beneath it; maintenance — active (0.6 is the previous generation, kept for OpenMLS compatibility); ownership — rust-random organization.
+- **Features:** `getrandom` (its defaults are empty).
+
+### `rand_chacha`
+
+- **Version · license:** 0.3.1 · `MIT OR Apache-2.0`
+- **Why:** the seeded deterministic RNG for the rehearsal harness and replay (§15.4: randomness is injected and recorded).
+- **Alternatives considered:** a first-party ChaCha RNG (not worth re-implementing); `rand_pcg` (not cryptographic, and harness seeds also drive key generation).
+- **Attack surface:** privileged position — none in production (tests and harness); unsafe/native — 1 `unsafe` site; reachable code — small; publishers — 6 crates beneath it; maintenance — previous generation of rust-random, kept aligned with OpenMLS's provider; ownership — rust-random organization.
+- **Features:** defaults (`std`).
+
+### `biscuit-auth`
+
+- **Version · license:** 6.0.0 · `Apache-2.0`
+- **Why:** capability tokens (§22.6 A-11, SP-5) for link tickets, consent filters, secret use policies and delegate credentials, evaluated by one engine on broker, endpoint and preflight (`rtk-policy`).
+- **Alternatives considered:** macaroons (no datalog, weaker attenuation semantics); a first-party token format (rejected by P16).
+- **Attack surface:** privileged position — parses and evaluates tokens presented by remote parties, holds root signing keys; unsafe/native — none in its own source; a build script (protobuf) and proc macros (`biscuit-quote`, `prost-derive`); reachable code — protobuf decoding, signature verification, datalog evaluation (bounded by facts and iterations, never wall-clock time, in `rtk-policy`); publishers — 91 crates beneath it; maintenance — active; ownership — biscuit-auth project (originated at Clever Cloud).
+- **Features:** defaults (`regex-full`, `datalog-macro`, `pem`).
+
+### `age`
+
+- **Version · license:** 0.11.5 · `MIT OR Apache-2.0`
+- **Why:** link boxes (§22.6 A-12, `rtk-links`): L1/L2 boxes are `age` files that R2 readers open with stock tools.
+- **Alternatives considered:** `age-core` alone plus first-party recipient code (smaller tree, but the recipient and passphrase handling is the security-relevant part); a custom box format (breaks the R2 reach contract).
+- **Attack surface:** privileged position — parses boxes fetched from the internet and derives keys from passphrases (hostile scrypt work factors must be refused before use, H-LNK-3); unsafe/native — none in its own source; reachable code — header parsing, STREAM decryption; publishers — 122 crates beneath it, including the localization stack (`i18n-embed`, `fluent`) that the library always pulls; maintenance — active; ownership — str4d (rage).
+- **Features:** none (its defaults are empty).
+
+### `pgp`
+
+- **Version · license:** 0.21.0 · `MIT OR Apache-2.0`
+- **Why:** in-process OpenPGP (§22.6 A-13, LIC-4) for relay-sealed email, signed replies and role-binding verification (`rtk-bridges` feature `openpgp`, `rtk-crypto` verification).
+- **Alternatives considered:** Sequoia (LGPL-2.0+, excluded by §22.1 for static linking); talking to GnuPG as a separate program (kept as the only way GnuPG is ever used).
+- **Attack surface:** privileged position — parses OpenPGP packets from email (fully untrusted) and holds signing keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — the packet parser and every supported algorithm; publishers — 150 crates beneath it; maintenance — active, with independent audits in its history; ownership — rPGP project (Delta Chat/chatmail maintainers).
+- **Features:** none: `default-features = false` drops `bzip2` (see the policy notes).
+
+### `ssh-key`
+
+- **Version · license:** 0.6.7 · `Apache-2.0 OR MIT`
+- **Why:** SSH keys and `sshsig` signatures (§22.6 A-15) for external-key role bindings and the bound-use SSH adapter.
+- **Alternatives considered:** `osshkeys`/`thrussh-keys` (less maintained); shelling out to `ssh-keygen -Y verify` (a process boundary for every verification).
+- **Attack surface:** privileged position — parses keys and signatures supplied by users and platforms, may hold private keys; unsafe/native — none in its own source; reachable code — OpenSSH key and signature encodings; publishers — 82 crates beneath it (the `ecdsa` default pulls the NIST curves); maintenance — active; ownership — RustCrypto organization.
+- **Features:** defaults (`ecdsa`, `rand_core`, `std`) plus `ed25519`.
+
+### `opaque-ke`
+
+- **Version · license:** 3.0.0 · `Apache-2.0 OR MIT`
+- **Why:** OPAQUE (§22.6 A-16) for the two §4.11 uses; `rtk-authority` feature `opaque` and `rtk-crypto`.
+- **Alternatives considered:** SRP (weaker, leaks verifier to precomputation); server-side password hashing (the server sees the password).
+- **Attack surface:** privileged position — runs a PAKE with unauthenticated clients and stores password files; unsafe/native — 2 `unsafe` sites; reachable code — message deserialization and VOPRF; publishers — 59 crates beneath it; maintenance — active, audited upstream; ownership — Meta (facebook/opaque-ke).
+- **Features:** defaults (`ristretto255-voprf`, `serde`).
+
+## Async runtime, HTTP, WebSocket, TLS
+
+### `tokio`
+
+- **Version · license:** 1.53.2 · `MIT`
+- **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
+- **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
+- **Attack surface:** privileged position — owns sockets, files, child processes and signals; unsafe/native — 1,035 `unsafe` sites (I/O drivers, schedulers, `mio`, `libc`); reachable code — the network and process I/O paths; publishers — 13 crates beneath it; maintenance — very active, security policy and fast releases; ownership — tokio-rs organization.
+- **Features:** `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process` (its defaults are empty).
+
+### `tokio-util`
+
+- **Version · license:** 0.7.19 · `MIT`
+- **Why:** `CancellationToken` and `TaskTracker` for structured task ownership (ED-19), codecs for framed IPC.
+- **Alternatives considered:** hand-rolled cancellation over `watch` channels (repeated in every service).
+- **Attack surface:** privileged position — framing codecs parse IPC bytes; unsafe/native — 29 `unsafe` sites; reachable code — codecs and synchronization helpers; publishers — 23 crates beneath it; maintenance — active; ownership — tokio-rs organization.
+- **Features:** `rt` (its defaults are empty).
+
+### `futures`
+
+- **Version · license:** 0.3.34 · `MIT OR Apache-2.0`
+- **Why:** stream and future combinators (`StreamExt`, `unfold`, `select_all`) used with tokio and axum bodies.
+- **Alternatives considered:** `futures-util` alone (a narrower import; worth switching to when narrowing defaults).
+- **Attack surface:** privileged position — none; unsafe/native — no `unsafe` sites in the facade, some in `futures-util` beneath; reachable code — combinators; publishers — 15 crates beneath it; maintenance — maintained by the Rust project; ownership — rust-lang.
+- **Features:** defaults (`std`, `async-await`, `executor`).
+
+### `bytes`
+
+- **Version · license:** 1.12.1 · `MIT`
+- **Why:** shared byte buffers across hyper, axum, tokio codecs and frames.
+- **Alternatives considered:** `Vec<u8>` everywhere (copies at every HTTP boundary).
+- **Attack surface:** privileged position — holds untrusted payloads; unsafe/native — 150 `unsafe` sites (reference-counted buffer internals); reachable code — buffer slicing; publishers — none beneath it; maintenance — active; ownership — tokio-rs organization.
+- **Features:** defaults (`std`).
+
+### `axum`
+
+- **Version · license:** 0.8.9 · `MIT`
+- **Why:** HTTP routing for the local API (over a Unix socket), the broker's HTTPS bindings, SSE, WebSocket upgrade, the gateway, and the test fakes.
+- **Alternatives considered:** bare `hyper` services (fine for the fakes' two routes, verbose for the API surface); `actix-web` (its own runtime); `warp` (filter types that are hard to keep readable).
+- **Attack surface:** privileged position — routes and extracts untrusted requests; unsafe/native — no `unsafe` sites in its own source; reachable code — routing, extractors (JSON, form, query), WebSocket upgrade; body limits must be set per route; publishers — 82 crates beneath it; maintenance — very active; ownership — tokio-rs organization.
+- **Features:** defaults (`form`, `http1`, `json`, `matched-path`, `original-uri`, `query`, `tokio`, `tower-log`, `tracing`) plus `ws`.
+
+### `hyper`
+
+- **Version · license:** 1.12.0 · `MIT`
+- **Why:** HTTP/1.1 (and HTTP/2 where enabled) for servers and the pinned-address outbound client in `rtk-net` (§22.6 A-07).
+- **Alternatives considered:** a first-party HTTP parser (rejected by P16).
+- **Attack surface:** privileged position — parses HTTP from the internet; unsafe/native — 63 `unsafe` sites; `httparse` beneath; reachable code — request/response parsing and body framing; publishers — 24 crates beneath it; maintenance — very active, with a security policy; ownership — hyperium (Sean McArthur).
+- **Features:** none in the entry (its defaults are empty); members add `server`, `client`, `http1` as needed.
+
+### `hyper-util`
+
+- **Version · license:** 0.1.21 · `MIT`
+- **Why:** the tokio I/O adapter (`TokioIo`) and tower glue (`TowerToHyperService`) to serve axum over a custom TLS accept loop (`rtk-testkit`, the broker).
+- **Alternatives considered:** copying the small adapters (they track hyper's traits closely).
+- **Attack surface:** privileged position — sits on the same untrusted connections as hyper; unsafe/native — 17 `unsafe` sites; reachable code — adapters, and the legacy client when enabled; publishers — 41 crates beneath it; maintenance — active; ownership — hyperium.
+- **Features:** none in the entry (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed.
+
+### `tower`
+
+- **Version · license:** 0.5.3 · `MIT`
+- **Why:** service and middleware traits under axum (timeouts, concurrency limits, layering).
+- **Alternatives considered:** none; it is axum's middleware model.
+- **Attack surface:** privileged position — wraps request handling; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — middleware chosen by callers; publishers — 30 crates beneath it; maintenance — active; ownership — tower-rs (tokio-rs).
+- **Features:** none in the entry (its defaults are empty).
+
+### `tokio-tungstenite`
+
+- **Version · license:** 0.30.0 · `MIT`
+- **Why:** WebSocket framing (§22.6 A-08, SP-15), the broker's primary binding and the endpoint client.
+- **Alternatives considered:** `fastwebsockets` (fewer users, more `unsafe`); axum's `ws` alone (server side only; endpoints also dial out).
+- **Attack surface:** privileged position — parses WebSocket frames from the network; unsafe/native — none in its own source; `tungstenite` beneath; message and frame size limits must be configured; reachable code — handshake and frame parsing; publishers — 69 crates beneath it; maintenance — active; ownership — Snapview.
+- **Features:** defaults (`connect`, `handshake`) plus `rustls-tls-native-roots`. The native-roots option suits public brokers; private deployments pin a CA through `rtk-net`'s rustls configuration instead.
+
+### `rustls`
+
+- **Version · license:** 0.23.45 · `Apache-2.0 OR ISC OR MIT`
+- **Why:** TLS 1.3 for every connection (§22.6 A-04, SP-2), with aws-lc-rs as the recorded provider.
+- **Alternatives considered:** OpenSSL bindings (large native surface, `unsafe` FFI); `ring` as provider (an alternative §22.3 allows; aws-lc-rs is the default for its FIPS lineage and post-quantum key exchange).
+- **Attack surface:** privileged position — terminates TLS from the internet and holds server keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`), but aws-lc (C and assembly) beneath (INV-1); reachable code — handshake and record layer, certificate validation via `rustls-webpki`; publishers — 26 crates beneath it; maintenance — very active, audited, with a security policy; ownership — rustls project (ISRG/Prossimo funded).
+- **Features:** `default-features = false`; `aws_lc_rs`, `std`, `logging`. Other dependents (`tokio-tungstenite`, `reqwest`, `lettre`) compile in `tls12`; Ratatoskr's configurations pin TLS 1.3 with `with_protocol_versions(&[&TLS13])` (as `rtk-testkit` does), which is what keeps TLS 1.2 off.
+
+### `tokio-rustls`
+
+- **Version · license:** 0.26.6 · `MIT OR Apache-2.0`
+- **Why:** async TLS streams over tokio for servers, clients and the test fakes.
+- **Alternatives considered:** `hyper-rustls` (HTTP-specific; the broker and IPC also need raw TLS streams).
+- **Attack surface:** privileged position — wraps untrusted TLS streams; unsafe/native — none in its own source; reachable code — thin adapter; publishers — 35 crates beneath it; maintenance — active; ownership — rustls project.
+- **Features:** `default-features = false`; `aws_lc_rs`.
+
+### `rcgen`
+
+- **Version · license:** 0.14.10 · `MIT OR Apache-2.0`
+- **Why:** X.509 generation for the test CA (`rtk-testkit`), the custodian egress proxy's local CA, and private-CA deployments.
+- **Alternatives considered:** OpenSSL CLI at test time (an external program and files); `x509-cert` builder (lower level).
+- **Attack surface:** privileged position — creates CA keys (in production, the custodian's local CA); unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); its default `ring` backend adds `ring` (C and assembly) to the tree beside aws-lc; reachable code — DER encoding of locally chosen parameters only; publishers — 59 crates beneath it; maintenance — active; ownership — rustls project.
+- **Features:** defaults (`crypto`, `pem`, `ring`). Narrowing to `default-features = false, features = ["aws_lc_rs", "pem"]` would drop `ring`.
+
+### `reqwest`
+
+- **Version · license:** 0.13.5 · `MIT OR Apache-2.0`
+- **Why:** declared for outbound HTTPS clients in `rtk-net` (webhook egress, shortener, bound-use HTTP adapters). `rtk-net` must configure it with redirects disabled and a resolver that returns only the pinned, policy-checked address (§17.3); if `rtk-net` builds directly on `hyper` instead, this entry is removed.
+- **Alternatives considered:** `hyper` client with a custom connector (more code, full control of the pinned address); `ureq` (blocking).
+- **Attack surface:** privileged position — talks to arbitrary external servers and carries injected credentials; unsafe/native — 5 `unsafe` sites, aws-lc beneath; reachable code — response parsing (no decompression features are enabled); `rtk-net` must also disable environment proxies (`no_proxy()`) so the pinned address is the one dialed; publishers — 127 crates beneath it; maintenance — very active; ownership — Sean McArthur.
+- **Features:** `default-features = false`; `rustls`, `json`, `stream`.
+
+### `lettre`
+
+- **Version · license:** 0.11.23 · `MIT`
+- **Why:** SMTP submission for the email bridge and notify notices (`rtk-bridges` feature `email`).
+- **Alternatives considered:** `mail-send` (smaller user base); a first-party SMTP client (a protocol, adopted under P16).
+- **Attack surface:** privileged position — connects to mail servers with credentials held by the custodian path; unsafe/native — none in its own source; aws-lc and `ring` beneath through its TLS features; reachable code — SMTP response parsing and MIME building; publishers — 87 crates beneath it; maintenance — active; ownership — lettre organization.
+- **Features:** `default-features = false`; `smtp-transport`, `tokio1`, `tokio1-rustls`, `builder`, `aws-lc-rs`, `rustls-native-certs`.
+
+### `ohttp`
+
+- **Version · license:** 0.8.0 · `MIT OR Apache-2.0`
+- **Why:** Oblivious HTTP (RFC 9458, §22.6 A-18) client, relay and gateway (`rtk-net` feature `ohttp`).
+- **Alternatives considered:** `ohttp-gateway`-style services (not a library); first-party OHTTP (a protocol, adopted under P16).
+- **Attack surface:** privileged position — decapsulates requests from anonymous clients at the gateway; unsafe/native — 63 `unsafe` sites and a build script; it brings its own `hpke` crate (a second HPKE beside `hpke-rs`, accepted because OHTTP's key configuration format is tied to it); reachable code — encapsulation parsing and HPKE open; publishers — 86 crates beneath it; maintenance — maintained by its author (Mozilla); ownership — Martin Thomson.
+- **Features:** `default-features = false`; `rust-hpke`, `server`, `client`.
+
+### `str0m`
+
+- **Version · license:** 0.24.1 · `MIT OR Apache-2.0`
+- **Why:** the sans-I/O WebRTC media stack for calls (§22.6 A-19, decision B4): ICE, DTLS-SRTP, RTP/RTCP, in `rtk-calls`.
+- **Alternatives considered:** `webrtc-rs` (async-coupled, larger); libwebrtc bindings (huge native surface).
+- **Attack surface:** privileged position — parses STUN, DTLS and RTP from the network; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`), aws-lc beneath for DTLS crypto; reachable code — every media-plane parser; publishers — 111 crates beneath it; maintenance — active; ownership — Martin Algesten.
+- **Features:** defaults (`aws-lc-rs`, `examples`); `examples` is only for its examples and should be dropped when `rtk-calls` narrows the entry.
+
+### `mdns-sd`
+
+- **Version · license:** 0.13.11 · `Apache-2.0 OR MIT`
+- **Why:** mDNS LAN discovery (`rtkd-core` feature).
+- **Alternatives considered:** `libmdns` (responder only); system Avahi/Bonjour over D-Bus or FFI (platform-specific, native).
+- **Attack surface:** privileged position — parses multicast DNS packets from anyone on the LAN; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — DNS message parsing; publishers — 12 crates beneath it; maintenance — active, single main maintainer; ownership — keepsimple1.
+- **Features:** defaults (`async`, `logging`).
+
+## Storage
+
+### `rusqlite`
+
+- **Version · license:** 0.40.2 · `MIT` (SQLite itself is public domain)
+- **Why:** SQLite (§22.6 A-09) for endpoint state, embedded brokers and the SQLite journal store (`rtk-store`), WAL with `synchronous=FULL`.
+- **Alternatives considered:** `sqlx` (async facade over a single-writer engine adds nothing; Ratatoskr runs a writer thread per shard); `libsql`/`limbo` (forks, younger).
+- **Attack surface:** privileged position — reads and writes all local state; files can be planted by a local attacker (bundles are parsed elsewhere); unsafe/native — 377 `unsafe` sites (FFI) and SQLite's C core compiled by `libsqlite3-sys` (INV-1, a build script with a C compiler); reachable code — SQL execution of first-party statements only; publishers — 15 crates beneath it; maintenance — active; ownership — rusqlite organization (SQLite by Hipp et al.).
+- **Features:** defaults (`cache`) plus `bundled` (a pinned SQLite instead of the system library).
+
+### `tokio-postgres`
+
+- **Version · license:** 0.7.18 · `MIT OR Apache-2.0`
+- **Why:** the PostgreSQL client (§22.6 A-09) for `rtk-store-pg` and `rtk-testkit`'s temporary clusters.
+- **Alternatives considered:** `sqlx` (compile-time query checking needs a database at build time; more layers); `diesel-async` (an ORM where the §19 fencing statements are hand-written SQL anyway).
+- **Attack surface:** privileged position — speaks to the database with the broker's credentials; server responses are trusted infrastructure, but a hostile server or MITM is possible without TLS; unsafe/native — none in its own source; reachable code — the PostgreSQL wire protocol; publishers — 70 crates beneath it; maintenance — maintained, slower cadence; ownership — Steven Fackler (rust-postgres).
+- **Features:** defaults (`runtime`).
+
+### `deadpool-postgres`
+
+- **Version · license:** 0.14.2 · `MIT OR Apache-2.0`
+- **Why:** the "maintained pool" of §22.6 A-09 for `rtk-store-pg`.
+- **Alternatives considered:** `bb8-postgres` (equivalent; deadpool's simpler recycling model was preferred); a first-party pool (a few dozen lines, but pool correctness under cancellation is subtle).
+- **Attack surface:** privileged position — holds connection credentials; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — pool bookkeeping; publishers — 77 crates beneath it (mostly `tokio-postgres`); maintenance — active; ownership — deadpool-rs (bikeshedder).
+- **Features:** defaults (`rt_tokio_1`).
+
+## WASM
+
+### `wasmi`
+
+- **Version · license:** 2.0.0 · `MIT/Apache-2.0`
+- **Why:** the default WASM runtime for extensions (§22.6 A-22, `rtk-wasm`), with fuel metering for the eight-axis meter.
+- **Alternatives considered:** Wasmtime (the feature-gated option: faster, JIT, much larger native-code surface); `wasm3` bindings (C interpreter).
+- **Attack surface:** privileged position — executes untrusted extension code inside the endpoint (high-risk extensions run in `rtkd ext-host`); unsafe/native — 290 `unsafe` sites and a build script; reachable code — module validation and the interpreter; publishers — 28 crates beneath it; maintenance — active, funded, audited releases; ownership — wasmi-labs (Robin Freyler).
+- **Features:** defaults (`stable`, `std`, `wat`, `validate`, `memory64`, `auto-dispatch`). `wat` adds a text-format parser (`wast`) that only matters if extensions may be supplied as text; narrowing should drop it.
+
+## Platform, CLI, formats, tests
+
+### `landlock`
+
+- **Version · license:** 0.4.7 · `MIT OR Apache-2.0`
+- **Why:** Landlock filesystem and network restrictions for the `rtkd sandbox` construction (X2 on Linux, §17.5).
+- **Alternatives considered:** raw syscalls through `nix`/`libc` (would need `unsafe` in first-party code).
+- **Attack surface:** privileged position — sets up confinement; a bug weakens the sandbox rather than exposing data directly; unsafe/native — 36 `unsafe` sites (syscalls); reachable code — ruleset construction from first-party policy; publishers — 9 crates beneath it; maintenance — maintained by the Landlock kernel author; ownership — landlock-lsm (Mickaël Salaün).
+- **Features:** none (its defaults are empty).
+
+### `seccompiler`
+
+- **Version · license:** 0.5.0 · `Apache-2.0 OR BSD-3-Clause`
+- **Why:** seccomp-BPF filters for the sandbox construction.
+- **Alternatives considered:** `libseccomp` bindings (native C library); hand-assembled BPF (error-prone).
+- **Attack surface:** privileged position — installs the syscall filter; unsafe/native — 4 `unsafe` sites; reachable code — filter compilation from first-party rules; publishers — 1 crate beneath it; maintenance — maintained by rust-vmm (Firecracker's filter compiler); ownership — rust-vmm.
+- **Features:** none (its defaults are empty).
+
+### `nix`
+
+- **Version · license:** 0.30.1 · `MIT`
+- **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), so first-party code stays `#![forbid(unsafe_code)]`.
+- **Alternatives considered:** `rustix` (no namespace and mount coverage comparable for this use); `libc` directly (would need `unsafe`).
+- **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 1,033 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
+- **Features:** `user`, `sched`, `socket`, `process`, `signal`, `fs`, `mount`, `hostname` (its defaults are empty).
+
+### `clap`
+
+- **Version · license:** 4.6.7 · `MIT OR Apache-2.0`
+- **Why:** argument parsing for `rtk`, `rtkd` and the other binaries, with derive and environment fallbacks.
+- **Alternatives considered:** `lexopt`/`pico-args` (smaller, but the CLI has many subcommands and needs generated help); `argh`.
+- **Attack surface:** privileged position — parses local command-line input (`rtk secret put` must refuse a value argument, PC-48); unsafe/native — none in its own source; `clap_derive` proc macro; reachable code — argument parsing; publishers — 16 crates beneath it; maintenance — very active; ownership — clap-rs organization.
+- **Features:** defaults (`std`, `color`, `help`, `usage`, `error-context`, `suggestions`) plus `derive`, `env`.
+
+### `toml`
+
+- **Version · license:** 0.9.12 · `MIT OR Apache-2.0`
+- **Why:** the TOML configuration of `rtkd` (`rtkd-core`) and reading manifests in `xtask`.
+- **Alternatives considered:** `toml_edit` (preserves formatting, not needed); JSON or YAML configuration (TOML is the Rust ecosystem's norm and has no implicit typing traps).
+- **Attack surface:** privileged position — parses operator-written configuration (never secrets, architecture §3.1 rule 10); unsafe/native — none (`#![forbid(unsafe_code)]`); reachable code — the parser; publishers — 10 crates beneath it; maintenance — active; ownership — toml-rs (Ed Page).
+- **Features:** defaults (`std`, `serde`, `parse`, `display`).
+
+### `data-encoding`
+
+- **Version · license:** 2.11.1 · `MIT`
+- **Why:** base64url, base32 and hex for links, locators, QR payloads and display strings, with strict canonical decoding.
+- **Alternatives considered:** `base64` (base64 only, and its strictness options are easier to get wrong); first-party encoders (few lines each, but non-canonical decodings are a known parser pitfall).
+- **Attack surface:** privileged position — decodes untrusted strings from links and fragments; unsafe/native — 6 `unsafe` sites; reachable code — decoders; publishers — none beneath it; maintenance — maintained, low churn; ownership — Julien Cretin (ia0).
+- **Features:** defaults (`std`).
+
+### `qrcode`
+
+- **Version · license:** 0.14.1 · `MIT OR Apache-2.0`
+- **Why:** rendering QR codes for bundle transfer (§5.1, up to 256 parts) and enrollment hand-offs in the CLI.
+- **Alternatives considered:** `fast_qr` (fine; `qrcode` has a smaller surface with defaults off).
+- **Attack surface:** privileged position — encodes locally chosen data only (QR decoding is not part of this crate); unsafe/native — none; reachable code — encoder; publishers — none beneath it with defaults off; maintenance — low churn; ownership — kennytm.
+- **Features:** none: `default-features = false` drops `image`, `svg` and `pic`.
+
+### `proptest`
+
+- **Version · license:** 1.11.0 · `MIT OR Apache-2.0`
+- **Why:** property tests for every parser of untrusted input (architecture §3.1 rule 8, ED-12); dev-dependency only.
+- **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (complements it for fuzzing; not a replacement for in-suite properties).
+- **Attack surface:** privileged position — none (tests only, never in a shipped binary); unsafe/native — 7 `unsafe` sites; `rusty-fork` for forked test cases; reachable code — test-time only; publishers — 27 crates beneath it; maintenance — active; ownership — proptest-rs organization.
+- **Features:** defaults (`std`, `fork`, `timeout`, `bit-set`).
+
+### `tempfile`
+
+- **Version · license:** 3.27.0 · `MIT OR Apache-2.0`
+- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`) and atomic write-then-rename of local files.
+- **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
+- **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
+- **Features:** defaults (`getrandom`).
