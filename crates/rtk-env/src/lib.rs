@@ -14,7 +14,7 @@
 //!   [`failpoints::set`]) configures `crash`, `error`, or `sleep(ms)` for that name.
 //! - [`TraceSink`] and [`TraceRecord`] (`machine`, `input_digest`, `input`, `decision`,
 //!   `at`), with [`MemorySink`] and [`JsonLinesSink`], and [`read_json_lines`] to load a
-//!   trace for replay.
+//!   trace for replay. Trace file failures are [`TraceError`].
 #![forbid(unsafe_code)]
 
 mod clock;
@@ -24,5 +24,5 @@ mod trace;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use failpoints::FailpointError;
 pub use trace::{
-    JsonLinesSink, MemorySink, TraceReadError, TraceRecord, TraceSink, parse_line, read_json_lines,
+    JsonLinesSink, MemorySink, TraceError, TraceRecord, TraceSink, parse_line, read_json_lines,
 };

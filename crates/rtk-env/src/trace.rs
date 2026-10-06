@@ -9,7 +9,7 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -95,8 +95,14 @@ impl TraceSink for MemorySink {
     }
 }
 
-/// Appends records to a JSON-lines file. Each record is written with one `write_all` and no
-/// buffering, so every record recorded before a crash is on disk whole.
+/// Appends records to a JSON-lines file.
+///
+/// Each record is one unbuffered `write_all`, so a record whose write returned before the
+/// process died is in the file whole. The file is not synced: an operating-system crash can
+/// lose records. A record cut off by process death or a failed write is left as an
+/// unterminated last line; the next [`open`](Self::open) ends that line first, so the
+/// cut-off record reads back as malformed and never merges with the next one. After a
+/// failed write the sink stops appending and [`check`](Self::check) reports the failure.
 #[derive(Debug)]
 pub struct JsonLinesSink {
     state: Mutex<FileState>,
@@ -109,9 +115,16 @@ struct FileState {
 }
 
 impl JsonLinesSink {
-    /// Opens `path` for appending, creating it if needed.
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+    /// Opens `path` for appending, creating it if needed, and ends a cut-off last line.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, TraceError> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        if ends_mid_line(&mut file)? {
+            file.write_all(b"\n")?;
+        }
         Ok(Self {
             state: Mutex::new(FileState {
                 file,
@@ -120,18 +133,29 @@ impl JsonLinesSink {
         })
     }
 
-    /// The first write error since opening, if any. Records after a failed write are still
-    /// attempted.
-    pub fn check(&self) -> io::Result<()> {
+    /// The write error that stopped the sink, if any. No record is written after it, since
+    /// the failed write may have left part of a record behind.
+    pub fn check(&self) -> Result<(), TraceError> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match &state.first_error {
-            Some((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+            Some((kind, message)) => Err(io::Error::new(*kind, message.clone()).into()),
             None => Ok(()),
         }
     }
+}
+
+/// Whether a non-empty file's last byte is not a newline.
+fn ends_mid_line(file: &mut File) -> io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 impl TraceSink for JsonLinesSink {
@@ -140,6 +164,9 @@ impl TraceSink for JsonLinesSink {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.first_error.is_some() {
+            return;
+        }
         let result = serde_json::to_vec(&rec)
             .map_err(io::Error::other)
             .and_then(|mut line| {
@@ -154,11 +181,11 @@ impl TraceSink for JsonLinesSink {
     }
 }
 
-/// A trace file that could not be read back.
+/// A trace file that could not be opened, written, or read back.
 #[derive(Debug, thiserror::Error)]
-pub enum TraceReadError {
-    /// The file could not be read.
-    #[error("reading trace file: {0}")]
+pub enum TraceError {
+    /// The file could not be opened, written, or read.
+    #[error("trace file: {0}")]
     Io(#[from] io::Error),
     /// A line is not a trace record.
     #[error("trace line {line} is not a valid record")]
@@ -174,30 +201,30 @@ pub enum TraceReadError {
     },
 }
 
-impl HasOutcome for TraceReadError {
+impl HasOutcome for TraceError {
     fn outcome(&self) -> Outcome {
         match self {
-            TraceReadError::Io(_) => Outcome::Failed,
-            TraceReadError::Malformed { .. } | TraceReadError::DigestMismatch { .. } => {
-                Outcome::Malformed
-            }
+            TraceError::Io(_) => Outcome::Failed,
+            TraceError::Malformed { .. } | TraceError::DigestMismatch { .. } => Outcome::Malformed,
         }
     }
 }
 
 /// Parses one JSON-lines record and verifies its digest. `line` is reported in errors.
-pub fn parse_line(text: &str, line: usize) -> Result<TraceRecord, TraceReadError> {
+pub fn parse_line(text: &str, line: usize) -> Result<TraceRecord, TraceError> {
     let rec: TraceRecord =
-        serde_json::from_str(text).map_err(|_| TraceReadError::Malformed { line })?;
+        serde_json::from_str(text).map_err(|_| TraceError::Malformed { line })?;
     if rec.digest_matches() {
         Ok(rec)
     } else {
-        Err(TraceReadError::DigestMismatch { line })
+        Err(TraceError::DigestMismatch { line })
     }
 }
 
-/// Reads every record from a JSON-lines trace file, skipping blank lines.
-pub fn read_json_lines(path: impl AsRef<Path>) -> Result<Vec<TraceRecord>, TraceReadError> {
+/// Reads every record from a JSON-lines trace file, skipping blank lines. The first line
+/// that is not a whole, intact record (such as one cut off by a crash) is reported with its
+/// line number.
+pub fn read_json_lines(path: impl AsRef<Path>) -> Result<Vec<TraceRecord>, TraceError> {
     let reader = BufReader::new(File::open(path)?);
     let mut records = Vec::new();
     for (index, line) in reader.lines().enumerate() {
