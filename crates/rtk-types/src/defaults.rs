@@ -9,7 +9,8 @@
 //!
 //! Each parameter has a typed default constant (for example [`KT_MAX_STALENESS`]) and a
 //! [`ParamSpec`] row reached through [`Param::spec`]. [`Param::check`] validates a configured
-//! value. Rows whose bound is not a single comparison have their own functions:
+//! value. Rows whose bound depends on more than the value itself are [`Bound::Rule`] rows:
+//! [`Param::check`] refuses every value for them, and their own functions decide:
 //! [`check_q_l`] and [`l_cap`] (§25 C2), [`check_v_quorum`], [`check_dedup_retention`].
 
 use crate::macros::string_enum;
@@ -188,12 +189,14 @@ pub struct ParamSpec {
 }
 
 impl ParamSpec {
-    /// Checks a configured value against this row.
+    /// Checks a configured value against this row. A rate over a zero-length window is
+    /// never a valid rate.
     pub fn check(&self, value: Value) -> Result<(), Outcome> {
         let violated = Outcome::BoundViolated {
             parameter: self.param,
         };
-        if value.unit() != self.unit {
+        let zero_window = matches!(value, Value::Rate { per, .. } if per == DurationMs::ZERO);
+        if value.unit() != self.unit || zero_window {
             return Err(violated);
         }
         let ok = match self.bound {
@@ -474,12 +477,14 @@ params! {
         depends: "Managed-quote convergence and the in-flight window for exports (§6.7, §8.5, §17.3)",
         source: "§3.9",
     },
-    /// Dedup retention for effects, webhooks, and ingest. The full bound also requires at
-    /// least the longest retry and redrive horizon plus clock skew: [`check_dedup_retention`].
+    /// Dedup retention for effects, webhooks, and ingest: checked by
+    /// [`check_dedup_retention`], since the bound depends on the retry and redrive horizon.
     DedupRetention => "dedup-retention" {
         kind: Security, unit: Duration,
         default: fixed(dur(DEDUP_RETENTION)),
-        bound: Bound::AtLeast(dur(DEDUP_RETENTION_FLOOR)),
+        bound: Bound::Rule(
+            "at least 7 days, and at least the longest declared retry and redrive horizon plus the maximum tolerated clock skew"
+        ),
         depends: "E2 exactly-once, webhook and ingest deduplication (§10.2, §17.3)",
         source: "§3.9",
     },
@@ -623,12 +628,14 @@ params! {
         depends: "Q_L against the operator; commit ordering and anchor integrity (§7.11)",
         source: "§3.9",
     },
-    /// `Q_L`: lineage lifetime cap on charged-channel bits. The per-lineage part of the
-    /// bound is [`check_q_l`].
+    /// `Q_L`: lineage lifetime cap on charged-channel bits, set per lineage: checked by
+    /// [`check_q_l`].
     QL => "Q_L" {
         kind: Security, unit: Bits,
         default: DefaultValue::Derived("L_l = max(0, min(48, H_l - M)); never rises"),
-        bound: Bound::AtMost(Value::Bits(Q_L_CAP_BITS)),
+        bound: Bound::Rule(
+            "at most L_l = max(0, min(48, H_l - M)) for the lineage (H_l the lowest H of any version ever registered to it), and never raised"
+        ),
         depends: "At most Q_L bits per live lineage through charged channels; per-lineage recovery <= 2^(Q_L - H_l) <= 2^-M (§7.11, §25 C2)",
         source: "§3.9, §25 C2",
     },
@@ -922,9 +929,8 @@ pub fn check_v_quorum(
     independent_n: u64,
     hardware_counter: bool,
 ) -> Result<(), Outcome> {
-    let quorum = independent_n >= 1
-        && independent_k <= independent_n
-        && independent_k.saturating_mul(2) > independent_n;
+    let quorum =
+        independent_n >= 1 && independent_k <= independent_n && independent_k > independent_n / 2;
     if hardware_counter || quorum {
         Ok(())
     } else {
@@ -941,8 +947,11 @@ pub fn check_dedup_retention(
     longest_retry_and_redrive_horizon: DurationMs,
     max_clock_skew: DurationMs,
 ) -> Result<(), Outcome> {
-    let needed = longest_retry_and_redrive_horizon.saturating_add(max_clock_skew);
-    if retention >= DEDUP_RETENTION_FLOOR && retention >= needed {
+    // A horizon plus skew beyond the largest duration is more than any retention covers.
+    let covered = longest_retry_and_redrive_horizon
+        .checked_add(max_clock_skew)
+        .is_some_and(|needed| retention >= needed);
+    if retention >= DEDUP_RETENTION_FLOOR && covered {
         Ok(())
     } else {
         Err(Outcome::BoundViolated {

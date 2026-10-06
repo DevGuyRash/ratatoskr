@@ -24,7 +24,8 @@ fn violated(param: Param) -> Result<(), Outcome> {
     Err(Outcome::BoundViolated { parameter: param })
 }
 
-/// (parameter, default, bound) exactly as the §3.9 table states them.
+/// (parameter, default, bound) exactly as the §3.9 table states them, for the rows whose
+/// bound is a single comparison. The rule rows are checked in their own tests.
 fn section_3_9() -> Vec<(Param, DefaultValue, Bound)> {
     use Bound::{AtLeast, AtMost};
     let v = DefaultValue::Value;
@@ -48,7 +49,6 @@ fn section_3_9() -> Vec<(Param, DefaultValue, Bound)> {
         (Param::RevocationFeedFreshness, v(mins(5)), AtMost(mins(15))),
         (Param::ConsentFreshness, v(hours(1)), AtMost(hours(24))),
         (Param::BurnSyncMaxStaleness, v(mins(15)), AtMost(hours(24))),
-        (Param::DedupRetention, v(days(30)), AtLeast(days(7))),
         (
             Param::ControllerObjectionWindow,
             v(hours(72)),
@@ -117,7 +117,6 @@ fn section_3_9() -> Vec<(Param, DefaultValue, Bound)> {
             v(Value::Count(20)),
             AtMost(Value::Count(100)),
         ),
-        (Param::QL, Param::QL.spec().default, AtMost(Value::Bits(48))),
         (
             Param::GateMintedAuthorityLifetime,
             v(hours(24)),
@@ -135,7 +134,14 @@ fn every_section_3_9_row_has_its_prd_default_and_bound() {
         assert_eq!(spec.bound, bound, "{param} bound");
         assert!(spec.source.contains("§3.9"), "{param} source");
     }
-    assert!(matches!(Param::VQuorum.spec().bound, Bound::Rule(_)));
+    for rule_row in [Param::VQuorum, Param::DedupRetention, Param::QL] {
+        assert!(
+            matches!(rule_row.spec().bound, Bound::Rule(_)),
+            "{rule_row} is checked by its own function"
+        );
+        assert!(rule_row.spec().source.contains("§3.9"));
+    }
+    assert_eq!(Param::DedupRetention.default_value(), Some(days(30)));
     assert!(matches!(Param::QL.spec().default, DefaultValue::Derived(_)));
 }
 
@@ -197,7 +203,9 @@ fn prd_named_parameters_keep_their_prd_identifiers() {
 #[test]
 fn every_fixed_default_satisfies_its_own_bound() {
     for spec in defaults::all() {
-        if let DefaultValue::Value(value) = spec.default {
+        if let (DefaultValue::Value(value), false) =
+            (spec.default, matches!(spec.bound, Bound::Rule(_)))
+        {
             assert_eq!(
                 spec.check(value),
                 Ok(()),
@@ -206,6 +214,29 @@ fn every_fixed_default_satisfies_its_own_bound() {
             );
         }
     }
+    let shipped_horizon = defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW);
+    assert_eq!(
+        check_dedup_retention(
+            defaults::DEDUP_RETENTION,
+            shipped_horizon,
+            DurationMs::from_mins(5)
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn rule_rows_refuse_every_value_without_their_context() {
+    // A context-free check cannot see the horizon or the lineage, so it never approves.
+    assert_eq!(
+        Param::DedupRetention.check(days(30)),
+        violated(Param::DedupRetention)
+    );
+    assert_eq!(Param::QL.check(Value::Bits(20)), violated(Param::QL));
+    assert_eq!(
+        Param::VQuorum.check(Value::Count(3)),
+        violated(Param::VQuorum)
+    );
 }
 
 #[test]
@@ -281,6 +312,20 @@ fn secret_use_rate_requires_a_rate_and_has_no_upper_bound() {
         per: DurationMs::from_secs(1),
     };
     assert_eq!(Param::SecretUseRate.check(any_rate), Ok(()));
+    let deny_all = Value::Rate {
+        count: 0,
+        per: DurationMs::from_secs(1),
+    };
+    assert_eq!(Param::SecretUseRate.check(deny_all), Ok(()));
+    let zero_window = Value::Rate {
+        count: 1,
+        per: DurationMs::ZERO,
+    };
+    assert_eq!(
+        Param::SecretUseRate.check(zero_window),
+        violated(Param::SecretUseRate),
+        "a rate over no time bounds nothing"
+    );
     assert_eq!(Param::SecretUseRate.default_value(), None);
     assert_eq!(Param::SecretUseRate.spec().bound, Bound::Required);
 }
@@ -414,11 +459,10 @@ fn v_quorum_needs_an_independent_majority_or_a_hardware_counter() {
     assert_eq!(check_v_quorum(1, 2, false), refused);
     assert_eq!(check_v_quorum(4, 3, false), refused);
     assert_eq!(check_v_quorum(0, 0, true), Ok(()));
-    assert_eq!(
-        Param::VQuorum.check(Value::Count(3)),
-        refused,
-        "the rule row is checked only by its own function"
-    );
+    // Majority at the largest counts: 2^63 of 2^64 - 1 is more than half; 2^63 - 1 is not.
+    assert_eq!(check_v_quorum(1 << 63, u64::MAX, false), Ok(()));
+    assert_eq!(check_v_quorum((1 << 63) - 1, u64::MAX, false), refused);
+    assert_eq!(check_v_quorum(u64::MAX, u64::MAX, false), Ok(()));
 }
 
 #[test]
@@ -436,5 +480,22 @@ fn dedup_retention_covers_the_horizon_and_skew_and_at_least_seven_days() {
     assert_eq!(
         check_dedup_retention(DurationMs::from_days(6), DurationMs::from_hours(1), skew),
         violated(Param::DedupRetention)
+    );
+    // The 7-day floor alone does not cover the shipped 24 h retry horizon + 7 d redrive.
+    let shipped_horizon = defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW);
+    assert_eq!(
+        check_dedup_retention(defaults::DEDUP_RETENTION_FLOOR, shipped_horizon, skew),
+        violated(Param::DedupRetention)
+    );
+    // A horizon plus skew past the largest duration is never covered.
+    let max = DurationMs::from_millis(u64::MAX);
+    let one = DurationMs::from_millis(1);
+    assert_eq!(
+        check_dedup_retention(max, max, one),
+        violated(Param::DedupRetention)
+    );
+    assert_eq!(
+        check_dedup_retention(max, DurationMs::from_millis(u64::MAX - 1), one),
+        Ok(())
     );
 }
