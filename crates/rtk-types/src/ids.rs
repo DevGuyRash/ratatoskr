@@ -7,7 +7,7 @@
 //! Textual form: `<prefix>:<base32>`, where base32 is RFC 4648 lowercase without padding
 //! (26 characters for 128 bits, 52 for 256 bits). A secret handle therefore reads
 //! `secret:<id>`, exactly as §7.11 shows it. Parsing accepts only that canonical form.
-//! Serde uses the textual form for human-readable formats and raw bytes otherwise.
+//! Serde uses the textual form in every format.
 
 use crate::error::ParseError;
 use serde::{Deserialize, Serialize};
@@ -88,65 +88,8 @@ macro_rules! byte_id {
             }
         }
 
-        impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                if serializer.is_human_readable() {
-                    serializer.collect_str(self)
-                } else {
-                    serializer.serialize_bytes(&self.0)
-                }
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                if deserializer.is_human_readable() {
-                    crate::macros::deserialize_from_str(deserializer, stringify!($name))
-                } else {
-                    deserialize_bytes::<D, $len>(deserializer, stringify!($name)).map(Self)
-                }
-            }
-        }
+        crate::macros::serde_via_str!($name);
     };
-}
-
-fn deserialize_bytes<'de, D, const N: usize>(
-    deserializer: D,
-    what: &'static str,
-) -> Result<[u8; N], D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct BytesVisitor<const N: usize> {
-        what: &'static str,
-    }
-
-    impl<'de, const N: usize> serde::de::Visitor<'de> for BytesVisitor<N> {
-        type Value = [u8; N];
-
-        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "{} bytes of {}", N, self.what)
-        }
-
-        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<[u8; N], E> {
-            v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<[u8; N], A::Error> {
-            let mut out = [0u8; N];
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
-            }
-            if seq.next_element::<u8>()?.is_some() {
-                return Err(serde::de::Error::invalid_length(N + 1, &self));
-            }
-            Ok(out)
-        }
-    }
-
-    deserializer.deserialize_bytes(BytesVisitor::<N> { what })
 }
 
 byte_id!(
