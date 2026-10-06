@@ -139,8 +139,12 @@ fn parse_entry(entry: &str) -> Result<(String, Action), &'static str> {
 }
 
 fn load_env() {
-    let Ok(spec) = std::env::var(ENV_VAR) else {
-        return;
+    let spec = match std::env::var(ENV_VAR) {
+        Ok(spec) => spec,
+        Err(std::env::VarError::NotPresent) => return,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            abort_malformed(format_args!("malformed {ENV_VAR}: not valid UTF-8"))
+        }
     };
     match parse(&spec) {
         Ok(entries) => {
@@ -148,13 +152,16 @@ fn load_env() {
                 insert(name, action);
             }
         }
-        Err(err) => {
-            let mut stderr = std::io::stderr().lock();
-            let _ = writeln!(stderr, "rtk failpoints: {err}");
-            let _ = stderr.flush();
-            std::process::abort();
-        }
+        Err(err) => abort_malformed(format_args!("{err}")),
     }
+}
+
+/// A fault-injection run with an unusable configuration must not pass as a clean run.
+fn abort_malformed(message: std::fmt::Arguments<'_>) -> ! {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "rtk failpoints: {message}");
+    let _ = stderr.flush();
+    std::process::abort()
 }
 
 fn insert(name: String, action: Action) {

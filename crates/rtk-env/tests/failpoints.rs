@@ -50,7 +50,11 @@ fn child_process_entry() {
 
 /// Runs this test binary's `child_process_entry` in a child. On Unix the child runs with a
 /// zero core-file limit, so deliberate crashes leave no core dumps behind.
-fn run_child(mode: &str, failpoints_spec: &str, extra: &[(&str, &str)]) -> Output {
+fn run_child(
+    mode: &str,
+    failpoints_spec: impl AsRef<std::ffi::OsStr>,
+    extra: &[(&str, &str)],
+) -> Output {
     let exe = std::env::current_exe().unwrap();
     let mut command = if cfg!(unix) {
         let mut sh = Command::new("sh");
@@ -133,7 +137,7 @@ fn the_environment_configures_failpoints() {
 }
 
 #[test]
-fn a_crash_failpoint_aborts_after_earlier_trace_records_are_on_disk() {
+fn a_crash_failpoint_aborts_after_earlier_trace_records_are_in_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let trace = dir.path().join("trace.jsonl");
     let output = run_child(
@@ -163,6 +167,18 @@ fn a_malformed_environment_aborts_with_a_message() {
     assert_aborted(&output);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("malformed RTK_FAILPOINTS"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_environment_aborts_without_echoing_it() {
+    use std::os::unix::ffi::OsStringExt;
+    let spec = std::ffi::OsString::from_vec(b"child.crash=crash,\xffsecret".to_vec());
+    let output = run_child("malformed", spec, &[]);
+    assert_aborted(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("malformed RTK_FAILPOINTS"), "{stderr}");
+    assert!(!stderr.contains("secret"), "{stderr}");
 }
 
 #[test]
