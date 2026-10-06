@@ -1,0 +1,102 @@
+# calls-media: str0m forwarder + SFrame keyed from the MLS exporter
+
+Scope: `rtk-calls` (spec 04 §2.10/§3.17/§4.7, spec 19 B4-1..B4-10). Everything marked **verified** was compiled and run in the probe at `scratchpad/probes/calls-media` (rustc 1.98.1): three str0m endpoints and one ICE-lite str0m forwarder over loopback UDP in one process, SFrame base keys from a real openmls 0.9 group, a mid-call commit (epoch 1 to 2), and an end-to-end replay test. Run it with `cargo run` in that directory; it asserts every claim below and prints `OK`.
+
+## 1. Crates, versions, features, licenses
+
+| Crate | Version | Cargo line | License |
+|---|---|---|---|
+| `str0m` | 0.24.1 (pulls `str0m-proto` 0.7, `str0m-aws-lc-rs` 0.6, `dimpl` 0.7.5, `is` 0.11, `sctp-proto` 0.10) | `str0m = { version = "0.24", default-features = false, features = ["aws-lc-rs"] }` | MIT OR Apache-2.0 (all of them) |
+| `sframe` | 2.0.0 (released 2026-09-13; maintained fork of goto-opensource/secure-frame-rs) | `sframe = { version = "2", default-features = false, features = ["rust-crypto"] }` | MIT/Apache-2.0 |
+| `openmls` | 0.9.0 (already in the workspace) | unchanged | MIT |
+
+- **Verified:** `cargo deny check licenses bans` with the repo's `deny.toml` passes on the probe tree. Bans give only duplicate warnings: `openmls_rust_crypto` 0.6 pulls the older RustCrypto line (hkdf 0.12, aes-gcm 0.10), while `sframe` uses hkdf 0.13, sha2 0.11 and aes-gcm 0.11, which match the workspace.
+- The current root entry `str0m = "0.24"` keeps default features, which violates §3.1 rule 9. Change it to the line in the table. The `examples` default feature only touches a dev-dependency (rouille), so nothing is lost. Choose `aws-lc-rs` because rustls already brings aws-lc-rs into the tree. With that feature enabled, `Rtc::builder().build(now)` needs no provider call: it falls back to `from_feature_flags()`. This is **verified**.
+- `sframe`'s backends are mutually exclusive (enabling two fails to compile), and the default backend is `ring`, so disable defaults. The `key::EncryptionKey` and `key::DecryptionKey` aliases exist only while a backend feature is enabled. **Verified:** the crate's own suite (174 unit tests, including the RFC 9605 Appendix C vectors, which I spot-checked against the RFC text) passes with `--no-default-features --features rust-crypto`.
+- Both crates are MSRV-compatible: sframe needs 1.85 and openmls needs 1.91.
+
+## 2. Forwarder pattern (simplest correct)
+
+These points are all **verified**:
+
+- **Shape:** the forwarder creates one `Rtc` per participant (a "leg") with `set_ice_lite(true)`. All legs share one UDP socket and are demultiplexed with `leg.rtc.accepts(&input)`. Endpoints are full-ICE offerers that dial out. The forwarder never needs endpoint addresses, because it learns them from incoming STUN. Each endpoint `Rtc` has exactly one remote, the forwarder, so peer-to-peer connections (B4-2) are impossible by construction.
+- **Signaling:** the endpoint sends `offer.to_sdp_string()`, the forwarder answers with `leg.sdp_api().accept_offer(SdpOffer::from_sdp_string(..)?)`, and the endpoint calls `accept_answer(pending, answer)`. str0m verifies the DTLS fingerprint against the SDP by default (`fingerprint_verification` is true), so the offer/answer must travel over an authenticated channel: an HTTPS POST via `rtk-net` that also carries the `call:join` token and roster check.
+- **No renegotiation for N parties:** each endpoint offers one `SendOnly` audio m-line plus `cap - 1` `RecvOnly` m-lines, where `cap` is the hidden-mode participant cap. On the forwarder these arrive as `Event::MediaAdded` with the direction seen from the forwarder: `RecvOnly` is that participant's uplink and `SendOnly` lines are the downlink slots. The forwarder pins each sender to a fixed slot. Receivers identify the sender from the **authenticated SFrame KID**, never from the slot (RFC 9605 §6.1.1). The probe verified this with 3 parties.
+- **Frame-level forwarding is enough for Opus.** str0m's Opus depacketizer and packetizer are pass-through, so the SFrame ciphertext is delivered byte-for-byte. RTP mode is not needed:
+
+```rust
+// on leg `from`: Event::MediaData(data)
+let w = legs[to].rtc.writer(slot_mid).unwrap();          // Option
+let pt = w.match_params(data.params).unwrap();           // Option<Pt>
+w.write(pt, data.network_time, data.time, data.data.clone())?;
+// then drain legs[to] (single-mutation invariant)
+```
+
+- **Run-loop rule:** after *every* mutation (`handle_input`, `Writer::write`, SDP apply, `add_local_candidate`), drain `poll_output()` until it returns `Output::Timeout` before making the next mutation on that `Rtc`. `Output::Transmit` goes out with `sock.send_to(&t.contents, t.destination)`.
+- `Writer::write` drops media written before `Event::Connected`, so start the frame clock at that event.
+- str0m never calls `Instant::now()`, so time is always an input. The probe polls non-blocking sockets every 1 ms. Production code should block until the earliest `Output::Timeout` across legs, as in the README run loop. For the B4-7 harness, drive the `Rtc`s with virtual `Instant`s and an in-memory network, as str0m's own `tests/common.rs::progress()` does.
+- The str0m README recommends `catch_unwind` around each `Rtc` in an SFU, so a str0m bug panics only that leg. Doing so costs one line (§3.1 rule 8).
+
+## 3. SFrame on the endpoint (media process)
+
+These calls are **verified**:
+
+```rust
+use sframe::{CipherSuite, frame::{MediaFrame, EncryptedFrame, MonotonicCounter},
+             frame::validation::{ReplayAttackProtectionStore, Tolerance},
+             key::{EncryptionKey, DecryptionKey}, mls::{MlsKeyId, MlsKeyIdBitRange}};
+const SUITE: CipherSuite = CipherSuite::AesGcm128Sha256;
+let bits = MlsKeyIdBitRange::new(4, 16);                 // E=4 epoch bits, S=16 leaf bits
+// send
+let kid = MlsKeyId::try_new(0u64, epoch, own_leaf, bits)?;
+let enc = EncryptionKey::derive_from(SUITE, kid, &base_key)?;
+let ct = MediaFrame::try_new(&mut counter, opus_frame)?.encrypt(&enc)?; // counter: MonotonicCounter::default()
+writer.write(pt, now, MediaTime::new(n * 960, Frequency::FORTY_EIGHT_KHZ), ct.as_ref().to_vec())?;
+// receive (dec: HashMap<KeyId, DecryptionKey>, one per other member leaf for the epoch)
+let ef = EncryptedFrame::try_from(&data.data[..])?;
+let sender = MlsKeyId::from_key_id(ef.header().key_id(), bits).member_index();
+let pt = ef.validated_decrypt(&dec, &mut replay)?;     // replay: ReplayAttackProtectionStore::new(Tolerance::new(64))
+```
+
+- **Verified:** a replay injected by the forwarder is rejected end to end with `SframeError::FrameValidationFailed(_)`. SRTP replay protection is per hop and does not cover a malicious forwarder, so use `validated_decrypt`, not plain `decrypt`.
+- **Verified:** the forwarder can parse the SFrame header but cannot decrypt. A guessed key with the right KID fails, and silent (all-zero) plaintext never appears in forwarded bytes.
+- Keep one `MonotonicCounter` per sender for the whole call and never reset it on re-key. This is the simplest way to keep nonces unique.
+- Key `Debug` output redacts the secret (`secret: Secret { .. }`, **verified**), and the secret type is `ZeroizeOnDrop` (source).
+
+## 4. MLS exporter to SFrame key per epoch (RFC 9605 §5.2)
+
+The **verified** flow is: `rtkd` runs, after merging each commit:
+
+```rust
+let base_key = group.export_secret(provider.crypto(), "SFrame 1.0 Base Key", b"", SUITE.key_len())?; // 16 bytes
+```
+
+`rtkd` then sends `{epoch: group.epoch().as_u64(), own_leaf: group.own_leaf_index().u32(), member_leaves: group.members().map(|m| m.index.u32()), base_key}` to the media process over IPC. Wrap `base_key` in `Zeroizing`, because openmls returns a plain `Vec<u8>`. The media process derives its own key with `derive_from(SUITE, MlsKeyId(0, epoch, own_leaf), base_key)` and one decryption key per other leaf. It holds no MLS state (B4-4/B4-10). `sframe`'s `derive_from_mls` with the `MlsExporter` trait does the same export, but it needs the group in-process, so don't use it in the media process.
+
+- **Verified:** all three members export an identical base key per epoch, a commit changes it, and every endpoint keeps decrypting across the switch.
+- KID layout is `context << (S+E) | leaf << E | epoch mod 2^E`. Use the MLS **leaf index** as the RFC's "index", because it stays constant while the device is a member. Fix S from the maximum tree width, not the member count, because leaf indices can exceed the group size when the tree has blanks. Make E and S constants of the call capability (§4.1).
+- On install, remove the keys of the old epoch with the same low E bits (an RFC MUST). Keep the immediately previous epoch only for a short grace period, and prune `ReplayAttackProtectionStore` with `.retain(..)`. The probe switched all endpoints at once. In reality the commit arrives at slightly different times, so frames whose KID is still unknown are dropped. That causes a brief audio glitch, which is acceptable.
+
+## 5. Hidden speaking mode (B4-5..B4-8): what was measured
+
+- Configuration: `Rtc::builder().clear_codecs().enable_opus(true, false)` (no RED, no CN), and an extension map built from `ExtensionMap::empty()` plus `set(4, Extension::RtpMid)`. Use the same config on both sides. The standard map includes `AudioLevel`, which varies with voice. BWE stays off, which is the default. Never call `.audio_level(..)` or `.start_of_talkspurt(true)` on the `Writer`. The Opus packetizer then never sets the marker bit (source and **verified**: marker=0 on all uplink packets, and no audio-level extension at the forwarder).
+- **Verified (sizes):** with 80-byte frames (20 ms Opus at 32 kbit/s CBR), endpoint A's 600 uplink SRTP datagram sizes at the forwarder were **identical** between a run where A "speaks" and one where A is silent. SRTCP sizes were identical too.
+- Uplink size still changes, but only at points set by the call clock, the key, or network feedback, never by voice:
+  - +1 byte when the SFrame CTR reaches 8, 256 and 65,536 frames.
+  - −4 bytes once an RTCP receiver report arrives, because str0m then stops sending the MID extension.
+  - +1 byte or more when the KID is ≥ 8, which depends on the leaf index and the epoch.
+
+  So **different senders have different sizes** (leaf 0 sent 133→134→130→131 bytes, leaves 1 and 2 sent one byte more). The B4-7 evidence must compare speaking against silent **for the same sender identity, epoch and network conditions**. A comparison across senders would fail.
+- Per-stream wire cost: SRTP datagrams of about 131 bytes plus 28 bytes of IPv4/UDP headers, giving about 64 kbit/s per stream. Each participant downloads N−1 streams, so `cap = floor(measured_downlink / 64 kbit/s) + 1`. SFrame overhead is 18 bytes on an 80-byte frame (16-byte tag plus header).
+- Muted endpoints must keep sending same-size frames. The media process should check `encoded.len() == FRAME_BYTES` for every frame and leave the call on a mismatch (fail closed). That is simpler and stronger than trusting the encoder.
+
+## 6. What the crates cannot do, and the honest fallback
+
+- **Opus encoding:** str0m has no codec; the probe used synthetic constant-size frames. A real build needs an encoder in the media process, configured for hard CBR with DTX off. The `opus` 0.4.0 crate (MIT/Apache bindings to the C libopus, BSD-3) exists on crates.io but was **not probed**. Until an encoder is vetted, the size check above is the guard.
+- **Video:** str0m 0.24 has no SFrame-aware packetization (the source has no SFrame references), and its VP8/H264 packetizers are codec-aware. Encrypted video would need RTP mode plus an SFrame RTP payload format (draft-ietf-avtcore-rtp-sframe) that you would write yourself. This was not probed. Fallback: audio only; video stays refused in hidden-mode calls (B4-9), which the PRD already allows.
+- **Participant cap from "measured bandwidth":** neither crate provides it. Use the arithmetic in §5 with a measured or tested downlink figure, then refuse joins above the cap (never switch modes).
+- **Join conformance (B4-6):** str0m has no join policy. The forwarder's signaling handler checks the token and roster, and should refuse offers containing `ssrc-audio-level` or `usedtx=1`. The forwarder's own config already omits `AudioLevel`, so that extension cannot be negotiated.
+
+## 7. Metadata the forwarder learns (state it in the label and the operator statement)
+
+The plaintext SFrame header reveals the sender's MLS **leaf index**, the epoch LSBs, and the frame counter (RFC 9605 §7.1). SFrame has **no per-sender authentication** (RFC 9605 §7.2): any call member holds the epoch base key and can forge another member's KID. Media confidentiality from the forwarder holds, which matches the PRD's claim. Media authenticity between members is not provided and must not be claimed.
