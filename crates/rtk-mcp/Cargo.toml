@@ -1,0 +1,18 @@
+[package]
+name = "rtk-mcp"
+description = "Surfaces: MCP server over the typed operations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rtk-mcp"
+path = "src/bin/rtk-mcp.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "rtk-broker"
+description = "Services: broker and sequencer server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rtk-broker"
+path = "src/bin/rtk-broker.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

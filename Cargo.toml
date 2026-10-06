@@ -1,0 +1,136 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/DevGuyRash/ratatoskr"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[workspace.dependencies]
+# Internal crates (tier order: docs/ARCHITECTURE.md §2).
+rtk-types = { path = "crates/rtk-types" }
+rtk-codec = { path = "crates/rtk-codec" }
+rtk-env = { path = "crates/rtk-env" }
+rtk-crypto = { path = "crates/rtk-crypto" }
+rtk-proto = { path = "crates/rtk-proto" }
+rtk-identity = { path = "crates/rtk-identity" }
+rtk-policy = { path = "crates/rtk-policy" }
+rtk-secrets = { path = "crates/rtk-secrets" }
+rtk-retention = { path = "crates/rtk-retention" }
+rtk-wake = { path = "crates/rtk-wake" }
+rtk-delivery = { path = "crates/rtk-delivery" }
+rtk-labels = { path = "crates/rtk-labels" }
+rtk-explain = { path = "crates/rtk-explain" }
+rtk-net = { path = "crates/rtk-net" }
+rtk-ipc = { path = "crates/rtk-ipc" }
+rtk-api = { path = "crates/rtk-api" }
+rtk-mls = { path = "crates/rtk-mls" }
+rtk-store = { path = "crates/rtk-store" }
+rtk-store-pg = { path = "crates/rtk-store-pg" }
+rtk-kt = { path = "crates/rtk-kt" }
+rtk-webhooks = { path = "crates/rtk-webhooks" }
+rtk-links = { path = "crates/rtk-links" }
+rtk-broker = { path = "crates/rtk-broker" }
+rtk-authority = { path = "crates/rtk-authority" }
+rtk-custodian = { path = "crates/rtk-custodian" }
+rtk-sdk = { path = "crates/rtk-sdk" }
+rtk-wasm = { path = "crates/rtk-wasm" }
+rtk-bridges = { path = "crates/rtk-bridges" }
+rtk-adapters = { path = "crates/rtk-adapters" }
+rtk-calls = { path = "crates/rtk-calls" }
+rtkd-core = { path = "crates/rtkd-core" }
+rtk-mcp = { path = "crates/rtk-mcp" }
+rtk-gateway = { path = "crates/rtk-gateway" }
+rtk-ffi = { path = "crates/rtk-ffi" }
+rtk-harness = { path = "crates/rtk-harness" }
+rtk-testkit = { path = "crates/rtk-testkit" }
+rtk-e2e = { path = "crates/rtk-e2e" }
+
+# External crates. Versions verified to build together and to pass `cargo deny check licenses`.
+# Every entry is justified in docs/DEPENDENCIES.md.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+# MLS and the crypto stack it fixes (align direct primitives with openmls_rust_crypto 0.6).
+openmls = "0.9"
+openmls_rust_crypto = "0.6"
+openmls_basic_credential = "0.6"
+openmls_traits = "0.6"
+hpke-rs = "0.7"
+hpke-rs-crypto = "0.7"
+hpke-rs-rust-crypto = "0.7"
+ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = { version = "0.10", features = ["stream"] }
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = "0.11"
+argon2 = { version = "0.5", features = ["zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rand_chacha = "0.3"
+biscuit-auth = "6"
+age = "0.11"
+pgp = { version = "0.21", default-features = false }
+ssh-key = { version = "0.6", features = ["ed25519"] }
+opaque-ke = "3"
+# Async, HTTP, WebSocket, TLS.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+bytes = "1"
+axum = { version = "0.8", features = ["ws"] }
+hyper = "1"
+hyper-util = "0.1"
+tower = "0.5"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+rcgen = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "builder", "aws-lc-rs", "rustls-native-certs"] }
+ohttp = { version = "0.8", default-features = false, features = ["rust-hpke", "server", "client"] }
+str0m = "0.24"
+mdns-sd = "0.13"
+# Storage.
+rusqlite = { version = "0.40", features = ["bundled"] }
+tokio-postgres = "0.7"
+deadpool-postgres = "0.14"
+# WASM.
+wasmi = "2"
+# Platform (Linux confinement), CLI, formats, tests.
+landlock = "0.4"
+seccompiler = "0.5"
+nix = { version = "0.30", features = ["user", "sched", "socket", "process", "signal", "fs", "mount", "hostname"] }
+clap = { version = "4", features = ["derive", "env"] }
+toml = "0.9"
+data-encoding = "2"
+qrcode = { version = "0.14", default-features = false }
+proptest = "1"
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 16

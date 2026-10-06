@@ -1,0 +1,22 @@
+[package]
+name = "rtk-calls"
+description = "Services: calls, SFrame keying, media process and forwarder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rtk-calls-media"
+path = "src/bin/rtk-calls-media.rs"
+
+[[bin]]
+name = "rtk-forwarder"
+path = "src/bin/rtk-forwarder.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

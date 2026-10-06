@@ -1,0 +1,18 @@
+[package]
+name = "rtk-gateway"
+description = "Surfaces: reference gateway for URL-only agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rtk-gateway"
+path = "src/bin/rtk-gateway.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
