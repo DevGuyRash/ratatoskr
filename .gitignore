@@ -3,3 +3,4 @@
 *.profraw
 /.rtk-test-*
 /scratch
+/.claude/worktrees/
