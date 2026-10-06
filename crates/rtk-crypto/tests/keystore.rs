@@ -1,0 +1,265 @@
+//! Key stores and the §4.4 key file (T-WS-3; ID-4.4 workspace cloning).
+
+use std::fs;
+use std::path::Path;
+
+use rtk_crypto::{
+    Argon2Params, FileKeyStore, KeyClass, KeyStore, KeyStoreError, MachineId, MachineKey,
+    MemoryKeyStore, Passphrase, SeededRng, SigningKey, Unlock, X25519Secret,
+};
+use serde::{Deserialize, Serialize};
+
+/// The cheapest parameters the §3.9 bound allows, to keep tests quick.
+const AT_BOUND: Argon2Params = Argon2Params {
+    memory_kib: 64 * 1024,
+    passes: 3,
+    parallelism: 1,
+};
+
+/// The documented shape of `<file>.params`.
+#[derive(Debug, Serialize, Deserialize)]
+struct RecordedParams {
+    argon2id: Argon2Params,
+    salt: [u8; 16],
+}
+
+fn machine(name: &str) -> MachineId {
+    MachineId::from_bytes(name.as_bytes().to_vec())
+}
+
+fn params_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".params");
+    name.into()
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn a_passphrase_key_file_keeps_keys_and_counter_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("a long and private passphrase for tests".into());
+    let here = machine("machine-a");
+    let mut rng = SeededRng::from_u64(70);
+    let device = SigningKey::generate(&mut rng, KeyClass::Device);
+    let custodian = X25519Secret::generate(&mut rng);
+
+    {
+        let store =
+            FileKeyStore::create(&path, Unlock::Passphrase(&passphrase), AT_BOUND, &here).unwrap();
+        assert_eq!(store.state_counter(), 0);
+        store.put_signing_key("device", &device).unwrap();
+        store.put_agreement_key("custodian", &custodian).unwrap();
+        assert_eq!(store.advance_state_counter().unwrap(), 1);
+        assert_eq!(store.advance_state_counter().unwrap(), 2);
+    }
+
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&params_path(&path)), 0o600);
+    }
+    // The parameters are recorded beside the file, within the bound.
+    let recorded: RecordedParams =
+        rtk_codec::from_slice(&fs::read(params_path(&path)).unwrap()).unwrap();
+    assert_eq!(recorded.argon2id, AT_BOUND);
+    // The key file itself never contains the seed in the clear.
+    let raw = fs::read(&path).unwrap();
+    let seed_public = device.verifying_key().to_bytes();
+    assert!(!raw.windows(32).any(|window| window == seed_public));
+
+    let reopened = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).unwrap();
+    assert_eq!(reopened.state_counter(), 2);
+    assert_eq!(reopened.params(), AT_BOUND);
+    let loaded = reopened.signing_key("device").unwrap().unwrap();
+    assert_eq!(loaded.verifying_key(), device.verifying_key());
+    assert_eq!(loaded.class(), KeyClass::Device);
+    let loaded_custodian = reopened.agreement_key("custodian").unwrap().unwrap();
+    assert_eq!(loaded_custodian.public_key(), custodian.public_key());
+    assert!(reopened.signing_key("missing").unwrap().is_none());
+    assert!(matches!(
+        reopened.signing_key("custodian"),
+        Err(KeyStoreError::WrongKeyKind(_))
+    ));
+
+    assert!(reopened.remove("custodian").unwrap());
+    assert!(!reopened.remove("custodian").unwrap());
+    drop(reopened);
+    let again = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).unwrap();
+    assert!(again.agreement_key("custodian").unwrap().is_none());
+}
+
+#[test]
+fn a_copied_key_file_refuses_to_run_on_another_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let machine_key = MachineKey::load_or_create(&dir.path().join("machine.key")).unwrap();
+    FileKeyStore::create(
+        &path,
+        Unlock::MachineKey(&machine_key),
+        AT_BOUND,
+        &machine("a"),
+    )
+    .unwrap();
+
+    // Copy the workspace, and even the machine key, to another machine.
+    assert!(matches!(
+        FileKeyStore::open(&path, Unlock::MachineKey(&machine_key), &machine("b")),
+        Err(KeyStoreError::MachineBindingMismatch)
+    ));
+    assert!(FileKeyStore::open(&path, Unlock::MachineKey(&machine_key), &machine("a")).is_ok());
+}
+
+#[test]
+fn the_machine_key_is_private_and_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("machine.key");
+    let first = MachineKey::load_or_create(&key_path).unwrap();
+    #[cfg(unix)]
+    assert_eq!(mode(&key_path), 0o600);
+    let path = dir.path().join("identity.key");
+    FileKeyStore::create(&path, Unlock::MachineKey(&first), AT_BOUND, &machine("a")).unwrap();
+    let second = MachineKey::load_or_create(&key_path).unwrap();
+    assert!(FileKeyStore::open(&path, Unlock::MachineKey(&second), &machine("a")).is_ok());
+
+    // A different machine key cannot unlock.
+    let other = MachineKey::load_or_create(&dir.path().join("other.key")).unwrap();
+    assert!(matches!(
+        FileKeyStore::open(&path, Unlock::MachineKey(&other), &machine("a")),
+        Err(KeyStoreError::UnlockFailed)
+    ));
+}
+
+#[test]
+fn wrong_secrets_tampering_and_open_permissions_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("the right passphrase, long enough".into());
+    let here = machine("a");
+    let store =
+        FileKeyStore::create(&path, Unlock::Passphrase(&passphrase), AT_BOUND, &here).unwrap();
+    store.advance_state_counter().unwrap();
+    drop(store);
+
+    let wrong = Passphrase::new("the wrong passphrase, long enough".into());
+    assert!(matches!(
+        FileKeyStore::open(&path, Unlock::Passphrase(&wrong), &here),
+        Err(KeyStoreError::UnlockFailed)
+    ));
+    assert!(matches!(
+        FileKeyStore::create(&path, Unlock::Passphrase(&passphrase), AT_BOUND, &here),
+        Err(KeyStoreError::AlreadyExists)
+    ));
+
+    // Any edit to the authenticated file fails to unlock or parse.
+    let original = fs::read(&path).unwrap();
+    for index in [0, original.len() / 2, original.len() - 1] {
+        let mut edited = original.clone();
+        edited[index] ^= 0x01;
+        fs::write(&path, &edited).unwrap();
+        assert!(matches!(
+            FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here),
+            Err(KeyStoreError::UnlockFailed
+                | KeyStoreError::Malformed
+                | KeyStoreError::UnsupportedFormat(_)
+                | KeyStoreError::MachineBindingMismatch)
+        ));
+    }
+    fs::write(&path, &original).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here),
+            Err(KeyStoreError::InsecurePermissions { mode: 0o644 })
+        ));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).is_ok());
+}
+
+#[test]
+fn recorded_parameters_outside_the_bound_are_refused_before_stretching() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("passphrase for the bound test".into());
+    let weak = Argon2Params {
+        memory_kib: 32 * 1024,
+        ..AT_BOUND
+    };
+    assert!(matches!(
+        FileKeyStore::create(&path, Unlock::Passphrase(&passphrase), weak, &machine("a")),
+        Err(KeyStoreError::Crypto(
+            rtk_crypto::CryptoError::BoundViolated { .. }
+        ))
+    ));
+    assert!(!path.exists());
+
+    FileKeyStore::create(
+        &path,
+        Unlock::Passphrase(&passphrase),
+        AT_BOUND,
+        &machine("a"),
+    )
+    .unwrap();
+    let mut recorded: RecordedParams =
+        rtk_codec::from_slice(&fs::read(params_path(&path)).unwrap()).unwrap();
+    recorded.argon2id = weak;
+    fs::write(params_path(&path), rtk_codec::to_vec(&recorded).unwrap()).unwrap();
+    let error = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &machine("a"))
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "bound-violated:argon2id-cost");
+}
+
+#[test]
+fn a_restored_snapshot_shows_its_older_counter() {
+    // Safe rejoin (§4.6) compares this counter with the broker's record; a restored file must
+    // report the counter it was saved with, not anything later.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("snapshot passphrase that is long".into());
+    let here = machine("a");
+    let store =
+        FileKeyStore::create(&path, Unlock::Passphrase(&passphrase), AT_BOUND, &here).unwrap();
+    store.advance_state_counter().unwrap();
+    let snapshot = fs::read(&path).unwrap();
+    store.advance_state_counter().unwrap();
+    store.advance_state_counter().unwrap();
+    drop(store);
+
+    fs::write(&path, snapshot).unwrap();
+    let restored = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).unwrap();
+    assert_eq!(restored.state_counter(), 1);
+}
+
+#[test]
+fn the_memory_store_behaves_like_a_key_store() {
+    let mut rng = SeededRng::from_u64(71);
+    let store: Box<dyn KeyStore> = Box::new(MemoryKeyStore::new());
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    store.put_signing_key("session", &key).unwrap();
+    assert_eq!(
+        store
+            .signing_key("session")
+            .unwrap()
+            .unwrap()
+            .verifying_key(),
+        key.verifying_key()
+    );
+    assert!(matches!(
+        store.agreement_key("session"),
+        Err(KeyStoreError::WrongKeyKind(_))
+    ));
+    assert_eq!(store.advance_state_counter().unwrap(), 1);
+    assert_eq!(store.state_counter(), 1);
+    assert!(store.remove("session").unwrap());
+    assert!(store.signing_key("session").unwrap().is_none());
+}
