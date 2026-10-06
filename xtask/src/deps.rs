@@ -36,7 +36,11 @@ pub fn documented(markdown: &str) -> Vec<String> {
                 .trim()
                 .strip_prefix('`')?
                 .strip_suffix('`')?;
-            (!name.is_empty() && !name.contains('`')).then(|| name.to_owned())
+            let is_crate_name = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            is_crate_name.then(|| name.to_owned())
         })
         .collect()
 }
