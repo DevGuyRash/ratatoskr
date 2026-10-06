@@ -1,0 +1,5 @@
+# §22.8: stable Rust only, with a pinned toolchain.
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

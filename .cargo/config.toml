@@ -1,0 +1,6 @@
+# Link with lld: faster and lighter on memory when many crates link in parallel.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+[env]
+RUST_BACKTRACE = "1"

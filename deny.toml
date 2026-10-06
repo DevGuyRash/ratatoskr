@@ -1,0 +1,38 @@
+# §22.1 license policy and §22.8 supply-chain rules, enforced with cargo-deny.
+[graph]
+all-features = true
+
+[licenses]
+# Allowed: permissive licenses that permit free commercial deployment.
+# MPL-2.0 is case by case (file-level copyleft) and is listed per crate in exceptions.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "Unlicense",
+    "OpenSSL",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# GPL-family, AGPL, SSPL, BSL and use-restricting licenses never enter the tree
+# (they are not in the allow list, so cargo-deny rejects them).
+
+[advisories]
+yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
