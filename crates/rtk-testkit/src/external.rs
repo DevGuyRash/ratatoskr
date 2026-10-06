@@ -1,0 +1,211 @@
+//! A fake external system for E2 and E3 effects (PRD §10.2, §21.2, §21.3).
+//!
+//! HTTP interface (HTTPS with a [`TestCa`] certificate):
+//! - `POST /effect` with an `Idempotency-Key` header performs the effect and answers
+//!   `200 {"outcome":N}`, where `N` numbers the effects this system has performed.
+//! - `GET /outcome/<key>` looks the outcome up: `200 {"outcome":N}` when the system holds a
+//!   record for the key, `404` when it does not.
+//!
+//! A conforming system (E2) keeps each key durably for its stated retention window: a repeated
+//! request with a retained key replays the recorded outcome (with `Idempotent-Replayed: true`)
+//! instead of acting again, and lookups find it. A non-conforming system ignores keys, acts on
+//! every request, finds nothing on lookup, and counts the repeats as duplicates, so a test can
+//! check that Ratatoskr reports them. Used with no key, it is a plain E3 system.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+
+use crate::https::HttpsServer;
+use crate::tls::TestCa;
+
+/// The header carrying the idempotency key (the effect's `ext_key`).
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+/// How the fake external system treats idempotency keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalMode {
+    /// E2: keys are kept for `retention`, repeats replay the outcome, lookups find it, and a
+    /// request without a key is refused with 400.
+    Conforming {
+        /// How long the system keeps a key after the effect it identifies.
+        retention: Duration,
+    },
+    /// Keys are ignored: every request acts, lookups find nothing, and repeats of a key are
+    /// counted as duplicates.
+    NonConforming,
+}
+
+/// What the fake has observed so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExternalCounts {
+    /// `POST /effect` requests received.
+    pub requests: u64,
+    /// Effects actually carried out.
+    pub performed: u64,
+    /// Requests answered from a retained key without acting again.
+    pub replayed: u64,
+    /// Effects carried out for a key that had already been acted on.
+    pub duplicates: u64,
+    /// `GET /outcome/<key>` lookups.
+    pub lookups: u64,
+}
+
+/// A running fake external system; dropping it stops the server.
+pub struct ExternalFake {
+    server: HttpsServer,
+    mode: ExternalMode,
+    state: Arc<Mutex<Ledger>>,
+}
+
+impl ExternalFake {
+    /// Starts the fake on a loopback port with a certificate issued by `ca`.
+    pub async fn start(ca: &TestCa, mode: ExternalMode) -> Self {
+        let state = Arc::new(Mutex::new(Ledger::default()));
+        let router = Router::new()
+            .route("/effect", post(effect))
+            .route("/outcome/{key}", get(lookup))
+            .with_state(Shared {
+                mode,
+                ledger: Arc::clone(&state),
+            });
+        Self {
+            server: HttpsServer::start(ca, router).await,
+            mode,
+            state,
+        }
+    }
+
+    /// The mode the fake was started with (the registration records its retention window).
+    pub fn mode(&self) -> ExternalMode {
+        self.mode
+    }
+
+    /// `https://127.0.0.1:<port>/effect`.
+    pub fn effect_url(&self) -> String {
+        format!("{}/effect", self.server.base_url())
+    }
+
+    /// `https://127.0.0.1:<port>/outcome/<key>`.
+    pub fn outcome_url(&self, key: &str) -> String {
+        format!("{}/outcome/{key}", self.server.base_url())
+    }
+
+    /// The server's socket address.
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.server.addr()
+    }
+
+    /// Counters for assertions.
+    pub fn counts(&self) -> ExternalCounts {
+        lock(&self.state).counts
+    }
+
+    /// How many times the effect identified by `key` was actually carried out.
+    pub fn performed_for(&self, key: &str) -> u64 {
+        lock(&self.state)
+            .performed_by_key
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Clone)]
+struct Shared {
+    mode: ExternalMode,
+    ledger: Arc<Mutex<Ledger>>,
+}
+
+#[derive(Default)]
+struct Ledger {
+    counts: ExternalCounts,
+    performed_by_key: HashMap<String, u64>,
+    /// Conforming mode only: key → (outcome, when it was recorded).
+    retained: HashMap<String, (u64, Instant)>,
+}
+
+impl Ledger {
+    /// The retained outcome for `key`, forgetting it once the window has passed.
+    fn retained(&mut self, key: &str, retention: Duration) -> Option<u64> {
+        let (outcome, at) = *self.retained.get(key)?;
+        if at.elapsed() < retention {
+            Some(outcome)
+        } else {
+            self.retained.remove(key);
+            None
+        }
+    }
+
+    fn perform(&mut self, key: Option<&str>) -> u64 {
+        self.counts.performed += 1;
+        let outcome = self.counts.performed;
+        if let Some(key) = key {
+            let times = self.performed_by_key.entry(key.to_owned()).or_default();
+            if *times > 0 {
+                self.counts.duplicates += 1;
+            }
+            *times += 1;
+        }
+        outcome
+    }
+}
+
+async fn effect(State(shared): State<Shared>, headers: HeaderMap) -> Response {
+    let key = headers
+        .get(IDEMPOTENCY_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let mut ledger = lock(&shared.ledger);
+    ledger.counts.requests += 1;
+    match shared.mode {
+        ExternalMode::NonConforming => outcome_response(ledger.perform(key.as_deref()), false),
+        ExternalMode::Conforming { retention } => {
+            let Some(key) = key else {
+                return (StatusCode::BAD_REQUEST, "missing Idempotency-Key").into_response();
+            };
+            if let Some(outcome) = ledger.retained(&key, retention) {
+                ledger.counts.replayed += 1;
+                return outcome_response(outcome, true);
+            }
+            let outcome = ledger.perform(Some(&key));
+            ledger.retained.insert(key, (outcome, Instant::now()));
+            outcome_response(outcome, false)
+        }
+    }
+}
+
+async fn lookup(State(shared): State<Shared>, Path(key): Path<String>) -> Response {
+    let mut ledger = lock(&shared.ledger);
+    ledger.counts.lookups += 1;
+    let found = match shared.mode {
+        ExternalMode::Conforming { retention } => ledger.retained(&key, retention),
+        ExternalMode::NonConforming => None,
+    };
+    match found {
+        Some(outcome) => outcome_response(outcome, false),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn outcome_response(outcome: u64, replayed: bool) -> Response {
+    let body = format!("{{\"outcome\":{outcome}}}");
+    let mut response = ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+    if replayed {
+        response.headers_mut().insert(
+            "idempotent-replayed",
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    response
+}
+
+fn lock(ledger: &Mutex<Ledger>) -> std::sync::MutexGuard<'_, Ledger> {
+    ledger.lock().unwrap_or_else(PoisonError::into_inner)
+}

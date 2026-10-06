@@ -9,6 +9,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum = { workspace = true }
+futures = { workspace = true }
+hyper = { workspace = true, features = ["server", "client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

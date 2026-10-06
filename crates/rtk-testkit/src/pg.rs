@@ -1,0 +1,544 @@
+//! Temporary PostgreSQL clusters (PRD §19, Appendix C3).
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use tokio::process::Command;
+use tokio_postgres::config::TargetSessionAttrs;
+use tokio_postgres::{Client, Config, NoTls};
+
+use crate::port::free_port;
+
+const BIN_ENV: &str = "RTK_PG_BIN";
+const SKIP_ENV: &str = "RTK_ALLOW_SKIP_PG";
+const MIN_MAJOR: u32 = 17;
+const STANDBYS: [&str; 2] = ["s1", "s2"];
+const READY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// PostgreSQL is unavailable and `RTK_ALLOW_SKIP_PG=1` allows the test to skip.
+#[derive(Debug)]
+pub struct Skip {
+    reason: String,
+}
+
+impl Skip {
+    /// Reports the skip on stderr; call it as the test's last act (`return skip.report();`).
+    pub fn report(self) {
+        eprintln!(
+            "SKIPPED (PostgreSQL unproven in this build): {}",
+            self.reason
+        );
+    }
+}
+
+impl fmt::Display for Skip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// A temporary PostgreSQL cluster of one server, or of a primary and two synchronous standbys.
+///
+/// [`PgCluster::start`] runs one server; [`PgCluster::start_replicated`] runs the C3 reference
+/// layout on loopback: a primary and two streaming-replication standbys `s1` and `s2` with
+/// `synchronous_commit = on` and `synchronous_standby_names = 'ANY 1 (s1, s2)'`, so a commit is
+/// acknowledged only once one standby has it durably. Servers listen on `127.0.0.1` only (no
+/// Unix sockets), trust local connections as user `postgres`, and run with data checksums on.
+///
+/// PostgreSQL is required: the binaries come from `RTK_PG_BIN` (a bin directory) or `PATH`, and
+/// must be version 17 or later. When they are missing the constructors panic with instructions,
+/// unless `RTK_ALLOW_SKIP_PG=1`, in which case they return a [`Skip`] that the test reports:
+///
+/// ```no_run
+/// # async fn example() {
+/// let pg = match rtk_testkit::PgCluster::start().await {
+///     Ok(pg) => pg,
+///     Err(skip) => return skip.report(),
+/// };
+/// let db = pg.create_database().await;
+/// let client = pg.connect(&db).await;
+/// # drop(client);
+/// # }
+/// ```
+///
+/// Dropping a cluster stops every server immediately and removes its directories, also while a
+/// test panics.
+pub struct PgCluster {
+    // Field order matters: nodes stop (on drop) before their directories are removed.
+    nodes: Vec<PgNode>,
+    primary: usize,
+    databases: AtomicU32,
+    _dir: TempDir,
+}
+
+impl PgCluster {
+    /// Starts a single server.
+    pub async fn start() -> Result<Self, Skip> {
+        let bins = PgBins::locate()?;
+        let dir = scratch_dir();
+        let primary = PgNode::init_primary(&bins, dir.path(), None).await;
+        Ok(Self {
+            nodes: vec![primary],
+            primary: 0,
+            databases: AtomicU32::new(0),
+            _dir: dir,
+        })
+    }
+
+    /// Starts a primary with two synchronous standbys `s1` and `s2` (`ANY 1 (s1, s2)`), and
+    /// returns once both stream from the primary.
+    pub async fn start_replicated() -> Result<Self, Skip> {
+        let bins = PgBins::locate()?;
+        let dir = scratch_dir();
+        let names = STANDBYS.join(", ");
+        let primary =
+            PgNode::init_primary(&bins, dir.path(), Some(&format!("ANY 1 ({names})"))).await;
+        let mut nodes = vec![primary];
+        for name in STANDBYS {
+            let standby = PgNode::clone_standby(&bins, dir.path(), &nodes[0], name).await;
+            nodes.push(standby);
+        }
+        let cluster = Self {
+            nodes,
+            primary: 0,
+            databases: AtomicU32::new(0),
+            _dir: dir,
+        };
+        cluster.wait_streaming(&STANDBYS).await;
+        Ok(cluster)
+    }
+
+    /// The current primary.
+    pub fn primary(&self) -> &PgNode {
+        &self.nodes[self.primary]
+    }
+
+    /// The node named `name` (`primary`, `s1` or `s2`; names do not change on promotion).
+    ///
+    /// # Panics
+    ///
+    /// Panics when there is no such node.
+    pub fn node(&self, name: &str) -> &PgNode {
+        &self.nodes[self.index(name)]
+    }
+
+    /// Every node, the original primary first.
+    pub fn nodes(&self) -> &[PgNode] {
+        &self.nodes
+    }
+
+    /// Connection settings for database `db` over every node, choosing whichever accepts
+    /// writes (`target_session_attrs=read-write`), as the C3 broker nodes connect.
+    pub fn config(&self, db: &str) -> Config {
+        let mut config = Config::new();
+        for node in &self.nodes {
+            config.host("127.0.0.1").port(node.port);
+        }
+        config
+            .user("postgres")
+            .dbname(db)
+            .target_session_attrs(TargetSessionAttrs::ReadWrite)
+            .connect_timeout(Duration::from_secs(10));
+        config
+    }
+
+    /// Connects to database `db` on the current primary.
+    pub async fn connect(&self, db: &str) -> Client {
+        self.primary().connect(db).await
+    }
+
+    /// Creates a fresh, uniquely named database on the primary and returns its name.
+    pub async fn create_database(&self) -> String {
+        let name = format!(
+            "test_{}",
+            self.databases.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        self.connect("postgres")
+            .await
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .await
+            .unwrap_or_else(|e| panic!("CREATE DATABASE {name} failed: {e}"));
+        name
+    }
+
+    /// Stops node `name` at once (`pg_ctl stop -m immediate`, like a crash: no checkpoint, and
+    /// clients are cut off).
+    pub async fn stop(&mut self, name: &str) {
+        let i = self.index(name);
+        self.nodes[i].stop().await;
+    }
+
+    /// Starts a stopped node again with its current configuration.
+    pub async fn restart(&mut self, name: &str) {
+        let i = self.index(name);
+        assert!(!self.nodes[i].running, "{name} is already running");
+        self.nodes[i].start().await;
+    }
+
+    /// Promotes standby `name` to primary, points the other standbys at it, and returns once
+    /// the running ones stream from it.
+    ///
+    /// With `ANY 1` only one standby is guaranteed to hold every acknowledged commit; a failover
+    /// test promotes the standby with the highest `pg_last_wal_receive_lsn()`. A standby that is
+    /// ahead of the promoted one cannot follow it, and this call then panics.
+    pub async fn promote(&mut self, name: &str) {
+        let i = self.index(name);
+        let node = &mut self.nodes[i];
+        assert!(
+            node.standby && node.running,
+            "{name} is not a running standby"
+        );
+        node.pg_ctl(&["promote", "-w", "-t", "120"]).await;
+        node.standby = false;
+        self.primary = i;
+        let primary_port = self.nodes[i].port;
+        let mut followers = Vec::new();
+        for other in self.nodes.iter().filter(|n| n.standby) {
+            other.follow(primary_port);
+            if other.running {
+                other.pg_ctl(&["reload"]).await;
+                followers.push(other.name);
+            }
+        }
+        self.wait_streaming(&followers).await;
+    }
+
+    fn index(&self, name: &str) -> usize {
+        self.nodes
+            .iter()
+            .position(|n| n.name == name)
+            .unwrap_or_else(|| panic!("no PostgreSQL node named {name}"))
+    }
+
+    async fn wait_streaming(&self, names: &[&str]) {
+        if names.is_empty() {
+            return;
+        }
+        let client = self.connect("postgres").await;
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            let rows = client
+                .query(
+                    "SELECT application_name FROM pg_stat_replication WHERE state = 'streaming'",
+                    &[],
+                )
+                .await
+                .unwrap_or_else(|e| panic!("cannot read pg_stat_replication: {e}"));
+            let streaming: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+            if names.iter().all(|n| streaming.iter().any(|s| s == n)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "standbys {names:?} not streaming from {} within {READY_TIMEOUT:?} (streaming: {streaming:?}); a standby ahead of a promoted node cannot follow it\n{}",
+                self.primary().name,
+                self.nodes
+                    .iter()
+                    .map(|n| n.log_tail())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// One PostgreSQL server of a [`PgCluster`].
+pub struct PgNode {
+    name: &'static str,
+    port: u16,
+    data: PathBuf,
+    log: PathBuf,
+    pg_ctl: PathBuf,
+    running: bool,
+    standby: bool,
+}
+
+impl PgNode {
+    /// `primary`, `s1` or `s2`.
+    pub fn name(&self) -> &str {
+        self.name
+    }
+
+    /// The loopback TCP port the server listens on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Whether the server is running.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Whether the server is a standby (in recovery, following the primary).
+    pub fn is_standby(&self) -> bool {
+        self.standby
+    }
+
+    /// Connection settings for database `db` on this server.
+    pub fn config(&self, db: &str) -> Config {
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(self.port)
+            .user("postgres")
+            .dbname(db)
+            .connect_timeout(Duration::from_secs(10));
+        config
+    }
+
+    /// Connects to database `db` on this server. The connection's driver task ends when the
+    /// returned client is dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the connection fails; use [`PgNode::config`] to test connection failures.
+    pub async fn connect(&self, db: &str) -> Client {
+        let (client, connection) = self
+            .config(db)
+            .connect(NoTls)
+            .await
+            .unwrap_or_else(|e| panic!("cannot connect to {db} on {}: {e}", self.name));
+        tokio::spawn(connection);
+        client
+    }
+
+    async fn init_primary(bins: &PgBins, dir: &Path, sync_standbys: Option<&str>) -> Self {
+        let mut node = Self::new(bins, dir, "primary");
+        run(
+            Command::new(&bins.initdb)
+                .arg("--pgdata")
+                .arg(&node.data)
+                .args(["--username=postgres", "--auth=trust", "--encoding=UTF8"])
+                .args(["--no-locale", "--data-checksums", "--no-sync"])
+                .arg("--no-instructions"),
+            "initdb",
+        )
+        .await;
+        let mut conf = String::from(
+            "\n# rtk-testkit\n\
+             listen_addresses = '127.0.0.1'\n\
+             unix_socket_directories = ''\n\
+             synchronous_commit = on\n\
+             wal_keep_size = '256MB'\n",
+        );
+        if let Some(names) = sync_standbys {
+            conf.push_str(&format!("synchronous_standby_names = '{names}'\n"));
+        }
+        append(&node.data.join("postgresql.conf"), &conf);
+        node.start().await;
+        node
+    }
+
+    async fn clone_standby(
+        bins: &PgBins,
+        dir: &Path,
+        primary: &PgNode,
+        name: &'static str,
+    ) -> Self {
+        let mut node = Self::new(bins, dir, name);
+        run(
+            Command::new(&bins.pg_basebackup)
+                .args(["--host=127.0.0.1", "--username=postgres"])
+                .arg(format!("--port={}", primary.port))
+                .arg("--pgdata")
+                .arg(&node.data)
+                .args(["--wal-method=stream", "--checkpoint=fast", "--no-sync"]),
+            "pg_basebackup",
+        )
+        .await;
+        std::fs::write(node.data.join("standby.signal"), "")
+            .unwrap_or_else(|e| panic!("cannot write standby.signal for {name}: {e}"));
+        node.standby = true;
+        node.follow(primary.port);
+        node.start().await;
+        node
+    }
+
+    fn new(bins: &PgBins, dir: &Path, name: &'static str) -> Self {
+        Self {
+            name,
+            port: free_port(),
+            data: dir.join(name),
+            log: dir.join(format!("{name}.log")),
+            pg_ctl: bins.pg_ctl.clone(),
+            running: false,
+            standby: false,
+        }
+    }
+
+    /// Points this standby at the primary on `primary_port`, under its own name as
+    /// `application_name` (what `synchronous_standby_names` matches). The last setting in the
+    /// file wins, so a later call re-points it.
+    fn follow(&self, primary_port: u16) {
+        append(
+            &self.data.join("postgresql.auto.conf"),
+            &format!(
+                "primary_conninfo = 'host=127.0.0.1 port={primary_port} user=postgres application_name={}'\n",
+                self.name
+            ),
+        );
+    }
+
+    async fn start(&mut self) {
+        let port = format!("-p {}", self.port);
+        let log = self.log.clone();
+        let output = Command::new(&self.pg_ctl)
+            .args(["start", "-w", "-t", "120", "-D"])
+            .arg(&self.data)
+            .arg("-l")
+            .arg(&log)
+            .args(["-o", &port])
+            .output()
+            .await
+            .unwrap_or_else(|e| panic!("cannot run pg_ctl: {e}"));
+        assert!(
+            output.status.success(),
+            "pg_ctl start of {} failed: {}\n{}",
+            self.name,
+            String::from_utf8_lossy(&output.stderr),
+            self.log_tail()
+        );
+        self.running = true;
+    }
+
+    async fn stop(&mut self) {
+        if self.running {
+            self.pg_ctl(&["stop", "-m", "immediate", "-w"]).await;
+            self.running = false;
+        }
+    }
+
+    async fn pg_ctl(&self, args: &[&str]) {
+        run(
+            Command::new(&self.pg_ctl)
+                .args(args)
+                .arg("-D")
+                .arg(&self.data),
+            &format!("pg_ctl {} ({})", args.join(" "), self.name),
+        )
+        .await;
+    }
+
+    fn log_tail(&self) -> String {
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = lines[lines.len().saturating_sub(30)..].join("\n");
+        format!("--- {} log ({}) ---\n{tail}", self.name, self.log.display())
+    }
+}
+
+impl Drop for PgNode {
+    fn drop(&mut self) {
+        if self.running {
+            // Best effort: the directory is removed next either way.
+            let _ = std::process::Command::new(&self.pg_ctl)
+                .args(["stop", "-m", "immediate", "-w", "-D"])
+                .arg(&self.data)
+                .output();
+        }
+    }
+}
+
+/// Paths of the PostgreSQL programs the testkit runs.
+struct PgBins {
+    initdb: PathBuf,
+    pg_ctl: PathBuf,
+    pg_basebackup: PathBuf,
+}
+
+impl PgBins {
+    fn locate() -> Result<Self, Skip> {
+        match Self::find() {
+            Ok(bins) => Ok(bins),
+            Err(problem) if std::env::var(SKIP_ENV).as_deref() == Ok("1") => Err(Skip {
+                reason: format!("{problem} ({SKIP_ENV}=1)"),
+            }),
+            Err(problem) => panic!(
+                "{problem}. PostgreSQL {MIN_MAJOR} or later is required: put its bin directory on \
+                 PATH or in {BIN_ENV}, or set {SKIP_ENV}=1 to skip PostgreSQL tests (the evidence \
+                 manifest then records the backend as unproven in this build)."
+            ),
+        }
+    }
+
+    fn find() -> Result<Self, String> {
+        let (dirs, origin): (Vec<PathBuf>, String) = match std::env::var_os(BIN_ENV) {
+            Some(dir) => (vec![dir.into()], BIN_ENV.to_owned()),
+            None => (
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect(),
+                "PATH".to_owned(),
+            ),
+        };
+        let find = |tool: &str| {
+            dirs.iter()
+                .map(|dir| dir.join(tool))
+                .find(|path| path.is_file())
+                .ok_or_else(|| format!("PostgreSQL program `{tool}` not found in {origin}"))
+        };
+        let bins = Self {
+            initdb: find("initdb")?,
+            pg_ctl: find("pg_ctl")?,
+            pg_basebackup: find("pg_basebackup")?,
+        };
+        let output = std::process::Command::new(&bins.pg_ctl)
+            .arg("--version")
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", bins.pg_ctl.display()))?;
+        let version = String::from_utf8_lossy(&output.stdout);
+        match major_version(&version) {
+            Some(major) if major >= MIN_MAJOR => Ok(bins),
+            Some(major) => Err(format!(
+                "{} is PostgreSQL {major}, older than {MIN_MAJOR}",
+                bins.pg_ctl.display()
+            )),
+            None => Err(format!(
+                "cannot read the PostgreSQL version from `{}`",
+                version.trim()
+            )),
+        }
+    }
+}
+
+/// `pg_ctl (PostgreSQL) 18.0` → 18.
+fn major_version(version: &str) -> Option<u32> {
+    let number = version.split(')').nth(1)?.trim();
+    number
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn scratch_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("rtk-pg-")
+        .tempdir()
+        .unwrap_or_else(|e| panic!("cannot create a PostgreSQL scratch directory: {e}"))
+}
+
+fn append(path: &Path, text: &str) {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .unwrap_or_else(|e| panic!("cannot append to {}: {e}", path.display()));
+}
+
+async fn run(command: &mut Command, what: &str) {
+    let output = command
+        .output()
+        .await
+        .unwrap_or_else(|e| panic!("cannot run {what}: {e}"));
+    assert!(
+        output.status.success(),
+        "{what} failed ({}):\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
