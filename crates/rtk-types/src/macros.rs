@@ -73,21 +73,24 @@ macro_rules! serde_via_str {
 pub(crate) use serde_via_str;
 pub(crate) use string_enum;
 
-/// Deserializes any `FromStr` type from a string, reporting the expected type on failure.
+/// Deserializes a type from its string form. A rejected string is reported as the
+/// [`ParseError`](crate::ParseError) alone, which names the expected type and never repeats
+/// the input: a credential pasted where an identifier belongs, or an oversized string, does
+/// not end up in an error message or a log.
 pub(crate) fn deserialize_from_str<'de, D, T>(
     deserializer: D,
     what: &'static str,
 ) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: core::str::FromStr,
+    T: core::str::FromStr<Err = crate::ParseError>,
 {
     struct StrVisitor<T> {
         what: &'static str,
         marker: core::marker::PhantomData<T>,
     }
 
-    impl<T: core::str::FromStr> serde::de::Visitor<'_> for StrVisitor<T> {
+    impl<T: core::str::FromStr<Err = crate::ParseError>> serde::de::Visitor<'_> for StrVisitor<T> {
         type Value = T;
 
         fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -95,8 +98,7 @@ where
         }
 
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<T, E> {
-            v.parse()
-                .map_err(|_| E::invalid_value(serde::de::Unexpected::Str(v), &self))
+            v.parse().map_err(E::custom)
         }
     }
 

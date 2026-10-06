@@ -103,3 +103,31 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn rejected_strings_are_never_echoed_in_serde_errors() {
+    // A credential pasted where a handle belongs must not reach an error message or a log.
+    let canary = "ghp_CANARYcanary0123456789abcdefCANARY";
+    let err = serde_json::from_str::<SecretHandleId>(&format!("\"{canary}\""))
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("CANARY"), "{err}");
+    assert!(err.contains("SecretHandleId"), "{err}");
+
+    let custody = format!("\"operated-by {canary}\\n\"");
+    let err = serde_json::from_str::<rtk_types::KeyCustody>(&custody)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("CANARY"), "{err}");
+
+    // An oversized rejected string is not copied into the error either.
+    let oversized = format!("\"secret:{}\"", "x".repeat(1 << 20));
+    let err = serde_json::from_str::<SecretHandleId>(&oversized)
+        .unwrap_err()
+        .to_string();
+    assert!(err.len() < 200, "error of {} bytes", err.len());
+    let err = serde_json::from_str::<rtk_types::Outcome>(&oversized)
+        .unwrap_err()
+        .to_string();
+    assert!(err.len() < 200, "error of {} bytes", err.len());
+}
