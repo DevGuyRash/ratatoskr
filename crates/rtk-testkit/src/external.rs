@@ -60,7 +60,6 @@ pub struct ExternalCounts {
 /// A running fake external system; dropping it stops the server.
 pub struct ExternalFake {
     server: HttpsServer,
-    mode: ExternalMode,
     state: Arc<Mutex<Ledger>>,
 }
 
@@ -77,14 +76,8 @@ impl ExternalFake {
             });
         Self {
             server: HttpsServer::start(ca, router).await,
-            mode,
             state,
         }
-    }
-
-    /// The mode the fake was started with (the registration records its retention window).
-    pub fn mode(&self) -> ExternalMode {
-        self.mode
     }
 
     /// `https://127.0.0.1:<port>/effect`.
@@ -95,11 +88,6 @@ impl ExternalFake {
     /// `https://127.0.0.1:<port>/outcome/<key>`.
     pub fn outcome_url(&self, key: &str) -> String {
         format!("{}/outcome/{key}", self.server.base_url())
-    }
-
-    /// The server's socket address.
-    pub fn addr(&self) -> std::net::SocketAddr {
-        self.server.addr()
     }
 
     /// Counters for assertions.

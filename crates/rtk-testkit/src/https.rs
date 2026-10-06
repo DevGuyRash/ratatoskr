@@ -35,10 +35,6 @@ impl HttpsServer {
     pub(crate) fn base_url(&self) -> String {
         format!("https://{}", self.addr)
     }
-
-    pub(crate) fn addr(&self) -> SocketAddr {
-        self.addr
-    }
 }
 
 impl Drop for HttpsServer {

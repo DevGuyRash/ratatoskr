@@ -80,11 +80,6 @@ impl WebhookSink {
         format!("{}/hook", self.server.base_url())
     }
 
-    /// The server's socket address.
-    pub fn addr(&self) -> std::net::SocketAddr {
-        self.server.addr()
-    }
-
     /// Answers every later delivery with `reply` (after any queued replies are used up).
     pub fn set_reply(&self, reply: Reply) {
         self.shared.lock().default = reply;

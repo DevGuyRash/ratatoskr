@@ -125,11 +125,6 @@ impl PgCluster {
         &self.nodes[self.index(name)]
     }
 
-    /// Every node, the original primary first.
-    pub fn nodes(&self) -> &[PgNode] {
-        &self.nodes
-    }
-
     /// Connection settings for database `db` over every node, choosing whichever accepts
     /// writes (`target_session_attrs=read-write`), as the C3 broker nodes connect.
     pub fn config(&self, db: &str) -> Config {
@@ -280,11 +275,6 @@ impl PgNode {
     /// The loopback TCP port the server listens on.
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    /// Whether the server is running.
-    pub fn is_running(&self) -> bool {
-        self.running
     }
 
     /// Whether the server is a standby (in recovery, following the primary).
