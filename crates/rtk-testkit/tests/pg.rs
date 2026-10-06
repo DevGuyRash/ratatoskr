@@ -1,6 +1,7 @@
 //! Temporary PostgreSQL clusters: single server, synchronous standbys, failover, teardown.
 
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -264,11 +265,13 @@ async fn promoting_the_most_advanced_standby_keeps_every_acknowledged_commit() {
     wait_for_count(pg.node("s1"), &db, "SELECT count(*) FROM t", 2).await;
 }
 
-/// Runs this test binary's ignored `skip_probe` test with PostgreSQL made unfindable.
-fn run_probe(allow_skip: bool) -> std::process::Output {
+/// Runs this test binary's ignored `skip_probe` test with PostgreSQL made unfindable, recording
+/// results in `results` (never in the results directory of the run that started this test).
+fn run_probe(allow_skip: bool, results: &Path) -> std::process::Output {
     let mut cmd = Command::new(std::env::current_exe().expect("test executable"));
     cmd.args(["--ignored", "--exact", "skip_probe", "--nocapture"])
-        .env("RTK_PG_BIN", "/nonexistent/rtk-testkit-pg-bin");
+        .env("RTK_PG_BIN", "/nonexistent/rtk-testkit-pg-bin")
+        .env("RTK_RESULTS_DIR", results);
     if allow_skip {
         cmd.env("RTK_ALLOW_SKIP_PG", "1");
     } else {
@@ -279,7 +282,10 @@ fn run_probe(allow_skip: bool) -> std::process::Output {
 
 #[test]
 fn missing_postgres_fails_the_test_unless_skipping_is_allowed() {
-    let failed = run_probe(false);
+    let results = tempfile::tempdir().expect("results directory");
+    let record = results.path().join("postgres-skipped");
+
+    let failed = run_probe(false, results.path());
     let output = String::from_utf8_lossy(&failed.stdout).into_owned()
         + &String::from_utf8_lossy(&failed.stderr);
     assert!(!failed.status.success(), "{output}");
@@ -288,11 +294,18 @@ fn missing_postgres_fails_the_test_unless_skipping_is_allowed() {
         "{output}"
     );
     assert!(output.contains("RTK_ALLOW_SKIP_PG=1"), "{output}");
+    assert!(!record.exists(), "a failure is not a skip");
 
-    let skipped = run_probe(true);
+    let skipped = run_probe(true, results.path());
     let output = String::from_utf8_lossy(&skipped.stderr);
     assert!(skipped.status.success(), "{output}");
     assert!(output.contains("SKIPPED"), "{output}");
+    let recorded = std::fs::read_to_string(&record).expect("the skip is recorded");
+    assert!(
+        recorded.starts_with("skip_probe\t") && recorded.contains("`initdb` not found"),
+        "{recorded:?}"
+    );
+    assert_eq!(recorded.lines().count(), 1);
 }
 
 #[tokio::test]

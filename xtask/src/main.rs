@@ -1,15 +1,19 @@
 //! `cargo xtask <ci|tiers|unsafe|deps|minimal>`: workspace checks (see the library docs).
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xtask::{deps, forbid_unsafe, minimal, tiers, workspace};
+use xtask::{deps, forbid_unsafe, minimal, results, tiers, workspace};
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
   ci       every check below, plus fmt --check, clippy -D warnings, tests, and
-           cargo deny check licenses bans sources
+           cargo deny check licenses bans sources; reports what the tests left
+           unproven in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
   tiers    crate tier order (docs/ARCHITECTURE.md §2)
   unsafe   #![forbid(unsafe_code)] in every crate except rtk-ffi
   deps     every [workspace.dependencies] entry has a docs/DEPENDENCIES.md section
@@ -51,9 +55,37 @@ fn ci() -> Step {
         "warnings",
     ])?;
     check_minimal()?;
-    cargo(&["test", "--workspace"])?;
-    println!("xtask ci: every check passed");
+    let results = fresh_results_dir()?;
+    cargo_with(
+        &["test", "--workspace"],
+        &[(results::RESULTS_ENV, results.as_os_str())],
+    )?;
+    let unproven = results::unproven(&results)?;
+    if unproven.is_empty() {
+        println!("xtask ci: every check passed");
+    } else {
+        for line in &unproven {
+            println!("xtask ci: {line}");
+        }
+        println!("xtask ci: every check passed, with the build unproven where listed above");
+    }
     Ok(())
+}
+
+/// An empty `xtask-results` directory in the Cargo target directory, for this run's tests.
+fn fresh_results_dir() -> Result<PathBuf, String> {
+    let target = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => workspace::root().join(dir),
+        None => workspace::root().join("target"),
+    };
+    let dir = target.join("xtask-results");
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot clear {}: {e}", dir.display())),
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(dir)
 }
 
 fn check_tiers() -> Step {
@@ -87,9 +119,14 @@ fn check_minimal() -> Step {
 }
 
 fn cargo(args: &[&str]) -> Step {
+    cargo_with(args, &[])
+}
+
+fn cargo_with(args: &[&str], env: &[(&str, &OsStr)]) -> Step {
     println!("xtask: cargo {}", args.join(" "));
     let status = workspace::cargo()
         .args(args)
+        .envs(env.iter().copied())
         .status()
         .map_err(|e| format!("cannot run cargo {}: {e}", args.join(" ")))?;
     if status.success() {

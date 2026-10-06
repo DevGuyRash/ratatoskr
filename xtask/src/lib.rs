@@ -6,7 +6,9 @@
 //! docs/ARCHITECTURE.md §2 (crate tier order) and §3.1.
 //!
 //! Commands (see `main.rs`): `ci` runs every check below plus `cargo fmt --check`,
-//! `cargo clippy -D warnings`, `cargo test` and `cargo deny check licenses bans sources`;
+//! `cargo clippy -D warnings`, `cargo test` and `cargo deny check licenses bans sources`, then
+//! reports what the tests recorded as unproven in this build ([`results::unproven`], for
+//! example PostgreSQL skipped under `RTK_ALLOW_SKIP_PG=1`);
 //! `tiers` ([`tiers::check`]), `unsafe` ([`forbid_unsafe::check`]), `deps`
 //! ([`deps::check_workspace`]) and `minimal` ([`minimal::check_tree`] over `cargo tree`, after
 //! building `rtkd --no-default-features`) run one check each.
@@ -15,5 +17,6 @@
 pub mod deps;
 pub mod forbid_unsafe;
 pub mod minimal;
+pub mod results;
 pub mod tiers;
 pub mod workspace;

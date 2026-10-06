@@ -14,6 +14,11 @@ use crate::port::free_port;
 
 const BIN_ENV: &str = "RTK_PG_BIN";
 const SKIP_ENV: &str = "RTK_ALLOW_SKIP_PG";
+/// Directory where tests record results for the build's evidence; `cargo xtask ci` sets it.
+const RESULTS_ENV: &str = "RTK_RESULTS_DIR";
+/// File in [`RESULTS_ENV`] listing the tests that skipped PostgreSQL, one `<test>\t<reason>`
+/// line each (read by `xtask::results`).
+const SKIPPED_FILE: &str = "postgres-skipped";
 const MIN_MAJOR: u32 = 17;
 const STANDBYS: [&str; 2] = ["s1", "s2"];
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -25,12 +30,42 @@ pub struct Skip {
 }
 
 impl Skip {
-    /// Reports the skip on stderr; call it as the test's last act (`return skip.report();`).
+    /// Reports the skip on stderr and, when `RTK_RESULTS_DIR` is set (`cargo xtask ci` sets
+    /// it), records it there, so the build reports PostgreSQL as unproven instead of passing.
+    /// Call it as the test's last act (`return skip.report();`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the skip cannot be recorded: an unrecorded skip would pass silently.
     pub fn report(self) {
         eprintln!(
             "SKIPPED (PostgreSQL unproven in this build): {}",
             self.reason
         );
+        let Some(dir) = std::env::var_os(RESULTS_ENV) else {
+            return;
+        };
+        let path = Path::new(&dir).join(SKIPPED_FILE);
+        let test = std::thread::current()
+            .name()
+            .unwrap_or("unnamed test")
+            .to_owned();
+        let line = format!("{test}\t{}\n", self.reason.replace(['\t', '\n'], " "));
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| {
+                use std::io::Write as _;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)?
+                    .write_all(line.as_bytes())
+            })
+            .unwrap_or_else(|e| {
+                panic!(
+                    "cannot record the PostgreSQL skip in {}: {e}",
+                    path.display()
+                )
+            });
     }
 }
 
@@ -527,8 +562,8 @@ impl PgBins {
             }),
             Err(problem) => panic!(
                 "{problem}. PostgreSQL {MIN_MAJOR} or later is required: put its bin directory on \
-                 PATH or in {BIN_ENV}, or set {SKIP_ENV}=1 to skip PostgreSQL tests (the evidence \
-                 manifest then records the backend as unproven in this build)."
+                 PATH or in {BIN_ENV}, or set {SKIP_ENV}=1 to skip PostgreSQL tests (`cargo xtask \
+                 ci` then reports the backend as unproven in this build)."
             ),
         }
     }

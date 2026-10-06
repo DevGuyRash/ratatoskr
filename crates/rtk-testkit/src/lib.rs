@@ -14,7 +14,9 @@
 //!   [`PgCluster::start_replicated`] (primary + synchronous standbys `s1`, `s2`) — with
 //!   per-test databases, connection helpers, and `stop`/`restart`/`promote` for failover tests
 //!   (promotion requires a stopped primary and the most advanced standby).
-//!   Missing PostgreSQL panics unless `RTK_ALLOW_SKIP_PG=1`, which yields a [`Skip`].
+//!   Missing PostgreSQL panics unless `RTK_ALLOW_SKIP_PG=1`, which yields a [`Skip`]; its
+//!   report is recorded under `RTK_RESULTS_DIR`, so `cargo xtask ci` reports PostgreSQL as
+//!   unproven in this build.
 //! - [`TestCa`] and [`ServerCert`]: a throwaway CA issuing `localhost` server certificates,
 //!   with TLS 1.3-only rustls client and server configurations.
 //! - [`ExternalFake`] ([`ExternalMode`], [`ExternalCounts`]): an HTTPS external system for E2
