@@ -289,6 +289,18 @@ fn registers_cas_burn_fallback_latest_only_and_spend_limits() {
     assert_eq!(register.replacement_burns().count(), 1);
     register.burn(Seq(2)).unwrap();
     assert_eq!(register.current().unwrap().seq, Seq(1));
+
+    let mut before = Register::new("deterministic");
+    before.write(Seq(1), vec![1], None).unwrap();
+    before.burn(Seq(1)).unwrap();
+    before.write(Seq(2), vec![2], Some(Seq(1))).unwrap();
+    assert_eq!(before.current().unwrap().seq, Seq(2));
+    let mut after = Register::new("deterministic");
+    after.write(Seq(1), vec![1], None).unwrap();
+    after.write(Seq(2), vec![2], Some(Seq(1))).unwrap();
+    after.burn(Seq(1)).unwrap();
+    assert_eq!(after.current().unwrap().seq, Seq(2));
+
     let mut spend = SpendRegister::new(10);
     spend.reserve(Seq(1), Seq(0), 7, true).unwrap();
     assert_eq!(

@@ -13,8 +13,10 @@ pub struct RegisterVersion {
     /// Raw RCE value.
     #[serde(with = "serde_bytes")]
     pub value: Vec<u8>,
-    /// Whether a burn has invalidated this version.
-    pub valid: bool,
+    /// Whether this version participates in conditional-write resolution. Burns do not change it.
+    pub cas_valid: bool,
+    /// Whether this version is currently readable.
+    pub burned: bool,
 }
 
 /// In latest-only mode the replacement schedules a burn of the old write. Until the burn
@@ -66,7 +68,14 @@ impl Register {
     }
     /// Latest valid version.
     pub fn current(&self) -> Option<&RegisterVersion> {
-        self.history.values().rev().find(|version| version.valid)
+        self.history.values().rev().find(|version| !version.burned)
+    }
+
+    fn cas_current(&self) -> Option<&RegisterVersion> {
+        self.history
+            .values()
+            .rev()
+            .find(|version| version.cas_valid)
     }
 
     /// All versions in sequence order.
@@ -89,20 +98,22 @@ impl Register {
         {
             return Err(DeliveryError::Outcome(Outcome::CasConflict));
         }
-        if if_seq
-            .is_some_and(|expected| self.current().is_none_or(|current| current.seq != expected))
-        {
+        if if_seq.is_some_and(|expected| {
+            self.cas_current()
+                .is_none_or(|current| current.seq != expected)
+        }) {
             return Err(DeliveryError::Outcome(Outcome::CasConflict));
         }
         if let RegisterHistory::LatestOnly(trigger) = self.mode
-            && let Some(prior) = self.current()
+            && let Some(prior) = self.cas_current()
         {
             self.replacement_burns.insert(prior.seq, trigger);
         }
         let version = RegisterVersion {
             seq,
             value,
-            valid: true,
+            cas_valid: true,
+            burned: false,
         };
         self.history.insert(seq, version.clone());
         Ok(version)
@@ -114,7 +125,7 @@ impl Register {
             .history
             .get_mut(&seq)
             .ok_or(DeliveryError::Outcome(Outcome::NotFound))?;
-        version.valid = false;
+        version.burned = true;
         version.value.clear();
         self.replacement_burns.remove(&seq);
         Ok(())
@@ -124,6 +135,15 @@ impl Register {
     pub fn reconcile_anchor(&mut self, anchor: Seq) {
         self.history.retain(|seq, _| *seq <= anchor);
         self.replacement_burns.clear();
+        if let RegisterHistory::LatestOnly(trigger) = self.mode {
+            let mut prior = None;
+            for version in self.history.values() {
+                if let Some(prior) = prior {
+                    self.replacement_burns.insert(prior, trigger);
+                }
+                prior = Some(version.seq);
+            }
+        }
     }
     /// Apply the shared sealed wire record after the driver's current authority decision.
     pub fn apply(
@@ -145,7 +165,6 @@ impl Register {
 pub struct SpendWrite {
     pub seq: Seq,
     pub total: u64,
-    pub valid: bool,
 }
 /// Recipient custodians reserve against one latest-valid sequenced value. Conditional writes
 /// include the currently observed sequence (`Seq(0)` denotes the initially unset register).
@@ -162,7 +181,7 @@ impl SpendRegister {
         }
     }
     pub fn current(&self) -> Option<&SpendWrite> {
-        self.writes.values().rev().find(|w| w.valid)
+        self.writes.values().next_back()
     }
     pub fn total(&self) -> u64 {
         self.current().map_or(0, |w| w.total)
@@ -193,11 +212,7 @@ impl SpendRegister {
             .checked_add(amount)
             .filter(|n| *n <= self.ceiling)
             .ok_or(Outcome::SecretBudgetExhausted)?;
-        let write = SpendWrite {
-            seq,
-            total,
-            valid: true,
-        };
+        let write = SpendWrite { seq, total };
         self.writes.insert(seq, write);
         Ok(write)
     }
