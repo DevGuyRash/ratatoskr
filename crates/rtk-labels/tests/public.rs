@@ -7,7 +7,7 @@ use rtk_labels::{
     guarantees::{self, Bounds},
     inventory::{
         self, AdmissionProvenance, Destination, DestinationId, DestinationKind, EgressDeclaration,
-        Placement,
+        Placement, Reattestation,
     },
     labels::{
         self, AdmissionPolicy, KtStatus, LabelHistory, LabelInputs, OperatorStatementEffects,
@@ -180,6 +180,124 @@ fn host_confidentiality_regains_after_non_roster_cause_clears_in_same_epoch() {
         )
         .unwrap();
     assert_eq!(history.ranges().len(), range_count);
+}
+
+#[test]
+fn reattestation_clears_provenance_without_an_epoch_advance_but_removal_does_not() {
+    let now = Timestamp::from_millis(1_000);
+    let space = SpaceId::from_bytes([21; 16]);
+    let device = DeviceId::from_bytes([3; 16]);
+    let inviter = DeviceId::from_bytes([9; 16]);
+    let mut rng = SeededRng::from_u64(101);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let mut member = inventory::Member {
+        certificate: unsafe_cert(),
+        custodian_class: rtk_types::CustodianClass::Sc1,
+        admission: AdmissionProvenance::new(Epoch(1), "join-link".into(), false, false),
+    };
+    assert_eq!(member.certificate.device, device);
+    let original_member = member.clone();
+
+    let mut reattested_input = base_input();
+    reattested_input.roster = vec![member.clone()];
+    let mut reattested_history = LabelHistory::new();
+    reattested_history
+        .advance(
+            Position {
+                epoch: Epoch(4),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &reattested_input,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        reattested_history.current().unwrap().decision.label,
+        ConfidentialityLabel::OpenSealed
+    );
+    member
+        .admission
+        .reattest(
+            Signed::sign(
+                Reattestation {
+                    space,
+                    device,
+                    inviter,
+                    epoch: Epoch(4),
+                    out_of_band_verified: true,
+                },
+                &key,
+            )
+            .unwrap(),
+            &key.verifying_key(),
+            true,
+            space,
+            device,
+        )
+        .unwrap();
+    reattested_input.roster = vec![member];
+    reattested_history
+        .advance(
+            Position {
+                epoch: Epoch(4),
+                seq: Seq(2),
+            },
+            Generation(1),
+            &reattested_input,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        reattested_history.current().unwrap().decision.label,
+        ConfidentialityLabel::HostConfidential
+    );
+
+    let mut removed_input = base_input();
+    removed_input.roster = vec![original_member];
+    let mut removed_history = LabelHistory::new();
+    removed_history
+        .advance(
+            Position {
+                epoch: Epoch(4),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &removed_input,
+            now,
+        )
+        .unwrap();
+    removed_input.roster.clear();
+    removed_history
+        .advance(
+            Position {
+                epoch: Epoch(4),
+                seq: Seq(2),
+            },
+            Generation(1),
+            &removed_input,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        removed_history.current().unwrap().decision.label,
+        ConfidentialityLabel::Sealed
+    );
+    removed_history
+        .advance(
+            Position {
+                epoch: Epoch(5),
+                seq: Seq(3),
+            },
+            Generation(1),
+            &removed_input,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        removed_history.current().unwrap().decision.label,
+        ConfidentialityLabel::HostConfidential
+    );
 }
 
 #[test]
@@ -587,8 +705,34 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
     )
     .unwrap();
     let mut log = DisclosureLedger::new(space);
+    assert_eq!(
+        log.authorize_intent(
+            event.clone(),
+            &key.verifying_key(),
+            &hist,
+            Generation(1),
+            now,
+            None,
+        )
+        .unwrap_err()
+        .outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+    let local_sink = Destination {
+        id: DestinationId([31; 16]),
+        name: "local sink".into(),
+        kind: DestinationKind::EgressWebhook,
+        placement: Placement::EndpointLocal,
+    };
     let authorized = log
-        .authorize_intent(event, &key.verifying_key(), &hist, Generation(1), now, None)
+        .authorize_intent(
+            event,
+            &key.verifying_key(),
+            &hist,
+            Generation(1),
+            now,
+            Some((&local_sink, &BTreeSet::new())),
+        )
         .unwrap();
     assert_eq!(
         log.apply(authorized, JournalAppend::Unavailable)
@@ -633,7 +777,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
             &hist,
             Generation(1),
             now,
-            None,
+            Some((&local_sink, &BTreeSet::new())),
         )
         .unwrap();
     let mut replayed = DisclosureLedger::new(space);
@@ -779,13 +923,15 @@ fn retention_waits_for_live_exposure_end_without_blocking_other_entries() {
 #[test]
 fn exported_object_line_uses_registration_counts_and_singular_words() {
     let rendered = ledger::ExportedObjects {
-        live: BTreeMap::from([("egress webhook:device:x".into(), 1)]),
+        live: BTreeMap::from([("egress webhook".into(), 1)]),
         historical: BTreeMap::new(),
         host_readable_disclosures: 1,
     }
     .render();
-    assert!(rendered.contains("1 live egress webhook"));
-    assert!(!rendered.contains("egress webhooks"));
+    assert_eq!(
+        rendered,
+        "Objects shared outside this space: 1 live egress webhook. Historical: none, 1 host-readable disclosure."
+    );
 }
 
 #[test]

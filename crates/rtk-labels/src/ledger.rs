@@ -212,9 +212,15 @@ impl DisclosureLedger {
                 "disclosure intent belongs to another space",
             ));
         }
+        let undeclared_is_host_operated = !matches!(
+            intent.path,
+            DisclosurePath::Link(
+                rtk_types::LinkLevel::L0 | rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2
+            ) | DisclosurePath::Snapshot
+        );
         let derived_host_operated = destination
             .map(|(destination, host_parties)| destination.placement.host_operated(host_parties))
-            .unwrap_or(false);
+            .unwrap_or(undeclared_is_host_operated);
         if intent.host_operated != derived_host_operated {
             return Err(Error::new(
                 Outcome::PolicyDenied,
@@ -591,9 +597,9 @@ impl DisclosureLedger {
                 DisclosurePath::CallRecording => "call recording",
                 DisclosurePath::Backup => "backup",
             };
-            // One registration/link may produce many notices or deliveries. The actor is the
-            // stable key available in the intent until the wire type carries a registration ID.
-            let key = format!("{name}:{}", e.intent.actor);
+            // One registration/link may produce many notices or deliveries. Until the wire
+            // intent carries a registration ID, each ledger entry is the countable object.
+            let key = name.to_owned();
             if e.counts_as_exposure() || e.state == DisclosureState::Authorized {
                 let map = if e.live(now) {
                     &mut live
@@ -624,9 +630,8 @@ impl ExportedObjects {
         let counts = |m: &BTreeMap<String, usize>, prefix: &str| {
             m.iter()
                 .map(|(key, n)| {
-                    let name = key.rsplit_once(':').map_or(key.as_str(), |(name, _)| name);
                     let plural = if *n == 1 { "" } else { "s" };
-                    format!("{n} {prefix}{name}{plural}")
+                    format!("{n} {prefix}{key}{plural}")
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -641,7 +646,7 @@ impl ExportedObjects {
             if self.historical.is_empty() {
                 "none".into()
             } else {
-                counts(&self.historical, "historical ")
+                counts(&self.historical, "expired ")
             },
             self.host_readable_disclosures,
             if self.host_readable_disclosures == 1 {
