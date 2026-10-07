@@ -13,9 +13,9 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 - **MPL-2.0 exception (§22.1 case by case).** `hpke-rs`, `hpke-rs-crypto` and `hpke-rs-rust-crypto` are MPL-2.0. They are the MLS provider's own HPKE (§22.6 row "HPKE: the MLS provider's HPKE — verify, may be MPL-2.0"), and Ratatoskr uses them instead of a second HPKE implementation (docs/ARCHITECTURE.md, `rtk-crypto`). MPL-2.0 is file-level copyleft: Ratatoskr does not modify those files, any modification would have to be published under MPL-2.0, and every artifact carries their license text and states where their source is available (decision B1). The exception is recorded per crate in `deny.toml`; no other MPL-2.0 crate is allowed.
 - **`pgp` without `bzip2`.** `pgp`'s default `bzip2` feature pulls `bzip2` 0.6 and through it `libbz2-rs-sys`, licensed `bzip2-1.0.6`, which is not in §22.1's allowed set. The entry sets `default-features = false`, so OpenPGP packets compressed with BZip2 are not supported.
-- **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `tracing`, `tracing-subscriber`, `biscuit-auth`, `bytes`, `tokio-tungstenite`, `str0m`, `mdns-sd`, `rusqlite`, `deadpool-postgres`, `wasmi`, `clap`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `str0m`'s `examples`, `rustls`'s TLS 1.2 code compiled in through other dependents).
+- **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `tracing`, `tracing-subscriber`, `biscuit-auth`, `str0m`, `mdns-sd`, `rusqlite`, `deadpool-postgres`, `wasmi`, `clap`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `str0m`'s `examples`, `rustls`'s TLS 1.2 code compiled in through other dependents).
 - **Native code (§22.2 inventory INV-1).** aws-lc (`aws-lc-sys`, C and assembly) through `rustls`/`tokio-rustls` and every TLS-using entry; `ring` (C and assembly) wherever other dependents enable `rustls-webpki`'s `ring` features (the `rcgen` entry no longer does); SQLite's C core through `rusqlite`'s `bundled` feature. Build scripts and proc macros (INV-2) are named per section where the crate has them.
-- **Duplicates (ED-22).** `deny.toml` sets `multiple-versions = "deny"`, so `cargo deny check bans` (run by `cargo xtask ci`) fails when the workspace's tree holds two versions of one crate on a tier-1 target; duplicates only among dev-dependencies are not in any artifact and are not counted. A duplicate forced by the listed versions is recorded in `deny.toml`'s `[bans] skip` with its cause: today `base64` 0.22 (`tokio-postgres`) beside 0.23 (`rcgen`'s `pem`), and `winnow` 0.7 beside 1.0 inside `toml` 0.9 (`toml` 1.1 uses only 1.0). The probe of every entry found 63 more pairs that the crates combining them must converge or record when they land: most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`), where the entries pin the generation `openmls_rust_crypto` 0.6 uses; one is a second WebSocket stack, since `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry. `rtk-crypto` landed with 16 of those pairs (the digest 0.10 and rand_core 0.6 generation of `opaque-ke`, `pgp`, `ssh-key`, `ed25519-dalek` and `x25519-dalek` beside the digest 0.11 and rand 0.10 generation of `hkdf`, `hmac`, `sha2` and the `hpke-rs` crates, plus `syn` 2 and 3 in build-time macros); each is a `skip` entry in `deny.toml` for the older version, with its cause.
+- **Duplicates (ED-22).** `deny.toml` sets `multiple-versions = "deny"`, so `cargo deny check bans` (run by `cargo xtask ci`) fails when the workspace's tree holds two versions of one crate on a tier-1 target; duplicates only among dev-dependencies are not in any artifact and are not counted. A duplicate forced by the listed versions is recorded in `deny.toml`'s `[bans] skip` with its cause: today `base64` 0.22 (`tokio-postgres`) beside 0.23 (`rcgen`'s `pem`), and `winnow` 0.7 beside 1.0 inside `toml` 0.9 (`toml` 1.1 uses only 1.0). The probe of every entry found 63 more pairs that the crates combining them must converge or record when they land: most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`), where the entries pin the generation `openmls_rust_crypto` 0.6 uses; one is a second WebSocket stack, since `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry. `rtk-crypto` landed with 16 of those pairs (the digest 0.10 and rand_core 0.6 generation of `opaque-ke`, `pgp`, `ssh-key`, `ed25519-dalek` and `x25519-dalek` beside the digest 0.11 and rand 0.10 generation of `hkdf`, `hmac`, `sha2` and the `hpke-rs` crates, plus `syn` 2 and 3 in build-time macros); each is a `skip` entry in `deny.toml` for the older version, with its cause. `rtk-net` landed with 31 more `skip` entries (30 crates): 26 crates are the `hpke` 0.14 generation that `ohttp`'s `rust-hpke` feature brings beside the MLS provider's (`aead`, `aes`, `aes-gcm`, `curve25519-dalek`, `elliptic-curve`, `p256`, `sha3`, `x25519-dalek` and their companions), and four come from other adopted crates (`nom` 7 under `x509-parser` beside `pgp`'s 8, `sha1` 0.11 under `tungstenite`, `synstructure` in a build-time macro, and `untrusted` 0.7 under `aws-lc-rs` beside `rustls-webpki`'s 0.9).
 
 ## Serialization, errors, logging
 
@@ -30,7 +30,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `serde_json`
 
 - **Version · license:** 1.0.151 · `MIT OR Apache-2.0`
-- **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `xtask` reads `cargo metadata`.
+- **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `rtk-net` persists local gateway-key checkpoints and ACME credentials as JSON; `xtask` reads `cargo metadata`.
 - **Alternatives considered:** `simd-json` (more `unsafe`, no need for its speed); a first-party JSON parser (rejected by P16: a complex format).
 - **Attack surface:** privileged position — parses untrusted JSON on the gateway, local API and MCP surfaces; unsafe/native — 14 `unsafe` sites and a build script; reachable code — the whole parser, fuzzed upstream; recursion is limited by default (keep `unbounded_depth` off); publishers — 4 crates beneath it, dtolnay; maintenance — very active; ownership — serde-rs project.
 - **Features:** `default-features = false`; `std`.
@@ -168,7 +168,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `sha2`
 
 - **Version · license:** 0.11.0 · `MIT OR Apache-2.0`
-- **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3).
+- **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3), and `rtk-net`'s SPKI and OHTTP configuration hashes.
 - **Alternatives considered:** `ring::digest` (second crypto library); `aws-lc-rs` digest (native code for a pure-Rust-available primitive).
 - **Attack surface:** privileged position — hashes untrusted input; unsafe/native — 53 `unsafe` sites (CPU-feature-dispatched assembly-like intrinsics); reachable code — compression function; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
 - **Features:** `default-features = false`; none (the default `alloc` and `oid` are unused).
@@ -184,7 +184,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `zeroize`
 
 - **Version · license:** 1.9.1 · `Apache-2.0 OR MIT`
-- **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20).
+- **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20), including `rtk-net`'s TLS PKCS#8 input, HTTP bodies, ACME credential export and OHTTP gateway key material and `rtk-ipc`'s token and bearer values (the protocol libraries keep their own key representations, governed upstream).
 - **Alternatives considered:** `secrecy` (named in §22.6 A-20; it wraps `zeroize` with a `Debug`-redacting box — Ratatoskr's own secret types already refuse `Debug`/`Display`/`Serialize`, so the extra wrapper adds nothing yet); hand-written volatile writes (would need `unsafe`).
 - **Attack surface:** privileged position — touches every secret buffer; unsafe/native — 18 `unsafe` sites (volatile writes and fences, its purpose); reachable code — small; publishers — 5 crates beneath it (`zeroize_derive` proc macro); maintenance — active; ownership — RustCrypto organization.
 - **Features:** `default-features = false`; `derive`. `rtk-ipc` adds `alloc` in its own manifest for `Zeroizing<String>` and `Zeroizing<Vec<u8>>` (the `Zeroize` impls for `String` and `Vec`), so the crate builds on its own, not only beside crates that already enable it.
@@ -200,7 +200,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `rand_core`
 
 - **Version · license:** 0.6.4 · `MIT OR Apache-2.0`
-- **Why:** the `CryptoRngCore` trait behind `rtk-crypto::Rng` (injected randomness, architecture §3.1 rule 5) and `OsRng` through `getrandom` at the edges; the version the MLS provider and dalek crates use.
+- **Why:** the `CryptoRngCore` trait behind `rtk-crypto::Rng` (injected randomness, architecture §3.1 rule 5), `rtk-ipc`'s client-token minting and `rtk-net`'s optional OHTTP gateway-seed generation, which take the same injected `&mut dyn CryptoRngCore`, and `OsRng` through `getrandom` at the edges; the version the MLS provider and dalek crates use.
 - **Alternatives considered:** `rand` (larger; only the core traits and the OS source are needed).
 - **Attack surface:** privileged position — the source of all key material at the edges; unsafe/native — 2 `unsafe` sites; `getrandom` calls the OS; reachable code — small; publishers — 3 crates beneath it; maintenance — active (0.6 is the previous generation, kept for OpenMLS compatibility); ownership — rust-random organization.
 - **Features:** `default-features = false`; `getrandom` (the OS generator behind `OsRng`).
@@ -208,7 +208,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `rand_chacha`
 
 - **Version · license:** 0.3.1 · `MIT OR Apache-2.0`
-- **Why:** the seeded deterministic RNG for the rehearsal harness and replay (§15.4: randomness is injected and recorded).
+- **Why:** the seeded deterministic RNG for the rehearsal harness and replay (§15.4: randomness is injected and recorded), and the injected RNG in `rtk-ipc`'s and `rtk-net`'s tests, which prove token minting and gateway-seed generation deterministically without giving production code its own randomness source.
 - **Alternatives considered:** a first-party ChaCha RNG (not worth re-implementing); `rand_pcg` (not cryptographic, and harness seeds also drive key generation).
 - **Attack surface:** privileged position — none in production (tests and harness); unsafe/native — 1 `unsafe` site; reachable code — small; publishers — 6 crates beneath it; maintenance — previous generation of rust-random, kept aligned with OpenMLS's provider; ownership — rust-random organization.
 - **Features:** `default-features = false`; none (the default `std` is unused).
@@ -269,7 +269,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
 - **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
 - **Attack surface:** privileged position — owns sockets, files, child processes and signals; unsafe/native — 1,035 `unsafe` sites (I/O drivers, schedulers, `mio`, `libc`); reachable code — the network and process I/O paths; publishers — 13 crates beneath it; maintenance — very active, security policy and fast releases; ownership — tokio-rs organization.
-- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`.
+- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`; `test-util` in `rtk-net`'s dev-dependencies. `rtk-net` runs its connection futures under the caller's task and spawns no detached connection tasks.
 
 ### `tokio-util`
 
@@ -282,18 +282,34 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `futures`
 
 - **Version · license:** 0.3.34 · `MIT OR Apache-2.0`
-- **Why:** stream and future combinators (`StreamExt`, `unfold`, `select_all`) used with tokio and axum bodies; the runtime-agnostic bounded channel (`channel::mpsc`) behind `rtk-proto`'s in-memory `FrameTransport`, which tier 0 cannot take from tokio.
+- **Why:** stream and future combinators (`StreamExt`, `unfold`, `select_all`) used with tokio and axum bodies, and the `SinkExt`/`StreamExt` methods `rtk-net` calls on the WebSocket stream (it starts no executor); the runtime-agnostic bounded channel (`channel::mpsc`) behind `rtk-proto`'s in-memory `FrameTransport`, which tier 0 cannot take from tokio.
 - **Alternatives considered:** `futures-util` alone (a narrower import; worth switching to when narrowing defaults); a hand-written waker-based queue in `rtk-proto` (a first-party async primitive to maintain instead of an adopted one); tokio's `mpsc` (would put the async runtime into a tier-0 contract crate).
 - **Attack surface:** privileged position — none; unsafe/native — no `unsafe` sites in the facade, some in `futures-util` and `futures-channel` beneath; reachable code — combinators and the bounded channel; publishers — 15 crates beneath it; maintenance — maintained by the Rust project; ownership — rust-lang.
-- **Features:** `default-features = false`; `std` in `rtk-proto` (for `channel::mpsc`; it also enables `futures-util`'s `io` and `channel` modules), `std` and `executor` in `rtk-proto`'s dev-dependencies (`block_on` in its tests); none in `rtk-testkit` (only `stream::unfold`). The default `async-await` is unused.
+- **Features:** `default-features = false`; `std` in `rtk-proto` (for `channel::mpsc`; it also enables `futures-util`'s `io` and `channel` modules), `std` and `executor` in `rtk-proto`'s dev-dependencies (`block_on` in its tests); none in `rtk-testkit` (only `stream::unfold`) and none in `rtk-net`'s library (only `SinkExt` and `StreamExt`); `async-await` in `rtk-net`'s dev-dependencies (`futures::poll!` in its tests). The default `async-await` is otherwise unused.
 
 ### `bytes`
 
 - **Version · license:** 1.12.1 · `MIT`
-- **Why:** shared byte buffers across hyper, axum, tokio codecs and frames.
+- **Why:** shared byte buffers across hyper, axum, tokio codecs and frames; `Bytes::from_owner` lets `rtk-net` keep zeroizing request storage as an HTTP body without another copy.
 - **Alternatives considered:** `Vec<u8>` everywhere (copies at every HTTP boundary).
 - **Attack surface:** privileged position — holds untrusted payloads; unsafe/native — 150 `unsafe` sites (reference-counted buffer internals); reachable code — buffer slicing; publishers — none beneath it; maintenance — active; ownership — tokio-rs organization.
 - **Features:** `default-features = false`; `std` (its only default; `hyper` and `http-body-util` enable it too).
+
+### `http`
+
+- **Version · license:** 1.5.0 · `MIT OR Apache-2.0`
+- **Why:** the one HTTP vocabulary (methods, headers, status codes, URIs) that `hyper` and `instant-acme` share, which `rtk-net` also uses for its request and ACME transport records, so no private header types that fail to interoperate.
+- **Alternatives considered:** a hand-written HTTP grammar (rejected by P16); private header and status types (they would not interoperate with `hyper` and `instant-acme`).
+- **Attack surface:** privileged position — holds untrusted header and URI bytes that `hyper` hands it; unsafe/native — 64 `unsafe` sites (header-value and byte-string handling), no build script; reachable code — header, method, status and URI parsing, bounded by `rtk-net` before it gets here; publishers — 2 crates beneath it; maintenance — active; ownership — hyperium.
+- **Features:** `default-features = false`; `std`.
+
+### `http-body-util`
+
+- **Version · license:** 0.1.5 · `MIT`
+- **Why:** `rtk-net`'s bounded body consumption (a body is collected only up to its limit, before allocation grows) and its full outbound bodies; the body combinators `hyper` interoperates with.
+- **Alternatives considered:** duplicating the body trait's frame handling in `rtk-net`.
+- **Attack surface:** privileged position — buffers untrusted bodies; unsafe/native — 1 `unsafe` site, no build script; reachable code — body collection and combinators; publishers — 6 crates beneath it; maintenance — active; ownership — hyperium.
+- **Features:** `default-features = false`; none.
 
 ### `axum`
 
@@ -306,18 +322,18 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `hyper`
 
 - **Version · license:** 1.12.0 · `MIT`
-- **Why:** HTTP/1.1 (and HTTP/2 where enabled) for servers and the pinned-address outbound client in `rtk-net` (§22.6 A-07).
-- **Alternatives considered:** a first-party HTTP parser (rejected by P16).
+- **Why:** HTTP/1.1 (and HTTP/2 where enabled) for servers and the pinned-address outbound client in `rtk-net` (§22.6 A-07): its connection API takes `rtk-net`'s tracked TLS stream and keeps the driver owned by the request future, so GETs and effect-bearing requests share one first-application-write boundary.
+- **Alternatives considered:** a first-party HTTP parser (rejected by P16); `reqwest` for outbound effects (guessing write progress from its errors would misclassify ambiguous effects).
 - **Attack surface:** privileged position — parses HTTP from the internet; unsafe/native — 63 `unsafe` sites; `httparse` beneath; reachable code — request/response parsing and body framing; publishers — 24 crates beneath it; maintenance — very active, with a security policy; ownership — hyperium (Sean McArthur).
-- **Features:** `default-features = false` (its defaults are empty); members add `server`, `client`, `http1` as needed.
+- **Features:** `default-features = false` (its defaults are empty); members add `server`, `client`, `http1` as needed (`rtk-net` takes `client` and `http1`: no HTTP/2 or HTTP/3).
 
 ### `hyper-util`
 
 - **Version · license:** 0.1.21 · `MIT`
-- **Why:** the tokio I/O adapter (`TokioIo`) and tower glue (`TowerToHyperService`) to serve axum over a custom TLS accept loop (`rtk-testkit`, the broker).
+- **Why:** the tokio I/O adapter (`TokioIo`) and tower glue (`TowerToHyperService`) to serve axum over a custom TLS accept loop (`rtk-testkit`, the broker), and the adapter `rtk-net` hands `hyper` its stream through, so no first-party unsafe buffer translation.
 - **Alternatives considered:** copying the small adapters (they track hyper's traits closely).
 - **Attack surface:** privileged position — sits on the same untrusted connections as hyper; unsafe/native — 17 `unsafe` sites; reachable code — adapters, and the legacy client when enabled; publishers — 41 crates beneath it; maintenance — active; ownership — hyperium.
-- **Features:** `default-features = false` (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed.
+- **Features:** `default-features = false` (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed (`rtk-net` takes `tokio`).
 
 ### `tower`
 
@@ -330,10 +346,10 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `tokio-tungstenite`
 
 - **Version · license:** 0.30.0 · `MIT`
-- **Why:** WebSocket framing (§22.6 A-08, SP-15), the broker's primary binding and the endpoint client.
+- **Why:** WebSocket framing (§22.6 A-08, SP-15), the broker's primary binding and the endpoint client. `rtk-net` runs the handshake over its own already validated TLS stream, with message and frame limits, wire budgets and deadlines enforced; no library URL-dialing function is used.
 - **Alternatives considered:** `fastwebsockets` (fewer users, more `unsafe`); axum's `ws` alone (server side only; endpoints also dial out).
 - **Attack surface:** privileged position — parses WebSocket frames from the network; unsafe/native — none in its own source; `tungstenite` beneath; message and frame size limits must be configured; reachable code — handshake and frame parsing; publishers — 69 crates beneath it; maintenance — active; ownership — Snapview.
-- **Features:** defaults (`connect`, `handshake`) plus `rustls-tls-native-roots`. The native-roots option suits public brokers; private deployments pin a CA through `rtk-net`'s rustls configuration instead. `axum`'s `ws` feature would compile its own `tokio-tungstenite` 0.29 beside this 0.30 entry; aligning the entry with axum's version avoids the second WebSocket parser (and the duplicate `cargo deny` refuses).
+- **Features:** `default-features = false`; `handshake` only. The default `connect` (the library's own dialing and TLS connector) and `rustls-tls-native-roots` are off: `rtk-net` dials through its validated destination policy and its own `rustls` configuration, and private deployments pin a CA there instead of trusting native roots. `axum`'s `ws` feature would compile its own `tokio-tungstenite` 0.29 beside this 0.30 entry; aligning the entry with axum's version avoids the second WebSocket parser (and the duplicate `cargo deny` refuses).
 
 ### `rustls`
 
@@ -341,7 +357,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** TLS 1.3 for every connection (§22.6 A-04, SP-2), with aws-lc-rs as the recorded provider.
 - **Alternatives considered:** OpenSSL bindings (large native surface, `unsafe` FFI); `ring` as provider (an alternative §22.3 allows; aws-lc-rs is the default for its FIPS lineage and post-quantum key exchange).
 - **Attack surface:** privileged position — terminates TLS from the internet and holds server keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`), but aws-lc (C and assembly) beneath (INV-1); reachable code — handshake and record layer, certificate validation via `rustls-webpki`; publishers — 26 crates beneath it; maintenance — very active, audited, with a security policy; ownership — rustls project (ISRG/Prossimo funded).
-- **Features:** `default-features = false`; `aws_lc_rs`, `std`, `logging`. Other dependents (`tokio-tungstenite`, `reqwest`, `lettre`) compile in `tls12`; Ratatoskr's configurations pin TLS 1.3 with `with_protocol_versions(&[&TLS13])` (as `rtk-testkit` does), which is what keeps TLS 1.2 off.
+- **Features:** `default-features = false`; `aws_lc_rs`, `std`, `logging`. Other dependents (`tokio-tungstenite`, `reqwest`, `lettre`) compile in `tls12`; Ratatoskr's configurations pin TLS 1.3 with `with_protocol_versions(&[&TLS13])` (as `rtk-testkit` does), which is what keeps TLS 1.2 off. `rtk-net`'s dev-dependencies enable `tls12` only to prove that refusal. Its runtime configurations allow TLS 1.3 only, in the order TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256, with client early data, server early data and session tickets disabled and no key logger; certificate validity reads the injected `rtk-env` clock.
 
 ### `tokio-rustls`
 
@@ -349,7 +365,47 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** async TLS streams over tokio for servers, clients and the test fakes.
 - **Alternatives considered:** `hyper-rustls` (HTTP-specific; the broker and IPC also need raw TLS streams).
 - **Attack surface:** privileged position — wraps untrusted TLS streams; unsafe/native — none in its own source; reachable code — thin adapter; publishers — 35 crates beneath it; maintenance — active; ownership — rustls project.
-- **Features:** `default-features = false`; `aws_lc_rs`.
+- **Features:** `default-features = false`; `aws_lc_rs`. `rtk-net` runs connect plus handshake under one deadline.
+
+### `webpki-roots`
+
+- **Version · license:** 1.0.9 · `CDLA-Permissive-2.0`
+- **Why:** the Mozilla root set `rtk-net` uses as its public trust anchors, selected explicitly so trust does not depend on the machine's ambient roots; private deployments replace this set entirely with their pinned CA roots.
+- **Alternatives considered:** the operating system's roots through `rustls-native-certs` (less reproducible trust decisions, and they change under the machine).
+- **Attack surface:** privileged position — supplies the trust decisions for public TLS; unsafe/native — no `unsafe`, it is data; reachable code — a static array of trust anchors; publishers — 7 crates beneath it; maintenance — maintained alongside the Mozilla root program; ownership — rustls project.
+- **Features:** `default-features = false`; none.
+
+### `x509-parser`
+
+- **Version · license:** 0.18.1 · `MIT OR Apache-2.0`
+- **Why:** bounded DER parsing in `rtk-net` of a peer certificate's SPKI (for pinning hashes) and validity period. X.509 is a complex format and is adopted (P16); signature, chain and name validation stay with `rustls` and its webpki.
+- **Alternatives considered:** hand-parsed DER (rejected by P16).
+- **Attack surface:** privileged position — parses hostile certificate ASN.1 from the network; unsafe/native — no `unsafe` of its own, `nom` and `der-parser` beneath; reachable code — certificate parsing, with `rtk-net` bounding the input to 64 KiB per certificate; publishers — 29 crates beneath it; maintenance — maintained; ownership — rusticata organization.
+- **Features:** `default-features = false`; none, so no verification backend and no second TLS verifier.
+
+### `url`
+
+- **Version · license:** 2.5.8 · `MIT OR Apache-2.0`
+- **Why:** URI syntax and WHATWG IPv4-spelling detection in `rtk-net`, applied after its own raw-authority checks reject credentials, case and dot tricks and numeric obfuscation; the standardized grammar is adopted instead of a hand-written general URL parser.
+- **Alternatives considered:** hand-written general URL parsing (rejected by P16).
+- **Attack surface:** privileged position — parses untrusted URL strings; unsafe/native — 1 `unsafe` site, no build script, and `idna` beneath it; reachable code — URL parsing, with the raw URL and the normalized identity both checked before DNS; publishers — 31 crates beneath it; maintenance — active; ownership — servo/rust-url.
+- **Features:** `default-features = false`; `std`.
+
+### `idna`
+
+- **Version · license:** 1.1.0 · `MIT OR Apache-2.0`
+- **Why:** strict canonical IDNA A-label validation in `rtk-net`. International domain normalization is adopted, not approximated by ASCII filtering, and a non-canonical spelling is rejected instead of silently normalized, so policy inputs stay canonical.
+- **Alternatives considered:** accepting the library's normalization silently (it would hide a non-canonical policy input); ASCII filtering (not IDNA).
+- **Attack surface:** privileged position — normalizes untrusted domain names; unsafe/native — 16 `unsafe` sites, no build script; reachable code — Unicode mapping and normalization with the ICU4X tables beneath it, inputs capped at the shared sink URL limit; publishers — 28 crates beneath it; maintenance — active; ownership — servo/rust-url with ICU4X.
+- **Features:** `default-features = false`; `std`, `compiled_data`.
+
+### `hickory-resolver`
+
+- **Version · license:** 0.26.3 · `MIT OR Apache-2.0`
+- **Why:** `rtk-net`'s system-configured DNS resolution, which queries A and AAAA explicitly and checks each query's outcome (libc `getaddrinfo` may suppress a family). Its DNS cache is off and names are absolute, so a retry validates fresh answers without search-domain substitution.
+- **Alternatives considered:** `reqwest`'s default resolver (it cannot implement this policy); libc `getaddrinfo` (it can suppress a family and hides per-query outcomes).
+- **Attack surface:** privileged position — parses DNS responses and reads the resolver configuration; unsafe/native — 4 `unsafe` sites; reachable code — resolution and DNS socket I/O, where only a definitive no-data is accepted for an absent family and a timeout or SERVFAIL fails the whole lookup; publishers — 98 crates beneath it; maintenance — active; ownership — Hickory DNS organization.
+- **Features:** `default-features = false`; `tokio`, `system-config`. No DoH, QUIC, recursion or independent TLS connector.
 
 ### `rcgen`
 
@@ -357,7 +413,15 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** X.509 generation for the test CA (`rtk-testkit`), the custodian egress proxy's local CA, and private-CA deployments.
 - **Alternatives considered:** OpenSSL CLI at test time (an external program and files); `x509-cert` builder (lower level).
 - **Attack surface:** privileged position — creates CA keys (in production, the custodian's local CA); unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); its `aws_lc_rs` backend reuses the aws-lc already in the tree (the default `ring` backend is off); reachable code — DER encoding of locally chosen parameters only; publishers — 59 crates beneath it; maintenance — active; ownership — rustls project.
-- **Features:** `default-features = false`; `aws_lc_rs` (the provider `rustls` already uses; implies `crypto`) and `pem`. The default `ring` is dropped, so `ring` is not in the tree.
+- **Features:** `default-features = false`; `aws_lc_rs` (the provider `rustls` already uses; implies `crypto`) and `pem`; `rtk-net`'s dev-dependencies add `x509-parser`, to verify and sign the ACME test CSR. The default `ring` is dropped, so `ring` is not in the tree. `rtk-net`'s integration tests use it for a real private CA and matching leaf keys; production has no test bypass and no invalid-certificate switch.
+
+### `instant-acme`
+
+- **Version · license:** 0.8.5 · `Apache-2.0`
+- **Why:** RFC 8555 account custody, challenge workflow, CSR finalization and issuance for `rtk-net`'s optional `acme` feature. The wrapper takes injected timestamps for renewal decisions instead of the upstream wall-clock polling and ARI scheduling, and leaves challenge provisioning and persistence to the assembly as explicit steps rather than hidden DNS writes.
+- **Alternatives considered:** writing ACME ourselves (rejected by P16); a full automatic listener manager (it would duplicate `rtk-broker`'s lifecycle ownership).
+- **Attack surface:** privileged position — handles CA JSON and JWS and holds ACME account private keys; unsafe/native — no `unsafe` of its own, aws-lc-rs signing beneath; reachable code — directory, order, challenge and finalization flows, with every CA URL (including those learned from the directory) fetched through `rtk-net`; publishers — 46 crates beneath it; maintenance — active; ownership — djc/instant-acme.
+- **Features:** `default-features = false`; `aws-lc-rs` only, so the default `hyper-rustls` HTTP connector is not compiled in. `Apache-2.0` is allowed by `deny.toml`.
 
 ### `reqwest`
 
@@ -381,7 +445,15 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** Oblivious HTTP (RFC 9458, §22.6 A-18) client, relay and gateway (`rtk-net` feature `ohttp`).
 - **Alternatives considered:** `ohttp-gateway`-style services (not a library); first-party OHTTP (a protocol, adopted under P16).
 - **Attack surface:** privileged position — decapsulates requests from anonymous clients at the gateway; unsafe/native — 63 `unsafe` sites and a build script; it brings its own `hpke` crate (a second HPKE beside `hpke-rs`, accepted because OHTTP's key configuration format is tied to it); reachable code — encapsulation parsing and HPKE open; publishers — 86 crates beneath it; maintenance — maintained by its author (Mozilla); ownership — Martin Thomson.
-- **Features:** `default-features = false`; `rust-hpke`, `server`, `client`.
+- **Features:** `default-features = false`; `rust-hpke`, `server`, `client`; never `unsafe-print-secrets`, NSS or streaming. `rtk-net` passes constant known-supported suites, so untrusted input cannot reach the upstream constructor assertions, and makes no independent interoperability or security-review claim.
+
+### `bhttp`
+
+- **Version · license:** 0.8.0 · `MIT OR Apache-2.0`
+- **Why:** RFC 9292 Binary HTTP inner messages for `rtk-net`'s optional `ohttp` feature; custom framing would harm RFC 9458 interoperability.
+- **Alternatives considered:** a first-party Binary HTTP framer (it would diverge from the format `ohttp` peers expect).
+- **Attack surface:** privileged position — parses hostile lengths, fields and control data out of decapsulated requests; unsafe/native — 1 `unsafe` site; reachable code — the Binary HTTP request parser, with the outer size capped before parsing and only unauthenticated HTTPS GETs without headers, body or trailers reaching the gateway API; publishers — 6 crates beneath it; maintenance — the same project as `ohttp`; ownership — Martin Thomson.
+- **Features:** `default-features = false`; none, so no textual HTTP parser and no streaming feature.
 
 ### `str0m`
 
@@ -480,7 +552,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `data-encoding`
 
 - **Version · license:** 2.11.1 · `MIT`
-- **Why:** base64url, base32 and hex for links, locators, QR payloads and display strings, with strict canonical decoding.
+- **Why:** base64url, base32 and hex for links, locators, QR payloads and display strings, with strict canonical decoding; `rtk-net`'s ACME test fixture decodes RFC 8555 base64url CSR payloads with it instead of a second base64 implementation.
 - **Alternatives considered:** `base64` (base64 only, and its strictness options are easier to get wrong); first-party encoders (few lines each, but non-canonical decodings are a known parser pitfall).
 - **Attack surface:** privileged position — decodes untrusted strings from links and fragments; unsafe/native — 6 `unsafe` sites; reachable code — decoders; publishers — none beneath it; maintenance — maintained, low churn; ownership — Julien Cretin (ia0).
 - **Features:** `default-features = false`; `alloc` (encoding to `String`, decoding to `Vec`).
@@ -496,7 +568,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `proptest`
 
 - **Version · license:** 1.11.0 · `MIT OR Apache-2.0`
-- **Why:** property tests for every parser of untrusted input (architecture §3.1 rule 8, ED-12); dev-dependency only.
+- **Why:** property tests for every parser of untrusted input (architecture §3.1 rule 8, ED-12), including `rtk-net`'s destination, certificate and OHTTP parsers; dev-dependency only.
 - **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (complements it for fuzzing; not a replacement for in-suite properties).
 - **Attack surface:** privileged position — none (tests only, never in a shipped binary); unsafe/native — 7 `unsafe` sites; reachable code — test-time only; publishers — 27 crates beneath it; maintenance — active; ownership — proptest-rs organization.
 - **Features:** `default-features = false`; `std` (strategies from regular expressions). The default `fork`, `timeout` and `bit-set` are unused.
@@ -508,161 +580,3 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).
-
-## tokio
-
-- **Used by:** `rtk-net` for sockets, deadlines, and asynchronous I/O; test utilities only in dev dependencies.
-- **Why:** the architecture's single async runtime. Alternatives: other runtimes would duplicate scheduling and I/O contracts.
-- **Attack surface:** privileged socket and timer implementation, including platform unsafe code; tokio-rs organization, actively maintained. rtk-net owns its futures and does not spawn detached connection tasks.
-- **Features:** existing workspace runtime, net, I/O, time and synchronization features; `test-util` in tests.
-
-## futures
-
-- **Used by:** `rtk-net` for the adopted WebSocket sink/stream API.
-- **Why:** the standard futures ecosystem's extension methods; alternatives are manual polling of the same traits.
-- **Attack surface:** generic asynchronous coordination, some unsafe internals; rust-lang futures organization, maintained. No executor is started by rtk-net.
-- **Features:** inherited workspace features; no additional feature requests.
-
-## bytes
-
-- **Used by:** `rtk-net` HTTP bodies and ACME transport.
-- **Why:** the common adopted HTTP buffer type. `Bytes::from_owner` retains zeroizing request storage without another body copy.
-- **Attack surface:** reference-counted buffers with unsafe internals, no parser; tokio-rs organization, active. Alternative: repeated Vec copies into the same HTTP stack.
-- **Features:** inherited workspace features.
-
-## http
-
-- **Used by:** `rtk-net` methods, headers, status codes and ACME transport records.
-- **Why:** one HTTP vocabulary shared by Hyper and instant-acme; avoids incompatible private header types.
-- **Attack surface:** untrusted header/URI parsers; hyperium organization, active; bounded by rtk-net. Alternative: hand-written HTTP grammar, rejected by P16.
-- **Features:** defaults off; `std`.
-
-## http-body-util
-
-- **Used by:** `rtk-net` bounded HTTP body consumption and full outbound bodies.
-- **Why:** interoperable HTTP body combinators. Alternative: duplicating the body trait's frame handling.
-- **Attack surface:** body flow and buffering; hyperium organization, active. rtk-net bounds bodies before allocation grows.
-- **Features:** defaults off.
-
-## hyper
-
-- **Used by:** `rtk-net` for effect-bearing HTTP over a tracked TLS stream.
-- **Why:** Hyper's connection API accepts the tracked TLS stream and keeps the driver owned by the request future. Both GETs and effect-bearing requests share the first application-write boundary.
-- **Attack surface:** untrusted HTTP parsing and framing, including httparse unsafe optimizations; hyperium organization, active and broadly exercised. Alternative: guessing write progress from reqwest errors would misclassify ambiguous effects.
-- **Features:** workspace version; `client`, `http1`. No HTTP/2 or HTTP/3 is selected by rtk-net.
-
-## hyper-util
-
-- **Used by:** `rtk-net` for the Tokio I/O adapter used by Hyper.
-- **Why:** the adopted adapter avoids unsafe buffer translation in first-party code. Alternative: maintaining the adapter ourselves.
-- **Attack surface:** buffer adaptation and runtime glue; hyperium organization, active.
-- **Features:** workspace version with `tokio`.
-
-## tokio-tungstenite
-
-- **Used by:** `rtk-net` WebSocket framing over its already validated TLS stream.
-- **Why:** fragmentation, masking, control frames and close behavior must be adopted (P16). Alternative: another tungstenite-family wrapper adds no benefit.
-- **Attack surface:** hostile WebSocket/upgrade parser; snapview/tungstenite maintainers, active. Message/frame limits, wire budgets and deadlines are enforced. No library URL-dialing function is used.
-- **Features:** `handshake` only; native roots and the unused dialing/TLS connector are disabled.
-
-## rustls
-
-- **Used by:** `rtk-net` client/server TLS, private CA validation, mutual TLS and SPKI pinning.
-- **Why:** mandated TLS implementation. Alternative: ring provider is permitted by the PRD, but this implementation records aws-lc-rs only.
-- **Attack surface:** privileged TLS parser, certificate verification and session keys; rustls organization, active. aws-lc-rs brings maintained native AWS-LC code and its licenses. No unsafe first-party code.
-- **Features:** existing workspace defaults off with `aws_lc_rs`, `std`, `logging`; `tls12` is enabled only by a dev dependency to prove refusal. Runtime configurations explicitly allow TLS 1.3 only. Recorded suites, in order: TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256. Client early data, server early data and session tickets are disabled; no key logger. Certificate validation reads the injected rtk-env Clock.
-
-## tokio-rustls
-
-- **Used by:** `rtk-net` TLS stream handshakes.
-- **Why:** adopted rustls/Tokio adapter; alternatives duplicate delicate asynchronous TLS state handling.
-- **Attack surface:** cryptographic I/O coordination; rustls organization, active. Connect plus handshake run under one deadline.
-- **Features:** existing defaults-off `aws_lc_rs` configuration.
-
-## webpki-roots
-
-- **Used by:** `rtk-net` public trust-root set.
-- **Why:** explicitly selected Mozilla roots, independent of ambient machine root modification. Private deployments replace this set entirely with their pinned CA roots.
-- **Attack surface:** trust decisions from root data; rustls organization and Mozilla root program, maintained. Alternative: ambient OS roots with less reproducible trust.
-- **Features:** defaults off.
-
-## x509-parser
-
-- **Used by:** `rtk-net` bounded DER parsing for SPKI hashes and certificate validity periods.
-- **Why:** X.509 is a complex format and must be adopted. Signature/chain/name validation remains rustls/webpki's job.
-- **Attack surface:** hostile certificate ASN.1 parser and nom/der-parser dependencies; rusticata organization, maintained. Input is bounded to 64 KiB per certificate. Alternative: hand-parsed DER, rejected by P16.
-- **Features:** defaults off; no verification backend or second TLS verifier.
-
-## url
-
-- **Used by:** `rtk-net` URI syntax and WHATWG IPv4 spelling detection.
-- **Why:** standardized URL grammar after raw authority checks reject credentials, case/dot tricks and numeric obfuscation. Alternative: hand-written general URL parsing.
-- **Attack surface:** untrusted strings and IDNA machinery; servo/rust-url maintainers, active. The raw URL and normalized identity are checked before DNS.
-- **Features:** defaults off; `std`.
-
-## idna
-
-- **Used by:** `rtk-net` strict canonical IDNA A-label validation.
-- **Why:** international domain normalization is adopted, not approximated with ASCII filtering. Alternative: accepting library normalization silently would hide a noncanonical policy input.
-- **Attack surface:** Unicode/ICU tables and normalization; rust-url/ICU4X maintainers, active. Inputs capped at the shared sink URL limit.
-- **Features:** defaults off; `std`, `compiled_data`.
-
-## hickory-resolver
-
-- **Used by:** `rtk-net` system-configured DNS resolution.
-- **Why:** explicitly queries both A and AAAA and checks each query outcome; libc/getaddrinfo may suppress a family. DNS cache is disabled and names are absolute, so retries validate new answers without search-domain substitutions.
-- **Attack surface:** hostile DNS parser, resolver configuration and DNS sockets; Hickory organization, actively maintained. Only definitive no-data is accepted for an absent family; timeout/SERVFAIL fails the entire lookup. Alternative: reqwest's default resolver cannot implement this policy.
-- **Features:** defaults off; `tokio`, `system-config`. No DoH, QUIC, recursion or independent TLS connector.
-
-## zeroize
-
-- **Used by:** `rtk-net` TLS PKCS#8 input, HTTP bodies, ACME credential export and OHTTP gateway IKM.
-- **Why:** adopted erasure containers; no Debug/Display/Serialize is exposed on first-party secret wrappers. Alternative: ordinary Vec drop does not erase memory.
-- **Attack surface:** memory-erasure primitive with platform internals; RustCrypto organization, active. Protocol libraries retain their own key representations, governed by their upstream implementations.
-- **Features:** inherited workspace `derive`.
-
-## instant-acme
-
-- **Used by:** `rtk-net`, optional `acme` feature.
-- **Why:** maintained RFC 8555 implementation for account custody, challenge workflow, CSR finalization and issuance. Apache-2.0 is allowed by deny.toml. Alternative: writing ACME would violate P16; a full automatic listener manager would duplicate rtk-broker's lifecycle ownership.
-- **Attack surface:** CA JSON/JWS, account private keys and aws-lc-rs signing; djc/instant-acme, maintained (0.8.5). All CA URLs go through rtk-net, including URLs learned from the directory. Challenge provisioning and persistence belong to the assembly, exposed as explicit steps rather than hidden DNS writes.
-- **Features:** defaults off; `aws-lc-rs` only. In particular, no default `hyper-rustls` HTTP connector. The wrapper does not use upstream wall-clock polling/ARI scheduling; renewal decisions take injected timestamps.
-
-## ohttp
-
-- **Used by:** `rtk-net`, optional `ohttp` feature.
-- **Why:** adopted RFC 9458 encapsulation; alternatives require implementing HPKE protocol details. MIT OR Apache-2.0 is allowed by deny.toml.
-- **Attack surface:** hostile encrypted requests/configurations and private HPKE state; martinthomson/ohttp, maintained. The component internally uses rust-hpke 0.14 and its own RustCrypto stack, distinct from the project's MLS hpke-rs provider; this duplication is confined to the adopted optional component. No independent interoperability or security-review claim is made.
-- **Features:** existing defaults-off `rust-hpke`, `server`, `client`; never `unsafe-print-secrets`, NSS or streaming. Constant known-supported suites prevent upstream constructor assertions on untrusted input.
-
-## bhttp
-
-- **Used by:** `rtk-net`, optional `ohttp` feature.
-- **Why:** adopted RFC 9292 binary HTTP inner messages. Alternative: custom framing would harm RFC 9458 interoperability.
-- **Attack surface:** hostile binary HTTP lengths, fields and control data; same maintained project as ohttp. Outer size is capped before parsing; only unauthenticated HTTPS GETs without headers/body/trailers reach the gateway API.
-- **Features:** defaults off, no textual HTTP parser or streaming feature.
-
-## rand_core
-
-- **Used by:** `rtk-net`'s optional OHTTP gateway-seed generation API.
-- **Why:** uses the same injected `&mut dyn CryptoRngCore` 0.6 contract as rtk-crypto. The adopted OHTTP and TLS implementations have their own internal RNGs.
-- **Attack surface:** RNG interface and existing OS entropy support; rust-random organization, maintained. Alternative: a second first-party RNG abstraction.
-- **Features:** inherited workspace `getrandom`.
-
-## rcgen (dev)
-
-- **Used by:** `rtk-net` integration tests for an actual private CA, matching leaf keys and CSR creation.
-- **Why:** rtk-testkit is a stub on this branch and outside the assignment; the fixture lives in the owned crate. Production has no test bypass or invalid-certificate switch.
-- **Attack surface:** test-only certificate generator, rustls organization, active. Alternative: fixed checked-in secret test keys or skipped TLS checks.
-- **Features:** inherited workspace features plus dev-only `x509-parser` for verifying and signing the ACME test CSR. instant-acme also uses rcgen internally under its aws-lc-rs feature.
-
-## rand_chacha (dev)
-
-- **Used by:** `rtk-net` deterministic injected-RNG tests.
-- **Why:** existing workspace RNG implementation, no new algorithm or production RNG path.
-- **Attack surface:** test-only; rust-random organization, maintained. Alternative: hand-written fake entropy would not satisfy the actual CryptoRngCore API.
-- **Features:** inherited workspace features.
-
-The existing `sha2`, `serde`, `serde_json`, `thiserror`, and `proptest` entries also cover rtk-net. SHA-256 computes SPKI/configuration hashes; serde JSON persists local gateway-key checkpoints and ACME credentials; thiserror exposes bounded typed errors; proptest exercises untrusted destination, certificate and OHTTP parsers. Their versions and features are reused unchanged.
-
-The existing `data-encoding` entry also covers the rtk-net ACME test fixture, which decodes RFC 8555 base64url CSR payloads without adding another base64 implementation.
