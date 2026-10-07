@@ -44,7 +44,7 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 
 ## proptest (dev)
 
-- **Used by:** tests of `rtk-types`, `rtk-env`.
+- **Used by:** tests of `rtk-types`, `rtk-env`, `rtk-ipc`.
 - **Why:** property tests for every parser of untrusted input (§3.1 rule 8).
 - **Considered:** `quickcheck` (weaker shrinking and strategy combinators); fuzzing alone (kept for the wire codec, not a replacement for in-suite properties).
 - **Attack surface:** test-only; never in a shipped artifact.
