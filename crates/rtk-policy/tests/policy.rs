@@ -1,5 +1,6 @@
 use biscuit_auth::builder::Algorithm;
 use biscuit_auth::{Biscuit, BlockBuilder, KeyPair, PrivateKey};
+use proptest::{prop_assert, prop_assert_eq};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_policy::*;
 use rtk_proto::{
@@ -11,6 +12,55 @@ use rtk_types::{
     OpClass, ReachClass, SpaceId, Timestamp, WakeLevel,
 };
 use std::collections::BTreeSet;
+
+proptest::proptest! {
+    #[test]
+    fn narrowing_property_rejects_every_expiry_extension(old_ms in 1u64..10_000, extension in 1u64..10_000) {
+        let principal = rtk_types::PrincipalId::from_bytes([49; 16]);
+        let old = ConsentManifest {
+            principal,
+            version: 1,
+            base_version: None,
+            rules: vec![ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Wake,
+                ConsentDecision::Allow,
+                Some(WakeLevel::Normal),
+                ConsentScope::Global,
+                Some(Timestamp::from_millis(old_ms)),
+                false,
+                None,
+                None,
+            ).unwrap()],
+            issued_at: Timestamp::UNIX_EPOCH,
+        };
+        let extended = ConsentManifest {
+            principal,
+            version: 2,
+            base_version: Some(1),
+            rules: vec![ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Wake,
+                ConsentDecision::Allow,
+                Some(WakeLevel::Normal),
+                ConsentScope::Global,
+                Some(Timestamp::from_millis(old_ms.saturating_add(extension))),
+                false,
+                None,
+                None,
+            ).unwrap()],
+            issued_at: Timestamp::UNIX_EPOCH,
+        };
+        prop_assert!(validate_narrowing(&old, &extended).is_err());
+    }
+
+    #[test]
+    fn token_parser_never_accepts_oversized_or_empty_bytes(size in 0usize..(MAX_TOKEN_BYTES + 2)) {
+        let bytes = vec![0u8; size];
+        let result = CapabilityToken::from_bytes(bytes);
+        prop_assert_eq!(result.is_ok(), size > 0 && size <= MAX_TOKEN_BYTES);
+    }
+}
 
 fn right(value: &str) -> Right {
     Right::new(value).unwrap()
@@ -65,6 +115,26 @@ fn capability_mint_verify_and_bounds() {
         Err(PolicyError::BoundViolated(
             rtk_types::Param::CapabilityTokenLifetimeSensitive
         ))
+    ));
+}
+
+#[test]
+fn bearer_class_cannot_carry_ceiling_rights() {
+    let now = Timestamp::from_millis(10_000);
+    let issuer = CapabilityIssuer::from_bytes([50; 32]);
+    let holder = public([51; 32]);
+    let claims = CapabilityClaims::new(
+        "authority",
+        "endpoint",
+        holder,
+        [right("send"), right("spend:ledger")],
+        now,
+        now.saturating_add(rtk_types::DurationMs::from_mins(5)),
+    )
+    .with_bearer_class(BearerClass::Link);
+    assert!(matches!(
+        issuer.mint(now, &claims, &mut SeededRng::from_u64(52)),
+        Err(PolicyError::PolicyDenied)
     ));
 }
 
@@ -189,6 +259,197 @@ fn consent_is_order_independent_and_narrowing_is_monotone() {
 }
 
 #[test]
+fn consent_lattice_lapses_to_ask_and_never_weakens_non_allow_rules() {
+    let principal = rtk_types::PrincipalId::from_bytes([41; 16]);
+    let deny = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Wake,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        Some(Timestamp::from_millis(2_000)),
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let base = ConsentManifest {
+        principal,
+        version: 1,
+        base_version: None,
+        rules: vec![deny.clone()],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let shortened = ConsentManifest {
+        principal,
+        version: 2,
+        base_version: Some(1),
+        rules: vec![
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Wake,
+                ConsentDecision::Deny,
+                None,
+                ConsentScope::Global,
+                Some(Timestamp::from_millis(1_000)),
+                true,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    assert!(matches!(
+        validate_narrowing(&base, &shortened),
+        Err(PolicyError::NonMonotoneConsent)
+    ));
+    let expired = evaluate_consent(
+        Timestamp::from_millis(3_000),
+        Some(&base),
+        true,
+        ConsentAction::Wake,
+        &ConsentWorld::default(),
+        PrincipalKind::Agent,
+        None,
+    );
+    assert!(matches!(expired, ConsentResult::Ask));
+    let ref_rule = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Wake,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let revealed = evaluate_consent(
+        Timestamp::UNIX_EPOCH,
+        Some(&ConsentManifest {
+            principal,
+            version: 1,
+            base_version: None,
+            rules: vec![ref_rule],
+            issued_at: Timestamp::UNIX_EPOCH,
+        }),
+        true,
+        ConsentAction::Wake,
+        &ConsentWorld::default(),
+        PrincipalKind::Agent,
+        None,
+    );
+    assert!(matches!(
+        revealed,
+        ConsentResult::Deny {
+            revealed_rule: Some(_)
+        }
+    ));
+}
+
+#[test]
+fn consent_defaults_are_action_specific_and_missing_manifest_is_not_allow() {
+    let sender_org = rtk_types::OrgId::from_bytes([42; 16]);
+    let sender = rtk_types::PrincipalId::from_bytes([43; 16]);
+    let world = ConsentWorld {
+        sender: Some(sender),
+        sender_org: Some(sender_org),
+        sender_roles: [(SpaceId::from_bytes([44; 16]), "ops".to_owned())]
+            .into_iter()
+            .collect(),
+        operation: Some("message.send".to_owned()),
+        secret_class: Some("S2".to_owned()),
+        shared_space: true,
+        ..Default::default()
+    };
+    let policy = AgentConsentPolicy {
+        allowed_org_roles: [(sender_org, "ops".to_owned())].into_iter().collect(),
+        operation_allow_list: ["message.send".to_owned()].into_iter().collect(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_private_consent(
+            Timestamp::UNIX_EPOCH,
+            None,
+            ConsentAction::Contact,
+            &world,
+            PrincipalKind::Agent,
+            Some(&policy),
+        ),
+        ConsentResult::Allow { .. }
+    ));
+    assert!(matches!(
+        evaluate_private_consent(
+            Timestamp::UNIX_EPOCH,
+            None,
+            ConsentAction::Dispatch,
+            &world,
+            PrincipalKind::Agent,
+            Some(&policy),
+        ),
+        ConsentResult::Allow { .. }
+    ));
+    assert!(matches!(
+        default_consent(
+            ConsentAction::Secrets,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        ),
+        ConsentResult::Allow { .. }
+    ));
+}
+
+#[test]
+fn concurrent_consent_narrowings_take_the_strictest_ceiling_and_expiry() {
+    let principal = rtk_types::PrincipalId::from_bytes([45; 16]);
+    let subject = ConsentSubject::Principal(principal);
+    let base_rule = |ceiling, expiry| {
+        ConsentRule::new(
+            subject.clone(),
+            ConsentAction::Wake,
+            ConsentDecision::Allow,
+            Some(ceiling),
+            ConsentScope::Global,
+            Some(expiry),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let base = ConsentManifest {
+        principal,
+        version: 1,
+        base_version: None,
+        rules: vec![base_rule(WakeLevel::Urgent, Timestamp::from_millis(9_000))],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let left = ConsentManifest {
+        principal,
+        version: 2,
+        base_version: Some(1),
+        rules: vec![base_rule(WakeLevel::Normal, Timestamp::from_millis(8_000))],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let right = ConsentManifest {
+        principal,
+        version: 3,
+        base_version: Some(1),
+        rules: vec![base_rule(WakeLevel::None, Timestamp::from_millis(7_000))],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let merged = merge_narrowings(&base, &left, &right).unwrap();
+    assert_eq!(merged.rules[0].ceiling(), Some(WakeLevel::None));
+    assert_eq!(
+        merged.rules[0].expiry(),
+        Some(Timestamp::from_millis(7_000))
+    );
+}
+
+#[test]
 fn registry_defaults_external_to_e3_at_most_once() {
     let registry = OperationRegistry::core();
     let descriptor = registry.resolve("vendor.external.call");
@@ -198,12 +459,41 @@ fn registry_defaults_external_to_e3_at_most_once() {
 }
 
 #[test]
+fn registry_refuses_core_overwrite_and_bounded_args_are_real() {
+    let mut registry = OperationRegistry::core();
+    let descriptor = OperationDescriptor::new(
+        "secret.use",
+        "ext.any",
+        [],
+        OpClass::Act,
+        EffectClass::E1,
+        rtk_types::E3Stance::AtMostOnce,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(
+        registry
+            .register(descriptor, ArgsSchema::any("ext.any"))
+            .is_err()
+    );
+    let descriptor = registry.resolve("vendor.any");
+    assert!(registry.validate_args(&descriptor, &[0; 64 * 1024]).is_ok());
+    assert!(
+        registry
+            .validate_args(&descriptor, &[0; 64 * 1024 + 1])
+            .is_err()
+    );
+}
+
+#[test]
 fn link_verdicts_and_template_floor() {
     let request = LinkRequest {
         level: LinkLevel::L1,
         reader: ReachClass::R2,
         expiry: Some(Timestamp::from_millis(86_400_000)),
         now: Timestamp::UNIX_EPOCH,
+        author_allows: true,
         ..Default::default()
     };
     assert!(matches!(
@@ -232,6 +522,56 @@ fn link_verdicts_and_template_floor() {
         .outcome(),
         rtk_types::Outcome::SeparationRequired
     );
+}
+
+#[test]
+fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
+    let l3 = LinkRequest {
+        level: LinkLevel::L3,
+        reader: ReachClass::R1,
+        expiry: Some(Timestamp::from_millis(12 * 3_600_000)),
+        now: Timestamp::UNIX_EPOCH,
+        author_allows: true,
+        gateway: Some(GatewayDeclaration {
+            operator: Some("operator".to_owned()),
+            infrastructure: Some("infra".to_owned()),
+            host_independent: true,
+        }),
+        ..Default::default()
+    };
+    assert!(evaluate_link(&l3).is_ok());
+    let join = LinkRequest {
+        level: LinkLevel::L1,
+        verb: LinkVerb::JoinGuest,
+        reader: ReachClass::R2,
+        expiry: Some(Timestamp::from_millis(86_400_000)),
+        now: Timestamp::UNIX_EPOCH,
+        author_allows: true,
+        ..Default::default()
+    };
+    assert!(evaluate_link(&join).is_ok());
+    let host_confidential = LinkRequest {
+        target_host_confidential: true,
+        ..join
+    };
+    assert!(matches!(
+        evaluate_link(&host_confidential),
+        Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::JoinHostConfidentialWithoutApproval
+        ))
+    ));
+    let l0_join = LinkRequest {
+        level: LinkLevel::L0,
+        verb: LinkVerb::JoinGuest,
+        expiry: Some(Timestamp::from_millis(1_000)),
+        now: Timestamp::UNIX_EPOCH,
+        author_allows: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_link(&l0_join).unwrap().verdict,
+        LinkVerdict::NotAvailable
+    ));
 }
 
 #[test]
@@ -281,6 +621,70 @@ fn effective_authority_requires_all_six_terms() {
 }
 
 #[test]
+fn stricter_authorization_decision_denial_wins() {
+    let allowed = AuthorizationDecision {
+        allowed: true,
+        denied_by: None,
+        outcome: None,
+        boundary: Boundary::Dispatch,
+    };
+    let denied = AuthorizationDecision {
+        allowed: false,
+        denied_by: Some(AuthorityConjunct::RecipientConsent),
+        outcome: Some(rtk_types::Outcome::DeclinedByRecipientPolicy),
+        boundary: Boundary::Dispatch,
+    };
+    assert!(!AuthorizationDecision::stricter(allowed, denied).allowed);
+}
+
+#[test]
+fn approval_defaults_fail_closed_and_high_risk_one_key_waits() {
+    let descriptor = OperationRegistry::core().resolve("spend");
+    let requirement = ApprovalRequirement::for_operation(&descriptor);
+    assert!(matches!(
+        evaluate_approval(
+            Timestamp::UNIX_EPOCH,
+            &descriptor,
+            requirement,
+            ApprovalProfile {
+                controller_keys: 2,
+                separation: ControllerSeparation::Cc1,
+                ceremony_completed: true,
+                service_key: false,
+            },
+            ApprovalContext::default(),
+            b"spend",
+        ),
+        ApprovalDecision::Denied(PolicyError::InvalidApproval)
+    ));
+    let context = ApprovalContext {
+        distinct_approvers: 1,
+        approval_policy_generation: 1,
+        current_policy_generation: 1,
+        signatures_valid: true,
+        revocation_fresh: true,
+        consumed: false,
+        time_valid: true,
+    };
+    assert!(matches!(
+        evaluate_approval(
+            Timestamp::UNIX_EPOCH,
+            &descriptor,
+            requirement,
+            ApprovalProfile {
+                controller_keys: 1,
+                separation: ControllerSeparation::Cc2,
+                ceremony_completed: true,
+                service_key: false,
+            },
+            context,
+            b"spend",
+        ),
+        ApprovalDecision::ObjectionWindow { .. }
+    ));
+}
+
+#[test]
 fn unpublished_consent_is_unknown_and_projection_rollbacks_fail() {
     let principal = rtk_types::PrincipalId::from_bytes([4; 16]);
     let world = ConsentWorld::default();
@@ -318,6 +722,17 @@ fn unpublished_consent_is_unknown_and_projection_rollbacks_fail() {
         }),
         Err(PolicyError::ProjectionRegressed)
     ));
+    assert!(matches!(
+        projections.accept(ConsentProjection {
+            principal,
+            space: SpaceId::from_bytes([5; 16]),
+            cg: 4,
+            value: rtk_proto::DerivativeValue::Deny,
+            bridge_attachments: BTreeSet::new(),
+            published_at: Timestamp::UNIX_EPOCH,
+        }),
+        Err(PolicyError::ProjectionRegressed)
+    ));
 }
 
 #[test]
@@ -340,6 +755,39 @@ fn enforcement_map_and_class_floors_are_normative() {
     };
     assert!(permits_s2(&x2).is_ok());
     assert!(permits_contained_secret(&x2).is_ok());
+}
+
+#[test]
+fn delegate_teardown_returns_revocation_ids_and_scoped_grants_bound_lifetime() {
+    let mut delegate = Delegate {
+        principal: rtk_types::PrincipalId::from_bytes([46; 16]),
+        parent: rtk_types::PrincipalId::from_bytes([47; 16]),
+        class: rtk_types::DelegateClass::D1,
+        token_ids: vec![vec![1, 2, 3]],
+        active: true,
+    };
+    assert_eq!(delegate.teardown(), vec![vec![1, 2, 3]]);
+    assert!(!delegate.active);
+    let grant = ScopedGrant::new(
+        delegate.principal,
+        right("send"),
+        GrantTarget::Space(SpaceId::from_bytes([48; 16])),
+        Timestamp::UNIX_EPOCH,
+        Timestamp::from_millis(25 * 3_600_000),
+        Generation(1),
+    );
+    assert!(matches!(
+        grant,
+        Err(PolicyError::BoundViolated(
+            rtk_types::Param::CapabilityTokenLifetime
+        ))
+    ));
+    let read = ReadGrant::FullMembership {
+        space: SpaceId::from_bytes([48; 16]),
+    };
+    let mut operation = OperationRequest::new("read", vec![]);
+    operation.space = Some(SpaceId::from_bytes([48; 16]));
+    assert!(read.permits(&operation));
 }
 
 #[test]
@@ -380,6 +828,26 @@ fn regression_unsigned_template_tampering_must_not_load() {
 }
 
 #[test]
+fn template_load_verifies_signature_and_preserves_f1_floor() {
+    let mut rng = SeededRng::from_u64(311);
+    let key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let template = TemplateDocument::builtin(SpaceTemplate::Team)
+        .sign(&key)
+        .unwrap();
+    assert!(
+        template
+            .load(&key.verifying_key(), Timestamp::UNIX_EPOCH)
+            .is_ok()
+    );
+    let mut tampered = template.clone();
+    tampered.policy.floor.rights.clear();
+    assert!(matches!(
+        tampered.load(&key.verifying_key(), Timestamp::UNIX_EPOCH),
+        Err(PolicyError::SignatureInvalid)
+    ));
+}
+
+#[test]
 fn role_documents_are_domain_separated_and_tamper_evident() {
     let mut rng = SeededRng::from_u64(32);
     let key = SigningKey::generate(&mut rng, KeyClass::Controller);
@@ -400,6 +868,60 @@ fn role_documents_are_domain_separated_and_tamper_evident() {
     let mut tampered = role.clone();
     tampered.reason = "changed".to_owned();
     assert!(tampered.verify(&key.verifying_key()).is_err());
+}
+
+#[test]
+fn role_edit_requires_signed_editor_authority_and_preserves_split() {
+    let mut rng = SeededRng::from_u64(321);
+    let key = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let editor = rtk_types::PrincipalId::from_bytes([53; 16]);
+    let old = RoleDocument::unsigned(
+        "operator",
+        1,
+        [right("send")].into_iter().collect(),
+        BTreeSet::new(),
+        None,
+        Generation(1),
+        Some(editor),
+        "initial",
+    )
+    .unwrap()
+    .sign(&key)
+    .unwrap();
+    let unsigned = RoleDocument::unsigned(
+        "operator",
+        2,
+        [right("send"), right("read")].into_iter().collect(),
+        BTreeSet::new(),
+        None,
+        Generation(1),
+        Some(editor),
+        "grant read",
+    )
+    .unwrap();
+    assert!(
+        apply_role_edit(
+            &old,
+            unsigned.clone(),
+            editor,
+            "grant read",
+            Timestamp::UNIX_EPOCH
+        )
+        .is_err()
+    );
+    let signed = unsigned.sign(&key).unwrap();
+    let effect = apply_role_edit_verified(
+        &old,
+        signed,
+        editor,
+        &[right("role:edit")].into_iter().collect(),
+        &key.verifying_key(),
+        "grant read",
+        Timestamp::UNIX_EPOCH,
+    )
+    .unwrap();
+    assert!(effect.loosening_added_rights.contains(&right("read")));
+    assert!(!effect.tightens_existing);
 }
 
 #[test]

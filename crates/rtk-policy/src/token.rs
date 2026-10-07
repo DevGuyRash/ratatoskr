@@ -112,6 +112,15 @@ impl CapabilityIssuer {
                 escape(&constraint_text(constraint))
             ));
         }
+        if let Some(class) = claims.bearer_class {
+            source.push_str(&format!(
+                "bearer(\"{}\");\n",
+                match class {
+                    BearerClass::Link => "link",
+                    BearerClass::Gateway => "gateway",
+                }
+            ));
+        }
         let builder = biscuit_auth::Biscuit::builder()
             .code_with_params(source, params, HashMap::new())
             .map_err(|_| PolicyError::InvalidToken)?;
@@ -143,6 +152,16 @@ pub struct CapabilityClaims {
     pub expires: Timestamp,
     /// Accumulated constraints.
     pub constraints: BTreeSet<Constraint>,
+    /// Optional bearer class, which activates the link/gateway rights ceiling.
+    #[serde(default)]
+    pub bearer_class: Option<BearerClass>,
+}
+
+/// Bearer classes with a hard rights ceiling at the capability boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BearerClass {
+    Link,
+    Gateway,
 }
 
 impl CapabilityClaims {
@@ -164,7 +183,14 @@ impl CapabilityClaims {
             issued_at,
             expires,
             constraints: BTreeSet::new(),
+            bearer_class: None,
         }
+    }
+
+    /// Mark these claims as a link or gateway bearer; the ceiling is enforced at mint and verify.
+    pub fn with_bearer_class(mut self, class: BearerClass) -> Self {
+        self.bearer_class = Some(class);
+        self
     }
 
     /// Whether any right needs the one-hour lifetime ceiling.
@@ -252,22 +278,6 @@ impl CapabilityToken {
     }
 }
 
-impl Clone for CapabilityToken {
-    fn clone(&self) -> Self {
-        Self {
-            bytes: Zeroizing::new(self.bytes.to_vec()),
-        }
-    }
-}
-
-impl PartialEq for CapabilityToken {
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes.as_slice() == other.bytes.as_slice()
-    }
-}
-
-impl Eq for CapabilityToken {}
-
 /// Attenuation constraints accepted by Biscuit delegation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attenuation {
@@ -339,6 +349,13 @@ pub fn verify_capability(
     }
     let holders = token_holders(&biscuit)?;
     let claims = token_claims_with_holders(&biscuit, &holders)?;
+    if matches!(
+        claims.bearer_class,
+        Some(BearerClass::Link | BearerClass::Gateway)
+    ) && !crate::links::link_grants_allowed(&claims.rights)
+    {
+        return Err(PolicyError::PolicyDenied);
+    }
     if claims.audience != audience {
         return Err(PolicyError::PolicyDenied);
     }
@@ -416,10 +433,14 @@ pub fn verify_capability(
     if !holders.contains(&holder) {
         return Err(PolicyError::HolderMismatch);
     }
-    if !claims.rights.contains(&Right::from(operation.op.as_str()))
-        && !claims
-            .rights
-            .contains(&Right::from(format!("op:{}", operation.op)))
+    let operation_right =
+        Right::new(operation.op.as_str()).map_err(|_| PolicyError::InvalidToken)?;
+    let scoped_operation_right =
+        Right::new(format!("op:{}", operation.op)).map_err(|_| PolicyError::InvalidToken)?;
+    if !claims
+        .rights
+        .iter()
+        .any(|right| right.covers(&operation_right) || right.covers(&scoped_operation_right))
     {
         return Err(PolicyError::PolicyDenied);
     }
@@ -449,6 +470,13 @@ fn validate_claims(now: Timestamp, claims: &CapabilityClaims) -> Result<(), Poli
         || claims.issued_at > now
     {
         return Err(PolicyError::InvalidToken);
+    }
+    if matches!(
+        claims.bearer_class,
+        Some(BearerClass::Link | BearerClass::Gateway)
+    ) && !crate::links::link_grants_allowed(&claims.rights)
+    {
+        return Err(PolicyError::PolicyDenied);
     }
     claims
         .scopes
@@ -713,6 +741,17 @@ fn token_claims_with_holders(
         .into_iter()
         .map(|v| parse_constraint(&v.0))
         .collect::<Result<BTreeSet<_>, _>>()?;
+    let bearer_class = authorizer
+        .query_with_limits("x($x) <- bearer($x)", limits())
+        .map_err(|_| PolicyError::InvalidToken)?
+        .into_iter()
+        .map(|(value,): (String,)| match value.as_str() {
+            "link" => Ok(BearerClass::Link),
+            "gateway" => Ok(BearerClass::Gateway),
+            _ => Err(PolicyError::InvalidToken),
+        })
+        .next()
+        .transpose()?;
     if !proven_holders.is_empty() {
         scopes.extend(query_trusted_strings(biscuit, "scope($x)", proven_holders)?);
         constraints.extend(
@@ -731,6 +770,7 @@ fn token_claims_with_holders(
         issued_at: Timestamp::from_millis(issued.saturating_mul(1_000)),
         expires: Timestamp::from_millis(expires.saturating_mul(1_000)),
         constraints,
+        bearer_class,
     })
 }
 

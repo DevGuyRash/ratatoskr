@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 rtk-types.workspace = true
-rtk-codec.workspace = true
 rtk-crypto.workspace = true
 rtk-proto.workspace = true
 serde.workspace = true
@@ -18,6 +17,9 @@ serde_bytes.workspace = true
 thiserror.workspace = true
 biscuit-auth.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

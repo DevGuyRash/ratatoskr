@@ -2728,7 +2728,7 @@ name = "rtk-policy"
 version = "0.1.0"
 dependencies = [
  "biscuit-auth",
- "rtk-codec",
+ "proptest",
  "rtk-crypto",
  "rtk-proto",
  "rtk-types",
