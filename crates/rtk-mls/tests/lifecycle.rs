@@ -273,3 +273,70 @@ fn adopted_key_store_retains_neither_consumed_message_keys_nor_past_epoch_secret
         ))
     ));
 }
+
+#[test]
+fn stale_admission_inputs_do_not_stop_existing_members_or_removal() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let mut carol = w.device(3);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    let kp = carol.key_package(&w);
+    let consent = carol.consent(&w, &kp, space(), alice.certificate.principal);
+    let stale = |_: &rtk_proto::DeviceCertificate| Err(Error::Refused(Outcome::PolicyInputStale));
+    let v = Validation {
+        verify_certificate: &stale,
+        ..w.validation()
+    };
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    assert_eq!(group.info(&p, &v).unwrap().members.len(), 2);
+    group
+        .encrypt(&p, &alice.signer, &header, b"still live", &v)
+        .unwrap();
+    group
+        .export_secret(&p, ExporterPurpose::SFrame, b"call", &v)
+        .unwrap();
+    assert_eq!(
+        group
+            .add_member(&p, &alice.signer, &header, &consent, &kp, &v, |_| Ok(()))
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    drop(tx);
+    // The failed admission requires rollback, so obtain a committed message separately.
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let wire = group
+        .encrypt(&p, &alice.signer, &header, b"still live", &v)
+        .unwrap();
+    tx.commit();
+    let tx = bob.store.transaction();
+    let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+    assert!(matches!(
+        group.process(&p, &wire, &header, &v),
+        Ok(Processed::Application(_))
+    ));
+    tx.commit();
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let commit = group
+        .remove_member(&p, &alice.signer, &header, bob.certificate.device, &v)
+        .unwrap();
+    group
+        .merge_pending(&p, &alice.signer, &[], &v, |_| Ok(()))
+        .unwrap();
+    tx.commit();
+    let tx = bob.store.transaction();
+    let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+    let Processed::Commit(staged) = group.process(&p, &commit, &header, &v).unwrap() else {
+        panic!()
+    };
+    group.merge(&p, *staged, &[], &v, |_| Ok(())).unwrap();
+    tx.commit();
+    assert!(!bob.info(&w, group).active);
+}

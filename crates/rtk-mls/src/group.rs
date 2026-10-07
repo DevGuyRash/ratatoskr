@@ -195,7 +195,7 @@ impl Group {
         let cs = v.profiles.require(policy.profile)?;
         policy.check(v.supported)?;
         policy.membership.check(cert)?;
-        if cert.issued_at > v.now {
+        if cert.issued_at > v.now.saturating_add(DurationMs::from_secs(60)) {
             return Err(Error::Credential);
         }
         (v.verify_certificate)(cert)?;
@@ -303,6 +303,14 @@ impl Group {
             .into_group(p)
             .map_err(|_| Error::Protocol("join group"))?;
         handle.validate_policy(&group, v)?;
+        let mut devices = BTreeSet::new();
+        for leaf in group.export_ratchet_tree().leaves() {
+            policy::check_leaf(leaf, &policy.required)?;
+            let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
+            if !devices.insert(cert.device) {
+                return Err(Error::Credential);
+            }
+        }
         p.storage().write(
             "local-state",
             &handle.space,
@@ -334,7 +342,7 @@ impl Group {
         let members = group
             .members()
             .map(|m| {
-                v.credential_unchecked(&m.credential, &m.signature_key)
+                v.recorded_credential(&m.credential, &m.signature_key)
                     .map(|certificate| GroupMember { certificate })
             })
             .collect::<Result<_, _>>()?;
@@ -353,7 +361,7 @@ impl Group {
         v: &Validation<'_>,
     ) -> Result<DeviceCertificate, Error> {
         let leaf = group.own_leaf_node().ok_or(Error::Inactive)?;
-        let cert = v.credential(leaf.credential(), leaf.signature_key().as_slice())?;
+        let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
         if cert.device_key != signer.verifying_key()? {
             return Err(Error::Credential);
         }
@@ -421,7 +429,7 @@ impl Group {
         let own = self.own(&group, signer, v)?;
         let mut target = None;
         for member in group.members() {
-            if v.credential_unchecked(&member.credential, &member.signature_key)?
+            if v.recorded_credential(&member.credential, &member.signature_key)?
                 .device
                 == device
             {
@@ -530,7 +538,7 @@ impl Group {
             return Err(Error::ExternalCommit);
         };
         let member = group.member_at(*index).ok_or(Error::Credential)?;
-        let cert = v.credential(processed.credential(), &member.signature_key)?;
+        let cert = v.recorded_credential(processed.credential(), &member.signature_key)?;
         let expected = self.header(header, &cert)?;
         if processed.aad() != expected {
             return Err(Error::AadMismatch);
@@ -588,12 +596,25 @@ impl Group {
         if let Some(leaf) = staged.update_path_leaf_node() {
             changed_leaves.push(leaf);
         }
+        let verify_update = |leaf: &LeafNode| -> Result<DeviceCertificate, Error> {
+            policy::check_leaf(leaf, &next.required)?;
+            let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
+            // An unchanged authenticated identity needs no new admission input. A member
+            // changing its certificate must still authenticate the new identity evidence.
+            if !group.members().any(|member| {
+                member.credential == *leaf.credential()
+                    && member.signature_key == leaf.signature_key().as_slice()
+            }) {
+                v.credential(leaf.credential(), leaf.signature_key().as_slice())?;
+            }
+            next.membership.check(&cert)?;
+            Ok(cert)
+        };
         for credential in staged.credentials_to_verify() {
             let mut found = false;
             for leaf in &changed_leaves {
                 if leaf.credential() == credential {
-                    let cert = v.leaf(leaf, &next.required)?;
-                    next.membership.check(&cert)?;
+                    verify_update(leaf)?;
                     found = true;
                 }
             }
@@ -620,13 +641,13 @@ impl Group {
             let member = group
                 .member_at(proposal.remove_proposal().removed())
                 .ok_or(Error::Credential)?;
-            removes.push(v.credential_unchecked(&member.credential, &member.signature_key)?);
+            removes.push(v.recorded_credential(&member.credential, &member.signature_key)?);
         }
         for proposal in staged.update_proposals() {
-            updates.push(v.leaf(proposal.update_proposal().leaf_node(), &next.required)?);
+            updates.push(verify_update(proposal.update_proposal().leaf_node())?);
         }
         if let Some(leaf) = staged.update_path_leaf_node() {
-            updates.push(v.leaf(leaf, &next.required)?);
+            updates.push(verify_update(leaf)?);
         }
         if let Some(tree) = staged
             .export_ratchet_tree(p.crypto(), group.export_ratchet_tree())
@@ -635,7 +656,8 @@ impl Group {
             let mut devices = BTreeSet::new();
             for leaf in tree.leaves() {
                 policy::check_leaf(leaf, &next.required)?;
-                let cert = v.credential(leaf.credential(), leaf.signature_key().as_slice())?;
+                let cert =
+                    v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
                 next.membership.check(&cert)?;
                 if !devices.insert(cert.device) {
                     return Err(Error::Credential);

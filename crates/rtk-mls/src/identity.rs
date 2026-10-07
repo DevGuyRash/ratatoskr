@@ -71,7 +71,7 @@ pub struct Validation<'a> {
     pub verify_certificate: &'a dyn Fn(&DeviceCertificate) -> Result<(), Error>,
 }
 impl Validation<'_> {
-    pub(crate) fn credential_unchecked(
+    pub(crate) fn recorded_credential(
         &self,
         credential: &Credential,
         key: &[u8],
@@ -96,7 +96,7 @@ impl Validation<'_> {
         credential: &Credential,
         key: &[u8],
     ) -> Result<DeviceCertificate, Error> {
-        let cert = self.credential_unchecked(credential, key)?;
+        let cert = self.recorded_credential(credential, key)?;
         if cert.issued_at > self.now.saturating_add(DurationMs::from_secs(60)) {
             return Err(Error::Credential);
         }
