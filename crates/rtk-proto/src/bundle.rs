@@ -504,7 +504,8 @@ pub struct QrReassembly {
 }
 
 impl QrReassembly {
-    /// Start reassembling the sequence `first` belongs to, at `now`.
+    /// Start reassembling the sequence `first` belongs to, at `now`; the timeout runs from here.
+    /// `first` is not added: pass it to [`Self::add`] like every other part.
     pub fn start(first: &QrPart, now: Timestamp) -> Self {
         QrReassembly {
             sequence: first.sequence,

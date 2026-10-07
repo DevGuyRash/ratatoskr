@@ -33,7 +33,9 @@ pub struct ArgsCommitment(pub [u8; 32]);
 pub struct ExtKey(pub [u8; 32]);
 
 /// The attempt record (§10.3), journaled with status `started` before any external call and
-/// signed by the executing device.
+/// signed by the executing device. Its later coarse status (`done`, `failed-definite`,
+/// `unknown`) and the sequence reference of its sealed outcome details are appended as an
+/// [`OutcomeRecord`] naming this `attempt_id`, so each append is immutable once journaled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
     /// This attempt.
