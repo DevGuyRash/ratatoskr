@@ -31,7 +31,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
 /// The maximum size of one IPC payload, in bytes.
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
@@ -691,6 +691,8 @@ impl UnixIpcListener {
     /// Binds a secure listener. A same-user listener uses a 0700 directory and 0600 socket; a
     /// listener whose allowed peer UID differs from the server UID uses a 0711 directory and
     /// 0666 socket, with `SO_PEERCRED` and the per-client token remaining the authentication gate.
+    /// The path's parent is the socket directory (the current directory for a bare name), and
+    /// its permissions are set accordingly.
     pub async fn bind(
         path: impl AsRef<Path>,
         authorization: PeerAuthorization,
@@ -834,7 +836,10 @@ fn ensure_socket_dir(path: &Path, mode: u32) -> Result<(), IpcError> {
         path
     };
     reject_parent_components(path)?;
-    fs::create_dir_all(path)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(path)?;
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()

@@ -650,12 +650,21 @@ fn symlinked_ancestor_is_allowed_when_the_leaf_is_secure() {
 }
 
 #[test]
-fn relative_socket_path_uses_the_current_directory() {
+fn missing_socket_directories_are_created_with_restrictive_modes() {
     let directory = tempdir().expect("temporary directory");
-    let path = directory.path().join("nested").join("ipc.sock");
-    let parent = path.parent().expect("parent");
-    rtk_ipc::ensure_secure_socket_dir(parent).expect("nested directory");
-    assert!(parent.exists());
+    let parent = directory.path().join("new");
+    let leaf = parent.join("nested");
+    rtk_ipc::ensure_secure_socket_dir(&leaf).expect("nested directories");
+    for path in [&parent, &leaf] {
+        assert_eq!(
+            std::fs::metadata(path)
+                .expect("directory metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
 }
 
 proptest! {
