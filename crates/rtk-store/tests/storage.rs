@@ -1,8 +1,8 @@
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalHead, Scope};
 use rtk_store::{
-    AppendOutcome, EndpointStore, EvidenceGap, IndependentKind, JournalApplier, JournalHealth,
-    JournalStore, PrimaryStore, Qualification, RestoreDecision, SequencedTxn, SequencerLease,
-    SqliteJournalStore, SqlitePrimaryStore, StoreError, WeightedFairQueue, decide_restore,
+    AppendOutcome, EvidenceGap, IndependentKind, JournalApplier, JournalHealth, JournalStore,
+    PrimaryStore, Qualification, RestoreDecision, SequencedTxn, SequencerLease, SqliteJournalStore,
+    SqlitePrimaryStore, StoreError, WeightedFairQueue, decide_restore,
 };
 use rtk_types::{Generation, RequestId, Seq, SpaceId};
 
@@ -166,30 +166,6 @@ async fn journal_first_append_before_apply_is_repaired_on_restart() {
         .await
         .unwrap();
     assert_eq!(primary.applied_through(scope).await.unwrap(), 1);
-}
-
-#[tokio::test]
-async fn endpoint_kv_and_outbox_commit_atomically() {
-    let endpoint = EndpointStore::in_memory().unwrap();
-    let mut txn = endpoint.transaction().unwrap();
-    txn.put(b"mls", b"state").unwrap();
-    txn.enqueue(rtk_store::OutboxRecord {
-        dedup_key: vec![1],
-        frame: vec![2],
-    })
-    .unwrap();
-    txn.set_import_progress(rtk_store::BundleImportProgress {
-        bundle_id: vec![3],
-        item_index: 4,
-    })
-    .unwrap();
-    txn.commit().unwrap();
-    assert_eq!(endpoint.get(b"mls").unwrap(), Some(b"state".to_vec()));
-    assert_eq!(endpoint.outbox(8).unwrap().len(), 1);
-    assert_eq!(
-        endpoint.import_progress(&[3]).unwrap().unwrap().item_index,
-        4
-    );
 }
 
 #[test]

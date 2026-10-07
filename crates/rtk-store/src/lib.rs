@@ -24,9 +24,7 @@ mod object_journal;
 mod primary_sqlite;
 mod restore;
 
-pub use endpoint::{
-    AttemptLogRecord, BundleImportProgress, EndpointStore, EndpointTxn, HistoryRecord, OutboxRecord,
-};
+pub use endpoint::EndpointStore;
 pub use journal_sqlite::{SqliteJournalStore, SqliteJournalStoreBuilder};
 #[cfg(feature = "object-journal")]
 pub use object_journal::{ObjectJournalConfig, ObjectJournalStore};
