@@ -95,7 +95,7 @@ rsa = { version = "0.9", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = { version = "0.3", default-features = false }
-bytes = "1"
+bytes = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", default-features = false }
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
@@ -127,7 +127,7 @@ wasmi = "2"
 # Platform (Linux confinement), CLI, formats, tests.
 landlock = "0.4"
 seccompiler = "0.5"
-nix = { version = "0.30", features = ["user", "sched", "socket", "process", "signal", "fs", "mount", "hostname"] }
+nix = { version = "0.30", default-features = false, features = ["user", "socket"] }
 clap = { version = "4", features = ["derive", "env"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }

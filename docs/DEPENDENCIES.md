@@ -293,7 +293,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** shared byte buffers across hyper, axum, tokio codecs and frames.
 - **Alternatives considered:** `Vec<u8>` everywhere (copies at every HTTP boundary).
 - **Attack surface:** privileged position — holds untrusted payloads; unsafe/native — 150 `unsafe` sites (reference-counted buffer internals); reachable code — buffer slicing; publishers — none beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** defaults (`std`).
+- **Features:** `default-features = false`; `std` (its only default; `hyper` and `http-body-util` enable it too).
 
 ### `axum`
 
@@ -456,10 +456,10 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `nix`
 
 - **Version · license:** 0.30.1 · `MIT`
-- **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), so first-party code stays `#![forbid(unsafe_code)]`.
+- **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), and for the peer credentials (`SO_PEERCRED`, `getpeereid`) and effective-uid checks `rtk-ipc` authenticates local peers with, so first-party code stays `#![forbid(unsafe_code)]`; the standard library does not yet expose peer credentials on the pinned toolchain (`docs/notes/linux-sandbox.md`).
 - **Alternatives considered:** `rustix` (no namespace and mount coverage comparable for this use); `libc` directly (would need `unsafe`).
 - **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 1,033 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
-- **Features:** `user`, `sched`, `socket`, `process`, `signal`, `fs`, `mount`, `hostname` (its defaults are empty).
+- **Features:** `default-features = false` (its defaults are empty); `user` and `socket`, the two `rtk-ipc` uses. `rtkd-core` adds `sched`, `process`, `signal`, `fs`, `mount` and `hostname` in its own manifest when it lands.
 
 ### `clap`
 
