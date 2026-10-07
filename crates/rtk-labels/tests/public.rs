@@ -529,6 +529,12 @@ fn combination_predicates_use_snapshot_facts_and_delegate_unknown_rules() {
     assert!(reductions.iter().any(|r| r.id.as_str() == "LR-07"));
     assert!(combinations::DELEGATED_PROHIBITED.contains(&"PC-23"));
     assert!(combinations::DELEGATED_PROHIBITED.contains(&"PC-73"));
+    assert!(
+        combinations::validate(&ConfigFacts::default())
+            .not_evaluated
+            .iter()
+            .any(|id| id == "PC-09")
+    );
 }
 
 proptest! {

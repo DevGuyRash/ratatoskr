@@ -519,6 +519,8 @@ pub const DELEGATED_PROHIBITED: &[&str] = &[
 pub struct CombinationReport {
     pub prohibited: Vec<RuleViolation>,
     pub reductions: Vec<LabelReduction>,
+    /// Rules whose inputs are owned by a later crate and were not evaluated here.
+    pub not_evaluated: Vec<String>,
 }
 fn rid(id: &str) -> RuleId {
     id.parse().expect("registry rule id is valid")
@@ -616,6 +618,7 @@ pub fn validate(facts: &ConfigFacts) -> CombinationReport {
     CombinationReport {
         prohibited,
         reductions,
+        not_evaluated: DELEGATED_PROHIBITED.iter().map(|id| (*id).into()).collect(),
     }
 }
 pub fn reject(facts: &ConfigFacts) -> Result<(), Error> {
