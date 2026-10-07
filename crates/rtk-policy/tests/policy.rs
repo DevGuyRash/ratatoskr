@@ -1035,6 +1035,34 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
             )
             .unwrap()
     );
+    let deny_only = BrokerConsentFilter::issue(
+        &manifest,
+        &[RuleRef {
+            action: ConsentAction::Contact,
+            subject: "anyone".to_owned(),
+            scope: "global".to_owned(),
+            bridge: None,
+        }]
+        .into_iter()
+        .collect(),
+        &issuer,
+        Timestamp::from_millis(1_000),
+        "broker",
+        holder,
+        &mut SeededRng::from_u64(84),
+    )
+    .unwrap();
+    assert!(
+        !deny_only
+            .permits(
+                Timestamp::from_millis(1_000),
+                ConsentAction::Contact,
+                WakeLevel::None,
+                &[],
+                Timestamp::from_millis(1_000),
+            )
+            .unwrap()
+    );
 }
 
 #[test]

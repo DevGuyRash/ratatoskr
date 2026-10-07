@@ -231,7 +231,9 @@ impl BrokerConsentFilter {
             }
         }
         if rights.is_empty() {
-            return Err(PolicyError::PolicyDenied);
+            // Biscuit authority blocks require at least one right. This inert marker keeps a
+            // deny-only closed-to-introductions filter representable; it is never an action right.
+            rights.insert(Right::literal("consent:filter"));
         }
         let claims = CapabilityClaims::new(
             manifest.principal.to_string(),
