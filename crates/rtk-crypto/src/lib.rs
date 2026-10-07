@@ -36,8 +36,9 @@
 //! - Key storage: the [`KeyStore`] trait, [`MemoryKeyStore`], and the §4.4 [`FileKeyStore`]
 //!   ([`MachineId`], [`MachineKey`], [`Unlock`]).
 //! - External keys and OPAQUE (§4.11), each behind a feature: `sshsig` (`SshPublicKey`,
-//!   `verify_sshsig`, namespace `ratatoskr-controller`), `openpgp` (`OpenPgpCert`,
-//!   `verify_openpgp_detached`, with subkey binding and back-signature checks), and `opaque`
+//!   `verify_sshsig`, namespace `ratatoskr-controller`, FIDO presence and verification flags),
+//!   `openpgp` (`OpenPgpCert` with its signing-key expiry, `verify_openpgp_detached`, with
+//!   subkey binding and back-signature checks), and `opaque`
 //!   (`OpaqueServerSetup`, `OpaqueRecord`, `OpaqueClientRegistration`, `OpaqueClientLogin`,
 //!   `OpaqueServerLogin`). External signers sign the same [`signed_bytes`] a native key signs.
 //!

@@ -266,6 +266,8 @@ mod sshsig {
 
 #[cfg(feature = "openpgp")]
 mod openpgp {
+    use std::time::{Duration, UNIX_EPOCH};
+
     use proptest::prelude::*;
     use rtk_crypto::{CryptoError, OpenPgpCert, verify_openpgp_detached};
 
@@ -339,7 +341,7 @@ mod openpgp {
     #[test]
     fn signatures_by_the_primary_or_a_cross_certified_signing_subkey_verify() {
         let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
-        let [primary, signing_subkey, _, _] = fingerprints().try_into().unwrap();
+        let [primary, signing_subkey, _, _, _] = fingerprints().try_into().unwrap();
         assert_eq!(cert.fingerprint(), primary);
         assert!(cert.subkey_fingerprints().contains(&signing_subkey));
 
@@ -369,6 +371,7 @@ mod openpgp {
             signing_subkey,
             encryption_subkey,
             authentication_subkey,
+            _,
         ] = fingerprints().try_into().unwrap();
         let refused = Err(CryptoError::VerificationFailed);
         let by_subkey = fixture("openpgp-sig-subkey.asc");
@@ -387,8 +390,9 @@ mod openpgp {
             ),
             refused
         );
-        // An encryption-only subkey is not a signing algorithm at all; an authentication-only
-        // Ed25519 subkey has a signing algorithm but no signing flag.
+        // An encryption-only subkey is not a signing algorithm at all. The authentication-only
+        // subkey really made its signature (while it was still bound for signing), but its
+        // current binding has no signing flag.
         assert_eq!(
             verify_openpgp_detached(
                 &cert,
@@ -423,6 +427,59 @@ mod openpgp {
                 &by_subkey
             ),
             refused
+        );
+    }
+
+    #[test]
+    fn a_signing_key_expires_with_its_own_or_its_primarys_expiry() {
+        let at = |secs: &str| UNIX_EPOCH + Duration::from_secs(secs.trim().parse().unwrap());
+        let expiry = fixture("openpgp-expiry.txt");
+        let [primary_expiry, subkey_expiry] =
+            expiry.lines().collect::<Vec<_>>().try_into().unwrap();
+        let (primary_expiry, subkey_expiry) = (at(primary_expiry), at(subkey_expiry));
+        assert!(subkey_expiry < primary_expiry);
+
+        let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+        let [
+            primary,
+            signing_subkey,
+            encryption_subkey,
+            authentication_subkey,
+            expiring_subkey,
+        ] = fingerprints().try_into().unwrap();
+        assert_eq!(cert.signing_key_expiry(&primary), Ok(Some(primary_expiry)));
+        // A subkey that never expires on its own still ends with its primary.
+        assert_eq!(
+            cert.signing_key_expiry(&signing_subkey),
+            Ok(Some(primary_expiry))
+        );
+        assert_eq!(
+            cert.signing_key_expiry(&expiring_subkey),
+            Ok(Some(subkey_expiry))
+        );
+        // Keys that cannot sign have no signing expiry.
+        assert_eq!(
+            cert.signing_key_expiry(&encryption_subkey),
+            Err(CryptoError::UnsupportedAlgorithm)
+        );
+        assert_eq!(
+            cert.signing_key_expiry(&authentication_subkey),
+            Err(CryptoError::VerificationFailed)
+        );
+        assert_eq!(
+            cert.signing_key_expiry(&[0; 20]),
+            Err(CryptoError::VerificationFailed)
+        );
+        let revoked = OpenPgpCert::from_armored(&fixture("openpgp-cert-revoked.asc")).unwrap();
+        assert_eq!(
+            revoked.signing_key_expiry(&primary),
+            Err(CryptoError::VerificationFailed)
+        );
+
+        let never = OpenPgpCert::from_armored(&fixture("openpgp-cert-rsa3072.asc")).unwrap();
+        assert_eq!(
+            never.signing_key_expiry(&hex(&fixture("openpgp-rsa3072-fingerprint.txt"))),
+            Ok(None)
         );
     }
 

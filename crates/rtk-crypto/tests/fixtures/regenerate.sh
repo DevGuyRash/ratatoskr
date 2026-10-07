@@ -24,20 +24,30 @@ cp ssh_ecdsa.pub "$F/ssh-ecdsa.pub"
 export GNUPGHOME="$W/gnupg"
 mkdir -m 700 "$GNUPGHOME"
 G=(gpg --batch --yes --quiet --pinentry-mode loopback --passphrase=)
-"${G[@]}" --quick-gen-key 'rtk test <test@example.invalid>' ed25519 sign,cert never
+# Primary (sign, cert; expires 2098-12-31), subkeys: signing (never expires, so it ends with the
+# primary), encryption, authentication-only, and signing (expires 2097-12-31).
+"${G[@]}" --quick-gen-key 'rtk test <test@example.invalid>' ed25519 sign,cert 2098-12-31
 FPR=$(gpg --batch --with-colons --list-keys test@example.invalid | awk -F: '/^fpr/{print $10; exit}')
 "${G[@]}" --quick-add-key "$FPR" ed25519 sign never
 "${G[@]}" --quick-add-key "$FPR" cv25519 encr never
-"${G[@]}" --quick-add-key "$FPR" ed25519 auth never
+# GnuPG refuses data signatures by an authentication-only key, so the third subkey is made for
+# signing, signs, and then has its usage changed to authentication only. Its signature is then a
+# real signature by a key whose current binding does not allow signing.
+"${G[@]}" --quick-add-key "$FPR" ed25519 sign never
+"${G[@]}" --quick-add-key "$FPR" ed25519 sign 2097-12-31
 mapfile -t FPRS < <(gpg --batch --with-colons --list-keys "$FPR" | awk -F: '/^fpr/{print $10}')
+"${G[@]}" --armor --detach-sign --local-user "${FPRS[3]}!" -o "$F/openpgp-sig-auth-subkey.asc" statement.bin
+printf 'key 3\nchange-usage\nS\nA\nQ\nsave\n' |
+    gpg --expert --batch --yes --pinentry-mode loopback --passphrase= --command-fd 0 --edit-key "$FPR" >/dev/null
 gpg --batch --armor --export "$FPR" > "$F/openpgp-cert.asc"
 "${G[@]}" --armor --detach-sign --local-user "$FPR!" -o "$F/openpgp-sig-primary.asc" statement.bin
 "${G[@]}" --armor --detach-sign --local-user "${FPRS[1]}!" -o "$F/openpgp-sig-subkey.asc" statement.bin
 "${G[@]}" --armor --detach-sign --textmode --local-user "$FPR!" -o "$F/openpgp-sig-textmode.asc" statement.bin
-# GnuPG refuses data signatures by an authentication-only key, so the signing subkey's signature is
-# presented as the authentication subkey's.
-cp "$F/openpgp-sig-subkey.asc" "$F/openpgp-sig-auth-subkey.asc"
 printf '%s\n' "${FPRS[@]}" > "$F/openpgp-fingerprints.txt"
+# Expiry (seconds since the epoch) of the primary and of the expiring signing subkey, as GnuPG
+# computes them.
+gpg --batch --with-colons --list-keys "$FPR" | awk -F: '/^pub/{print $7} /^sub/ && $7 != ""{print $7}' \
+    > "$F/openpgp-expiry.txt"
 
 sed -e 's/^:-----BEGIN/-----BEGIN/' "$GNUPGHOME/openpgp-revocs.d/$FPR.rev" > revoke.asc
 "${G[@]}" --import revoke.asc
