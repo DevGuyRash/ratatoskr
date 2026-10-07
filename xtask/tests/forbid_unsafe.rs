@@ -86,6 +86,21 @@ fn every_crate_but_the_ffi_crate_must_forbid_unsafe_and_inherit_the_lints() {
 }
 
 #[test]
+fn named_binary_roots_are_crate_roots_too() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut tool = package(dir.path(), "tool", "#![forbid(unsafe_code)]\n", true);
+    let bin = dir.path().join("tool/src/bin/tool-cli.rs");
+    std::fs::create_dir_all(bin.parent().expect("bin dir")).expect("bin dir");
+    std::fs::write(&bin, "//! `tool-cli` binary.\n\nfn main() {}\n").expect("bin root");
+    tool.roots.push(bin);
+
+    let found = check(&[tool]);
+
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("tool-cli.rs") && found[0].contains("does not open with"));
+}
+
+#[test]
 fn the_workspace_forbids_unsafe_code() {
     let packages = packages().expect("cargo metadata");
     assert_eq!(check(&packages), Vec::<String>::new());

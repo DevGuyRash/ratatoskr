@@ -1,9 +1,9 @@
 //! `#![forbid(unsafe_code)]` in every first-party crate except `rtk-ffi` (PRD §22.8,
 //! docs/ARCHITECTURE.md §3.1 rule 1).
 //!
-//! Two checks: each package's `lib.rs` and `main.rs` crate roots open with the attribute, and
-//! each package inherits the workspace lints (`[lints] workspace = true`, which forbid
-//! `unsafe_code`), so every other target — `src/bin/*.rs`, tests, examples — is covered too.
+//! Two checks: every library and binary crate root (`lib.rs`, `main.rs`, `src/bin/*.rs`) opens
+//! with the attribute, and each package inherits the workspace lints (`[lints] workspace = true`,
+//! which forbid `unsafe_code`), so its tests and examples are covered too.
 
 use std::path::Path;
 
@@ -17,10 +17,6 @@ pub fn check(packages: &[Package]) -> Vec<String> {
     let mut violations = Vec::new();
     for package in packages.iter().filter(|p| p.name != EXEMPT) {
         for root in &package.roots {
-            let file_name = root.file_name().and_then(|n| n.to_str());
-            if !matches!(file_name, Some("lib.rs" | "main.rs")) {
-                continue;
-            }
             match std::fs::read_to_string(root) {
                 Ok(source) if root_forbids_unsafe(&source) => {}
                 Ok(_) => violations.push(format!(
