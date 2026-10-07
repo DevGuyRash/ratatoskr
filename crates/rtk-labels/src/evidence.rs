@@ -1,7 +1,7 @@
 //! Per-capability, per-build evidence status and claim gating (§23.1–23.5).
 use crate::Error;
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
-use rtk_types::{CapabilityId, EvidenceStatus, HasOutcome, Outcome, Param};
+use rtk_types::{CapabilityId, EvidenceStatus, HasOutcome, Outcome, Param, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +19,6 @@ pub enum EvidenceRequirement {
     CrossOs,
     BoundUseOpacity,
     Ceremony,
-    CombinationCoverage,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityEvidence {
@@ -40,10 +39,6 @@ impl CapabilityEvidence {
             requirement,
             configuration: configuration.into(),
         }
-    }
-    pub fn with_status(mut self, status: EvidenceStatus) -> Self {
-        self.statuses.insert(status);
-        self
     }
     pub fn records(&self, status: EvidenceStatus) -> bool {
         self.statuses.contains(&status)
@@ -72,10 +67,6 @@ impl CapabilityEvidence {
                 &[EvidenceStatus::Reviewed, EvidenceStatus::Rehearsed]
             }
             EvidenceRequirement::Ceremony => &[EvidenceStatus::Reviewed],
-            EvidenceRequirement::CombinationCoverage => &[
-                EvidenceStatus::Rehearsed,
-                EvidenceStatus::ImplementationTested,
-            ],
         }
     }
     pub fn best_status(&self) -> EvidenceStatus {
@@ -145,6 +136,12 @@ pub const NAMED_GROUPS: &[&str] = &[
 /// recorded. The list is intentionally explicit so a new capability cannot silently bypass the
 /// review gate.
 pub const REVIEW_GATED: &[&str] = &[
+    "core.signature-binding",
+    "core.admission-validation",
+    "core.verification-states",
+    "core.secret-handle-gate",
+    "core.security-bounds",
+    "journal.evidence",
     "reach.r0",
     "reach.r1",
     "reach.r2",
@@ -153,6 +150,114 @@ pub const REVIEW_GATED: &[&str] = &[
     "secret.s2.contained",
     "bridge.email.relay-sealed.hp",
     "ceremony.cli",
+    "consent.manifest",
+    "consent.bridge-opt-in",
+    "space.direct",
+    "space.bridged-pair",
+    "locator",
+    "register",
+    "link.l0",
+    "link.l1",
+    "link.l2",
+    "link.l3",
+    "webhook.ping",
+    "store.postgres.fenced",
+    "call.sframe",
+];
+
+/// The four records required before a first-party interpreter may replace the reference runtime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpreterSwapGate {
+    pub spec_suite_passed: bool,
+    pub differential_fuzzing_completed: bool,
+    pub independent_review_recorded: bool,
+    pub owner_accepted_obligations: bool,
+}
+impl InterpreterSwapGate {
+    pub fn authorize(&self) -> Result<(), Error> {
+        if !self.spec_suite_passed {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "interpreter gate missing spec-suite record",
+            ));
+        }
+        if !self.differential_fuzzing_completed {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "interpreter gate missing differential-fuzzing record",
+            ));
+        }
+        if !self.independent_review_recorded {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "interpreter gate missing independent-review record",
+            ));
+        }
+        if !self.owner_accepted_obligations {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "interpreter gate missing named-owner record",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VettingRecord {
+    pub component: String,
+    pub release: String,
+    pub enabled_features: Vec<String>,
+    pub review_scope: String,
+    pub reviewed_at: Timestamp,
+    pub open_findings: Vec<String>,
+    pub update_policy: String,
+}
+impl VettingRecord {
+    pub fn require(component: &str, record: Option<&Self>) -> Result<(), Error> {
+        if record
+            .is_some_and(|record| record.component == component && record.open_findings.is_empty())
+        {
+            Ok(())
+        } else {
+            Err(Error::new(
+                Outcome::CapabilityAbsent,
+                format!("no-vetting-record:{component}"),
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatedCapability {
+    pub id: &'static str,
+    pub reason: &'static str,
+}
+pub const GATED_CAPABILITIES: &[GatedCapability] = &[
+    GatedCapability {
+        id: "pairing",
+        reason: "no-vetting-record:pairing-pake",
+    },
+    GatedCapability {
+        id: "secret.s2.bound",
+        reason: "unreviewed",
+    },
+    GatedCapability {
+        id: "bridge.email.relay-sealed.hp",
+        reason: "unreviewed",
+    },
+    GatedCapability {
+        id: "reach.r0",
+        reason: "unproven in this build",
+    },
+    GatedCapability {
+        id: "reach.r1",
+        reason: "unproven in this build",
+    },
+    GatedCapability {
+        id: "reach.r2",
+        reason: "unproven in this build",
+    },
 ];
 
 /// A manifest after its signature, build hash, and configuration have been checked. Claims can
@@ -273,6 +378,22 @@ impl EvidenceManifest {
         evidence.statuses.insert(status);
         Ok(())
     }
+
+    /// A security-relevant provider replacement invalidates dependent evidence until the new
+    /// build reruns its evidence set.
+    pub fn replace_security_provider(&mut self, dependent: &[CapabilityId]) {
+        for id in dependent {
+            if let Some(evidence) = self.capabilities.get_mut(id) {
+                evidence.statuses.clear();
+                evidence
+                    .statuses
+                    .insert(EvidenceStatus::ImplementedUnproven);
+                if REVIEW_GATED.contains(&id.as_str()) {
+                    evidence.statuses.insert(EvidenceStatus::Unreviewed);
+                }
+            }
+        }
+    }
     /// Sign the canonical manifest body with the release/build authority.
     pub fn sign(&mut self, key: &SigningKey) -> Result<(), Error> {
         if key.class() != KeyClass::ReleaseSigner {
@@ -334,6 +455,43 @@ impl EvidenceManifest {
             if !self.bound_parameters.contains(&spec.param) {
                 return Err(Error::invalid("evidence manifest omits a security bound"));
             }
+        }
+        let expected_security: BTreeSet<_> = rtk_types::capabilities::all()
+            .filter(|def| !def.is_withdrawn())
+            .map(|def| def.capability_id())
+            .collect();
+        if self.security_relevant_set != expected_security {
+            return Err(Error::invalid(
+                "evidence manifest security-relevant set is incomplete",
+            ));
+        }
+        let mut expected_pairs = Vec::new();
+        let ids: Vec<_> = expected_security.iter().cloned().collect();
+        for (index, first) in ids.iter().enumerate() {
+            for second in ids.iter().skip(index + 1) {
+                expected_pairs.push((first.clone(), second.clone()));
+            }
+        }
+        if self.pairs.len() != expected_pairs.len()
+            || expected_pairs.iter().any(|pair| {
+                !self
+                    .pairs
+                    .iter()
+                    .any(|coverage| coverage.first == pair.0 && coverage.second == pair.1)
+            })
+        {
+            return Err(Error::invalid(
+                "evidence manifest pair coverage is incomplete",
+            ));
+        }
+        if self.groups.len() != NAMED_GROUPS.len()
+            || NAMED_GROUPS
+                .iter()
+                .any(|id| !self.groups.iter().any(|group| group.id == *id))
+        {
+            return Err(Error::invalid(
+                "evidence manifest group coverage is incomplete",
+            ));
         }
         if self.signature.is_none() {
             return Err(Error::new(

@@ -3,7 +3,8 @@ use crate::{
     Error,
     evidence::{EvidenceRequirement, VerifiedManifest},
 };
-use rtk_types::{EvidenceStatus, Outcome, Param};
+use rtk_proto::BridgeMode;
+use rtk_types::{EnforcementClass, EvidenceStatus, Outcome, Param};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,7 +14,86 @@ pub enum AssuranceLevel {
     EnforcedConditional,
     Verified,
     Advisory,
+    NotProvided,
     Unavailable,
+}
+
+/// The authority presentation changes for X0 because the endpoint cannot enforce tool use.
+pub fn authority_presentation(class: EnforcementClass) -> (AssuranceLevel, &'static str) {
+    match class {
+        EnforcementClass::X0 => (AssuranceLevel::Advisory, "advisory, no bound"),
+        EnforcementClass::X1 | EnforcementClass::X2 => (
+            AssuranceLevel::Enforced,
+            "enforced at the controlled boundary",
+        ),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalKeyAssurance {
+    pub signature_valid: bool,
+    pub algorithm_allowed: bool,
+    pub openpgp_back_signature_valid: bool,
+    pub webauthn_user_presence_or_verification: bool,
+    pub role_binding_live_at_fresh_kt_head: bool,
+    pub hardware_provenance_claimed: bool,
+    pub external_revocation_verified: bool,
+    pub people_statements_advisory: bool,
+}
+impl ExternalKeyAssurance {
+    pub fn all_currently_hold(&self) -> bool {
+        self.signature_valid
+            && self.algorithm_allowed
+            && self.openpgp_back_signature_valid
+            && self.webauthn_user_presence_or_verification
+            && self.role_binding_live_at_fresh_kt_head
+            && self.external_revocation_verified
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeAssurance {
+    pub mode: BridgeMode,
+    pub host_operated: bool,
+    pub statement: String,
+    pub plaintext_recipients: Vec<String>,
+}
+pub fn bridge_assurance(
+    mode: BridgeMode,
+    host_operated: bool,
+    platform: impl Into<String>,
+) -> BridgeAssurance {
+    let platform = platform.into();
+    let statement = match mode {
+        BridgeMode::Notify => format!("fixed-schema activity metadata reaches {platform}"),
+        BridgeMode::Mirror => format!("plaintext reaches the bridge operator and {platform}"),
+        BridgeMode::RelaySealed => format!(
+            "plaintext reaches the bridge operator; {platform} receives protected mail fields"
+        ),
+    };
+    let plaintext_recipients = match mode {
+        BridgeMode::Notify => vec![],
+        BridgeMode::Mirror => vec!["bridge operator".into(), platform.clone()],
+        BridgeMode::RelaySealed => vec!["bridge operator".into()],
+    };
+    BridgeAssurance {
+        mode,
+        host_operated,
+        statement,
+        plaintext_recipients,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportingMode {
+    Enabled,
+    DeniabilityKept,
+}
+pub fn reporting_label(mode: ReportingMode) -> &'static str {
+    match mode {
+        ReportingMode::Enabled => "reporting enabled; moderator reports are verifiable",
+        ReportingMode::DeniabilityKept => "reporting disabled; deniability kept",
+    }
 }
 impl AssuranceLevel {
     pub const fn as_str(self) -> &'static str {
@@ -22,6 +102,7 @@ impl AssuranceLevel {
             Self::EnforcedConditional => "enforced-conditional",
             Self::Verified => "verified",
             Self::Advisory => "advisory",
+            Self::NotProvided => "not-provided",
             Self::Unavailable => "unavailable",
         }
     }
@@ -39,6 +120,7 @@ impl std::str::FromStr for AssuranceLevel {
             "enforced-conditional" => Ok(Self::EnforcedConditional),
             "verified" => Ok(Self::Verified),
             "advisory" => Ok(Self::Advisory),
+            "not-provided" => Ok(Self::NotProvided),
             "unavailable" => Ok(Self::Unavailable),
             _ => Err("AssuranceLevel"),
         }
@@ -124,6 +206,20 @@ pub struct CatalogEntry {
 
 const NONE: &[&str] = &[];
 const NO_BOUNDS: &[Param] = &[];
+type CatalogDetails = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [Param],
+    &'static [&'static str],
+);
 
 const fn catalog_entry(
     key: u8,
@@ -144,20 +240,7 @@ const fn catalog_entry(
         overshoot,
         bounds,
         capabilities,
-    ): (
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static [&'static str],
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static [Param],
-        &'static [&'static str],
-    ) = match key {
+    ): CatalogDetails = match key {
         0 => (
             "sealed message content within an MLS epoch and its declared plaintext recipients",
             "the sending and receiving endpoints",
@@ -686,7 +769,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
     catalog_entry(
         13,
         "secrets-opacity-pass-through",
-        AssuranceLevel::Unavailable,
+        AssuranceLevel::NotProvided,
         "Reveal-equivalent, acknowledged by the creator, and labeled.",
     ),
     catalog_entry(
@@ -786,7 +869,9 @@ fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
             EvidenceRequirement::SecurityGuarantee
         }
         AssuranceLevel::Verified => EvidenceRequirement::VerifiedClaim,
-        AssuranceLevel::Advisory | AssuranceLevel::Unavailable => EvidenceRequirement::None,
+        AssuranceLevel::Advisory | AssuranceLevel::NotProvided | AssuranceLevel::Unavailable => {
+            EvidenceRequirement::None
+        }
     }
 }
 /// A bound failure always wins over evidence and never degrades to a weaker label.
@@ -853,12 +938,19 @@ pub fn evaluate(
             }
         })
     };
-    if def.assurance == AssuranceLevel::Unavailable {
+    if matches!(
+        def.assurance,
+        AssuranceLevel::Unavailable | AssuranceLevel::NotProvided
+    ) {
         return Ok(GuaranteeView {
             record,
             assurance: None,
             unavailable: Some(UnavailableReason {
-                reason: "capability is unavailable in this configuration".into(),
+                reason: if def.assurance == AssuranceLevel::NotProvided {
+                    "opacity is not provided; this use is reveal-equivalent".into()
+                } else {
+                    "capability is unavailable in this configuration".into()
+                },
                 outcome: Some(Outcome::CapabilityAbsent),
             }),
             evidence,
@@ -886,11 +978,4 @@ pub fn evaluate(
             "unproven in this build".into()
         },
     })
-}
-pub fn with_bounds(
-    mut record: GuaranteeRecord,
-    bounds: impl IntoIterator<Item = Param>,
-) -> GuaranteeRecord {
-    record.bounds.extend(bounds);
-    record
 }
