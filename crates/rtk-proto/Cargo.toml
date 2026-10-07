@@ -22,6 +22,8 @@ futures = { workspace = true, features = ["std"] }
 [dev-dependencies]
 futures = { workspace = true, features = ["std", "executor"] }
 proptest.workspace = true
+# Reads the header's field names in the exact-field-set test.
+serde_json.workspace = true
 
 [lints]
 workspace = true
