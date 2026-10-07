@@ -1,7 +1,7 @@
 //! Assurance and guarantee records (§3.2, §3.6, §3.9, §23.2).
 use crate::{
     Error,
-    evidence::{EvidenceManifest, EvidenceRequirement},
+    evidence::{EvidenceRequirement, VerifiedManifest},
 };
 use rtk_types::{EvidenceStatus, Outcome, Param};
 use serde::{Deserialize, Serialize};
@@ -270,7 +270,7 @@ fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
 pub fn evaluate(
     id: &str,
     bounds: &Bounds,
-    manifest: Option<&EvidenceManifest>,
+    manifest: Option<&VerifiedManifest>,
 ) -> Result<GuaranteeView, Error> {
     let def = lookup(id).ok_or_else(|| Error::new(Outcome::NotFound, "guarantee"))?;
     let dependencies = dependent_bounds(def.id);

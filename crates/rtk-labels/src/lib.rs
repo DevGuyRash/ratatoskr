@@ -29,7 +29,7 @@ pub use catalog::{
 pub use combinations::{CombinationReport, ConfigFacts, LabelReduction, Rule, RuleViolation};
 pub use combinations::{reject as reject_combination, validate as validate_combinations};
 pub use evidence::{
-    CapabilityEvidence, EVIDENCE_STATUSES, EvidenceManifest, EvidenceRequirement, all_statuses,
+    CapabilityEvidence, EVIDENCE_STATUSES, EvidenceManifest, EvidenceRequirement, VerifiedManifest,
 };
 pub use guarantees::evaluate as evaluate_guarantee;
 pub use guarantees::{AssuranceLevel, Bounds, GuaranteeRecord, GuaranteeView};

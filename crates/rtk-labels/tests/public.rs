@@ -241,19 +241,46 @@ fn evidence_requires_real_status_set_and_bound_unavailable_wins() {
     let mut evidence_rng = SeededRng::from_u64(12);
     let release_key = SigningKey::generate(&mut evidence_rng, KeyClass::ReleaseSigner);
     manifest.sign(&release_key).unwrap();
-    manifest.validate().unwrap();
-    manifest
-        .verify_signature(&release_key.verifying_key())
+    let verified = manifest
+        .verify(&release_key.verifying_key(), &[9; 32], "sqlite")
         .unwrap();
     let view = guarantees::evaluate(
         "host-confidentiality",
         &Bounds::violated([Param::KtMaxStaleness]),
-        Some(&manifest),
+        Some(&verified),
     )
     .unwrap();
     assert!(view.is_unavailable());
     assert!(view.assurance.is_none());
     assert!(view.unavailable.unwrap().reason.contains("bound-violated"));
+}
+
+#[test]
+fn evidence_claims_require_signature_and_running_build_context() {
+    let mut manifest = EvidenceManifest::new([4; 32], "sqlite");
+    let mut rng = SeededRng::from_u64(44);
+    let release_key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    manifest.sign(&release_key).unwrap();
+    let capability = manifest.capabilities.keys().next().cloned().unwrap();
+    assert!(
+        manifest
+            .verify(&release_key.verifying_key(), &[5; 32], "sqlite")
+            .is_err()
+    );
+    assert!(
+        manifest
+            .verify(&release_key.verifying_key(), &[4; 32], "postgres")
+            .is_err()
+    );
+    manifest
+        .set_status(&capability, EvidenceStatus::Reviewed)
+        .unwrap();
+    assert!(
+        manifest
+            .verify(&release_key.verifying_key(), &[4; 32], "sqlite")
+            .is_err()
+    );
+    assert!(manifest.claim(&capability, "enforced").is_err());
 }
 
 #[test]
@@ -472,7 +499,7 @@ fn normative_catalogs_and_status_registries_are_complete() {
     assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 21);
     assert_eq!(rtk_labels::catalog::TENSIONS.len(), 42);
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
-    assert_eq!(rtk_labels::evidence::all_statuses().count(), 8);
+    assert_eq!(rtk_labels::evidence::EVIDENCE_STATUSES.len(), 8);
     assert_eq!(rtk_labels::ux::QuestionId::all().len(), 18);
     assert!(
         rtk_labels::catalog::EXPOSURE_PATHS
