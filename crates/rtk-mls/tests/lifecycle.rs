@@ -76,6 +76,9 @@ fn three_members_aad_removal_exporters_and_epoch_stale() {
         Outcome::EpochStale
     );
     drop(tx);
+    // Revocation/staleness of a standing member must not block the removal commit or
+    // processing it at the remaining endpoints. Admission verification is for new leaves.
+    w.certificates.borrow_mut().remove(&bob.certificate.device);
     let tx = alice.store.transaction();
     let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
     let commit = group

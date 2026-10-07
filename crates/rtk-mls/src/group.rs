@@ -160,27 +160,26 @@ impl Group {
         v: &Validation<'_>,
     ) -> Result<MlsGroup, Error> {
         let group = self.load(p)?;
+        self.check_operational(p, group, v)
+    }
+    fn check_operational<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        group: MlsGroup,
+        v: &Validation<'_>,
+    ) -> Result<MlsGroup, Error> {
         let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
         if !group.is_active() || state.is_some_and(|s| s.blocked || s.retired) {
             return Err(Error::Inactive);
         }
-        self.validate_group(&group, v)?;
+        self.validate_policy(&group, v)?;
         Ok(group)
     }
-    fn validate_group(&self, group: &MlsGroup, v: &Validation<'_>) -> Result<GroupPolicy, Error> {
+    fn validate_policy(&self, group: &MlsGroup, v: &Validation<'_>) -> Result<GroupPolicy, Error> {
         let policy = GroupPolicy::from_extensions(group.extensions())?;
         policy.check(v.supported)?;
         if group.ciphersuite() != v.profiles.require(policy.profile)? {
             return Err(Error::PolicyChanged);
-        }
-        let mut devices = BTreeSet::new();
-        for leaf in group.export_ratchet_tree().leaves() {
-            policy::check_leaf(leaf, &policy.required)?;
-            let cert = v.credential(leaf.credential(), leaf.signature_key().as_slice())?;
-            policy.membership.check(&cert)?;
-            if !devices.insert(cert.device) {
-                return Err(Error::Credential);
-            }
         }
         Ok(policy)
     }
@@ -222,7 +221,7 @@ impl Group {
         let group =
             MlsGroup::new_with_group_id(p, signer, &config, handle.id(), signer.credential(cert)?)
                 .map_err(|_| Error::Protocol("create group"))?;
-        handle.validate_group(&group, v)?;
+        handle.validate_policy(&group, v)?;
         p.storage().write(
             "local-state",
             &space,
@@ -302,7 +301,7 @@ impl Group {
         let group = staged
             .into_group(p)
             .map_err(|_| Error::Protocol("join group"))?;
-        handle.validate_group(&group, v)?;
+        handle.validate_policy(&group, v)?;
         p.storage().write(
             "local-state",
             &handle.space,
@@ -319,16 +318,25 @@ impl Group {
         p: &Provider<'_, K>,
         v: &Validation<'_>,
     ) -> Result<GroupSnapshot, Error> {
+        let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
+        if state.as_ref().is_some_and(|s| s.retired) {
+            return Ok(GroupSnapshot {
+                space: self.space,
+                epoch: 0,
+                policy: GroupPolicy::default(),
+                members: Vec::new(),
+                active: false,
+            });
+        }
         let group = self.load(p)?;
-        let policy = self.validate_group(&group, v)?;
+        let policy = self.validate_policy(&group, v)?;
         let members = group
             .members()
             .map(|m| {
-                v.credential(&m.credential, &m.signature_key)
+                v.credential_unchecked(&m.credential, &m.signature_key)
                     .map(|certificate| GroupMember { certificate })
             })
             .collect::<Result<_, _>>()?;
-        let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
         Ok(GroupSnapshot {
             space: self.space,
             epoch: group.epoch().as_u64(),
@@ -375,7 +383,7 @@ impl Group {
         admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
     ) -> Result<AddMessages, Error> {
         let mut group = self.operational(p, v)?;
-        let policy = self.validate_group(&group, v)?;
+        let policy = self.validate_policy(&group, v)?;
         let own = self.own(&group, signer, v)?;
         consent.check(self.space, own.principal, kp.reference(), v.now)?;
         let cert = v.leaf(kp.inner.leaf_node(), &policy.required)?;
@@ -412,7 +420,7 @@ impl Group {
         let own = self.own(&group, signer, v)?;
         let mut target = None;
         for member in group.members() {
-            if v.credential(&member.credential, &member.signature_key)?
+            if v.credential_unchecked(&member.credential, &member.signature_key)?
                 .device
                 == device
             {
@@ -457,7 +465,7 @@ impl Group {
         v: &Validation<'_>,
     ) -> Result<Vec<u8>, Error> {
         let mut group = self.operational(p, v)?;
-        let current = self.validate_group(&group, v)?;
+        let current = self.validate_policy(&group, v)?;
         current.transition(next)?;
         next.check(v.supported)?;
         for leaf in group.export_ratchet_tree().leaves() {
@@ -497,7 +505,6 @@ impl Group {
         header: &SignedHeader,
         v: &Validation<'_>,
     ) -> Result<Processed<'tx>, Error> {
-        let mut group = self.operational(p, v)?;
         let protocol = decode_message(message)?
             .try_into_protocol_message()
             .map_err(|_| Error::Malformed)?;
@@ -507,9 +514,11 @@ impl Group {
         if protocol.group_id() != &self.id() {
             return Err(Error::AadMismatch);
         }
-        if protocol.epoch() != group.epoch() {
+        let loaded = self.load(p)?;
+        if protocol.epoch() != loaded.epoch() {
             return Err(Error::EpochStale);
         }
+        let mut group = self.check_operational(p, loaded, v)?;
         let base_authenticator = group.epoch_authenticator().as_slice().to_vec();
         let processed = group.process_message(p, protocol).map_err(Error::from)?;
         let Sender::Member(index) = processed.sender() else {
@@ -606,7 +615,7 @@ impl Group {
             let member = group
                 .member_at(proposal.remove_proposal().removed())
                 .ok_or(Error::Credential)?;
-            removes.push(v.credential(&member.credential, &member.signature_key)?);
+            removes.push(v.credential_unchecked(&member.credential, &member.signature_key)?);
         }
         for proposal in staged.update_proposals() {
             updates.push(v.leaf(proposal.update_proposal().leaf_node(), &next.required)?);

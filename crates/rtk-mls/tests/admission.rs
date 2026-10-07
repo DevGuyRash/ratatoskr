@@ -334,6 +334,30 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
 }
 
 #[test]
+fn certificate_issued_within_clock_skew_is_accepted() {
+    let w = World::new();
+    let mut device = w.device(1);
+    let mut certificate = device.certificate.clone();
+    certificate.issued_at = w.now.saturating_add(DurationMs::from_secs(30));
+    w.certificates.borrow_mut().insert(
+        certificate.device,
+        rtk_proto::Signed::sign(certificate.clone(), &w.recovery).unwrap(),
+    );
+    let tx = device.store.transaction();
+    let p = Provider::new(&w.crypto, &mut device.rng, &tx);
+    assert!(
+        KeyPackage::generate(
+            &p,
+            &device.signer,
+            &certificate,
+            DurationMs::from_days(1),
+            &w.validation(),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn mandatory_security_capabilities_cannot_be_omitted_from_leaves() {
     let w = World::new();
     let mut device = w.device(1);
