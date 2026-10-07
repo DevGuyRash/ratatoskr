@@ -11,18 +11,23 @@
 //! instead of acting again, and lookups find it. A non-conforming system ignores keys, acts on
 //! every request, finds nothing on lookup, and counts the repeats as duplicates, so a test can
 //! check that Ratatoskr reports them. Used with no key, it is a plain E3 system.
+//!
+//! [`ExternalFake::queue`] makes the next `POST /effect` requests fail ([`Disposition`]): before
+//! the effect (a definite failure), or after it with an error status, a late answer, or a closed
+//! connection, so the caller cannot tell whether the effect happened (§10.2: E2 looks the outcome
+//! up, E3 `at-most-once` becomes `outcome-unknown`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 
-use crate::https::HttpsServer;
+use crate::https::{CloseConnection, HttpsServer};
 use crate::tls::TestCa;
 
 /// The header carrying the idempotency key (the effect's `ext_key`).
@@ -40,6 +45,21 @@ pub enum ExternalMode {
     /// Keys are ignored: every request acts, lookups find nothing, and repeats of a key are
     /// counted as duplicates.
     NonConforming,
+}
+
+/// How the fake handles one `POST /effect` request (see [`ExternalFake::queue`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// Answers this status at once without acting: the effect did not happen.
+    FailBefore(u16),
+    /// Handles the request as the mode says (acting, or replaying a retained outcome), then
+    /// answers this status instead of the outcome.
+    FailAfter(u16),
+    /// Handles the request, then answers after this delay, so a caller with a shorter timeout
+    /// gives up on an effect that happened.
+    DelayAfter(Duration),
+    /// Handles the request, then closes the connection without answering.
+    DropAfter,
 }
 
 /// What the fake has observed so far.
@@ -100,6 +120,12 @@ impl ExternalFake {
         url
     }
 
+    /// Handles the next `POST /effect` request as `disposition` says; queued dispositions are
+    /// used in order, once each, and requests with none queued are handled normally.
+    pub fn queue(&self, disposition: Disposition) {
+        lock(&self.state).queued.push_back(disposition);
+    }
+
     /// Counters for assertions.
     pub fn counts(&self) -> ExternalCounts {
         lock(&self.state).counts
@@ -127,6 +153,7 @@ struct Ledger {
     performed_by_key: HashMap<String, u64>,
     /// Conforming mode only: key → (outcome, when it was recorded).
     retained: HashMap<String, (u64, Instant)>,
+    queued: VecDeque<Disposition>,
 }
 
 impl Ledger {
@@ -155,14 +182,41 @@ impl Ledger {
     }
 }
 
-async fn effect(State(shared): State<Shared>, headers: HeaderMap) -> Response {
+async fn effect(
+    State(shared): State<Shared>,
+    Extension(close): Extension<CloseConnection>,
+    headers: HeaderMap,
+) -> Response {
     let key = headers
         .get(IDEMPOTENCY_KEY)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let mut ledger = lock(&shared.ledger);
-    ledger.counts.requests += 1;
-    match shared.mode {
+    let (response, disposition) = {
+        let mut ledger = lock(&shared.ledger);
+        ledger.counts.requests += 1;
+        let disposition = ledger.queued.pop_front();
+        if let Some(Disposition::FailBefore(status)) = disposition {
+            return status_response(status);
+        }
+        (handle(&mut ledger, shared.mode, key), disposition)
+    };
+    match disposition {
+        Some(Disposition::FailAfter(status)) => status_response(status),
+        Some(Disposition::DelayAfter(delay)) => {
+            tokio::time::sleep(delay).await;
+            response
+        }
+        Some(Disposition::DropAfter) => {
+            close.now();
+            std::future::pending().await
+        }
+        None | Some(Disposition::FailBefore(_)) => response,
+    }
+}
+
+/// Acts on (or replays) one effect request as `mode` says.
+fn handle(ledger: &mut Ledger, mode: ExternalMode, key: Option<String>) -> Response {
+    match mode {
         ExternalMode::NonConforming => outcome_response(ledger.perform(key.as_deref()), false),
         ExternalMode::Conforming { retention } => {
             let Some(key) = key else {
@@ -190,6 +244,12 @@ async fn lookup(State(shared): State<Shared>, Path(key): Path<String>) -> Respon
         Some(outcome) => outcome_response(outcome, false),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+fn status_response(status: u16) -> Response {
+    StatusCode::from_u16(status)
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        .into_response()
 }
 
 fn outcome_response(outcome: u64, replayed: bool) -> Response {

@@ -44,6 +44,20 @@ pub async fn request(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Response {
+    try_request(ca, method, url, headers, body)
+        .await
+        .expect("response")
+}
+
+/// Like [`request`], but returns the error when the server closes the connection without
+/// answering (or the response body breaks off).
+pub async fn try_request(
+    ca: &TestCa,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Response, String> {
     let uri: Uri = url.parse().expect("valid URL");
     let host = uri.host().expect("URL host").to_owned();
     let port = uri.port_u16().expect("URL port");
@@ -73,18 +87,18 @@ pub async fn request(
     let response = sender
         .send_request(builder.body(Body::from(body.to_vec())).expect("request"))
         .await
-        .expect("response");
+        .map_err(|e| e.to_string())?;
     let head_after = started.elapsed();
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = axum::body::to_bytes(Body::new(response.into_body()), usize::MAX)
         .await
-        .expect("response body");
-    Response {
+        .map_err(|e| e.to_string())?;
+    Ok(Response {
         status,
         headers,
         body,
         head_after,
         body_after: started.elapsed(),
-    }
+    })
 }

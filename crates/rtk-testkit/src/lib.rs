@@ -19,8 +19,9 @@
 //!   unproven in this build.
 //! - [`TestCa`] and [`ServerCert`]: a throwaway CA issuing `localhost` server certificates,
 //!   with TLS 1.3-only rustls client and server configurations.
-//! - [`ExternalFake`] ([`ExternalMode`], [`ExternalCounts`]): an HTTPS external system for E2
-//!   and E3 effects, conforming or non-conforming, with counters.
+//! - [`ExternalFake`] ([`ExternalMode`], [`Disposition`], [`ExternalCounts`]): an HTTPS
+//!   external system for E2 and E3 effects, conforming or non-conforming, with counters, whose
+//!   next requests can fail before the effect or lose the answer after it.
 //! - [`WebhookSink`] ([`Reply`], [`Delivery`]): an HTTPS webhook sink that records deliveries
 //!   and can fail, delay, or respond slowly.
 //!
@@ -36,7 +37,7 @@ mod sink;
 mod tls;
 
 pub use bin::bin_path;
-pub use external::{ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY};
+pub use external::{Disposition, ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY};
 pub use pg::{PgCluster, PgNode, Skip};
 pub use port::free_port;
 pub use sink::{Delivery, Reply, WebhookSink};

@@ -4,7 +4,9 @@ mod common;
 
 use std::time::Duration;
 
-use rtk_testkit::{ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY, TestCa};
+use rtk_testkit::{
+    Disposition, ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY, TestCa,
+};
 
 const LONG: ExternalMode = ExternalMode::Conforming {
     retention: Duration::from_secs(3600),
@@ -140,4 +142,83 @@ async fn outcome_lookups_find_keys_with_url_significant_characters() {
             "{key:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_failure_before_the_effect_leaves_nothing_to_look_up() {
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, LONG).await;
+    fake.queue(Disposition::FailBefore(503));
+
+    let failed = effect(&ca, &fake, Some("k")).await;
+    let lookup = common::get(&ca, &fake.outcome_url("k")).await;
+    let retry = effect(&ca, &fake, Some("k")).await;
+
+    assert_eq!(failed.status, 503);
+    assert_eq!(lookup.status, 404, "the effect did not happen");
+    assert_eq!(
+        (retry.status, retry.text()),
+        (200, "{\"outcome\":1}"),
+        "the queued failure is used once; the retry acts"
+    );
+    assert!(retry.headers.get("idempotent-replayed").is_none());
+    assert_eq!(fake.performed_for("k"), 1);
+    assert_eq!(fake.counts().requests, 2);
+}
+
+#[tokio::test]
+async fn a_failure_after_the_effect_hides_an_outcome_that_lookup_finds() {
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, LONG).await;
+    fake.queue(Disposition::FailAfter(500));
+
+    let failed = effect(&ca, &fake, Some("k")).await;
+    let lookup = common::get(&ca, &fake.outcome_url("k")).await;
+    let retry = effect(&ca, &fake, Some("k")).await;
+
+    assert_eq!(failed.status, 500);
+    assert_eq!((lookup.status, lookup.text()), (200, "{\"outcome\":1}"));
+    assert_eq!(retry.headers["idempotent-replayed"], "true");
+    assert_eq!(
+        fake.performed_for("k"),
+        1,
+        "the retry with the same key replays"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_connection_loses_the_answer_to_an_effect_that_happened() {
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    fake.queue(Disposition::DropAfter);
+
+    let dropped = common::try_request(&ca, "POST", &fake.effect_url(), &[], b"x").await;
+    let next = effect(&ca, &fake, None).await;
+
+    assert!(
+        dropped.is_err(),
+        "no response: {:?}",
+        dropped.map(|r| r.status)
+    );
+    assert_eq!(
+        next.text(),
+        "{\"outcome\":2}",
+        "the effect behind the drop happened"
+    );
+    assert_eq!(fake.counts().performed, 2);
+}
+
+#[tokio::test]
+async fn a_late_answer_outlasts_a_caller_that_gives_up_after_the_effect() {
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, LONG).await;
+    fake.queue(Disposition::DelayAfter(Duration::from_secs(5)));
+
+    let gave_up =
+        tokio::time::timeout(Duration::from_millis(300), effect(&ca, &fake, Some("k"))).await;
+    let lookup = common::get(&ca, &fake.outcome_url("k")).await;
+
+    assert!(gave_up.is_err(), "the answer is held back");
+    assert_eq!((lookup.status, lookup.text()), (200, "{\"outcome\":1}"));
+    assert_eq!(fake.performed_for("k"), 1);
 }
