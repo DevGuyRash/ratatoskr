@@ -11,7 +11,10 @@ use rtk_proto::{
 use rtk_types::{ControllerSeparation, DurationMs, Param, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::core::DeviceSet;
 use crate::error::IdentityError;
+use crate::handles::ExternalRoleBinding;
+use crate::org::{IdentityAuthorityKeyCertificate, OrgRoot};
 
 /// Routine statements may use one controller; high-risk statements need two or an objection
 /// window, as required by F1.
@@ -179,45 +182,119 @@ pub fn objection_window_end(
         .ok_or(IdentityError::Invalid("objection window end"))
 }
 
-/// Verifies native Ed25519 signatures and counts distinct controller keys in a statement.
-/// External signatures are not guessed at this layer; their adapters must produce an equivalent
-/// verified key identifier before they can count.
+fn external_binding_is_live(
+    principal: PrincipalId,
+    key: &KeyMaterial,
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+) -> Result<bool, IdentityError> {
+    let Some(binding) = bindings.iter().find(|binding| {
+        binding.principal == principal
+            && binding.role == rtk_proto::BindingRole::Controller
+            && binding.key == *key
+    }) else {
+        return Ok(false);
+    };
+    if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+        return Err(IdentityError::PolicyInputStale);
+    }
+    Ok(matches!(
+        binding.state(
+            now,
+            rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
+            sequenced_at,
+            kt_head_at,
+            kt_max_staleness,
+        )?,
+        crate::handles::BindingState::Live | crate::handles::BindingState::ExternalStatusStale
+    ))
+}
+
+fn verify_controller_signature(
+    key: &KeyMaterial,
+    signature: &ControllerSignature,
+    statement: &SignedControllerStatement,
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+) -> Result<bool, IdentityError> {
+    match (key, signature) {
+        (KeyMaterial::Ed25519(verifying), ControllerSignature::Ed25519(_)) => {
+            Ok(statement.verify_ed25519(verifying).unwrap_or(false))
+        }
+        (KeyMaterial::Ssh(public), ControllerSignature::Sshsig(armored)) => {
+            if !external_binding_is_live(
+                statement.statement.principal,
+                key,
+                bindings,
+                now,
+                sequenced_at,
+                kt_head_at,
+                kt_max_staleness,
+            )? {
+                return Ok(false);
+            }
+            let public = rtk_crypto::SshPublicKey::from_openssh(public)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            Ok(rtk_crypto::verify_sshsig(
+                &public,
+                rtk_crypto::SSHSIG_CONTROLLER_NAMESPACE,
+                statement.statement.statement_class(),
+                &statement.statement,
+                armored,
+                false,
+            )
+            .is_ok())
+        }
+        (KeyMaterial::OpenPgp { .. }, ControllerSignature::OpenPgp(_))
+        | (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => Ok(false),
+        _ => Ok(false),
+    }
+}
+
+/// Verifies controller signatures and counts distinct keys. External keys count only through a
+/// live role binding at a fresh KT head; native Ed25519 keys remain directly verifiable.
 pub fn valid_controller_signature_count(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,
-) -> usize {
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+) -> Result<usize, IdentityError> {
     let mut counted = BTreeSet::new();
     for key in set.keys() {
         let Ok(id) = key.id() else { continue };
-        if !statement.signatures.iter().any(|(candidate, signature)| {
-            *candidate == id
-                && match (key, signature) {
-                    (KeyMaterial::Ed25519(verifying), ControllerSignature::Ed25519(_)) => {
-                        statement.verify_ed25519(verifying).unwrap_or(false)
-                    }
-                    (KeyMaterial::Ssh(public), ControllerSignature::Sshsig(armored)) => {
-                        let Ok(public) = rtk_crypto::SshPublicKey::from_openssh(public) else {
-                            return false;
-                        };
-                        rtk_crypto::verify_sshsig(
-                            &public,
-                            rtk_crypto::SSHSIG_CONTROLLER_NAMESPACE,
-                            statement.statement.statement_class(),
-                            &statement.statement,
-                            armored,
-                            false,
-                        )
-                        .is_ok()
-                    }
-                    (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => false,
-                    _ => false,
-                }
-        }) {
+        let mut valid = false;
+        for (candidate, signature) in &statement.signatures {
+            if *candidate == id
+                && verify_controller_signature(
+                    key,
+                    signature,
+                    statement,
+                    bindings,
+                    now,
+                    sequenced_at,
+                    kt_head_at,
+                    kt_max_staleness,
+                )?
+            {
+                valid = true;
+                break;
+            }
+        }
+        if !valid {
             continue;
         }
         counted.insert(id);
     }
-    counted.len()
+    Ok(counted.len())
 }
 
 /// Applies a validated set change and bumps the version.  Signatures and threshold policy are
@@ -227,9 +304,14 @@ pub fn apply_controller_change(
     change: &ControllerSetChange,
     device_keys: &[VerifyingKey],
 ) -> Result<WireControllerSet, IdentityError> {
+    let supported =
+        |key: &KeyMaterial| matches!(key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_));
     let mut keys = set.keys().to_vec();
     match change {
         ControllerSetChange::AddKey(key) => {
+            if !supported(key) {
+                return Err(IdentityError::PolicyDenied);
+            }
             if let KeyMaterial::Ed25519(candidate) = key
                 && device_keys.iter().any(|device| device == candidate)
             {
@@ -251,6 +333,9 @@ pub fn apply_controller_change(
             }
         }
         ControllerSetChange::ReplaceKey { old, new } => {
+            if !supported(new) {
+                return Err(IdentityError::PolicyDenied);
+            }
             if let KeyMaterial::Ed25519(candidate) = new
                 && device_keys.iter().any(|device| device == candidate)
             {
@@ -277,8 +362,10 @@ pub fn apply_controller_change(
             .map_err(|_| IdentityError::Invalid("controller thresholds"));
         }
     }
-    let use_threshold = set.use_threshold().min(keys.len() as u8).max(1);
-    let change_threshold = set.change_threshold().min(keys.len() as u8).max(1);
+    let key_count =
+        u8::try_from(keys.len()).map_err(|_| IdentityError::Invalid("controller key count"))?;
+    let use_threshold = set.use_threshold().min(key_count).max(1);
+    let change_threshold = set.change_threshold().min(key_count).max(1);
     WireControllerSet::new(
         set.version().saturating_add(1),
         keys,
@@ -292,103 +379,109 @@ fn has_controller_veto(
     set: &WireControllerSet,
     proposal: &SignedControllerStatement,
     change_digest: [u8; 32],
+    allowed_signers: Option<&[ControllerKeyId]>,
     vetoes: &[SignedControllerStatement],
-) -> bool {
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+) -> Result<bool, IdentityError> {
     let proposer_ids = proposal
         .signatures
         .iter()
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>();
-    vetoes.iter().any(|veto| {
+    for veto in vetoes {
         let ControllerStatementBody::Veto { change } = veto.statement.body else {
-            return false;
+            continue;
         };
         if change != change_digest || veto.statement.principal != proposal.statement.principal {
-            return false;
+            continue;
         }
-        veto.signatures
-            .iter()
-            .filter(|(id, _)| !proposer_ids.contains(id))
-            .any(|(id, _)| {
-                set.keys()
-                    .iter()
-                    .filter_map(|key| key.id().ok().map(|key_id| (key_id, key)))
-                    .find(|(key_id, _)| key_id == id)
-                    .is_some_and(|(_, key)| {
-                        let one = SignedControllerStatement {
-                            statement: veto.statement.clone(),
-                            signatures: veto
-                                .signatures
-                                .iter()
-                                .filter(|(candidate, _)| candidate == id)
-                                .cloned()
-                                .collect(),
-                        };
-                        match key {
-                            KeyMaterial::Ed25519(verifying) => {
-                                one.verify_ed25519(verifying).unwrap_or(false)
-                            }
-                            KeyMaterial::Ssh(public) => one
-                                .signatures
-                                .first()
-                                .and_then(|(_, signature)| match signature {
-                                    ControllerSignature::Sshsig(armored) => {
-                                        let public =
-                                            rtk_crypto::SshPublicKey::from_openssh(public).ok()?;
-                                        rtk_crypto::verify_sshsig(
-                                            &public,
-                                            rtk_crypto::SSHSIG_CONTROLLER_NAMESPACE,
-                                            one.statement.statement_class(),
-                                            &one.statement,
-                                            armored,
-                                            false,
-                                        )
-                                        .ok()
-                                    }
-                                    _ => None,
-                                })
-                                .is_some(),
-                            _ => false,
-                        }
-                    })
-            })
-    })
+        for (id, signature) in &veto.signatures {
+            if proposer_ids.contains(id)
+                || allowed_signers.is_some_and(|allowed| !allowed.contains(id))
+            {
+                continue;
+            }
+            let Some(key) = set
+                .keys()
+                .iter()
+                .find(|key| key.id().ok().as_ref() == Some(id))
+            else {
+                continue;
+            };
+            let one = SignedControllerStatement {
+                statement: veto.statement.clone(),
+                signatures: vec![(*id, signature.clone())],
+            };
+            if verify_controller_signature(
+                key,
+                signature,
+                &one,
+                bindings,
+                now,
+                sequenced_at,
+                kt_head_at,
+                kt_max_staleness,
+            )? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn has_authority_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    authority_veto: Option<(&Signed<IdentityAuthorityVeto>, &VerifyingKey)>,
-) -> bool {
-    authority_veto.is_some_and(|(signed, key)| {
-        signed.statement.principal == principal
-            && signed.statement.change == change_digest
-            && signed.verify(key).is_ok()
-    })
+    authority_veto: Option<(
+        &Signed<IdentityAuthorityVeto>,
+        &IdentityAuthorityKeyCertificate,
+        &OrgRoot,
+    )>,
+    now: Timestamp,
+) -> Result<bool, IdentityError> {
+    let Some((signed, certificate, root)) = authority_veto else {
+        return Ok(false);
+    };
+    if signed.statement.principal != principal || signed.statement.change != change_digest {
+        return Ok(false);
+    }
+    certificate.verify(root, now)?;
+    signed
+        .verify(&certificate.key)
+        .map(|_| true)
+        .map_err(|_| IdentityError::SignatureInvalid)
 }
 
 fn has_device_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    veto: Option<(&Signed<DeviceControllerVeto>, &VerifyingKey)>,
+    veto: Option<&Signed<DeviceControllerVeto>>,
+    device_set: &DeviceSet,
 ) -> bool {
-    veto.is_some_and(|(signed, key)| {
-        signed.statement.principal == principal
-            && signed.statement.change == change_digest
-            && signed.verify(key).is_ok()
-    })
+    let Some(signed) = veto else { return false };
+    signed.statement.principal == principal
+        && signed.statement.change == change_digest
+        && device_set
+            .active_device_keys()
+            .any(|key| signed.verify(&key).is_ok())
 }
 
 fn has_recovery_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    veto: Option<(&Signed<RecoveryControllerVeto>, &VerifyingKey)>,
+    veto: Option<&Signed<RecoveryControllerVeto>>,
+    device_set: &DeviceSet,
 ) -> bool {
-    veto.is_some_and(|(signed, key)| {
-        signed.statement.principal == principal
-            && signed.statement.change == change_digest
-            && signed.verify(key).is_ok()
-    })
+    let Some(signed) = veto else { return false };
+    signed.statement.principal == principal
+        && signed.statement.change == change_digest
+        && device_set
+            .recovery_key()
+            .is_some_and(|key| signed.verify(&key).is_ok())
 }
 
 /// Evaluates a signed controller-set change under path 1 (threshold) or path 2 (one key plus
@@ -402,11 +495,18 @@ pub fn evaluate_controller_change(
     sequenced_at: Timestamp,
     objection_window: DurationMs,
     vetoes: &[SignedControllerStatement],
-    authority_veto: Option<(&Signed<IdentityAuthorityVeto>, &VerifyingKey)>,
-    device_veto: Option<(&Signed<DeviceControllerVeto>, &VerifyingKey)>,
-    recovery_veto: Option<(&Signed<RecoveryControllerVeto>, &VerifyingKey)>,
-    device_keys: &[VerifyingKey],
+    authority_veto: Option<(
+        &Signed<IdentityAuthorityVeto>,
+        &IdentityAuthorityKeyCertificate,
+        &OrgRoot,
+    )>,
+    device_veto: Option<&Signed<DeviceControllerVeto>>,
+    recovery_veto: Option<&Signed<RecoveryControllerVeto>>,
+    device_set: &DeviceSet,
     pending: &[PendingChange],
+    bindings: &[ExternalRoleBinding],
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
 ) -> Result<ControllerEvaluation, IdentityError> {
     let ControllerStatementBody::ControllerChange {
         base_version,
@@ -416,6 +516,13 @@ pub fn evaluate_controller_change(
     else {
         return Err(IdentityError::Invalid("not a controller change"));
     };
+    if set
+        .keys()
+        .iter()
+        .any(|key| !matches!(key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_)))
+    {
+        return Err(IdentityError::PolicyDenied);
+    }
     if statement.statement.principal != owner
         || *base_version != set.version()
         || *proposed_at > sequenced_at
@@ -423,7 +530,21 @@ pub fn evaluate_controller_change(
     {
         return Err(IdentityError::PolicyDenied);
     }
-    let count = valid_controller_signature_count(set, statement);
+    if device_set.principal() != owner {
+        return Err(IdentityError::NotAdmitted);
+    }
+    let count = valid_controller_signature_count(
+        set,
+        statement,
+        bindings,
+        now,
+        sequenced_at,
+        kt_head_at,
+        kt_max_staleness,
+    )?;
+    let change_digest = statement
+        .digest()
+        .map_err(|_| IdentityError::Invalid("statement digest"))?;
     let signer_ids = statement
         .signatures
         .iter()
@@ -435,7 +556,8 @@ pub fn evaluate_controller_change(
         })
         .collect::<Vec<_>>();
     if pending.iter().any(|open| {
-        open.principal == owner
+        open.digest != change_digest
+            && open.principal == owner
             && open
                 .signers
                 .iter()
@@ -449,27 +571,51 @@ pub fn evaluate_controller_change(
         return Ok(ControllerEvaluation::Applied(apply_controller_change(
             set,
             change,
-            device_keys,
+            &device_set.active_device_keys().collect::<Vec<_>>(),
         )?));
     }
     if count != 1 {
         return Err(IdentityError::PolicyDenied);
     }
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
-    let change_digest = statement
-        .digest()
-        .map_err(|_| IdentityError::Invalid("statement digest"))?;
-    let current_veto = has_controller_veto(set, statement, change_digest, vetoes)
-        || has_authority_veto(owner, change_digest, authority_veto)
-        || has_device_veto(owner, change_digest, device_veto)
-        || has_recovery_veto(owner, change_digest, recovery_veto);
-    let competing_veto = pending.iter().any(|open| {
-        open.principal == owner
+    let current_veto = if set.is_single_key() {
+        has_authority_veto(owner, change_digest, authority_veto, now)?
+    } else {
+        has_controller_veto(
+            set,
+            statement,
+            change_digest,
+            None,
+            vetoes,
+            bindings,
+            now,
+            sequenced_at,
+            kt_head_at,
+            kt_max_staleness,
+        )? || has_device_veto(owner, change_digest, device_veto, device_set)
+            || has_recovery_veto(owner, change_digest, recovery_veto, device_set)
+    };
+    let mut competing_veto = false;
+    for open in pending {
+        if open.principal == owner
             && open.digest != change_digest
-            && vetoes.iter().any(|veto| {
-                matches!(veto.statement.body, ControllerStatementBody::Veto { change } if change == open.digest)
-            })
-    });
+            && has_controller_veto(
+                set,
+                statement,
+                open.digest,
+                Some(&open.signers),
+                vetoes,
+                bindings,
+                now,
+                sequenced_at,
+                kt_head_at,
+                kt_max_staleness,
+            )?
+        {
+            competing_veto = true;
+            break;
+        }
+    }
     if current_veto && competing_veto {
         return Ok(ControllerEvaluation::Deadlocked);
     }
@@ -480,14 +626,12 @@ pub fn evaluate_controller_change(
         return Ok(ControllerEvaluation::Applied(apply_controller_change(
             set,
             change,
-            device_keys,
+            &device_set.active_device_keys().collect::<Vec<_>>(),
         )?));
     }
     Ok(ControllerEvaluation::Pending(PendingChange {
         principal: statement.statement.principal,
-        digest: statement
-            .digest()
-            .map_err(|_| IdentityError::Invalid("statement digest"))?,
+        digest: change_digest,
         base_version: *base_version,
         proposed_at: sequenced_at,
         window_ends,
@@ -507,6 +651,10 @@ pub fn evaluate_high_risk_statement(
     sequenced_at: Timestamp,
     objection_window: DurationMs,
     vetoes: &[SignedControllerStatement],
+    pending: &[PendingChange],
+    bindings: &[ExternalRoleBinding],
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
 ) -> Result<StatementEvaluation, IdentityError> {
     if statement_risk(&statement.statement) != StatementRisk::HighRisk {
         return Err(IdentityError::Invalid("statement is not high-risk"));
@@ -514,7 +662,33 @@ pub fn evaluate_high_risk_statement(
     if statement.statement.principal != owner || statement.statement.signed_at > sequenced_at {
         return Err(IdentityError::PolicyDenied);
     }
-    let count = valid_controller_signature_count(set, statement);
+    let count = valid_controller_signature_count(
+        set,
+        statement,
+        bindings,
+        now,
+        sequenced_at,
+        kt_head_at,
+        kt_max_staleness,
+    )?;
+    let signer_ids = statement
+        .signatures
+        .iter()
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    let digest = statement
+        .digest()
+        .map_err(|_| IdentityError::Invalid("statement digest"))?;
+    if pending.iter().any(|open| {
+        open.digest != digest
+            && open.principal == owner
+            && open
+                .signers
+                .iter()
+                .any(|signer| signer_ids.contains(signer))
+    }) {
+        return Err(IdentityError::PolicyDenied);
+    }
     if count >= usize::from(set.use_threshold().max(2)) {
         return Ok(StatementEvaluation::Applied);
     }
@@ -522,10 +696,18 @@ pub fn evaluate_high_risk_statement(
         return Err(IdentityError::PolicyDenied);
     }
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
-    let change_digest = statement
-        .digest()
-        .map_err(|_| IdentityError::Invalid("statement digest"))?;
-    if has_controller_veto(set, statement, change_digest, vetoes) {
+    if has_controller_veto(
+        set,
+        statement,
+        digest,
+        None,
+        vetoes,
+        bindings,
+        now,
+        sequenced_at,
+        kt_head_at,
+        kt_max_staleness,
+    )? {
         return Ok(StatementEvaluation::Vetoed);
     }
     if now >= window_ends {
@@ -533,9 +715,7 @@ pub fn evaluate_high_risk_statement(
     }
     Ok(StatementEvaluation::Pending(PendingChange {
         principal: statement.statement.principal,
-        digest: statement
-            .digest()
-            .map_err(|_| IdentityError::Invalid("statement digest"))?,
+        digest,
         base_version: set.version(),
         proposed_at: sequenced_at,
         window_ends,
@@ -594,9 +774,12 @@ pub fn check_template_floor(
 /// routine use threshold 1.  The caller supplies the actual key material and provenance.
 pub fn default_org_managed_set(
     keys: [ControllerKeyInfo; 3],
-) -> Result<(WireControllerSet, [ControllerKeyInfo; 3]), IdentityError> {
+) -> Result<WireControllerSet, IdentityError> {
     let mut ids = BTreeSet::new();
     for key in &keys {
+        if !matches!(&key.key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_)) {
+            return Err(IdentityError::PolicyDenied);
+        }
         let id = key
             .key
             .id()
@@ -614,7 +797,7 @@ pub fn default_org_managed_set(
     if keys.iter().any(|key| key.on_agent_host) {
         return Err(IdentityError::PolicyDenied);
     }
-    Ok((set, keys))
+    Ok(set)
 }
 
 /// Returns the typed F1 result for a human-required approval by one key.
