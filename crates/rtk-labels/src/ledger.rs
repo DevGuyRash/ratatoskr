@@ -1,36 +1,35 @@
 //! Disclosure intents, immutable issuer-separated observations, and C1 key-retention decisions.
 use crate::{
     Error,
+    inventory::Destination,
     labels::{ExposureMark, LabelHistory},
 };
 use rtk_crypto::VerifyingKey;
 use rtk_proto::{
-    AttemptEvent, AttemptRecord, DisclosureIntent, DisclosurePath, DisclosureState, LedgerId,
-    OutcomeRecord, OutcomeStatus, ReconciliationRecord, Resolution, Signed,
+    AttemptEvent, AttemptRecord, DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent,
+    LedgerId, OutcomeRecord, OutcomeStatus, Receipt, ReceiptSubject, ReconciliationRecord,
+    Resolution, Signed,
 };
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, Seq, Timestamp};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, OperatingParty, Outcome, Seq, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The storage driver's result of appending to the independent evidence journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalAppend {
-    Durable {
-        position: Seq,
-        generation: Generation,
-        independent: bool,
-    },
+    Durable { position: Seq, independent: bool },
     Unavailable,
     Fenced,
 }
 impl JournalAppend {
-    fn check(self, generation: Generation) -> Result<Seq, Error> {
+    fn check(self) -> Result<Seq, Error> {
         match self {
             Self::Durable {
                 position,
-                generation: g,
                 independent: true,
-            } if g == generation => Ok(position),
+            } => Ok(position),
             Self::Durable {
                 independent: false, ..
             }
@@ -41,49 +40,6 @@ impl JournalAppend {
             _ => Err(Error::new(Outcome::Fenced, "journal generation fenced")),
         }
     }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum IssuerKind {
-    EndpointDeclared,
-    BrokerObserved,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrokerObservation {
-    pub ledger: LedgerId,
-    pub event: String,
-    pub observed_at: Timestamp,
-}
-impl rtk_proto::Statement for BrokerObservation {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.disclosure-observation",
-            rtk_crypto::KeyClass::Broker,
-        )
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub enum LedgerRecord {
-    Intent {
-        position: Seq,
-        event: Box<AttemptEvent>,
-    },
-    Started {
-        ledger: LedgerId,
-        at: Timestamp,
-    },
-    Outcome {
-        position: Seq,
-        record: Signed<OutcomeRecord>,
-    },
-    Reconciled {
-        position: Seq,
-        record: Signed<ReconciliationRecord>,
-    },
-    Revoked {
-        ledger: LedgerId,
-        at: Timestamp,
-    },
-    BrokerObserved(Signed<BrokerObservation>),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LedgerEntry {
@@ -120,7 +76,10 @@ pub fn detail_view(
     let Some(final_at) = final_at else {
         return Ok(DetailView::Full(detail));
     };
-    let end = final_at.max(exposure_end.unwrap_or(final_at));
+    let Some(exposure_end) = exposure_end else {
+        return Ok(DetailView::Full(detail));
+    };
+    let end = final_at.max(exposure_end);
     let until = end
         .checked_add(retention)
         .ok_or_else(|| Error::invalid("detail retention overflows time"))?;
@@ -146,9 +105,6 @@ impl LedgerEntry {
     pub fn revoked_at(&self) -> Option<Timestamp> {
         self.revoked_at
     }
-    pub fn issuer(&self) -> IssuerKind {
-        IssuerKind::EndpointDeclared
-    }
     pub fn counts_as_exposure(&self) -> bool {
         matches!(
             self.state,
@@ -165,14 +121,13 @@ impl LedgerEntry {
                 DisclosureState::Rejected | DisclosureState::NotOccurred
             )
     }
-    pub fn visible(&self, can_see_object: bool, inspect_disclosure: bool) -> bool {
-        can_see_object || inspect_disclosure
-    }
-    pub fn retention(&self, _now: Timestamp, cohort: Option<CohortId>) -> RetentionEntry {
+    pub fn retention(&self, now: Timestamp, cohort: Option<CohortId>) -> RetentionEntry {
         let end = if matches!(self.intent.path, DisclosurePath::Link(_)) {
-            self.revoked_at.or(self.intent.expiry)
+            self.revoked_at
+                .or(self.intent.expiry)
+                .filter(|end| *end <= now)
         } else {
-            self.final_at
+            self.final_at.filter(|end| *end <= now)
         };
         RetentionEntry {
             ledger: self.intent.ledger_id,
@@ -182,15 +137,33 @@ impl LedgerEntry {
         }
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DisclosureLedger {
+    space: SpaceId,
     entries: BTreeMap<LedgerId, LedgerEntry>,
-    records: Vec<LedgerRecord>,
+    observations: Vec<Signed<Receipt>>,
     last_position: Option<Seq>,
 }
+
+/// A disclosure intent that passed all live policy checks and is ready for the journal append.
+/// Drivers obtain this before appending to the independent journal, then call [`apply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizedIntent {
+    event: AttemptEvent,
+    attempt: AttemptRecord,
+    intent: DisclosureIntent,
+    policy_generation: Generation,
+    authorized_at: Timestamp,
+}
+
 impl DisclosureLedger {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(space: SpaceId) -> Self {
+        Self {
+            space,
+            entries: BTreeMap::new(),
+            observations: Vec::new(),
+            last_position: None,
+        }
     }
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
         self.entries.values()
@@ -198,17 +171,8 @@ impl DisclosureLedger {
     pub fn entry(&self, id: LedgerId) -> Option<&LedgerEntry> {
         self.entries.get(&id)
     }
-    pub fn records(&self) -> &[LedgerRecord] {
-        &self.records
-    }
-    pub fn broker_observations(&self) -> impl Iterator<Item = &Signed<BrokerObservation>> {
-        self.records.iter().filter_map(|r| {
-            if let LedgerRecord::BrokerObserved(o) = r {
-                Some(o)
-            } else {
-                None
-            }
-        })
+    pub fn broker_observations(&self) -> impl Iterator<Item = &Signed<Receipt>> {
+        self.observations.iter()
     }
     fn position(&self, position: Seq) -> Result<(), Error> {
         if self.last_position.is_some_and(|last| position <= last) {
@@ -220,27 +184,44 @@ impl DisclosureLedger {
             Ok(())
         }
     }
-    /// Accept only the wire protocol's atomic attempt+intent record, after durable append.
-    pub fn record_intent(
-        &mut self,
+    /// Validate an intent before the independent journal append.
+    pub fn authorize_intent(
+        &self,
         event: AttemptEvent,
         key: &VerifyingKey,
-        ack: JournalAppend,
         history: &LabelHistory,
-        generation: Generation,
+        policy_generation: Generation,
         now: Timestamp,
-    ) -> Result<LedgerId, Error> {
+        destination: Option<(&Destination, &BTreeSet<OperatingParty>)>,
+    ) -> Result<AuthorizedIntent, Error> {
         let attempt = event
             .record()
             .verify(key)
-            .map_err(|e| Error::new(e.outcome(), "attempt signature"))?;
+            .map_err(|e| Error::new(e.outcome(), "attempt signature"))?
+            .clone();
         let signed_intent = event
             .disclosure()
             .ok_or_else(|| Error::invalid("missing disclosure intent"))?;
         let intent = signed_intent
             .verify(key)
-            .map_err(|e| Error::new(e.outcome(), "intent signature"))?;
-        history.check_disclosure(intent.host_operated, generation)?;
+            .map_err(|e| Error::new(e.outcome(), "intent signature"))?
+            .clone();
+        if intent.space != self.space {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "disclosure intent belongs to another space",
+            ));
+        }
+        let derived_host_operated = destination
+            .map(|(destination, host_parties)| destination.placement.host_operated(host_parties))
+            .unwrap_or(false);
+        if intent.host_operated != derived_host_operated {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "host-operated status must match the declared destination placement",
+            ));
+        }
+        history.check_disclosure(intent.host_operated, policy_generation)?;
         if intent.time > now || attempt.time > now || intent.expiry.is_some_and(|t| t <= now) {
             return Err(Error::new(
                 Outcome::PolicyDenied,
@@ -252,36 +233,131 @@ impl DisclosureLedger {
         {
             return Err(Error::invalid("reversed disclosure range"));
         }
-        crate::catalog::registered_disclosure_path(&intent.path)?;
-        let position = ack.check(generation)?;
-        self.position(position)?;
+        crate::catalog::path_for(&intent.path)?;
         if self.entries.contains_key(&intent.ledger_id) {
             return Err(Error::new(
                 Outcome::CasConflict,
                 "ledger intent already recorded",
             ));
         }
-        let id = intent.ledger_id;
-        let entry = LedgerEntry {
-            intent: intent.clone(),
-            attempt: attempt.clone(),
-            state: DisclosureState::Authorized,
-            final_at: None,
-            revoked_at: None,
-            last_at: now,
-            generation,
-            resolution: None,
-        };
-        self.entries.insert(id, entry);
-        self.records.push(LedgerRecord::Intent {
-            position,
-            event: Box::new(event),
-        });
+        Ok(AuthorizedIntent {
+            event,
+            attempt,
+            intent,
+            policy_generation,
+            authorized_at: now,
+        })
+    }
+
+    /// Apply a previously authorized intent after the journal append is durable.
+    pub fn apply(
+        &mut self,
+        authorized: AuthorizedIntent,
+        ack: JournalAppend,
+    ) -> Result<LedgerId, Error> {
+        let position = ack.check()?;
+        self.position(position)?;
+        let id = authorized.intent.ledger_id;
+        if self.entries.contains_key(&id) {
+            return Err(Error::new(
+                Outcome::CasConflict,
+                "ledger intent already recorded",
+            ));
+        }
+        self.entries.insert(
+            id,
+            LedgerEntry {
+                intent: authorized.intent,
+                attempt: authorized.attempt,
+                state: DisclosureState::Authorized,
+                final_at: None,
+                revoked_at: None,
+                last_at: authorized.authorized_at,
+                generation: authorized.policy_generation,
+                resolution: None,
+            },
+        );
         self.last_position = Some(position);
         Ok(id)
     }
-    /// Must run before the effect. On crash recovery call this for an authorized attempt that
-    /// could have started; this conservatively records `possible` and a permanent mark.
+
+    /// Replay a journal event after restore. Replay trusts the already-journaled event and does
+    /// not rerun live expiry, label-generation, or disclosure-path gates.
+    pub fn replay(&mut self, event: EvidenceEvent, position: Seq) -> Result<(), Error> {
+        self.position(position)?;
+        match event {
+            EvidenceEvent::Attempt(event) => {
+                let Some(disclosure) = event.disclosure() else {
+                    self.last_position = Some(position);
+                    return Ok(());
+                };
+                let intent = disclosure.statement.clone();
+                if intent.space != self.space {
+                    return Err(Error::new(
+                        Outcome::PolicyDenied,
+                        "replayed disclosure intent belongs to another space",
+                    ));
+                }
+                let attempt = event.record().statement.clone();
+                if self.entries.contains_key(&intent.ledger_id) {
+                    return Err(Error::new(
+                        Outcome::CasConflict,
+                        "ledger intent already replayed",
+                    ));
+                }
+                self.entries.insert(
+                    intent.ledger_id,
+                    LedgerEntry {
+                        intent,
+                        attempt: attempt.clone(),
+                        state: DisclosureState::Authorized,
+                        final_at: None,
+                        revoked_at: None,
+                        last_at: attempt.time,
+                        generation: attempt.claim_generation,
+                        resolution: None,
+                    },
+                );
+            }
+            EvidenceEvent::Outcome(record) => {
+                let outcome = record.statement.clone();
+                let entry = self
+                    .entries
+                    .values_mut()
+                    .find(|entry| entry.intent.attempt_id == outcome.attempt_id)
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
+                if let Some(next) = outcome.disclosure_state {
+                    entry.state = next;
+                    entry.last_at = outcome.time;
+                    if next != DisclosureState::Possible {
+                        entry.final_at = Some(outcome.time);
+                    }
+                }
+            }
+            EvidenceEvent::Reconciliation(record) => {
+                let reconciliation = record.statement.clone();
+                let entry = self
+                    .entries
+                    .values_mut()
+                    .find(|entry| entry.intent.attempt_id == reconciliation.attempt_id)
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
+                entry.state = match reconciliation.resolution {
+                    Resolution::ConfirmedDone => DisclosureState::EndpointClaimed,
+                    Resolution::ConfirmedNotDone => DisclosureState::NotOccurred,
+                    Resolution::Abandoned => DisclosureState::Possible,
+                };
+                entry.resolution = Some(reconciliation.resolution);
+                entry.final_at = Some(reconciliation.time);
+                entry.last_at = reconciliation.time;
+            }
+            EvidenceEvent::ApprovalConsumption(_) => {}
+        }
+        self.last_position = Some(position);
+        Ok(())
+    }
+
+    /// Start an authorized attempt before the external effect. A restart driver can conservatively
+    /// leave the entry authorized and use the replayed evidence to reconcile it.
     pub fn start(
         &mut self,
         id: LedgerId,
@@ -319,23 +395,20 @@ impl DisclosureLedger {
                 possible: true,
             });
         }
-        self.records.push(LedgerRecord::Started {
-            ledger: id,
-            at: now,
-        });
         Ok(())
     }
+
     pub fn record_outcome(
         &mut self,
         record: Signed<OutcomeRecord>,
         key: &VerifyingKey,
         ack: JournalAppend,
-        generation: Generation,
+        history: &mut LabelHistory,
     ) -> Result<(), Error> {
         let r = record
             .verify(key)
             .map_err(|e| Error::new(e.outcome(), "outcome signature"))?;
-        let position = ack.check(generation)?;
+        let position = ack.check()?;
         self.position(position)?;
         let entry = self
             .entries
@@ -377,15 +450,24 @@ impl DisclosureLedger {
             )
         );
         if !allowed || entry.resolution.is_some() {
-            return Err(Error::invalid("invalid disclosure state transition"));
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "invalid disclosure state transition",
+            ));
         }
         entry.state = next;
         entry.last_at = r.time;
         if next != DisclosureState::Possible {
             entry.final_at = Some(r.time);
+            if entry.intent.host_operated {
+                history.mark(ExposureMark {
+                    ledger: entry.intent.ledger_id,
+                    object: entry.intent.object.clone(),
+                    time: r.time,
+                    possible: false,
+                });
+            }
         }
-        self.records
-            .push(LedgerRecord::Outcome { position, record });
         self.last_position = Some(position);
         Ok(())
     }
@@ -394,13 +476,12 @@ impl DisclosureLedger {
         record: Signed<ReconciliationRecord>,
         key: &VerifyingKey,
         ack: JournalAppend,
-        generation: Generation,
         history: &mut LabelHistory,
     ) -> Result<(), Error> {
         let r = record
             .verify(key)
             .map_err(|e| Error::new(e.outcome(), "reconciliation signature"))?;
-        let position = ack.check(generation)?;
+        let position = ack.check()?;
         self.position(position)?;
         let entry = self
             .entries
@@ -413,7 +494,8 @@ impl DisclosureLedger {
             || r.request_id != entry.attempt.request_id
             || r.time < entry.last_at
         {
-            return Err(Error::invalid(
+            return Err(Error::new(
+                Outcome::PolicyDenied,
                 "reconciliation is not for an unresolved attempt",
             ));
         }
@@ -428,8 +510,6 @@ impl DisclosureLedger {
         if entry.intent.host_operated && r.resolution == Resolution::ConfirmedNotDone {
             history.not_occurred(entry.intent.ledger_id, r.time);
         }
-        self.records
-            .push(LedgerRecord::Reconciled { position, record });
         self.last_position = Some(position);
         Ok(())
     }
@@ -445,24 +525,49 @@ impl DisclosureLedger {
         if e.revoked_at.is_none() {
             e.revoked_at = Some(now);
             e.last_at = now;
-            self.records.push(LedgerRecord::Revoked {
-                ledger: id,
-                at: now,
-            });
         }
         Ok(())
     }
-    /// Authenticated broker observations remain separate from endpoint claims and cannot
-    /// promote an endpoint's state or reveal its sealed detail to the broker.
+    /// A broker receipt is an issuer-separated observation. It must refer to an existing ledger
+    /// entry and cannot promote the endpoint's state.
     pub fn observe(
         &mut self,
-        observation: Signed<BrokerObservation>,
+        observation: Signed<Receipt>,
         key: &VerifyingKey,
     ) -> Result<(), Error> {
-        observation
+        let receipt = observation
             .verify(key)
-            .map_err(|e| Error::new(e.outcome(), "broker observation"))?;
-        self.records.push(LedgerRecord::BrokerObserved(observation));
+            .map_err(|e| Error::new(e.outcome(), "broker receipt"))?;
+        let exists = match receipt.subject() {
+            ReceiptSubject::Effect {
+                effect_id,
+                attempt_id,
+            } => self.entries.values().any(|entry| {
+                entry.attempt.effect_id == *effect_id && entry.attempt.attempt_id == *attempt_id
+            }),
+            ReceiptSubject::Link { .. } => self
+                .entries
+                .values()
+                .any(|entry| matches!(entry.intent.path, DisclosurePath::Link(_))),
+            _ => false,
+        };
+        if !exists {
+            return Err(Error::new(
+                Outcome::NotFound,
+                "broker receipt subject has no ledger entry",
+            ));
+        }
+        if self
+            .observations
+            .iter()
+            .any(|previous| previous == &observation)
+        {
+            return Err(Error::new(
+                Outcome::CasConflict,
+                "broker receipt already recorded",
+            ));
+        }
+        self.observations.push(observation);
         Ok(())
     }
     pub fn exported_objects(&self, now: Timestamp) -> ExportedObjects {
@@ -472,27 +577,30 @@ impl DisclosureLedger {
         for e in self.entries.values() {
             let name = match &e.intent.path {
                 DisclosurePath::Link(rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2) => {
-                    "sealed links"
+                    "sealed link"
                 }
-                DisclosurePath::Link(_) => "links",
-                DisclosurePath::Webhook => "egress webhooks",
-                DisclosurePath::Notify(_) => "notify registrations",
-                DisclosurePath::Bridge(_) => "bridge deliveries",
-                DisclosurePath::Projection => "projections",
-                DisclosurePath::Snapshot => "snapshots",
-                DisclosurePath::Report => "reports",
-                DisclosurePath::Archive => "archives",
-                DisclosurePath::GatewayRead => "gateway reads",
-                DisclosurePath::CallRecording => "call recordings",
-                DisclosurePath::Backup => "backups",
+                DisclosurePath::Link(_) => "link",
+                DisclosurePath::Webhook => "egress webhook",
+                DisclosurePath::Notify(_) => "notify registration",
+                DisclosurePath::Bridge(_) => "bridge delivery",
+                DisclosurePath::Projection => "projection",
+                DisclosurePath::Snapshot => "snapshot",
+                DisclosurePath::Report => "report",
+                DisclosurePath::Archive => "archive",
+                DisclosurePath::GatewayRead => "gateway read",
+                DisclosurePath::CallRecording => "call recording",
+                DisclosurePath::Backup => "backup",
             };
+            // One registration/link may produce many notices or deliveries. The actor is the
+            // stable key available in the intent until the wire type carries a registration ID.
+            let key = format!("{name}:{}", e.intent.actor);
             if e.counts_as_exposure() || e.state == DisclosureState::Authorized {
                 let map = if e.live(now) {
                     &mut live
                 } else {
                     &mut historical
                 };
-                *map.entry(name.to_owned()).or_insert(0) += 1;
+                *map.entry(key).or_insert(0) += 1;
             }
             if e.intent.host_operated && e.counts_as_exposure() {
                 host_readable += 1;
@@ -515,7 +623,11 @@ impl ExportedObjects {
     pub fn render(&self) -> String {
         let counts = |m: &BTreeMap<String, usize>, prefix: &str| {
             m.iter()
-                .map(|(name, n)| format!("{n} {prefix}{name}"))
+                .map(|(key, n)| {
+                    let name = key.rsplit_once(':').map_or(key.as_str(), |(name, _)| name);
+                    let plural = if *n == 1 { "" } else { "s" };
+                    format!("{n} {prefix}{name}{plural}")
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -529,7 +641,7 @@ impl ExportedObjects {
             if self.historical.is_empty() {
                 "none".into()
             } else {
-                counts(&self.historical, "expired or revoked ")
+                counts(&self.historical, "historical ")
             },
             self.host_readable_disclosures,
             if self.host_readable_disclosures == 1 {
@@ -592,6 +704,9 @@ pub fn plan_retention(
         let (Some(final_at), Some(end)) = (entry.final_at, entry.exposure_end) else {
             continue;
         };
+        if final_at > now || end > now {
+            continue;
+        }
         let retention_end = final_at
             .max(end)
             .checked_add(retention)
@@ -599,9 +714,7 @@ pub fn plan_retention(
         let cohort = CohortId(retention_end.as_millis() / DurationMs::from_days(1).as_millis());
         cohort.destroy_at()?;
         match entry.cohort {
-            Some(previous) if previous != cohort => {
-                return Err(Error::invalid("fixed retention end cannot be changed"));
-            }
+            Some(previous) if previous != cohort => continue,
             Some(_) => {}
             None => plan.rewrap.push(RewrapDataKey {
                 ledger: entry.ledger,
