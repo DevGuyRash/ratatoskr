@@ -1,0 +1,500 @@
+//! Envelope precedence, trigger conjunction and acceptance evidence (§8.2–§8.4, C1).
+
+use rtk_proto::HeaderBurnClass;
+use rtk_types::{
+    BurnClass, BurnTrigger, DurationMs, Generation, Outcome, PrincipalId, RetentionClass,
+    Timestamp, defaults,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, error::prohibited};
+
+/// Unset is distinct from an explicitly infinite ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ceiling {
+    Default,
+    Finite(DurationMs),
+    Infinite,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub retention: RetentionClass,
+    pub generation: Generation,
+}
+
+impl Envelope {
+    pub fn new(
+        floor: DurationMs,
+        ceiling: Ceiling,
+        burn_enabled: bool,
+        generation: Generation,
+    ) -> Result<Self, Error> {
+        let ceiling = match ceiling {
+            Ceiling::Default if burn_enabled => Some(defaults::BURN_CEILING),
+            Ceiling::Default | Ceiling::Infinite => None,
+            Ceiling::Finite(c) => Some(c),
+        };
+        Ok(Self {
+            retention: RetentionClass::new(floor, ceiling)
+                .ok_or(Error::Invalid("floor exceeds ceiling"))?,
+            generation,
+        })
+    }
+
+    /// Validate every trigger the policy permits, even when it is not the default.
+    pub fn validate_allowed(&self, allowed: &BurnClass) -> Result<(), Error> {
+        validate_triggers(allowed)?;
+        if self.retention.ceiling().is_none() && allowed.triggers().iter().any(needs_ceiling) {
+            return Err(prohibited(&crate::error::PC_11));
+        }
+        Ok(())
+    }
+
+    /// Default triggers must fit inside C; individual messages still expire at C absolutely.
+    pub fn validate_default(&self, class: &HeaderBurnClass, now: Timestamp) -> Result<(), Error> {
+        check_send(self, class, now)?;
+        if let Some(end) = self.ceiling_at(now)? {
+            for trigger in class.triggers.triggers() {
+                if trigger_deadline(*trigger, now)?.is_some_and(|at| at > end) {
+                    return Err(Error::Invalid("default trigger exceeds ceiling"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A policy-generation change: publish to every member before using it. Only live
+    /// messages use the new floor; a copy machine never resurrects a deleted message.
+    pub fn legal_hold(&self, floor: DurationMs) -> Result<Self, Error> {
+        if floor < self.retention.floor() {
+            return Err(Error::Invalid("legal hold lowers floor"));
+        }
+        let ceiling = self.retention.ceiling().map(|c| c.max(floor));
+        Ok(Self {
+            retention: RetentionClass::new(floor, ceiling)
+                .ok_or(Error::Invalid("hold envelope"))?,
+            generation: self
+                .generation
+                .next()
+                .ok_or(Error::Invalid("policy generation overflow"))?,
+        })
+    }
+
+    pub fn floor_at(&self, sequenced_at: Timestamp) -> Result<Timestamp, Error> {
+        add(sequenced_at, self.retention.floor())
+    }
+    pub fn ceiling_at(&self, sequenced_at: Timestamp) -> Result<Option<Timestamp>, Error> {
+        self.retention
+            .ceiling()
+            .map(|c| add(sequenced_at, c))
+            .transpose()
+    }
+}
+
+/// Publish this metadata to prospective members and on each policy generation change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionDisclosure {
+    pub envelope: Envelope,
+    pub auditor: Option<PrincipalId>,
+    pub compact_tombstones: bool,
+    pub force_mls_update_after_burn: bool,
+    pub reporting_enabled: bool,
+}
+
+impl RetentionDisclosure {
+    pub fn validate_content_audit(
+        &self,
+        members: &std::collections::BTreeSet<PrincipalId>,
+    ) -> Result<(), Error> {
+        if self
+            .auditor
+            .is_some_and(|auditor| !members.contains(&auditor))
+        {
+            return Err(Error::Invalid("auditor is not a space member"));
+        }
+        if self.auditor.is_some() && self.envelope.retention.floor() == DurationMs::ZERO {
+            return Err(Error::Invalid("content audit needs a retention floor"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn add(at: Timestamp, duration: DurationMs) -> Result<Timestamp, Error> {
+    at.checked_add(duration)
+        .ok_or(Error::Invalid("timestamp overflow"))
+}
+
+fn needs_ceiling(trigger: &BurnTrigger) -> bool {
+    matches!(
+        trigger,
+        BurnTrigger::AfterAck | BurnTrigger::OnOperationalClose | BurnTrigger::OnDisputeClose
+    )
+}
+
+pub fn validate_triggers(class: &BurnClass) -> Result<(), Error> {
+    if class
+        .triggers()
+        .contains(&BurnTrigger::AfterNReads { n: 0 })
+    {
+        return Err(Error::Invalid("zero read limit"));
+    }
+    Ok(())
+}
+
+pub fn trigger_deadline(
+    trigger: BurnTrigger,
+    sequenced_at: Timestamp,
+) -> Result<Option<Timestamp>, Error> {
+    match trigger {
+        BurnTrigger::AtTime { at } => Ok(Some(at)),
+        BurnTrigger::AfterDuration { after } => Ok(Some(add(sequenced_at, after)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Pure preflight: it never claims a read or writes any record.
+pub fn check_send(
+    envelope: &Envelope,
+    class: &HeaderBurnClass,
+    sequenced_at: Timestamp,
+) -> Result<(), Error> {
+    envelope.validate_allowed(&class.triggers)?;
+    let floor = envelope.floor_at(sequenced_at)?;
+    envelope.ceiling_at(sequenced_at)?;
+    for trigger in class.triggers.triggers() {
+        let conflict = match trigger_deadline(*trigger, sequenced_at)? {
+            Some(at) => at < floor,
+            None => envelope.retention.floor() > DurationMs::ZERO && !class.hide_until_floor,
+        };
+        if conflict {
+            return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+        }
+    }
+    Ok(())
+}
+
+/// Thread replaces the space default; every inner level adds restrictions. A recipient
+/// copy's result must be evaluated locally, never published as a global message burn.
+pub fn resolve_policy(
+    space: &HeaderBurnClass,
+    thread: Option<&HeaderBurnClass>,
+    message: &HeaderBurnClass,
+    recipient_copy: &HeaderBurnClass,
+    attachment: &HeaderBurnClass,
+) -> ResolvedPolicy {
+    let mut resolved_message = tighten(thread.unwrap_or(space), message);
+    resolved_message.hide_until_floor = message.hide_until_floor;
+    let message = resolved_message;
+    ResolvedPolicy {
+        attachment: tighten(&tighten(&message, recipient_copy), attachment),
+        recipient_copy: tighten(&message, recipient_copy),
+        message,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPolicy {
+    pub message: HeaderBurnClass,
+    pub recipient_copy: HeaderBurnClass,
+    pub attachment: HeaderBurnClass,
+}
+
+/// Retaining all old triggers ensures a later policy never loosens a sent message.
+/// Hide-until-floor is the sender's choice; a tightening cannot enable it silently.
+pub fn tighten(original: &HeaderBurnClass, additional: &HeaderBurnClass) -> HeaderBurnClass {
+    HeaderBurnClass {
+        triggers: BurnClass::new(
+            original
+                .triggers
+                .triggers()
+                .iter()
+                .chain(additional.triggers.triggers())
+                .copied(),
+        ),
+        hide_until_floor: original.hide_until_floor,
+    }
+}
+
+/// How long evidence must remain independently reproducible; no active dispute is silently
+/// closed by this arithmetic. The request driver supplies dispute resolution separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceptanceContract {
+    pub independently_reproducible: bool,
+    pub request_deadline: Timestamp,
+    pub acceptance_deadline: DurationMs,
+    pub dispute_window: DurationMs,
+}
+
+impl AcceptanceContract {
+    pub fn c1(request_deadline: Timestamp) -> Self {
+        Self {
+            independently_reproducible: true,
+            request_deadline,
+            acceptance_deadline: defaults::ACCEPTANCE_DEADLINE,
+            dispute_window: defaults::DISPUTE_WINDOW,
+        }
+    }
+    pub fn retain_until(&self) -> Result<Timestamp, Error> {
+        add(
+            add(self.request_deadline, self.acceptance_deadline)?,
+            self.dispute_window,
+        )
+    }
+
+    pub fn check(
+        &self,
+        envelope: &Envelope,
+        class: &HeaderBurnClass,
+        sequenced_at: Timestamp,
+    ) -> Result<(), Error> {
+        if !self.independently_reproducible {
+            return Ok(());
+        }
+        let end = self.retain_until()?;
+        let conflict = || Error::Refused(Outcome::BurnConflictsAcceptanceContract);
+        if envelope
+            .ceiling_at(sequenced_at)?
+            .is_some_and(|at| at < end)
+        {
+            return Err(conflict());
+        }
+        for trigger in class.triggers.triggers() {
+            match trigger {
+                BurnTrigger::OnDisputeClose => {}
+                _ => match trigger_deadline(*trigger, sequenced_at)? {
+                    Some(at) if at >= end => {}
+                    _ => return Err(conflict()),
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Window begins after the later of operational close and acceptance, or after lapse.
+pub fn dispute_window_end(
+    operational_close: Timestamp,
+    accepted_at: Option<Timestamp>,
+    acceptance_deadline: DurationMs,
+    dispute_window: DurationMs,
+) -> Result<Timestamp, Error> {
+    let base = match accepted_at {
+        Some(at) => at.max(operational_close),
+        None => add(operational_close, acceptance_deadline)?,
+    };
+    add(base, dispute_window)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BurnCause {
+    Trigger(BurnTrigger),
+    Ceiling,
+    SecretExpiry,
+    Explicit,
+    OwnCopy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BurnScope {
+    Global,
+    RecipientLocal,
+}
+
+impl BurnCause {
+    pub fn scope(self) -> BurnScope {
+        match self {
+            Self::Trigger(t) if t.is_per_principal() => BurnScope::RecipientLocal,
+            Self::OwnCopy => BurnScope::RecipientLocal,
+            _ => BurnScope::Global,
+        }
+    }
+}
+
+/// Evidence-derived inputs. Construct through `ReadClaims::facts` or
+/// `integrity::verify_trigger_authorization`; callers cannot assert that a trigger fired.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TriggerFacts {
+    pub(crate) target: Option<rtk_types::MessageRef>,
+    pub(crate) principal: Option<PrincipalId>,
+    pub(crate) at: Option<Timestamp>,
+    pub(crate) generation: Option<Generation>,
+    pub(crate) read_attempts: u32,
+    pub(crate) event: Option<BurnCause>,
+    pub(crate) active_read: Option<(rtk_types::DeviceId, u32)>,
+}
+impl TriggerFacts {
+    pub fn target(&self) -> Option<rtk_types::MessageRef> {
+        self.target
+    }
+    pub fn principal(&self) -> Option<PrincipalId> {
+        self.principal
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurnDecision {
+    Keep,
+    Hide {
+        cause: BurnCause,
+        delete_at: Timestamp,
+    },
+    Delete(BurnCause),
+}
+
+/// C > F > triggers > delivery. Hidden/pending triggers must be saved by the driver and
+/// passed again on subsequent evaluations (the copy machine does so).
+pub(crate) fn evaluate(
+    envelope: &Envelope,
+    class: &HeaderBurnClass,
+    sequenced_at: Timestamp,
+    now: Timestamp,
+    facts: TriggerFacts,
+    pending: Option<BurnCause>,
+) -> Result<BurnDecision, Error> {
+    validate_triggers(&class.triggers)?;
+    if envelope
+        .ceiling_at(sequenced_at)?
+        .is_some_and(|at| now >= at)
+    {
+        return Ok(BurnDecision::Delete(BurnCause::Ceiling));
+    }
+    let mut cause = pending;
+    if let Some(event) = facts.event
+        && (!matches!(event, BurnCause::Trigger(t) if !class.triggers.triggers().contains(&t)))
+        && (cause.is_none() || event.scope() == BurnScope::Global)
+    {
+        cause = Some(event);
+    }
+    for trigger in class.triggers.triggers() {
+        let fires = match trigger {
+            BurnTrigger::ViewOnce => facts.read_attempts >= 1,
+            BurnTrigger::AfterNReads { n } => facts.read_attempts >= *n,
+            BurnTrigger::AtTime { at } => now >= *at,
+            BurnTrigger::AfterDuration { after } => now >= add(sequenced_at, *after)?,
+            BurnTrigger::AfterAck => false,
+            BurnTrigger::OnOperationalClose => false,
+            BurnTrigger::OnDisputeClose => false,
+            BurnTrigger::OnSpaceClose => false,
+        };
+        // A global burn must not be hidden by an already consumed recipient-local trigger.
+        if fires
+            && (cause.is_none() || cause.is_some_and(|c| c.scope() == BurnScope::RecipientLocal))
+        {
+            cause = Some(BurnCause::Trigger(*trigger));
+        }
+    }
+    let Some(cause) = cause else {
+        return Ok(BurnDecision::Keep);
+    };
+    let floor = envelope.floor_at(sequenced_at)?;
+    if now < floor {
+        if matches!(cause, BurnCause::Explicit | BurnCause::OwnCopy) && !class.hide_until_floor {
+            return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+        }
+        // A legal hold can move the floor after send; it always prevents deletion.
+        return Ok(BurnDecision::Hide {
+            cause,
+            delete_at: floor,
+        });
+    }
+    Ok(BurnDecision::Delete(cause))
+}
+
+/// Combine the current space envelope with a message's stricter retention class. The
+/// send-time envelope distinguishes an inherited space default (which a legal hold may raise)
+/// from a message-specific ceiling. The current floor still wins over all non-ceiling burns;
+/// a legal hold raises a shorter message ceiling to the floor in the same generation.
+/// Pass this result to copy/trigger decisions and tombstone verification.
+pub fn effective_envelope(
+    current: &Envelope,
+    at_send: &Envelope,
+    header: &rtk_proto::PublicHeader,
+) -> Result<Envelope, Error> {
+    if header.policy_generation != at_send.generation || current.generation < at_send.generation {
+        return Err(Error::Refused(Outcome::PolicyInputStale));
+    }
+    let sent = header.retention_class;
+    if sent.floor() < at_send.retention.floor()
+        || at_send
+            .retention
+            .ceiling()
+            .is_some_and(|c| sent.ceiling().is_none_or(|s| s > c))
+    {
+        return Err(Error::Refused(Outcome::HeaderMismatch));
+    }
+    let floor = if sent.floor() == at_send.retention.floor() {
+        current.retention.floor()
+    } else {
+        current.retention.floor().max(sent.floor())
+    };
+    let ceiling = if sent.ceiling() == at_send.retention.ceiling() {
+        current.retention.ceiling()
+    } else {
+        match (current.retention.ceiling(), sent.ceiling()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    .map(|c| c.max(floor));
+    Ok(Envelope {
+        retention: RetentionClass::new(floor, ceiling)
+            .ok_or(Error::Invalid("effective envelope"))?,
+        generation: current.generation,
+    })
+}
+
+/// Secret expiry is a mandatory time trigger, so hide-until-floor cannot make an invalid
+/// send fit. An already sequenced message may subsequently be retained by a legal hold.
+pub fn check_secret_expiry(
+    envelope: &Envelope,
+    sequenced_at: Timestamp,
+    expiry: Timestamp,
+) -> Result<(), Error> {
+    if expiry < envelope.floor_at(sequenced_at)? {
+        return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+    }
+    Ok(())
+}
+
+/// Earliest known deadline for an expiry scheduler. Event triggers are driven by their
+/// sequenced facts; time triggers never wait for an acknowledgment. This function reads no clock.
+pub fn next_deadline(
+    envelope: &Envelope,
+    class: &HeaderBurnClass,
+    sequenced_at: Timestamp,
+    secret_expiry: Option<Timestamp>,
+    pending: Option<BurnCause>,
+) -> Result<Option<Timestamp>, Error> {
+    let floor = envelope.floor_at(sequenced_at)?;
+    let mut deadline = envelope.ceiling_at(sequenced_at)?;
+    let mut include = |at: Timestamp| {
+        let at = at.max(floor);
+        deadline = Some(deadline.map_or(at, |old| old.min(at)));
+    };
+    if pending.is_some() {
+        include(floor);
+    }
+    if let Some(at) = secret_expiry {
+        include(at);
+    }
+    for trigger in class.triggers.triggers() {
+        if let Some(at) = trigger_deadline(*trigger, sequenced_at)? {
+            include(at);
+        }
+    }
+    Ok(deadline)
+}
+
+pub(crate) fn read_limit(class: &HeaderBurnClass) -> Option<u32> {
+    class
+        .triggers
+        .triggers()
+        .iter()
+        .filter_map(|t| match t {
+            rtk_types::BurnTrigger::ViewOnce => Some(1),
+            rtk_types::BurnTrigger::AfterNReads { n } => Some(*n),
+            _ => None,
+        })
+        .min()
+}

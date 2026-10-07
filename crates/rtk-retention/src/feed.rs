@@ -1,0 +1,221 @@
+//! Ordered burn authority replay, before catch-up delivery or rendering (§8.5).
+use crate::{Error, error::require, integrity::VerifiedTombstone, policy::BurnScope};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_proto::{AuthorityEvent, FeedHead, JournalEntry, JournalHead, Scope, Signed, Statement};
+use rtk_types::{DurationMs, MessageRef, Outcome, Param, Seq, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Broker attestation of the complete authority projection through a space sequence.
+/// `journal` reuses the tier-0 feed head; its positions are authority positions, not message
+/// sequence numbers. Non-burn authority entries explain gaps between burn notices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurnFeedHead {
+    pub space: SpaceId,
+    pub journal: FeedHead,
+    pub through: Seq,
+    pub at: Timestamp,
+}
+impl Statement for BurnFeedHead {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.burn-feed-head", KeyClass::Broker)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatedAction {
+    Quote { reply: Seq },
+    Egress,
+    BridgePost,
+    Notify,
+    GatewayDerivative,
+}
+
+/// Exact deletion obligations to execute in the same transaction as the feed cursor.
+/// Every burn removes plaintext/message keys, recipient queues, attachment keys, local search
+/// and notification data, archive wrappings (rotating the archive epoch), managed excerpts,
+/// snapshot serving and outbound retries. These are unconditional obligations, not flags.
+/// Content outside these controlled stores is not recallable (see `limits`).
+#[derive(Clone, Debug)]
+pub struct BurnEffects {
+    pub target: MessageRef,
+    pub scope: BurnScope,
+    pub recipient: Option<rtk_types::PrincipalId>,
+    pub remove_shared_ciphertext: bool,
+    pub remove_attachment_chunks: bool,
+    pub force_mls_update: bool,
+}
+impl BurnEffects {
+    pub fn for_tombstone(t: &VerifiedTombstone, force_mls_update: bool) -> Result<Self, Error> {
+        Ok(Self {
+            target: t.target()?,
+            scope: t.scope(),
+            recipient: t.principal(),
+            remove_shared_ciphertext: t.scope() == BurnScope::Global,
+            remove_attachment_chunks: t.scope() == BurnScope::Global,
+            force_mls_update,
+        })
+    }
+}
+
+/// Pure endpoint projection. Its state, returned effects and redaction markers must be saved
+/// together in trusted local storage. Resume from that snapshot, then apply only entries after
+/// its cursor. A snapshot is local state, never remote evidence or an authorization token.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BurnFeed {
+    space: SpaceId,
+    head: JournalHead,
+    confirmed: Option<BurnFeedHead>,
+    needs_sync: bool,
+    burned: BTreeMap<MessageRef, rtk_proto::BurnNotice>,
+    latest_burn: Option<Timestamp>,
+}
+impl BurnFeed {
+    pub fn new(space: SpaceId) -> Self {
+        Self {
+            space,
+            head: JournalHead::genesis(Scope::Space(space)),
+            confirmed: None,
+            needs_sync: true,
+            burned: BTreeMap::new(),
+            latest_burn: None,
+        }
+    }
+    pub fn space(&self) -> SpaceId {
+        self.space
+    }
+    pub fn journal_head(&self) -> JournalHead {
+        self.head
+    }
+    /// Resume an atomic snapshot loaded from the endpoint's trusted store. The driver decodes
+    /// it using storage limits: a complete history is not limited to one network frame.
+    /// Catch-up still requires a newly verified complete signed head.
+    pub fn resume(mut feed: Self) -> Result<Self, Error> {
+        if feed.head.scope != Scope::Space(feed.space) {
+            return Err(Error::Invalid("saved feed scope mismatch"));
+        }
+        feed.needs_sync = true;
+        Ok(feed)
+    }
+    pub fn notice(&self, target: &MessageRef) -> Option<&rtk_proto::BurnNotice> {
+        self.burned.get(target)
+    }
+
+    /// Feed every authority entry, in order, including non-burn entries. Publication belongs
+    /// after the independent journal's durable acknowledgment; this pure function does no I/O.
+    pub fn apply(
+        &mut self,
+        entry: &JournalEntry,
+        tombstone: Option<&VerifiedTombstone>,
+        force_mls_update: bool,
+    ) -> Result<Option<BurnEffects>, Error> {
+        let next = rtk_proto::verify_chain(&self.head, std::slice::from_ref(entry))
+            .map_err(|_| Error::Contradicted("authority feed gap or fork"))?;
+        let event: AuthorityEvent =
+            rtk_codec::from_slice_with_limits(entry.body(), crate::DECODE_LIMITS)?;
+        if event.scope() != self.head.scope {
+            return Err(Error::Invalid("authority event belongs to another scope"));
+        }
+        let effects = if let AuthorityEvent::Burn(notice) = event {
+            let t = tombstone.ok_or(Error::Unverifiable("burn authorization missing"))?;
+            require(
+                notice.space == self.space && t.notice()? == notice,
+                "burn notice/tombstone mismatch",
+            )?;
+            let target = t.target()?;
+            require(
+                !self.burned.contains_key(&target),
+                "duplicate global burn event",
+            )?;
+            let effects = BurnEffects::for_tombstone(t, force_mls_update)?;
+            self.burned.insert(target, notice);
+            self.latest_burn = Some(self.latest_burn.map_or(t.record().statement.time, |old| {
+                old.max(t.record().statement.time)
+            }));
+            Some(effects)
+        } else {
+            require(tombstone.is_none(), "tombstone without burn entry")?;
+            None
+        };
+        self.head = next;
+        Ok(effects)
+    }
+
+    /// Only a fully applied, broker-signed head enables catch-up delivery. A future time,
+    /// regressing sequence, missing entries or another space never refreshes the gate.
+    pub fn finish_sync(
+        &mut self,
+        signed: &Signed<BurnFeedHead>,
+        key: &VerifyingKey,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        let head = signed.verify(key)?;
+        if head.space != self.space {
+            return Err(Error::Invalid("burn head space mismatch"));
+        }
+        if head.journal.position != self.head.position || head.at > now {
+            return Err(Error::Unverifiable("incomplete burn sync or clock skew"));
+        }
+        require(head.journal.hash == self.head.hash.0, "burn head fork")?;
+        if let Some(old) = &self.confirmed {
+            require(
+                head.through >= old.through && head.at >= old.at,
+                "burn head regression",
+            )?;
+        }
+        require(
+            self.burned.keys().all(|target| target.seq <= head.through)
+                && self.latest_burn.is_none_or(|at| at <= head.at),
+            "head behind known burn",
+        )?;
+        self.confirmed = Some(head.clone());
+        self.needs_sync = false;
+        Ok(())
+    }
+
+    /// All catch-up burns must be applied and their effects committed before the caller
+    /// releases any queued message, including messages whose own target was never held.
+    pub fn catch_up_ready(&self) -> bool {
+        !self.needs_sync
+            && self.confirmed.as_ref().is_some_and(|h| {
+                h.journal.position == self.head.position && h.journal.hash == self.head.hash.0
+            })
+    }
+
+    pub fn check_gate(
+        &self,
+        action: GatedAction,
+        now: Timestamp,
+        max_staleness: DurationMs,
+    ) -> Result<(), Error> {
+        Param::BurnSyncMaxStaleness
+            .check(rtk_types::defaults::Value::Duration(max_staleness))
+            .map_err(Error::Refused)?;
+        let fresh = self.confirmed.as_ref().is_some_and(|head| {
+            self.catch_up_ready()
+                && now
+                    .checked_since(head.at)
+                    .is_some_and(|age| age <= max_staleness)
+                && match action {
+                    GatedAction::Quote { reply } => head.through >= reply,
+                    _ => true,
+                }
+        });
+        if fresh {
+            Ok(())
+        } else {
+            Err(Error::Refused(match action {
+                GatedAction::Quote { .. } => Outcome::QuoteHiddenSyncRequired,
+                _ => Outcome::PolicyInputStale,
+            }))
+        }
+    }
+}
+
+/// Bounded, canonical parsing; signatures/authorization are still required by `apply`.
+pub fn decode_entry(bytes: &[u8]) -> Result<JournalEntry, Error> {
+    Ok(rtk_codec::from_slice_with_limits(
+        bytes,
+        crate::DECODE_LIMITS,
+    )?)
+}
