@@ -119,9 +119,9 @@ ohttp = { version = "0.8", default-features = false, features = ["rust-hpke", "s
 str0m = "0.24"
 mdns-sd = "0.13"
 # Storage.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
-deadpool-postgres = "0.14"
+deadpool-postgres = { version = "0.14", default-features = false, features = ["rt_tokio_1"] }
 # WASM.
 wasmi = "2"
 # Platform (Linux confinement), CLI, formats, tests.
