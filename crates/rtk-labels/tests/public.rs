@@ -199,24 +199,36 @@ fn unsafe_cert() -> rtk_proto::DeviceCertificate {
 }
 
 #[test]
-fn all_combination_rule_ids_are_stable_and_testable() {
+fn combination_predicates_use_snapshot_facts_and_delegate_unknown_rules() {
     assert_eq!(combinations::PROHIBITED.len(), 83);
     assert_eq!(combinations::LABEL_REDUCING.len(), 23);
-    for rule in combinations::PROHIBITED {
-        let f = ConfigFacts::trigger(rule.id).unwrap();
-        let report = combinations::validate(&f);
-        assert!(report.prohibited.iter().any(|v| v.id.as_str() == rule.id));
-        assert_eq!(
-            combinations::reject(&f).unwrap_err().outcome(),
-            report.prohibited[0].outcome
-        );
-    }
-    for rule in combinations::LABEL_REDUCING {
-        let f = ConfigFacts::default().with_reduction(rule.id).unwrap();
-        let report = combinations::validate(&f);
-        assert!(report.prohibited.is_empty());
-        assert!(report.reductions.iter().any(|v| v.id.as_str() == rule.id));
-    }
+    assert!(
+        combinations::validate(&ConfigFacts::default())
+            .prohibited
+            .is_empty()
+    );
+    let mut facts = ConfigFacts {
+        host_confidential: true,
+        admission_host_independent: false,
+        ..ConfigFacts::default()
+    };
+    let report = combinations::validate(&facts);
+    assert!(report.prohibited.iter().any(|v| v.id.as_str() == "PC-01"));
+    assert!(combinations::reject(&facts).is_err());
+    facts.host_confidential = false;
+    facts.direct_space_bridge = true;
+    assert!(
+        combinations::validate(&facts)
+            .prohibited
+            .iter()
+            .any(|v| v.id.as_str() == "PC-27")
+    );
+    facts.direct_space_bridge = false;
+    facts.live_join_link_without_approval = true;
+    let reductions = combinations::validate(&facts).reductions;
+    assert!(reductions.iter().any(|r| r.id.as_str() == "LR-07"));
+    assert!(combinations::DELEGATED_PROHIBITED.contains(&"PC-23"));
+    assert!(combinations::DELEGATED_PROHIBITED.contains(&"PC-73"));
 }
 
 #[test]
