@@ -103,6 +103,28 @@ pub struct EffectChecks {
 }
 impl EffectChecks {
     pub fn check(&self, executor: DeviceId, generation: Generation, now: Timestamp) -> Result<()> {
+        self.check_fence(executor, generation, now)?;
+        self.check_policy(now)
+    }
+
+    /// The lease/generation fence is the only state that must still be current when an
+    /// already-started call records its outcome.
+    pub fn check_fence(
+        &self,
+        executor: DeviceId,
+        generation: Generation,
+        now: Timestamp,
+    ) -> Result<()> {
+        if executor != self.current_holder
+            || generation != self.claim_generation
+            || now >= self.lease_expires
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        Ok(())
+    }
+
+    fn check_policy(&self, now: Timestamp) -> Result<()> {
         self.authority.clone()?;
         self.budget.clone()?;
         self.burn.clone()?;
@@ -112,12 +134,6 @@ impl EffectChecks {
         }
         if !self.evidence_complete {
             return Err(unknown(true).into());
-        }
-        if executor != self.current_holder
-            || generation != self.claim_generation
-            || now >= self.lease_expires
-        {
-            return Err(Outcome::Fenced.into());
         }
         if now >= self.deadline {
             return Err(Outcome::TimedOut.into());
@@ -470,7 +486,7 @@ impl EffectMachine {
         let o = outcome
             .verify(key)
             .map_err(|e| DeliveryError::from(e.outcome()))?;
-        checks.check(o.executor, o.claim_generation, now)?;
+        checks.check_fence(o.executor, o.claim_generation, now)?;
         if self.expected_outcome.as_ref() != Some(o) {
             return Err(Outcome::HeaderMismatch.into());
         }
@@ -546,6 +562,13 @@ impl EffectMachine {
                     return Ok(RecoveryAction::Complete);
                 }
                 OutcomeStatus::FailedDefinite => {
+                    // A pre-call failure has no sealed provider details. It is still a
+                    // failed-definite record, but remains retryable; a definite provider refusal
+                    // carries its sealed response sequence and is terminal.
+                    if o.record.statement.details_seq.is_none() {
+                        self.state = AttemptState::RetryReady;
+                        return Ok(RecoveryAction::RetrySameKey);
+                    }
                     self.state = AttemptState::FailedDefinite;
                     return Ok(RecoveryAction::Complete);
                 }
@@ -633,7 +656,7 @@ impl EffectMachine {
         let r = self.record.as_ref().ok_or(Outcome::OutcomeUnknown {
             reason: Some(UnknownReason::EvidenceGap),
         })?;
-        checks.check(checks.current_holder, checks.claim_generation, now)?;
+        checks.check_fence(checks.current_holder, checks.claim_generation, now)?;
         let record = OutcomeRecord {
             attempt_id: r.statement.attempt_id,
             effect_id: self.effect,
@@ -651,6 +674,30 @@ impl EffectMachine {
         self.observed = Some(ExternalResult::Done);
         self.expected_outcome = Some(record.clone());
         self.state = AttemptState::OutcomePending;
+        Ok(record)
+    }
+
+    /// Record that policy withheld a journaled attempt before any byte left the executor. The
+    /// returned outcome must still be appended through the normal durable outcome boundary.
+    pub fn withhold(&mut self, _reason: Outcome, now: Timestamp) -> Result<OutcomeRecord> {
+        if self.state != AttemptState::Journaled {
+            return Err(DeliveryError::Invalid("attempt is not journaled"));
+        }
+        let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
+        self.observed = Some(ExternalResult::PreCallFailure);
+        self.state = AttemptState::OutcomePending;
+        let record = OutcomeRecord {
+            attempt_id: r.attempt_id,
+            effect_id: self.effect,
+            request_id: self.request,
+            claim_generation: r.claim_generation,
+            executor: r.executor,
+            time: now,
+            status: OutcomeStatus::FailedDefinite,
+            details_seq: None,
+            disclosure_state: r.disclosure_ref.map(|_| DisclosureState::Rejected),
+        };
+        self.expected_outcome = Some(record.clone());
         Ok(record)
     }
     /// The named reconciler's signed resolution is itself journaled; epoch changes only on its ack.

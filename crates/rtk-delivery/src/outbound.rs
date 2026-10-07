@@ -270,6 +270,10 @@ impl OutboundMachine {
         key: DedupKey,
         result: JournalResult,
     ) -> Result<OutboundState> {
+        if self.state == OutboundState::DeadLettered {
+            let _ = self.effect.journal_result(key, result)?;
+            return Ok(OutboundState::DeadLettered);
+        }
         let phase = self.effect.journal_result(key, result)?;
         self.state = match phase {
             AttemptState::Journaled => OutboundState::Journaled,
@@ -297,14 +301,14 @@ impl OutboundMachine {
         self.attempt_started = Some(now);
         Ok(p)
     }
-    pub fn first_byte_written(&mut self, now: Timestamp) -> Result<()> {
+    pub fn first_byte_written(&mut self, _now: Timestamp) -> Result<()> {
         if self.state != OutboundState::Journaled || self.effect.state() != AttemptState::Calling {
             return Err(Outcome::PolicyDenied.into());
         }
-        let start = self.attempt_started.ok_or(Outcome::Malformed)?;
-        if now.saturating_since(start) >= defaults::WEBHOOK_CONNECT_DEADLINE {
-            return Err(Outcome::TimedOut.into());
-        }
+        let _start = self.attempt_started.ok_or(Outcome::Malformed)?;
+        // The transport owns the connect+TLS deadline. Once it reports a byte, the call is
+        // started even when that observation arrives late; treating it as pre-call could permit a
+        // duplicate delivery under the at-most-once stance.
         self.state = OutboundState::Started;
         Ok(())
     }
@@ -340,7 +344,22 @@ impl OutboundMachine {
                 _ => ExternalResult::Ambiguous,
             }
         };
-        let record = self.effect.observe(result, details, now)?;
+        let record = self.effect.observe(
+            result,
+            (result != ExternalResult::PreCallFailure)
+                .then_some(details)
+                .flatten(),
+            now,
+        )?;
+        self.state = OutboundState::OutcomePending;
+        Ok(record)
+    }
+
+    pub fn withhold(&mut self, reason: Outcome, now: Timestamp) -> Result<OutcomeRecord> {
+        if self.state != OutboundState::Journaled {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let record = self.effect.withhold(reason, now)?;
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }
@@ -414,12 +433,9 @@ impl OutboundMachine {
         Ok(())
     }
     pub fn expire(&mut self, now: Timestamp) -> bool {
-        if !matches!(
+        if matches!(
             self.state,
-            OutboundState::Acknowledged
-                | OutboundState::Rejected
-                | OutboundState::Abandoned
-                | OutboundState::DeadLettered
+            OutboundState::Queued | OutboundState::Deferred | OutboundState::OutcomeUnknown
         ) && self.check_horizon(now).is_err()
         {
             self.unknown_before_dlq = !matches!(

@@ -111,6 +111,35 @@ fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
             .unwrap(),
         OutboundState::Queued
     );
+
+    let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    m.start(&ek, &checks(), t(1)).unwrap();
+    m.first_byte_written(t(1).saturating_add(defaults::WEBHOOK_CONNECT_DEADLINE))
+        .unwrap();
+    assert_eq!(m.state(), OutboundState::Started);
+    let late = t(1)
+        .saturating_add(defaults::WEBHOOK_ATTEMPT_DEADLINE)
+        .saturating_add(DurationMs::from_secs(1));
+    let out = m.response(None, None, late).unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(out, &key).unwrap(),
+            &key.verifying_key(),
+            &checks(),
+            late,
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    assert_eq!(m.state(), OutboundState::OutcomeUnknown);
+}
+
+#[test]
+fn expiry_does_not_dead_letter_an_in_flight_call() {
+    let (mut m, _key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    m.start(&ek, &checks(), t(1)).unwrap();
+    assert!(!m.expire(t(1).saturating_add(defaults::RETRY_HORIZON)));
+    assert_eq!(m.state(), OutboundState::Journaled);
 }
 #[test]
 fn e2_and_duplicate_tolerant_variants_keep_event_id() {
