@@ -458,3 +458,31 @@ pub fn ack_reads(
     let (receipt, devices) = acknowledgment(reads.target(), reads.principal(), owner);
     reads.acknowledge(&receipt, &devices)
 }
+
+pub fn bind_body(f: &mut Fixture, body: &SealedBody) {
+    let mut h = f.header.statement.clone();
+    h.kind = body.payload.kind();
+    h.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &h.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
+    f.header = Signed::sign(h, &f.sender).unwrap();
+    f.annotation = annotation(
+        &f.header,
+        f.annotation.statement.seq,
+        f.annotation.statement.delivered_at,
+        &f.broker,
+    );
+}
+pub fn text_body(text: &str, policy: DerivativePolicy) -> SealedBody {
+    let mut body = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: text.into(),
+            supersedes: None,
+        }),
+        rtk_crypto::FrankingKey::generate(&mut SeededRng::from_u64(91)),
+    );
+    body.derivative_policy = policy;
+    body
+}

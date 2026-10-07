@@ -90,124 +90,174 @@ fn strictest_derivative_does_not_restart_lifetime_and_floor_conflicts_refuse() {
     check_quote_class(&reply, &source, &envelope(7, Some(90))).unwrap();
 }
 
+fn message(f: &Fixture) -> rtk_retention::integrity::SequencedHeader<'_> {
+    rtk_retention::integrity::SequencedHeader {
+        header: &f.header,
+        annotation: &f.annotation,
+    }
+}
+fn export_checks<'a>(f: &'a Fixture, body: &'a SealedBody) -> ExportChecks<'a> {
+    ExportChecks {
+        kind: DerivativeKind::Webhook,
+        source: message(f),
+        body,
+        destination_space: None,
+        consent: ConsentFreshness {
+            at: time(0),
+            generation: Generation(1),
+            latest_generation: Generation(1),
+            max_age: defaults::CONSENT_FRESHNESS,
+        },
+        authority: ExportAuthority {
+            creation: Ok(()),
+            author_consent: Ok(()),
+            delivery: Ok(()),
+            space_allows: true,
+            declassify_right: true,
+        },
+        relax_inheritance: false,
+    }
+}
 #[test]
 fn declassification_never_overrides_author_three_checks_or_secret_rule() {
+    let mut f = Fixture::new([]);
     let allowed = DerivativePolicy {
         webhook: DerivativeValue::Allow,
         ..Default::default()
     };
-    let no_burn = class([]);
-    let make = || ExportChecks {
-        kind: DerivativeKind::Webhook,
-        source_space: space(),
-        destination_space: None,
-        author_policy: &allowed,
-        consent_at: time(0),
-        consent_freshness: defaults::CONSENT_FRESHNESS,
-        author_consent_allows: true,
-        creation_approved: true,
-        effective_authority: true,
-        space_allows: true,
-        source_is_secret: false,
-        source_burn: &no_burn,
-        relax_inheritance: false,
-        declassify_right: true,
-    };
-    assert!(!check_export(make(), time(0)).unwrap().declassified);
-    let mut checks = make();
-    checks.relax_inheritance = true;
-    let decision = check_export(checks, time(0)).unwrap();
-    assert!(decision.declassified);
-    let denied = DerivativePolicy::default();
-    let mut checks = make();
-    checks.author_policy = &denied;
-    checks.relax_inheritance = true;
+    let mut body = text_body("source", allowed);
+    bind_body(&mut f, &body);
+    let check = |c| check_export(c, &f.devices, &f.broker_public, time(0));
+    assert!(!check(export_checks(&f, &body)).unwrap().declassified);
+    let mut c = export_checks(&f, &body);
+    c.relax_inheritance = true;
+    assert!(check(c).unwrap().declassified);
+    for which in 0..3 {
+        let mut c = export_checks(&f, &body);
+        match which {
+            0 => c.authority.creation = Err(Outcome::PolicyDenied),
+            1 => c.authority.author_consent = Err(Outcome::DeclinedByRecipientPolicy),
+            _ => c.authority.delivery = Err(Outcome::PolicyDenied),
+        };
+        assert!(check(c).is_err());
+    }
     assert_eq!(
-        check_export(checks, time(0))
+        check_export(
+            export_checks(&f, &body),
+            &f.devices,
+            &f.broker_public,
+            time(defaults::CONSENT_FRESHNESS.as_millis() + 1)
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyStaleSyncRequired
+    );
+    let mut c = export_checks(&f, &body);
+    c.consent.latest_generation = Generation(2);
+    assert_eq!(
+        check(c).unwrap_err().outcome(),
+        Outcome::PolicyStaleSyncRequired
+    );
+    let mut c = export_checks(&f, &body);
+    c.consent.max_age = DurationMs::from_hours(25);
+    assert_eq!(
+        check(c).unwrap_err().outcome().to_string(),
+        "bound-violated:consent-freshness"
+    );
+    let mut c = export_checks(&f, &body);
+    c.kind = DerivativeKind::Bridge("slack");
+    assert!(check(c).is_err());
+    body.derivative_policy
+        .bridge_platforms
+        .insert("slack".into());
+    bind_body(&mut f, &body);
+    let mut c = export_checks(&f, &body);
+    c.kind = DerivativeKind::Bridge("slack");
+    check_export(c, &f.devices, &f.broker_public, time(0)).unwrap();
+    body.derivative_policy.webhook = DerivativeValue::Deny;
+    bind_body(&mut f, &body);
+    let mut c = export_checks(&f, &body);
+    c.relax_inheritance = true;
+    assert_eq!(
+        check_export(c, &f.devices, &f.broker_public, time(0))
             .unwrap_err()
             .outcome()
             .to_string(),
         "prohibited-combination:PC-35"
     );
-    for which in 0..3 {
-        let mut checks = make();
-        match which {
-            0 => checks.creation_approved = false,
-            1 => checks.author_consent_allows = false,
-            _ => checks.effective_authority = false,
-        }
-        assert!(check_export(checks, time(0)).is_err());
-    }
+    // An uncommitted change to the sealed policy cannot make the source exportable.
+    body.derivative_policy.webhook = DerivativeValue::Allow;
     assert_eq!(
-        check_export(make(), time(defaults::CONSENT_FRESHNESS.as_millis() + 1))
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyStaleSyncRequired
-    );
-    let mut checks = make();
-    checks.consent_freshness = DurationMs::from_hours(25);
-    assert_eq!(
-        check_export(checks, time(0))
-            .unwrap_err()
-            .outcome()
-            .to_string(),
-        "bound-violated:consent-freshness"
-    );
-    let mut checks = make();
-    checks.kind = DerivativeKind::Bridge("slack");
-    assert!(check_export(checks, time(0)).is_err());
-    let mut bridge_allowed = allowed.clone();
-    bridge_allowed.bridge_platforms.insert("slack".to_owned());
-    let mut checks = make();
-    checks.kind = DerivativeKind::Bridge("slack");
-    checks.author_policy = &bridge_allowed;
-    check_export(checks, time(0)).unwrap();
-    let mut checks = make();
-    checks.source_is_secret = true;
-    assert_eq!(
-        check_export(checks, time(0))
-            .unwrap_err()
-            .outcome()
-            .to_string(),
-        "prohibited-combination:PC-40"
+        check_export(
+            export_checks(&f, &body),
+            &f.devices,
+            &f.broker_public,
+            time(0)
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::SignatureInvalid
     );
     for trigger in [ViewOnce, AfterNReads { n: 3 }] {
-        let read_class = class([trigger]);
-        let mut checks = make();
-        checks.source_burn = &read_class;
+        let mut f = Fixture::new([trigger]);
+        bind_body(&mut f, &body);
         assert_eq!(
-            check_export(checks, time(0)).unwrap_err().outcome(),
+            check_export(
+                export_checks(&f, &body),
+                &f.devices,
+                &f.broker_public,
+                time(0)
+            )
+            .unwrap_err()
+            .outcome(),
             Outcome::PolicyDenied
         );
     }
+    let mut f = Fixture::new([]);
+    let secret = secret_body(&mut f, day(1));
+    assert_eq!(
+        check_export(
+            export_checks(&f, &secret),
+            &f.devices,
+            &f.broker_public,
+            time(0)
+        )
+        .unwrap_err()
+        .outcome()
+        .to_string(),
+        "prohibited-combination:PC-40"
+    );
 }
 
 #[test]
 fn quote_resolution_all_denials_and_unverified_sender_trust() {
-    let f = Fixture::new([]);
+    let mut f = Fixture::new([AfterDuration {
+        after: DurationMs::from_days(2),
+    }]);
+    let mut body = text_body("yes indeed", DerivativePolicy::default());
+    bind_body(&mut f, &body);
     let feed = fresh_feed(&f, Seq(10), time(1));
-    let target = source(1, 2);
+    let target = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
     let reply = reply_class(&target);
-    let mut quote = Quote {
+    let quote = Quote {
         excerpt: Excerpt::Text("yes".into()),
-        excerpt_digest: [0; 32],
+        excerpt_digest: excerpt_digest(&Excerpt::Text("yes".into())).unwrap(),
     };
-    quote.excerpt_digest = excerpt_digest(&quote.excerpt).unwrap();
     let managed = ManagedQuotes::default();
     let make = || QuoteContext {
         reply: &reply,
         target: target.source,
         quote: Some(&quote),
         held: Some(HeldTarget {
-            class: &target,
-            content: HeldContent::Text("yes indeed"),
-            author_allows_quote: true,
-            burned: false,
+            message: message(&f),
+            body: &body,
+            local_copy: None,
         }),
-
         feed: &feed,
         managed: &managed,
         max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
+        devices: &f.devices,
+        broker_key: &f.broker_public,
     };
     assert_eq!(
         render_quote(make(), time(1)).unwrap(),
@@ -229,20 +279,29 @@ fn quote_resolution_all_denials_and_unverified_sender_trust() {
     let mut c = make();
     c.quote = None;
     assert_eq!(render_quote(c, time(1)).unwrap(), QuoteRendering::Bare);
+    let absent = Quote {
+        excerpt: Excerpt::Text("forged prose".into()),
+        excerpt_digest: excerpt_digest(&Excerpt::Text("forged prose".into())).unwrap(),
+    };
     let mut c = make();
-    c.held.as_mut().unwrap().content = HeldContent::Text("no");
+    c.quote = Some(&absent);
     assert_eq!(
         render_quote(c, time(1)).unwrap_err().outcome(),
         Outcome::QuoteNotInTarget
     );
-    let mut c = make();
-    c.held.as_mut().unwrap().author_allows_quote = false;
-    assert_eq!(
-        render_quote(c, time(1)).unwrap(),
-        QuoteRendering::Hidden(Outcome::QuoteDeniedByAuthor)
+    let mut copy = rtk_retention::copy::RecipientCopy::new(target.source, principal(1), time(0));
+    assert!(
+        copy.evaluate(
+            &envelope(0, Some(90)),
+            &target.burn,
+            day(2),
+            Default::default()
+        )
+        .unwrap()
+        .stop_retries
     );
     let mut c = make();
-    c.held.as_mut().unwrap().burned = true;
+    c.held.as_mut().unwrap().local_copy = Some(&copy);
     assert_eq!(
         render_quote(c, time(1)).unwrap(),
         QuoteRendering::Hidden(Outcome::TargetBurned)
@@ -265,29 +324,82 @@ fn quote_resolution_all_denials_and_unverified_sender_trust() {
         render_quote(make(), time(DurationMs::from_mins(16).as_millis())).unwrap(),
         QuoteRendering::Hidden(Outcome::QuoteHiddenSyncRequired)
     );
-    let stale_position = fresh_feed(&f, Seq(9), time(1));
+    let behind = fresh_feed(&f, Seq(9), time(1));
     let mut c = make();
-    c.feed = &stale_position;
+    c.feed = &behind;
     assert_eq!(
         render_quote(c, time(1)).unwrap(),
         QuoteRendering::Hidden(Outcome::QuoteHiddenSyncRequired)
     );
-    let handle = rtk_types::SecretHandleId::from_bytes([4; 16]);
-    let mut c = make();
-    c.held.as_mut().unwrap().content = HeldContent::SecretHandle(handle);
+    body.derivative_policy.quote = DerivativeValue::Deny;
+    bind_body(&mut f, &body);
+    let target = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
+    let reply = reply_class(&target);
+    let c = QuoteContext {
+        reply: &reply,
+        target: target.source,
+        quote: Some(&quote),
+        held: Some(HeldTarget {
+            message: message(&f),
+            body: &body,
+            local_copy: None,
+        }),
+        feed: &feed,
+        managed: &managed,
+        max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
+        devices: &f.devices,
+        broker_key: &f.broker_public,
+    };
     assert_eq!(
-        render_quote(c, time(1)).unwrap_err().outcome(),
-        Outcome::QuoteNotInTarget
+        render_quote(c, time(1)).unwrap(),
+        QuoteRendering::Hidden(Outcome::QuoteDeniedByAuthor)
     );
-    let excerpt = Excerpt::SecretHandle(handle);
-    let handle_quote = Quote {
+}
+
+#[test]
+fn secret_quotes_verify_the_committed_handle_and_never_quote_the_envelope() {
+    let mut f = Fixture::new([]);
+    let body = secret_body(&mut f, day(1));
+    let Payload::Secret(secret) = &body.payload else {
+        unreachable!()
+    };
+    let target = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
+    let reply = reply_class(&target);
+    let excerpt = Excerpt::SecretHandle(secret.handle.id());
+    let quote = Quote {
         excerpt_digest: excerpt_digest(&excerpt).unwrap(),
         excerpt,
     };
-    let mut c = make();
-    c.quote = Some(&handle_quote);
-    c.held.as_mut().unwrap().content = HeldContent::SecretHandle(handle);
-    assert_eq!(render_quote(c, time(1)).unwrap(), QuoteRendering::Verified);
+    let feed = fresh_feed(&f, Seq(10), time(1));
+    let managed = ManagedQuotes::default();
+    let make = |quote| QuoteContext {
+        reply: &reply,
+        target: target.source,
+        quote: Some(quote),
+        held: Some(HeldTarget {
+            message: message(&f),
+            body: &body,
+            local_copy: None,
+        }),
+        feed: &feed,
+        managed: &managed,
+        max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
+        devices: &f.devices,
+        broker_key: &f.broker_public,
+    };
+    assert_eq!(
+        render_quote(make(&quote), time(1)).unwrap(),
+        QuoteRendering::Verified
+    );
+    let excerpt = Excerpt::Text("secret input".into());
+    let quote = Quote {
+        excerpt_digest: excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    };
+    assert_eq!(
+        render_quote(make(&quote), time(1)).unwrap_err().outcome(),
+        Outcome::QuoteNotInTarget
+    );
 }
 
 #[test]
@@ -332,6 +444,10 @@ fn global_quote_cascade_covers_never_held_targets_and_blocks_rematerialization()
         let mut managed: ManagedQuotes =
             rtk_codec::from_slice(&rtk_codec::to_vec(&managed).unwrap()).unwrap();
         assert!(!feed.catch_up_ready());
+        let mut late = ManagedQuotes::default();
+        late.track(reply.source, target.source, &quote).unwrap();
+        assert_eq!(late.apply_feed(&feed).len(), 1);
+        assert!(late.marker(reply.source, quote.excerpt_digest).is_some());
         // Simulate retained ciphertext decrypting to the original quote again.
         managed.track(reply.source, target.source, &quote).unwrap();
         let context = QuoteContext {
@@ -343,6 +459,8 @@ fn global_quote_cascade_covers_never_held_targets_and_blocks_rematerialization()
             feed: &feed,
             managed: &managed,
             max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
+            devices: &f.devices,
+            broker_key: &f.broker_public,
         };
         assert_eq!(
             render_quote(context, day(1)).unwrap(),
@@ -388,17 +506,80 @@ fn local_consumption_redacts_only_the_consuming_principal() {
 
 #[test]
 fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall() {
-    let f = Fixture::new([]);
-    let feed = fresh_feed(&f, Seq(1), time(0));
-    let c = class([]);
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let source = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
+    let mut feed = fresh_feed(&f, Seq(1), time(1));
+    for action in [
+        GatedAction::Egress,
+        GatedAction::BridgePost,
+        GatedAction::Notify,
+    ] {
+        assert_eq!(
+            external_delivery(
+                &feed,
+                action,
+                &source,
+                None,
+                time(1),
+                defaults::BURN_SYNC_MAX_STALENESS
+            )
+            .unwrap(),
+            ExternalBurnDecision::Eligible
+        );
+        assert_eq!(
+            external_delivery(
+                &feed,
+                action,
+                &source,
+                None,
+                day(1),
+                defaults::BURN_SYNC_MAX_STALENESS
+            )
+            .unwrap(),
+            ExternalBurnDecision::Deferred
+        );
+    }
+    let mut per_principal = source.clone();
+    per_principal.burn = class([ViewOnce]);
     assert_eq!(
         external_delivery(
             &feed,
             GatedAction::Egress,
-            &c,
-            true,
-            false,
-            time(0),
+            &per_principal,
+            None,
+            time(1),
+            defaults::BURN_SYNC_MAX_STALENESS
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+    let t = verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: day(1),
+            },
+            day(1),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    let entry = JournalEntry::after(
+        &feed.journal_head(),
+        Generation(1),
+        DedupKey([1; 32]),
+        rtk_codec::to_vec(&AuthorityEvent::Burn(t.notice().unwrap())).unwrap(),
+    )
+    .unwrap();
+    feed.apply(&entry, Some(&t), false).unwrap();
+    assert_eq!(
+        external_delivery(
+            &feed,
+            GatedAction::Egress,
+            &source,
+            None,
+            day(1),
             defaults::BURN_SYNC_MAX_STALENESS
         )
         .unwrap(),
@@ -408,64 +589,13 @@ fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall(
         external_delivery(
             &feed,
             GatedAction::Egress,
-            &c,
-            true,
-            true,
-            time(0),
+            &source,
+            Some(time(2)),
+            day(1),
             defaults::BURN_SYNC_MAX_STALENESS
         )
         .unwrap(),
         ExternalBurnDecision::AlreadyInFlightNotRecallable
-    );
-    assert_eq!(
-        external_delivery(
-            &feed,
-            GatedAction::Egress,
-            &c,
-            false,
-            false,
-            day(1),
-            defaults::BURN_SYNC_MAX_STALENESS
-        )
-        .unwrap(),
-        ExternalBurnDecision::Deferred
-    );
-    assert_eq!(
-        external_delivery(
-            &feed,
-            GatedAction::Egress,
-            &c,
-            false,
-            false,
-            time(0),
-            defaults::BURN_SYNC_MAX_STALENESS
-        )
-        .unwrap(),
-        ExternalBurnDecision::Eligible
-    );
-    assert!(
-        external_delivery(
-            &feed,
-            GatedAction::Egress,
-            &class([ViewOnce]),
-            false,
-            false,
-            time(0),
-            defaults::BURN_SYNC_MAX_STALENESS
-        )
-        .is_err()
-    );
-    assert!(
-        external_delivery(
-            &feed,
-            GatedAction::GatewayDerivative,
-            &c,
-            false,
-            false,
-            day(1),
-            defaults::BURN_SYNC_MAX_STALENESS
-        )
-        .is_err()
     );
 }
 
@@ -482,37 +612,34 @@ fn burned_acceptance_citation_is_exact() {
 
 #[test]
 fn a_later_legal_hold_does_not_repeat_quote_send_validation() {
-    let f = Fixture::new([]);
-    let feed = fresh_feed(&f, Seq(10), time(1));
-    let mut target = source(1, 2);
-    target.burn = class([ViewOnce]);
+    let mut f = Fixture::new([ViewOnce]);
+    let body = text_body("yes", DerivativePolicy::default());
+    bind_body(&mut f, &body);
+    let target = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
     let reply = reply_class(&target);
     check_quote_class(&reply, &target, &envelope(0, Some(90))).unwrap();
     assert!(check_quote_class(&reply, &target, &envelope(7, Some(90))).is_err());
+    let excerpt = Excerpt::Text("yes".into());
     let quote = Quote {
-        excerpt: Excerpt::Text("yes".into()),
-        excerpt_digest: excerpt_digest(&Excerpt::Text("yes".into())).unwrap(),
+        excerpt_digest: excerpt_digest(&excerpt).unwrap(),
+        excerpt,
     };
+    let feed = fresh_feed(&f, Seq(10), time(1));
     let managed = ManagedQuotes::default();
-    assert_eq!(
-        render_quote(
-            QuoteContext {
-                reply: &reply,
-                target: target.source,
-                quote: Some(&quote),
-                held: Some(HeldTarget {
-                    class: &target,
-                    content: HeldContent::Text("yes"),
-                    author_allows_quote: true,
-                    burned: false
-                }),
-                feed: &feed,
-                managed: &managed,
-                max_staleness: defaults::BURN_SYNC_MAX_STALENESS
-            },
-            time(1)
-        )
-        .unwrap(),
-        QuoteRendering::Verified
-    );
+    let c = QuoteContext {
+        reply: &reply,
+        target: target.source,
+        quote: Some(&quote),
+        held: Some(HeldTarget {
+            message: message(&f),
+            body: &body,
+            local_copy: None,
+        }),
+        feed: &feed,
+        managed: &managed,
+        max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
+        devices: &f.devices,
+        broker_key: &f.broker_public,
+    };
+    assert_eq!(render_quote(c, time(1)).unwrap(), QuoteRendering::Verified);
 }

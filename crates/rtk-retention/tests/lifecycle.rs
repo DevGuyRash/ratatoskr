@@ -127,6 +127,8 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
                 feed,
                 managed,
                 max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
+                devices: &f.devices,
+                broker_key: &f.broker_public,
             },
             now,
         )

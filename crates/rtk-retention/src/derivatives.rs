@@ -3,15 +3,13 @@ use crate::{
     Error,
     error::prohibited,
     feed::{BurnFeed, GatedAction},
-    integrity::VerifiedTombstone,
+    integrity::{DeviceRoster, SequencedHeader, VerifiedTombstone, verify_body, verify_sender},
     policy::{BurnScope, Envelope, add, check_send, trigger_deadline},
 };
-use rtk_proto::{
-    DerivativePolicy, DerivativeValue, Excerpt, HeaderBurnClass, Quote, tagged_digest,
-};
+use rtk_proto::{DerivativeValue, Excerpt, HeaderBurnClass, Quote, tagged_digest};
 use rtk_types::{
-    BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, Param, PrincipalId, RetentionClass,
-    SecretHandleId, SpaceId, Timestamp,
+    BurnClass, BurnTrigger, DurationMs, Generation, MessageRef, Outcome, Param, PrincipalId,
+    RetentionClass, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,6 +20,28 @@ pub struct SourceClass {
     pub sequenced_at: Timestamp,
     pub burn: HeaderBurnClass,
     pub retention: RetentionClass,
+}
+
+impl SourceClass {
+    /// Resolve retention inputs from the actual signed header and sequencer annotation.
+    pub fn verify(
+        message: SequencedHeader<'_>,
+        devices: &DeviceRoster,
+        broker: &rtk_crypto::VerifyingKey,
+    ) -> Result<Self, Error> {
+        let h = verify_sender(message.header, devices)?;
+        h.validate()?;
+        let a = message.annotation.verify(broker)?;
+        if a.seq.0 == 0 || a.space != h.space || a.header_digest != message.header.digest()? {
+            return Err(Error::Refused(Outcome::TargetMismatch));
+        }
+        Ok(Self {
+            source: a.message_ref(),
+            sequenced_at: a.delivered_at,
+            burn: h.burn_class.clone(),
+            retention: h.retention_class,
+        })
+    }
 }
 
 /// Normalize relative source times against their original sequencing time. This prevents a
@@ -136,58 +156,73 @@ pub enum DerivativeKind<'a> {
     Artifact,
 }
 
-/// Consent and effective-authority decisions come from the policy driver. The sealed author
-/// policy is checked again here; declassification can never override it or stale consent.
+/// Cross-domain decisions from rtk-policy (§12.1/§12.9), kept separate so creation,
+/// per-object consent and current delivery authority cannot substitute for one another.
+pub struct ExportAuthority {
+    pub creation: Result<(), Outcome>,
+    pub author_consent: Result<(), Outcome>,
+    pub delivery: Result<(), Outcome>,
+    pub space_allows: bool,
+    pub declassify_right: bool,
+}
+/// Authenticated projection metadata and latest recorded consent generation from rtk-policy.
+pub struct ConsentFreshness {
+    pub at: Timestamp,
+    pub generation: Generation,
+    pub latest_generation: Generation,
+    pub max_age: DurationMs,
+}
 pub struct ExportChecks<'a> {
     pub kind: DerivativeKind<'a>,
-    pub source_space: SpaceId,
+    pub source: SequencedHeader<'a>,
+    pub body: &'a rtk_proto::SealedBody,
     pub destination_space: Option<SpaceId>,
-    pub author_policy: &'a DerivativePolicy,
-    pub consent_at: Timestamp,
-    pub consent_freshness: DurationMs,
-    pub author_consent_allows: bool,
-    pub creation_approved: bool,
-    pub effective_authority: bool,
-    pub space_allows: bool,
-    pub source_is_secret: bool,
-    pub source_burn: &'a HeaderBurnClass,
+    pub consent: ConsentFreshness,
+    pub authority: ExportAuthority,
     pub relax_inheritance: bool,
-    pub declassify_right: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DerivativeDecision {
     pub declassified: bool,
 }
 
-pub fn check_export(c: ExportChecks<'_>, now: Timestamp) -> Result<DerivativeDecision, Error> {
-    if c.source_is_secret {
+pub fn check_export(
+    c: ExportChecks<'_>,
+    devices: &DeviceRoster,
+    broker: &rtk_crypto::VerifyingKey,
+    now: Timestamp,
+) -> Result<DerivativeDecision, Error> {
+    let source = SourceClass::verify(c.source, devices, broker)?;
+    verify_body(&c.source.header.statement, c.body)?;
+    if c.source.header.statement.kind == rtk_types::Kind::Secret {
         return Err(prohibited(&crate::error::PC_40));
     }
     Param::ConsentFreshness
-        .check(rtk_types::defaults::Value::Duration(c.consent_freshness))
+        .check(rtk_types::defaults::Value::Duration(c.consent.max_age))
         .map_err(Error::Refused)?;
-    if now
-        .checked_since(c.consent_at)
-        .is_none_or(|age| age > c.consent_freshness)
+    if c.consent.generation != c.consent.latest_generation
+        || now
+            .checked_since(c.consent.at)
+            .is_none_or(|age| age > c.consent.max_age)
     {
         return Err(Error::Refused(Outcome::PolicyStaleSyncRequired));
     }
-    let same_space = c.destination_space == Some(c.source_space);
+    let same_space = c.destination_space == Some(source.source.space);
     let policy_value = match c.kind {
-        DerivativeKind::Quote => c.author_policy.quote,
-        DerivativeKind::CrossPost | DerivativeKind::Fork => c.author_policy.cross_post,
-        DerivativeKind::LinkSnapshot => c.author_policy.snapshot,
-        DerivativeKind::Webhook => c.author_policy.webhook,
+        DerivativeKind::Quote => c.body.derivative_policy.quote,
+        DerivativeKind::CrossPost | DerivativeKind::Fork => c.body.derivative_policy.cross_post,
+        DerivativeKind::LinkSnapshot => c.body.derivative_policy.snapshot,
+        DerivativeKind::Webhook => c.body.derivative_policy.webhook,
         DerivativeKind::Bridge(platform) => {
-            if c.author_policy.bridge_platforms.contains(platform) {
+            if c.body.derivative_policy.bridge_platforms.contains(platform) {
                 DerivativeValue::Allow
             } else {
                 DerivativeValue::Deny
             }
         }
-        DerivativeKind::Summary | DerivativeKind::Artifact => c.author_policy.project,
+        DerivativeKind::Summary | DerivativeKind::Artifact => c.body.derivative_policy.project,
     };
-    let author_allows = c.author_consent_allows
+    let author_allows = c.authority.author_consent.is_ok()
         && (policy_value == DerivativeValue::Allow
             || (policy_value == DerivativeValue::WithinSpace && same_space));
     if !author_allows {
@@ -200,17 +235,16 @@ pub fn check_export(c: ExportChecks<'_>, now: Timestamp) -> Result<DerivativeDec
         });
     }
     if matches!(c.kind, DerivativeKind::Webhook | DerivativeKind::Bridge(_))
-        && c.source_burn.is_per_principal()
+        && source.burn.is_per_principal()
     {
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
-    if !c.creation_approved
-        || !c.effective_authority
-        || ((!c.space_allows || c.relax_inheritance) && !c.declassify_right)
-    {
+    c.authority.creation.map_err(Error::Refused)?;
+    c.authority.delivery.map_err(Error::Refused)?;
+    if (!c.authority.space_allows || c.relax_inheritance) && !c.authority.declassify_right {
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
-    let declassified = c.relax_inheritance || !c.space_allows;
+    let declassified = c.relax_inheritance || !c.authority.space_allows;
     Ok(DerivativeDecision { declassified })
 }
 
@@ -273,6 +307,23 @@ impl ManagedQuotes {
         }
         Ok(markers)
     }
+    pub fn apply_feed(&mut self, feed: &BurnFeed) -> Vec<RedactionMarker> {
+        let mut markers = Vec::new();
+        for (&(reply, excerpt_digest), &target) in &self.quotes {
+            if let Some(notice) = feed.notice(&target) {
+                let marker = RedactionMarker {
+                    reply,
+                    excerpt_digest,
+                    target,
+                    authorization_ref: notice.authorization_ref,
+                };
+                self.redactions
+                    .insert((reply, excerpt_digest), marker.clone());
+                markers.push(marker);
+            }
+        }
+        markers
+    }
     pub fn marker(&self, reply: MessageRef, excerpt_digest: [u8; 32]) -> Option<&RedactionMarker> {
         self.redactions.get(&(reply, excerpt_digest))
     }
@@ -288,15 +339,10 @@ fn check_excerpt_digest(quote: &Quote) -> Result<(), Error> {
     Ok(())
 }
 
-pub enum HeldContent<'a> {
-    Text(&'a str),
-    SecretHandle(SecretHandleId),
-}
 pub struct HeldTarget<'a> {
-    pub class: &'a SourceClass,
-    pub content: HeldContent<'a>,
-    pub author_allows_quote: bool,
-    pub burned: bool,
+    pub message: SequencedHeader<'a>,
+    pub body: &'a rtk_proto::SealedBody,
+    pub local_copy: Option<&'a crate::copy::RecipientCopy>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuoteRendering {
@@ -315,24 +361,40 @@ pub struct QuoteContext<'a> {
     pub feed: &'a BurnFeed,
     pub managed: &'a ManagedQuotes,
     pub max_staleness: DurationMs,
+    pub devices: &'a DeviceRoster,
+    pub broker_key: &'a rtk_crypto::VerifyingKey,
 }
 
 /// Call for every render AND injection. A hidden rendering supplies a placeholder, never
 /// excerpt text; quote policy denial leaves the remainder of the reply intact.
 pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRendering, Error> {
+    crate::policy::validate_triggers(&c.reply.burn.triggers)?;
     if c.feed.space() != c.reply.source.space
         || c.reply.source.space != c.target.space
         || c.target.seq >= c.reply.source.seq
     {
         return Err(Error::Refused(Outcome::TargetMismatch));
     }
-    if let Some(held) = &c.held
-        && held.class.source != c.target
+    let held_class = c
+        .held
+        .as_ref()
+        .map(|held| SourceClass::verify(held.message, c.devices, c.broker_key))
+        .transpose()?;
+    if held_class
+        .as_ref()
+        .is_some_and(|class| class.source != c.target)
+        || c.held
+            .as_ref()
+            .and_then(|held| held.local_copy)
+            .is_some_and(|copy| copy.target() != c.target)
     {
         return Ok(QuoteRendering::Hidden(Outcome::TargetMismatch));
     }
     if c.feed.notice(&c.target).is_some()
-        || c.held.as_ref().is_some_and(|h| h.burned)
+        || c.held
+            .as_ref()
+            .and_then(|h| h.local_copy)
+            .is_some_and(|copy| copy.is_deleted())
         || c.quote
             .is_some_and(|q| c.managed.marker(c.reply.source, q.excerpt_digest).is_some())
     {
@@ -347,20 +409,28 @@ pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRenderin
     };
     check_excerpt_digest(quote)?;
     if let Some(held) = c.held {
-        let present = match (&quote.excerpt, held.content) {
-            (Excerpt::Text(excerpt), HeldContent::Text(text)) => text.contains(excerpt.as_str()),
-            (Excerpt::SecretHandle(a), HeldContent::SecretHandle(b)) => *a == b,
+        verify_body(&held.message.header.statement, held.body)?;
+        let present = match (&quote.excerpt, &held.body.payload) {
+            (Excerpt::SecretHandle(id), rtk_proto::Payload::Secret(secret)) => {
+                *id == secret.handle.id()
+            }
+            (Excerpt::Text(text), payload) => excerpt_in_payload(text, payload),
             _ => false,
         };
         if !present {
             return Err(Error::Refused(Outcome::QuoteNotInTarget));
         }
-        if !held.author_allows_quote {
+        if held.body.derivative_policy.quote == DerivativeValue::Deny {
             return Ok(QuoteRendering::Hidden(Outcome::QuoteDeniedByAuthor));
         }
         // Floor compatibility is a send-time check. A later legal hold delays existing
         // messages; it cannot retroactively make their signed quote classes invalid.
-        if !at_least_as_strict(c.reply, held.class)? {
+        if !at_least_as_strict(
+            c.reply,
+            held_class
+                .as_ref()
+                .ok_or(Error::Invalid("held target class missing"))?,
+        )? {
             return Err(Error::Refused(Outcome::QuoteWeakensClass));
         }
         gate_quote(
@@ -403,25 +473,34 @@ pub enum ExternalBurnDecision {
     CancelBeforeFirstByte,
     AlreadyInFlightNotRecallable,
 }
-/// The `burn_known` input is the endpoint's current knowledge. A remote burn learned only
+/// Consult the applied feed at the transmission boundary. A remote burn learned only
 /// after first-byte transmission cannot be called cancelled; retries still stop immediately.
 pub fn external_delivery(
     feed: &BurnFeed,
     action: GatedAction,
-    class: &HeaderBurnClass,
-    burn_known: bool,
-    first_byte_written: bool,
+    source: &SourceClass,
+    first_byte_at: Option<Timestamp>,
     now: Timestamp,
     max_staleness: DurationMs,
 ) -> Result<ExternalBurnDecision, Error> {
-    if burn_known {
-        return Ok(if first_byte_written {
+    if feed.space() != source.source.space {
+        return Err(Error::Refused(Outcome::TargetMismatch));
+    }
+    if first_byte_at.is_some_and(|at| at > now) {
+        return Err(Error::Unverifiable(
+            "transmission timestamp is in the future",
+        ));
+    }
+    if feed.notice(&source.source).is_some() {
+        return Ok(if first_byte_at.is_some() {
             ExternalBurnDecision::AlreadyInFlightNotRecallable
         } else {
             ExternalBurnDecision::CancelBeforeFirstByte
         });
     }
-    if matches!(action, GatedAction::Egress | GatedAction::BridgePost) && class.is_per_principal() {
+    if matches!(action, GatedAction::Egress | GatedAction::BridgePost)
+        && source.burn.is_per_principal()
+    {
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
     match feed.check_gate(action, now, max_staleness) {
@@ -441,4 +520,38 @@ pub fn burned_citation(authority: PrincipalId, at: Timestamp) -> String {
         "attested by {authority} at {}; content no longer available.",
         at.as_millis()
     )
+}
+
+// Compare with the payload's actual text/data fields, never metadata, opening keys or an
+// arbitrary string supplied by a renderer. Structured records without text remain bare replies.
+fn excerpt_in_payload(excerpt: &str, payload: &rtk_proto::Payload) -> bool {
+    use rtk_proto::{ControlPayload, Payload::*};
+    let bytes_contain = |bytes: &[u8]| {
+        excerpt.is_empty()
+            || bytes
+                .windows(excerpt.len())
+                .any(|b| b == excerpt.as_bytes())
+    };
+    match payload {
+        Text(p) => p.text.contains(excerpt),
+        Progress(p) => p.note.contains(excerpt),
+        Notice(p) => p.text.contains(excerpt),
+        Interrupt(p) => p.reason.contains(excerpt),
+        DefectReport(p) => {
+            p.observed.contains(excerpt)
+                || p.expected.contains(excerpt)
+                || p.steps.iter().any(|s| s.contains(excerpt))
+        }
+        Request(p) => bytes_contain(&p.args),
+        Result(p) => bytes_contain(&p.output),
+        State(p) => bytes_contain(&p.value),
+        External(p) => bytes_contain(&p.content),
+        ApprovalRequest(p) => bytes_contain(&p.args),
+        Control(ControlPayload::OutcomeDetails { details, .. }) => bytes_contain(details),
+        Control(ControlPayload::Domain { body, .. }) | Extension { body, .. } => {
+            bytes_contain(body)
+        }
+        Report(body) | Introduction(body) | JoinRequest(body) => bytes_contain(body),
+        _ => false,
+    }
 }
