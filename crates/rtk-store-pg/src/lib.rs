@@ -16,6 +16,44 @@ use rtk_types::{DeviceId, Generation, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{Config, NoTls, Row};
 
+// Guard owns the client before BEGIN is polled. Cancellation or any error discards the
+// session rather than returning an open/aborted transaction to the pool.
+struct TransactionClient(Option<deadpool_postgres::Client>);
+
+impl TransactionClient {
+    async fn begin(client: deadpool_postgres::Client) -> StoreResult<Self> {
+        let guard = Self(Some(client));
+        guard
+            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(pg_error)?;
+        Ok(guard)
+    }
+
+    async fn commit(mut self) -> StoreResult<()> {
+        self.batch_execute("COMMIT").await.map_err(pg_error)?;
+        self.0.take(); // Only a successfully committed session returns to the pool.
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for TransactionClient {
+    type Target = deadpool_postgres::Client;
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("transaction owns its client until commit")
+    }
+}
+
+impl Drop for TransactionClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            drop(deadpool_postgres::Client::take(client));
+        }
+    }
+}
+
 /// Durability label for a PostgreSQL deployment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Durability {
@@ -165,11 +203,7 @@ impl PostgresPrimaryStore {
         generation: Generation,
         holder: BrokerId,
     ) -> StoreResult<()> {
-        let client = self.client().await?;
-        client
-            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await
-            .map_err(pg_error)?;
+        let client = TransactionClient::begin(self.client().await?).await?;
         let row = client
             .query_opt(
                 "SELECT generation, holder_id FROM sequencer WHERE space_id=$1 FOR UPDATE",
@@ -187,7 +221,7 @@ impl PostgresPrimaryStore {
                 return Err(StoreError::Fenced);
             }
             if generation == current {
-                client.batch_execute("COMMIT").await.map_err(pg_error)?;
+                client.commit().await?;
                 return Ok(());
             }
         }
@@ -200,7 +234,7 @@ impl PostgresPrimaryStore {
             )
             .await
             .map_err(pg_error)?;
-        client.batch_execute("COMMIT").await.map_err(pg_error)?;
+        client.commit().await?;
         Ok(())
     }
 
@@ -245,11 +279,7 @@ impl PrimaryStore for PostgresPrimaryStore {
     type Txn = PgSequencedTxn;
 
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
-        let client = self.client().await?;
-        client
-            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await
-            .map_err(pg_error)?;
+        let client = TransactionClient::begin(self.client().await?).await?;
         let row = client.query_opt("SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE", &[&space.as_bytes().as_slice()]).await.map_err(pg_error)?;
         let Some(row) = row else {
             let _ = client.batch_execute("ROLLBACK").await;
@@ -272,7 +302,7 @@ impl PrimaryStore for PostgresPrimaryStore {
 
 /// A PostgreSQL transaction holding a pooled client and an open `READ COMMITTED` transaction.
 pub struct PgSequencedTxn {
-    client: Option<deadpool_postgres::Client>,
+    client: Option<TransactionClient>,
     space: SpaceId,
     lease: SequencerLease,
     next_seq: Seq,
@@ -456,7 +486,7 @@ impl SequencedTxn for PgSequencedTxn {
             .await
             .map_err(pg_error)?;
         rtk_env::failpoint!("sequenced.after_apply").map_err(|_| StoreError::Unavailable)?;
-        client.batch_execute("COMMIT").await.map_err(pg_error)?;
+        client.commit().await?;
         Ok(items)
     }
 }
@@ -580,11 +610,7 @@ impl JournalStore for PostgresJournalStore {
         generation: Generation,
         holder: BrokerId,
     ) -> StoreResult<()> {
-        let client = self.client().await?;
-        client
-            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await
-            .map_err(pg_error)?;
+        let client = TransactionClient::begin(self.client().await?).await?;
         let key = scope_bytes(scope);
         let row = client
             .query_opt(
@@ -595,7 +621,7 @@ impl JournalStore for PostgresJournalStore {
             .map_err(pg_error)?;
         let Some(row) = row else {
             client.execute("INSERT INTO journal_heads(scope,position,generation,hash,holder_id) VALUES ($1,0,$2,$3,$4) ON CONFLICT DO NOTHING", &[&key,&(generation.0 as i64),&EntryHash::GENESIS.0.as_slice(),&holder.as_bytes().as_slice()]).await.map_err(pg_error)?;
-            client.batch_execute("COMMIT").await.map_err(pg_error)?;
+            client.commit().await?;
             return Ok(());
         };
         let current: i64 = row.get(1);
@@ -611,11 +637,11 @@ impl JournalStore for PostgresJournalStore {
             return Err(StoreError::Fenced);
         }
         if generation.0 == current {
-            client.batch_execute("COMMIT").await.map_err(pg_error)?;
+            client.commit().await?;
             return Ok(());
         }
         client.execute("UPDATE journal_heads SET generation=$2,holder_id=$3 WHERE scope=$1 AND generation < $2", &[&key,&(generation.0 as i64),&holder.as_bytes().as_slice()]).await.map_err(pg_error)?;
-        client.batch_execute("COMMIT").await.map_err(pg_error)
+        client.commit().await
     }
     async fn append_cas(
         &self,
@@ -626,13 +652,9 @@ impl JournalStore for PostgresJournalStore {
         dedup_key: DedupKey,
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
-        let client = self.client().await?;
-        client
-            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await
-            .map_err(pg_error)?;
+        let client = TransactionClient::begin(self.client().await?).await?;
         let key = scope_bytes(scope);
-        if let Some(row) = client.query_opt("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND dedup_key=$2", &[&key,&dedup_key.0.as_slice()]).await.map_err(pg_error)? { let entry=row_to_entry(scope,row)?; client.batch_execute("COMMIT").await.map_err(pg_error)?; return Ok(AppendOutcome::Deduplicated(entry)); }
+        if let Some(row) = client.query_opt("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND dedup_key=$2", &[&key,&dedup_key.0.as_slice()]).await.map_err(pg_error)? { let entry=row_to_entry(scope,row)?; client.commit().await?; return Ok(AppendOutcome::Deduplicated(entry)); }
         let row = client
             .query_opt(
                 "SELECT position,generation,hash FROM journal_heads WHERE scope=$1 FOR UPDATE",
@@ -665,7 +687,7 @@ impl JournalStore for PostgresJournalStore {
         rtk_env::failpoint!("journal.append").map_err(|_| StoreError::Unavailable)?;
         client.execute("INSERT INTO journal_entries(scope,position,generation,prev_hash,dedup_key,body,hash) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&key,&(position as i64),&(generation.0 as i64),&entry.prev_hash().0.as_slice(),&entry.dedup_key().0.as_slice(),&entry.body(),&entry.hash().0.as_slice()]).await.map_err(pg_error)?;
         client.execute("INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4) ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash", &[&key,&(position as i64),&(generation.0 as i64),&entry.hash().0.as_slice()]).await.map_err(pg_error)?;
-        client.batch_execute("COMMIT").await.map_err(pg_error)?;
+        client.commit().await?;
         Ok(AppendOutcome::Committed(entry.head()))
     }
     fn qualification(&self) -> Qualification {
@@ -695,11 +717,7 @@ impl JournalApplier for PostgresPrimaryStore {
             .map(|value| value.unwrap_or(0))
     }
     async fn apply_journal_entry(&self, entry: &JournalEntry) -> StoreResult<()> {
-        let client = self.client().await?;
-        client
-            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await
-            .map_err(pg_error)?;
+        let client = TransactionClient::begin(self.client().await?).await?;
         let key = scope_bytes(entry.scope());
         let current = client
             .query_opt(
@@ -712,7 +730,7 @@ impl JournalApplier for PostgresPrimaryStore {
             .transpose()?
             .unwrap_or(0);
         if entry.position() <= current {
-            client.batch_execute("COMMIT").await.map_err(pg_error)?;
+            client.commit().await?;
             return Ok(());
         }
         if entry.position() != current.saturating_add(1) {
@@ -721,7 +739,7 @@ impl JournalApplier for PostgresPrimaryStore {
         }
         rtk_env::failpoint!("journal.apply").map_err(|_| StoreError::Unavailable)?;
         client.execute("INSERT INTO applied_journal(scope,applied_through) VALUES ($1,$2) ON CONFLICT(scope) DO UPDATE SET applied_through=excluded.applied_through", &[&key,&(entry.position() as i64)]).await.map_err(pg_error)?;
-        client.batch_execute("COMMIT").await.map_err(pg_error)
+        client.commit().await
     }
 }
 
