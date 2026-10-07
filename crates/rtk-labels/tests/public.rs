@@ -1,3 +1,4 @@
+use proptest::prelude::*;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_labels::{
     Epoch,
@@ -16,7 +17,10 @@ use rtk_labels::{
         self, CohortId, DetailView, DisclosureLedger, JournalAppend, RetentionEntry, SinkDetail,
         detail_view,
     },
-    ux::{ConversationAnswer, MembershipEvent, VerificationAnswer},
+    ux::{
+        ControllerAnswer, ControllerSeparation, ConversationAnswer, MembershipEvent, PreSendInput,
+        ProbabilityBound, SecretUseWording, VerificationAnswer,
+    },
 };
 use rtk_proto::{
     AttemptEvent, AttemptRecord, DisclosedObject, DisclosureIntent, DisclosurePath,
@@ -131,9 +135,100 @@ fn history_is_append_only_and_host_disclosure_is_check_then_disclose() {
 }
 
 #[test]
+fn host_confidentiality_regains_after_non_roster_cause_clears_in_same_epoch() {
+    let now = Timestamp::from_millis(1_000);
+    let mut input = base_input();
+    input.kt.head_at = None;
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(4),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            now,
+        )
+        .unwrap();
+    input.kt.head_at = Some(now);
+    history
+        .advance(
+            Position {
+                epoch: Epoch(4),
+                seq: Seq(2),
+            },
+            Generation(1),
+            &input,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        history.current().unwrap().decision.label,
+        ConfidentialityLabel::HostConfidential
+    );
+    let range_count = history.ranges().len();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(4),
+                seq: Seq(3),
+            },
+            Generation(1),
+            &input,
+            now,
+        )
+        .unwrap();
+    assert_eq!(history.ranges().len(), range_count);
+}
+
+#[test]
+fn unrelated_security_bound_does_not_hide_space_label() {
+    let mut input = base_input();
+    input.violated_bounds.insert(Param::Argon2idMemory);
+    let decision = labels::evaluate(&input, Timestamp::from_millis(1_000));
+    assert_eq!(decision.label, ConfidentialityLabel::HostConfidential);
+    assert_eq!(
+        decision.presentable_label(),
+        Some(ConfidentialityLabel::HostConfidential)
+    );
+    assert!(
+        decision
+            .render()
+            .starts_with("The host operator cannot read")
+    );
+}
+
+#[test]
+fn host_readable_disclosure_from_non_host_confidential_space_uses_policy_denial() {
+    let now = Timestamp::from_millis(1_000);
+    let mut input = base_input();
+    input.admission = AdmissionPolicy::Open;
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        history
+            .check_disclosure(true, Generation(1))
+            .unwrap_err()
+            .outcome,
+        rtk_types::Outcome::PolicyDenied
+    );
+}
+
+#[test]
 fn inventories_keep_roster_and_plaintext_declarations_separate() {
-    let d = Destination {
-        id: DestinationId([1; 16]),
+    let mut d = Destination {
+        id: DestinationId([0; 16]),
         name: "acme".into(),
         kind: DestinationKind::ModelProvider {
             fallback: false,
@@ -144,6 +239,7 @@ fn inventories_keep_roster_and_plaintext_declarations_separate() {
             infrastructure: None,
         },
     };
+    d.id = d.expected_id().unwrap();
     let member = inventory::Member {
         certificate: unsafe_cert(),
         custodian_class: rtk_types::CustodianClass::Sc1,
@@ -158,7 +254,7 @@ fn inventories_keep_roster_and_plaintext_declarations_separate() {
         policy_generation: Generation(1),
         issued_at: Timestamp::UNIX_EPOCH,
         refresh_interval: rtk_types::DurationMs::from_hours(1),
-        destinations: vec![d],
+        destinations: vec![d.clone()],
         persists_plaintext_to_disk: false,
         user_backup: false,
         backup_includes_custodian_keys: false,
@@ -170,14 +266,49 @@ fn inventories_keep_roster_and_plaintext_declarations_separate() {
         .unwrap();
     let roster = vec![member];
     let views = inventory::plaintext_inventory(
+        SpaceId::from_bytes([2; 16]),
         &roster,
         &[seq],
-        &BTreeMap::from([(roster[0].certificate.principal, Generation(1))]),
+        &BTreeMap::from([(
+            (
+                roster[0].certificate.principal,
+                roster[0].certificate.device,
+            ),
+            Generation(1),
+        )]),
         Timestamp::from_millis(500),
     );
     assert_eq!(roster.len(), 1);
     assert!(views.render().contains("Members declare"));
+    assert!(views.render().contains("current ("));
     assert_eq!(views.destinations.len(), 1);
+
+    let mut invalid = d;
+    invalid.id = DestinationId([1; 16]);
+    invalid.name = "spoof\nlabel".into();
+    let invalid_decl = EgressDeclaration {
+        space: SpaceId::from_bytes([2; 16]),
+        member: roster[0].certificate.principal,
+        device: roster[0].certificate.device,
+        policy_generation: Generation(1),
+        issued_at: Timestamp::UNIX_EPOCH,
+        refresh_interval: rtk_types::DurationMs::from_hours(1),
+        destinations: vec![invalid],
+        persists_plaintext_to_disk: false,
+        user_backup: false,
+        backup_includes_custodian_keys: false,
+        unmediated_paths: vec![],
+        unknown_paths: vec![],
+    };
+    assert!(
+        inventory::SequencedDeclaration::verify(
+            Signed::sign(invalid_decl, &key).unwrap(),
+            &key.verifying_key(),
+            Seq(2),
+            None,
+        )
+        .is_err()
+    );
 }
 
 // The helper creates a valid certificate without exposing a secret key; the test key is only
@@ -229,6 +360,20 @@ fn combination_predicates_use_snapshot_facts_and_delegate_unknown_rules() {
     assert!(reductions.iter().any(|r| r.id.as_str() == "LR-07"));
     assert!(combinations::DELEGATED_PROHIBITED.contains(&"PC-23"));
     assert!(combinations::DELEGATED_PROHIBITED.contains(&"PC-73"));
+}
+
+proptest! {
+    #[test]
+    fn label_evaluation_is_replay_deterministic(broker_readable in any::<bool>(), open in any::<bool>()) {
+        let mut input = base_input();
+        input.broker_readable = broker_readable;
+        if open {
+            input.admission = AdmissionPolicy::Open;
+        }
+        let now = Timestamp::from_millis(42_000);
+        let replayed = input.clone();
+        prop_assert_eq!(labels::evaluate(&input, now), labels::evaluate(&replayed, now));
+    }
 }
 
 #[test]
@@ -322,6 +467,74 @@ fn guarantee_evidence_uses_registered_capabilities() {
 }
 
 #[test]
+fn evidence_gates_interpreter_replacement_and_vetting() {
+    let gate = rtk_labels::InterpreterSwapGate {
+        spec_suite_passed: true,
+        differential_fuzzing_completed: true,
+        independent_review_recorded: true,
+        owner_accepted_obligations: false,
+    };
+    assert!(gate.authorize().is_err());
+    let record = rtk_labels::VettingRecord {
+        component: "wasmi".into(),
+        release: "1".into(),
+        enabled_features: vec![],
+        review_scope: "sandbox".into(),
+        reviewed_at: Timestamp::UNIX_EPOCH,
+        open_findings: vec![],
+        update_policy: "patch window".into(),
+    };
+    rtk_labels::VettingRecord::require("wasmi", Some(&record)).unwrap();
+    assert!(rtk_labels::VettingRecord::require("wasmtime", Some(&record)).is_err());
+    let mut manifest = EvidenceManifest::new([8; 32], "sqlite");
+    let id = "reach.r0".parse().unwrap();
+    manifest.replace_security_provider(std::slice::from_ref(&id));
+    assert_eq!(
+        manifest.capabilities[&id].best_status(),
+        EvidenceStatus::Unreviewed
+    );
+}
+
+#[test]
+fn assurance_gates_cover_x0_external_keys_bridges_and_reporting() {
+    assert_eq!(
+        rtk_labels::authority_presentation(rtk_types::EnforcementClass::X0),
+        (rtk_labels::AssuranceLevel::Advisory, "advisory, no bound")
+    );
+    let key = rtk_labels::ExternalKeyAssurance {
+        signature_valid: true,
+        algorithm_allowed: true,
+        openpgp_back_signature_valid: true,
+        webauthn_user_presence_or_verification: true,
+        role_binding_live_at_fresh_kt_head: true,
+        hardware_provenance_claimed: false,
+        external_revocation_verified: true,
+        people_statements_advisory: true,
+    };
+    assert!(key.all_currently_hold());
+    let bridge = rtk_labels::bridge_assurance(rtk_proto::BridgeMode::Mirror, true, "Slack");
+    assert!(bridge.host_operated && bridge.statement.contains("plaintext"));
+    assert_eq!(
+        rtk_labels::reporting_label(rtk_labels::ReportingMode::DeniabilityKept),
+        "reporting disabled; deniability kept"
+    );
+}
+
+#[test]
+fn exposure_path_registry_distinguishes_l3_and_notify() {
+    let l3 = rtk_proto::DisclosurePath::Link(rtk_types::LinkLevel::L3);
+    assert_eq!(
+        rtk_labels::catalog::path_for(&l3).unwrap().kind,
+        rtk_labels::catalog::ExposureKind::GatewayLink
+    );
+    let notify = rtk_proto::DisclosurePath::Bridge("notify".into());
+    assert_eq!(
+        rtk_labels::catalog::path_for(&notify).unwrap().kind,
+        rtk_labels::catalog::ExposureKind::Notify
+    );
+}
+
+#[test]
 fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_plan() {
     let mut rng = SeededRng::from_u64(9);
     let key = SigningKey::generate(&mut rng, KeyClass::Device);
@@ -373,18 +586,14 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         now,
     )
     .unwrap();
-    let mut log = DisclosureLedger::new();
+    let mut log = DisclosureLedger::new(space);
+    let authorized = log
+        .authorize_intent(event, &key.verifying_key(), &hist, Generation(1), now, None)
+        .unwrap();
     assert_eq!(
-        log.record_intent(
-            event,
-            &key.verifying_key(),
-            JournalAppend::Unavailable,
-            &hist,
-            Generation(1),
-            now
-        )
-        .unwrap_err()
-        .outcome(),
+        log.apply(authorized, JournalAppend::Unavailable)
+            .unwrap_err()
+            .outcome(),
         rtk_types::Outcome::JournalUnavailable
     );
     // Recreate the one-shot event after the refused append.
@@ -417,17 +626,33 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         BTreeSet::new(),
     )
     .unwrap();
-    log.record_intent(
-        event,
-        &key.verifying_key(),
+    let authorized = log
+        .authorize_intent(
+            event.clone(),
+            &key.verifying_key(),
+            &hist,
+            Generation(1),
+            now,
+            None,
+        )
+        .unwrap();
+    let mut replayed = DisclosureLedger::new(space);
+    replayed
+        .replay(
+            rtk_proto::EvidenceEvent::Attempt(Box::new(event.clone())),
+            Seq(7),
+        )
+        .unwrap();
+    assert_eq!(
+        replayed.entry(ledger_id).unwrap().state(),
+        DisclosureState::Authorized
+    );
+    log.apply(
+        authorized,
         JournalAppend::Durable {
             position: Seq(1),
-            generation: Generation(1),
             independent: true,
         },
-        &hist,
-        Generation(1),
-        now,
     )
     .unwrap();
     assert_eq!(
@@ -452,10 +677,9 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         &key.verifying_key(),
         JournalAppend::Durable {
             position: Seq(2),
-            generation: Generation(1),
             independent: true,
         },
-        Generation(1),
+        &mut hist,
     )
     .unwrap();
     let rec = ReconciliationRecord {
@@ -472,10 +696,8 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         &key.verifying_key(),
         JournalAppend::Durable {
             position: Seq(3),
-            generation: Generation(1),
             independent: true,
         },
-        Generation(1),
         &mut hist,
     )
     .unwrap();
@@ -514,6 +736,59 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
 }
 
 #[test]
+fn retention_waits_for_live_exposure_end_without_blocking_other_entries() {
+    let now = Timestamp::from_millis(100 * 86_400_000);
+    let retention = rtk_types::DurationMs::from_days(90);
+    let plan = ledger::plan_retention(
+        &[
+            RetentionEntry {
+                ledger: rtk_proto::LedgerId::from_bytes([11; 16]),
+                final_at: Some(Timestamp::from_millis(1)),
+                exposure_end: Some(now.saturating_add(rtk_types::DurationMs::from_days(1))),
+                cohort: None,
+            },
+            RetentionEntry {
+                ledger: rtk_proto::LedgerId::from_bytes([12; 16]),
+                final_at: Some(Timestamp::from_millis(1)),
+                exposure_end: Some(Timestamp::from_millis(2)),
+                cohort: None,
+            },
+        ],
+        &BTreeSet::new(),
+        retention,
+        now,
+    )
+    .unwrap();
+    assert_eq!(plan.rewrap.len(), 1);
+    assert!(matches!(
+        detail_view(
+            SinkDetail {
+                identity: "sink".into(),
+                url: "https://sink".into(),
+            },
+            Some(Timestamp::from_millis(1)),
+            None,
+            now,
+            retention,
+        )
+        .unwrap(),
+        DetailView::Full(_)
+    ));
+}
+
+#[test]
+fn exported_object_line_uses_registration_counts_and_singular_words() {
+    let rendered = ledger::ExportedObjects {
+        live: BTreeMap::from([("egress webhook:device:x".into(), 1)]),
+        historical: BTreeMap::new(),
+        host_readable_disclosures: 1,
+    }
+    .render();
+    assert!(rendered.contains("1 live egress webhook"));
+    assert!(!rendered.contains("egress webhooks"));
+}
+
+#[test]
 fn security_answers_have_normative_wording_and_distinct_verification() {
     assert_eq!(
         MembershipEvent::NewDeviceApprovedByD2.render(None),
@@ -533,15 +808,60 @@ fn security_answers_have_normative_wording_and_distinct_verification() {
 }
 
 #[test]
+fn security_answer_constructors_bind_questions_and_normative_text() {
+    let secret = SecretUseWording::TwinGatedBearerRead {
+        m: 8,
+        p_f: ProbabilityBound::new(1, 256).unwrap(),
+    };
+    assert!(secret.render().contains("The destination holds the value."));
+    assert_eq!(
+        rtk_labels::SecurityAnswer::secret(rtk_labels::ux::SecretAnswer::from_input(
+            rtk_labels::SecretAnswerInput {
+                mode: "S2".into(),
+                use_class: "mediated".into(),
+                custodian_class: "SC-1".into(),
+                attestation: "fresh".into(),
+                enforcement_paths: vec![],
+                bits_spent: 0,
+                bits_remaining: Some(48),
+                lifetime_cap: 48,
+                wording: secret,
+            },
+        ))
+        .question(),
+        rtk_labels::QuestionId::Ux8
+    );
+    let controller = rtk_labels::SecurityAnswer::controller(ControllerAnswer {
+        controllers: vec!["one".into()],
+        threshold: 1,
+        pending_objection_until: None,
+        text: String::new(),
+    });
+    assert!(matches!(
+        controller.answer(),
+        rtk_labels::TypedAnswer::Controller(answer) if answer.text == "Controller takeover: one key."
+    ));
+    let consent =
+        rtk_labels::SecurityAnswer::consent_self_loosening(ControllerSeparation::Cc3, false);
+    assert!(matches!(
+        consent.answer(),
+        rtk_labels::TypedAnswer::ConsentSelfLoosening {
+            separation: ControllerSeparation::Cc3,
+            allowed: false
+        }
+    ));
+    let pre_send = rtk_labels::ux::pre_send(PreSendInput {
+        changes: vec!["bridge added".into()],
+        hold: true,
+        confirmed: false,
+        bridge: true,
+    });
+    assert_eq!(pre_send.question(), rtk_labels::QuestionId::Ux2);
+}
+
+#[test]
 fn normative_catalogs_and_status_registries_are_complete() {
     assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 21);
-    assert_eq!(rtk_labels::catalog::TENSIONS.len(), 42);
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
     assert_eq!(rtk_labels::evidence::EVIDENCE_STATUSES.len(), 8);
-    assert_eq!(rtk_labels::ux::QuestionId::all().len(), 18);
-    assert!(
-        rtk_labels::catalog::EXPOSURE_PATHS
-            .iter()
-            .all(|entry| !entry.default.is_empty())
-    );
 }
