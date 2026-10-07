@@ -93,19 +93,21 @@ pub struct CustodianKeyRotation {
     pub old: Signed<CustodianKeyCertificate>,
     /// New signed custodian certificate.
     pub new: Signed<CustodianKeyCertificate>,
-    /// Device certificate that certifies both records.
-    pub device_certificate: DeviceCertificate,
+    /// Signed device certificate that certifies both records.
+    pub device_certificate: Signed<DeviceCertificate>,
     /// Partitioned spent counters preserved across reseal.
     pub spent_counters: Vec<u64>,
 }
 
 impl CustodianKeyRotation {
     /// Validates the local rotation and returns preserved slice counters.
-    pub fn apply(&self) -> Result<Vec<u64>, IdentityError> {
-        let old =
-            crate::core::verify_custodian_key_certificate(&self.old, &self.device_certificate)?;
-        let new =
-            crate::core::verify_custodian_key_certificate(&self.new, &self.device_certificate)?;
+    pub fn apply(&self, device_set: &crate::core::DeviceSet) -> Result<Vec<u64>, IdentityError> {
+        let device_certificate = device_set.verify_current_device(
+            &self.device_certificate,
+            &self.device_certificate.statement.device_key,
+        )?;
+        let old = crate::core::verify_custodian_key_certificate(&self.old, &device_certificate)?;
+        let new = crate::core::verify_custodian_key_certificate(&self.new, &device_certificate)?;
         if old.device != new.device || old.custodian_key == new.custodian_key {
             return Err(IdentityError::PolicyDenied);
         }
@@ -279,7 +281,7 @@ pub fn revocation_effects(record: &RevocationRecord) -> Result<RevocationEffects
             invalidate_tokens: true,
             fence_claims: true,
             remove_from_spaces: true,
-            revoke_custodian: false,
+            revoke_custodian: true,
             end_links: true,
             remove_registrations: true,
             fence_secret_policies: true,

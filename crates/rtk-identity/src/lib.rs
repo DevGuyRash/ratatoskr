@@ -41,9 +41,9 @@ mod rotation;
 mod workspace;
 
 pub use admission::{
-    AdmissionAccepted, AdmissionRequest, AdmissionRight, CommitterAdmission, CurrentExpansion,
-    ExpansionPolicy, KtAdmissionEvidence, MembershipLock, PreSendDecision, SendSnapshot,
-    SpaceLabel, confirm_expansion, pre_send_check, validate_add_commit,
+    AdmissionAccepted, AdmissionRequest, AdmissionRight, CommitterAdmission, ExpansionPolicy,
+    KtAdmissionEvidence, MembershipLock, PreSendDecision, SendSnapshot, SpaceLabel,
+    confirm_expansion, pre_send_check, validate_add_commit,
 };
 pub use controller::{
     ControllerEvaluation, ControllerKeyInfo, ControllerSetHistory, DeviceControllerVeto,
@@ -65,8 +65,9 @@ pub use enrollment::{
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use handles::{
-    BindingState, ExternalRoleBinding, Handle, HandleForward, HandleNamespace, HandleResolution,
-    HandleStatus, IdentityAttestation, RenameEvent, RenameInitiator, normalize_handle,
+    AttestationSignature, BindingState, ExternalRoleBinding, Handle, HandleForward,
+    HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation, RenameEvent,
+    RenameInitiator, normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use org::{
@@ -78,7 +79,8 @@ pub use recovery::{
     KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore, RecoveryDecision,
     RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner, RecoverySignerId,
     RecoveryVeto, SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
-    member_visible_text_named, recovery_event, safe_rejoin_decision,
+    member_visible_text_named, recovery_device_replacement_event, recovery_event,
+    safe_rejoin_decision,
 };
 pub use rotation::{
     CustodianKeyRotation, DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind,

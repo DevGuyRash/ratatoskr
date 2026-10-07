@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use precis_profiles::UsernameCaseMapped;
 use precis_profiles::precis_core::profile::Profile;
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
-use rtk_proto::{BindingRole, KeyMaterial};
+use rtk_proto::{BindingRole, ControllerStatementBody, KeyMaterial, SignedControllerStatement};
 use rtk_types::{DurationMs, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use unicode_security::skeleton;
@@ -124,16 +124,16 @@ struct HandleRecord {
 
 /// A per-org, non-enumerable handle namespace.
 #[derive(Clone, Debug)]
-pub struct HandleNamespace {
+pub struct HandleNamespace<'a> {
     org: String,
     records: BTreeMap<String, HandleRecord>,
     skeletons: BTreeSet<String>,
-    org_root: OrgRoot,
+    org_root: &'a OrgRoot,
 }
 
-impl HandleNamespace {
+impl<'a> HandleNamespace<'a> {
     /// Creates a namespace after the caller has verified the org against its pinned root.
-    pub fn new(org: impl Into<String>, org_root: &OrgRoot) -> Result<Self, IdentityError> {
+    pub fn new(org: impl Into<String>, org_root: &'a OrgRoot) -> Result<Self, IdentityError> {
         let org = org.into();
         if org.is_empty() || org.contains('@') || org != org.to_ascii_lowercase() {
             return Err(IdentityError::Invalid("handle org"));
@@ -145,7 +145,7 @@ impl HandleNamespace {
             org,
             records: BTreeMap::new(),
             skeletons: BTreeSet::new(),
-            org_root: org_root.clone(),
+            org_root,
         })
     }
 
@@ -382,6 +382,17 @@ pub struct RenameEvent {
     pub initiator: RenameInitiator,
 }
 
+/// A domain-separated signature produced by one side of an external-key attestation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttestationSignature {
+    /// Native Ed25519 evidence.
+    Ed25519(Signature),
+    /// Armored SSH signature in the Ratatoskr controller namespace.
+    Sshsig(String),
+    /// OpenPGP detached signature and the exact signing fingerprint.
+    OpenPgp { signer: Vec<u8>, armored: String },
+}
+
 /// The two domain-separated signatures required for an identity attestation. Empty values cannot
 /// represent an attestation, so callers must provide the actual signed evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -391,9 +402,9 @@ pub struct IdentityAttestation {
     /// Exact external key.
     key: KeyMaterial,
     /// Controller direction signature.
-    controller_signature: Signature,
+    controller_signature: AttestationSignature,
     /// External-key direction signature.
-    external_signature: Signature,
+    external_signature: AttestationSignature,
     /// Statement validity interval.
     validity_start: Timestamp,
     /// Expiry.
@@ -453,6 +464,28 @@ impl IdentityAttestation {
             key,
             validity_start,
             expiry,
+            AttestationSignature::Ed25519(controller_signature),
+            AttestationSignature::Ed25519(external_signature),
+            external_key_expiry,
+        )
+    }
+
+    /// Constructs an attestation from externally produced signatures. The caller must later
+    /// verify it with the matching adopted key material and certificate.
+    pub fn from_signatures(
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: Timestamp,
+        expiry: Timestamp,
+        controller_signature: AttestationSignature,
+        external_signature: AttestationSignature,
+        external_key_expiry: Option<Timestamp>,
+    ) -> Result<Self, IdentityError> {
+        Self::new(
+            principal,
+            key,
+            validity_start,
+            expiry,
             controller_signature,
             external_signature,
             external_key_expiry,
@@ -465,8 +498,8 @@ impl IdentityAttestation {
         key: KeyMaterial,
         validity_start: Timestamp,
         expiry: Timestamp,
-        controller_signature: Signature,
-        external_signature: Signature,
+        controller_signature: AttestationSignature,
+        external_signature: AttestationSignature,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<Self, IdentityError> {
         check_external_binding_lifetime(validity_start, expiry, external_key_expiry)?;
@@ -485,8 +518,7 @@ impl IdentityAttestation {
         now >= self.validity_start && now < self.expiry
     }
 
-    /// Verifies both domain-separated directions for native Ed25519 keys. SSH and OpenPGP
-    /// callers use the adopted `rtk-crypto` verifiers over the same canonical body.
+    /// Verifies both domain-separated directions for native Ed25519 keys.
     pub fn verify_ed25519(
         &self,
         controller_key: &VerifyingKey,
@@ -503,17 +535,145 @@ impl IdentityAttestation {
             direction: "external-to-controller",
             ..controller.clone()
         };
-        controller_key
-            .verify(
-                IDENTITY_ATTESTATION,
-                &controller,
-                &self.controller_signature,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)?;
-        external_key
-            .verify(IDENTITY_ATTESTATION, &external, &self.external_signature)
-            .map_err(|_| IdentityError::SignatureInvalid)
+        let controller_material = KeyMaterial::Ed25519(*controller_key);
+        verify_attestation_signature(
+            &self.controller_signature,
+            &controller_material,
+            &controller,
+            None,
+        )?;
+        verify_attestation_signature(
+            &self.external_signature,
+            &KeyMaterial::Ed25519(*external_key),
+            &external,
+            None,
+        )
     }
+
+    /// Verifies both directions with the adopted SSH/OpenPGP verifier for the external key.
+    pub fn verify_external(
+        &self,
+        controller_key: &KeyMaterial,
+        controller_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+        external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+    ) -> Result<(), IdentityError> {
+        let controller = IdentityAttestationBody {
+            principal: self.principal,
+            key: &self.key,
+            validity_start: self.validity_start,
+            expiry: self.expiry,
+            direction: "controller-to-external",
+        };
+        let external = IdentityAttestationBody {
+            direction: "external-to-controller",
+            ..controller.clone()
+        };
+        verify_attestation_signature(
+            &self.controller_signature,
+            controller_key,
+            &controller,
+            controller_openpgp,
+        )?;
+        verify_attestation_signature(
+            &self.external_signature,
+            &self.key,
+            &external,
+            external_openpgp,
+        )
+    }
+}
+
+fn verify_attestation_signature(
+    signature: &AttestationSignature,
+    key: &KeyMaterial,
+    body: &IdentityAttestationBody<'_>,
+    openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+) -> Result<(), IdentityError> {
+    match (signature, key) {
+        (AttestationSignature::Ed25519(signature), KeyMaterial::Ed25519(key)) => key
+            .verify(IDENTITY_ATTESTATION, body, signature)
+            .map_err(|_| IdentityError::SignatureInvalid),
+        (AttestationSignature::Sshsig(armored), KeyMaterial::Ssh(public)) => {
+            let public = rtk_crypto::SshPublicKey::from_openssh(public)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            rtk_crypto::verify_sshsig(
+                &public,
+                rtk_crypto::SSHSIG_CONTROLLER_NAMESPACE,
+                IDENTITY_ATTESTATION,
+                body,
+                armored,
+                false,
+            )
+            .map_err(|_| IdentityError::SignatureInvalid)
+        }
+        (
+            AttestationSignature::OpenPgp { signer, armored },
+            KeyMaterial::OpenPgp { fingerprint, .. },
+        ) => {
+            if signer != fingerprint {
+                return Err(IdentityError::PolicyDenied);
+            }
+            let Some((certificate, certificate_signer)) = openpgp else {
+                return Err(IdentityError::PolicyDenied);
+            };
+            if signer.as_slice() != certificate_signer {
+                return Err(IdentityError::PolicyDenied);
+            }
+            rtk_crypto::verify_openpgp_detached(
+                certificate,
+                signer,
+                IDENTITY_ATTESTATION,
+                body,
+                armored,
+            )
+            .map_err(|_| IdentityError::SignatureInvalid)
+        }
+        _ => Err(IdentityError::SignatureInvalid),
+    }
+}
+
+fn authorize_role_binding(
+    principal: PrincipalId,
+    role: BindingRole,
+    attestation: &IdentityAttestation,
+    controller_set: &rtk_proto::ControllerSet,
+    authorization: &SignedControllerStatement,
+    now: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+) -> Result<(), IdentityError> {
+    rtk_types::defaults::Param::KtMaxStaleness
+        .check(rtk_types::defaults::Value::Duration(kt_max_staleness))
+        .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
+    if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+        return Err(IdentityError::PolicyInputStale);
+    }
+    if authorization.statement.principal != principal {
+        return Err(IdentityError::PolicyDenied);
+    }
+    let ControllerStatementBody::RoleBinding(binding) = &authorization.statement.body else {
+        return Err(IdentityError::PolicyDenied);
+    };
+    if binding.role != role
+        || binding.key != attestation.key
+        || binding.validity_start != attestation.validity_start
+        || binding.expiry != attestation.expiry
+    {
+        return Err(IdentityError::PolicyDenied);
+    }
+    let mut count = 0usize;
+    for key in controller_set.keys() {
+        let KeyMaterial::Ed25519(key) = key else {
+            continue;
+        };
+        if authorization.verify_ed25519(key).unwrap_or(false) {
+            count += 1;
+        }
+    }
+    if count < usize::from(controller_set.change_threshold()) {
+        return Err(IdentityError::PolicyDenied);
+    }
+    Ok(())
 }
 
 /// External role-binding lifecycle state.
@@ -560,12 +720,105 @@ impl ExternalRoleBinding {
         principal: PrincipalId,
         role: BindingRole,
         attestation: IdentityAttestation,
-        controller_key: &VerifyingKey,
+        controller_set: &rtk_proto::ControllerSet,
+        authorization: &SignedControllerStatement,
         external_key: &VerifyingKey,
         status_high_water: Timestamp,
+        now: Timestamp,
+        kt_head_at: Timestamp,
+        kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<Self, IdentityError> {
-        attestation.verify_ed25519(controller_key, external_key)?;
+        if attestation.key != KeyMaterial::Ed25519(*external_key) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        authorize_role_binding(
+            principal,
+            role,
+            &attestation,
+            controller_set,
+            authorization,
+            now,
+            kt_head_at,
+            kt_max_staleness,
+        )?;
+        let mut attestation_verified = false;
+        for key in controller_set.keys() {
+            let KeyMaterial::Ed25519(controller_key) = key else {
+                continue;
+            };
+            if authorization
+                .verify_ed25519(controller_key)
+                .unwrap_or(false)
+                && attestation
+                    .verify_ed25519(controller_key, external_key)
+                    .is_ok()
+            {
+                attestation_verified = true;
+                break;
+            }
+        }
+        if !attestation_verified {
+            return Err(IdentityError::SignatureInvalid);
+        }
+        Self::new(
+            principal,
+            role,
+            attestation.key.clone(),
+            attestation.validity_start,
+            attestation.expiry,
+            status_high_water,
+            attestation,
+            external_key_expiry,
+        )
+    }
+
+    /// Creates a binding for an SSH or OpenPGP external key after adopted verification of both
+    /// attestation directions and controller-set authorization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_verified_external(
+        principal: PrincipalId,
+        role: BindingRole,
+        attestation: IdentityAttestation,
+        controller_set: &rtk_proto::ControllerSet,
+        authorization: &SignedControllerStatement,
+        controller_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+        external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+        status_high_water: Timestamp,
+        now: Timestamp,
+        kt_head_at: Timestamp,
+        kt_max_staleness: DurationMs,
+        external_key_expiry: Option<Timestamp>,
+    ) -> Result<Self, IdentityError> {
+        authorize_role_binding(
+            principal,
+            role,
+            &attestation,
+            controller_set,
+            authorization,
+            now,
+            kt_head_at,
+            kt_max_staleness,
+        )?;
+        let mut verified = false;
+        for key in controller_set.keys() {
+            let KeyMaterial::Ed25519(controller_key) = key else {
+                continue;
+            };
+            if authorization
+                .verify_ed25519(controller_key)
+                .unwrap_or(false)
+                && attestation
+                    .verify_external(key, controller_openpgp, external_openpgp)
+                    .is_ok()
+            {
+                verified = true;
+                break;
+            }
+        }
+        if !verified {
+            return Err(IdentityError::SignatureInvalid);
+        }
         Self::new(
             principal,
             role,
@@ -613,8 +866,21 @@ impl ExternalRoleBinding {
         now: Timestamp,
         polling_bound: DurationMs,
         sequenced_at: Timestamp,
-    ) -> BindingState {
-        match crate::rotation::classify_statement(
+        kt_head_at: Timestamp,
+        kt_max_staleness: DurationMs,
+    ) -> Result<BindingState, IdentityError> {
+        rtk_types::defaults::Param::ExternalKeyStatusPolling
+            .check(rtk_types::defaults::Value::Duration(polling_bound))
+            .map_err(|_| {
+                IdentityError::BoundViolated(rtk_types::Param::ExternalKeyStatusPolling)
+            })?;
+        rtk_types::defaults::Param::KtMaxStaleness
+            .check(rtk_types::defaults::Value::Duration(kt_max_staleness))
+            .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
+        if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+            return Err(IdentityError::PolicyInputStale);
+        }
+        let state = match crate::rotation::classify_statement(
             sequenced_at,
             self.expiry,
             self.revoked_at,
@@ -626,18 +892,20 @@ impl ExternalRoleBinding {
             crate::rotation::StatementStatus::Rejected => BindingState::Expired,
             crate::rotation::StatementStatus::Suspect => BindingState::Suspect,
             crate::rotation::StatementStatus::Valid
-                if now < self.validity_start || now >= self.expiry =>
+                if sequenced_at < self.validity_start
+                    || now < self.validity_start
+                    || now >= self.expiry =>
             {
                 BindingState::Expired
             }
             crate::rotation::StatementStatus::Valid
-                if polling_bound > DurationMs::from_days(7)
-                    || now.saturating_since(self.status_high_water) > polling_bound =>
+                if now.saturating_since(self.status_high_water) > polling_bound =>
             {
                 BindingState::ExternalStatusStale
             }
             crate::rotation::StatementStatus::Valid => BindingState::Live,
-        }
+        };
+        Ok(state)
     }
 
     /// Revokes the binding at a KT sequence and optionally marks a suspect range.
@@ -655,6 +923,12 @@ impl ExternalRoleBinding {
         validity_start: Timestamp,
         expiry: Timestamp,
         attestation: IdentityAttestation,
+        controller_set: &rtk_proto::ControllerSet,
+        authorization: &SignedControllerStatement,
+        external_key: &VerifyingKey,
+        now: Timestamp,
+        kt_head_at: Timestamp,
+        kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<(), IdentityError> {
         if validity_start >= self.expiry {
@@ -663,6 +937,35 @@ impl ExternalRoleBinding {
         check_external_binding_lifetime(validity_start, expiry, external_key_expiry)?;
         if attestation.principal != self.principal || attestation.key != self.key {
             return Err(IdentityError::PolicyDenied);
+        }
+        authorize_role_binding(
+            self.principal,
+            self.role,
+            &attestation,
+            controller_set,
+            authorization,
+            now,
+            kt_head_at,
+            kt_max_staleness,
+        )?;
+        let mut verified = false;
+        for key in controller_set.keys() {
+            let KeyMaterial::Ed25519(controller_key) = key else {
+                continue;
+            };
+            if authorization
+                .verify_ed25519(controller_key)
+                .unwrap_or(false)
+                && attestation
+                    .verify_ed25519(controller_key, external_key)
+                    .is_ok()
+            {
+                verified = true;
+                break;
+            }
+        }
+        if !verified {
+            return Err(IdentityError::SignatureInvalid);
         }
         self.validity_start = validity_start;
         self.expiry = expiry;

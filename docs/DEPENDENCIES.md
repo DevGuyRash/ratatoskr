@@ -128,7 +128,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `ed25519-dalek`
 
 - **Version · license:** 2.2.0 · `BSD-3-Clause`
-- **Why:** Ed25519 signatures with domain-separated statement classes (`rtk-crypto`), the same major version OpenMLS's provider uses.
+- **Why:** Ed25519 signatures with domain-separated statement classes (`rtk-crypto`), the same major version OpenMLS's provider uses. `rtk-identity` also uses the pinned implementation to sign locally derived recovery statements because `rtk-crypto` intentionally keeps seed reconstruction private.
 - **Alternatives considered:** `ring` (no batch verification, opaque key handling); `ed25519-zebra` (consensus-oriented validation rules).
 - **Attack surface:** privileged position — holds device and controller signing keys, verifies attacker-supplied signatures; unsafe/native — no `unsafe` sites in its own source; `curve25519-dalek` beneath uses SIMD backends; reachable code — verification of untrusted signatures (strict verification available); publishers — 36 crates beneath it; maintenance — active; ownership — dalek-cryptography organization.
 - **Features:** `default-features = false`; `rand_core`, `zeroize`. The default `fast` (precomputed tables) and `std` are unused.

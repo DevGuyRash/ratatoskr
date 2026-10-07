@@ -41,7 +41,7 @@ impl WorkspaceIdentity {
     /// Advances the counter monotonically and returns a new record.
     pub fn advance(&self, next: u64) -> Result<Self, IdentityError> {
         if next < self.state_counter {
-            return Err(IdentityError::BrokerRecordRegressed);
+            return Err(IdentityError::PolicyDenied);
         }
         let mut updated = self.clone();
         updated.state_counter = next;

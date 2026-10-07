@@ -33,6 +33,7 @@ pub struct OrgRoot {
     key: VerifyingKey,
     generation: u64,
     compromised: bool,
+    compromised_since: Option<Timestamp>,
     signer_threshold: u8,
     identity_authorities: BTreeMap<[u8; 32], IdentityAuthorityKeyCertificate>,
 }
@@ -45,6 +46,7 @@ impl OrgRoot {
             key,
             generation: 0,
             compromised: false,
+            compromised_since: None,
             signer_threshold: 1,
             identity_authorities: BTreeMap::new(),
         }
@@ -70,11 +72,17 @@ impl OrgRoot {
         self.compromised
     }
 
+    /// Sequencing time from the signed root-compromise statement, when one was recorded.
+    pub fn compromised_since(&self) -> Option<Timestamp> {
+        self.compromised_since
+    }
+
     /// Re-pins a witnessed replacement root out of band.
     pub fn repin(&mut self, replacement: VerifyingKey) {
         self.key = replacement;
         self.generation = self.generation.saturating_add(1);
         self.compromised = false;
+        self.compromised_since = None;
         self.identity_authorities.clear();
     }
 
@@ -112,6 +120,7 @@ impl OrgRoot {
             .verify(&self.key)
             .map_err(|_| IdentityError::SignatureInvalid)?;
         self.compromised = true;
+        self.compromised_since = Some(statement.statement.compromised_since);
         Ok(())
     }
 
@@ -133,6 +142,7 @@ impl OrgRoot {
         self.key = statement.new_root;
         self.generation = self.generation.saturating_add(1);
         self.compromised = false;
+        self.compromised_since = None;
         self.identity_authorities.clear();
         Ok(())
     }
@@ -343,7 +353,10 @@ impl IdentityAuthorityKeyCertificate {
 
     /// Verifies root certification and validity at `now`.
     pub fn verify(&self, root: &OrgRoot, now: Timestamp) -> Result<(), IdentityError> {
-        if self.org != root.org || now < self.issued_at || now >= self.expiry || root.compromised {
+        if self.org != root.org || now < self.issued_at || now >= self.expiry {
+            return Err(IdentityError::NotAdmitted);
+        }
+        if root.compromised {
             return Err(IdentityError::PolicyInputStale);
         }
         let body = AuthorityKeyBody {
