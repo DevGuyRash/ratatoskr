@@ -8,7 +8,46 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+acme = ["dep:instant-acme", "dep:serde_json"]
+ohttp = ["dep:ohttp", "dep:bhttp", "dep:serde", "dep:serde_json", "dep:rand_core"]
+
 [dependencies]
+rtk-types.workspace = true
+rtk-env.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+futures.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio-tungstenite.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+url.workspace = true
+idna.workspace = true
+hickory-resolver.workspace = true
+instant-acme = { workspace = true, optional = true }
+ohttp = { workspace = true, optional = true }
+bhttp = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["x509-parser"] }
+data-encoding.workspace = true
+proptest.workspace = true
+rand_chacha.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
