@@ -53,6 +53,22 @@ impl DeviceSigner {
 }
 impl Signer for DeviceSigner {
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        use openmls::prelude::tls_codec::{Deserialize as _, VLBytes};
+        let mut input = payload;
+        let label = VLBytes::tls_deserialize(&mut input).map_err(|_| SignerError::SigningError)?;
+        if !matches!(
+            label.as_slice(),
+            b"MLS 1.0 LeafNodeTBS"
+                | b"MLS 1.0 KeyPackageTBS"
+                | b"MLS 1.0 FramedContentTBS"
+                | b"MLS 1.0 GroupInfoTBS"
+        ) {
+            return Err(SignerError::SigningError);
+        }
+        VLBytes::tls_deserialize(&mut input).map_err(|_| SignerError::SigningError)?;
+        if !input.is_empty() {
+            return Err(SignerError::SigningError);
+        }
         Ok(self.0.sign(payload).to_bytes().to_vec())
     }
     fn signature_scheme(&self) -> SignatureScheme {
