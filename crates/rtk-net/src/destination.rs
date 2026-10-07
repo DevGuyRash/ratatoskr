@@ -6,7 +6,7 @@ use std::{
 };
 
 /// Encrypted outbound protocols supported by this crate. Mail uses implicit TLS.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Protocol {
     Https,
     Wss,
@@ -237,7 +237,7 @@ pub struct InternalDestination {
 
 #[derive(Clone, Debug)]
 pub struct NetworkPolicy {
-    pub allowed_ports: BTreeSet<u16>,
+    pub allowed_ports: BTreeSet<(Protocol, u16)>,
     pub internal_destinations: Vec<InternalDestination>,
     /// Empty means all otherwise-valid origins. Deny always wins.
     pub allowed_origins: BTreeSet<Origin>,
@@ -246,7 +246,7 @@ pub struct NetworkPolicy {
 impl Default for NetworkPolicy {
     fn default() -> Self {
         Self {
-            allowed_ports: [443].into(),
+            allowed_ports: [(Protocol::Https, 443), (Protocol::Wss, 443)].into(),
             internal_destinations: Vec::new(),
             allowed_origins: BTreeSet::new(),
             denied_origins: BTreeSet::new(),
@@ -255,7 +255,10 @@ impl Default for NetworkPolicy {
 }
 impl NetworkPolicy {
     pub fn check_origin(&self, destination: &Destination) -> Result<()> {
-        if !self.allowed_ports.contains(&destination.port) {
+        if !self
+            .allowed_ports
+            .contains(&(destination.protocol, destination.port))
+        {
             return Err(Error::new(ErrorKind::PortDenied));
         }
         if self.denied_origins.contains(&destination.origin)
@@ -266,8 +269,8 @@ impl NetworkPolicy {
         }
         Ok(())
     }
-    /// Every answer must pass, before selecting a single address. No retry or fallback
-    /// to a new address happens behind the caller's effect machine.
+    /// Every answer must pass before any connection. Connect failures may advance
+    /// through this validated set within the same pre-send connection budget.
     pub fn validate(
         &self,
         destination: Destination,
@@ -290,11 +293,14 @@ impl NetworkPolicy {
                 used_exception = true;
             }
         }
-        let address = SocketAddr::new(addresses[0], destination.port);
+        let addresses = addresses
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, destination.port))
+            .collect();
         let internal_exception = used_exception.then(|| destination.origin.clone());
         Ok(ValidatedDestination {
             destination,
-            address,
+            addresses,
             internal_exception,
         })
     }
@@ -305,15 +311,15 @@ impl NetworkPolicy {
 #[derive(Debug)]
 pub struct ValidatedDestination {
     pub(crate) destination: Destination,
-    pub(crate) address: SocketAddr,
+    pub(crate) addresses: Vec<SocketAddr>,
     pub(crate) internal_exception: Option<Origin>,
 }
 impl ValidatedDestination {
     pub fn destination(&self) -> &Destination {
         &self.destination
     }
-    pub fn address(&self) -> SocketAddr {
-        self.address
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
     }
     pub fn internal_exception(&self) -> Option<&Origin> {
         self.internal_exception.as_ref()

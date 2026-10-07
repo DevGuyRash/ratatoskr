@@ -115,7 +115,9 @@ pub fn policy(origins: &[Origin]) -> NetworkPolicy {
     let mut policy = NetworkPolicy::default();
     for origin in origins {
         let destination = Destination::parse(origin.as_str()).unwrap();
-        policy.allowed_ports.insert(destination.port());
+        policy
+            .allowed_ports
+            .insert((destination.protocol(), destination.port()));
         policy.internal_destinations.push(InternalDestination {
             origin: origin.clone(),
             addresses: ["127.0.0.1".parse().unwrap()].into(),

@@ -392,8 +392,12 @@ async fn every_emitter_denies_mixed_dns_answers_before_connecting() {
     let ca = Ca::new();
     for scheme in ["https", "wss", "smtps", "imaps"] {
         let target = Destination::parse(&format!("{scheme}://sink.test:443/")).unwrap();
+        let mut operator_policy = NetworkPolicy::default();
+        operator_policy
+            .allowed_ports
+            .insert((target.protocol(), target.port()));
         let net = Network::new(
-            NetworkPolicy::default(),
+            operator_policy,
             FakeDns::new(vec![vec![
                 "8.8.8.8".parse().unwrap(),
                 "::1".parse().unwrap(),
@@ -662,4 +666,34 @@ async fn mail_stream_caps_allow_exact_eof_and_poison_overflow() {
         }
         joined(server).await;
     }
+}
+
+#[tokio::test]
+async fn validated_address_fallback_happens_before_any_application_write() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/");
+    let dns = FakeDns::new(vec![vec![
+        "127.0.0.2".parse().unwrap(),
+        "127.0.0.1".parse().unwrap(),
+    ]]);
+    let mut policy = policy(&[target.origin().clone()]);
+    policy.internal_destinations[0]
+        .addresses
+        .insert("127.0.0.2".parse().unwrap());
+    let net = Network::new(policy, dns.clone(), ca.client(None));
+    let acceptor = TlsAcceptor::from(ca.server());
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        read_http(&mut stream).await;
+        write_http(&mut stream, 200, &[], b"second address").await;
+    });
+    let response = net
+        .send(request(target), Limits::default(), SendProgress::default())
+        .await
+        .unwrap();
+    assert_eq!(&*response.body, b"second address");
+    assert_eq!(dns.calls.load(Ordering::SeqCst), 1);
+    joined(server).await;
 }

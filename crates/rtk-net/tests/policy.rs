@@ -116,7 +116,7 @@ fn exceptions_name_the_origin_and_every_internal_ip_and_deny_wins() {
             .kind,
         ErrorKind::PortDenied
     );
-    policy.allowed_ports.insert(8443);
+    policy.allowed_ports.insert((Protocol::Https, 8443));
     policy.internal_destinations.push(InternalDestination {
         origin: target.origin().clone(),
         addresses: ["127.0.0.1".parse().unwrap()].into(),
@@ -195,4 +195,19 @@ fn sink_limit_also_applies_after_unicode_path_encoding() {
             .to_string(),
         "bound-violated:sink-url-max-length"
     );
+}
+
+#[test]
+fn mail_port_grants_do_not_authorize_https_or_websocket_sinks() {
+    let mut policy = NetworkPolicy::default();
+    policy.allowed_ports.insert((Protocol::Smtps, 465));
+    for scheme in ["https", "wss"] {
+        let target = Destination::parse(&format!("{scheme}://sink.test:465/")).unwrap();
+        assert_eq!(
+            policy.check_origin(&target).unwrap_err().kind,
+            ErrorKind::PortDenied
+        );
+    }
+    let mail = Destination::parse("smtps://sink.test").unwrap();
+    assert!(policy.check_origin(&mail).is_ok());
 }

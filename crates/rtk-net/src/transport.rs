@@ -156,16 +156,20 @@ impl Network {
         let name = rustls::pki_types::ServerName::try_from(validated.destination.host().to_owned())
             .map_err(|_| Error::new(ErrorKind::InvalidDestination))?;
         let connector = TlsConnector::from(self.tls.config.clone());
-        let stream = timeout_at(connect_deadline, async {
-            let tcp = TcpStream::connect(validated.address)
-                .await
-                .map_err(|_| Error::new(ErrorKind::Connect))?;
-            tcp.set_nodelay(true)
-                .map_err(|_| Error::new(ErrorKind::Connect))?;
-            connector
-                .connect(name, tcp)
-                .await
-                .map_err(|_| Error::new(ErrorKind::Tls))
+        let (stream, peer) = timeout_at(connect_deadline, async {
+            for address in &validated.addresses {
+                let Ok(tcp) = TcpStream::connect(address).await else {
+                    continue;
+                };
+                tcp.set_nodelay(true)
+                    .map_err(|_| Error::new(ErrorKind::Connect))?;
+                let stream = connector
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|_| Error::new(ErrorKind::Tls))?;
+                return Ok((stream, *address));
+            }
+            Err(Error::new(ErrorKind::Connect))
         })
         .await
         .map_err(|_| Error::new(ErrorKind::Deadline))??;
@@ -173,7 +177,7 @@ impl Network {
             stream,
             progress,
             deadline: Box::pin(tokio::time::sleep_until(deadline)),
-            peer: validated.address,
+            peer,
             internal_exception: validated.internal_exception,
             read_remaining: None,
             write_remaining: None,
