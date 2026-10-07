@@ -1,6 +1,7 @@
 mod common;
 use common::*;
 use rtk_delivery::*;
+use rtk_crypto::SeededRng;
 use rtk_proto::Signed;
 use rtk_types::*;
 use std::collections::BTreeSet;
@@ -145,6 +146,30 @@ fn expiry_does_not_dead_letter_an_in_flight_call() {
     m.start(&ek, &checks(), t(1)).unwrap();
     assert!(!m.expire(t(1).saturating_add(defaults::RETRY_HORIZON)));
     assert_eq!(m.state(), OutboundState::Journaled);
+}
+
+#[test]
+fn outbound_retry_exposes_failures_and_next_attempt() {
+    let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtLeastOnce);
+    m.start(&ek, &checks(), t(1)).unwrap();
+    let outcome = m.response(None, None, t(2)).unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(outcome, &key).unwrap(),
+            &binding(&key, d(1)),
+            &checks(),
+            t(2),
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    assert_eq!(m.failures(), 1);
+    let mut rng = SeededRng::from_u64(7);
+    let decision = m
+        .schedule_retry(RetryPolicy::webhook(10, 10).unwrap(), t(2), &mut rng)
+        .unwrap();
+    assert!(matches!(decision, RetryDecision::RetryAt(_)));
+    assert!(m.next_attempt_at().is_some());
 }
 #[test]
 fn e2_and_duplicate_tolerant_variants_keep_event_id() {

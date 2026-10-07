@@ -5,7 +5,8 @@ use crate::effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectMachine, ExternalResult,
     JournalResult, ReconcilerDecision, SignerBinding,
 };
-use rtk_crypto::EffectKey;
+use crate::retry::{RetryDecision, RetryPolicy, retry_after};
+use rtk_crypto::{EffectKey, Rng};
 use rtk_proto::{ArgsCommitment, AttemptEvent, DedupKey, EvidenceEvent, OutcomeRecord, Signed};
 use rtk_types::{
     E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq, Timestamp,
@@ -181,6 +182,8 @@ pub struct OutboundMachine {
     queued_at: Timestamp,
     dead_lettered_at: Option<Timestamp>,
     attempt_started: Option<Timestamp>,
+    failures: u32,
+    next_at: Option<Timestamp>,
     payload_commitment: Option<ArgsCommitment>,
     unknown_before_dlq: bool,
 }
@@ -200,6 +203,8 @@ impl OutboundMachine {
             queued_at: now,
             dead_lettered_at: None,
             attempt_started: None,
+            failures: 0,
+            next_at: None,
             payload_commitment: None,
             unknown_before_dlq: false,
         })
@@ -209,6 +214,12 @@ impl OutboundMachine {
     }
     pub const fn event_id(&self) -> EffectId {
         self.event_id
+    }
+    pub const fn failures(&self) -> u32 {
+        self.failures
+    }
+    pub const fn next_attempt_at(&self) -> Option<Timestamp> {
+        self.next_at
     }
     /// Coarse disclosure status for the label/ledger driver. This never contains outcome details.
     pub fn disclosure_state(&self) -> Option<rtk_proto::DisclosureState> {
@@ -286,11 +297,46 @@ impl OutboundMachine {
             AttemptState::Journaled => OutboundState::Journaled,
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::FailedDefinite => OutboundState::Rejected,
-            AttemptState::RetryReady => OutboundState::Queued,
+            AttemptState::RetryReady => {
+                self.failures = self.failures.saturating_add(1);
+                self.next_at = None;
+                OutboundState::Queued
+            }
             AttemptState::Abandoned => OutboundState::Abandoned,
             _ => OutboundState::OutcomeUnknown,
         };
         Ok(self.state)
+    }
+
+    /// Apply the bounded retry policy to the next queued failure and expose its due time to the
+    /// driver. At-most-once ambiguous calls stay outcome-unknown and cannot enter this path.
+    pub fn schedule_retry(
+        &mut self,
+        policy: RetryPolicy,
+        now: Timestamp,
+        rng: &mut dyn Rng,
+    ) -> Result<RetryDecision> {
+        if self.state != OutboundState::Queued || self.failures == 0 {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if self.effect.classification().class() == rtk_types::EffectClass::E3
+            && self.effect.classification().stance() == E3Stance::AtMostOnce
+            && self.effect.state() == AttemptState::OutcomeUnknown
+        {
+            return Err(Outcome::OutcomeUnknown { reason: None }.into());
+        }
+        let decision = retry_after(policy, self.failures, now, self.queued_at, rng)?;
+        match decision {
+            RetryDecision::RetryAt(at) => {
+                self.next_at = Some(at);
+            }
+            RetryDecision::Quarantine | RetryDecision::DeadLetter => {
+                self.unknown_before_dlq = false;
+                self.state = OutboundState::DeadLettered;
+                self.dead_lettered_at = Some(now);
+            }
+        }
+        Ok(decision)
     }
     /// G6: called immediately before connecting/writing. The driver re-checks consent, authority,
     /// burn and budget; an attempt deadline is absolute from here.
@@ -397,7 +443,11 @@ impl OutboundMachine {
         self.state = match self.effect.state() {
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::FailedDefinite => OutboundState::Rejected,
-            AttemptState::RetryReady => OutboundState::Queued,
+            AttemptState::RetryReady => {
+                self.failures = self.failures.saturating_add(1);
+                self.next_at = None;
+                OutboundState::Queued
+            }
             _ => OutboundState::OutcomeUnknown,
         };
         Ok(action)
@@ -425,7 +475,11 @@ impl OutboundMachine {
         let s = self.effect.lookup_result(found, complete)?;
         self.state = match s {
             AttemptState::Done => OutboundState::Acknowledged,
-            AttemptState::RetryReady => OutboundState::Queued,
+            AttemptState::RetryReady => {
+                self.failures = self.failures.saturating_add(1);
+                self.next_at = None;
+                OutboundState::Queued
+            }
             _ => OutboundState::OutcomeUnknown,
         };
         Ok(self.state)

@@ -408,6 +408,18 @@ proptest::proptest! {
   for (i,amount) in amounts.into_iter().enumerate(){let c=defensible_maximum(CostInput{max_input:Some(0),max_output:Some(0),provider_output_cap:true,tool_cost:Some(amount)},Some(PriceTable{version:Generation(1),input_price:0,output_price:0}),BudgetMode::Strict).unwrap().unwrap();let child=if i%2==0{&mut left}else{&mut right};let _=child.reserve(a(i as u8),effect(i as u8),c,Ok(()),t(i as u64));}
   let (lr,ls,_)=left.totals();let (rr,rs,_)=right.totals();proptest::prop_assert!(lr+ls+rr+rs<=100);
  }
+
+ #[test]
+ fn retry_delay_stays_within_exponential_bound(failures in 1u32..4) {
+  let policy = RetryPolicy::webhook(10, 10).unwrap();
+  let mut rng = SeededRng::from_u64(99);
+  let decision = retry_after(policy, failures, t(1), t(1), &mut rng).unwrap();
+  if let RetryDecision::RetryAt(due) = decision {
+   let exponential = policy.base.as_millis().saturating_mul(1u64 << (failures - 1));
+   let bound = exponential.min(policy.cap.as_millis());
+   proptest::prop_assert!(due.saturating_since(t(1)).as_millis() <= bound);
+  }
+ }
 }
 
 #[test]
