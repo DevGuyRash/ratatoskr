@@ -128,12 +128,16 @@ fn an_outcome_record_cannot_state_an_impossible_combination() {
         (Done, true, Some(EndpointClaimed), true),
         (FailedDefinite, true, None, true),
         (FailedDefinite, true, Some(Rejected), true),
-        (Unknown, false, None, true),
+        (Unknown, true, None, true),
         (Unknown, true, Some(Possible), true),
-        (Unknown, false, Some(Possible), true),
-        // A completed attempt names its sealed details.
+        // Every recorded outcome names its sealed details sequence, `unknown` included: an
+        // attempt left without an outcome is the absence of a record, not a record without them.
         (Done, false, None, false),
+        (Done, false, Some(Acknowledged), false),
+        (FailedDefinite, false, None, false),
         (FailedDefinite, false, Some(Rejected), false),
+        (Unknown, false, None, false),
+        (Unknown, false, Some(Possible), false),
         // The disclosure state is the one the status moves a ledger entry to.
         (Done, true, Some(Rejected), false),
         (Done, true, Some(Possible), false),

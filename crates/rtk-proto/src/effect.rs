@@ -114,25 +114,32 @@ pub struct OutcomeRecord {
     pub time: Timestamp,
     /// The coarse status.
     pub status: OutcomeStatus,
-    /// The sealed outcome-details message. Present for every completed attempt (`done`,
-    /// `failed-definite`); an `unknown` outcome may have none to refer to.
+    /// The sequence reference of the sealed outcome-details control message. Required for every
+    /// recorded outcome, `unknown` included (Spec 09 §3.9): [`OutcomeRecord::validate`] refuses
+    /// `None`. It is an `Option` so that a record lacking it can be represented and refused where
+    /// it is encoded and where it is decoded.
     pub details_seq: Option<Seq>,
     /// For a disclosure, the state its ledger entry moves to.
     pub disclosure_state: Option<DisclosureState>,
 }
 
 impl OutcomeRecord {
-    /// Check the record's own invariants (§10.3, §7.10): a completed attempt references its
-    /// sealed details (the broker sees that it finished, never what it returned), and a
-    /// disclosure state is the one its status moves a ledger entry to: `acknowledged` or
-    /// `endpoint-claimed` for `done`, `rejected` for `failed-definite`, `possible` for `unknown`.
-    /// `authorized` is the intent's state and `not-occurred` a reconciler's, so neither is an
-    /// outcome's. Whether the attempt is a disclosure at all is for whoever holds its
-    /// [`AttemptRecord`].
+    /// Check the record's own invariants (§10.3, §7.10; Spec 09 §3.9): every explicitly recorded
+    /// outcome references its sealed details message (the broker sees that the attempt finished,
+    /// or that its result is uncertain, never what it returned), and a disclosure state is the one
+    /// its status moves a ledger entry to: `acknowledged` or `endpoint-claimed` for `done`,
+    /// `rejected` for `failed-definite`, `possible` for `unknown`. `authorized` is the intent's
+    /// state and `not-occurred` a reconciler's, so neither is an outcome's. Whether the attempt is
+    /// a disclosure at all is for whoever holds its [`AttemptRecord`].
+    ///
+    /// An `unknown` status is not a record without details: it is an outcome the executor
+    /// records, with its sealed details like any other. An attempt that crashed before any
+    /// outcome was recorded has no `OutcomeRecord` at all, and that absence, not an
+    /// `OutcomeRecord`, is what a restoring endpoint reads as `outcome-unknown`.
     pub fn validate(&self) -> Result<(), ProtoError> {
-        if self.status != OutcomeStatus::Unknown && self.details_seq.is_none() {
+        if self.details_seq.is_none() {
             return Err(ProtoError::Invalid(
-                "outcome: completed attempt without its sealed details",
+                "outcome: recorded outcome without its sealed details sequence reference",
             ));
         }
         let fits = matches!(
