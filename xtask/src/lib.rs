@@ -1,7 +1,8 @@
 //! Workspace automation behind `cargo xtask <command>`.
 //!
 //! PRD: §22.1 (license policy checked transitively with cargo-deny), §22.2 and §22.8 (every
-//! dependency has a manifest entry; `#![forbid(unsafe_code)]` outside the one FFI crate;
+//! dependency has a complete manifest entry, with default features off;
+//! `#![forbid(unsafe_code)]` outside the one FFI crate;
 //! cargo-deny bans and sources; a minimal daemon build carries no optional surface);
 //! docs/ARCHITECTURE.md §2 (crate tier order) and §3.1.
 //!

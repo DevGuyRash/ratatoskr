@@ -16,7 +16,9 @@ commands:
            unproven in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
   tiers    crate tier order (docs/ARCHITECTURE.md §2)
   unsafe   #![forbid(unsafe_code)] in every crate except rtk-ffi
-  deps     every [workspace.dependencies] entry has a docs/DEPENDENCIES.md section
+  deps     every [workspace.dependencies] entry has a complete docs/DEPENDENCIES.md
+           section; members take external crates only from the root, whose entries
+           they use set default-features = false
   minimal  rtkd --no-default-features builds and carries no optional surface";
 
 type Step = Result<(), String>;
@@ -98,7 +100,10 @@ fn check_unsafe() -> Step {
 }
 
 fn check_deps() -> Step {
-    report("deps", deps::check_workspace(&workspace::root())?)
+    report(
+        "deps",
+        deps::check_workspace(&workspace::root(), &workspace::packages()?)?,
+    )
 }
 
 fn check_minimal() -> Step {
