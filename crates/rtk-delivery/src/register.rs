@@ -172,19 +172,26 @@ pub struct SpendWrite {
 pub struct SpendRegister {
     ceiling: u64,
     writes: BTreeMap<Seq, SpendWrite>,
+    unresolved: BTreeMap<Seq, u64>,
 }
 impl SpendRegister {
     pub fn new(ceiling: u64) -> Self {
         Self {
             ceiling,
             writes: BTreeMap::new(),
+            unresolved: BTreeMap::new(),
         }
     }
     pub fn current(&self) -> Option<&SpendWrite> {
         self.writes.values().next_back()
     }
     pub fn total(&self) -> u64 {
-        self.current().map_or(0, |w| w.total)
+        self.current().map_or(0, |w| w.total).saturating_add(
+            self.unresolved
+                .values()
+                .copied()
+                .fold(0, u64::saturating_add),
+        )
     }
     pub fn reserve(
         &mut self,
@@ -208,15 +215,44 @@ impl SpendRegister {
             return Err(Outcome::Fenced.into());
         }
         let total = self
-            .total()
+            .current()
+            .map_or(0, |w| w.total)
             .checked_add(amount)
-            .filter(|n| *n <= self.ceiling)
+            .filter(|n| {
+                n.saturating_add(
+                    self.unresolved
+                        .values()
+                        .copied()
+                        .fold(0, u64::saturating_add),
+                ) <= self.ceiling
+            })
             .ok_or(Outcome::SecretBudgetExhausted)?;
         let write = SpendWrite { seq, total };
         self.writes.insert(seq, write);
         Ok(write)
     }
     pub fn reconcile_anchor(&mut self, anchor: Seq) {
-        self.writes.retain(|seq, _| *seq <= anchor)
+        let mut prior = 0;
+        let mut unresolved = Vec::new();
+        for (seq, write) in &self.writes {
+            if *seq <= anchor {
+                prior = write.total;
+            } else {
+                let amount = write.total.saturating_sub(prior);
+                unresolved.push((*seq, amount));
+                prior = write.total;
+            }
+        }
+        self.writes.retain(|seq, _| *seq <= anchor);
+        self.unresolved.extend(unresolved);
+    }
+
+    /// Release a post-anchor reservation only after the driver has reconciled it as not spent.
+    pub fn release_unresolved(&mut self, seq: Seq) -> Result<u64> {
+        self.unresolved.remove(&seq).ok_or(Outcome::NotFound.into())
+    }
+
+    pub fn unresolved(&self) -> impl Iterator<Item = (&Seq, &u64)> {
+        self.unresolved.iter()
     }
 }

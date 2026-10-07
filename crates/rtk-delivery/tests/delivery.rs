@@ -320,6 +320,8 @@ fn registers_cas_burn_fallback_latest_only_and_spend_limits() {
     spend.reserve(Seq(2), Seq(1), 3, true).unwrap();
     assert_eq!(spend.total(), 10);
     spend.reconcile_anchor(Seq(1));
+    assert_eq!(spend.total(), 10);
+    assert_eq!(spend.release_unresolved(Seq(2)).unwrap(), 3);
     assert_eq!(spend.total(), 7);
 }
 #[test]
