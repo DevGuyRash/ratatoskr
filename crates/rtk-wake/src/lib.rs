@@ -40,8 +40,6 @@ pub enum WakeError {
     MulticastRightRequired,
     /// A role had no eligible claimant.
     NoWillingExecutor,
-    /// A configured or active limit is exhausted.
-    RateLimited,
     /// A bounded queue or activation slot is full.
     Overloaded,
     /// A message was not validated before a dispatch decision was requested.
@@ -67,7 +65,6 @@ impl fmt::Display for WakeError {
             Self::MentionRightRequired => "mention:all right required",
             Self::MulticastRightRequired => "wake:multicast right required",
             Self::NoWillingExecutor => "no willing executor",
-            Self::RateLimited => "wake rate limited",
             Self::Overloaded => "wake activation overloaded",
             Self::Unvalidated => "message was not validated",
             Self::NotAdmitted => "sender was not admitted",
@@ -89,9 +86,6 @@ impl HasOutcome for WakeError {
             },
             Self::RecipientPolicy => Outcome::WakeDenied {
                 reason: Some(WakeReason::RecipientPolicy),
-            },
-            Self::RateLimited => Outcome::WakeDowngraded {
-                reason: Some(WakeReason::RateLimit),
             },
             Self::Overloaded => Outcome::Overloaded,
             Self::NoWillingExecutor => Outcome::NoWillingExecutor,
@@ -1211,79 +1205,72 @@ pub fn notification_level(dispatched: WakeLevel, flags: NotificationFlags) -> No
     }
 }
 
-/// A mention target, including the membership epoch for role mentions.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A resolved mention target. The SDK supplies the recorded-epoch roster for role/group entries;
+/// wire parsing and the role's display name remain in `rtk-proto`/`rtk-sdk`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MentionTarget {
-    /// One principal.
     Principal(PrincipalId),
-    /// A role and its sealed membership snapshot.
-    Role {
-        role: String,
-        membership_epoch: Generation,
-        members: Vec<PrincipalId>,
-    },
-    /// A group mention such as `@all`.
-    Group(Vec<PrincipalId>),
+    Role { membership_epoch: Generation },
+    Group,
 }
 
-/// Inputs that the endpoint has derived from the sealed mention and its local roster.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MentionRequest {
-    /// The mention target.
-    pub target: MentionTarget,
-    /// Whether the recipient is subscribed to the thread.
+/// Per-member facts from the SDK's scoped roster and the recipient's consent manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MentionRecipient {
+    pub principal: PrincipalId,
+    /// False for non-members and for members outside the resolver's authorized scope.
+    pub in_roster: bool,
     pub subscribed: bool,
-    /// Recipient consent for mention notification.
-    pub recipient_policy_allows: bool,
-    /// Whether the sender holds `mention:all` for a group mention.
+    pub pull_allowed: bool,
+    pub max_level: NotificationLevel,
+    pub policy_allows: bool,
+}
+
+/// Mention decisions borrow already-resolved membership; they do not deserialize unbounded
+/// copies of wire rosters. A mention grants no wake authority.
+#[derive(Clone, Copy, Debug)]
+pub struct MentionRequest<'a> {
+    pub target: MentionTarget,
+    pub recipients: &'a [MentionRecipient],
     pub mention_all_right: bool,
-    /// Whether the sender holds `wake:multicast`.
     pub multicast_right: bool,
-    /// A wake level requested separately in the message header.
-    pub wake_requested: WakeLevel,
-    /// The claimant selected for an anycast role wake.
+    /// Explicit sender-signed wake request; a mention alone cannot supply targets.
+    pub wake: &'a WakeRequest,
     pub claimant: Option<PrincipalId>,
 }
 
-/// Mention resolution status visible to the sender.
+/// Non-member, out-of-scope, policy and flood-limit denials use the same result (§6.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MentionStatus {
-    /// The mention resolved and was delivered as a local flag.
-    Valid,
-    /// The roster member is valid but not subscribed.
+    Notified,
     ValidNotDelivered,
-    /// Uniform unresolved/out-of-scope result.
-    Unresolved,
-    /// Uniform consent-blocked result.
-    NotNotifiedRecipientPolicy,
+    NotNotified,
 }
 
 impl MentionStatus {
-    /// The PRD outcome, where one exists.
     pub const fn outcome(self) -> Option<Outcome> {
         match self {
-            Self::Valid => None,
+            Self::Notified => None,
             Self::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
-            Self::Unresolved => Some(Outcome::MentionUnresolved),
-            Self::NotNotifiedRecipientPolicy => Some(Outcome::NotNotifiedRecipientPolicy),
+            Self::NotNotified => Some(Outcome::NotNotifiedRecipientPolicy),
         }
     }
 }
 
-/// Result of mention resolution, including flags and optional role wake recipients.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Local per-member effects, with any separate wake refusal kept apart from free local flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MentionResolution {
-    /// Status shown to the mentioner.
-    pub status: MentionStatus,
-    /// Members that set a local `mentioned` flag.
-    pub flag_targets: Vec<PrincipalId>,
-    /// Members selected for a separate, explicitly requested role wake.
-    pub wake_targets: Vec<PrincipalId>,
-    /// Role membership epoch used for rendering.
+    pub statuses: BTreeMap<PrincipalId, MentionStatus>,
+    pub flag_targets: BTreeSet<PrincipalId>,
+    /// Candidate wake levels capped by mention consent. The broker and endpoint must still run
+    /// their ordinary wake-right/budget/consent checks; these candidates are not grants.
+    pub wake_targets: BTreeMap<PrincipalId, WakeLevel>,
+    pub wake_outcome: Option<Outcome>,
     pub role_membership_epoch: Option<Generation>,
 }
 
-/// Group-mention rate limiting state.
+/// One group/role mention consumes one flood-limit token, independently of its member count and
+/// of wake budgets. A flood refusal has the same opaque result as other mention refusals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MentionRateLimiter {
     group_budget: WakeBudget,
@@ -1291,111 +1278,99 @@ pub struct MentionRateLimiter {
 }
 
 impl MentionRateLimiter {
-    /// Creates equal group and role mention budgets.
     pub fn new(budget: WakeBudget) -> Self {
         Self {
             group_budget: budget.clone(),
             role_budget: budget,
         }
     }
-
-    /// Admits one group mention.
-    pub fn admit_group(&mut self, now: Timestamp) -> bool {
-        self.group_budget.try_take(now, 1)
-    }
-
-    /// Admits one role mention.
-    pub fn admit_role(&mut self, now: Timestamp) -> bool {
-        self.role_budget.try_take(now, 1)
-    }
 }
 
-/// Resolves a principal, role or group mention. A mention itself never creates a wake; role
-/// wake targets are returned only when a separate header wake was requested.
 pub fn resolve_mention(
     now: Timestamp,
-    request: &MentionRequest,
-    group_rate: &mut MentionRateLimiter,
+    request: &MentionRequest<'_>,
+    mention_rate: &mut MentionRateLimiter,
     fanout_cap: usize,
 ) -> Result<MentionResolution, WakeError> {
-    let (members, role_epoch, is_group) = match &request.target {
-        MentionTarget::Principal(principal) => (vec![*principal], None, false),
-        MentionTarget::Role {
-            membership_epoch,
-            members,
-            ..
-        } => {
-            if !group_rate.admit_role(now) {
-                return Err(WakeError::RateLimited);
-            }
-            (members.clone(), Some(*membership_epoch), false)
-        }
-        MentionTarget::Group(members) => {
+    let (admitted, epoch) = match request.target {
+        MentionTarget::Principal(_) => (true, None),
+        MentionTarget::Role { membership_epoch } => (
+            mention_rate.role_budget.try_take(now, 1),
+            Some(membership_epoch),
+        ),
+        MentionTarget::Group => {
             if !request.mention_all_right {
                 return Err(WakeError::MentionRightRequired);
             }
-            if !group_rate.admit_group(now) {
-                return Err(WakeError::RateLimited);
-            }
-            (members.clone(), None, true)
+            (mention_rate.group_budget.try_take(now, 1), None)
         }
     };
-    let unique: BTreeSet<_> = members.into_iter().collect();
-    if unique.is_empty() {
-        return Ok(MentionResolution {
-            status: MentionStatus::Unresolved,
-            flag_targets: Vec::new(),
-            wake_targets: Vec::new(),
-            role_membership_epoch: role_epoch,
-        });
-    }
-    if fanout_cap == 0 || unique.len() > fanout_cap {
-        return Err(WakeError::Overloaded);
-    }
-    if !request.recipient_policy_allows {
-        return Ok(MentionResolution {
-            status: MentionStatus::NotNotifiedRecipientPolicy,
-            flag_targets: Vec::new(),
-            wake_targets: Vec::new(),
-            role_membership_epoch: role_epoch,
-        });
-    }
-    let flag_targets = if request.subscribed {
-        unique.iter().copied().collect()
-    } else {
-        Vec::new()
+    let mut result = MentionResolution {
+        statuses: BTreeMap::new(),
+        flag_targets: BTreeSet::new(),
+        wake_targets: BTreeMap::new(),
+        wake_outcome: None,
+        role_membership_epoch: epoch,
     };
-    let status = if request.subscribed {
-        MentionStatus::Valid
-    } else {
-        MentionStatus::ValidNotDelivered
-    };
-    let wake_targets =
-        if request.wake_requested == WakeLevel::None || (is_group && !request.multicast_right) {
-            Vec::new()
-        } else if is_group || matches!(request.target, MentionTarget::Role { .. }) {
-            let member_vec: Vec<_> = unique.iter().copied().collect();
-            resolve_role_wake(
-                &member_vec,
-                request.claimant,
-                request.multicast_right,
-                &WakeRights {
-                    ceiling: request.wake_requested,
-                    interrupt: request.wake_requested == WakeLevel::Interrupt,
-                    multicast: request.multicast_right,
-                    targets: WakeTargetScope::Any,
-                    valid_from: None,
-                    valid_until: None,
-                },
-                fanout_cap,
-            )?
+    if let MentionTarget::Principal(principal) = request.target {
+        result
+            .statuses
+            .insert(principal, MentionStatus::NotNotified);
+    }
+    let mut seen = BTreeSet::new();
+    for recipient in request.recipients {
+        if let MentionTarget::Principal(principal) = request.target
+            && principal != recipient.principal
+        {
+            continue;
+        }
+        if !seen.insert(recipient.principal) {
+            return Err(WakeError::InvalidHeader);
+        }
+        let status = if !admitted
+            || !recipient.in_roster
+            || !recipient.policy_allows
+            || recipient.max_level == NotificationLevel::Delivered
+        {
+            MentionStatus::NotNotified
+        } else if !recipient.subscribed && !recipient.pull_allowed {
+            MentionStatus::ValidNotDelivered
         } else {
-            Vec::new()
+            MentionStatus::Notified
         };
-    Ok(MentionResolution {
-        status,
-        flag_targets,
-        wake_targets,
-        role_membership_epoch: role_epoch,
-    })
+        result.statuses.insert(recipient.principal, status);
+        if status != MentionStatus::Notified {
+            continue;
+        }
+        result.flag_targets.insert(recipient.principal);
+        if let NotificationLevel::Wake(ceiling) = recipient.max_level {
+            let level = request.wake.wake_requested().min(ceiling);
+            if level != WakeLevel::None && request.wake.targets(recipient.principal) {
+                result.wake_targets.insert(recipient.principal, level);
+            }
+        }
+    }
+    if matches!(request.target, MentionTarget::Group) && !request.multicast_right {
+        if !result.wake_targets.is_empty() {
+            result.wake_outcome = Some(WakeError::MulticastRightRequired.outcome());
+            result.wake_targets.clear();
+        }
+    } else if matches!(request.target, MentionTarget::Role { .. }) && !request.multicast_right {
+        let selected = request.claimant.and_then(|claimant| {
+            result
+                .wake_targets
+                .get(&claimant)
+                .map(|level| (claimant, *level))
+        });
+        if !result.wake_targets.is_empty() && selected.is_none() {
+            result.wake_outcome = Some(Outcome::NoWillingExecutor);
+        }
+        result.wake_targets.clear();
+        result.wake_targets.extend(selected);
+    }
+    if result.wake_targets.len() > fanout_cap {
+        result.wake_targets.clear();
+        result.wake_outcome = Some(Outcome::Overloaded);
+    }
+    Ok(result)
 }
