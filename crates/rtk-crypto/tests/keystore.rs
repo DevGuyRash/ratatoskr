@@ -260,6 +260,36 @@ fn the_size_limit_holds_for_writes_as_well_as_reads() {
     assert_eq!(fs::read(&path).unwrap(), before);
     drop(store);
     assert!(FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).is_ok());
+
+    // An oversized key file is refused without being read into memory.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(8 << 30)
+        .unwrap();
+    assert!(matches!(
+        FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here),
+        Err(KeyStoreError::Malformed)
+    ));
+}
+
+#[test]
+fn a_machine_key_of_the_wrong_length_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for length in [0, 31, 33, 4096] {
+        let path = dir.path().join(format!("machine-{length}.key"));
+        fs::write(&path, vec![7u8; length]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(matches!(
+            MachineKey::load_or_create(&path),
+            Err(KeyStoreError::Malformed)
+        ));
+    }
 }
 
 #[test]

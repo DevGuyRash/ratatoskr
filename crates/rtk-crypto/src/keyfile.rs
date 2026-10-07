@@ -15,12 +15,13 @@
 //!
 //! Every write replaces the file atomically (write to a temporary file, `fsync`, rename, `fsync`
 //! the directory) and is refused, leaving the file as it was, if the result would exceed the
-//! 1 MiB the reader accepts. One process owns a key file at a time. Salts, nonces and the machine
-//! key come from the operating system's generator: this is an I/O adapter, not decision code.
+//! 1 MiB the reader accepts. Reads are bounded the same way, before any parsing. One process
+//! owns a key file at a time. Salts, nonces and the machine key come from the operating system's
+//! generator: this is an I/O adapter, not decision code.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -85,14 +86,22 @@ pub struct MachineKey(Zeroizing<[u8; 32]>);
 
 impl MachineKey {
     /// Load the machine key at `path`, creating it with fresh randomness if it does not exist.
+    /// The file must hold exactly 32 bytes; they are read straight into zeroizing storage.
     pub fn load_or_create(path: &Path) -> Result<Self, KeyStoreError> {
-        match read_private(path) {
-            Ok(bytes) => {
-                let key: [u8; 32] = bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| KeyStoreError::Malformed)?;
-                Ok(MachineKey(Zeroizing::new(key)))
+        match open_private(path) {
+            Ok(mut file) => {
+                let mut key = Zeroizing::new([0u8; 32]);
+                file.read_exact(key.as_mut()).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        KeyStoreError::Malformed
+                    } else {
+                        error.into()
+                    }
+                })?;
+                if file.read(&mut [0u8; 1])? != 0 {
+                    return Err(KeyStoreError::Malformed);
+                }
+                Ok(MachineKey(key))
             }
             Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut key = Zeroizing::new([0u8; 32]);
@@ -201,16 +210,16 @@ impl FileKeyStore {
 
     /// Open the key file at `path` on `machine` with `unlock`.
     ///
-    /// Refuses, before any stretching, a file that is readable by others, bound to another
-    /// machine, or whose recorded parameters are outside the §3.9 bound.
+    /// Refuses, before any stretching, a file that is readable by others or larger than 1 MiB,
+    /// that is bound to another machine, or whose recorded parameters are outside the §3.9 bound.
     pub fn open(
         path: &Path,
         unlock: Unlock<'_>,
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
-        let params: ParamsFile = decode(&read_private(&params_path(path))?)?;
+        let params: ParamsFile = decode(&read_small(&params_path(path))?)?;
         params.argon2id.check()?;
-        let file: KeyFile = decode(&read_private(path)?)?;
+        let file: KeyFile = decode(&read_small(path)?)?;
         if file.format != FORMAT {
             return Err(KeyStoreError::UnsupportedFormat(file.format));
         }
@@ -416,18 +425,34 @@ fn decode_entries(payload: &[u8]) -> Result<BTreeMap<String, Entry>, rtk_codec::
     }
 }
 
-fn read_private(path: &Path) -> Result<Vec<u8>, KeyStoreError> {
-    let mut file = File::open(path)?;
+fn open_private(path: &Path) -> Result<File, KeyStoreError> {
+    let file = File::open(path)?;
     check_private(&file)?;
+    Ok(file)
+}
+
+/// Read a key file or parameters file, refusing one over the size limit without reading past it.
+fn read_small(path: &Path) -> Result<Vec<u8>, KeyStoreError> {
+    let limit = SMALL_FILE.max_size;
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    open_private(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(KeyStoreError::Malformed);
+    }
     Ok(bytes)
 }
 
+/// A regular file that neither group nor others can access.
 #[cfg(unix)]
 fn check_private(file: &File) -> Result<(), KeyStoreError> {
     use std::os::unix::fs::PermissionsExt;
-    let mode = file.metadata()?.permissions().mode() & 0o777;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(KeyStoreError::Malformed);
+    }
+    let mode = metadata.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(KeyStoreError::InsecurePermissions { mode });
     }
