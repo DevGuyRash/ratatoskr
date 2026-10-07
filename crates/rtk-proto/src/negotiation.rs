@@ -1,0 +1,126 @@
+//! Capability negotiation (§23.4): offers and selections by stable identifier, never by product
+//! version.
+//!
+//! Both sides sign the offers and the selection as part of the session transcript (see
+//! [`crate::session`]), bound to the session's proof of possession, so a broker that alters or
+//! replays an offer breaks the session. Mandatory-security capabilities cannot be negotiated
+//! away; withdrawn identifiers are refused wherever they appear; a missing requirement is
+//! `unsupported-requirement:<id>`, a missing optional capability `capability-absent` at the point
+//! of use. Nothing is ever substituted.
+
+use std::collections::BTreeSet;
+
+use rtk_types::capabilities::{self, CapabilityDef};
+use rtk_types::{CapabilityId, CapabilityKind, Outcome};
+use serde::{Deserialize, Serialize};
+
+use crate::ProtoError;
+
+/// The capability identifiers one side offers in a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityOffer {
+    /// The offered identifiers.
+    pub ids: BTreeSet<CapabilityId>,
+}
+
+impl CapabilityOffer {
+    /// This endpoint's own offer. Every identifier must be registered and active: a withdrawn
+    /// one is refused (`capability-withdrawn:<id>`), and an unregistered one, which includes
+    /// every gated capability, is never offered (`unsupported-requirement:<id>`).
+    pub fn local(ids: impl IntoIterator<Item = CapabilityId>) -> Result<Self, ProtoError> {
+        let ids: BTreeSet<CapabilityId> = ids.into_iter().collect();
+        for id in &ids {
+            capabilities::check_required(id).map_err(ProtoError::Refused)?;
+        }
+        Ok(CapabilityOffer { ids })
+    }
+}
+
+/// The identifiers a session selected: what both sides offered.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitySelection {
+    /// The selected identifiers.
+    pub ids: BTreeSet<CapabilityId>,
+}
+
+impl CapabilitySelection {
+    /// Whether `id` was selected.
+    pub fn contains(&self, id: &CapabilityId) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// Use an optional capability: `capability-absent` when the session did not select it,
+    /// `capability-withdrawn:<id>` when it is withdrawn.
+    pub fn require_optional(&self, id: &CapabilityId) -> Result<(), ProtoError> {
+        if let Some(def) = capabilities::lookup(id.as_str())
+            && def.is_withdrawn()
+        {
+            return Err(ProtoError::Refused(Outcome::CapabilityWithdrawn {
+                id: id.clone(),
+            }));
+        }
+        if self.ids.contains(id) {
+            Ok(())
+        } else {
+            Err(ProtoError::Refused(Outcome::CapabilityAbsent))
+        }
+    }
+}
+
+/// The active mandatory-security capabilities every broker and endpoint must support.
+pub fn mandatory() -> impl Iterator<Item = &'static CapabilityDef> {
+    capabilities::all()
+        .filter(|def| def.kind() == CapabilityKind::MandatorySecurity && !def.is_withdrawn())
+}
+
+/// Negotiate a session's selection from the local offer and the peer's.
+///
+/// Refused with `capability-withdrawn:<id>` when the peer offers a withdrawn identifier, and
+/// with `unsupported-requirement:<id>` when either side lacks a mandatory-security capability.
+/// Otherwise the selection is every registered, active identifier both sides offered;
+/// identifiers the local registry does not know are not selected.
+pub fn negotiate(
+    local: &CapabilityOffer,
+    peer: &CapabilityOffer,
+) -> Result<CapabilitySelection, ProtoError> {
+    for id in &peer.ids {
+        if let Some(def) = capabilities::lookup(id.as_str())
+            && def.is_withdrawn()
+        {
+            return Err(ProtoError::Refused(Outcome::CapabilityWithdrawn {
+                id: id.clone(),
+            }));
+        }
+    }
+    for def in mandatory() {
+        let id = def.capability_id();
+        if !local.ids.contains(&id) || !peer.ids.contains(&id) {
+            return Err(ProtoError::Refused(Outcome::UnsupportedRequirement { id }));
+        }
+    }
+    let ids = local
+        .ids
+        .intersection(&peer.ids)
+        .filter(|id| capabilities::check_required(id).is_ok())
+        .cloned()
+        .collect();
+    Ok(CapabilitySelection { ids })
+}
+
+/// Check a space's required capabilities (from its MLS GroupContext extension) against what an
+/// endpoint supports: the first unmet one is `unsupported-requirement:<id>` (a withdrawn one
+/// `capability-withdrawn:<id>`), and the endpoint cannot join.
+pub fn check_requirements<'a>(
+    supported: &BTreeSet<CapabilityId>,
+    required: impl IntoIterator<Item = &'a CapabilityId>,
+) -> Result<(), ProtoError> {
+    for id in required {
+        capabilities::check_required(id).map_err(ProtoError::Refused)?;
+        if !supported.contains(id) {
+            return Err(ProtoError::Refused(Outcome::UnsupportedRequirement {
+                id: id.clone(),
+            }));
+        }
+    }
+    Ok(())
+}

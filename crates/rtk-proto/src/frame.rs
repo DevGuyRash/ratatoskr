@@ -1,0 +1,387 @@
+//! Frames (§4.3) and the core frame bodies, plus the transport seam.
+//!
+//! `Frame { cap, op, corr, body }`: `body` is the RCE encoding of a type the capability's owning
+//! crate defines, so the broker routes by `(cap, op)` and no single enum is edited by every
+//! crate. The core frames (session, send, deliver, receipts, attempts, cursor) are defined here
+//! under the mandatory-security capabilities every peer supports: session and message frames
+//! under `core.signature-binding`, typed refusals and backpressure under `core.typed-outcomes`,
+//! attempt-journal frames under `journal.evidence`.
+
+use std::future::Future;
+
+use futures::channel::mpsc;
+use futures::{SinkExt, StreamExt};
+use rtk_codec::Limits;
+use rtk_types::{
+    AttemptId, CapabilityId, DurationMs, HasOutcome, MessageRef, Outcome, Seq, SpaceId,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::ProtoError;
+use crate::annotation::SignedAnnotation;
+use crate::effect::EvidenceEvent;
+use crate::header::SignedHeader;
+use crate::message::UnvalidatedMessage;
+use crate::receipt::Receipt;
+use crate::sign::Signed;
+
+/// The default bound on an encoded frame (and a frame batch): 16 MiB.
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// One frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    /// The capability that defines `op`.
+    pub cap: CapabilityId,
+    /// The operation.
+    pub op: String,
+    /// Correlates a response with its request.
+    pub corr: u64,
+    /// The RCE encoding of the operation's body type.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+impl Frame {
+    /// A frame carrying `body` under its type's capability and operation.
+    pub fn wrap<B: FrameBody>(corr: u64, body: &B) -> Result<Frame, ProtoError> {
+        let cap = B::CAP
+            .parse()
+            .map_err(|_| ProtoError::Invalid("frame capability"))?;
+        Ok(Frame {
+            cap,
+            op: B::OP.to_owned(),
+            corr,
+            body: rtk_codec::to_vec(body)?,
+        })
+    }
+
+    /// Whether the frame carries `B`.
+    pub fn is<B: FrameBody>(&self) -> bool {
+        self.cap.as_str() == B::CAP && self.op == B::OP
+    }
+
+    /// Decode the body as `B`; refused when the frame carries another operation.
+    pub fn open<B: FrameBody>(&self) -> Result<B, ProtoError> {
+        if !self.is::<B>() {
+            return Err(ProtoError::UnexpectedOperation);
+        }
+        let limits = Limits {
+            max_size: self.body.len(),
+            ..Limits::DEFAULT
+        };
+        Ok(rtk_codec::from_slice_with_limits(&self.body, limits)?)
+    }
+
+    /// The frame's canonical encoding.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(rtk_codec::to_vec(self)?)
+    }
+
+    /// Decode one frame of at most `max_len` bytes; larger input is refused unread.
+    pub fn decode(bytes: &[u8], max_len: usize) -> Result<Frame, ProtoError> {
+        if bytes.len() > max_len {
+            return Err(ProtoError::FrameTooLarge {
+                len: bytes.len(),
+                limit: max_len,
+            });
+        }
+        let limits = Limits {
+            max_size: max_len,
+            ..Limits::DEFAULT
+        };
+        Ok(rtk_codec::from_slice_with_limits(bytes, limits)?)
+    }
+}
+
+/// A frame body type: the capability and operation it travels under.
+pub trait FrameBody: Serialize + DeserializeOwned {
+    /// The capability identifier.
+    const CAP: &'static str;
+    /// The operation.
+    const OP: &'static str;
+}
+
+/// The capabilities the core frames travel under (all mandatory-security, §23.4).
+pub mod caps {
+    /// Session, send, deliver, receipt, denial and cursor frames.
+    pub const SIGNATURE_BINDING: &str = "core.signature-binding";
+    /// Typed refusals and backpressure.
+    pub const TYPED_OUTCOMES: &str = "core.typed-outcomes";
+    /// Attempt-journal append and acknowledgment.
+    pub const EVIDENCE_JOURNAL: &str = "journal.evidence";
+}
+
+/// The core operations.
+pub mod ops {
+    /// [`ClientHello`](crate::ClientHello).
+    pub const SESSION_HELLO: &str = "session.hello";
+    /// The signed [`BrokerChallenge`](crate::BrokerChallenge).
+    pub const SESSION_CHALLENGE: &str = "session.challenge";
+    /// [`SessionProve`](crate::SessionProve).
+    pub const SESSION_PROVE: &str = "session.prove";
+    /// [`SessionReady`](crate::SessionReady).
+    pub const SESSION_READY: &str = "session.ready";
+    /// [`SessionResume`](crate::SessionResume).
+    pub const SESSION_RESUME: &str = "session.resume";
+    /// [`SessionClose`](crate::SessionClose).
+    pub const SESSION_CLOSE: &str = "session.close";
+    /// [`SendMessage`](crate::SendMessage).
+    pub const SEND: &str = "send";
+    /// [`SendAccepted`](crate::SendAccepted).
+    pub const SEND_ACCEPTED: &str = "send.accepted";
+    /// [`Deliver`](crate::Deliver).
+    pub const DELIVER: &str = "deliver";
+    /// [`Receipts`](crate::Receipts).
+    pub const RECEIPTS: &str = "receipts";
+    /// [`Denial`](crate::Denial).
+    pub const DENIAL: &str = "denial";
+    /// [`CursorRead`](crate::CursorRead).
+    pub const CURSOR_READ: &str = "cursor.read";
+    /// [`CursorEnd`](crate::CursorEnd).
+    pub const CURSOR_END: &str = "cursor.end";
+    /// [`AttemptAppend`](crate::AttemptAppend).
+    pub const ATTEMPT_APPEND: &str = "attempt.append";
+    /// [`AttemptAck`](crate::AttemptAck).
+    pub const ATTEMPT_ACK: &str = "attempt.ack";
+    /// [`Refused`](crate::Refused).
+    pub const REFUSED: &str = "refused";
+    /// [`Overloaded`](crate::Overloaded).
+    pub const OVERLOADED: &str = "overloaded";
+}
+
+/// Submit a message (§5): the sender-signed header and the MLS message. The device's monotonic
+/// state generation rides along, signed with the frame batch (§4.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMessage {
+    /// The signed header; its `idempotency_key` deduplicates retries of this send.
+    pub header: SignedHeader,
+    /// The MLS message, its AAD the signed header.
+    #[serde(with = "serde_bytes")]
+    pub mls: Vec<u8>,
+    /// The device's monotonic state generation.
+    pub device_generation: u64,
+}
+
+/// The broker accepted a send: the `accepted-by-broker` receipt, the annotation with the
+/// sequence number and `wake_granted`, and the wake outcome when the grant is below the request
+/// (`wake-downgraded: rate-limit`, `wake-denied: no-right`). A retry with the same idempotency key
+/// returns the earlier result, marked deduplicated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendAccepted {
+    /// `accepted-by-broker`.
+    pub receipt: Signed<Receipt>,
+    /// The delivery annotation.
+    pub annotation: SignedAnnotation,
+    /// The wake outcome, when the request was not granted as asked.
+    pub wake: Option<Outcome>,
+    /// Whether this is the earlier result of a duplicate send.
+    pub deduplicated: bool,
+}
+
+/// Deliver a sequenced message to a recipient (§5): ciphertext with the broker's annotation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deliver {
+    /// The broker's annotation.
+    pub annotation: SignedAnnotation,
+    /// The sender-signed header.
+    pub header: SignedHeader,
+    /// The MLS message.
+    #[serde(with = "serde_bytes")]
+    pub mls: Vec<u8>,
+}
+
+impl From<Deliver> for UnvalidatedMessage {
+    fn from(deliver: Deliver) -> Self {
+        UnvalidatedMessage::new(deliver.annotation, deliver.header, deliver.mls)
+    }
+}
+
+/// Receipts an endpoint reports (`delivered-to-endpoint`, `validated`, the
+/// `injected-into-context` claim, …).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipts {
+    /// The signed receipts.
+    pub receipts: Vec<Signed<Receipt>>,
+}
+
+/// A recipient's typed denial of a message it rejected in validation; the broker forwards it to
+/// the sender (§6.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Denial {
+    /// The rejected message.
+    pub message: MessageRef,
+    /// Why.
+    pub outcome: Outcome,
+}
+
+/// Read a space from a cursor (§5); allowed even when the broker is fail-closed (§19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorRead {
+    /// The space.
+    pub space: SpaceId,
+    /// Everything after this sequence number.
+    pub after: Seq,
+    /// At most this many items.
+    pub max: u32,
+}
+
+/// The end of a cursor read or catch-up for a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorEnd {
+    /// The space.
+    pub space: SpaceId,
+    /// The last sequence number sent.
+    pub through: Seq,
+}
+
+/// Append to the execution-evidence journal (§10.3): an attempt (with its disclosure intent, as
+/// one append), an outcome, a reconciliation, or an approval consumption.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptAppend {
+    /// The space whose journal scope it goes to.
+    pub space: SpaceId,
+    /// The event.
+    pub event: EvidenceEvent,
+}
+
+/// The broker's acknowledgment that an evidence append is durable: the commit point after which
+/// an executor may make the external call. Refusals (`fenced`, `journal-unavailable`) come as
+/// [`Refused`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptAck {
+    /// The attempt acknowledged.
+    pub attempt_id: AttemptId,
+    /// The journal position it committed at.
+    pub position: u64,
+    /// Whether the append had already landed (a retry with the same dedup key).
+    pub deduplicated: bool,
+}
+
+/// A typed refusal of the request with the same `corr`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    /// The outcome.
+    pub outcome: Outcome,
+}
+
+/// Backpressure (§15.2): retry the request with the same `corr` after the delay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overloaded {
+    /// When to retry.
+    pub retry_after: DurationMs,
+}
+
+macro_rules! frame_body {
+    ($ty:ty, $cap:expr, $op:expr) => {
+        impl FrameBody for $ty {
+            const CAP: &'static str = $cap;
+            const OP: &'static str = $op;
+        }
+    };
+}
+
+frame_body!(SendMessage, caps::SIGNATURE_BINDING, ops::SEND);
+frame_body!(SendAccepted, caps::SIGNATURE_BINDING, ops::SEND_ACCEPTED);
+frame_body!(Deliver, caps::SIGNATURE_BINDING, ops::DELIVER);
+frame_body!(Receipts, caps::SIGNATURE_BINDING, ops::RECEIPTS);
+frame_body!(Denial, caps::SIGNATURE_BINDING, ops::DENIAL);
+frame_body!(CursorRead, caps::SIGNATURE_BINDING, ops::CURSOR_READ);
+frame_body!(CursorEnd, caps::SIGNATURE_BINDING, ops::CURSOR_END);
+frame_body!(AttemptAppend, caps::EVIDENCE_JOURNAL, ops::ATTEMPT_APPEND);
+frame_body!(AttemptAck, caps::EVIDENCE_JOURNAL, ops::ATTEMPT_ACK);
+frame_body!(Refused, caps::TYPED_OUTCOMES, ops::REFUSED);
+frame_body!(Overloaded, caps::TYPED_OUTCOMES, ops::OVERLOADED);
+
+/// Why a transport could not carry a frame.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum TransportError {
+    /// The peer is gone.
+    #[error("transport closed")]
+    Closed,
+    /// A frame was oversized or did not decode.
+    #[error(transparent)]
+    Frame(#[from] ProtoError),
+}
+
+impl HasOutcome for TransportError {
+    /// `target-unavailable` for a closed transport; the frame error's outcome otherwise.
+    fn outcome(&self) -> Outcome {
+        match self {
+            TransportError::Closed => Outcome::TargetUnavailable,
+            TransportError::Frame(error) => error.outcome(),
+        }
+    }
+}
+
+/// One binding's frame transport (WSS, HTTPS fallback, local IPC, in-memory).
+///
+/// Implementations are bounded: they refuse frames larger than [`Self::max_frame_len`] in both
+/// directions without reading them whole, and their send buffering is bounded, so `send` waits
+/// (backpressure) when the peer is behind instead of queueing without limit.
+pub trait FrameTransport: Send {
+    /// The largest encoded frame sent or accepted.
+    fn max_frame_len(&self) -> usize;
+
+    /// Send one frame, waiting while the bounded buffer is full.
+    fn send(&mut self, frame: Frame) -> impl Future<Output = Result<(), TransportError>> + Send;
+
+    /// Receive the next frame.
+    fn recv(&mut self) -> impl Future<Output = Result<Frame, TransportError>> + Send;
+}
+
+/// An in-process transport pair over bounded channels, carrying encoded frames exactly as a
+/// network binding would. For in-process brokers, the harness, and tests.
+pub struct MemoryTransport {
+    tx: mpsc::Sender<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    max_frame_len: usize,
+}
+
+impl MemoryTransport {
+    /// Two connected ends, each buffering at most `capacity` frames in flight toward the other.
+    pub fn pair(capacity: usize, max_frame_len: usize) -> (MemoryTransport, MemoryTransport) {
+        let (a_tx, b_rx) = mpsc::channel(capacity);
+        let (b_tx, a_rx) = mpsc::channel(capacity);
+        (
+            MemoryTransport {
+                tx: a_tx,
+                rx: a_rx,
+                max_frame_len,
+            },
+            MemoryTransport {
+                tx: b_tx,
+                rx: b_rx,
+                max_frame_len,
+            },
+        )
+    }
+}
+
+impl FrameTransport for MemoryTransport {
+    fn max_frame_len(&self) -> usize {
+        self.max_frame_len
+    }
+
+    async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+        let bytes = frame.encode()?;
+        if bytes.len() > self.max_frame_len {
+            return Err(ProtoError::FrameTooLarge {
+                len: bytes.len(),
+                limit: self.max_frame_len,
+            }
+            .into());
+        }
+        self.tx
+            .send(bytes)
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    async fn recv(&mut self) -> Result<Frame, TransportError> {
+        let bytes = self.rx.next().await.ok_or(TransportError::Closed)?;
+        Ok(Frame::decode(&bytes, self.max_frame_len)?)
+    }
+}
