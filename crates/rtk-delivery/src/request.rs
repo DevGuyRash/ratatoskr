@@ -131,7 +131,10 @@ impl RequestLifecycle {
         self.dispute_deadline
     }
     pub fn outcome_at(&self, now: Timestamp) -> Option<Outcome> {
-        if self.state == RequestState::Submitted && now >= self.deadline {
+        if self.state == RequestState::Submitted
+            && now >= self.deadline
+            && self.outcome == Some(Outcome::DurablyQueued)
+        {
             Some(Outcome::TimedOut)
         } else {
             self.outcome.clone()
@@ -167,7 +170,6 @@ impl RequestLifecycle {
                 self.closed_at = Some(at);
                 self.acceptance_deadline = Some(deadline);
                 self.dispute_deadline = Some(dispute);
-                self.outcome = None;
             }
             LifecycleEvent::Dispute { .. } => {
                 if !matches!(
@@ -238,8 +240,12 @@ impl RequestLifecycle {
         }
         Ok(self.state)
     }
-    pub fn record_outcome(&mut self, outcome: Outcome) {
-        self.outcome = Some(outcome)
+    pub fn record_outcome(&mut self, outcome: Outcome) -> Result<()> {
+        if self.state == RequestState::DisputeClosed {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.outcome = Some(outcome);
+        Ok(())
     }
     pub fn terminal(&self) -> bool {
         self.state == RequestState::DisputeClosed

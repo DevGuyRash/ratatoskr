@@ -165,6 +165,27 @@ fn lifecycle_acceptance_dispute_lapse_and_exact_deadlines() {
     .unwrap();
     assert_eq!(req.state(), RequestState::DisputeClosed);
 }
+
+#[test]
+fn recorded_request_outcome_survives_close_and_deadline() {
+    let mut req = RequestLifecycle::submit(r(9), Generation(1), t(1), t(10)).unwrap();
+    req.record_outcome(Outcome::PolicyDenied).unwrap();
+    req.apply(
+        LifecycleEvent::OperationalClose {
+            reason: CloseReason::Completed,
+            at: t(2),
+        },
+        Ok(()),
+    )
+    .unwrap();
+    assert_eq!(req.outcome_at(t(2)), Some(Outcome::PolicyDenied));
+    assert_eq!(req.outcome_at(t(100)), Some(Outcome::PolicyDenied));
+
+    let mut pending = RequestLifecycle::submit(r(10), Generation(1), t(1), t(10)).unwrap();
+    assert_eq!(pending.outcome_at(t(10)), Some(Outcome::TimedOut));
+    assert!(pending.record_outcome(Outcome::PolicyDenied).is_ok());
+    assert_eq!(pending.outcome_at(t(11)), Some(Outcome::PolicyDenied));
+}
 #[test]
 fn claims_anycast_declines_leases_and_progress_are_fenced() {
     let mut c = ClaimCoordinator::anycast(r(1), BTreeSet::from([d(1), d(2), d(3)])).unwrap();
