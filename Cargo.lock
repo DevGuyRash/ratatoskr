@@ -2998,7 +2998,6 @@ dependencies = [
  "rtk-codec",
  "rtk-crypto",
  "rtk-env",
- "rtk-mls",
  "rtk-proto",
  "rtk-types",
  "serde",

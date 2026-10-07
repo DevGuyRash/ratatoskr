@@ -299,6 +299,12 @@ fn requirements_and_profiles_never_fall_back() {
     .unwrap();
     assert!(matches!(error, Error::UnsupportedProfile(_)));
     assert_eq!(error.to_string(), "unsupported-requirement");
+    // Tracks M4's tier-0 integration prerequisite; replace with the bare outcome
+    // when rtk-types adds it. Profile names must not become registered capabilities.
+    assert_eq!(
+        error.outcome().to_string(),
+        "unsupported-requirement:long-term-confidential"
+    );
     assert!(matches!(
         Group::from_space(space()).info(&p, &w.validation()),
         Err(Error::GroupNotFound)
@@ -343,26 +349,40 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
 
 #[test]
 fn certificate_issued_within_clock_skew_is_accepted() {
-    let w = World::new();
-    let mut device = w.device(1);
-    let mut certificate = device.certificate.clone();
-    certificate.issued_at = w.now.saturating_add(DurationMs::from_secs(30));
-    w.certificates.borrow_mut().insert(
-        certificate.device,
-        rtk_proto::Signed::sign(certificate.clone(), &w.recovery).unwrap(),
-    );
-    let tx = device.store.transaction();
-    let p = Provider::new(&w.crypto, &mut device.rng, &tx);
-    assert!(
-        KeyPackage::generate(
+    for seconds in [30, 60, 61] {
+        let w = World::new();
+        let mut device = w.device(1);
+        let mut certificate = device.certificate.clone();
+        certificate.issued_at = w.now.saturating_add(DurationMs::from_secs(seconds));
+        w.certificates.borrow_mut().insert(
+            certificate.device,
+            rtk_proto::Signed::sign(certificate.clone(), &w.recovery).unwrap(),
+        );
+        let tx = device.store.transaction();
+        let p = Provider::new(&w.crypto, &mut device.rng, &tx);
+        let package = KeyPackage::generate(
             &p,
             &device.signer,
             &certificate,
             DurationMs::from_days(1),
             &w.validation(),
-        )
-        .is_ok()
-    );
+        );
+        let group = Group::create(
+            &p,
+            space(),
+            &device.signer,
+            &certificate,
+            GroupPolicy::default(),
+            &w.validation(),
+        );
+        if seconds <= 60 {
+            assert!(package.is_ok());
+            assert!(group.is_ok());
+        } else {
+            assert!(matches!(package, Err(Error::Credential)));
+            assert!(matches!(group, Err(Error::Credential)));
+        }
+    }
 }
 
 #[test]
@@ -548,4 +568,38 @@ fn receiving_members_reverify_join_consent_at_merge() {
         .unwrap();
     tx.commit();
     assert_eq!(bob.info(&w, group).epoch, 2);
+}
+
+#[test]
+fn duplicate_device_id_with_a_different_signed_key_cannot_get_a_welcome() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    // An independently signed replacement certificate does not authorize a second leaf
+    // with the same device ID; the existing leaf must be removed first.
+    bob.signer = DeviceSigner::from_seed(zeroize::Zeroizing::new([69; 32]));
+    bob.certificate.device_key = bob.signer.verifying_key().unwrap();
+    w.certificates.borrow_mut().insert(
+        bob.certificate.device,
+        Signed::sign(bob.certificate.clone(), &w.recovery).unwrap(),
+    );
+    let kp = bob.key_package(&w);
+    let consent = bob.consent(&w, &kp, space(), alice.certificate.principal);
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    assert!(matches!(
+        group.add_member(
+            &p,
+            &alice.signer,
+            &header,
+            &consent,
+            &w.validation(),
+            |_| Ok(())
+        ),
+        Err(Error::Credential)
+    ));
+    assert_eq!(group.info(&p, &w.validation()).unwrap().epoch, 1);
 }

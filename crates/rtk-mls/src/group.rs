@@ -389,11 +389,11 @@ impl Group {
             return Err(Error::JoinConsent);
         }
         policy.membership.check(&cert)?;
-        if group
-            .members()
-            .any(|m| m.signature_key == cert.device_key.to_bytes())
-        {
-            return Err(Error::Credential);
+        for member in group.members() {
+            let existing = v.recorded_credential(&member.credential, &member.signature_key)?;
+            if existing.device == cert.device || existing.device_key == cert.device_key {
+                return Err(Error::Credential);
+            }
         }
         admit(&cert)?;
         group.set_aad(self.header(header, &own)?);
@@ -669,8 +669,8 @@ impl Group {
             self_removed: staged.self_removed(),
         })
     }
-    /// Checks must validate every Add's consent and (a)–(f), committer authority, and any policy
-    /// change. On failure roll back, preserve evidence, then mark_contradicted in a new transaction.
+    /// Verify every Add's signed consent, then require the SDK's identity/KT/rights/label and
+    /// policy checks. Roll back on error; only authenticated hostile evidence warrants contradiction.
     pub fn merge<K: MlsKv>(
         &self,
         p: &Provider<'_, K>,

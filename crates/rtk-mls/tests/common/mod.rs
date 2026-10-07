@@ -10,6 +10,14 @@ use std::{
     rc::Rc,
 };
 
+// Compile the same fixture source without a forbidden self dev-dependency. With
+// test-support enabled these tests exercise the public production-feature exports.
+#[cfg(not(feature = "test-support"))]
+#[path = "../../src/memory.rs"]
+mod memory;
+#[cfg(not(feature = "test-support"))]
+pub use memory::MemoryKv;
+
 type CertificateVerifier = dyn Fn(&DeviceCertificate) -> Result<(), Error>;
 
 pub struct World {

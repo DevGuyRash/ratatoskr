@@ -26,7 +26,6 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-rtk-mls = { path = ".", features = ["test-support"] }
 rtk-env.workspace = true
 proptest.workspace = true
 

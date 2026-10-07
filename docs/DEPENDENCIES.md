@@ -86,6 +86,8 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Attack surface:** privileged position — performs every MLS cryptographic operation and holds keys; unsafe/native — none in its own source; RustCrypto and libcrux code beneath; reachable code — AEAD, HPKE, signatures on attacker-supplied ciphertexts; publishers — 129 crates beneath it in the unified graph; maintenance — released with OpenMLS; ownership — OpenMLS project.
 - **Features:** none.
 
+The `rtk-mls` review reproduced eight additional duplicate-crate failures from the pinned provider: `curve25519-dalek` 4.1.3/5.0.0, `der` 0.7.10/0.8.2, `keccak` 0.1.6/0.2.2, `pkcs8` 0.10.2/0.11.0, `sha3` 0.10.9/0.11.0/0.12.0, `signature` 2.2.0/3.0.0, `spki` 0.7.3/0.8.1 and `x25519-dalek` 2.0.1/3.0.0. ML-DSA 0.1 in `openmls_rust_crypto` requires the new PKCS#8/DER/SPKI/signature generation; X-Wing 0.1 under its HPKE provider requires X25519 3/Curve25519 5 and SHA3 0.12, while ML-KEM 0.3 uses SHA3 0.11 and PGP uses 0.10. These cannot converge within the pinned adopted releases. The integrator must record nine version-specific skips (two for SHA3), retaining the existing deny policy, licenses and advisories; the review's prepared shared-file patch supplies the exact entries. They are not selectable hybrid profiles in `rtk-mls`.
+
 ### `openmls_basic_credential`
 
 - **Version · license:** 0.6.0 · `MIT`

@@ -49,7 +49,8 @@ impl Statement for ProfileRegistry {
     }
 }
 /// A registry authenticated by a threshold of distinct pinned release keys. Obtaining those
-/// pins, freshness and release rollback protection belong to the release-channel driver.
+/// pins, log freshness and persisted rollback protection belong to the release-channel driver.
+/// Pass the previously accepted registry on refresh to enforce its generation high-water mark.
 pub struct ApprovedProfiles {
     registry: ProfileRegistry,
 }

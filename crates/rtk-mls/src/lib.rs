@@ -6,7 +6,7 @@
 //! the entire caller transaction on any error; never publish outputs before it commits.
 //!
 //! [`Group::process`] returns plaintext with verified header AAD or an opaque [`StagedCommit`].
-//! Run Ratatoskr admission/policy checks in [`Group::merge`]'s callback before epoch advancement.
+//! Merge verifies signed join consents, then runs the SDK's admission/policy callback before epoch advancement.
 //! [`VerifiedJoinConsent`] gates the sole Welcome producer, [`Group::add_member`]. On the
 //! receiving side [`Group::join`] rechecks consent before decrypting or consuming a KeyPackage.
 //!

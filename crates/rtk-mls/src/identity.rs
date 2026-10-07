@@ -53,11 +53,15 @@ impl DeviceSigner {
 }
 impl Signer for DeviceSigner {
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
-        use openmls::prelude::tls_codec::{Deserialize as _, VLBytes};
+        use openmls::prelude::tls_codec::vlen::read_length;
         let mut input = payload;
-        let label = VLBytes::tls_deserialize(&mut input).map_err(|_| SignerError::SigningError)?;
+        let (length, _) = read_length(&mut input).map_err(|_| SignerError::SigningError)?;
+        let (label, rest) = input
+            .split_at_checked(length)
+            .ok_or(SignerError::SigningError)?;
+        input = rest;
         if !matches!(
-            label.as_slice(),
+            label,
             b"MLS 1.0 LeafNodeTBS"
                 | b"MLS 1.0 KeyPackageTBS"
                 | b"MLS 1.0 FramedContentTBS"
@@ -65,8 +69,8 @@ impl Signer for DeviceSigner {
         ) {
             return Err(SignerError::SigningError);
         }
-        VLBytes::tls_deserialize(&mut input).map_err(|_| SignerError::SigningError)?;
-        if !input.is_empty() {
+        let (length, _) = read_length(&mut input).map_err(|_| SignerError::SigningError)?;
+        if input.len() != length {
             return Err(SignerError::SigningError);
         }
         Ok(self.0.sign(payload).to_bytes().to_vec())
@@ -76,10 +80,12 @@ impl Signer for DeviceSigner {
     }
 }
 
-/// Inputs to every credential/policy decision. The verifier must authenticate the full
+/// Inputs to admission and policy decisions. The verifier must authenticate the full
 /// certificate chain (including who admitted it), revocations, and any required freshness.
 /// The wrapper independently enforces certificate-key == MLS leaf signature key.
-/// Additional admission checks (KT, rights, label, consent) run before Add and in merge's hook.
+/// The SDK supplies rtk-identity/rtk-kt/rtk-policy checks before Add and in merge's hook.
+/// Unchanged standing identities are not re-admitted during messaging or removal.
+/// Return Refused(PolicyInputStale) for unavailable freshness inputs, not Credential.
 pub struct Validation<'a> {
     pub now: Timestamp,
     pub supported: &'a BTreeSet<CapabilityId>,
