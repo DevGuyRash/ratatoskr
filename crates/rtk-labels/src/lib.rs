@@ -33,8 +33,8 @@ pub use evidence::{
 };
 pub use guarantees::evaluate as evaluate_guarantee;
 pub use guarantees::{
-    AssuranceLevel, Bounds, BridgeAssurance, ExternalKeyAssurance, GuaranteeRecord, GuaranteeView,
-    ReportingMode, authority_presentation, bridge_assurance, reporting_label,
+    AssuranceLevel, Bounds, BridgeAssurance, ConditionId, ExternalKeyAssurance, GuaranteeRecord,
+    GuaranteeView, ReportingMode, authority_presentation, bridge_assurance, reporting_label,
 };
 pub use inventory::{CryptographicMembershipInventory, EgressDeclaration, PlaintextInventory};
 pub use labels::{LabelDecision, LabelHistory, LabelInputs, RenderedLabel};

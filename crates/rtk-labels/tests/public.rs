@@ -573,6 +573,7 @@ fn evidence_requires_real_status_set_and_bound_unavailable_wins() {
     let view = guarantees::evaluate(
         "host-confidentiality",
         &Bounds::violated([Param::KtMaxStaleness]),
+        &BTreeSet::new(),
         Some(&verified),
     )
     .unwrap();
@@ -626,13 +627,71 @@ fn guarantee_evidence_uses_registered_capabilities() {
     let verified = manifest
         .verify(&release_key.verifying_key(), &[6; 32], "sqlite")
         .unwrap();
-    let view = guarantees::evaluate("authenticity", &Bounds::ok(), Some(&verified)).unwrap();
+    let view = guarantees::evaluate(
+        "authenticity",
+        &Bounds::ok(),
+        &BTreeSet::new(),
+        Some(&verified),
+    )
+    .unwrap();
     assert_eq!(view.assurance, Some(guarantees::AssuranceLevel::Enforced));
     assert!(
-        guarantees::evaluate("authenticity", &Bounds::ok(), None)
+        guarantees::evaluate("authenticity", &Bounds::ok(), &BTreeSet::new(), None)
             .unwrap()
             .is_unavailable()
     );
+
+    let unmet = BTreeSet::from([guarantees::ConditionId::Parameter(Param::KtWitnessK)]);
+    let host_view = guarantees::evaluate(
+        "host-confidentiality",
+        &Bounds::ok(),
+        &unmet,
+        Some(&verified),
+    )
+    .unwrap();
+    let conditions = &host_view.record.conditions;
+    assert!(
+        conditions
+            .iter()
+            .find(|condition| condition.name == "fresh KT head")
+            .is_some_and(|condition| condition.holds)
+    );
+    assert!(
+        conditions
+            .iter()
+            .find(|condition| condition.name == "k independent witnesses")
+            .is_some_and(|condition| !condition.holds)
+    );
+    assert!(
+        conditions
+            .iter()
+            .find(|condition| condition.name == "independent release trust")
+            .is_some_and(|condition| condition.holds)
+    );
+
+    for definition in guarantees::catalog() {
+        let view = guarantees::evaluate(
+            definition.id,
+            &Bounds::ok(),
+            &BTreeSet::new(),
+            Some(&verified),
+        )
+        .unwrap();
+        if definition.assurance == guarantees::AssuranceLevel::NotProvided {
+            assert!(
+                view.assurance.is_none(),
+                "{} must remain unavailable",
+                definition.id
+            );
+        } else {
+            assert_eq!(
+                view.assurance,
+                Some(definition.assurance),
+                "{}",
+                definition.id
+            );
+        }
+    }
 }
 
 #[test]

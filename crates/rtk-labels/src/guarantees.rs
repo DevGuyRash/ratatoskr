@@ -145,8 +145,19 @@ pub struct GuaranteeRecord {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Condition {
+    pub id: ConditionId,
     pub name: String,
     pub holds: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ConditionId {
+    Parameter(Param),
+    Named(String),
+}
+impl ConditionId {
+    pub fn named(name: impl Into<String>) -> Self {
+        Self::Named(name.into())
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnavailableReason {
@@ -262,7 +273,8 @@ const fn catalog_entry(
             "endpoint admission, MLS sealing, KT witness verification, and label evaluation",
             &[
                 "host-independent admission",
-                "fresh KT head with k independent witnesses",
+                "fresh KT head",
+                "k independent witnesses",
                 "no host-operated plaintext path",
                 "independent release trust",
             ],
@@ -526,7 +538,7 @@ const fn catalog_entry(
             "traffic analysis by the host",
             "not applicable",
             NO_BOUNDS,
-            &["core.typed-outcomes"],
+            &["locator"],
         ),
         19 => (
             "external effects and their attempt evidence",
@@ -568,7 +580,7 @@ const fn catalog_entry(
             "what the issuer did not observe",
             "not applicable",
             NO_BOUNDS,
-            &["core.typed-outcomes"],
+            NONE,
         ),
         22 => (
             "operation cost budgets",
@@ -582,7 +594,7 @@ const fn catalog_entry(
             "overshoot for uncontrolled credentials",
             "no bound",
             NO_BOUNDS,
-            &["core.typed-outcomes"],
+            NONE,
         ),
         23 => (
             "burn, expiry, and managed copies",
@@ -596,7 +608,7 @@ const fn catalog_entry(
             "host-held copies and unsynced endpoints",
             "no bound",
             &[Param::BurnSyncMaxStaleness],
-            &["core.typed-outcomes"],
+            NONE,
         ),
         24 => (
             "Ratatoskr-created links, webhooks, bridges, notices, and reads",
@@ -638,7 +650,7 @@ const fn catalog_entry(
             "broker availability and timing",
             "no bound",
             NO_BOUNDS,
-            &["core.typed-outcomes"],
+            NONE,
         ),
         27 => (
             "broker-visible metadata in sealed spaces",
@@ -652,7 +664,7 @@ const fn catalog_entry(
             "traffic analysis and host-visible sender identity",
             "no bound",
             NO_BOUNDS,
-            &["core.typed-outcomes"],
+            NONE,
         ),
         _ => (
             "the named guarantee",
@@ -817,13 +829,13 @@ pub const GUARANTEES: &[CatalogEntry] = &[
     catalog_entry(
         21,
         "receipts",
-        AssuranceLevel::Verified,
+        AssuranceLevel::Advisory,
         "Each receipt names who issued it and what that issuer observed. No receipt implies another (§9.2).",
     ),
     catalog_entry(
         22,
         "budgets-cost-14-3",
-        AssuranceLevel::EnforcedConditional,
+        AssuranceLevel::Advisory,
         "Enforced-conditional with controlled credentials; advisory with **no bound** with uncontrolled credentials.",
     ),
     catalog_entry(
@@ -874,10 +886,28 @@ fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
         }
     }
 }
+
+fn condition_id(name: &str) -> ConditionId {
+    match name {
+        "fresh KT head" => ConditionId::Parameter(Param::KtMaxStaleness),
+        "k independent witnesses" => ConditionId::Parameter(Param::KtWitnessK),
+        "the V or hardware rollback anchor is available" => ConditionId::Parameter(Param::VQuorum),
+        "endpoints sync within the configured freshness bound" => {
+            ConditionId::Parameter(Param::BurnSyncMaxStaleness)
+        }
+        "the consent projection is fresh" => ConditionId::Parameter(Param::ConsentFreshness),
+        "the compared field meets its coverage bound" => {
+            ConditionId::Parameter(Param::TwinComparisonCoverage)
+        }
+        _ => ConditionId::Named(name.into()),
+    }
+}
+
 /// A bound failure always wins over evidence and never degrades to a weaker label.
 pub fn evaluate(
     id: &str,
     bounds: &Bounds,
+    unmet_conditions: &BTreeSet<ConditionId>,
     manifest: Option<&VerifiedManifest>,
 ) -> Result<GuaranteeView, Error> {
     let def = lookup(id).ok_or_else(|| Error::new(Outcome::NotFound, "guarantee"))?;
@@ -894,9 +924,18 @@ pub fn evaluate(
         conditions: def
             .conditions
             .iter()
-            .map(|name| Condition {
-                name: (*name).into(),
-                holds: dependencies.iter().all(|p| !bounds.violated.contains(p)),
+            .map(|name| {
+                let condition = condition_id(name);
+                let holds = !unmet_conditions.contains(&condition)
+                    && match condition {
+                        ConditionId::Parameter(parameter) => !bounds.violated.contains(&parameter),
+                        ConditionId::Named(_) => true,
+                    };
+                Condition {
+                    id: condition,
+                    name: (*name).into(),
+                    holds,
+                }
             })
             .collect(),
         detector: Some(def.detector.into()),
@@ -958,12 +997,13 @@ pub fn evaluate(
         });
     }
     let allowed = proven
-        && !matches!(
-            evidence,
-            EvidenceStatus::Unimplemented
-                | EvidenceStatus::ImplementedUnproven
-                | EvidenceStatus::Unreviewed
-        );
+        && (required == EvidenceRequirement::None
+            || !matches!(
+                evidence,
+                EvidenceStatus::Unimplemented
+                    | EvidenceStatus::ImplementedUnproven
+                    | EvidenceStatus::Unreviewed
+            ));
     Ok(GuaranteeView {
         record,
         assurance: allowed.then_some(def.assurance),
