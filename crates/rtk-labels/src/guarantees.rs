@@ -278,47 +278,12 @@ type CatalogDetails = (
     &'static [&'static str],
 );
 
-const fn catalog_id(key: u8) -> &'static str {
-    match key {
-        0 => "confidentiality",
-        1 => "host-confidentiality",
-        2 => "admission",
-        3 => "direct-space-lock",
-        4 => "authenticity",
-        5 => "completeness",
-        6 => "authority",
-        7 => "consent",
-        8 => "secrets-containment",
-        9 => "secrets-opacity-veiled",
-        10 => "secrets-opacity-mediated-key-bound",
-        11 => "secrets-opacity-mediated-bearer-read-twin-gated",
-        12 => "secrets-opacity-mediated-bearer-write-or-twinless-read",
-        13 => "secrets-opacity-pass-through",
-        14 => "secrets-shared-basis",
-        15 => "secrets-use-policy-and-destination-pinning",
-        16 => "secrets-budgets",
-        17 => "locators",
-        18 => "non-discoverability",
-        19 => "effects",
-        20 => "authority-journal",
-        21 => "receipts",
-        22 => "budgets-cost-14-3",
-        23 => "burn-and-expiry",
-        24 => "exposure",
-        25 => "human-ceremonies",
-        26 => "wake",
-        27 => "metadata",
-        _ => panic!("invalid guarantee catalog key"),
-    }
-}
-
 const fn catalog_entry(
     key: u8,
     id: &'static str,
     assurance: AssuranceLevel,
     statement: &'static str,
 ) -> CatalogEntry {
-    assert!(catalog_id(key) == id);
     let (
         scope,
         issuer,

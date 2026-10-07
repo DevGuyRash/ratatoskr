@@ -676,9 +676,11 @@ fn evidence_claims_require_signature_and_running_build_context() {
     let mut forged_bytes = forged.signature.unwrap().to_bytes();
     forged_bytes[0] ^= 0x80;
     forged.signature = Some(Signature::from_bytes(&forged_bytes));
-    assert!(forged
-        .verify(&release_key.verifying_key(), &[4; 32], "sqlite")
-        .is_err());
+    assert!(
+        forged
+            .verify(&release_key.verifying_key(), &[4; 32], "sqlite")
+            .is_err()
+    );
     let capability = manifest.capabilities.keys().next().cloned().unwrap();
     assert!(
         manifest
@@ -1341,10 +1343,51 @@ fn normative_catalogs_and_status_registries_are_complete() {
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
-    assert!(rtk_labels::SECRET_LIMITS
-        .iter()
-        .any(|limit| limit.applicability == rtk_labels::SecretApplicability::PassThrough));
-    assert!(rtk_labels::SECRET_RESIDUALS
-        .iter()
-        .any(|residual| residual.applicability() == rtk_labels::SecretApplicability::TwinGated));
+    assert!(
+        rtk_labels::SECRET_LIMITS
+            .iter()
+            .any(|limit| limit.applicability == rtk_labels::SecretApplicability::PassThrough)
+    );
+    assert!(
+        rtk_labels::SECRET_RESIDUALS
+            .iter()
+            .any(|residual| residual.applicability() == rtk_labels::SecretApplicability::TwinGated)
+    );
+    let expected_ids = [
+        "confidentiality",
+        "host-confidentiality",
+        "admission",
+        "direct-space-lock",
+        "authenticity",
+        "completeness",
+        "authority",
+        "consent",
+        "secrets-containment",
+        "secrets-opacity-veiled",
+        "secrets-opacity-mediated-key-bound",
+        "secrets-opacity-mediated-bearer-read-twin-gated",
+        "secrets-opacity-mediated-bearer-write-or-twinless-read",
+        "secrets-opacity-pass-through",
+        "secrets-shared-basis",
+        "secrets-use-policy-and-destination-pinning",
+        "secrets-budgets",
+        "locators",
+        "non-discoverability",
+        "effects",
+        "authority-journal",
+        "receipts",
+        "budgets-cost-14-3",
+        "burn-and-expiry",
+        "exposure",
+        "human-ceremonies",
+        "wake",
+        "metadata",
+    ];
+    assert_eq!(
+        rtk_labels::guarantees::GUARANTEES
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
 }
