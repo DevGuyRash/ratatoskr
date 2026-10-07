@@ -147,6 +147,7 @@ pub(crate) struct Meter {
     pub usage: Usage,
     shared: SharedAccount,
     last: Instant,
+    time_finished: bool,
     pub deadline: Instant,
     windows: BTreeMap<String, Window>,
 }
@@ -163,6 +164,7 @@ impl Meter {
             usage: Usage::default(),
             shared,
             last: now,
+            time_finished: false,
             deadline,
             windows: BTreeMap::new(),
         };
@@ -189,19 +191,51 @@ impl Meter {
         let global = s.usage.field(axis);
         *global = global.saturating_sub(amount);
     }
+    /// Move a successfully committed state allocation to the instance owner.
+    pub fn retain_allocation(&mut self, bytes: u64) -> Result<()> {
+        self.usage.host_allocation = self
+            .usage
+            .host_allocation
+            .checked_sub(bytes)
+            .ok_or(Error::Host)?;
+        Ok(())
+    }
+    pub fn release_retained(&self, bytes: u64) -> Result<()> {
+        let mut account = self.shared.lock().map_err(|_| Error::Host)?;
+        account.usage.host_allocation = account
+            .usage
+            .host_allocation
+            .checked_sub(bytes)
+            .ok_or(Error::Host)?;
+        Ok(())
+    }
     pub fn check_time(&mut self) -> Result<()> {
         let now = Instant::now();
         let ms = now
             .duration_since(self.last)
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
-        if ms > 0 {
-            self.charge(MeterAxis::WallClock, ms)?;
-            self.last += Duration::from_millis(ms);
-        }
-        if now >= self.deadline {
+        let mut shared = self.shared.lock().map_err(|_| Error::Host)?;
+        self.usage.wall_clock_ms = self.usage.wall_clock_ms.saturating_add(ms);
+        shared.usage.wall_clock_ms = shared.usage.wall_clock_ms.saturating_add(ms);
+        self.last += Duration::from_millis(ms);
+        if now >= self.deadline
+            || self.usage.wall_clock_ms >= self.budgets.invocation.wall_clock.as_millis()
+            || shared.usage.wall_clock_ms >= self.budgets.instance.wall_clock.as_millis()
+        {
             return Err(Error::budget(MeterAxis::WallClock));
         }
+        Ok(())
+    }
+    /// Round the final fraction UP once, so repeated tiny invocations cannot
+    /// escape the aggregate instance wall-clock budget.
+    pub fn finish_time(&mut self) -> Result<()> {
+        self.check_time()?;
+        if Instant::now() > self.last {
+            self.charge(MeterAxis::WallClock, 1)?;
+            self.last = Instant::now();
+        }
+        self.time_finished = true;
         Ok(())
     }
     pub fn fuel_grant(&mut self, wanted: u64, need: u64) -> Result<u64> {
@@ -229,6 +263,14 @@ impl Meter {
         now: Timestamp,
     ) -> Result<()> {
         let mut s = self.shared.lock().map_err(|_| Error::Host)?;
+        s.windows.retain(|_, w| {
+            w.start.is_some_and(|start| {
+                now.saturating_since(start) < self.budgets.instance.external_window
+            })
+        });
+        if s.windows.len() >= 64 && !s.windows.contains_key(destination) {
+            return Err(Error::budget(MeterAxis::ExternalRequests));
+        }
         let local = self.windows.entry(destination.to_owned()).or_default();
         let global = s.windows.entry(destination.to_owned()).or_default();
         local.reset(now, self.budgets.invocation.external_window);
@@ -244,9 +286,38 @@ impl Meter {
         global.bytes += bytes;
         Ok(())
     }
+    pub fn refund_external_bytes(
+        &mut self,
+        destination: &str,
+        bytes: u64,
+        reserved_at: Timestamp,
+    ) -> Result<()> {
+        let mut shared = self.shared.lock().map_err(|_| Error::Host)?;
+        for window in [
+            self.windows.get_mut(destination),
+            shared.windows.get_mut(destination),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if window.start.is_some_and(|start| start <= reserved_at) {
+                window.bytes = window.bytes.saturating_sub(bytes);
+            }
+        }
+        Ok(())
+    }
 }
 impl Drop for Meter {
     fn drop(&mut self) {
+        if !self.time_finished {
+            let extra = Instant::now()
+                .duration_since(self.last)
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(u128::from(u64::MAX)) as u64;
+            let mut account = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            account.usage.wall_clock_ms = account.usage.wall_clock_ms.saturating_add(extra);
+        }
         for axis in [
             MeterAxis::LinearMemory,
             MeterAxis::HostAllocation,

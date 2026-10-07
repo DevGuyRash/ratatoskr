@@ -93,7 +93,7 @@ opaque-ke = { version = "3", default-features = false, features = ["ristretto255
 rsa = { version = "0.9", default-features = false }
 # Async, HTTP, WebSocket, TLS.
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 futures = { version = "0.3", default-features = false }
 bytes = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", default-features = false }

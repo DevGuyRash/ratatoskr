@@ -280,7 +280,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** `CancellationToken` and `TaskTracker` for structured task ownership (ED-19), codecs for framed IPC.
 - **Alternatives considered:** hand-rolled cancellation over `watch` channels (repeated in every service).
 - **Attack surface:** privileged position — framing codecs parse IPC bytes; unsafe/native — 29 `unsafe` sites; reachable code — codecs and synchronization helpers; publishers — 23 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `rt` (its defaults are empty).
+- **Features:** `default-features = false`; `rt` (its defaults are empty).
 
 ### `futures`
 

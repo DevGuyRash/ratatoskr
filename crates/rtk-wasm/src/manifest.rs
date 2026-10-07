@@ -278,6 +278,7 @@ pub struct Grant {
     pub principal: PrincipalId,
     pub operation: ExtensionKind,
     pub capability: Capability,
+    /// One invocation of this request; consumed at admission, including on trap.
     pub invocation: Option<RequestId>,
     pub expires_at: Timestamp,
 }

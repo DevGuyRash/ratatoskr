@@ -103,7 +103,8 @@ pub struct InvocationResult {
 pub struct EffectReport {
     pub generation: Generation,
     pub attempt: AttemptRecord,
-    pub outcome: Outcome,
+    pub status: rtk_proto::OutcomeStatus,
+    pub outcome: Option<Outcome>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SwapStatus {
@@ -235,7 +236,8 @@ impl ExtensionInstance {
         }
         Ok(())
     }
-    /// Tightening cancels calls immediately, including blocked host calls. A handle
+    /// Conservatively cancels ALL active calls, including blocked host calls, even
+    /// when a call has not used this capability yet. A handle
     /// opened under this capability cannot be used after a later regrant.
     pub fn revoke(&self, capability: &Capability) -> Result<()> {
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
@@ -272,15 +274,26 @@ impl ExtensionInstance {
             .active
             .len())
     }
+    /// Runs synchronously; async drivers should use `spawn_blocking`. Host waits
+    /// yield multithread Tokio workers with `block_in_place`; a current-thread
+    /// runtime cannot provide cancellable host waits and returns `capability-absent`.
     pub fn invoke(
         &self,
         scope: InvocationScope,
         input: InvocationInput,
     ) -> Result<InvocationResult> {
-        let (module, export, mut host) = self.prepare(scope, input)?;
+        let prepared = self.prepare(scope, input)?;
+        self.run_prepared(prepared)
+    }
+    pub(crate) fn run_prepared(
+        &self,
+        prepared: (CompiledExtension, String, HostContext),
+    ) -> Result<InvocationResult> {
+        let (module, export, mut host) = prepared;
         host.check()?;
         let (value, mut host) = module.execute(host, &export)?;
         host.check()?;
+        host.meter.finish_time()?;
         if host.state_changed {
             let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
             if c.generation != host.generation {
@@ -290,6 +303,8 @@ impl ExtensionInstance {
                 return Err(Error::StateConflict);
             }
             c.state_version = c.state_version.checked_add(1).ok_or(Error::Host)?;
+            host.meter.retain_allocation(host.state.len() as u64)?;
+            host.meter.release_retained(c.state.len() as u64)?;
             c.state = std::mem::replace(&mut host.state, Zeroizing::new(Vec::new()));
         }
         Ok(InvocationResult {
@@ -299,7 +314,7 @@ impl ExtensionInstance {
             usage: host.meter.usage.clone(),
         })
     }
-    fn prepare(
+    pub(crate) fn prepare(
         &self,
         scope: InvocationScope,
         input: InvocationInput,
@@ -307,6 +322,14 @@ impl ExtensionInstance {
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
         if c.quiescing {
             return Err(Error::Quiescing);
+        }
+        let header = match &input {
+            InvocationInput::Broker(h) => Some(h),
+            InvocationInput::Endpoint { header, .. } => header.as_ref(),
+            InvocationInput::Empty => None,
+        };
+        if header.is_some_and(|h| h.space != scope.space) {
+            return Err(Error::Refused(Outcome::TargetMismatch));
         }
         let op = c.module.manifest().operation(&scope.operation)?.clone();
         match (&input, c.module.manifest().side) {
@@ -331,7 +354,7 @@ impl ExtensionInstance {
         }
         let mut meter = Meter::new(self.inner.budgets, self.inner.account.clone())?;
         // Runtime stack reservation and retained state are charged BEFORE copying.
-        meter.charge(MeterAxis::HostAllocation, 128 * 1024 + c.state.len() as u64)?;
+        meter.charge(MeterAxis::HostAllocation, 192 * 1024 + c.state.len() as u64)?;
         let invocation = c.next_invocation;
         c.next_invocation = c.next_invocation.checked_add(1).ok_or(Error::Host)?;
         let cancel = CancellationToken::new();
@@ -340,6 +363,19 @@ impl ExtensionInstance {
         let generation = c.generation;
         let state = c.state.clone();
         let state_version = c.state_version;
+        let mut invocation_grants = Vec::new();
+        c.grants.retain(|g| {
+            if g.invocation == Some(scope.request)
+                && g.space == scope.space
+                && g.principal == scope.principal
+                && g.operation == scope.operation
+            {
+                invocation_grants.push(g.clone());
+                false
+            } else {
+                true
+            }
+        });
         drop(c);
         let lease = InvocationLease {
             inner: self.inner.clone(),
@@ -357,6 +393,7 @@ impl ExtensionInstance {
             state_version,
             input,
             false,
+            invocation_grants,
         )?;
         Ok((
             module.clone(),
@@ -429,13 +466,26 @@ impl ExtensionInstance {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
         c.quiescing = true;
+        let terminal_deadline = deadline
+            .checked_add(Duration::from_millis(500))
+            .ok_or(Error::Invalid(Invalid::Limits))?;
         while !c.active.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 for token in c.active.values() {
                     token.cancel();
                 }
-                c = self.inner.finished.wait(c).map_err(|_| Error::Host)?;
+                let remaining = terminal_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    c.grants.clear();
+                    return Err(Error::QuiesceTimeout);
+                }
+                c = self
+                    .inner
+                    .finished
+                    .wait_timeout(c, remaining)
+                    .map_err(|_| Error::Host)?
+                    .0;
             } else {
                 c = self
                     .inner
@@ -446,6 +496,27 @@ impl ExtensionInstance {
             }
         }
         let old = c.module.clone();
+        let scratch = c.state.len() as u64
+            + u64::from(
+                old.manifest()
+                    .state
+                    .as_ref()
+                    .map_or(0, |s| s.max_bytes)
+                    .max(new.manifest().state.as_ref().map_or(0, |s| s.max_bytes)),
+            );
+        let reservation = (|| {
+            let mut m = Meter::new(self.inner.budgets, self.inner.account.clone())?;
+            m.refund(MeterAxis::Concurrency, 1);
+            m.charge(MeterAxis::HostAllocation, scratch)?;
+            Ok::<_, Error>(m)
+        })();
+        let mut swap_meter = match reservation {
+            Ok(m) => m,
+            Err(e) => {
+                c.quiescing = false;
+                return Err(e);
+            }
+        };
         let snapshot = c.state.clone();
         c.generation = next;
         c.grants.clear();
@@ -463,6 +534,8 @@ impl ExtensionInstance {
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
         let status = match migration {
             Ok(state) => {
+                swap_meter.retain_allocation(state.len() as u64)?;
+                swap_meter.release_retained(c.state.len() as u64)?;
                 c.module = new;
                 c.state = state;
                 c.grants = grants.into_iter().map(|(_, g)| g).collect();
@@ -512,7 +585,7 @@ impl ExtensionInstance {
             operation: op.name.clone(),
         };
         let mut meter = Meter::new(self.inner.budgets, self.inner.account.clone())?;
-        meter.charge(MeterAxis::HostAllocation, 128 * 1024 + state.len() as u64)?;
+        meter.charge(MeterAxis::HostAllocation, 192 * 1024 + state.len() as u64)?;
         let mut host = HostContext::new(
             self.inner.clone(),
             generation,
@@ -525,10 +598,17 @@ impl ExtensionInstance {
             0,
             InvocationInput::Empty,
             true,
+            Vec::new(),
         )?;
         host.manifest = module.manifest().clone();
         let (result, host) = module.execute(host, export)?;
-        if result != 0 {
+        if result != 0
+            || module
+                .manifest()
+                .state
+                .as_ref()
+                .is_some_and(|schema| host.state.len() > schema.max_bytes as usize)
+        {
             return Err(Error::Invalid(Invalid::StateSchema));
         }
         Ok(host.state)

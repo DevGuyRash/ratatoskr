@@ -1,5 +1,12 @@
 //! WASM extension contracts and runtimes (PRD §16, §6.1, §6.4; architecture tier 3).
 //!
+//! Public entry points: [`ExtensionHost`], [`WasmiHost`], [`select_runtime`],
+//! [`ExtensionPackage`], [`CompiledExtension`], [`ExtensionInstance`], [`Budgets`],
+//! [`GrantAuthority`]/[`Grant`], [`Declaration`], [`InvocationScope`],
+//! [`InvocationInput`], [`ExtensionRegistry`], and [`HandleTable`].
+//! [`HostGateway`] is the existing effect-runner/custodian assembly boundary.
+//! The crate README specifies the guest ABI and supervisor obligations.
+//!
 //! Modules are signed and pinned, capabilities are separately granted, and every
 //! invocation is metered and isolated from failed state updates. No WASI or ambient
 //! filesystem, credential, socket or process access is linked into a guest.
@@ -25,7 +32,8 @@ pub use rtk_types::MeterAxis;
 #[cfg(feature = "wasmtime")]
 pub use runtime::WasmtimeHost;
 pub use runtime::{
-    CompiledExtension, ExtensionHost, Runtime, ValidatedImport, WasmiHost, validate_module,
+    CompiledExtension, ExtensionHost, Runtime, ValidatedImport, WasmiHost, select_runtime,
+    validate_module,
 };
 pub use services::*;
 

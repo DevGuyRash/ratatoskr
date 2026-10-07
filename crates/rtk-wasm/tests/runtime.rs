@@ -251,9 +251,100 @@ fn modules_are_validated_before_instantiation() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
     #[test]
-    fn arbitrary_modules_and_host_offsets_never_panic(bytes in proptest::collection::vec(any::<u8>(),0..4096),ptr in any::<i64>(),len in any::<i64>()){
+    fn arbitrary_modules_and_host_offsets_never_panic(bytes in proptest::collection::vec(any::<u8>(),0..4096),ptr in any::<i64>(),len in any::<i64>(),kind in any::<i64>()){
         let _=validate_module(&bytes,&manifest([]));
-        let w=module(&["emit"],&format!("i64.const {ptr} i64.const {len} i64.const 0 call $emit drop i32.const 0"));
+        let w=module(&["emit"],&format!("i64.const {ptr} i64.const {len} i64.const {kind} call $emit drop i32.const 0"));
         let instance=install(&WasmiHost::new(),manifest([Capability::Output]),&w,Budgets::default());authorize(&instance,[Capability::Output]);let _=instance.invoke(scope(),InvocationInput::Empty);
+    }
+}
+
+#[test]
+fn unknown_or_unbuilt_runtime_is_absent() {
+    assert_eq!(
+        select_runtime("homemade").err().unwrap().outcome(),
+        Outcome::CapabilityAbsent
+    );
+    #[cfg(not(feature = "wasmtime"))]
+    assert_eq!(
+        select_runtime("wasmtime").err().unwrap().outcome(),
+        Outcome::CapabilityAbsent
+    );
+}
+#[test]
+fn differential_numeric_results_and_traps() {
+    for body in [
+        "i32.const 2147483647 i32.const 1 i32.add",
+        "f32.const nan:0x1234 f32.const 1 f32.add i32.reinterpret_f32",
+        "i32.const 10 i32.const 0 i32.div_s",
+        "i32.const 65536 i32.load",
+    ] {
+        let mut expected = None;
+        for host in runtimes() {
+            let inst = install(&*host, manifest([]), &module(&[], body), Budgets::default());
+            let result = inst
+                .invoke(scope(), InvocationInput::Empty)
+                .map(|v| v.value)
+                .map_err(|e| e.outcome());
+            if let Some(expected) = &expected {
+                assert_eq!(&result, expected, "{body}");
+            } else {
+                expected = Some(result);
+            }
+        }
+    }
+}
+#[test]
+fn minimum_integer_kind_is_refused_without_panicking() {
+    let inst = install(
+        &WasmiHost::new(),
+        manifest([Capability::Output]),
+        &module(
+            &["emit"],
+            "i64.const 0 i64.const 1 i64.const -9223372036854775808 call $emit drop i32.const 0",
+        ),
+        Budgets::default(),
+    );
+    authorize(&inst, [Capability::Output]);
+    assert!(inst.invoke(scope(), InvocationInput::Empty).is_err());
+}
+
+#[test]
+fn concurrent_invocations_cannot_overspend_instance_fuel() {
+    for host in runtimes() {
+        let mut budgets = Budgets::default();
+        budgets.invocation.fuel = 1000;
+        budgets.instance.fuel = 5000;
+        let instance = install(
+            &*host,
+            manifest([]),
+            &module(&[], "(loop $loop br $loop) i32.const 0"),
+            budgets,
+        );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|threads| {
+            let mut workers = vec![];
+            for _ in 0..8 {
+                let instance = instance.clone();
+                let barrier = barrier.clone();
+                workers.push(threads.spawn(move || {
+                    barrier.wait();
+                    instance
+                        .invoke(scope(), InvocationInput::Empty)
+                        .err()
+                        .unwrap()
+                        .outcome()
+                }));
+            }
+            for w in workers {
+                assert!(matches!(
+                    w.join().unwrap(),
+                    Outcome::ExtensionBudgetExceeded {
+                        axis: MeterAxis::Fuel | MeterAxis::Concurrency
+                    }
+                ));
+            }
+        });
+        assert!(instance.usage().unwrap().fuel <= 5000);
+        assert_eq!(instance.active_invocations().unwrap(), 0);
     }
 }

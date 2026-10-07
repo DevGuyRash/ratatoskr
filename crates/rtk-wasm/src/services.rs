@@ -68,11 +68,15 @@ pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>
 /// from `begin`, preserve cancelled/unknown attempts for reconciliation, and obey
 /// the response cap in `use_secret`. Dropped futures must cancel their local I/O.
 /// The extension host never accepts a guest-created journal acknowledgment.
+pub enum EffectRequest<'a> {
+    Network(&'a NetworkRequest),
+    Secret(&'a SecretRequest),
+}
 pub trait HostGateway: Send + Sync {
     fn begin<'a>(
         &'a self,
         context: &'a EffectContext,
-        request: &'a NetworkRequest,
+        request: EffectRequest<'a>,
     ) -> HostFuture<'a, JournaledAttempt>;
     fn finish<'a>(
         &'a self,
@@ -85,6 +89,7 @@ pub trait HostGateway: Send + Sync {
         &'a self,
         context: &'a EffectContext,
         request: &'a SecretRequest,
+        attempt: &'a JournaledAttempt,
     ) -> HostFuture<'a, Zeroizing<Vec<u8>>>;
 }
 

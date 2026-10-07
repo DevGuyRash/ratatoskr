@@ -16,6 +16,8 @@ pub enum Error {
     StaleHandle,
     #[error("extension reentrancy denied")]
     Reentrancy,
+    #[error("extension did not quiesce; supervisor termination required")]
+    QuiesceTimeout,
     #[error("extension is quiescing")]
     Quiescing,
     #[error("extension state changed concurrently")]
@@ -54,10 +56,16 @@ impl HasOutcome for Error {
             Self::StaleHandle => Outcome::Fenced,
             Self::Reentrancy => Outcome::PolicyDenied,
             Self::Quiescing | Self::StateConflict => Outcome::Overloaded,
-            Self::Cancelled => Outcome::TimedOut,
+            Self::Cancelled | Self::QuiesceTimeout => Outcome::TimedOut,
             Self::Trap | Self::Host => Outcome::Failed,
         }
     }
 }
 impl wasmi::errors::HostError for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl HasOutcome for Invalid {
+    fn outcome(&self) -> Outcome {
+        Outcome::Malformed
+    }
+}

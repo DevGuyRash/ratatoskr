@@ -1,7 +1,57 @@
 use crate::{Error, Invalid, MeterAxis, Result};
 use crate::{host::HostContext, runtime::HostFunction};
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
 use wasmtime::{Caller, Linker, Store};
+/// Engine-global epochs have one ticker, kept alive by compiled modules. Drop
+/// wakes and joins it, so neither hosts nor invocations detach background work.
+#[derive(Clone)]
+pub(crate) struct EpochEngine {
+    pub engine: wasmtime::Engine,
+    _ticker: Arc<EpochTicker>,
+}
+struct EpochTicker {
+    stop: mpsc::SyncSender<()>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+impl EpochEngine {
+    pub fn new(engine: wasmtime::Engine) -> Result<Self> {
+        let (stop, receiver) = mpsc::sync_channel(1);
+        let ticking = engine.clone();
+        let worker = std::thread::Builder::new()
+            .name("rtk-wasm-epoch".into())
+            .spawn(move || {
+                while receiver.recv_timeout(Duration::from_millis(2))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    ticking.increment_epoch();
+                }
+            })
+            .map_err(|_| Error::Host)?;
+        Ok(Self {
+            engine,
+            _ticker: Arc::new(EpochTicker {
+                stop,
+                worker: Mutex::new(Some(worker)),
+            }),
+        })
+    }
+}
+impl Drop for EpochTicker {
+    fn drop(&mut self) {
+        let _ = self.stop.try_send(());
+        if let Some(worker) = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = worker.join();
+        }
+    }
+}
 impl wasmtime::ResourceLimiter for HostContext {
     fn memory_growing(
         &mut self,
@@ -99,12 +149,13 @@ fn host_call(
     Ok(value)
 }
 pub(crate) fn execute(
-    engine: &wasmtime::Engine,
+    engine: &EpochEngine,
     module: &wasmtime::Module,
     imports: &[HostFunction],
     host: HostContext,
     export: &str,
 ) -> Result<(i32, HostContext)> {
+    let engine = &engine.engine;
     let mut store = Store::new(engine, host);
     store.limiter(|host| host);
     store.set_epoch_deadline(1);
@@ -133,20 +184,7 @@ pub(crate) fn execute(
     // Reserve all guest fuel atomically across instances; unused fuel is refunded.
     let grant = store.data_mut().meter.fuel_grant(u64::MAX, 0)?;
     store.set_fuel(grant).map_err(|_| Error::Host)?;
-    let result = std::thread::scope(|scope| {
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-        let watchdog = scope.spawn(move || {
-            while done_rx.recv_timeout(Duration::from_millis(2))
-                == Err(mpsc::RecvTimeoutError::Timeout)
-            {
-                engine.increment_epoch();
-            }
-        });
-        let result = func.call(&mut store, ()).map_err(|e| classify(&e));
-        drop(done_tx);
-        watchdog.join().map_err(|_| Error::Host)?;
-        result
-    });
+    let result = func.call(&mut store, ()).map_err(|e| classify(&e));
     let remaining = store.get_fuel().map_err(|_| Error::Host)?;
     store.data_mut().meter.refund(MeterAxis::Fuel, remaining);
     let value = result?;

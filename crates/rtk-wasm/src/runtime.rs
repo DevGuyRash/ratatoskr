@@ -60,7 +60,7 @@ impl CompiledExtension {
 pub(crate) enum Backend {
     Wasmi(wasmi::Engine, Arc<wasmi::Module>),
     #[cfg(feature = "wasmtime")]
-    Wasmtime(wasmtime::Engine, Arc<wasmtime::Module>),
+    Wasmtime(crate::wasmtime_runtime::EpochEngine, Arc<wasmtime::Module>),
 }
 
 #[derive(Clone)]
@@ -274,10 +274,10 @@ fn validate_inner(bytes: &[u8], manifest: &Manifest) -> Result<Vec<HostFunction>
                     if imports.contains(&f) {
                         return Err(Error::Invalid(Invalid::Abi));
                     }
-                    if let Some(c) = f.capability() {
-                        if !manifest.capabilities.contains(&c) {
-                            return Err(Error::Refused(Outcome::CapabilityAbsent));
-                        }
+                    if let Some(c) = f.capability()
+                        && !manifest.capabilities.contains(&c)
+                    {
+                        return Err(Error::Refused(Outcome::CapabilityAbsent));
                     }
                     if f == HostFunction::Http
                         && !manifest
@@ -384,7 +384,7 @@ fn validate_inner(bytes: &[u8], manifest: &Manifest) -> Result<Vec<HostFunction>
 #[cfg(feature = "wasmtime")]
 #[derive(Clone)]
 pub struct WasmtimeHost {
-    engine: wasmtime::Engine,
+    engine: crate::wasmtime_runtime::EpochEngine,
 }
 #[cfg(feature = "wasmtime")]
 impl WasmtimeHost {
@@ -395,7 +395,9 @@ impl WasmtimeHost {
             .cranelift_nan_canonicalization(true)
             .max_wasm_stack(128 * 1024);
         let engine = wasmtime::Engine::new(&c).map_err(|_| Error::Host)?;
-        Ok(Self { engine })
+        Ok(Self {
+            engine: crate::wasmtime_runtime::EpochEngine::new(engine)?,
+        })
     }
 }
 #[cfg(feature = "wasmtime")]
@@ -411,13 +413,25 @@ impl ExtensionHost for WasmtimeHost {
     ) -> Result<CompiledExtension> {
         package.verify(signer, pin)?;
         let imports = validate_inner(&package.wasm, &package.manifest)?;
-        let module = wasmtime::Module::new(&self.engine, &package.wasm)
+        let module = wasmtime::Module::new(&self.engine.engine, &package.wasm)
             .map_err(|_| Error::Invalid(Invalid::Module))?;
         Ok(CompiledExtension {
             manifest: package.manifest.clone(),
-            hash: pin,
+            hash: sha256(&package.wasm),
             backend: Backend::Wasmtime(self.engine.clone(), Arc::new(module)),
             imports,
         })
+    }
+}
+
+/// Build-supported runtime selection. No first-party interpreter is installed;
+/// unknown names (including a homemade interpreter) and a disabled Wasmtime
+/// feature return `capability-absent`, never a weaker substitute.
+pub fn select_runtime(name: &str) -> Result<Box<dyn ExtensionHost>> {
+    match name {
+        "wasmi" => Ok(Box::new(WasmiHost::new())),
+        #[cfg(feature = "wasmtime")]
+        "wasmtime" => Ok(Box::new(WasmtimeHost::new()?)),
+        _ => Err(Error::Refused(Outcome::CapabilityAbsent)),
     }
 }

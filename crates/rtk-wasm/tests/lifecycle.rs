@@ -1,0 +1,413 @@
+mod common;
+use common::*;
+use rtk_types::{DurationMs, Generation, HasOutcome, MeterAxis, Outcome, RegistrationId};
+use rtk_wasm::*;
+
+fn state_manifest() -> Manifest {
+    let mut m = manifest([Capability::State]);
+    m.state = Some(StateSchema {
+        name: "test.example.state-v1".parse().unwrap(),
+        max_bytes: 64,
+    });
+    m
+}
+fn state_module(migrate: &str, health: &str) -> String {
+    format!(
+        r#"(module
+      (import "rtk" "state_len" (func $len (param i64 i64 i64) (result i64)))
+      (import "rtk" "state_read" (func $read (param i64 i64 i64) (result i64)))
+      (import "rtk" "state_write" (func $write (param i64 i64 i64) (result i64)))
+      (memory (export "memory") 1) (data (i32.const 0) "\2a")
+      (func (export "run") (result i32)
+        i64.const 0 i64.const 0 i64.const 0 call $len i64.eqz
+        if i64.const 0 i64.const 1 i64.const 0 call $write drop end
+        i64.const 0 i64.const 0 i64.const 1 call $read drop i32.const 0 i32.load8_u)
+      (func (export "export_state") (result i32) i32.const 0)
+      (func (export "migrate") (result i32) {migrate})
+      (func (export "health_check") (result i32) {health}))"#
+    )
+}
+#[test]
+fn hot_swap_migrates_and_rollback_restores_snapshot_under_fresh_generation() {
+    for host in runtimes() {
+        let instance = install(
+            &*host,
+            state_manifest(),
+            &state_module("i32.const 0", "i32.const 0"),
+            Budgets::default(),
+        );
+        authorize(&instance, [Capability::State]);
+        assert_eq!(
+            instance
+                .invoke(scope(), InvocationInput::Empty)
+                .unwrap()
+                .value,
+            42
+        );
+        let new = compiled(
+            &*host,
+            state_manifest(),
+            &state_module(
+                "i32.const 0 i32.const 99 i32.store8 i64.const 0 i64.const 1 i64.const 0 call $write drop i32.const 0",
+                "i32.const 0",
+            ),
+        );
+        let (a, g) = grant_set(Generation(2), [Capability::State]);
+        let report = instance
+            .hot_swap(
+                new,
+                g.into_iter().map(|g| (a.clone(), g)).collect(),
+                None,
+                DurationMs::from_secs(1),
+            )
+            .unwrap();
+        assert!(matches!(report.status, SwapStatus::Activated));
+        assert_eq!(report.generation, Generation(2));
+        assert_eq!(
+            instance
+                .invoke(scope(), InvocationInput::Empty)
+                .unwrap()
+                .value,
+            99
+        );
+        for (migrate, health) in [
+            ("i32.const 1", "i32.const 0"),
+            (
+                "i32.const 0 i32.const 17 i32.store8 i64.const 0 i64.const 1 i64.const 0 call $write drop i32.const 0",
+                "i32.const 1",
+            ),
+        ] {
+            let old = instance.generation().unwrap();
+            let new = compiled(&*host, state_manifest(), &state_module(migrate, health));
+            let report = instance
+                .hot_swap(new, vec![], None, DurationMs::from_secs(1))
+                .unwrap();
+            assert!(matches!(report.status, SwapStatus::RolledBack { .. }));
+            assert_eq!(report.generation, Generation(old.0 + 2));
+            assert_eq!(
+                instance
+                    .invoke(scope(), InvocationInput::Empty)
+                    .err()
+                    .unwrap()
+                    .outcome(),
+                Outcome::CapabilityAbsent
+            );
+            authorize(&instance, [Capability::State]);
+            assert_eq!(
+                instance
+                    .invoke(scope(), InvocationInput::Empty)
+                    .unwrap()
+                    .value,
+                99
+            );
+        }
+    }
+}
+#[test]
+fn failed_invocation_does_not_commit_partial_state() {
+    let host = WasmiHost::new();
+    let instance = install(
+        &host,
+        state_manifest(),
+        &state_module("i32.const 0", "i32.const 0"),
+        Budgets::default(),
+    );
+    authorize(&instance, [Capability::State]);
+    assert_eq!(
+        instance
+            .invoke(scope(), InvocationInput::Empty)
+            .unwrap()
+            .value,
+        42
+    );
+    let trapped=state_module("i32.const 0","i32.const 0").replace("i32.const 0 i32.load8_u)","i32.const 0 i32.const 17 i32.store8 i64.const 0 i64.const 1 i64.const 0 call $write drop unreachable)");
+    let new = compiled(&host, state_manifest(), &trapped);
+    let (a, g) = grant_set(Generation(2), [Capability::State]);
+    instance
+        .hot_swap(
+            new,
+            g.into_iter().map(|g| (a.clone(), g)).collect(),
+            None,
+            DurationMs::from_secs(1),
+        )
+        .unwrap();
+    assert!(instance.invoke(scope(), InvocationInput::Empty).is_err());
+    let new = compiled(
+        &host,
+        state_manifest(),
+        &state_module("i32.const 0", "i32.const 0"),
+    );
+    let (a, g) = grant_set(Generation(3), [Capability::State]);
+    instance
+        .hot_swap(
+            new,
+            g.into_iter().map(|g| (a.clone(), g)).collect(),
+            None,
+            DurationMs::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(
+        instance
+            .invoke(scope(), InvocationInput::Empty)
+            .unwrap()
+            .value,
+        42
+    );
+}
+#[test]
+fn expansion_requires_separate_authorization_before_quiescing() {
+    let host = WasmiHost::new();
+    let instance = install(
+        &host,
+        manifest([]),
+        &module(&[], "i32.const 7"),
+        Budgets::default(),
+    );
+    let new = compiled(
+        &host,
+        manifest([Capability::Output]),
+        &module(
+            &["emit"],
+            "i64.const 0 i64.const 1 i64.const 0 call $emit drop i32.const 8",
+        ),
+    );
+    assert_eq!(
+        instance
+            .hot_swap(new.clone(), vec![], None, DurationMs::ZERO)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(instance.generation().unwrap(), Generation(1));
+    assert_eq!(
+        instance
+            .invoke(scope(), InvocationInput::Empty)
+            .unwrap()
+            .value,
+        7
+    );
+    let (a, g) = grant_set(Generation(2), [Capability::Output]);
+    instance
+        .hot_swap(
+            new,
+            g.into_iter().map(|g| (a.clone(), g)).collect(),
+            None,
+            DurationMs::ZERO,
+        )
+        .unwrap();
+    assert_eq!(
+        instance
+            .invoke(scope(), InvocationInput::Empty)
+            .unwrap()
+            .value,
+        8
+    );
+}
+#[test]
+fn reentry_requires_declaration_and_is_metered() {
+    let w = r#"(module (import "rtk" "reenter" (func $r (param i64 i64 i64) (result i64))) (func (export "callback") (result i32) i32.const 7) (func (export "run") (result i32) i64.const 0 i64.const 0 i64.const 0 call $r i32.wrap_i64))"#;
+    for host in runtimes() {
+        for reentrant in [false, true] {
+            let mut m = manifest([Capability::Resources]);
+            m.reentrant = reentrant;
+            let instance = install(&*host, m, w, Budgets::default());
+            authorize(&instance, [Capability::Resources]);
+            let result = instance.invoke(scope(), InvocationInput::Empty);
+            if reentrant {
+                assert_eq!(result.unwrap().value, 7);
+            } else {
+                assert_eq!(result.err().unwrap().outcome(), Outcome::PolicyDenied);
+            }
+        }
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_host_call_obeys_deadline_and_swap_cancels_it() {
+    for host in runtimes() {
+        let w = module(
+            &["timer_new", "timer_wait"],
+            "i64.const 10000 i64.const 0 i64.const 0 call $timer_new i64.const 0 i64.const 0 call $timer_wait drop i32.const 1",
+        );
+        let mut budgets = Budgets::default();
+        budgets.invocation.wall_clock = DurationMs::from_millis(40);
+        let services = HostServices {
+            async_runtime: Some(tokio::runtime::Handle::current()),
+            ..HostServices::default()
+        };
+        let instance = ExtensionInstance::install(
+            RegistrationId::from_bytes([4; 16]),
+            compiled(&*host, manifest([Capability::Timer]), &w),
+            Placement::Endpoint,
+            budgets,
+            services.clone(),
+        )
+        .unwrap();
+        authorize(&instance, [Capability::Timer]);
+        let start = std::time::Instant::now();
+        let old = instance.clone();
+        let result =
+            tokio::task::spawn_blocking(move || old.invoke(scope(), InvocationInput::Empty))
+                .await
+                .unwrap();
+        assert_eq!(
+            result.err().unwrap().outcome(),
+            Outcome::ExtensionBudgetExceeded {
+                axis: MeterAxis::WallClock
+            }
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(instance.active_invocations().unwrap(), 0);
+        let instance = ExtensionInstance::install(
+            RegistrationId::from_bytes([4; 16]),
+            compiled(&*host, manifest([Capability::Timer]), &w),
+            Placement::Endpoint,
+            Budgets::default(),
+            services,
+        )
+        .unwrap();
+        authorize(&instance, [Capability::Timer]);
+        let old = instance.clone();
+        let running =
+            tokio::task::spawn_blocking(move || old.invoke(scope(), InvocationInput::Empty));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while instance.usage().unwrap().concurrency < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let replacement = compiled(&*host, manifest([]), &module(&[], "i32.const 22"));
+        let swapper = instance.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            swapper.hot_swap(replacement, vec![], None, DurationMs::from_millis(1))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(report.status, SwapStatus::Activated));
+        assert!(matches!(running.await.unwrap(), Err(Error::Cancelled)));
+        assert_eq!(
+            instance
+                .invoke(scope(), InvocationInput::Empty)
+                .unwrap()
+                .value,
+            22
+        );
+    }
+}
+#[test]
+fn instance_output_budget_survives_invocation_cleanup() {
+    let mut b = Budgets::default();
+    b.instance.output = 7;
+    let instance = install(
+        &WasmiHost::new(),
+        manifest([Capability::Output]),
+        &module(
+            &["emit"],
+            "i64.const 0 i64.const 5 i64.const 0 call $emit drop i32.const 0",
+        ),
+        b,
+    );
+    authorize(&instance, [Capability::Output]);
+    instance.invoke(scope(), InvocationInput::Empty).unwrap();
+    assert_eq!(
+        instance
+            .invoke(scope(), InvocationInput::Empty)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::ExtensionBudgetExceeded {
+            axis: MeterAxis::Output
+        }
+    );
+}
+
+#[test]
+fn invocation_grants_expire_on_return_and_state_stays_accounted() {
+    let host = WasmiHost::new();
+    let w = module(
+        &["emit"],
+        "i64.const 0 i64.const 1 i64.const 0 call $emit drop i32.const 0",
+    );
+    let instance = install(
+        &host,
+        manifest([Capability::Output]),
+        &w,
+        Budgets::default(),
+    );
+    let (a, mut grants) = grant_set(Generation(1), [Capability::Output]);
+    grants[0].invocation = Some(scope().request);
+    instance.grant(&a, grants.remove(0)).unwrap();
+    instance.invoke(scope(), InvocationInput::Empty).unwrap();
+    assert_eq!(
+        instance
+            .invoke(scope(), InvocationInput::Empty)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    let instance = install(
+        &host,
+        state_manifest(),
+        &state_module("i32.const 0", "i32.const 0"),
+        Budgets::default(),
+    );
+    authorize(&instance, [Capability::State]);
+    instance.invoke(scope(), InvocationInput::Empty).unwrap();
+    assert_eq!(instance.usage().unwrap().host_allocation, 1);
+    instance.invoke(scope(), InvocationInput::Empty).unwrap();
+    assert_eq!(instance.usage().unwrap().host_allocation, 1);
+}
+#[test]
+fn maintenance_cannot_use_user_capabilities() {
+    let host = WasmiHost::new();
+    let mut m = state_manifest();
+    m.capabilities.insert(Capability::Output);
+    let old = state_module("i32.const 0", "i32.const 0").replacen(
+        "(module",
+        "(module (import \"rtk\" \"emit\" (func $emit (param i64 i64 i64) (result i64)))",
+        1,
+    );
+    let instance = install(&host, m.clone(), &old, Budgets::default());
+    authorize(&instance, [Capability::State, Capability::Output]);
+    instance.invoke(scope(), InvocationInput::Empty).unwrap();
+    let new=old.replace("(export \"migrate\") (result i32) i32.const 0","(export \"migrate\") (result i32) i64.const 0 i64.const 1 i64.const 0 call $emit drop i32.const 0");
+    let report = instance
+        .hot_swap(compiled(&host, m, &new), vec![], None, DurationMs::ZERO)
+        .unwrap();
+    assert!(matches!(
+        report.status,
+        SwapStatus::RolledBack {
+            cause: Error::Refused(Outcome::CapabilityAbsent)
+        }
+    ));
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synchronous_invoke_on_tokio_worker_does_not_panic() {
+    let w = module(
+        &["timer_new", "timer_wait"],
+        "i64.const 1 i64.const 0 i64.const 0 call $timer_new i64.const 0 i64.const 0 call $timer_wait drop i32.const 3",
+    );
+    let services = HostServices {
+        async_runtime: Some(tokio::runtime::Handle::current()),
+        ..HostServices::default()
+    };
+    let instance = ExtensionInstance::install(
+        RegistrationId::from_bytes([4; 16]),
+        compiled(&WasmiHost::new(), manifest([Capability::Timer]), &w),
+        Placement::Endpoint,
+        Budgets::default(),
+        services,
+    )
+    .unwrap();
+    authorize(&instance, [Capability::Timer]);
+    assert_eq!(
+        instance
+            .invoke(scope(), InvocationInput::Empty)
+            .unwrap()
+            .value,
+        3
+    );
+}

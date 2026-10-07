@@ -29,6 +29,7 @@ pub(crate) struct HostContext {
     pub limiter_error: Option<Error>,
     pub depth: u32,
     maintenance: bool,
+    invocation_grants: Vec<Grant>,
     // Last: resources and meter are released before quiescence is signalled.
     _lease: Option<InvocationLease>,
 }
@@ -46,6 +47,7 @@ impl HostContext {
         state_version: u64,
         input: InvocationInput,
         maintenance: bool,
+        invocation_grants: Vec<Grant>,
     ) -> Result<Self> {
         let manifest = inner
             .control
@@ -92,6 +94,7 @@ impl HostContext {
             limiter_error: None,
             depth: 0,
             maintenance,
+            invocation_grants,
             _lease: lease,
         })
     }
@@ -123,7 +126,7 @@ impl HostContext {
         }
         let now = self.inner.services.clock.now();
         let c = self.inner.control.lock().map_err(|_| Error::Host)?;
-        if !c.grants.iter().any(|g| {
+        if !c.grants.iter().chain(&self.invocation_grants).any(|g| {
             g.instance == self.inner.id
                 && g.generation == self.generation
                 && g.space == self.scope.space
@@ -220,7 +223,11 @@ impl HostContext {
                         self.manifest
                             .kinds
                             .iter()
-                            .nth(usize::try_from(c - 1).map_err(|_| Error::Invalid(Invalid::Abi))?)
+                            .nth(
+                                c.checked_sub(1)
+                                    .and_then(|n| usize::try_from(n).ok())
+                                    .ok_or(Error::Invalid(Invalid::Abi))?,
+                            )
                             .ok_or(Error::Refused(Outcome::CapabilityAbsent))?
                             .clone(),
                     )
@@ -292,9 +299,13 @@ impl HostContext {
                     let Resource::Timer(duration) = self.handles.get(h)? else {
                         return Err(Error::Invalid(Invalid::Abi));
                     };
-                    let duration = *duration;
+                    let duration = Duration::from_millis(duration.as_millis()).min(
+                        self.meter
+                            .deadline
+                            .saturating_duration_since(std::time::Instant::now()),
+                    );
                     self.wait(async {
-                        tokio::time::sleep(Duration::from_millis(duration.as_millis())).await;
+                        tokio::time::sleep(duration).await;
                         Ok(())
                     })?;
                     0
@@ -379,12 +390,27 @@ impl HostContext {
             .async_runtime
             .clone()
             .ok_or(Error::Refused(Outcome::CapabilityAbsent))?;
+        if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+            || tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+        {
+            return Err(Error::Refused(Outcome::CapabilityAbsent));
+        }
         self.meter.charge(MeterAxis::Concurrency, 1)?;
         let token = self.cancel.clone();
         let deadline = tokio::time::Instant::from_std(self.meter.deadline);
-        let result=runtime.block_on(async{tokio::select!{biased; _=token.cancelled()=>Err(Error::Cancelled), _=tokio::time::sleep_until(deadline)=>Err(Error::budget(MeterAxis::WallClock)), r=future=>r}});
+        let result = tokio::task::block_in_place(|| {
+            runtime.block_on(async {
+                tokio::select! {biased;
+                    _=token.cancelled()=>Err(Error::Cancelled),
+                    _=tokio::time::sleep_until(deadline)=>Err(Error::budget(MeterAxis::WallClock)),
+                    r=future=>r,
+                }
+            })
+        });
         self.meter.refund(MeterAxis::Concurrency, 1);
-        self.check()?;
+        // The host-call epilogue checks time again. Return completed journal
+        // receipts first, so the caller can retain them before a deadline denial.
         result
     }
     fn effect_context(&self) -> EffectContext {
@@ -422,6 +448,7 @@ impl HostContext {
         if response_limit == 0 {
             return Err(Error::Invalid(Invalid::Limits));
         }
+        let reserved_at = self.inner.services.clock.now();
         self.meter.external(
             destination.origin().as_str(),
             1,
@@ -436,32 +463,9 @@ impl HostContext {
         if context.class == rtk_types::EffectClass::E1 {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        {
-            let c = self.inner.control.lock().map_err(|_| Error::Host)?;
-            if c.effects.len() >= 256 {
-                return Err(Error::Refused(Outcome::Overloaded));
-            }
-        }
-        let attempt = self.wait(gateway.begin(&context, request))?;
-        if attempt.record.request_id != self.scope.request
-            || attempt.record.effect_class != context.class
-        {
-            return Err(Error::Refused(Outcome::PolicyDenied));
-        }
-        {
-            let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
-            if c.effects.contains_key(&attempt.record.attempt_id) {
-                return Err(Error::Refused(Outcome::PolicyDenied));
-            }
-            c.effects.insert(
-                attempt.record.attempt_id,
-                EffectReport {
-                    generation: self.generation,
-                    attempt: attempt.record.clone(),
-                    outcome: Outcome::OutcomeUnknown { reason: None },
-                },
-            );
-        }
+        let attempt = self.begin_effect(&gateway, &context, EffectRequest::Network(request))?;
+        self.capability(&cap)?;
+        let charged_origin = destination.origin().as_str().to_owned();
         let progress = rtk_net::SendProgress::default();
         let mut outgoing = rtk_net::HttpRequest::new(
             http::Method::POST,
@@ -499,15 +503,22 @@ impl HostContext {
                 .await
                 .map_err(|e| Error::Refused(e.outcome()))
         });
+        if let Ok(response) = &result {
+            self.meter.refund_external_bytes(
+                &charged_origin,
+                response_limit.saturating_sub(response.body.len() as u64),
+                reserved_at,
+            )?;
+        }
         let (status, outcome) = match &result {
-            Ok(r) if r.status.is_success() => (OutcomeStatus::Done, Outcome::Fired),
-            Ok(_) => (OutcomeStatus::FailedDefinite, Outcome::PolicyDenied),
+            Ok(r) if r.status.is_success() => (OutcomeStatus::Done, None),
+            Ok(_) => (OutcomeStatus::FailedDefinite, Some(Outcome::PolicyDenied)),
             Err(e) if !progress.first_byte_written() => {
-                (OutcomeStatus::FailedDefinite, e.outcome())
+                (OutcomeStatus::FailedDefinite, Some(e.outcome()))
             }
             Err(_) => (
                 OutcomeStatus::Unknown,
-                Outcome::OutcomeUnknown { reason: None },
+                Some(Outcome::OutcomeUnknown { reason: None }),
             ),
         };
         if let Some(e) = self
@@ -518,6 +529,7 @@ impl HostContext {
             .effects
             .get_mut(&attempt.record.attempt_id)
         {
+            e.status = status;
             e.outcome = outcome.clone();
         }
         // If cancelled, the durable started record remains for the reconciler. A
@@ -529,7 +541,7 @@ impl HostContext {
         recorded?;
         let response = result.map_err(|_| Error::Host)?;
         if !response.status.is_success() {
-            return Err(Error::Refused(outcome));
+            return Err(Error::Refused(outcome.unwrap_or(Outcome::Failed)));
         }
         self.capability(&cap)?;
         self.resource(cap, Resource::Buffer(response.body))
@@ -555,12 +567,81 @@ impl HostContext {
         self.meter
             .charge(MeterAxis::HostAllocation, u64::from(request.response_limit))?;
         let context = self.effect_context();
-        let output = self.wait(gateway.use_secret(&context, request))?;
+        if context.class == rtk_types::EffectClass::E1 {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        let attempt = self.begin_effect(&gateway, &context, EffectRequest::Secret(request))?;
+        self.capability(&cap)?;
+        let result = self.wait(gateway.use_secret(&context, request, &attempt));
+        let status = if result.is_ok() {
+            OutcomeStatus::Done
+        } else {
+            OutcomeStatus::Unknown
+        };
+        if let Some(e) = self
+            .inner
+            .control
+            .lock()
+            .map_err(|_| Error::Host)?
+            .effects
+            .get_mut(&attempt.record.attempt_id)
+        {
+            e.status = status;
+            e.outcome = result
+                .as_ref()
+                .err()
+                .map(|_| Outcome::OutcomeUnknown { reason: None });
+        }
+        let recorded = self.wait(gateway.finish(&attempt, status));
+        let output = result?;
+        recorded?;
         if output.len() > request.response_limit as usize {
             return Err(Error::budget(MeterAxis::Output));
         }
         self.capability(&cap)?;
         self.resource(cap, Resource::Buffer(output))
+    }
+    fn begin_effect(
+        &mut self,
+        gateway: &Arc<dyn HostGateway>,
+        context: &EffectContext,
+        request: EffectRequest<'_>,
+    ) -> Result<JournaledAttempt> {
+        // A durable started record owns reconciliation. Never start an external
+        // effect unless its bounded report slot has been retained locally.
+        self.meter.charge(MeterAxis::HostAllocation, 512)?;
+        if self
+            .inner
+            .control
+            .lock()
+            .map_err(|_| Error::Host)?
+            .effects
+            .len()
+            >= 256
+        {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        let attempt = self.wait(gateway.begin(context, request))?;
+        if attempt.record.request_id != self.scope.request
+            || attempt.record.effect_class != context.class
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        let mut control = self.inner.control.lock().map_err(|_| Error::Host)?;
+        if control.effects.len() >= 256 || control.effects.contains_key(&attempt.record.attempt_id)
+        {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        control.effects.insert(
+            attempt.record.attempt_id,
+            EffectReport {
+                generation: self.generation,
+                attempt: attempt.record.clone(),
+                status: OutcomeStatus::Unknown,
+                outcome: Some(Outcome::OutcomeUnknown { reason: None }),
+            },
+        );
+        Ok(attempt)
     }
     pub fn grow_memory(
         &mut self,
