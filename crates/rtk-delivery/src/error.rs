@@ -46,14 +46,14 @@ impl From<Outcome> for DeliveryError {
 }
 
 impl From<rtk_proto::ProtoError> for DeliveryError {
-    fn from(_: rtk_proto::ProtoError) -> Self {
-        Self::Outcome(Outcome::Malformed)
+    fn from(value: rtk_proto::ProtoError) -> Self {
+        Self::Outcome(value.outcome())
     }
 }
 
 impl From<rtk_crypto::CryptoError> for DeliveryError {
-    fn from(_: rtk_crypto::CryptoError) -> Self {
-        Self::Outcome(Outcome::Malformed)
+    fn from(value: rtk_crypto::CryptoError) -> Self {
+        Self::Outcome(value.outcome())
     }
 }
 

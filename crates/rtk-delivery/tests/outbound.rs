@@ -1,0 +1,247 @@
+mod common;
+use common::*;
+use rtk_delivery::*;
+use rtk_proto::Signed;
+use rtk_types::*;
+use std::collections::BTreeSet;
+fn auth() -> EgressAuthorization {
+    EgressAuthorization {
+        registration: Ok(()),
+        approval: Ok(()),
+        per_principal_burn: false,
+        author_consent: Ok(()),
+        authority: Ok(()),
+        budget: Ok(()),
+        burn: Ok(()),
+        network: Ok(()),
+    }
+}
+fn machine(
+    class: EffectClass,
+    stance: E3Stance,
+) -> (OutboundMachine, rtk_crypto::SigningKey, EffectKey) {
+    let key = signer(1);
+    let mut m = OutboundMachine::new(
+        OutboundKind::EgressWebhook,
+        effect(1),
+        r(1),
+        contract(class, stance),
+        t(1),
+    )
+    .unwrap();
+    m.authorize(authorize_egress(&auth()), t(1)).unwrap();
+    let e = m
+        .prepare(
+            attempt(&key, a(1), class, true, BTreeSet::new()),
+            &key.verifying_key(),
+            &checks(),
+            t(1),
+        )
+        .unwrap();
+    m.journal_result(e.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    (m, key, EffectKey::from_bytes([1; 32]))
+}
+#[test]
+fn egress_authorization_checks_all_domains_and_defers_stale_inputs() {
+    for i in 0..8 {
+        let mut a = auth();
+        match i {
+            0 => a.registration = Err(Outcome::PolicyDenied),
+            1 => a.approval = Err(Outcome::PolicyDenied),
+            2 => a.per_principal_burn = true,
+            3 => a.author_consent = Err(Outcome::DeclinedByRecipientPolicy),
+            4 => a.authority = Err(Outcome::PolicyDenied),
+            5 => a.budget = Err(Outcome::BudgetDenied),
+            6 => a.burn = Err(Outcome::BurnedBeforeDelivery),
+            _ => a.network = Err(Outcome::PolicyDenied),
+        }
+        assert!(matches!(
+            authorize_egress(&a),
+            AuthorizationDecision::Rejected(_)
+        ));
+    }
+    let mut a = auth();
+    a.author_consent = Err(Outcome::PolicyStaleSyncRequired);
+    assert_eq!(
+        authorize_egress(&a),
+        AuthorizationDecision::Deferred(Outcome::PolicyStaleSyncRequired)
+    );
+}
+#[test]
+fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
+    for status in [200, 401, 499, 503, 408, 425, 429, 302] {
+        let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+        m.start(&ek, &checks(), t(1)).unwrap();
+        m.first_byte_written(t(2)).unwrap();
+        let outcome = m.response(Some(status), Some(Seq(3)), t(3)).unwrap();
+        let e = m
+            .record_outcome(
+                Signed::sign(outcome, &key).unwrap(),
+                &key.verifying_key(),
+                &checks(),
+                t(3),
+            )
+            .unwrap();
+        m.journal_result(e.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        assert_eq!(
+            m.state(),
+            match status {
+                200 => OutboundState::Acknowledged,
+                401 | 499 => OutboundState::Rejected,
+                _ => OutboundState::OutcomeUnknown,
+            }
+        );
+        assert!(m.start(&ek, &checks(), t(4)).is_err());
+    }
+    let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    m.start(&ek, &checks(), t(1)).unwrap();
+    let out = m.response(None, None, t(2)).unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(out, &key).unwrap(),
+            &key.verifying_key(),
+            &checks(),
+            t(2),
+        )
+        .unwrap();
+    assert_eq!(
+        m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap(),
+        OutboundState::Queued
+    );
+}
+#[test]
+fn e2_and_duplicate_tolerant_variants_keep_event_id() {
+    for (class, stance) in [
+        (EffectClass::E2, E3Stance::AtMostOnce),
+        (EffectClass::E3, E3Stance::AtLeastOnce),
+    ] {
+        let (mut m, key, ek) = machine(class, stance);
+        let id = m.event_id();
+        m.start(&ek, &checks(), t(1)).unwrap();
+        m.first_byte_written(t(2)).unwrap();
+        let o = m.response(None, None, t(3)).unwrap();
+        let e = m
+            .record_outcome(
+                Signed::sign(o, &key).unwrap(),
+                &key.verifying_key(),
+                &checks(),
+                t(3),
+            )
+            .unwrap();
+        m.journal_result(e.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        if class == EffectClass::E2 {
+            assert_eq!(m.effect().state(), AttemptState::LookingUp);
+            m.lookup_result(Some(false), true).unwrap();
+        }
+        assert_eq!(m.state(), OutboundState::Queued);
+        assert_eq!(m.event_id(), id);
+    }
+}
+#[test]
+fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
+    let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    m.start(&ek, &checks(), t(1)).unwrap();
+    m.first_byte_written(t(2)).unwrap();
+    let o = m.response(None, None, t(3)).unwrap();
+    let e = m
+        .record_outcome(
+            Signed::sign(o, &key).unwrap(),
+            &key.verifying_key(),
+            &checks(),
+            t(3),
+        )
+        .unwrap();
+    m.journal_result(e.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    let dead = t(1).saturating_add(defaults::RETRY_HORIZON);
+    assert!(m.expire(dead));
+    assert_eq!(
+        m.redrive(
+            true,
+            AuthorizationDecision::Authorized,
+            contract(EffectClass::E3, E3Stance::AtMostOnce),
+            dead
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    let late = dead.saturating_add(DurationMs::from_days(8));
+    assert_eq!(
+        m.redrive(
+            true,
+            AuthorizationDecision::Authorized,
+            contract(EffectClass::E3, E3Stance::AtMostOnce),
+            late
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::ExpiredUndelivered
+    );
+}
+#[test]
+fn bridge_g1_to_g6_and_notify_hold_content_until_ledger_commit() {
+    let gates = BridgeAuthorization {
+        attachment: Ok(()),
+        approval: Ok(()),
+        operator_declared: true,
+        direct_space: false,
+        secret: false,
+        per_principal_burn: false,
+        consent: Ok(()),
+        burn: Ok(()),
+        authority: Ok(()),
+        network: Ok(()),
+        relay_header_protection: true,
+    };
+    assert_eq!(bridge_route(&gates, false), BridgeRoute::Content);
+    for i in 0..6 {
+        let mut a = gates.clone();
+        match i {
+            0 => a.operator_declared = false,
+            1 => a.secret = true,
+            2 => a.consent = Err(Outcome::PolicyStaleSyncRequired),
+            3 => a.burn = Err(Outcome::BurnedBeforeDelivery),
+            4 => a.authority = Err(Outcome::PolicyDenied),
+            _ => a.network = Err(Outcome::PolicyDenied),
+        }
+        assert_ne!(bridge_route(&a, false), BridgeRoute::Content);
+    }
+    let key = signer(1);
+    let mut m = OutboundMachine::new(
+        OutboundKind::NotifyNotice,
+        effect(1),
+        r(1),
+        contract(EffectClass::E3, E3Stance::AtLeastOnce),
+        t(1),
+    )
+    .unwrap();
+    m.authorize(AuthorizationDecision::Authorized, t(1))
+        .unwrap();
+    assert!(
+        m.prepare(
+            attempt(&key, a(1), EffectClass::E3, false, BTreeSet::new()),
+            &key.verifying_key(),
+            &checks(),
+            t(1)
+        )
+        .is_err()
+    );
+    assert!(m.first_byte_written(t(1)).is_err());
+    assert_eq!(
+        OutboundKind::BridgeChat.default_stance(),
+        E3Stance::AtLeastOnce
+    );
+    assert_eq!(
+        OutboundKind::BridgeEmail.default_stance(),
+        E3Stance::AtMostOnce
+    );
+    assert_eq!(
+        OutboundKind::BurnDeletion.default_stance(),
+        E3Stance::AtLeastOnce
+    );
+}

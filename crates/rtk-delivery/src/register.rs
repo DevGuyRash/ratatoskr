@@ -52,7 +52,12 @@ impl Register {
         value: Vec<u8>,
         if_seq: Option<Seq>,
     ) -> Result<RegisterVersion> {
-        if self.history.contains_key(&seq) {
+        if seq.0 == 0
+            || self
+                .history
+                .last_key_value()
+                .is_some_and(|(latest, _)| seq <= *latest)
+        {
             return Err(DeliveryError::Outcome(Outcome::CasConflict));
         }
         if if_seq
@@ -79,64 +84,87 @@ impl Register {
         Ok(())
     }
 
-    /// Recompute a register after succession by applying writes in sequence order.
-    pub fn recompute(&mut self) {
-        let versions: Vec<_> = self.history.values().cloned().collect();
-        self.history.clear();
-        for version in versions {
-            self.history.insert(version.seq, version);
+    /// Discard post-anchor writes, then resolve from the retained valid history.
+    pub fn reconcile_anchor(&mut self, anchor: Seq) {
+        self.history.retain(|seq, _| *seq <= anchor);
+    }
+    /// Apply the shared sealed wire record after the driver's current authority decision.
+    pub fn apply(
+        &mut self,
+        seq: Seq,
+        write: rtk_proto::RegisterWrite,
+        authority: core::result::Result<(), Outcome>,
+    ) -> Result<RegisterVersion> {
+        authority?;
+        if write.register != self.name {
+            return Err(Outcome::HeaderMismatch.into());
         }
+        self.write(seq, write.value, write.if_seq)
     }
 }
 
-/// A spent amount recorded as a sequenced register value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One conditional write of a sequenced budget's cumulative consumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct SpendWrite {
-    /// Sequence number.
     pub seq: Seq,
-    /// Reservation amount.
-    pub amount: u64,
-    /// Whether still valid.
+    pub total: u64,
     pub valid: bool,
 }
-
-/// Spend register with latest-valid resolution.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Recipient custodians reserve against one latest-valid sequenced value. Conditional writes
+/// include the currently observed sequence (`Seq(0)` denotes the initially unset register).
+#[derive(Clone, Debug)]
 pub struct SpendRegister {
+    ceiling: u64,
     writes: BTreeMap<Seq, SpendWrite>,
 }
-
 impl SpendRegister {
-    /// Apply a spend write.
-    pub fn write(&mut self, seq: Seq, amount: u64) -> Result<SpendWrite> {
-        if self.writes.contains_key(&seq) {
-            return Err(DeliveryError::Outcome(Outcome::CasConflict));
+    pub fn new(ceiling: u64) -> Self {
+        Self {
+            ceiling,
+            writes: BTreeMap::new(),
         }
+    }
+    pub fn current(&self) -> Option<&SpendWrite> {
+        self.writes.values().rev().find(|w| w.valid)
+    }
+    pub fn total(&self) -> u64 {
+        self.current().map_or(0, |w| w.total)
+    }
+    pub fn reserve(
+        &mut self,
+        seq: Seq,
+        expected: Seq,
+        amount: u64,
+        recipient_custodian: bool,
+    ) -> Result<SpendWrite> {
+        if !recipient_custodian {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if expected != self.current().map_or(Seq(0), |w| w.seq) {
+            return Err(Outcome::CasConflict.into());
+        }
+        if seq.0 == 0
+            || self
+                .writes
+                .last_key_value()
+                .is_some_and(|(last, _)| seq <= *last)
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        let total = self
+            .total()
+            .checked_add(amount)
+            .filter(|n| *n <= self.ceiling)
+            .ok_or(Outcome::SecretBudgetExhausted)?;
         let write = SpendWrite {
             seq,
-            amount,
+            total,
             valid: true,
         };
         self.writes.insert(seq, write);
         Ok(write)
     }
-    /// Burn one spend write.
-    pub fn burn(&mut self, seq: Seq) -> Result<()> {
-        self.writes
-            .get_mut(&seq)
-            .map(|write| write.valid = false)
-            .ok_or(DeliveryError::Outcome(Outcome::NotFound))
-    }
-    /// Sum valid reservations in sequence order.
-    pub fn total(&self) -> u64 {
-        self.writes
-            .values()
-            .filter(|write| write.valid)
-            .map(|write| write.amount)
-            .sum()
-    }
-    /// Current valid writes.
-    pub fn writes(&self) -> impl Iterator<Item = &SpendWrite> {
-        self.writes.values()
+    pub fn reconcile_anchor(&mut self, anchor: Seq) {
+        self.writes.retain(|seq, _| *seq <= anchor)
     }
 }

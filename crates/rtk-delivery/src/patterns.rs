@@ -1,184 +1,170 @@
+//! Specified derived patterns (§6.6). These decisions require re-encryption and ledger I/O in
+//! the SDK; no broker gets sealed source content through this API.
+use crate::{Result, TaintLineage};
+use rtk_types::{
+    Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, PrincipalId,
+    RetentionClass, SpaceId, Timestamp,
+};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-
-use rtk_crypto::sha256;
-use rtk_types::{BurnClass, MessageRef, Outcome, PrincipalId, RetentionClass, Timestamp};
-
-use crate::error::{DeliveryError, Result};
-
-/// Floor-control state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum FloorState {
     Requested,
     Granted(PrincipalId),
     Yielded,
     RevokedOnTimeout,
 }
-
-/// A rotating floor controller.
 #[derive(Clone, Debug)]
 pub struct FloorControl {
     state: FloorState,
     deadline: Option<Timestamp>,
+    waiting: BTreeSet<PrincipalId>,
 }
-
-impl FloorControl {
-    /// New floor state.
-    pub const fn new() -> Self {
+impl Default for FloorControl {
+    fn default() -> Self {
         Self {
             state: FloorState::Requested,
             deadline: None,
+            waiting: BTreeSet::new(),
         }
     }
-    /// State.
+}
+impl FloorControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub const fn state(&self) -> FloorState {
         self.state
     }
-    /// Grant the floor.
-    pub fn grant(&mut self, holder: PrincipalId, deadline: Timestamp) -> Result<()> {
-        if !matches!(
-            self.state,
-            FloorState::Requested | FloorState::Yielded | FloorState::RevokedOnTimeout
-        ) {
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
+    pub fn request(&mut self, principal: PrincipalId) {
+        self.waiting.insert(principal);
+    }
+    pub fn grant(
+        &mut self,
+        holder: PrincipalId,
+        deadline: Timestamp,
+        now: Timestamp,
+        authority: core::result::Result<(), Outcome>,
+    ) -> Result<()> {
+        authority?;
+        self.tick(now);
+        if matches!(self.state, FloorState::Granted(_))
+            || !self.waiting.contains(&holder)
+            || deadline <= now
+        {
+            return Err(Outcome::PolicyDenied.into());
         }
+        self.waiting.remove(&holder);
         self.state = FloorState::Granted(holder);
         self.deadline = Some(deadline);
         Ok(())
     }
-    /// Yield voluntarily.
-    pub fn yield_floor(&mut self, holder: PrincipalId) -> Result<()> {
-        if self.state != FloorState::Granted(holder) {
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
+    pub fn yield_floor(&mut self, holder: PrincipalId, now: Timestamp) -> Result<()> {
+        if !self.allows(holder, now) {
+            return Err(Outcome::Fenced.into());
         }
         self.state = FloorState::Yielded;
         self.deadline = None;
         Ok(())
     }
-    /// Revoke an expired grant.
     pub fn tick(&mut self, now: Timestamp) {
-        if self.deadline.is_some_and(|deadline| now > deadline) {
+        if self.deadline.is_some_and(|t| now >= t) {
             self.state = FloorState::RevokedOnTimeout;
             self.deadline = None;
         }
     }
-    /// Whether a sender can post.
-    pub fn allows(&self, sender: PrincipalId) -> bool {
-        matches!(self.state, FloorState::Granted(holder) if holder == sender)
+    pub fn allows(&self, sender: PrincipalId, now: Timestamp) -> bool {
+        self.state == FloorState::Granted(sender) && self.deadline.is_some_and(|at| now < at)
     }
 }
-
-impl Default for FloorControl {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Quorum wake condition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuorumWake {
-    Pending,
-    Fired,
-    ExpiredUnmet,
-}
-
-/// Evaluate a k-of-n condition over receipts/claims.
-pub fn quorum_wake(
-    k: usize,
-    eligible: &BTreeSet<PrincipalId>,
-    observed: &BTreeSet<PrincipalId>,
-    now: Timestamp,
-    deadline: Timestamp,
-) -> Outcome {
-    if observed.intersection(eligible).count() >= k {
-        Outcome::Fired
-    } else if now > deadline {
-        Outcome::ExpiredUnmet
-    } else {
-        Outcome::Unknown
-    }
-}
-
-/// Commit-reveal participant record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Commitment {
-    pub participant: PrincipalId,
-    pub digest: [u8; 32],
-    pub opening: Option<Vec<u8>>,
-    pub verified: bool,
-    pub withheld: bool,
-}
-
-/// Commit-reveal phase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum RevealPhase {
     Committing,
     Revealing,
     Closed,
 }
-
-/// A commit-reveal round. Ordinary message bodies never carry the answer during the committing
-/// phase; only the digest is exposed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Commitment {
+    pub digest: [u8; 32],
+    pub opening: Option<Vec<u8>>,
+    pub withheld: bool,
+}
 #[derive(Clone, Debug)]
 pub struct CommitRevealRound {
-    /// Participants and their commitments.
-    pub commitments: BTreeMap<PrincipalId, Commitment>,
-    /// Commit deadline.
-    pub commit_deadline: Timestamp,
-    /// Reveal deadline.
-    pub reveal_deadline: Timestamp,
-    /// Current phase.
-    pub phase: RevealPhase,
+    participants: BTreeSet<PrincipalId>,
+    commitments: BTreeMap<PrincipalId, Commitment>,
+    commit_deadline: Timestamp,
+    reveal_deadline: Timestamp,
+    phase: RevealPhase,
 }
-
+/// Canonical RCE framing of answer and a 256-bit nonce.
+pub fn commit(answer: &[u8], nonce: &[u8; 32]) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    rtk_codec::write_bytes(&mut bytes, answer);
+    rtk_codec::write_bytes(&mut bytes, nonce);
+    rtk_crypto::sha256(&bytes)
+}
+pub fn verify_opening(digest: [u8; 32], answer: &[u8], nonce: &[u8; 32]) -> bool {
+    commit(answer, nonce) == digest
+}
 impl CommitRevealRound {
-    /// Create a round.
-    pub fn new(commit_deadline: Timestamp, reveal_deadline: Timestamp) -> Result<Self> {
-        if reveal_deadline < commit_deadline {
-            return Err(DeliveryError::Invalid(
-                "reveal deadline precedes commit deadline",
-            ));
+    pub fn new(
+        participants: BTreeSet<PrincipalId>,
+        commit_deadline: Timestamp,
+        reveal_deadline: Timestamp,
+    ) -> Result<Self> {
+        if participants.is_empty() || reveal_deadline <= commit_deadline {
+            return Err(Outcome::Malformed.into());
         }
         Ok(Self {
+            participants,
             commitments: BTreeMap::new(),
             commit_deadline,
             reveal_deadline,
             phase: RevealPhase::Committing,
         })
     }
-    /// Add a commitment during the commit phase.
+    pub const fn phase(&self) -> RevealPhase {
+        self.phase
+    }
+    pub fn commitments(&self) -> &BTreeMap<PrincipalId, Commitment> {
+        &self.commitments
+    }
     pub fn add_commitment(
         &mut self,
         participant: PrincipalId,
         digest: [u8; 32],
         now: Timestamp,
     ) -> Result<()> {
-        if self.phase != RevealPhase::Committing || now > self.commit_deadline {
-            return Err(DeliveryError::Outcome(Outcome::ExpiredUndelivered));
+        if self.phase != RevealPhase::Committing || now >= self.commit_deadline {
+            return Err(Outcome::ExpiredUndelivered.into());
+        }
+        if !self.participants.contains(&participant) {
+            return Err(Outcome::PolicyDenied.into());
         }
         if self.commitments.contains_key(&participant) {
-            return Err(DeliveryError::Outcome(Outcome::CasConflict));
+            return Err(Outcome::CasConflict.into());
         }
         self.commitments.insert(
             participant,
             Commitment {
-                participant,
                 digest,
                 opening: None,
-                verified: false,
                 withheld: false,
             },
         );
         Ok(())
     }
-    /// Move to revealing once the commit deadline is reached.
     pub fn begin_reveal(&mut self, now: Timestamp) -> Result<()> {
-        if now < self.commit_deadline {
-            return Err(DeliveryError::Invalid("commit phase is still open"));
+        if self.phase != RevealPhase::Committing || now >= self.reveal_deadline {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if now < self.commit_deadline && self.commitments.len() != self.participants.len() {
+            return Err(Outcome::PolicyDenied.into());
         }
         self.phase = RevealPhase::Revealing;
         Ok(())
     }
-    /// Verify and store an opening.
     pub fn open(
         &mut self,
         participant: PrincipalId,
@@ -186,215 +172,153 @@ impl CommitRevealRound {
         nonce: &[u8; 32],
         now: Timestamp,
     ) -> Result<()> {
-        if self.phase != RevealPhase::Revealing || now > self.reveal_deadline {
-            return Err(DeliveryError::Outcome(Outcome::ExpiredUnacknowledged));
+        if self.phase != RevealPhase::Revealing || now >= self.reveal_deadline {
+            return Err(Outcome::ExpiredUnacknowledged.into());
         }
-        let commitment = self
+        let c = self
             .commitments
             .get_mut(&participant)
-            .ok_or(DeliveryError::Outcome(Outcome::NotFound))?;
-        if !verify_opening(commitment.digest, &answer, nonce) {
-            return Err(DeliveryError::Outcome(Outcome::TargetMismatch));
+            .ok_or(Outcome::NotFound)?;
+        if c.opening.is_some() {
+            return Err(Outcome::CasConflict.into());
         }
-        commitment.opening = Some(answer);
-        commitment.verified = true;
+        if !verify_opening(c.digest, &answer, nonce) {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        c.opening = Some(answer);
         Ok(())
     }
-    /// Close at the reveal deadline, marking non-openers as `withheld`.
-    pub fn close(&mut self, now: Timestamp) -> Result<()> {
-        if self.phase != RevealPhase::Revealing || now < self.reveal_deadline {
-            return Err(DeliveryError::Invalid("reveal phase is still open"));
+    pub fn close(&mut self, now: Timestamp) -> Result<BTreeSet<PrincipalId>> {
+        if now < self.reveal_deadline || self.phase == RevealPhase::Closed {
+            return Err(Outcome::PolicyDenied.into());
         }
-        for commitment in self.commitments.values_mut() {
-            if commitment.opening.is_none() {
-                commitment.withheld = true;
-            }
+        let withheld = self
+            .participants
+            .iter()
+            .filter(|p| self.commitments.get(p).is_none_or(|c| c.opening.is_none()))
+            .copied()
+            .collect();
+        for c in self.commitments.values_mut() {
+            c.withheld = c.opening.is_none();
         }
         self.phase = RevealPhase::Closed;
-        Ok(())
+        Ok(withheld)
     }
 }
-
-/// Compute `H(answer || nonce)` using canonical length framing.
-pub fn commit(answer: &[u8], nonce: &[u8; 32]) -> [u8; 32] {
-    let mut bytes = Vec::new();
-    rtk_codec::write_bytes(&mut bytes, answer);
-    rtk_codec::write_bytes(&mut bytes, nonce);
-    sha256(&bytes)
+#[derive(Clone, Debug)]
+pub struct DerivationInput {
+    pub source_space: SpaceId,
+    pub target_space: SpaceId,
+    pub source_label: ConfidentialityLabel,
+    pub target_label: ConfidentialityLabel,
+    pub source_visibility: Discoverability,
+    pub target_visibility: Discoverability,
+    pub source_locked: bool,
+    pub outside_group: bool,
+    pub secret_object: bool,
+    pub target_retention: RetentionClass,
+    pub sources: Vec<(MessageRef, TaintLineage)>,
+    pub consent: core::result::Result<(), Outcome>,
+    pub declassify: core::result::Result<(), Outcome>,
 }
-
-/// Verify an opening against a commitment.
-pub fn verify_opening(digest: [u8; 32], answer: &[u8], nonce: &[u8; 32]) -> bool {
-    commit(answer, nonce) == digest
-}
-
-/// Mark missing openings at the reveal deadline.
-pub fn mark_withheld(commitments: &mut [Commitment], now: Timestamp, reveal_deadline: Timestamp) {
-    if now > reveal_deadline {
-        for commitment in commitments {
-            if commitment.opening.is_none() {
-                commitment.withheld = true;
-            }
-        }
-    }
-}
-
-/// A derived summary retains source taint and the strictest source retention/burn class.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DerivedSummary {
-    pub sources: BTreeSet<MessageRef>,
-    pub retention: RetentionClass,
-    pub burn_class: BurnClass,
-}
-
-/// Combine source metadata. A broker cannot call this for sealed-space content.
-pub fn derive_summary(
-    sources: impl IntoIterator<Item = (MessageRef, RetentionClass, BurnClass)>,
-) -> Option<DerivedSummary> {
-    let mut iter = sources.into_iter();
-    let (first_ref, first_retention, first_burn) = iter.next()?;
-    let mut result = DerivedSummary {
-        sources: BTreeSet::from([first_ref]),
-        retention: first_retention,
-        burn_class: first_burn,
-    };
-    for (reference, retention, burn) in iter {
-        result.sources.insert(reference);
-        result.retention = strictest_retention(result.retention, retention);
-        result.burn_class = strictest_burn(result.burn_class, burn);
-    }
-    Some(result)
-}
-
-fn strictest_retention(a: RetentionClass, b: RetentionClass) -> RetentionClass {
-    let floor = a.floor().max(b.floor());
-    let ceiling = match (a.ceiling(), b.ceiling()) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    };
-    RetentionClass::new(floor, ceiling).unwrap_or(a)
-}
-
-fn strictest_burn(a: BurnClass, b: BurnClass) -> BurnClass {
-    BurnClass::new(
-        a.triggers()
-            .iter()
-            .copied()
-            .chain(b.triggers().iter().copied()),
-    )
-}
-
-/// A causal reference wait outcome.
-pub fn wait_for(now: Timestamp, deadline: Timestamp, arrived: bool, burned: bool) -> Outcome {
-    if burned {
-        Outcome::DependencyBurned
-    } else if arrived {
-        Outcome::Fired
-    } else if now > deadline {
-        Outcome::DependencyMissing
-    } else {
-        Outcome::DurablyQueued
-    }
-}
-
-/// A fork/cross-post decision. Weaker moves require a declassification right and ledger event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DerivationDecision {
-    Allowed,
-    DeclassificationRequired,
-    Refused(Outcome),
-}
-
-/// Provenance recorded for a fork or cross-post.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForkProvenance {
-    /// Source space.
-    pub source_space: rtk_types::SpaceId,
-    /// Target space.
-    pub target_space: rtk_types::SpaceId,
-    /// Selected source messages.
-    pub sources: BTreeSet<MessageRef>,
-    /// Whether a declassification event must be journaled before the copy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DerivativeCopy {
+    pub source_space: SpaceId,
+    pub target_space: SpaceId,
+    pub lineage: TaintLineage,
     pub declassification: bool,
 }
-
-/// Decide whether a fork can proceed and whether it needs a declassification event.
-pub fn fork_decision(
-    source_space: rtk_types::SpaceId,
-    target_space: rtk_types::SpaceId,
-    sources: BTreeSet<MessageRef>,
-    source_confidentiality: rtk_types::Confidentiality,
-    target_confidentiality: rtk_types::Confidentiality,
-    source_policy_allows: bool,
-    declassify: bool,
-) -> Result<(ForkProvenance, DerivationDecision)> {
-    if sources.is_empty() {
-        return Err(DeliveryError::Invalid(
-            "a fork must select at least one source message",
-        ));
-    }
-    let decision = cross_post_decision(
-        source_confidentiality,
-        target_confidentiality,
-        source_policy_allows,
-        declassify,
-        false,
-    );
-    let provenance = ForkProvenance {
-        source_space,
-        target_space,
-        sources,
-        declassification: matches!(decision, DerivationDecision::DeclassificationRequired),
-    };
-    Ok((provenance, decision))
+/// Private plan prevents a weaker copy from being released before its ledger event commits.
+#[derive(Clone, Debug)]
+pub struct DerivationPlan {
+    copy: DerivativeCopy,
 }
-
-pub fn cross_post_decision(
-    source_confidentiality: rtk_types::Confidentiality,
-    target_confidentiality: rtk_types::Confidentiality,
-    source_policy_allows: bool,
-    declassify: bool,
-    is_secret: bool,
-) -> DerivationDecision {
-    if is_secret {
-        return DerivationDecision::Refused(Outcome::PolicyDenied);
+impl DerivationPlan {
+    pub fn requires_declassification(&self) -> bool {
+        self.copy.declassification
     }
-    if !source_policy_allows {
-        return DerivationDecision::Refused(Outcome::DeclinedByRecipientPolicy);
+    pub fn provenance(&self) -> &DerivativeCopy {
+        &self.copy
     }
-    if source_confidentiality == rtk_types::Confidentiality::Sealed
-        && target_confidentiality == rtk_types::Confidentiality::Transparent
-        && !declassify
+    pub fn ledger_committed(
+        self,
+        append: core::result::Result<(), Outcome>,
+    ) -> Result<DerivativeCopy> {
+        append?;
+        Ok(self.copy)
+    }
+}
+pub fn cross_post_decision(a: &DerivationInput) -> Result<DerivationPlan> {
+    if a.secret_object {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    a.consent.clone()?;
+    if a.sources.iter().any(|(r, _)| r.space != a.source_space) {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    if a.source_label == ConfidentialityLabel::HostConfidential
+        && a.target_label == ConfidentialityLabel::Transparent
     {
-        return DerivationDecision::Refused(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
-    if source_confidentiality != target_confidentiality {
-        if declassify {
-            DerivationDecision::DeclassificationRequired
-        } else {
-            DerivationDecision::Refused(Outcome::PolicyDenied)
-        }
-    } else {
-        DerivationDecision::Allowed
+    let lineage = TaintLineage::derive(&a.sources)?;
+    let longer = match (lineage.retention.ceiling(), a.target_retention.ceiling()) {
+        (Some(x), Some(y)) => y > x,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let weaker = (a.source_label != ConfidentialityLabel::Transparent
+        && a.target_label == ConfidentialityLabel::Transparent)
+        || (a.source_label == ConfidentialityLabel::HostConfidential
+            && a.target_label != ConfidentialityLabel::HostConfidential)
+        || (a.source_visibility == Discoverability::Private
+            && a.target_visibility == Discoverability::Listed)
+        || longer
+        || (a.source_locked && a.source_space != a.target_space)
+        || a.outside_group;
+    if weaker {
+        a.declassify.clone()?;
     }
+    Ok(DerivationPlan {
+        copy: DerivativeCopy {
+            source_space: a.source_space,
+            target_space: a.target_space,
+            lineage,
+            declassification: weaker,
+        },
+    })
 }
-
-/// Track a recurring error fingerprint for the defect-report pattern.
-#[derive(Clone, Debug, Default)]
-pub struct ErrorWatcher {
-    counts: BTreeMap<String, u32>,
-}
-
-impl ErrorWatcher {
-    /// Record a fingerprint; returns true once it recurs.
-    pub fn observe(&mut self, fingerprint: impl Into<String>) -> bool {
-        let count = self.counts.entry(fingerprint.into()).or_default();
-        *count = count.saturating_add(1);
-        *count > 1
+pub fn fork_decision(a: &DerivationInput) -> Result<DerivationPlan> {
+    if a.source_space == a.target_space {
+        return Err(Outcome::PolicyDenied.into());
     }
-    /// Count for a fingerprint.
-    pub fn count(&self, fingerprint: &str) -> u32 {
-        self.counts.get(fingerprint).copied().unwrap_or_default()
+    cross_post_decision(a)
+}
+pub fn derive_summary(
+    sources: &[(MessageRef, TaintLineage)],
+    declared_member: bool,
+    broker: bool,
+    confidentiality: Confidentiality,
+) -> Result<TaintLineage> {
+    if !declared_member || (broker && confidentiality == Confidentiality::Sealed) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    TaintLineage::derive(sources)
+}
+/// Unknown references are missing; a known but not-yet-observed reference can wait to its deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dependency {
+    Unknown,
+    Pending,
+    Arrived,
+    Burned,
+}
+pub fn wait_for(now: Timestamp, deadline: Timestamp, state: Dependency) -> Result<bool> {
+    match state {
+        Dependency::Burned => Err(Outcome::DependencyBurned.into()),
+        Dependency::Arrived => Ok(true),
+        Dependency::Unknown => Err(Outcome::DependencyMissing.into()),
+        Dependency::Pending if now >= deadline => Err(Outcome::DependencyMissing.into()),
+        Dependency::Pending => Ok(false),
     }
 }

@@ -11,66 +11,67 @@ mod delegation;
 mod effect;
 mod error;
 mod federation;
-mod journal;
 mod outbound;
 mod patterns;
 mod register;
 mod request;
 mod retry;
 mod sequencer;
-mod wake;
 
 pub use approval::{
-    ApprovalBook, ApprovalEntry, progress_allowed, reaction_has_authority, scope_allows,
+    ApprovalBook, ApprovalCandidate, ApprovalContext, ApprovalPlan, ReactionBook,
+    ReactionSemantics, progress, reaction_has_authority, reaction_semantics, scope_allows,
 };
 pub use budget::{
-    BudgetLedger, BudgetMode, CostInput, CredentialControl, DefensibleCost, PriceTable,
+    BudgetId, BudgetLedger, BudgetMode, CostInput, CredentialControl, DefensibleCost, PriceTable,
     Reservation, ReservationState, defensible_maximum,
 };
 pub use claim::{Claim, ClaimCoordinator, ClaimState, anycast_outcome};
 pub use control::{
-    Andon, AndonTarget, Cancellation, CancellationState, CleanupStep, CooperativeInterrupt,
-    InterruptState, Notice, NoticeBoard, TaintLineage, TrustFloor, WakeCoalescer, dispatch_level,
+    Andon, Cancellation, CancellationState, CancellationTree, CleanupStep, CooperativeInterrupt,
+    ExecutionScope, ForceCloseRecord, InterruptState, Notice, NoticeBoard, TaintLineage,
+    TrustFloor, dispatch_level,
 };
 pub use delegation::{
     Constraint, DelegationChain, DelegationStep, InheritedConstraints, Workflow, WorkflowStep,
     WorkflowStepState,
 };
 pub use effect::{
-    AttemptPhase, AttemptState, EffectClassification, EffectDecision, EffectMachine,
-    ExternalResult, JournalResult, OperationDescriptor, ReconcileDecision, TakeoverDecision,
-    classify_internal, classify_operation, derive_attempt_commitment, derive_effect_id_for,
-    derive_external_key,
+    AttemptState, CallPermit, EffectChecks, EffectClassification, EffectDeclaration, EffectMachine,
+    EpochResolution, ExternalResult, JournalResult, RecoveredOutcome, RecoveryAction,
+    classify_operation, derive_attempt_commitment,
 };
 pub use error::{DeliveryError, Result};
 pub use federation::{
-    Anchor, AnchorReconciliation, EquivocationDetector, EquivocationResult, Partition,
-    SequenceStamp, SequencerView, SuccessionStatement, reconcile_after_anchor, valid_stamp,
+    Anchor, AnchorReconciliation, EquivocationDetector, EquivocationEvidence, EquivocationResult,
+    Partition, SequenceStamp, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
+    SuccessionStatement, SuccessionVote, decode_succession, reconcile_after_anchor, valid_stamp,
+    verify_succession,
 };
-pub use journal::{EvidenceJournal, JournalAppend, JournalCompleteness};
 pub use outbound::{
-    AuthorizationDecision, BridgeGate, EgressMachine, EgressState, OutboundKind, OutboundMachine,
-    OutboundState, bridge_gates,
+    AuthorizationDecision, BridgeAuthorization, BridgeRoute, EgressAuthorization,
+    NotifyAuthorization, OutboundKind, OutboundMachine, OutboundState, authorize_egress,
+    authorize_notify, bridge_route, outbound_event_id,
 };
 pub use patterns::{
-    CommitRevealRound, Commitment, DerivationDecision, DerivedSummary, ErrorWatcher, FloorControl,
-    FloorState, ForkProvenance, QuorumWake, RevealPhase, commit, cross_post_decision,
-    derive_summary, fork_decision, mark_withheld, quorum_wake, verify_opening, wait_for,
+    CommitRevealRound, Commitment, Dependency, DerivationInput, DerivationPlan, DerivativeCopy,
+    FloorControl, FloorState, RevealPhase, commit, cross_post_decision, derive_summary,
+    fork_decision, verify_opening, wait_for,
 };
 pub use register::{Register, RegisterVersion, SpendRegister, SpendWrite};
 pub use request::{
-    ACCEPTANCE_DEADLINE, AcceptanceEvidence, CloseReason, DISPUTE_WINDOW, DependencyStatus,
-    DependencyWait, LifecycleEvent, RequestAdmission, RequestLifecycle, RequestState,
-    dependency_status, validate_request_admission,
+    ACCEPTANCE_DEADLINE, AcceptanceEvidence, AcceptanceStatement, CloseReason, DISPUTE_WINDOW,
+    LifecycleEvent, RequestAdmission, RequestBook, RequestLifecycle, RequestState,
+    validate_request_admission,
 };
 pub use retry::{
-    DeadLetter, QuarantineEntry, RetryDecision, RetryPolicy, retry_after, safe_redrive,
+    DeadLetter, DeliveryQueueItem, RedriveChecks, RetryDecision, RetryPolicy, retry_after,
+    safe_redrive,
 };
 pub use sequencer::{
     Acceptance, ParentAncestry, QueueDecision, RecipientQueue, SendKey, SendRequest, Sequencer,
-    SequencerConfig, SequencerDecision, accept_generation, validate_ancestry, wake_target_count,
+    SequencerConfig, SequencerDecision, accept_generation, validate_ancestry,
 };
-pub use wake::{WakeGrant, WakeGrantInput, endpoint_dispatch, grant_wake, validate_wake_targets};
 
 pub use rtk_crypto::{EffectKey, args_commitment, effect_id, ext_key};
 /// Re-export the protocol and crypto records most drivers need at a delivery boundary.

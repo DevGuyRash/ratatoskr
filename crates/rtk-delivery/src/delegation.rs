@@ -95,127 +95,166 @@ impl DelegationChain {
     }
 }
 
-/// Durable workflow step state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Per-step guarantees only: no workflow-wide exactly-once claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum WorkflowStepState {
     Pending,
     Executing,
     Done,
     Failed,
     OutcomeUnknown,
-    Blocked,
     Cancelling,
     Compensated,
 }
-
-/// One workflow step. External steps must declare a compensation step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowStep {
-    /// Step name.
-    pub id: String,
-    /// Effect class.
-    pub effect_class: EffectClass,
-    /// Compensation step ID, required for E2/E3.
-    pub compensation: Option<String>,
-    /// Request backing the step.
     pub request: RequestId,
-    /// State.
-    pub state: WorkflowStepState,
+    pub effect_class: EffectClass,
+    pub compensation: Option<RequestId>,
+    pub dependencies: BTreeSet<RequestId>,
 }
-
-/// Minimal durable workflow graph. Drivers persist each transition and re-check capability at
-/// every execution boundary.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Workflow {
-    steps: BTreeMap<String, WorkflowStep>,
-    dependencies: BTreeMap<String, BTreeSet<String>>,
+    steps: BTreeMap<RequestId, WorkflowStep>,
+    states: BTreeMap<RequestId, WorkflowStepState>,
 }
-
 impl Workflow {
-    /// Add a step, refusing external work without a compensation declaration.
-    pub fn add_step(
-        &mut self,
-        step: WorkflowStep,
-        depends_on: impl IntoIterator<Item = String>,
-    ) -> Result<()> {
-        if matches!(step.effect_class, EffectClass::E2 | EffectClass::E3)
-            && step.compensation.is_none()
-        {
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
-        }
-        if self.steps.contains_key(&step.id) {
-            return Err(DeliveryError::Outcome(Outcome::CasConflict));
-        }
-        self.dependencies
-            .insert(step.id.clone(), depends_on.into_iter().collect());
-        self.steps.insert(step.id.clone(), step);
-        Ok(())
-    }
-    /// Begin a step when all dependencies are done.
-    pub fn begin(&mut self, id: &str, capability_current: bool) -> Result<()> {
-        if !capability_current {
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
-        }
-        let deps_done = self.dependencies.get(id).is_none_or(|deps| {
-            deps.iter().all(|dep| {
-                self.steps
-                    .get(dep)
-                    .is_some_and(|step| step.state == WorkflowStepState::Done)
-            })
-        });
-        if !deps_done {
-            if let Some(step) = self.steps.get_mut(id) {
-                step.state = WorkflowStepState::Blocked;
+    pub fn new(steps: Vec<WorkflowStep>) -> Result<Self> {
+        let mut map = BTreeMap::new();
+        for step in steps {
+            if map.insert(step.request, step).is_some() {
+                return Err(Outcome::CasConflict.into());
             }
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
         }
-        let step = self
-            .steps
-            .get_mut(id)
-            .ok_or(DeliveryError::Outcome(Outcome::NotFound))?;
-        if step.state != WorkflowStepState::Pending {
-            return Err(DeliveryError::Invalid("workflow step is not pending"));
+        for step in map.values() {
+            if matches!(step.effect_class, EffectClass::E2 | EffectClass::E3)
+                && step.compensation.is_none()
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if step.dependencies.contains(&step.request)
+                || step.dependencies.iter().any(|d| !map.contains_key(d))
+                || step
+                    .compensation
+                    .is_some_and(|id| id == step.request || !map.contains_key(&id))
+            {
+                return Err(Outcome::DependencyMissing.into());
+            }
         }
-        step.state = WorkflowStepState::Executing;
+        let mut done = BTreeSet::new();
+        loop {
+            let prior = done.len();
+            for step in map.values() {
+                if step.dependencies.is_subset(&done) {
+                    done.insert(step.request);
+                }
+            }
+            if done.len() == map.len() {
+                break;
+            }
+            if done.len() == prior {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        let states = map
+            .keys()
+            .map(|id| (*id, WorkflowStepState::Pending))
+            .collect();
+        Ok(Self { steps: map, states })
+    }
+    pub fn state(&self, id: RequestId) -> Option<WorkflowStepState> {
+        self.states.get(&id).copied()
+    }
+    pub fn ready(&self, id: RequestId) -> bool {
+        self.state(id) == Some(WorkflowStepState::Pending)
+            && self.steps.get(&id).is_some_and(|step| {
+                step.dependencies
+                    .iter()
+                    .all(|d| self.state(*d) == Some(WorkflowStepState::Done))
+            })
+    }
+    pub fn begin(
+        &mut self,
+        id: RequestId,
+        authority: core::result::Result<(), Outcome>,
+        claim: &crate::ClaimCoordinator,
+        holder: rtk_types::DeviceId,
+        generation: rtk_types::Generation,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        authority?;
+        if claim.request_id() != id {
+            return Err(Outcome::Fenced.into());
+        }
+        claim.check(holder, generation, now)?;
+        if !self.ready(id) {
+            return Err(Outcome::DependencyMissing.into());
+        }
+        self.states.insert(id, WorkflowStepState::Executing);
         Ok(())
     }
-    /// Finish a step and block dependents on an unknown outcome.
-    pub fn finish(&mut self, id: &str, outcome: Option<Outcome>) -> Result<()> {
-        let step = self
-            .steps
-            .get_mut(id)
-            .ok_or(DeliveryError::Outcome(Outcome::NotFound))?;
-        step.state = match outcome {
+    pub fn finish(&mut self, id: RequestId, outcome: Option<Outcome>) -> Result<()> {
+        if self.state(id) != Some(WorkflowStepState::Executing) {
+            return Err(Outcome::Fenced.into());
+        }
+        let state = match outcome {
             None => WorkflowStepState::Done,
             Some(Outcome::OutcomeUnknown { .. }) => WorkflowStepState::OutcomeUnknown,
             Some(_) => WorkflowStepState::Failed,
         };
-        if step.state == WorkflowStepState::OutcomeUnknown {
-            let blocked: Vec<_> = self
-                .dependencies
-                .iter()
-                .filter(|(_, deps)| deps.contains(id))
-                .map(|(name, _)| name.clone())
-                .collect();
-            for dependent in blocked {
-                if let Some(next) = self.steps.get_mut(&dependent) {
-                    next.state = WorkflowStepState::Blocked;
+        self.states.insert(id, state);
+        Ok(())
+    }
+    /// The resolution is supplied only after its evidence-journal commit; it unblocks dependent
+    /// requests or permits a deliberately claimed rerun of the same step.
+    pub fn reconciled(&mut self, id: RequestId, resolution: rtk_proto::Resolution) -> Result<()> {
+        if self.state(id) != Some(WorkflowStepState::OutcomeUnknown) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.states.insert(
+            id,
+            match resolution {
+                rtk_proto::Resolution::ConfirmedDone => WorkflowStepState::Done,
+                rtk_proto::Resolution::ConfirmedNotDone => WorkflowStepState::Pending,
+                rtk_proto::Resolution::Abandoned => WorkflowStepState::Failed,
+            },
+        );
+        Ok(())
+    }
+    pub fn cancel(&mut self, id: RequestId) -> Result<Vec<RequestId>> {
+        if !self.steps.contains_key(&id) {
+            return Err(Outcome::NotFound.into());
+        }
+        let mut affected = BTreeSet::from([id]);
+        loop {
+            let n = affected.len();
+            for step in self.steps.values() {
+                if !step.dependencies.is_disjoint(&affected) {
+                    affected.insert(step.request);
                 }
             }
+            if n == affected.len() {
+                break;
+            }
         }
-        Ok(())
+        for id in &affected {
+            if self.state(*id) != Some(WorkflowStepState::OutcomeUnknown) {
+                self.states.insert(*id, WorkflowStepState::Cancelling);
+            }
+        }
+        Ok(affected.into_iter().collect())
     }
-    /// Request cooperative cancellation of a step.
-    pub fn cancel(&mut self, id: &str) -> Result<()> {
-        let step = self
-            .steps
-            .get_mut(id)
-            .ok_or(DeliveryError::Outcome(Outcome::NotFound))?;
-        step.state = WorkflowStepState::Cancelling;
-        Ok(())
+    pub fn compensation(&self, id: RequestId) -> Option<RequestId> {
+        self.steps.get(&id).and_then(|step| step.compensation)
     }
-    /// Read a step.
-    pub fn step(&self, id: &str) -> Option<&WorkflowStep> {
-        self.steps.get(id)
+    pub fn compensated(&mut self, id: RequestId) -> Result<()> {
+        let compensation = self.compensation(id).ok_or(Outcome::NotFound)?;
+        if self.state(compensation) != Some(WorkflowStepState::Done)
+            || self.state(id) != Some(WorkflowStepState::Cancelling)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.states.insert(id, WorkflowStepState::Compensated);
+        Ok(())
     }
 }

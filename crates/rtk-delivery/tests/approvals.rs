@@ -1,0 +1,190 @@
+mod common;
+use common::*;
+use rtk_delivery::*;
+use rtk_proto::{Approval, ApprovalDecision, ApprovalScope, Reaction, ReactionToken, Signed};
+use rtk_types::*;
+use std::collections::BTreeSet;
+fn context() -> ApprovalContext {
+    ApprovalContext {
+        space: s(1),
+        policy_generation: Generation(1),
+        op: "op".into(),
+        args: vec![1],
+        scope: ApprovalScope::Resolved(vec![(Seq(1), m(1).header_digest)]),
+        request: r(1),
+        request_generation: Generation(1),
+        named_approvers: BTreeSet::from([p(1), p(2)]),
+        threshold: 2,
+        authority: Ok(()),
+        human_required: false,
+    }
+}
+fn candidate(principal: PrincipalId) -> ApprovalCandidate {
+    let key = signer(principal.as_bytes()[0] as u64);
+    let c = context();
+    let a = Approval {
+        space_id: c.space,
+        policy_generation: c.policy_generation,
+        op_id: c.op.clone(),
+        op_digest: rtk_proto::operation_digest(&c.op, &c.args).unwrap(),
+        args_digest: rtk_proto::args_digest(&c.args).unwrap(),
+        scope_digest: c.scope.digest().unwrap(),
+        request_id: c.request,
+        request_generation: c.request_generation,
+        approver_principal: principal,
+        decision: ApprovalDecision::Approve,
+        not_before: t(1),
+        expiry: t(100),
+    };
+    ApprovalCandidate {
+        approval: Signed::sign(a, &key).unwrap(),
+        key: key.verifying_key(),
+        principal,
+        bridge_asserted: false,
+        standing_fresh: true,
+        ceremony_confirmed: true,
+        separation: ControllerSeparation::Cc1,
+        human: true,
+    }
+}
+#[test]
+fn immutable_binding_signatures_named_distinct_principals_and_freshness() {
+    let c = context();
+    let a = candidate(p(1));
+    let b = candidate(p(2));
+    let book = ApprovalBook::default();
+    book.evaluate(&c, &[a.clone(), b.clone()], t(2)).unwrap();
+    assert!(book.evaluate(&c, &[a.clone(), a.clone()], t(2)).is_err());
+    for field in 0..8 {
+        let mut c = c.clone();
+        match field {
+            0 => c.args.push(2),
+            1 => c.space = s(2),
+            2 => c.request = r(2),
+            3 => c.request_generation = Generation(2),
+            4 => c.policy_generation = Generation(2),
+            5 => c.op = "other".into(),
+            6 => c.scope = ApprovalScope::Resolved(Vec::new()),
+            _ => c.authority = Err(Outcome::PolicyDenied),
+        };
+        assert!(book.evaluate(&c, &[a.clone(), b.clone()], t(2)).is_err());
+    }
+    let mut bad = b.clone();
+    bad.bridge_asserted = true;
+    assert!(book.evaluate(&c, &[a.clone(), bad], t(2)).is_err());
+    let mut bad = b.clone();
+    bad.standing_fresh = false;
+    assert_eq!(
+        book.evaluate(&c, &[a.clone(), bad], t(2))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let mut bad = b.clone();
+    bad.approval.statement.args_digest = [0; 32];
+    assert_eq!(
+        book.evaluate(&c, &[a.clone(), bad], t(2))
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    assert!(book.evaluate(&c, &[a, b], t(100)).is_err());
+}
+#[test]
+fn consumptions_race_revocations_and_are_in_same_attempt_event() {
+    let candidates = [candidate(p(1)), candidate(p(2))];
+    let c = context();
+    let mut book = ApprovalBook::default();
+    let plan = book.evaluate(&c, &candidates, t(2)).unwrap();
+    let race = book.evaluate(&c, &candidates, t(2)).unwrap();
+    let key = signer(1);
+    let event = attempt(&key, a(1), EffectClass::E3, true, plan.digests().clone());
+    assert!(
+        book.consume_attempt(plan.clone(), &event, JournalResult::Unavailable)
+            .is_err()
+    );
+    book.consume_attempt(plan, &event, JournalResult::DurableApplied)
+        .unwrap();
+    assert!(
+        book.consume_attempt(race, &event, JournalResult::DurableApplied)
+            .is_err()
+    );
+    assert!(
+        book.revoke(candidates[0].approval.digest().unwrap())
+            .is_err()
+    );
+    let mut book = ApprovalBook::default();
+    let plan = book.evaluate(&c, &candidates, t(2)).unwrap();
+    book.revoke(candidates[0].approval.digest().unwrap())
+        .unwrap();
+    assert!(book.consume_e1(plan, Ok(())).is_err());
+}
+#[test]
+fn human_approval_uses_ceremony_and_standing_scope_uses_reach_count() {
+    let mut c = context();
+    c.human_required = true;
+    let a = candidate(p(1));
+    let mut b = candidate(p(2));
+    b.separation = ControllerSeparation::Cc3;
+    assert_eq!(
+        ApprovalBook::default()
+            .evaluate(&c, &[a.clone(), b.clone()], t(2))
+            .unwrap_err()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
+    b.separation = ControllerSeparation::Cc1;
+    b.ceremony_confirmed = false;
+    assert_eq!(
+        ApprovalBook::default()
+            .evaluate(&c, &[a, b], t(2))
+            .unwrap_err()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    let scope = ApprovalScope::Standing {
+        selector: "future".into(),
+        reach_bound: 2,
+        expiry: t(100),
+    };
+    assert!(scope_allows(&scope, t(2), m(1000), true, 0));
+    assert!(!scope_allows(&scope, t(2), m(1), true, 2));
+    assert!(!scope_allows(&scope, t(100), m(1), true, 0));
+}
+#[test]
+fn reactions_coalesce_inherit_classes_and_never_grant_authority_or_wake() {
+    let burn = BurnClass::new([BurnTrigger::OnOperationalClose]);
+    let semantics = reaction_semantics(
+        Confidentiality::Sealed,
+        Discoverability::Listed,
+        burn.clone(),
+        RetentionClass::default(),
+        true,
+    )
+    .unwrap();
+    assert!(!semantics.authority);
+    assert_eq!(semantics.wake, WakeLevel::None);
+    assert!(!semantics.broker_may_rank);
+    assert_eq!(semantics.burn, burn);
+    assert!(
+        reaction_semantics(
+            Confidentiality::Transparent,
+            Discoverability::Listed,
+            BurnClass::none(),
+            RetentionClass::default(),
+            true
+        )
+        .unwrap()
+        .broker_may_rank
+    );
+    let mut book = ReactionBook::default();
+    let reaction = Reaction {
+        target: m(1),
+        token: ReactionToken::Agree,
+    };
+    book.react(p(1), reaction.clone(), true).unwrap();
+    book.react(p(1), reaction, true).unwrap();
+    assert_eq!(book.count(m(1), ReactionToken::Agree), 1);
+    book.burn(m(1));
+    assert_eq!(book.count(m(1), ReactionToken::Agree), 0);
+}

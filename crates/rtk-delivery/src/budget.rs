@@ -1,299 +1,289 @@
+//! Cost reservations and hierarchical budget slices (§14.3). Monetary amounts are integer
+//! ledger units. The price table fixes those units; no floating-point rounding is implicit.
+use crate::{DeliveryError, Result};
+use rtk_types::{AttemptId, EffectId, Generation, Outcome, Timestamp};
+use serde::Serialize;
 use std::collections::BTreeMap;
-
-use rtk_types::{Outcome, Timestamp};
-use serde::{Deserialize, Serialize};
-
-use crate::error::{DeliveryError, Result};
-
-/// Budget enforcement mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Identifier of a budget ledger (distinct from a disclosure-ledger entry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct BudgetId(pub [u8; 16]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum BudgetMode {
     Strict,
     Advisory,
 }
-
-/// Whether the credential is mediated by a custodian.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum CredentialControl {
     Controlled,
     Uncontrolled,
 }
-
-/// Versioned prices used to compute defensible maximum cost.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PriceTable {
-    /// Version identifier.
-    pub version: u64,
-    /// Price per input unit.
+    pub version: Generation,
     pub input_price: u64,
-    /// Price per output unit.
     pub output_price: u64,
 }
-
-/// Cost request at a budget boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CostInput {
-    /// Maximum input units.
     pub max_input: Option<u64>,
-    /// Maximum output units.
     pub max_output: Option<u64>,
-    /// Fixed declared side-effect cost.
-    pub tool_cost: u64,
+    pub provider_output_cap: bool,
+    pub tool_cost: Option<u64>,
 }
-
-/// Defensible maximum cost and price version.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct DefensibleCost {
-    /// Calculated maximum.
-    pub amount: u64,
-    /// Price version used.
-    pub price_version: u64,
+    amount: u64,
+    price_version: Generation,
+    provider_output_limit: u64,
 }
-
-/// Calculate a defensible maximum. Unknown maxima are unboundable under a strict budget.
+impl DefensibleCost {
+    pub const fn amount(self) -> u64 {
+        self.amount
+    }
+    pub const fn price_version(self) -> Generation {
+        self.price_version
+    }
+    pub const fn provider_output_limit(self) -> u64 {
+        self.provider_output_limit
+    }
+}
+/// Explicit advisory policy may allow an unboundable operation. `None` must be presented as
+/// advisory, never as an enforced zero-cost reservation.
 pub fn defensible_maximum(
     input: CostInput,
-    prices: PriceTable,
+    prices: Option<PriceTable>,
     mode: BudgetMode,
 ) -> Result<Option<DefensibleCost>> {
-    let Some(max_input) = input.max_input else {
-        return if mode == BudgetMode::Strict {
-            Err(DeliveryError::Outcome(Outcome::BudgetUnboundable))
-        } else {
-            Ok(None)
-        };
-    };
-    let Some(max_output) = input.max_output else {
-        return if mode == BudgetMode::Strict {
-            Err(DeliveryError::Outcome(Outcome::BudgetUnboundable))
-        } else {
-            Ok(None)
-        };
-    };
-    let amount = max_input
-        .checked_mul(prices.input_price)
-        .and_then(|value| {
-            max_output
-                .checked_mul(prices.output_price)
-                .and_then(|out| value.checked_add(out))
+    let bounded = || -> Option<DefensibleCost> {
+        let p = prices?;
+        if !input.provider_output_cap {
+            return None;
+        }
+        let output = input.max_output?;
+        let amount = input
+            .max_input?
+            .checked_mul(p.input_price)?
+            .checked_add(output.checked_mul(p.output_price)?)?
+            .checked_add(input.tool_cost?)?;
+        Some(DefensibleCost {
+            amount,
+            price_version: p.version,
+            provider_output_limit: output,
         })
-        .and_then(|value| value.checked_add(input.tool_cost))
-        .ok_or(DeliveryError::Outcome(Outcome::BudgetUnboundable))?;
-    Ok(Some(DefensibleCost {
-        amount,
-        price_version: prices.version,
-    }))
+    };
+    match bounded() {
+        Some(cost) => Ok(Some(cost)),
+        None if mode == BudgetMode::Advisory => Ok(None),
+        None => Err(Outcome::BudgetUnboundable.into()),
+    }
 }
-
-/// Reservation state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ReservationState {
     Reserved,
     Settled,
     Disputed,
-    Cancelled,
 }
-
-/// One budget reservation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Reservation {
-    /// Stable operation reference.
-    pub operation: String,
-    /// Reserved maximum.
-    pub reserved: u64,
-    /// Settled amount, if known.
+    pub id: AttemptId,
+    pub operation: EffectId,
+    pub maximum: DefensibleCost,
     pub settled: u64,
-    /// Disputed amount.
     pub disputed: u64,
-    /// Price table in force at reservation time.
-    pub price_version: u64,
-    /// Reservation state.
     pub state: ReservationState,
-    /// Reservation timestamp.
     pub at: Timestamp,
 }
-
-/// A hierarchical ledger. Child slices are explicitly accounted for so their sum cannot exceed
-/// the parent ceiling.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BudgetLedger {
-    /// Stable ledger name.
-    pub name: String,
-    /// Enforcement mode.
-    pub mode: BudgetMode,
-    /// Credential control state.
-    pub control: CredentialControl,
-    /// Ceiling.
-    pub ceiling: Option<u64>,
-    /// Reserved total.
-    pub reserved: u64,
-    /// Settled total.
-    pub settled: u64,
-    /// Disputed total.
-    pub disputed: u64,
-    /// Maximum concurrent reservations.
-    pub concurrency_cap: Option<u32>,
-    active: u32,
-    slices: BTreeMap<String, u64>,
-    reservations: BTreeMap<String, Reservation>,
+    id: BudgetId,
+    parent: Option<BudgetId>,
+    mode: BudgetMode,
+    control: CredentialControl,
+    ceiling: u64,
+    concurrency_cap: u32,
+    reservations: BTreeMap<AttemptId, Reservation>,
+    slices: BTreeMap<BudgetId, u64>,
+    advisory_spend: u128,
 }
-
 impl BudgetLedger {
-    /// Create a ledger.
     pub fn new(
-        name: impl Into<String>,
+        id: BudgetId,
         mode: BudgetMode,
         control: CredentialControl,
-        ceiling: Option<u64>,
-        concurrency_cap: Option<u32>,
+        ceiling: u64,
+        concurrency_cap: u32,
     ) -> Self {
         Self {
-            name: name.into(),
+            id,
+            parent: None,
             mode,
             control,
             ceiling,
-            reserved: 0,
-            settled: 0,
-            disputed: 0,
             concurrency_cap,
-            active: 0,
-            slices: BTreeMap::new(),
             reservations: BTreeMap::new(),
+            slices: BTreeMap::new(),
+            advisory_spend: 0,
         }
     }
-
-    /// Whether this budget is advisory because the agent directly holds credentials.
-    pub const fn advisory(&self) -> bool {
-        matches!(self.control, CredentialControl::Uncontrolled)
-            || matches!(self.mode, BudgetMode::Advisory)
+    pub const fn id(&self) -> BudgetId {
+        self.id
     }
-
-    /// Delegate a child slice without exceeding the parent ceiling.
-    pub fn delegate_slice(&mut self, child: impl Into<String>, amount: u64) -> Result<()> {
-        let used: u64 = self.slices.values().copied().sum();
-        if self
-            .ceiling
-            .is_some_and(|ceiling| used.saturating_add(amount) > ceiling)
-        {
-            return Err(DeliveryError::Outcome(Outcome::BudgetDenied));
-        }
-        self.slices.insert(child.into(), amount);
-        Ok(())
+    pub fn advisory(&self) -> bool {
+        self.mode == BudgetMode::Advisory || self.control == CredentialControl::Uncontrolled
     }
-
-    /// Rebalance an existing slice.
-    pub fn rebalance(&mut self, child: &str, amount: u64) -> Result<()> {
-        if !self.slices.contains_key(child) {
-            return Err(DeliveryError::Invalid("unknown budget slice"));
+    pub fn totals(&self) -> (u128, u128, u128) {
+        self.reservations.values().fold((0, 0, 0), |(r, s, d), v| {
+            if v.state == ReservationState::Reserved {
+                (r + u128::from(v.maximum.amount), s, d)
+            } else {
+                (r, s + u128::from(v.settled), d + u128::from(v.disputed))
+            }
+        })
+    }
+    fn committed(&self) -> u128 {
+        let (r, s, _) = self.totals();
+        r + s + self.slices.values().map(|n| u128::from(*n)).sum::<u128>()
+    }
+    pub fn headroom(&self) -> u64 {
+        u64::try_from(u128::from(self.ceiling).saturating_sub(self.committed())).unwrap_or(0)
+    }
+    /// Delegation reserves the slice against the parent once. The returned child reserves locally.
+    pub fn delegate_slice(
+        &mut self,
+        id: BudgetId,
+        amount: u64,
+        concurrency_cap: u32,
+    ) -> Result<Self> {
+        if id == self.id || self.slices.contains_key(&id) {
+            return Err(Outcome::CasConflict.into());
         }
-        let used: u64 = self
+        if amount > self.headroom() {
+            return Err(Outcome::BudgetDenied.into());
+        }
+        self.slices.insert(id, amount);
+        let mut child = Self::new(id, self.mode, self.control, amount, concurrency_cap);
+        child.parent = Some(self.id);
+        Ok(child)
+    }
+    /// The parent and child snapshots must be applied together by their owning transaction. Child
+    /// reservations otherwise require no parent/global lock.
+    pub fn rebalance(&mut self, child: &mut Self, amount: u64) -> Result<()> {
+        let old = self
             .slices
-            .iter()
-            .filter(|(name, _)| name.as_str() != child)
-            .map(|(_, value)| *value)
-            .sum();
-        if self
-            .ceiling
-            .is_some_and(|ceiling| used.saturating_add(amount) > ceiling)
-        {
-            return Err(DeliveryError::Outcome(Outcome::BudgetDenied));
+            .get(&child.id)
+            .copied()
+            .ok_or(Outcome::NotFound)?;
+        if child.parent != Some(self.id) || old != child.ceiling {
+            return Err(Outcome::Fenced.into());
         }
-        self.slices.insert(child.to_owned(), amount);
+        if child.committed() > u128::from(amount)
+            || self.committed() - u128::from(old) + u128::from(amount) > u128::from(self.ceiling)
+        {
+            return Err(Outcome::BudgetDenied.into());
+        }
+        self.slices.insert(child.id, amount);
+        child.ceiling = amount;
         Ok(())
     }
-
-    /// Reserve the defensible maximum before an external provider call.
+    /// Reserve before provider execution. A duplicate operation/attempt returns the earlier
+    /// reservation. The driver must set the provider's output limit to `maximum.provider_output_limit`.
     pub fn reserve(
         &mut self,
-        id: impl Into<String>,
-        operation: impl Into<String>,
+        id: AttemptId,
+        operation: EffectId,
         cost: DefensibleCost,
+        authority: core::result::Result<(), Outcome>,
         now: Timestamp,
     ) -> Result<Reservation> {
-        if self.concurrency_cap.is_some_and(|cap| self.active >= cap) {
-            return Err(DeliveryError::Outcome(Outcome::BudgetDenied));
+        authority?;
+        if let Some(old) = self.reservations.get(&id) {
+            return if old.operation == operation && old.maximum == cost {
+                Ok(old.clone())
+            } else {
+                Err(Outcome::CasConflict.into())
+            };
         }
-        if self
-            .ceiling
-            .is_some_and(|ceiling| self.reserved.saturating_add(cost.amount) > ceiling)
-        {
-            return Err(DeliveryError::Outcome(Outcome::BudgetDenied));
+        let active = self
+            .reservations
+            .values()
+            .filter(|r| r.state == ReservationState::Reserved)
+            .count();
+        if active >= self.concurrency_cap as usize || cost.amount > self.headroom() {
+            return Err(Outcome::BudgetDenied.into());
         }
-        let id = id.into();
-        if self.reservations.contains_key(&id) {
-            return Err(DeliveryError::Outcome(Outcome::CasConflict));
-        }
-        let reservation = Reservation {
-            operation: operation.into(),
-            reserved: cost.amount,
+        let r = Reservation {
+            id,
+            operation,
+            maximum: cost,
             settled: 0,
             disputed: 0,
-            price_version: cost.price_version,
             state: ReservationState::Reserved,
             at: now,
         };
-        self.reserved = self.reserved.saturating_add(cost.amount);
-        self.active = self.active.saturating_add(1);
-        self.reservations.insert(id, reservation.clone());
-        Ok(reservation)
+        self.reservations.insert(id, r.clone());
+        Ok(r)
     }
-
-    /// Settle a known provider usage; headroom is returned only here.
-    pub fn settle(&mut self, id: &str, actual: u64) -> Result<Reservation> {
-        let reservation = self
-            .reservations
-            .get_mut(id)
-            .ok_or(DeliveryError::Invalid("unknown reservation"))?;
-        if reservation.state != ReservationState::Reserved {
-            return Err(DeliveryError::Invalid("reservation is not active"));
+    pub fn settle(&mut self, id: AttemptId, actual: u64) -> Result<Reservation> {
+        let r = self.reservations.get_mut(&id).ok_or(Outcome::NotFound)?;
+        if r.state != ReservationState::Reserved {
+            return Err(Outcome::CasConflict.into());
         }
-        self.reserved = self.reserved.saturating_sub(reservation.reserved);
-        self.settled = self.settled.saturating_add(actual);
-        reservation.settled = actual;
-        reservation.state = ReservationState::Settled;
-        self.active = self.active.saturating_sub(1);
-        Ok(reservation.clone())
-    }
-
-    /// Mark a lost provider report as settled-at-max pending reconciliation.
-    pub fn settle_ambiguous(&mut self, id: &str) -> Result<Reservation> {
-        let reservation = self
-            .reservations
-            .get_mut(id)
-            .ok_or(DeliveryError::Invalid("unknown reservation"))?;
-        if reservation.state != ReservationState::Reserved {
-            return Err(DeliveryError::Invalid("reservation is not active"));
+        if actual > r.maximum.amount {
+            return Err(Outcome::BudgetDenied.into());
         }
-        self.reserved = self.reserved.saturating_sub(reservation.reserved);
-        self.settled = self.settled.saturating_add(reservation.reserved);
-        self.disputed = self.disputed.saturating_add(reservation.reserved);
-        reservation.settled = reservation.reserved;
-        reservation.disputed = reservation.reserved;
-        reservation.state = ReservationState::Disputed;
-        self.active = self.active.saturating_sub(1);
-        Ok(reservation.clone())
+        r.settled = actual;
+        r.state = ReservationState::Settled;
+        Ok(r.clone())
     }
-
-    /// Reconcile an ambiguous usage report.
-    pub fn reconcile(&mut self, id: &str, actual: u64) -> Result<Reservation> {
-        let reservation = self
-            .reservations
-            .get_mut(id)
-            .ok_or(DeliveryError::Invalid("unknown reservation"))?;
-        if reservation.state != ReservationState::Disputed {
-            return Err(DeliveryError::Invalid("reservation is not disputed"));
+    /// A timeout/crash returns no headroom: maximum spend remains charged until a usage report.
+    pub fn settle_ambiguous(&mut self, id: AttemptId) -> Result<Reservation> {
+        let r = self.reservations.get_mut(&id).ok_or(Outcome::NotFound)?;
+        if r.state != ReservationState::Reserved {
+            return Err(Outcome::CasConflict.into());
         }
-        self.settled = self.settled.saturating_sub(reservation.settled);
-        self.settled = self.settled.saturating_add(actual);
-        self.disputed = self.disputed.saturating_sub(reservation.disputed);
-        reservation.settled = actual;
-        reservation.disputed = 0;
-        reservation.state = ReservationState::Settled;
-        Ok(reservation.clone())
+        r.settled = r.maximum.amount;
+        r.disputed = r.maximum.amount;
+        r.state = ReservationState::Disputed;
+        Ok(r.clone())
     }
-
-    /// Read a reservation.
-    pub fn reservation(&self, id: &str) -> Option<&Reservation> {
-        self.reservations.get(id)
+    pub fn reconcile(&mut self, id: AttemptId, actual: u64) -> Result<Reservation> {
+        let r = self.reservations.get_mut(&id).ok_or(Outcome::NotFound)?;
+        if r.state != ReservationState::Disputed {
+            return Err(Outcome::CasConflict.into());
+        }
+        if actual > r.maximum.amount {
+            return Err(Outcome::BudgetDenied.into());
+        }
+        r.settled = actual;
+        r.disputed = 0;
+        r.state = ReservationState::Settled;
+        Ok(r.clone())
+    }
+    /// Cancellation cannot refund accepted work. A proved pre-call cancellation can settle to zero;
+    /// otherwise cancellation settles at maximum pending reconciliation.
+    pub fn cancel(&mut self, id: AttemptId, proved_not_accepted: bool) -> Result<Reservation> {
+        if proved_not_accepted {
+            self.settle(id, 0)
+        } else {
+            self.settle_ambiguous(id)
+        }
+    }
+    pub fn reservation(&self, id: AttemptId) -> Option<&Reservation> {
+        self.reservations.get(&id)
+    }
+    pub fn self_report(&mut self, amount: u64) -> Result<()> {
+        if self.control != CredentialControl::Uncontrolled {
+            return Err(DeliveryError::Invalid(
+                "self reports require uncontrolled credentials",
+            ));
+        }
+        self.advisory_spend = self
+            .advisory_spend
+            .checked_add(u128::from(amount))
+            .ok_or(Outcome::BudgetDenied)?;
+        Ok(())
+    }
+    pub const fn self_reported_spend(&self) -> u128 {
+        self.advisory_spend
     }
 }

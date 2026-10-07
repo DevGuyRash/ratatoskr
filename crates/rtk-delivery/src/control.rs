@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
-
+//! Cancellation, mandatory andon, cooperative interrupts, notices and taint (§14.4–14.8).
+use crate::{DeliveryError, Result};
 use rtk_proto::{AndonControl, AndonScope, NoticePayload};
-use rtk_types::{DurationMs, MessageRef, Outcome, PrincipalId, RetentionClass, Timestamp};
-use serde::{Deserialize, Serialize};
-
-use crate::error::{DeliveryError, Result};
-
-/// Four-state cooperative cancellation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+use rtk_types::{
+    AttemptId, BurnClass, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
+    ThreadId, Timestamp, WakeLevel,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum CancellationState {
     Requested,
     Acknowledged,
@@ -15,321 +15,427 @@ pub enum CancellationState {
     CleanedUp,
     ForceClosed,
 }
-
-/// One cleanup obligation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CleanupStep {
-    /// Description rendered to an operator.
-    pub description: String,
-    /// Deadline for the cleanup step.
+    pub request: RequestId,
     pub deadline: Timestamp,
-    /// Whether completed.
     pub complete: bool,
 }
-
-/// Cancellation record propagated to child requests.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cancellation {
-    /// Target request.
-    pub request_id: rtk_types::RequestId,
-    /// Current state.
-    pub state: CancellationState,
-    /// Cleanup obligations.
-    pub cleanup: Vec<CleanupStep>,
-    /// Force-close description of outstanding work.
-    pub outstanding: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ForceCloseRecord {
+    pub request: RequestId,
+    pub outstanding_cleanup: Vec<RequestId>,
+    pub unknown_attempts: BTreeSet<AttemptId>,
+    pub at: Timestamp,
 }
-
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Cancellation {
+    request: RequestId,
+    state: CancellationState,
+    cleanup: Vec<CleanupStep>,
+    force_close: Option<ForceCloseRecord>,
+}
 impl Cancellation {
-    /// Start a cancellation.
-    pub fn new(request_id: rtk_types::RequestId) -> Self {
+    pub fn new(request: RequestId, cleanup: Vec<CleanupStep>) -> Self {
         Self {
-            request_id,
+            request,
             state: CancellationState::Requested,
-            cleanup: Vec::new(),
-            outstanding: Vec::new(),
+            cleanup,
+            force_close: None,
         }
     }
-    /// Acknowledge receipt.
+    pub const fn state(&self) -> CancellationState {
+        self.state
+    }
     pub fn acknowledge(&mut self) -> Result<()> {
         self.transition(CancellationState::Acknowledged)
     }
-    /// Stop at the next cooperative boundary.
     pub fn stop(&mut self) -> Result<()> {
         self.transition(CancellationState::Stopped)
     }
-    /// Mark cleanup complete when all obligations are complete.
+    pub fn complete_cleanup(&mut self, request: RequestId, now: Timestamp) -> Result<()> {
+        if self.state != CancellationState::Stopped {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let s = self
+            .cleanup
+            .iter_mut()
+            .find(|s| s.request == request)
+            .ok_or(Outcome::NotFound)?;
+        if now >= s.deadline {
+            return Err(Outcome::TimedOut.into());
+        }
+        s.complete = true;
+        Ok(())
+    }
     pub fn cleanup(&mut self) -> Result<()> {
-        if self.cleanup.iter().any(|step| !step.complete) {
-            return Err(DeliveryError::Invalid("cleanup obligations remain"));
+        if self.cleanup.iter().any(|s| !s.complete) {
+            return Err(Outcome::PolicyDenied.into());
         }
         self.transition(CancellationState::CleanedUp)
     }
-    /// Operator force-close. Outstanding unknown effects remain visible.
-    pub fn force_close(&mut self, outstanding: impl IntoIterator<Item = String>) {
-        self.outstanding = outstanding.into_iter().collect();
+    pub fn force_close(
+        &mut self,
+        operator_authority: core::result::Result<(), Outcome>,
+        unknown_attempts: BTreeSet<AttemptId>,
+        now: Timestamp,
+    ) -> Result<ForceCloseRecord> {
+        operator_authority?;
+        if matches!(
+            self.state,
+            CancellationState::CleanedUp | CancellationState::ForceClosed
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let r = ForceCloseRecord {
+            request: self.request,
+            outstanding_cleanup: self
+                .cleanup
+                .iter()
+                .filter(|s| !s.complete)
+                .map(|s| s.request)
+                .collect(),
+            unknown_attempts,
+            at: now,
+        };
+        self.force_close = Some(r.clone());
         self.state = CancellationState::ForceClosed;
+        Ok(r)
     }
     fn transition(&mut self, next: CancellationState) -> Result<()> {
-        let valid = matches!(
+        if !matches!(
             (self.state, next),
             (
                 CancellationState::Requested,
                 CancellationState::Acknowledged
             ) | (CancellationState::Acknowledged, CancellationState::Stopped)
                 | (CancellationState::Stopped, CancellationState::CleanedUp)
-        );
-        if !valid {
+        ) {
             return Err(DeliveryError::Invalid("invalid cancellation transition"));
         }
         self.state = next;
         Ok(())
     }
 }
-
-/// Scope of an andon restriction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum AndonTarget {
-    Space,
-    Thread(rtk_types::ThreadId),
-    Principal(PrincipalId),
+/// Request ancestry supplies propagation and boundary gates. A cancellation blocks new child work
+/// immediately, without consulting consent. The caller journals a force-close authority event.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationTree {
+    parents: BTreeMap<RequestId, Option<RequestId>>,
+    cancellations: BTreeMap<RequestId, Cancellation>,
 }
-
-impl From<AndonScope> for AndonTarget {
-    fn from(scope: AndonScope) -> Self {
-        match scope {
-            AndonScope::Space => Self::Space,
-            AndonScope::Thread(id) => Self::Thread(id),
-            AndonScope::Principal(id) => Self::Principal(id),
+impl CancellationTree {
+    pub fn add(&mut self, id: RequestId, parent: Option<RequestId>) -> Result<()> {
+        if self.parents.contains_key(&id) || parent == Some(id) {
+            return Err(Outcome::CasConflict.into());
         }
+        if let Some(p) = parent {
+            if !self.parents.contains_key(&p) {
+                return Err(Outcome::DependencyMissing.into());
+            }
+            self.check_boundary(p)?;
+        }
+        self.parents.insert(id, parent);
+        Ok(())
     }
-}
-
-/// Mandatory andon restrictions, outside recipient consent.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Andon {
-    paused: BTreeSet<AndonTarget>,
-    stopped: BTreeSet<AndonTarget>,
-}
-
-impl Andon {
-    /// Raise or clear one restriction.
-    pub fn set(&mut self, target: AndonTarget, control: AndonControl, raised: bool) {
-        let set = match control {
-            AndonControl::PauseDispatch => &mut self.paused,
-            AndonControl::StopExecution => &mut self.stopped,
-        };
-        if raised {
-            set.insert(target);
+    pub fn cancel(
+        &mut self,
+        id: RequestId,
+        authorized: core::result::Result<(), Outcome>,
+    ) -> Result<Vec<RequestId>> {
+        authorized?;
+        if !self.parents.contains_key(&id) {
+            return Err(Outcome::NotFound.into());
+        }
+        let mut work = vec![id];
+        let mut at = 0;
+        while let Some(parent) = work.get(at).copied() {
+            let children: Vec<_> = self
+                .parents
+                .iter()
+                .filter(|(_, p)| **p == Some(parent))
+                .map(|(r, _)| *r)
+                .collect();
+            work.extend(children);
+            at += 1;
+        }
+        for r in &work {
+            self.cancellations
+                .entry(*r)
+                .or_insert_with(|| Cancellation::new(*r, Vec::new()));
+        }
+        Ok(work)
+    }
+    pub fn check_boundary(&self, id: RequestId) -> Result<()> {
+        if self.cancellations.contains_key(&id) {
+            Err(Outcome::PolicyDenied.into())
         } else {
-            set.remove(&target);
+            Ok(())
         }
     }
-    /// Whether new work may start.
-    pub fn allows_dispatch(&self, target: AndonTarget) -> bool {
-        !self.paused.contains(&AndonTarget::Space) && !self.paused.contains(&target)
-    }
-    /// Whether an in-flight call may cross its next boundary.
-    pub fn allows_execution(&self, target: AndonTarget) -> bool {
-        !self.stopped.contains(&AndonTarget::Space) && !self.stopped.contains(&target)
+    pub fn cancellation_mut(&mut self, id: RequestId) -> Option<&mut Cancellation> {
+        self.cancellations.get_mut(&id)
     }
 }
-
-/// A two-phase cooperative interrupt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionScope {
+    pub space: SpaceId,
+    pub thread: ThreadId,
+    pub principal: PrincipalId,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Andon {
+    restrictions: Vec<(SpaceId, AndonScope, AndonControl)>,
+}
+impl Andon {
+    pub fn set(
+        &mut self,
+        space: SpaceId,
+        scope: AndonScope,
+        control: AndonControl,
+        raised: bool,
+        authority: core::result::Result<(), Outcome>,
+    ) -> Result<()> {
+        authority?;
+        self.restrictions
+            .retain(|r| *r != (space, scope.clone(), control));
+        if raised {
+            self.restrictions.push((space, scope, control));
+        }
+        Ok(())
+    }
+    fn active(&self, target: ExecutionScope, control: AndonControl) -> bool {
+        self.restrictions.iter().any(|(space, scope, c)| {
+            *space == target.space
+                && *c == control
+                && match scope {
+                    AndonScope::Space => true,
+                    AndonScope::Thread(t) => *t == target.thread,
+                    AndonScope::Principal(p) => *p == target.principal,
+                }
+        })
+    }
+    pub fn allows_dispatch(&self, target: ExecutionScope) -> bool {
+        !self.active(target, AndonControl::PauseDispatch)
+            && !self.active(target, AndonControl::StopExecution)
+    }
+    pub fn allows_execution(&self, target: ExecutionScope) -> bool {
+        !self.active(target, AndonControl::StopExecution)
+    }
+    pub fn check_secret_use(&self, target: ExecutionScope) -> Result<()> {
+        if self.active(target, AndonControl::PauseDispatch)
+            || self.active(target, AndonControl::StopExecution)
+        {
+            Err(Outcome::SecretUseDenied { reason: None }.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum InterruptState {
     Notified,
+    Acknowledged,
     SafePointReached,
     ReportedCouldNot,
+    DeadlineMissed,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct CooperativeInterrupt {
-    /// Request being interrupted.
-    pub request: Option<rtk_types::RequestId>,
-    /// Deadline.
-    pub deadline: Timestamp,
-    /// Current phase.
-    pub state: InterruptState,
+    request: Option<RequestId>,
+    deadline: Timestamp,
+    state: InterruptState,
 }
-
 impl CooperativeInterrupt {
-    /// Create a notified interrupt.
-    pub const fn notified(request: Option<rtk_types::RequestId>, deadline: Timestamp) -> Self {
-        Self {
+    pub fn notify(
+        request: Option<RequestId>,
+        deadline: Timestamp,
+        now: Timestamp,
+        interrupt_right: bool,
+        consent: core::result::Result<(), Outcome>,
+        tier: rtk_types::WakeTier,
+    ) -> Result<Self> {
+        if !interrupt_right {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        consent?;
+        if tier == rtk_types::WakeTier::C {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
+        if now >= deadline {
+            return Err(Outcome::TimedOut.into());
+        }
+        Ok(Self {
             request,
             deadline,
             state: InterruptState::Notified,
-        }
+        })
     }
-    /// Reach a safe point.
-    pub fn safe_point(&mut self, now: Timestamp) -> Result<()> {
-        if now > self.deadline {
-            return Err(DeliveryError::Outcome(Outcome::ExpiredUnacknowledged));
+    pub const fn state(&self) -> InterruptState {
+        self.state
+    }
+    pub fn acknowledge(&mut self, now: Timestamp) -> Result<()> {
+        self.check(now)?;
+        if self.state != InterruptState::Notified {
+            return Err(Outcome::PolicyDenied.into());
         }
+        self.state = InterruptState::Acknowledged;
+        Ok(())
+    }
+    pub fn safe_point(&mut self, now: Timestamp) -> Result<()> {
+        self.check(now)?;
         self.state = InterruptState::SafePointReached;
         Ok(())
     }
-    /// Report inability to stop safely.
     pub fn report_could_not(&mut self, now: Timestamp) -> Result<()> {
-        if now > self.deadline {
-            return Err(DeliveryError::Outcome(Outcome::ExpiredUnacknowledged));
-        }
+        self.check(now)?;
         self.state = InterruptState::ReportedCouldNot;
         Ok(())
     }
-    /// Whether the deadline has elapsed without a report.
-    pub fn deadline_missed(&self, now: Timestamp) -> bool {
-        now > self.deadline && matches!(self.state, InterruptState::Notified)
+    fn check(&mut self, now: Timestamp) -> Result<()> {
+        if !matches!(
+            self.state,
+            InterruptState::Notified | InterruptState::Acknowledged
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if now >= self.deadline {
+            self.state = InterruptState::DeadlineMissed;
+            return Err(Outcome::TimedOut.into());
+        }
+        Ok(())
+    }
+    pub fn tick(&mut self, now: Timestamp) -> Option<Outcome> {
+        if matches!(
+            self.state,
+            InterruptState::Notified | InterruptState::Acknowledged
+        ) && now >= self.deadline
+        {
+            self.state = InterruptState::DeadlineMissed;
+            Some(Outcome::TimedOut)
+        } else {
+            None
+        }
     }
 }
-
-/// A notice with NOTAM supersession and cancellation semantics.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Notice {
-    /// Stable notice ID.
     pub id: MessageRef,
-    /// Payload rendered to recipients.
     pub payload: NoticePayload,
-    /// Author.
     pub author: PrincipalId,
-    /// Whether cancelled.
-    pub cancelled: bool,
-    /// Whether this is a pin.
     pub pin: bool,
+    pub safety: bool,
+    pub burn: BurnClass,
+    pub retention: RetentionClass,
 }
-
-/// Active notices with supersession/cancellation.
 #[derive(Clone, Debug, Default)]
 pub struct NoticeBoard {
     notices: BTreeMap<MessageRef, Notice>,
+    inactive: BTreeSet<MessageRef>,
 }
-
 impl NoticeBoard {
-    /// Add a notice and apply its supersede reference.
-    pub fn add(&mut self, notice: Notice) {
+    pub fn add(
+        &mut self,
+        notice: Notice,
+        post_right: bool,
+        admin: bool,
+        now: Timestamp,
+    ) -> Result<()> {
+        if !post_right || (notice.safety && !admin) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if notice.payload.expiry <= now {
+            return Err(Outcome::ExpiredUndelivered.into());
+        }
+        if self.notices.contains_key(&notice.id) {
+            return Err(Outcome::CasConflict.into());
+        }
         if let Some(previous) = notice.payload.supersedes {
-            self.notices.remove(&previous);
+            let old = self.notices.get(&previous).ok_or(Outcome::NotFound)?;
+            if old.id.space != notice.id.space
+                || old.id.seq >= notice.id.seq
+                || (!admin && old.author != notice.author)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            self.inactive.insert(previous);
         }
         self.notices.insert(notice.id, notice);
-    }
-    /// Cancel a notice authored by the principal.
-    pub fn cancel(&mut self, id: MessageRef, author: PrincipalId, is_admin: bool) -> Result<()> {
-        let notice = self
-            .notices
-            .get_mut(&id)
-            .ok_or(DeliveryError::Outcome(Outcome::NotFound))?;
-        if notice.author != author && !is_admin {
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
-        }
-        notice.cancelled = true;
         Ok(())
     }
-    /// Return currently active, unexpired notices.
-    pub fn active(&self, now: Timestamp) -> impl Iterator<Item = &Notice> {
-        self.notices
-            .values()
-            .filter(move |notice| !notice.cancelled && notice.payload.expiry > now)
+    pub fn cancel(&mut self, id: MessageRef, author: PrincipalId, admin: bool) -> Result<()> {
+        let notice = self.notices.get(&id).ok_or(Outcome::NotFound)?;
+        if notice.author != author && !(notice.pin && admin) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.inactive.insert(id);
+        Ok(())
+    }
+    pub fn burn(&mut self, id: MessageRef) {
+        self.inactive.insert(id);
+    }
+    /// Drivers select the scopes applicable to a spawn/resume/join briefing; exactly that active set
+    /// is returned, including non-waivable safety notices.
+    pub fn active<'a>(
+        &'a self,
+        now: Timestamp,
+        space: SpaceId,
+        scopes: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a Notice> {
+        self.notices.values().filter(move |n| {
+            n.id.space == space
+                && !self.inactive.contains(&n.id)
+                && now < n.payload.expiry
+                && scopes.contains(&n.payload.scope)
+        })
     }
 }
-
-/// Trust floor for taint lineage. Lower values are less trusted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum TrustFloor {
     External,
     BridgeAsserted,
     HostAsserted,
     MemberVerified,
 }
-
-/// Taint lineage carried by a derived message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TaintLineage {
-    /// Source references.
     pub derived_from: BTreeSet<MessageRef>,
-    /// Lowest trust among sources.
     pub trust_floor: TrustFloor,
-    /// Strictest retention inherited from sources.
     pub retention: RetentionClass,
+    pub burn: BurnClass,
 }
-
 impl TaintLineage {
-    /// Derive lineage from source records.
-    pub fn derive(sources: impl IntoIterator<Item = Self>) -> Option<Self> {
-        let mut iter = sources.into_iter();
-        let first = iter.next()?;
-        let mut result = first;
-        for source in iter {
-            result.derived_from.extend(source.derived_from);
+    pub fn derive(sources: &[(MessageRef, Self)]) -> Result<Self> {
+        let (_, first) = sources.first().ok_or(Outcome::DependencyMissing)?;
+        let mut result = first.clone();
+        let mut triggers = result.burn.triggers().to_vec();
+        for (reference, source) in sources {
+            result.derived_from.insert(*reference);
+            result
+                .derived_from
+                .extend(source.derived_from.iter().copied());
             result.trust_floor = result.trust_floor.min(source.trust_floor);
-            result.retention = strictest_retention(result.retention, source.retention);
+            let ceiling = match (result.retention.ceiling(), source.retention.ceiling()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            result.retention = RetentionClass::new(
+                result.retention.floor().max(source.retention.floor()),
+                ceiling,
+            )
+            .ok_or(Outcome::BurnConflictsRetentionFloor)?;
+            triggers.extend_from_slice(source.burn.triggers());
         }
-        Some(result)
+        result.burn = BurnClass::new(triggers);
+        Ok(result)
     }
 }
-
-fn strictest_retention(a: RetentionClass, b: RetentionClass) -> RetentionClass {
-    let floor = a.floor().max(b.floor());
-    let ceiling = match (a.ceiling(), b.ceiling()) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, None) | (None, x) => x,
-    };
-    RetentionClass::new(floor, ceiling).unwrap_or(a)
-}
-
-/// Coalescing wake window.
-#[derive(Clone, Debug)]
-pub struct WakeCoalescer {
-    window: DurationMs,
-    pending: Vec<MessageRef>,
-    opened: Option<Timestamp>,
-}
-
-impl WakeCoalescer {
-    /// Create a coalescer.
-    pub const fn new(window: DurationMs) -> Self {
-        Self {
-            window,
-            pending: Vec::new(),
-            opened: None,
-        }
-    }
-    /// Add a message; returns a wake batch when the previous window has closed.
-    pub fn push(&mut self, now: Timestamp, message: MessageRef) -> Option<Vec<MessageRef>> {
-        let expired = self
-            .opened
-            .is_some_and(|opened| now.saturating_since(opened) >= self.window);
-        let flushed = if expired {
-            Some(core::mem::take(&mut self.pending))
-        } else {
-            None
-        };
-        if expired || self.opened.is_none() {
-            self.opened = Some(now);
-        }
-        self.pending.push(message);
-        flushed.filter(|batch| !batch.is_empty())
-    }
-    /// Flush a pending batch.
-    pub fn flush(&mut self) -> Option<Vec<MessageRef>> {
-        if self.pending.is_empty() {
-            None
-        } else {
-            self.opened = None;
-            Some(core::mem::take(&mut self.pending))
-        }
-    }
-}
-
-/// Compute an endpoint dispatch level as the minimum of all four constraints.
+/// Wake grants and role/consent decisions are inputs from their owning domains.
 pub fn dispatch_level(
-    requested: rtk_types::WakeLevel,
-    granted: rtk_types::WakeLevel,
-    consent: rtk_types::WakeLevel,
-    role: rtk_types::WakeLevel,
-) -> rtk_types::WakeLevel {
-    [requested, granted, consent, role]
-        .into_iter()
-        .min()
-        .unwrap_or(rtk_types::WakeLevel::None)
+    requested: WakeLevel,
+    granted: WakeLevel,
+    consent: WakeLevel,
+    role: WakeLevel,
+) -> WakeLevel {
+    requested.min(granted).min(consent).min(role)
 }

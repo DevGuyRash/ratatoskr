@@ -1,5 +1,6 @@
 use rtk_types::{DeviceId, DurationMs, Generation, Outcome, RequestId, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::error::{DeliveryError, Result};
 
@@ -42,6 +43,9 @@ pub struct ClaimCoordinator {
     request_id: RequestId,
     state: ClaimState,
     next_generation: Generation,
+    eligible: BTreeSet<DeviceId>,
+    declined: BTreeSet<DeviceId>,
+    has_quorum: bool,
 }
 
 impl ClaimCoordinator {
@@ -51,9 +55,31 @@ impl ClaimCoordinator {
             request_id,
             state: ClaimState::Unclaimed,
             next_generation: Generation(0),
+            eligible: BTreeSet::new(),
+            declined: BTreeSet::new(),
+            has_quorum: true,
         }
     }
 
+    /// Role-addressed requests admit only these workers and remember declines.
+    pub fn anycast(request: RequestId, eligible: BTreeSet<DeviceId>) -> Result<Self> {
+        if eligible.is_empty() {
+            return Err(Outcome::NoWillingExecutor.into());
+        }
+        let mut c = Self::new(request);
+        c.eligible = eligible;
+        Ok(c)
+    }
+    /// A partition without quorum must stop new claims and renewals.
+    pub fn set_quorum(&mut self, value: bool) {
+        self.has_quorum = value;
+    }
+    pub fn exhausted(&self) -> bool {
+        !self.eligible.is_empty() && self.eligible.is_subset(&self.declined)
+    }
+    pub const fn request_id(&self) -> RequestId {
+        self.request_id
+    }
     /// Current state.
     pub const fn state(&self) -> ClaimState {
         self.state
@@ -70,6 +96,21 @@ impl ClaimCoordinator {
         now: Timestamp,
         lease: DurationMs,
     ) -> Result<Claim> {
+        if !self.has_quorum {
+            return Err(Outcome::Fenced.into());
+        }
+        if self.exhausted() {
+            return Err(Outcome::NoWillingExecutor.into());
+        }
+        if (!self.eligible.is_empty() && !self.eligible.contains(&holder))
+            || self.declined.contains(&holder)
+        {
+            return Err(Outcome::DeclinedByExecutor.into());
+        }
+        let lease_expires_at = now
+            .checked_add(lease)
+            .filter(|at| *at > now)
+            .ok_or(Outcome::Malformed)?;
         if let ClaimState::Held(current) = self.state {
             if current.valid_at(now) {
                 return Err(DeliveryError::Outcome(Outcome::Overloaded));
@@ -84,7 +125,7 @@ impl ClaimCoordinator {
             request_id: self.request_id,
             holder,
             claim_generation: generation,
-            lease_expires_at: now.saturating_add(lease),
+            lease_expires_at,
         };
         self.next_generation = generation;
         self.state = ClaimState::Held(claim);
@@ -99,9 +140,16 @@ impl ClaimCoordinator {
         now: Timestamp,
         lease: DurationMs,
     ) -> Result<Claim> {
+        if !self.has_quorum {
+            return Err(Outcome::Fenced.into());
+        }
+        let expiry = now
+            .checked_add(lease)
+            .filter(|at| *at > now)
+            .ok_or(Outcome::Malformed)?;
         match self.state {
             ClaimState::Held(mut claim) if claim.accepts(holder, generation, now) => {
-                claim.lease_expires_at = now.saturating_add(lease);
+                claim.lease_expires_at = expiry.max(claim.lease_expires_at);
                 self.state = ClaimState::Held(claim);
                 Ok(claim)
             }
@@ -136,13 +184,15 @@ impl ClaimCoordinator {
         generation: Generation,
         now: Timestamp,
     ) -> Result<()> {
-        self.release(holder, generation, now)
+        self.release(holder, generation, now)?;
+        self.declined.insert(holder);
+        Ok(())
     }
 }
 
 /// Result of trying all eligible anycast claimants.
 pub fn anycast_outcome(eligible: usize, declined: usize) -> Outcome {
-    if eligible > 0 && declined >= eligible {
+    if declined >= eligible {
         Outcome::NoWillingExecutor
     } else {
         Outcome::DurablyQueued

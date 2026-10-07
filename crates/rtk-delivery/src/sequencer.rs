@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rtk_proto::{AncestryDigest, IdempotencyKey};
 use rtk_types::{
@@ -80,8 +80,6 @@ pub enum SequencerDecision {
         /// Current queue depth.
         queue_depth: usize,
     },
-    /// Recipient queue switched to cursor catch-up.
-    CatchUp(Acceptance),
 }
 
 /// Queue policy for a sequencer and its recipient queues.
@@ -91,8 +89,6 @@ pub struct SequencerConfig {
     pub queue_limit: usize,
     /// Delay suggested with `overloaded`.
     pub retry_after: DurationMs,
-    /// Depth at which an individual recipient switches to cursor catch-up.
-    pub catch_up_threshold: usize,
 }
 
 impl Default for SequencerConfig {
@@ -100,7 +96,6 @@ impl Default for SequencerConfig {
         Self {
             queue_limit: 1024,
             retry_after: DurationMs::from_secs(1),
-            catch_up_threshold: 1024,
         }
     }
 }
@@ -116,6 +111,8 @@ pub struct Sequencer {
     queue_depth: usize,
     config: SequencerConfig,
     dedup: BTreeMap<SendKey, Acceptance>,
+    schedule: BTreeMap<Seq, SendKey>,
+    has_quorum: bool,
 }
 
 impl Sequencer {
@@ -134,6 +131,8 @@ impl Sequencer {
             queue_depth: 0,
             config,
             dedup: BTreeMap::new(),
+            schedule: BTreeMap::new(),
+            has_quorum: true,
         }
     }
 
@@ -164,7 +163,7 @@ impl Sequencer {
     }
 
     /// Advance the fence to a strictly newer generation and holder.
-    pub fn succeed(&mut self, generation: Generation, holder: DeviceId) -> Result<()> {
+    pub fn advance_generation(&mut self, generation: Generation, holder: DeviceId) -> Result<()> {
         if generation <= self.generation {
             return Err(DeliveryError::Outcome(rtk_types::Outcome::Fenced));
         }
@@ -173,20 +172,19 @@ impl Sequencer {
         Ok(())
     }
 
-    /// Alias matching the protocol's succession terminology.
-    pub fn advance_generation(&mut self, generation: Generation, holder: DeviceId) -> Result<()> {
-        self.succeed(generation, holder)
+    /// Quorum is supplied by the lease/succession driver. Minority actors stop sequencing.
+    pub fn set_quorum(&mut self, has_quorum: bool) {
+        self.has_quorum = has_quorum;
     }
-
-    /// Apply a succession statement's already-verified generation and holder.
-    pub fn succession(&mut self, generation: Generation, holder: DeviceId) -> Result<()> {
-        self.advance_generation(generation, holder)
+    /// Scheduling is part of the same acceptance state transition as deduplication.
+    pub fn scheduled(&self) -> impl Iterator<Item = (&Seq, &SendKey)> {
+        self.schedule.iter()
     }
-
     /// Accept a send. Deduplication is checked before queue pressure so a retry of an already
     /// durable send always returns the original acceptance.
     pub fn accept(&mut self, now: Timestamp, request: SendRequest) -> Result<SequencerDecision> {
-        if request.space != self.space
+        if !self.has_quorum
+            || request.space != self.space
             || request.generation != self.generation
             || request.holder != self.holder
         {
@@ -201,31 +199,35 @@ impl Sequencer {
                 queue_depth: self.queue_depth,
             });
         }
+        let next = self
+            .next_seq
+            .0
+            .checked_add(1)
+            .ok_or(DeliveryError::Outcome(rtk_types::Outcome::Overloaded))?;
         let acceptance = Acceptance {
             seq: self.next_seq,
             generation: self.generation,
             header_digest: request.header_digest,
             accepted_at: now,
         };
-        self.next_seq = Seq(self.next_seq.0.saturating_add(1));
+        self.next_seq = Seq(next);
         self.queue_depth = self.queue_depth.saturating_add(1);
+        self.schedule.insert(acceptance.seq, request.key());
         self.dedup.insert(request.key(), acceptance);
         Ok(SequencerDecision::Accepted(acceptance))
     }
 
     /// Mark an accepted entry as drained by the scheduler.
     pub fn drained(&mut self, count: usize) {
+        for _ in 0..count.min(self.schedule.len()) {
+            self.schedule.pop_first();
+        }
         self.queue_depth = self.queue_depth.saturating_sub(count);
     }
 
     /// Look up a previously accepted scoped key.
     pub fn lookup(&self, key: &SendKey) -> Option<Acceptance> {
         self.dedup.get(key).copied()
-    }
-
-    /// Whether a recipient queue should switch to cursor catch-up.
-    pub const fn should_catch_up(&self, depth: usize) -> bool {
-        depth >= self.config.catch_up_threshold
     }
 }
 
@@ -243,7 +245,6 @@ pub struct RecipientQueue {
 pub enum QueueDecision {
     Queued,
     CatchUp,
-    Overloaded,
 }
 
 impl RecipientQueue {
@@ -322,7 +323,7 @@ pub fn validate_ancestry(
             }
         }
         Some(parent) => {
-            if hop_count != parent.hop_count.saturating_add(1)
+            if Some(hop_count) != parent.hop_count.checked_add(1)
                 || provided != AncestryDigest::child(&parent.digest, request)
             {
                 return Err(DeliveryError::Outcome(rtk_types::Outcome::PolicyDenied));
@@ -338,14 +339,5 @@ pub fn accept_generation(high_water: Generation, item: Generation) -> Result<()>
         Err(DeliveryError::Outcome(rtk_types::Outcome::Fenced))
     } else {
         Ok(())
-    }
-}
-
-/// Detect whether a set of recipients is an anycast or multicast wake target.
-pub fn wake_target_count(multicast: bool, eligible: &BTreeSet<DeviceId>) -> usize {
-    if multicast {
-        eligible.len()
-    } else {
-        usize::from(!eligible.is_empty())
     }
 }

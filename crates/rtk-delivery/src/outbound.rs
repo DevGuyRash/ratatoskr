@@ -1,377 +1,457 @@
-use rtk_types::{DurationMs, E3Stance, EffectClass, Outcome, RegistrationId, Timestamp};
-use serde::{Deserialize, Serialize};
+//! Webhook, bridge and notify delivery (§10.6, §17.3, §17.6). The same effect protocol owns
+//! the journal-before-call boundary for every emitter; this module adds authorization and horizons.
+use crate::Result;
+use crate::effect::{
+    AttemptState, CallPermit, EffectChecks, EffectClassification, EffectMachine, ExternalResult,
+    JournalResult,
+};
+use rtk_crypto::{EffectKey, VerifyingKey};
+use rtk_proto::{ArgsCommitment, AttemptEvent, DedupKey, EvidenceEvent, OutcomeRecord, Signed};
+use rtk_types::{
+    E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq, Timestamp,
+    defaults,
+};
+use serde::Serialize;
 
-use crate::effect::{EffectDecision, ExternalResult};
-use crate::error::{DeliveryError, Result};
-
-/// Egress webhook state machine (§17.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EgressState {
-    Queued,
-    Authorized,
-    Deferred,
-    Journaled,
-    Started,
-    Acknowledged,
-    Rejected,
-    OutcomeUnknown,
-    Abandoned,
-}
-
-/// Why a pre-send authorization is deferred or rejected.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AuthorizationDecision {
-    Authorized,
-    Deferred,
-    Rejected(Outcome),
-}
-
-/// Egress delivery machine. It shares the effect protocol and keeps event identity stable across
-/// retries; the first byte boundary decides pre-call versus ambiguous handling.
-#[derive(Clone, Debug)]
-pub struct EgressMachine {
-    /// Registration.
-    pub registration: RegistrationId,
-    /// Stable event ID.
-    pub event_id: [u8; 32],
-    /// Effect class.
-    pub effect_class: EffectClass,
-    /// E3 stance.
-    pub stance: E3Stance,
-    /// Current state.
-    pub state: EgressState,
-    /// Attempt epoch.
-    pub attempt_epoch: u64,
-    /// Attempt count.
-    pub attempts: u32,
-    /// Duplicate count.
-    pub duplicates: u32,
-    /// Dead-letter time.
-    pub dead_lettered_at: Option<Timestamp>,
-}
-
-impl EgressMachine {
-    /// New queued delivery.
-    pub const fn new(
-        registration: RegistrationId,
-        event_id: [u8; 32],
-        class: EffectClass,
-        stance: E3Stance,
-    ) -> Self {
-        Self {
-            registration,
-            event_id,
-            effect_class: class,
-            stance,
-            state: EgressState::Queued,
-            attempt_epoch: 0,
-            attempts: 0,
-            duplicates: 0,
-            dead_lettered_at: None,
-        }
-    }
-
-    /// Apply the authorize gate. Stale burn/consent projections defer until synchronized.
-    #[allow(clippy::too_many_arguments)]
-    pub fn authorize(
-        &mut self,
-        right: bool,
-        approval: bool,
-        consent_fresh: bool,
-        burn_fresh: bool,
-        burned: bool,
-        network_allowed: bool,
-        now: Timestamp,
-    ) -> AuthorizationDecision {
-        if burned {
-            self.state = EgressState::Rejected;
-            return AuthorizationDecision::Rejected(Outcome::BurnedBeforeDelivery);
-        }
-        if !consent_fresh || !burn_fresh {
-            self.state = EgressState::Deferred;
-            return AuthorizationDecision::Deferred;
-        }
-        if !(right && approval && network_allowed) {
-            self.state = EgressState::Rejected;
-            return AuthorizationDecision::Rejected(Outcome::PolicyDenied);
-        }
-        let _ = now;
-        self.state = EgressState::Authorized;
-        AuthorizationDecision::Authorized
-    }
-
-    /// PB3 journal acknowledgement.
-    pub fn journal_acknowledged(&mut self) -> Result<()> {
-        if self.state != EgressState::Authorized {
-            return Err(DeliveryError::Invalid(
-                "egress journal before authorization",
-            ));
-        }
-        self.state = EgressState::Journaled;
-        self.attempts = self.attempts.saturating_add(1);
-        Ok(())
-    }
-    /// First request byte written.
-    pub fn first_byte_written(&mut self) -> Result<()> {
-        if self.state != EgressState::Journaled {
-            return Err(DeliveryError::Invalid("egress call before journal"));
-        }
-        self.state = EgressState::Started;
-        Ok(())
-    }
-    /// Apply an HTTP result with the exact pre-send/ambiguous boundary.
-    pub fn response(&mut self, status: Option<u16>, bytes_written: bool) -> Result<EffectDecision> {
-        if !matches!(self.state, EgressState::Journaled | EgressState::Started) {
-            return Err(DeliveryError::Invalid("egress response in invalid state"));
-        }
-        match status {
-            Some(code) if (200..300).contains(&code) => {
-                self.state = EgressState::Acknowledged;
-                Ok(EffectDecision::Complete)
-            }
-            Some(400 | 401 | 403 | 404 | 410 | 413 | 422) => {
-                self.state = EgressState::Rejected;
-                Ok(EffectDecision::Complete)
-            }
-            _ if !bytes_written => {
-                self.state = EgressState::Queued;
-                Ok(EffectDecision::RetryAllowed)
-            }
-            _ if self.effect_class == EffectClass::E2 => {
-                self.state = EgressState::OutcomeUnknown;
-                Ok(EffectDecision::LookupRequired)
-            }
-            _ if self.stance == E3Stance::AtLeastOnce => {
-                self.state = EgressState::Queued;
-                self.duplicates = self.duplicates.saturating_add(1);
-                Ok(EffectDecision::RetryAllowed)
-            }
-            _ => {
-                self.state = EgressState::OutcomeUnknown;
-                Ok(EffectDecision::NoCall(Outcome::OutcomeUnknown {
-                    reason: None,
-                }))
-            }
-        }
-    }
-
-    /// Resolve an ambiguous egress attempt.
-    pub fn reconcile(&mut self, done: Option<bool>) -> Result<EffectDecision> {
-        if self.state != EgressState::OutcomeUnknown {
-            return Err(DeliveryError::Invalid("egress is not outcome-unknown"));
-        }
-        match done {
-            Some(true) => {
-                self.state = EgressState::Acknowledged;
-                Ok(EffectDecision::Complete)
-            }
-            Some(false) => {
-                self.attempt_epoch = self
-                    .attempt_epoch
-                    .checked_add(1)
-                    .ok_or(DeliveryError::Outcome(Outcome::Failed))?;
-                self.state = EgressState::Queued;
-                Ok(EffectDecision::RetryAllowed)
-            }
-            None => {
-                self.state = EgressState::Abandoned;
-                Ok(EffectDecision::Complete)
-            }
-        }
-    }
-
-    /// Dead-letter after the bounded horizon.
-    pub fn dead_letter(&mut self, now: Timestamp) -> Result<()> {
-        if !matches!(
-            self.state,
-            EgressState::Queued | EgressState::OutcomeUnknown
-        ) {
-            return Err(DeliveryError::Invalid(
-                "egress cannot be dead-lettered here",
-            ));
-        }
-        self.dead_lettered_at = Some(now);
-        self.state = EgressState::Abandoned;
-        Ok(())
-    }
-    /// Manual redrive only within the seven-day window; burned/unauthorized checks remain caller inputs.
-    pub fn redrive(
-        &mut self,
-        now: Timestamp,
-        right: bool,
-        consent: bool,
-        burn: bool,
-    ) -> Result<()> {
-        if self
-            .dead_lettered_at
-            .is_none_or(|at| now.saturating_since(at) > rtk_types::defaults::REDRIVE_WINDOW)
-        {
-            return Err(DeliveryError::Outcome(Outcome::ExpiredUndelivered));
-        }
-        if burn {
-            return Err(DeliveryError::Outcome(Outcome::BurnedBeforeDelivery));
-        }
-        if !right {
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
-        }
-        if !consent {
-            return Err(DeliveryError::Outcome(Outcome::DeclinedByRecipientPolicy));
-        }
-        self.state = EgressState::Queued;
-        self.dead_lettered_at = None;
-        Ok(())
-    }
-}
-
-/// Other mediated outbound boundaries share this state machine shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum OutboundKind {
+    EgressWebhook,
     Ping,
-    MemberDelivery,
-    BridgePost,
+    BridgeChat,
+    BridgeEmail,
+    BridgePhone,
     NotifyNotice,
     BurnDeletion,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl OutboundKind {
+    pub const fn default_stance(self) -> E3Stance {
+        match self {
+            Self::EgressWebhook | Self::BridgeEmail | Self::BridgePhone => E3Stance::AtMostOnce,
+            _ => E3Stance::AtLeastOnce,
+        }
+    }
+    pub const fn disclosure(self) -> bool {
+        !matches!(self, Self::Ping | Self::BurnDeletion)
+    }
+}
+/// Deterministic event identity, stable over attempts and manual redrive. `generation` names
+/// the sink/platform configuration, not the executor claim. Notify uses a digest/notice reference.
+pub fn outbound_event_id(
+    registration: RegistrationId,
+    message: MessageRef,
+    generation: Generation,
+) -> Result<EffectId> {
+    Ok(EffectId::from_bytes(rtk_proto::tagged_digest(
+        "ratatoskr.outbound.event",
+        &(registration, message, generation),
+    )?))
+}
+#[derive(Clone, Debug)]
+pub struct EgressAuthorization {
+    pub registration: core::result::Result<(), Outcome>,
+    pub approval: core::result::Result<(), Outcome>,
+    pub per_principal_burn: bool,
+    pub author_consent: core::result::Result<(), Outcome>,
+    pub authority: core::result::Result<(), Outcome>,
+    pub budget: core::result::Result<(), Outcome>,
+    pub burn: core::result::Result<(), Outcome>,
+    pub network: core::result::Result<(), Outcome>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthorizationDecision {
+    Authorized,
+    Deferred(Outcome),
+    Rejected(Outcome),
+}
+pub fn authorize_egress(a: &EgressAuthorization) -> AuthorizationDecision {
+    let checks = [
+        a.registration.clone(),
+        a.approval.clone(),
+        if a.per_principal_burn {
+            Err(Outcome::PolicyDenied)
+        } else {
+            Ok(())
+        },
+        a.author_consent.clone(),
+        a.authority.clone(),
+        a.budget.clone(),
+        a.burn.clone(),
+        a.network.clone(),
+    ];
+    for check in checks {
+        if let Err(e) = check {
+            return if matches!(
+                e,
+                Outcome::PolicyStaleSyncRequired
+                    | Outcome::PolicyInputStale
+                    | Outcome::QuoteHiddenSyncRequired
+            ) {
+                AuthorizationDecision::Deferred(e)
+            } else {
+                AuthorizationDecision::Rejected(e)
+            };
+        }
+    }
+    AuthorizationDecision::Authorized
+}
+/// G1–G4 decide content eligibility; G5–G6 are `prepare` → durable `journal_result` → `start`.
+#[derive(Clone, Debug)]
+pub struct BridgeAuthorization {
+    pub attachment: core::result::Result<(), Outcome>,
+    pub approval: core::result::Result<(), Outcome>,
+    pub operator_declared: bool,
+    pub direct_space: bool,
+    pub secret: bool,
+    pub per_principal_burn: bool,
+    pub consent: core::result::Result<(), Outcome>,
+    pub burn: core::result::Result<(), Outcome>,
+    pub authority: core::result::Result<(), Outcome>,
+    pub network: core::result::Result<(), Outcome>,
+    pub relay_header_protection: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeRoute {
+    Content,
+    NotBridged(Outcome),
+    Placeholder(Outcome),
+}
+pub fn bridge_route(a: &BridgeAuthorization, relay_sealed: bool) -> BridgeRoute {
+    for r in [a.attachment.clone(), a.approval.clone()] {
+        if let Err(e) = r {
+            return BridgeRoute::NotBridged(e);
+        }
+    }
+    if !a.operator_declared || a.direct_space {
+        return BridgeRoute::NotBridged(Outcome::PolicyDenied);
+    }
+    if a.secret || a.per_principal_burn {
+        return BridgeRoute::Placeholder(Outcome::PolicyDenied);
+    }
+    for r in [
+        a.consent.clone(),
+        a.burn.clone(),
+        a.authority.clone(),
+        a.network.clone(),
+    ] {
+        if let Err(e) = r {
+            return BridgeRoute::Placeholder(e);
+        }
+    }
+    if relay_sealed && !a.relay_header_protection {
+        return BridgeRoute::Placeholder(Outcome::CapabilityAbsent);
+    }
+    BridgeRoute::Content
+}
+#[derive(Clone, Debug)]
+pub struct NotifyAuthorization {
+    pub registration: core::result::Result<(), Outcome>,
+    pub space_policy: core::result::Result<(), Outcome>,
+    pub event_opted_in: bool,
+    pub burn: core::result::Result<(), Outcome>,
+}
+pub fn authorize_notify(a: &NotifyAuthorization) -> Result<()> {
+    a.registration.clone()?;
+    a.space_policy.clone()?;
+    a.burn.clone()?;
+    if !a.event_opted_in {
+        return Err(Outcome::DeclinedByRecipientPolicy.into());
+    }
+    Ok(())
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum OutboundState {
     Queued,
+    Deferred,
     Authorized,
     Journaled,
     Started,
+    OutcomePending,
     Acknowledged,
     Rejected,
     OutcomeUnknown,
     DeadLettered,
+    Abandoned,
 }
-
-/// Generic bridge/notify state machine with deduplication and horizon enforcement.
 #[derive(Clone, Debug)]
 pub struct OutboundMachine {
-    pub kind: OutboundKind,
-    pub event_id: [u8; 32],
-    pub state: OutboundState,
-    pub stance: E3Stance,
-    pub duplicates: u32,
-    pub attempts: u32,
-    pub first_queued_at: Timestamp,
+    kind: OutboundKind,
+    event_id: EffectId,
+    state: OutboundState,
+    effect: EffectMachine,
+    queued_at: Timestamp,
+    dead_lettered_at: Option<Timestamp>,
+    attempt_started: Option<Timestamp>,
+    payload_commitment: Option<ArgsCommitment>,
+    unknown_before_dlq: bool,
 }
-
 impl OutboundMachine {
-    /// Create an outbound item.
-    pub const fn new(
+    pub fn new(
         kind: OutboundKind,
-        event_id: [u8; 32],
-        stance: E3Stance,
+        event_id: EffectId,
+        request: RequestId,
+        contract: EffectClassification,
         now: Timestamp,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             kind,
             event_id,
             state: OutboundState::Queued,
-            stance,
-            duplicates: 0,
-            attempts: 0,
-            first_queued_at: now,
-        }
+            effect: EffectMachine::new(event_id, request, contract)?,
+            queued_at: now,
+            dead_lettered_at: None,
+            attempt_started: None,
+            payload_commitment: None,
+            unknown_before_dlq: false,
+        })
     }
-    /// Authorize G1-G6 equivalent checks.
-    pub fn authorize(&mut self, gates_passed: bool) -> Result<()> {
-        if !gates_passed {
-            self.state = OutboundState::Rejected;
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
-        }
-        self.state = OutboundState::Authorized;
-        Ok(())
+    pub const fn state(&self) -> OutboundState {
+        self.state
     }
-    /// Record ledger-before-send journal acknowledgement.
-    pub fn journal(&mut self) -> Result<()> {
+    pub const fn event_id(&self) -> EffectId {
+        self.event_id
+    }
+    pub fn effect(&self) -> &EffectMachine {
+        &self.effect
+    }
+    pub fn authorize(
+        &mut self,
+        decision: AuthorizationDecision,
+        now: Timestamp,
+    ) -> Result<OutboundState> {
+        if !matches!(self.state, OutboundState::Queued | OutboundState::Deferred) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.check_horizon(now)?;
+        self.state = match decision {
+            AuthorizationDecision::Authorized => OutboundState::Authorized,
+            AuthorizationDecision::Deferred(_) => OutboundState::Deferred,
+            AuthorizationDecision::Rejected(_) => OutboundState::Rejected,
+        };
+        Ok(self.state)
+    }
+    /// G5: the disclosure must be in the same append as the attempt. The driver has already frozen
+    /// and signed the exact payload; a different commitment under the same event ID is refused.
+    pub fn prepare(
+        &mut self,
+        event: AttemptEvent,
+        key: &VerifyingKey,
+        checks: &EffectChecks,
+        now: Timestamp,
+    ) -> Result<EvidenceEvent> {
         if self.state != OutboundState::Authorized {
-            return Err(DeliveryError::Invalid("outbound journal before authorize"));
+            return Err(Outcome::PolicyDenied.into());
         }
-        self.state = OutboundState::Journaled;
-        self.attempts = self.attempts.saturating_add(1);
-        Ok(())
+        self.check_horizon(now)?;
+        if self.kind.disclosure() && event.disclosure().is_none() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let commitment = event.record().statement.args_commitment;
+        if self
+            .payload_commitment
+            .is_some_and(|expected| expected != commitment)
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let e = self.effect.prepare(event, key, commitment, checks, now)?;
+        self.payload_commitment = Some(commitment);
+        Ok(e)
     }
-    /// Mark first byte.
-    pub fn start(&mut self) -> Result<()> {
+    pub fn journal_result(
+        &mut self,
+        key: DedupKey,
+        result: JournalResult,
+    ) -> Result<OutboundState> {
+        let phase = self.effect.journal_result(key, result)?;
+        self.state = match phase {
+            AttemptState::Journaled => OutboundState::Journaled,
+            AttemptState::Done => OutboundState::Acknowledged,
+            AttemptState::FailedDefinite => OutboundState::Rejected,
+            AttemptState::RetryReady => OutboundState::Queued,
+            AttemptState::Abandoned => OutboundState::Abandoned,
+            _ => OutboundState::OutcomeUnknown,
+        };
+        Ok(self.state)
+    }
+    /// G6: called immediately before connecting/writing. The driver re-checks consent, authority,
+    /// burn and budget; an attempt deadline is absolute from here.
+    pub fn start(
+        &mut self,
+        key: &EffectKey,
+        checks: &EffectChecks,
+        now: Timestamp,
+    ) -> Result<CallPermit> {
         if self.state != OutboundState::Journaled {
-            return Err(DeliveryError::Invalid("outbound call before journal"));
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.check_horizon(now)?;
+        let p = self.effect.start_call(key, checks, now)?;
+        self.attempt_started = Some(now);
+        Ok(p)
+    }
+    pub fn first_byte_written(&mut self, now: Timestamp) -> Result<()> {
+        if self.state != OutboundState::Journaled || self.effect.state() != AttemptState::Calling {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let start = self.attempt_started.ok_or(Outcome::Malformed)?;
+        if now.saturating_since(start) >= defaults::WEBHOOK_CONNECT_DEADLINE {
+            return Err(Outcome::TimedOut.into());
         }
         self.state = OutboundState::Started;
         Ok(())
     }
-    /// Apply a result.
-    pub fn result(&mut self, result: ExternalResult, _now: Timestamp) -> Result<EffectDecision> {
+    /// All 4xx except 408/425/429 are definite refusals. No caller-provided byte flag can turn a
+    /// started call into a pre-send failure. Timeout after first byte is always ambiguous.
+    pub fn response(
+        &mut self,
+        status: Option<u16>,
+        details: Option<Seq>,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
         if !matches!(
             self.state,
             OutboundState::Journaled | OutboundState::Started
         ) {
-            return Err(DeliveryError::Invalid("outbound result in invalid state"));
+            return Err(Outcome::PolicyDenied.into());
         }
-        match result {
-            ExternalResult::Done => {
-                self.state = OutboundState::Acknowledged;
-                Ok(EffectDecision::Complete)
+        let started = self.state == OutboundState::Started;
+        let deadline = self
+            .attempt_started
+            .ok_or(Outcome::Malformed)?
+            .saturating_add(defaults::WEBHOOK_ATTEMPT_DEADLINE);
+        let result = if !started {
+            ExternalResult::PreCallFailure
+        } else if now >= deadline {
+            ExternalResult::Ambiguous
+        } else {
+            match status {
+                Some(200..=299) => ExternalResult::Done,
+                Some(code) if (400..500).contains(&code) && !matches!(code, 408 | 425 | 429) => {
+                    ExternalResult::FailedDefinite
+                }
+                _ => ExternalResult::Ambiguous,
             }
-            ExternalResult::FailedDefinite => {
-                self.state = OutboundState::Rejected;
-                Ok(EffectDecision::Complete)
-            }
-            ExternalResult::PreCallFailure => {
-                self.state = OutboundState::Queued;
-                Ok(EffectDecision::RetryAllowed)
-            }
-            ExternalResult::Ambiguous if self.stance == E3Stance::AtLeastOnce => {
-                self.state = OutboundState::Queued;
-                self.duplicates = self.duplicates.saturating_add(1);
-                Ok(EffectDecision::RetryAllowed)
-            }
-            ExternalResult::Ambiguous => {
-                self.state = OutboundState::OutcomeUnknown;
-                Ok(EffectDecision::NoCall(Outcome::OutcomeUnknown {
-                    reason: None,
-                }))
-            }
-        }
+        };
+        let record = self.effect.observe(result, details, now)?;
+        self.state = OutboundState::OutcomePending;
+        Ok(record)
     }
-    /// Dead-letter after the caller's horizon.
-    pub fn expire(&mut self, now: Timestamp, horizon: DurationMs) {
-        if now.saturating_since(self.first_queued_at) >= horizon {
+    pub fn record_outcome(
+        &mut self,
+        record: Signed<OutcomeRecord>,
+        key: &VerifyingKey,
+        checks: &EffectChecks,
+        now: Timestamp,
+    ) -> Result<EvidenceEvent> {
+        self.effect.record_outcome(record, key, checks, now)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover(
+        &mut self,
+        record: Signed<rtk_proto::AttemptRecord>,
+        outcome: Option<crate::RecoveredOutcome>,
+        key: &VerifyingKey,
+        expected: ArgsCommitment,
+        complete: bool,
+        effect_key: &EffectKey,
+    ) -> Result<crate::RecoveryAction> {
+        let action = self
+            .effect
+            .recover(record, outcome, key, expected, complete, effect_key)?;
+        self.state = match self.effect.state() {
+            AttemptState::Done => OutboundState::Acknowledged,
+            AttemptState::FailedDefinite => OutboundState::Rejected,
+            AttemptState::RetryReady => OutboundState::Queued,
+            _ => OutboundState::OutcomeUnknown,
+        };
+        Ok(action)
+    }
+    pub fn reconcile(
+        &mut self,
+        record: Signed<rtk_proto::ReconciliationRecord>,
+        key: &VerifyingKey,
+        authorized: bool,
+        now: Timestamp,
+    ) -> Result<EvidenceEvent> {
+        self.effect.reconcile(record, key, authorized, now)
+    }
+    pub fn record_lookup(
+        &mut self,
+        details: Option<Seq>,
+        checks: &EffectChecks,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
+        let record = self.effect.record_lookup(details, checks, now)?;
+        self.state = OutboundState::OutcomePending;
+        Ok(record)
+    }
+    pub fn lookup_result(&mut self, found: Option<bool>, complete: bool) -> Result<OutboundState> {
+        let s = self.effect.lookup_result(found, complete)?;
+        self.state = match s {
+            AttemptState::Done => OutboundState::Acknowledged,
+            AttemptState::RetryReady => OutboundState::Queued,
+            _ => OutboundState::OutcomeUnknown,
+        };
+        Ok(self.state)
+    }
+    fn check_horizon(&self, now: Timestamp) -> Result<()> {
+        if now.saturating_since(self.queued_at) >= defaults::RETRY_HORIZON {
+            return Err(Outcome::ExpiredUndelivered.into());
+        }
+        Ok(())
+    }
+    pub fn expire(&mut self, now: Timestamp) -> bool {
+        if !matches!(
+            self.state,
+            OutboundState::Acknowledged
+                | OutboundState::Rejected
+                | OutboundState::Abandoned
+                | OutboundState::DeadLettered
+        ) && self.check_horizon(now).is_err()
+        {
+            self.unknown_before_dlq = !matches!(
+                self.effect.state(),
+                AttemptState::NoAttempt | AttemptState::RetryReady
+            );
             self.state = OutboundState::DeadLettered;
+            self.dead_lettered_at = Some(now);
+            true
+        } else {
+            false
         }
     }
-}
-
-/// Ordered bridge gate names G1-G6.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BridgeGate {
-    OperatorDeclared,
-    AuthorOptIn,
-    ConsentFresh,
-    NotBurned,
-    NoSecret,
-    LedgerReady,
-}
-
-/// Evaluate all six bridge gates in order.
-pub fn bridge_gates(g1: bool, g2: bool, g3: bool, g4: bool, g5: bool, g6: bool) -> Result<()> {
-    for (ok, gate) in [
-        (g1, BridgeGate::OperatorDeclared),
-        (g2, BridgeGate::AuthorOptIn),
-        (g3, BridgeGate::ConsentFresh),
-        (g4, BridgeGate::NotBurned),
-        (g5, BridgeGate::NoSecret),
-        (g6, BridgeGate::LedgerReady),
-    ] {
-        if !ok {
-            return Err(DeliveryError::Outcome(match gate {
-                BridgeGate::ConsentFresh => Outcome::PolicyInputStale,
-                BridgeGate::NotBurned => Outcome::BurnedBeforeDelivery,
-                BridgeGate::NoSecret => Outcome::PolicyDenied,
-                _ => Outcome::PolicyDenied,
-            }));
+    /// Webhook redrive is always manual and repeats all authorization checks. An ambiguous E3
+    /// cannot use DLQ redrive to bypass reconciliation. The event ID remains unchanged.
+    pub fn redrive(
+        &mut self,
+        manual: bool,
+        decision: AuthorizationDecision,
+        current_class: EffectClassification,
+        now: Timestamp,
+    ) -> Result<()> {
+        if self.state != OutboundState::DeadLettered || !manual {
+            return Err(Outcome::PolicyDenied.into());
         }
+        if self
+            .dead_lettered_at
+            .is_none_or(|at| now.saturating_since(at) > defaults::REDRIVE_WINDOW)
+        {
+            return Err(Outcome::ExpiredUndelivered.into());
+        }
+        match decision {
+            AuthorizationDecision::Authorized => {}
+            AuthorizationDecision::Deferred(e) | AuthorizationDecision::Rejected(e) => {
+                return Err(e.into());
+            }
+        }
+        if current_class != self.effect.classification() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if self.unknown_before_dlq && self.effect.state() != AttemptState::RetryReady {
+            return Err(Outcome::OutcomeUnknown { reason: None }.into());
+        }
+        self.queued_at = now;
+        self.dead_lettered_at = None;
+        self.state = OutboundState::Queued;
+        Ok(())
     }
-    Ok(())
 }

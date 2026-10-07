@@ -1,568 +1,697 @@
-use rtk_proto::{ArgsCommitment, AttemptRecord, OutcomeRecord, OutcomeStatus, Resolution};
-use rtk_types::{
-    AttemptId, DeviceId, DurationMs, E3Stance, EffectClass, EffectId, Generation, Outcome,
-    RequestId, Seq, Timestamp,
+//! Journal-first external effects (§10.2–10.4). Drivers sign returned records, persist every
+//! returned `EvidenceEvent`, then report the durable append AND primary apply. No I/O occurs here.
+use crate::{DeliveryError, Result};
+use rtk_crypto::{EffectKey, VerifyingKey};
+use rtk_proto::{
+    ArgsCommitment, AttemptEvent, AttemptRecord, ControlPayload, DedupKey, DisclosureState,
+    EvidenceEvent, ExtKey, OutcomeRecord, OutcomeStatus, ReconciliationRecord, Resolution, Signed,
 };
-use serde::{Deserialize, Serialize};
+use rtk_types::{
+    AttemptId, DeviceId, DurationMs, E3Stance, EffectClass, EffectId, Generation, HasOutcome,
+    Outcome, RequestId, Seq, Timestamp, UnknownReason,
+};
+use serde::Serialize;
+use std::collections::BTreeSet;
 
-use rtk_crypto::{EffectKey, args_commitment, effect_id, ext_key};
-
-use crate::error::{DeliveryError, Result};
-
-/// A registry operation's effect declaration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OperationDescriptor {
-    /// Stable operation name.
-    pub name: String,
-    /// Declared effect class. `None` means an undeclared external operation.
-    pub effect_class: Option<EffectClass>,
-    /// E3 stance.
-    pub e3_stance: E3Stance,
-    /// Whether duplicate execution is safe and explicitly declared.
+/// Facts supplied from the registry and deployment at classification time.
+#[derive(Clone, Copy, Debug)]
+pub struct EffectDeclaration {
+    pub class: Option<EffectClass>,
+    pub stance: E3Stance,
     pub duplicate_tolerant: bool,
-    /// E2 key retention at the external system.
-    pub e2_retention: Option<DurationMs>,
-    /// Longest automatic retry horizon.
+    pub internal_transaction_dedup_fence: bool,
+    pub synchronous_durability: bool,
+    pub durable_external_keys: bool,
+    pub external_lookup: bool,
+    pub external_retention: DurationMs,
     pub retry_horizon: DurationMs,
-    /// Manual redrive horizon.
     pub redrive_horizon: DurationMs,
+    pub clock_skew: DurationMs,
 }
-
-impl OperationDescriptor {
-    /// Construct an internal E1 operation.
-    pub fn e1(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            effect_class: Some(EffectClass::E1),
-            e3_stance: E3Stance::AtMostOnce,
-            duplicate_tolerant: false,
-            e2_retention: None,
-            retry_horizon: DurationMs::ZERO,
-            redrive_horizon: DurationMs::ZERO,
-        }
+/// Validated classification; construct through `classify_operation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct EffectClassification {
+    class: EffectClass,
+    stance: E3Stance,
+}
+impl EffectClassification {
+    pub const fn class(self) -> EffectClass {
+        self.class
     }
-    /// Construct an E2 operation.
-    pub fn e2(
-        name: impl Into<String>,
-        retention: DurationMs,
-        retry_horizon: DurationMs,
-        redrive_horizon: DurationMs,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            effect_class: Some(EffectClass::E2),
-            e3_stance: E3Stance::AtMostOnce,
-            duplicate_tolerant: false,
-            e2_retention: Some(retention),
-            retry_horizon,
-            redrive_horizon,
-        }
-    }
-    /// Construct an E3 operation.
-    pub fn e3(
-        name: impl Into<String>,
-        stance: E3Stance,
-        duplicate_tolerant: bool,
-        retry_horizon: DurationMs,
-        redrive_horizon: DurationMs,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            effect_class: Some(EffectClass::E3),
-            e3_stance: stance,
-            duplicate_tolerant,
-            e2_retention: None,
-            retry_horizon,
-            redrive_horizon,
-        }
+    pub const fn stance(self) -> E3Stance {
+        self.stance
     }
 }
-
-/// The class selected by the registry and its reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EffectClassification {
-    /// Internal transactional effect.
-    E1,
-    /// External effect with durable idempotency and lookup.
-    E2,
-    /// External effect requiring reconciliation.
-    E3(E3Stance),
-}
-
-/// Classify an operation. Undeclared external operations are conservative E3 at-most-once;
-/// short E2 retention is downgraded to E3 at-most-once.
-pub fn classify_operation(
-    descriptor: Option<&OperationDescriptor>,
-) -> Result<EffectClassification> {
-    let Some(descriptor) = descriptor else {
-        return Ok(EffectClassification::E3(E3Stance::AtMostOnce));
+/// An undeclared external operation defaults to E3 at-most-once. A short E2 contract is E3;
+/// a claimed E1 without its transaction/durability prerequisites is unavailable.
+pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassification> {
+    let Some(d) = d else {
+        return Ok(EffectClassification {
+            class: EffectClass::E3,
+            stance: E3Stance::AtMostOnce,
+        });
     };
-    match descriptor.effect_class {
-        Some(EffectClass::E1) => Ok(EffectClassification::E1),
-        Some(EffectClass::E2) => {
-            let required = descriptor
-                .retry_horizon
-                .saturating_add(descriptor.redrive_horizon);
-            if descriptor
-                .e2_retention
-                .is_some_and(|window| window > required)
-            {
-                Ok(EffectClassification::E2)
-            } else {
-                Ok(EffectClassification::E3(E3Stance::AtMostOnce))
-            }
+    if d.class == Some(EffectClass::E1) {
+        if !d.internal_transaction_dedup_fence || !d.synchronous_durability {
+            return Err(Outcome::CapabilityAbsent.into());
         }
-        Some(EffectClass::E3) => {
-            if descriptor.e3_stance == E3Stance::AtLeastOnce && !descriptor.duplicate_tolerant {
-                return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
-            }
-            Ok(EffectClassification::E3(descriptor.e3_stance))
-        }
-        None => Ok(EffectClassification::E3(E3Stance::AtMostOnce)),
+        return Ok(EffectClassification {
+            class: EffectClass::E1,
+            stance: E3Stance::AtMostOnce,
+        });
     }
-}
-
-/// Classify an internal operation's exactly-once guarantee. Without all three commit
-/// prerequisites it cannot claim E1; the conservative fallback is E3 at-most-once.
-pub fn classify_internal(
-    deduplicated: bool,
-    fenced: bool,
-    synchronous_durability: bool,
-) -> EffectClassification {
-    if deduplicated && fenced && synchronous_durability {
-        EffectClassification::E1
+    if d.stance == E3Stance::AtLeastOnce && !d.duplicate_tolerant {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let horizon = d
+        .retry_horizon
+        .checked_add(d.redrive_horizon)
+        .ok_or(Outcome::BudgetUnboundable)?;
+    let class = if d.class == Some(EffectClass::E2)
+        && d.durable_external_keys
+        && d.external_lookup
+        && d.external_retention > horizon
+    {
+        rtk_types::defaults::check_dedup_retention(d.external_retention, horizon, d.clock_skew)?;
+        EffectClass::E2
     } else {
-        EffectClassification::E3(E3Stance::AtMostOnce)
+        EffectClass::E3
+    };
+    Ok(EffectClassification {
+        class,
+        stance: if d.class.is_none() {
+            E3Stance::AtMostOnce
+        } else {
+            d.stance
+        },
+    })
+}
+/// Other domains' decisions, evaluated afresh by the driver at each boundary.
+#[derive(Clone, Debug)]
+pub struct EffectChecks {
+    pub authority: core::result::Result<(), Outcome>,
+    pub budget: core::result::Result<(), Outcome>,
+    pub burn: core::result::Result<(), Outcome>,
+    pub consent: core::result::Result<(), Outcome>,
+    pub current_holder: DeviceId,
+    pub claim_generation: Generation,
+    pub lease_expires: Timestamp,
+    pub deadline: Timestamp,
+    pub evidence_complete: bool,
+    pub broker_regressed: bool,
+}
+impl EffectChecks {
+    pub fn check(&self, executor: DeviceId, generation: Generation, now: Timestamp) -> Result<()> {
+        self.authority.clone()?;
+        self.budget.clone()?;
+        self.burn.clone()?;
+        self.consent.clone()?;
+        if self.broker_regressed {
+            return Err(Outcome::BrokerRecordRegressed.into());
+        }
+        if !self.evidence_complete {
+            return Err(unknown(true).into());
+        }
+        if executor != self.current_holder
+            || generation != self.claim_generation
+            || now >= self.lease_expires
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        if now >= self.deadline {
+            return Err(Outcome::TimedOut.into());
+        }
+        Ok(())
     }
 }
-
-/// Explicit journal protocol boundaries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AttemptPhase {
-    /// PB1: build and sign the attempt record.
-    Pb1Prepare,
-    /// PB2: append the attempt to the independent journal.
-    Pb2JournalAppend,
-    /// PB3: wait for durable acknowledgement.
-    Pb3JournalAcknowledged,
-    /// PB4: call the external system.
-    Pb4ExternalCall,
-    /// PB5: append the outcome.
-    Pb5OutcomeRecord,
+/// State persists in the executor's local attempt log. A restarted driver must call `recover`
+/// before another call, using the independent journal's signed records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum AttemptState {
+    NoAttempt,
+    AppendPending,
+    Journaled,
+    Calling,
+    OutcomePending,
+    LookingUp,
+    OutcomeUnknown,
+    RetryReady,
+    ReconciliationPending,
+    Done,
+    FailedDefinite,
+    Abandoned,
+    ResultSent,
+    ResultAcknowledged,
 }
-
-/// Result of the journal boundary.
+/// Driver input is an acknowledgement of durable append AND primary apply, never just a send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalResult {
-    Acknowledged,
+    DurableApplied,
     Unavailable,
     Fenced,
-    Deduplicated,
 }
-
-/// Result observed at the external boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ExternalResult {
-    /// Definite successful response.
     Done,
-    /// Definite rejection/failure.
     FailedDefinite,
-    /// Failure known to happen before any request byte left.
     PreCallFailure,
-    /// Timeout, reset, crash, or ambiguous response.
     Ambiguous,
 }
-
-/// State of an effect attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AttemptState {
-    /// No durable attempt exists.
-    NoAttempt,
-    /// PB1/PB2 are in progress.
-    Preparing,
-    /// Durable `started` record exists.
-    Journaled,
-    /// The external call has begun.
-    Started,
-    /// E2 ambiguity is being resolved by external lookup.
-    LookingUp,
-    /// E3 at-least-once retry is pending.
-    Retrying,
-    /// Definite success.
-    Done,
-    /// Definite failure.
-    FailedDefinite,
-    /// Ambiguous and waiting for a reconciler.
-    OutcomeUnknown,
-    /// Reconciler abandoned it.
-    Abandoned,
-}
-
-/// Decision emitted by one protocol transition.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EffectDecision {
-    /// No external call may happen.
-    NoCall(Outcome),
-    /// PB3 commit point reached; the driver may make exactly one call with `ext_key`.
-    CallAllowed,
-    /// The driver must query the external system by `ext_key`.
-    LookupRequired,
-    /// Retry is allowed (with the same or a new epoch as specified).
-    RetryAllowed,
-    /// The step is complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RecoveryAction {
+    Lookup(ExtKey),
+    Reconcile,
+    RetrySameKey,
     Complete,
-}
-
-/// How a replacement executor treats a previous journaled attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TakeoverDecision {
-    Lookup,
-    Unknown,
-    RetryDuplicate,
     Contradicted,
 }
-
-/// Reconciler transition result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReconcileDecision {
-    Completed,
-    Rerun { attempt_epoch: u64 },
-    Abandoned,
+/// Authenticated signer binding of an outcome recorded by the original or a replacement executor.
+#[derive(Clone, Debug)]
+pub struct RecoveredOutcome {
+    pub record: Signed<OutcomeRecord>,
+    pub device: DeviceId,
+    pub key: VerifyingKey,
 }
-
-/// Pure E2/E3 attempt machine. Journal drivers persist the records it emits.
+/// A previously committed reconciler record, with the named-reconciler decision and signer
+/// binding obtained by the driver from the authority projection.
+#[derive(Clone, Debug)]
+pub struct EpochResolution {
+    pub record: Signed<ReconciliationRecord>,
+    pub device: DeviceId,
+    pub key: VerifyingKey,
+    pub authorized: bool,
+}
+/// The PB3 permit must be obtained once, immediately before the call. It contains the same
+/// external key for every executor in this epoch and the fence for systems that honor fences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallPermit {
+    pub attempt_id: AttemptId,
+    pub ext_key: ExtKey,
+    pub claim_generation: Generation,
+}
 #[derive(Clone, Debug)]
 pub struct EffectMachine {
-    effect_id: EffectId,
-    request_id: RequestId,
-    effect_class: EffectClass,
-    stance: E3Stance,
+    effect: EffectId,
+    request: RequestId,
+    contract: EffectClassification,
     state: AttemptState,
-    attempt_epoch: u64,
-    attempts: u32,
-    duplicates: u32,
-    record: Option<AttemptRecord>,
+    epoch: u64,
+    record: Option<Signed<AttemptRecord>>,
+    pending: Option<EvidenceEvent>,
+    observed: Option<ExternalResult>,
+    expected_outcome: Option<OutcomeRecord>,
+    used_attempts: BTreeSet<AttemptId>,
+    possible_duplicates: u64,
+    observed_duplicates: u64,
+    evidence_gap: bool,
+    contradicted: bool,
 }
-
-impl EffectMachine {
-    /// Start a machine for one logical effect.
-    pub const fn new(
-        effect_id: EffectId,
-        request_id: RequestId,
-        class: EffectClass,
-        stance: E3Stance,
-    ) -> Self {
-        Self {
-            effect_id,
-            request_id,
-            effect_class: class,
-            stance,
-            state: AttemptState::NoAttempt,
-            attempt_epoch: 0,
-            attempts: 0,
-            duplicates: 0,
-            record: None,
-        }
+fn unknown(gap: bool) -> Outcome {
+    Outcome::OutcomeUnknown {
+        reason: gap.then_some(UnknownReason::EvidenceGap),
     }
-    /// Current state.
+}
+impl EffectMachine {
+    pub fn new(
+        effect: EffectId,
+        request: RequestId,
+        contract: EffectClassification,
+    ) -> Result<Self> {
+        if contract.class == EffectClass::E1 {
+            return Err(DeliveryError::Invalid(
+                "E1 commits with its dedup key and fence in the primary transaction",
+            ));
+        }
+        Ok(Self {
+            effect,
+            request,
+            contract,
+            state: AttemptState::NoAttempt,
+            epoch: 0,
+            record: None,
+            pending: None,
+            observed: None,
+            expected_outcome: None,
+            used_attempts: BTreeSet::new(),
+            possible_duplicates: 0,
+            observed_duplicates: 0,
+            evidence_gap: false,
+            contradicted: false,
+        })
+    }
     pub const fn state(&self) -> AttemptState {
         self.state
     }
-    /// Current attempt epoch.
     pub const fn attempt_epoch(&self) -> u64 {
-        self.attempt_epoch
+        self.epoch
     }
-    /// Handling attempt count.
-    pub const fn attempts(&self) -> u32 {
-        self.attempts
+    pub const fn classification(&self) -> EffectClassification {
+        self.contract
     }
-    /// Duplicate count for at-least-once effects.
-    pub const fn duplicate_count(&self) -> u32 {
-        self.duplicates
+    pub const fn duplicate_count(&self) -> u64 {
+        self.possible_duplicates
     }
-    /// Last attempt record, if PB3 was reached.
-    pub fn record(&self) -> Option<&AttemptRecord> {
+    pub const fn observed_duplicate_count(&self) -> u64 {
+        self.observed_duplicates
+    }
+    pub const fn contradicted(&self) -> bool {
+        self.contradicted
+    }
+    pub const fn has_evidence_gap(&self) -> bool {
+        self.evidence_gap
+    }
+    pub fn record(&self) -> Option<&Signed<AttemptRecord>> {
         self.record.as_ref()
     }
-    /// Derive the stable external idempotency key.
-    pub fn external_key(&self, effect_key: &EffectKey) -> [u8; 32] {
-        ext_key(effect_key, &self.effect_id, self.attempt_epoch)
+    pub fn external_key(&self, key: &EffectKey) -> ExtKey {
+        ExtKey(rtk_crypto::ext_key(key, &self.effect, self.epoch))
     }
-    /// Prepare and submit an attempt record. A missing journal or stale claim is a hard no-call.
-    #[allow(clippy::too_many_arguments)]
-    pub fn journal_attempt(
+    /// PB1/PB2: validate and emit ONE append containing the attempt, disclosure intent and approvals.
+    /// `expected` is recomputed from the sealed request using `rtk_crypto::args_commitment`.
+    pub fn prepare(
         &mut self,
-        attempt_id: AttemptId,
-        executor: DeviceId,
-        claim_generation: Generation,
+        event: AttemptEvent,
+        key: &VerifyingKey,
+        expected: ArgsCommitment,
+        checks: &EffectChecks,
         now: Timestamp,
-        args_commitment: ArgsCommitment,
-        current_claim: bool,
-        journal: JournalResult,
-    ) -> Result<(AttemptRecord, EffectDecision)> {
-        if self.effect_class == EffectClass::E1 {
-            return Err(DeliveryError::Invalid(
-                "E1 effects do not use the external attempt journal",
-            ));
-        }
-        if !current_claim {
-            self.state = AttemptState::NoAttempt;
-            return Ok((
-                self.placeholder_record(
-                    attempt_id,
-                    executor,
-                    claim_generation,
-                    now,
-                    args_commitment,
-                ),
-                EffectDecision::NoCall(Outcome::Fenced),
-            ));
-        }
-        if matches!(journal, JournalResult::Unavailable) {
-            self.state = AttemptState::NoAttempt;
-            return Ok((
-                self.placeholder_record(
-                    attempt_id,
-                    executor,
-                    claim_generation,
-                    now,
-                    args_commitment,
-                ),
-                EffectDecision::NoCall(Outcome::JournalUnavailable),
-            ));
-        }
-        if matches!(journal, JournalResult::Fenced) {
-            self.state = AttemptState::NoAttempt;
-            return Ok((
-                self.placeholder_record(
-                    attempt_id,
-                    executor,
-                    claim_generation,
-                    now,
-                    args_commitment,
-                ),
-                EffectDecision::NoCall(Outcome::Fenced),
-            ));
-        }
-        let record =
-            self.placeholder_record(attempt_id, executor, claim_generation, now, args_commitment);
-        self.record = Some(record.clone());
-        self.state = AttemptState::Journaled;
-        self.attempts = self.attempts.saturating_add(1);
-        Ok((record, EffectDecision::CallAllowed))
-    }
-
-    fn placeholder_record(
-        &self,
-        attempt_id: AttemptId,
-        executor: DeviceId,
-        claim_generation: Generation,
-        now: Timestamp,
-        args_commitment: ArgsCommitment,
-    ) -> AttemptRecord {
-        AttemptRecord {
-            attempt_id,
-            effect_id: self.effect_id,
-            request_id: self.request_id,
-            claim_generation,
-            effect_class: self.effect_class,
-            executor,
-            time: now,
-            disclosure_ref: None,
-            args_commitment,
-        }
-    }
-
-    /// Mark PB4 as started after the driver writes the first byte.
-    pub fn call_started(&mut self) -> Result<()> {
-        if self.state != AttemptState::Journaled {
-            return Err(DeliveryError::Invalid(
-                "external call before durable journal acknowledgement",
-            ));
-        }
-        self.state = AttemptState::Started;
-        Ok(())
-    }
-
-    /// Apply the external result. `PreCallFailure` is retryable; ambiguity follows the class.
-    pub fn external_result(&mut self, result: ExternalResult) -> Result<EffectDecision> {
+    ) -> Result<EvidenceEvent> {
         if !matches!(
             self.state,
-            AttemptState::Journaled | AttemptState::Started | AttemptState::Retrying
-        ) {
-            return Err(DeliveryError::Invalid(
-                "external result in invalid attempt state",
-            ));
+            AttemptState::NoAttempt | AttemptState::RetryReady
+        ) || self.contradicted
+        {
+            return Err(unknown(self.evidence_gap).into());
+        }
+        let r = event
+            .record()
+            .verify(key)
+            .map_err(|e| DeliveryError::from(e.outcome()))?;
+        checks.check(r.executor, r.claim_generation, now)?;
+        if r.effect_id != self.effect
+            || r.request_id != self.request
+            || r.effect_class != self.contract.class
+            || r.args_commitment != expected
+            || r.time > now
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        if self.used_attempts.contains(&r.attempt_id) {
+            return Err(Outcome::CasConflict.into());
+        }
+        if let Some(intent) = event.disclosure() {
+            intent
+                .verify(key)
+                .map_err(|e| DeliveryError::from(e.outcome()))?;
+        }
+        self.record = Some(event.record().clone());
+        let event = EvidenceEvent::Attempt(Box::new(event));
+        self.pending = Some(event.clone());
+        self.state = AttemptState::AppendPending;
+        Ok(event)
+    }
+    /// PB3/PB5: only a matching append acknowledgement can advance the machine. A retry of the
+    /// append reuses `pending_event`, so dropped acknowledgements never mint another attempt.
+    pub fn journal_result(
+        &mut self,
+        dedup: DedupKey,
+        result: JournalResult,
+    ) -> Result<AttemptState> {
+        let event = self
+            .pending
+            .as_ref()
+            .ok_or(DeliveryError::Invalid("no append pending"))?;
+        if event.dedup_key()? != dedup {
+            return Err(Outcome::HeaderMismatch.into());
         }
         match result {
-            ExternalResult::Done => {
-                self.state = AttemptState::Done;
-                Ok(EffectDecision::Complete)
+            JournalResult::Unavailable => return Err(Outcome::JournalUnavailable.into()),
+            JournalResult::Fenced => return Err(Outcome::Fenced.into()),
+            JournalResult::DurableApplied => {}
+        }
+        let next = match event {
+            EvidenceEvent::Attempt(a) => {
+                self.used_attempts.insert(a.record().statement.attempt_id);
+                AttemptState::Journaled
             }
-            ExternalResult::FailedDefinite => {
-                self.state = AttemptState::FailedDefinite;
-                Ok(EffectDecision::Complete)
-            }
-            ExternalResult::PreCallFailure => {
-                self.state = AttemptState::NoAttempt;
-                Ok(EffectDecision::RetryAllowed)
-            }
-            ExternalResult::Ambiguous => match self.effect_class {
-                EffectClass::E2 => {
-                    self.state = AttemptState::LookingUp;
-                    Ok(EffectDecision::LookupRequired)
+            EvidenceEvent::Outcome(_) => match self
+                .observed
+                .ok_or(DeliveryError::Invalid("missing observed result"))?
+            {
+                ExternalResult::Done => AttemptState::Done,
+                ExternalResult::FailedDefinite => AttemptState::FailedDefinite,
+                ExternalResult::PreCallFailure => AttemptState::RetryReady,
+                ExternalResult::Ambiguous => {
+                    if self.contract.class == EffectClass::E2 {
+                        AttemptState::LookingUp
+                    } else if self.contract.stance == E3Stance::AtLeastOnce {
+                        self.possible_duplicates = self.possible_duplicates.saturating_add(1);
+                        AttemptState::RetryReady
+                    } else {
+                        AttemptState::OutcomeUnknown
+                    }
                 }
-                EffectClass::E3 if self.stance == E3Stance::AtLeastOnce => {
-                    self.duplicates = self.duplicates.saturating_add(1);
-                    self.state = AttemptState::Retrying;
-                    Ok(EffectDecision::RetryAllowed)
-                }
-                EffectClass::E3 => {
-                    self.state = AttemptState::OutcomeUnknown;
-                    Ok(EffectDecision::NoCall(Outcome::OutcomeUnknown {
-                        reason: None,
-                    }))
-                }
-                EffectClass::E1 => Err(DeliveryError::Invalid("E1 effect ambiguity")),
             },
-        }
+            EvidenceEvent::Reconciliation(r) => {
+                self.evidence_gap = false;
+                match r.statement.resolution {
+                    Resolution::ConfirmedDone => AttemptState::Done,
+                    Resolution::Abandoned => AttemptState::Abandoned,
+                    Resolution::ConfirmedNotDone => {
+                        self.epoch = r.statement.next_attempt_epoch.ok_or(Outcome::Malformed)?;
+                        AttemptState::RetryReady
+                    }
+                }
+            }
+            EvidenceEvent::ApprovalConsumption(_) => return Err(Outcome::Malformed.into()),
+        };
+        self.pending = None;
+        self.state = next;
+        Ok(next)
     }
-
-    /// Record an outcome after PB5 has durably appended it.
-    pub fn outcome_recorded(
+    pub fn pending_event(&self) -> Option<&EvidenceEvent> {
+        self.pending.as_ref()
+    }
+    /// The driver persists the attempt locally and sends this sealed sender-chain copy as well.
+    pub fn attempt_copy(&self) -> Option<ControlPayload> {
+        self.record.clone().map(ControlPayload::Attempt)
+    }
+    /// PB4: re-check the current domain decisions, consume the one-call permit, and return the key.
+    pub fn start_call(
         &mut self,
-        status: OutcomeStatus,
-        _details_seq: Option<Seq>,
-    ) -> Result<EffectDecision> {
-        match status {
-            OutcomeStatus::Done => self.state = AttemptState::Done,
-            OutcomeStatus::FailedDefinite => self.state = AttemptState::FailedDefinite,
-            OutcomeStatus::Unknown => self.state = AttemptState::OutcomeUnknown,
-        }
-        Ok(if self.state == AttemptState::OutcomeUnknown {
-            EffectDecision::NoCall(Outcome::OutcomeUnknown { reason: None })
-        } else {
-            EffectDecision::Complete
-        })
-    }
-
-    /// Resolve an E2 lookup result.
-    pub fn lookup_result(&mut self, found_done: bool) -> Result<EffectDecision> {
-        if self.state != AttemptState::LookingUp {
-            return Err(DeliveryError::Invalid("lookup is not pending"));
-        }
-        if found_done {
-            self.state = AttemptState::Done;
-            Ok(EffectDecision::Complete)
-        } else {
-            self.state = AttemptState::NoAttempt;
-            Ok(EffectDecision::RetryAllowed)
-        }
-    }
-
-    /// Resolve an ambiguous attempt. Only `confirmed-not-done` increments the epoch.
-    pub fn reconcile(&mut self, resolution: Resolution) -> Result<ReconcileDecision> {
-        if self.state != AttemptState::OutcomeUnknown {
-            return Err(DeliveryError::Invalid("effect is not outcome-unknown"));
-        }
-        match resolution {
-            Resolution::ConfirmedDone => {
-                self.state = AttemptState::Done;
-                Ok(ReconcileDecision::Completed)
-            }
-            Resolution::ConfirmedNotDone => {
-                self.attempt_epoch = self
-                    .attempt_epoch
-                    .checked_add(1)
-                    .ok_or(DeliveryError::Outcome(Outcome::Failed))?;
-                self.state = AttemptState::NoAttempt;
-                Ok(ReconcileDecision::Rerun {
-                    attempt_epoch: self.attempt_epoch,
-                })
-            }
-            Resolution::Abandoned => {
-                self.state = AttemptState::Abandoned;
-                Ok(ReconcileDecision::Abandoned)
-            }
-        }
-    }
-
-    /// Validate a takeover record. A mismatch is a contradiction and must never execute.
-    pub fn takeover(
-        &mut self,
-        expected: ArgsCommitment,
-        observed: ArgsCommitment,
-        signature_valid: bool,
-    ) -> TakeoverDecision {
-        if !signature_valid || expected != observed {
-            self.state = AttemptState::OutcomeUnknown;
-            TakeoverDecision::Contradicted
-        } else {
-            match self.effect_class {
-                EffectClass::E2 => {
-                    self.state = AttemptState::LookingUp;
-                    TakeoverDecision::Lookup
-                }
-                EffectClass::E3 if self.stance == E3Stance::AtLeastOnce => {
-                    self.state = AttemptState::Retrying;
-                    self.duplicates = self.duplicates.saturating_add(1);
-                    TakeoverDecision::RetryDuplicate
-                }
-                EffectClass::E3 => {
-                    self.state = AttemptState::OutcomeUnknown;
-                    TakeoverDecision::Unknown
-                }
-                EffectClass::E1 => TakeoverDecision::Unknown,
-            }
-        }
-    }
-
-    /// Construct the coarse outcome record for PB5.
-    pub fn outcome_record(
-        &self,
-        executor: DeviceId,
-        claim_generation: Generation,
+        key: &EffectKey,
+        checks: &EffectChecks,
         now: Timestamp,
-        status: OutcomeStatus,
-        details_seq: Option<Seq>,
-    ) -> Option<OutcomeRecord> {
-        self.record.as_ref().map(|record| OutcomeRecord {
-            attempt_id: record.attempt_id,
-            effect_id: self.effect_id,
-            request_id: self.request_id,
-            claim_generation,
-            executor,
+    ) -> Result<CallPermit> {
+        if self.state != AttemptState::Journaled || self.contradicted {
+            return Err(unknown(self.evidence_gap).into());
+        }
+        let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
+        checks.check(r.executor, r.claim_generation, now)?;
+        let permit = CallPermit {
+            attempt_id: r.attempt_id,
+            ext_key: self.external_key(key),
+            claim_generation: r.claim_generation,
+        };
+        self.state = AttemptState::Calling;
+        Ok(permit)
+    }
+    /// PB5: return the coarse record for the driver to sign. Details are already sealed and
+    /// sequenced. Completion is not visible until `record_outcome` receives a durable acknowledgement.
+    pub fn observe(
+        &mut self,
+        result: ExternalResult,
+        details: Option<Seq>,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
+        if self.state != AttemptState::Calling {
+            return Err(DeliveryError::Invalid("call is not in flight"));
+        }
+        let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
+        let status = match result {
+            ExternalResult::Done => OutcomeStatus::Done,
+            ExternalResult::FailedDefinite | ExternalResult::PreCallFailure => {
+                OutcomeStatus::FailedDefinite
+            }
+            ExternalResult::Ambiguous => OutcomeStatus::Unknown,
+        };
+        let disclosure_state = r.disclosure_ref.map(|_| match result {
+            ExternalResult::Done => DisclosureState::Acknowledged,
+            ExternalResult::FailedDefinite | ExternalResult::PreCallFailure => {
+                DisclosureState::Rejected
+            }
+            ExternalResult::Ambiguous => DisclosureState::Possible,
+        });
+        self.observed = Some(result);
+        self.state = AttemptState::OutcomePending;
+        let record = OutcomeRecord {
+            attempt_id: r.attempt_id,
+            effect_id: self.effect,
+            request_id: self.request,
+            claim_generation: r.claim_generation,
+            executor: r.executor,
             time: now,
             status,
-            details_seq,
-            disclosure_state: None,
-        })
+            details_seq: details,
+            disclosure_state,
+        };
+        self.expected_outcome = Some(record.clone());
+        Ok(record)
+    }
+    pub fn record_outcome(
+        &mut self,
+        outcome: Signed<OutcomeRecord>,
+        key: &VerifyingKey,
+        checks: &EffectChecks,
+        now: Timestamp,
+    ) -> Result<EvidenceEvent> {
+        if self.state != AttemptState::OutcomePending || self.pending.is_some() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let o = outcome
+            .verify(key)
+            .map_err(|e| DeliveryError::from(e.outcome()))?;
+        checks.check(o.executor, o.claim_generation, now)?;
+        if self.expected_outcome.as_ref() != Some(o) {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let e = EvidenceEvent::Outcome(outcome);
+        self.pending = Some(e.clone());
+        Ok(e)
+    }
+    /// Recover PB1–PB5 after an executor crash. Signed records are authoritative only when the
+    /// driver obtained them from the complete independent journal. E3 never infers "not called".
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover(
+        &mut self,
+        record: Signed<AttemptRecord>,
+        outcome: Option<RecoveredOutcome>,
+        key: &VerifyingKey,
+        expected: ArgsCommitment,
+        evidence_complete: bool,
+        effect_key: &EffectKey,
+    ) -> Result<RecoveryAction> {
+        self.state = AttemptState::OutcomeUnknown;
+        let r = record
+            .verify(key)
+            .map_err(|e| DeliveryError::from(e.outcome()))?;
+        if r.effect_id != self.effect
+            || r.request_id != self.request
+            || r.effect_class != self.contract.class
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        if r.args_commitment != expected {
+            self.contradicted = true;
+            self.state = AttemptState::OutcomeUnknown;
+            return Ok(RecoveryAction::Contradicted);
+        }
+        if let Some(ref o) = outcome {
+            let signed_outcome = o;
+            let o = o
+                .record
+                .verify(&o.key)
+                .map_err(|e| DeliveryError::from(e.outcome()))?;
+            if o.attempt_id != r.attempt_id
+                || o.effect_id != r.effect_id
+                || o.request_id != r.request_id
+                || o.executor != signed_outcome.device
+                || o.claim_generation < r.claim_generation
+            {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+        }
+        self.used_attempts.insert(record.statement.attempt_id);
+        self.record = Some(record);
+        self.pending = None;
+        self.observed = None;
+        self.evidence_gap = !evidence_complete;
+        if evidence_complete && let Some(o) = outcome {
+            match o.record.statement.status {
+                OutcomeStatus::Done => {
+                    self.state = AttemptState::Done;
+                    return Ok(RecoveryAction::Complete);
+                }
+                OutcomeStatus::FailedDefinite => {
+                    self.state = AttemptState::FailedDefinite;
+                    return Ok(RecoveryAction::Complete);
+                }
+                OutcomeStatus::Unknown => {}
+            }
+        }
+        if self.contract.class == EffectClass::E2 {
+            self.state = AttemptState::LookingUp;
+            return Ok(RecoveryAction::Lookup(self.external_key(effect_key)));
+        }
+        if evidence_complete && self.contract.stance == E3Stance::AtLeastOnce {
+            self.state = AttemptState::RetryReady;
+            self.possible_duplicates = self.possible_duplicates.saturating_add(1);
+            return Ok(RecoveryAction::RetrySameKey);
+        }
+        self.state = AttemptState::OutcomeUnknown;
+        Ok(RecoveryAction::Reconcile)
+    }
+    /// Replay epoch increments from committed reconciliations before recovering the latest
+    /// attempt. This is the only restoration path to a nonzero epoch; arbitrary setters are absent.
+    pub fn restore_epochs(&mut self, records: &[EpochResolution]) -> Result<()> {
+        if self.state != AttemptState::NoAttempt || self.record.is_some() || self.epoch != 0 {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut epoch = 0u64;
+        for evidence in records {
+            if !evidence.authorized {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let r = evidence
+                .record
+                .verify(&evidence.key)
+                .map_err(|e| DeliveryError::from(e.outcome()))?;
+            epoch = epoch.checked_add(1).ok_or(Outcome::Malformed)?;
+            if r.effect_id != self.effect
+                || r.request_id != self.request
+                || r.reconciler != evidence.device
+                || r.resolution != Resolution::ConfirmedNotDone
+                || r.next_attempt_epoch != Some(epoch)
+            {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+        }
+        self.epoch = epoch;
+        Ok(())
+    }
+    /// Restore with no usable attempt record still marks the request, never executes it.
+    pub fn mark_evidence_gap(&mut self, key: &EffectKey) -> RecoveryAction {
+        self.evidence_gap = true;
+        self.pending = None;
+        if self.contract.class == EffectClass::E2 {
+            self.state = AttemptState::LookingUp;
+            RecoveryAction::Lookup(self.external_key(key))
+        } else {
+            self.state = AttemptState::OutcomeUnknown;
+            RecoveryAction::Reconcile
+        }
+    }
+    /// An E2 lookup is safe even during an evidence gap; a negative answer only permits execution
+    /// after the independent journal has been reconciled to completeness.
+    pub fn lookup_result(
+        &mut self,
+        found: Option<bool>,
+        evidence_complete: bool,
+    ) -> Result<AttemptState> {
+        if self.state != AttemptState::LookingUp {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if found == Some(false) && evidence_complete {
+            self.evidence_gap = false;
+            self.state = AttemptState::RetryReady;
+        }
+        // A positive result must be appended using `record_lookup`; no unjournaled success is exposed.
+        Ok(self.state)
+    }
+    pub fn record_lookup(
+        &mut self,
+        details: Option<Seq>,
+        checks: &EffectChecks,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
+        if self.state != AttemptState::LookingUp {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let r = self.record.as_ref().ok_or(Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap),
+        })?;
+        checks.check(checks.current_holder, checks.claim_generation, now)?;
+        let record = OutcomeRecord {
+            attempt_id: r.statement.attempt_id,
+            effect_id: self.effect,
+            request_id: self.request,
+            claim_generation: checks.claim_generation,
+            executor: checks.current_holder,
+            time: now,
+            status: OutcomeStatus::Done,
+            details_seq: details,
+            disclosure_state: r
+                .statement
+                .disclosure_ref
+                .map(|_| DisclosureState::Acknowledged),
+        };
+        self.observed = Some(ExternalResult::Done);
+        self.expected_outcome = Some(record.clone());
+        self.state = AttemptState::OutcomePending;
+        Ok(record)
+    }
+    /// The named reconciler's signed resolution is itself journaled; epoch changes only on its ack.
+    pub fn reconcile(
+        &mut self,
+        record: Signed<ReconciliationRecord>,
+        key: &VerifyingKey,
+        authorized: bool,
+        now: Timestamp,
+    ) -> Result<EvidenceEvent> {
+        if !authorized
+            || self.contradicted
+            || !matches!(
+                self.state,
+                AttemptState::OutcomeUnknown | AttemptState::LookingUp
+            )
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let r = record
+            .verify(key)
+            .map_err(|e| DeliveryError::from(e.outcome()))?;
+        let expected_epoch = if r.resolution == Resolution::ConfirmedNotDone {
+            Some(self.epoch.checked_add(1).ok_or(Outcome::PolicyDenied)?)
+        } else {
+            None
+        };
+        if r.effect_id != self.effect
+            || r.request_id != self.request
+            || self
+                .record
+                .as_ref()
+                .is_some_and(|a| a.statement.attempt_id != r.attempt_id)
+            || r.next_attempt_epoch != expected_epoch
+            || r.time > now
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let e = EvidenceEvent::Reconciliation(record);
+        self.pending = Some(e.clone());
+        self.state = AttemptState::ReconciliationPending;
+        Ok(e)
+    }
+    /// External-system duplicates are reported even for a nonconforming E2 provider.
+    pub fn report_duplicate(&mut self) {
+        self.observed_duplicates = self.observed_duplicates.saturating_add(1)
+    }
+    pub fn result_sent(&mut self) -> Result<()> {
+        if !matches!(
+            self.state,
+            AttemptState::Done | AttemptState::FailedDefinite | AttemptState::Abandoned
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.state = AttemptState::ResultSent;
+        Ok(())
+    }
+    pub fn result_acknowledged(&mut self) -> Result<()> {
+        if self.state != AttemptState::ResultSent {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.state = AttemptState::ResultAcknowledged;
+        Ok(())
     }
 }
-
-/// Convenience wrapper around the tier-0 effect derivation.
-pub fn derive_effect_id_for(
-    space: &rtk_types::SpaceId,
-    request: &RequestId,
-    step_id: &[u8],
-) -> EffectId {
-    effect_id(space, request, step_id)
-}
-
-/// Compute an attempt commitment with the canonical tier-0 encoder.
-pub fn derive_attempt_commitment<A: serde::Serialize, T: serde::Serialize>(
+/// Compute commitments with the tier-0 primitive; never use a bare argument hash.
+pub fn derive_attempt_commitment<A: Serialize, T: Serialize>(
     key: &EffectKey,
     op: &str,
     args: &A,
     target: &T,
     effect: &EffectId,
 ) -> Result<ArgsCommitment> {
-    Ok(ArgsCommitment(args_commitment(
+    Ok(ArgsCommitment(rtk_crypto::args_commitment(
         key, op, args, target, effect,
     )?))
-}
-
-/// Compute the ext key as the protocol wrapper type.
-pub fn derive_external_key(key: &EffectKey, effect: &EffectId, epoch: u64) -> rtk_proto::ExtKey {
-    rtk_proto::ExtKey(ext_key(key, effect, epoch))
 }

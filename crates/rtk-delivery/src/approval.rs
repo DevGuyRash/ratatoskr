@@ -1,172 +1,279 @@
-use std::collections::BTreeSet;
-
-use rtk_proto::{ApprovalDecision, ApprovalScope};
-use rtk_types::{Generation, Outcome, PrincipalId, RequestId, Timestamp};
-
-use crate::error::{DeliveryError, Result};
-
-/// One verified approval ready for consumption at the commit point.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ApprovalEntry {
-    /// Approval digest.
-    pub digest: rtk_proto::ApprovalDigest,
-    /// Request it names.
-    pub request_id: RequestId,
-    /// Request generation.
+//! Signed approvals, reactions and progress (§6.9). Approval plans are evaluated under the
+//! sequencer transaction; consumption is applied at that transaction's durable commit point.
+use crate::{DeliveryError, JournalResult, Result};
+use rtk_crypto::VerifyingKey;
+use rtk_proto::{Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, AttemptEvent, Signed};
+use rtk_types::{
+    BurnClass, BurnTrigger, Confidentiality, ControllerSeparation, DeviceId, Discoverability,
+    Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
+    Timestamp, WakeLevel,
+};
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Debug)]
+pub struct ApprovalContext {
+    pub space: SpaceId,
+    pub policy_generation: Generation,
+    pub op: String,
+    pub args: Vec<u8>,
+    pub scope: ApprovalScope,
+    pub request: RequestId,
     pub request_generation: Generation,
-    /// Operation ID.
-    pub op_id: String,
-    /// Immutable arguments digest.
-    pub args_digest: [u8; 32],
-    /// Immutable scope digest.
-    pub scope_digest: [u8; 32],
-    /// Principal approver.
-    pub principal: PrincipalId,
-    /// Decision.
-    pub decision: ApprovalDecision,
-    /// Validity interval.
-    pub not_before: Timestamp,
-    /// Expiry.
-    pub expiry: Timestamp,
-    /// Whether consumed.
-    pub consumed: bool,
-    /// Whether revoked before commit.
-    pub revoked: bool,
+    pub named_approvers: BTreeSet<PrincipalId>,
+    pub threshold: usize,
+    pub authority: core::result::Result<(), Outcome>,
+    pub human_required: bool,
 }
-
-impl ApprovalEntry {
-    /// Check immutable scope and validity.
-    pub fn valid_for(
-        &self,
-        now: Timestamp,
-        request: RequestId,
-        generation: Generation,
-        op: &str,
-        args: [u8; 32],
-        scope: [u8; 32],
-    ) -> bool {
-        !self.consumed
-            && !self.revoked
-            && self.request_id == request
-            && self.request_generation == generation
-            && self.op_id == op
-            && self.args_digest == args
-            && self.scope_digest == scope
-            && now >= self.not_before
-            && now <= self.expiry
-            && self.decision == ApprovalDecision::Approve
+/// Principal/device binding and revocation/ceremony decisions come from the authenticated
+/// identity/policy driver; the signature itself is always verified here.
+#[derive(Clone, Debug)]
+pub struct ApprovalCandidate {
+    pub approval: Signed<Approval>,
+    pub key: VerifyingKey,
+    pub principal: PrincipalId,
+    pub bridge_asserted: bool,
+    pub standing_fresh: bool,
+    pub ceremony_confirmed: bool,
+    pub separation: ControllerSeparation,
+    pub human: bool,
+}
+#[derive(Clone, Debug)]
+pub struct ApprovalPlan {
+    digests: BTreeSet<ApprovalDigest>,
+    revision: u64,
+    request: RequestId,
+}
+impl ApprovalPlan {
+    pub fn digests(&self) -> &BTreeSet<ApprovalDigest> {
+        &self.digests
     }
 }
-
-/// Approval verifier/consumer. The caller performs durable consumption in the same transaction
-/// as the effect; this machine ensures one digest can be consumed only once.
 #[derive(Clone, Debug, Default)]
 pub struct ApprovalBook {
-    entries: Vec<ApprovalEntry>,
+    consumed: BTreeSet<ApprovalDigest>,
+    revoked: BTreeSet<ApprovalDigest>,
+    revision: u64,
 }
-
 impl ApprovalBook {
-    /// Add a verified approval.
-    pub fn add(&mut self, entry: ApprovalEntry) {
-        self.entries.push(entry);
-    }
-    /// Revoke an approval before the commit point.
-    pub fn revoke(&mut self, digest: rtk_proto::ApprovalDigest) -> Result<()> {
-        self.entries
-            .iter_mut()
-            .find(|entry| entry.digest == digest)
-            .map(|entry| {
-                entry.revoked = true;
-            })
-            .ok_or(DeliveryError::Outcome(Outcome::NotFound))
-    }
-    /// Consume one approval if valid and not raced by revocation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn consume(
-        &mut self,
-        digest: rtk_proto::ApprovalDigest,
-        now: Timestamp,
-        request: RequestId,
-        generation: Generation,
-        op: &str,
-        args: [u8; 32],
-        scope: [u8; 32],
-    ) -> Result<()> {
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.digest == digest)
-            .ok_or(DeliveryError::Outcome(Outcome::NotFound))?;
-        if !entry.valid_for(now, request, generation, op, args, scope) {
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
+    /// Revocation after consumption cannot undo a committed operation.
+    pub fn revoke(&mut self, digest: ApprovalDigest) -> Result<()> {
+        if self.consumed.contains(&digest) {
+            return Err(Outcome::PolicyDenied.into());
         }
-        entry.consumed = true;
+        let next = self.revision.checked_add(1).ok_or(Outcome::PolicyDenied)?;
+        self.revoked.insert(digest);
+        self.revision = next;
         Ok(())
     }
-    /// Count distinct approving principals for a request and scope.
-    #[allow(clippy::too_many_arguments)]
-    pub fn threshold_met(
+    /// Preflight evaluates this same function; it never consumes an approval.
+    pub fn evaluate(
         &self,
+        c: &ApprovalContext,
+        candidates: &[ApprovalCandidate],
         now: Timestamp,
-        request: RequestId,
-        generation: Generation,
-        op: &str,
-        args: [u8; 32],
-        scope: [u8; 32],
-        k: usize,
-    ) -> bool {
-        let principals: BTreeSet<_> = self
-            .entries
-            .iter()
-            .filter(|entry| entry.valid_for(now, request, generation, op, args, scope))
-            .map(|entry| entry.principal)
-            .collect();
-        principals.len() >= k
+    ) -> Result<ApprovalPlan> {
+        c.authority.clone()?;
+        if c.threshold == 0 || c.threshold > c.named_approvers.len() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let args = rtk_proto::args_digest(&c.args)?;
+        let op = rtk_proto::operation_digest(&c.op, &c.args)?;
+        let scope = c.scope.digest()?;
+        let mut principals = BTreeSet::new();
+        let mut digests = BTreeSet::new();
+        for candidate in candidates {
+            let a = candidate
+                .approval
+                .verify(&candidate.key)
+                .map_err(|e| DeliveryError::from(e.outcome()))?;
+            if !candidate.standing_fresh {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            if candidate.bridge_asserted
+                || candidate.principal != a.approver_principal
+                || !c.named_approvers.contains(&candidate.principal)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if c.human_required {
+                if !candidate.human || candidate.separation == ControllerSeparation::Cc3 {
+                    return Err(Outcome::SeparationRequired.into());
+                }
+                if !candidate.ceremony_confirmed {
+                    return Err(Outcome::CeremonyRequired.into());
+                }
+            }
+            if a.space_id != c.space
+                || a.policy_generation != c.policy_generation
+                || a.op_id != c.op
+                || a.op_digest != op
+                || a.args_digest != args
+                || a.scope_digest != scope
+                || a.request_id != c.request
+                || a.request_generation != c.request_generation
+                || a.decision != ApprovalDecision::Approve
+                || now < a.not_before
+                || now >= a.expiry
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if let ApprovalScope::Standing {
+                expiry,
+                reach_bound,
+                ..
+            } = c.scope
+                && (now >= expiry || reach_bound == 0)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let digest = candidate.approval.digest()?;
+            if self.consumed.contains(&digest) || self.revoked.contains(&digest) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if principals.insert(candidate.principal) {
+                digests.insert(digest);
+            }
+        }
+        if principals.len() < c.threshold {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(ApprovalPlan {
+            digests,
+            revision: self.revision,
+            request: c.request,
+        })
     }
-    /// Read entries.
-    pub fn entries(&self) -> &[ApprovalEntry] {
-        &self.entries
+    fn consume(&mut self, plan: ApprovalPlan) -> Result<()> {
+        if plan.revision != self.revision
+            || plan
+                .digests
+                .iter()
+                .any(|d| self.consumed.contains(d) || self.revoked.contains(d))
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let revision = self.revision.checked_add(1).ok_or(Outcome::PolicyDenied)?;
+        self.consumed.extend(plan.digests);
+        self.revision = revision;
+        Ok(())
+    }
+    /// The driver performs the E1 operation and these consumptions inside one fenced transaction.
+    pub fn consume_e1(
+        &mut self,
+        plan: ApprovalPlan,
+        durable_commit: core::result::Result<(), Outcome>,
+    ) -> Result<()> {
+        durable_commit?;
+        self.consume(plan)
+    }
+    /// These exact digests must be included in the attempt's single independent-journal append.
+    pub fn consume_attempt(
+        &mut self,
+        plan: ApprovalPlan,
+        event: &AttemptEvent,
+        ack: JournalResult,
+    ) -> Result<()> {
+        match ack {
+            JournalResult::Unavailable => return Err(Outcome::JournalUnavailable.into()),
+            JournalResult::Fenced => return Err(Outcome::Fenced.into()),
+            JournalResult::DurableApplied => {}
+        }
+        if event.approvals() != &plan.digests || event.record().statement.request_id != plan.request
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        self.consume(plan)
+    }
+    pub fn consumed(&self, digest: ApprovalDigest) -> bool {
+        self.consumed.contains(&digest)
     }
 }
-
-/// Check a proto approval scope against an immutable target. Standing approvals are bounded by
-/// their expiry and selector; callers resolve the selector before committing.
+/// Standing reach is a count of matched deliveries, never an absolute message sequence number.
 pub fn scope_allows(
     scope: &ApprovalScope,
     now: Timestamp,
-    target_seq: Option<rtk_types::Seq>,
-    target_header: Option<rtk_types::HeaderDigest>,
-    selector: &str,
+    target: MessageRef,
+    selector_matches: bool,
+    deliveries_already_used: u64,
 ) -> bool {
     match scope {
-        ApprovalScope::Resolved(items) => target_seq
-            .zip(target_header)
-            .is_some_and(|target| items.contains(&target)),
+        ApprovalScope::Resolved(items) => items.contains(&(target.seq, target.header_digest)),
         ApprovalScope::Standing {
-            selector: expected,
             reach_bound,
             expiry,
-        } => {
-            now <= *expiry
-                && expected == selector
-                && target_seq.is_some_and(|seq| seq.0 <= *reach_bound)
-        }
+            ..
+        } => now < *expiry && selector_matches && deliveries_already_used < *reach_bound,
     }
 }
-
-/// Reactions carry no authority and never satisfy an approval threshold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReactionSemantics {
+    pub wake: WakeLevel,
+    pub authority: bool,
+    pub broker_may_rank: bool,
+    pub burn: BurnClass,
+    pub retention: RetentionClass,
+}
+pub fn reaction_semantics(
+    confidentiality: Confidentiality,
+    discoverability: Discoverability,
+    burn: BurnClass,
+    retention: RetentionClass,
+    rate_allowed: bool,
+) -> Result<ReactionSemantics> {
+    if !rate_allowed {
+        return Err(Outcome::Overloaded.into());
+    }
+    Ok(ReactionSemantics {
+        wake: WakeLevel::None,
+        authority: false,
+        broker_may_rank: confidentiality == Confidentiality::Transparent
+            && discoverability == Discoverability::Listed,
+        burn,
+        retention,
+    })
+}
+/// Per-principal reactions replace the earlier token and coalesce; they never become approvals.
+#[derive(Clone, Debug, Default)]
+pub struct ReactionBook {
+    reactions: BTreeMap<(MessageRef, PrincipalId), rtk_proto::ReactionToken>,
+}
+impl ReactionBook {
+    pub fn react(
+        &mut self,
+        principal: PrincipalId,
+        reaction: rtk_proto::Reaction,
+        rate_allowed: bool,
+    ) -> Result<()> {
+        if !rate_allowed {
+            return Err(Outcome::Overloaded.into());
+        }
+        self.reactions
+            .insert((reaction.target, principal), reaction.token);
+        Ok(())
+    }
+    pub fn count(&self, target: MessageRef, token: rtk_proto::ReactionToken) -> usize {
+        self.reactions
+            .iter()
+            .filter(|((m, _), t)| *m == target && **t == token)
+            .count()
+    }
+    pub fn burn(&mut self, target: MessageRef) {
+        self.reactions.retain(|(m, _), _| *m != target)
+    }
+}
 pub fn reaction_has_authority() -> bool {
     false
 }
-
-/// Progress may be sent only by the current claim holder.
-pub fn progress_allowed(
-    current_holder: Option<rtk_types::DeviceId>,
-    sender: rtk_types::DeviceId,
-) -> Result<()> {
-    if current_holder == Some(sender) {
-        Ok(())
-    } else {
-        Err(DeliveryError::Outcome(Outcome::Fenced))
+/// Progress is fenced by generation and lease as well as holder, and can renew the same lease.
+pub fn progress(
+    claim: &mut crate::ClaimCoordinator,
+    sender: DeviceId,
+    generation: Generation,
+    now: Timestamp,
+    renew: Option<rtk_types::DurationMs>,
+) -> Result<BurnClass> {
+    claim.check(sender, generation, now)?;
+    if let Some(lease) = renew {
+        claim.renew(sender, generation, now, lease)?;
     }
+    Ok(BurnClass::new([BurnTrigger::OnOperationalClose]))
 }

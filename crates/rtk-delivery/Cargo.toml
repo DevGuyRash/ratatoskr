@@ -15,7 +15,9 @@ rtk-crypto.workspace = true
 rtk-proto.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
-thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

@@ -2509,13 +2509,13 @@ version = "0.1.0"
 name = "rtk-delivery"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "rtk-codec",
  "rtk-crypto",
  "rtk-proto",
  "rtk-types",
  "serde",
  "serde_bytes",
- "thiserror",
 ]
 
 [[package]]

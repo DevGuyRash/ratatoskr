@@ -1,198 +1,279 @@
-use std::collections::BTreeMap;
-
-use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId};
+//! Quorum-signed crash-fault succession (§18.2–18.5). It detects equivocation; it is not BFT.
+use crate::{DeliveryError, Result};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_proto::{BrokerId, Signed, Statement};
+use rtk_types::{
+    DeviceId, EffectClass, Generation, HasOutcome, Outcome, PrincipalId, Seq, SpaceId,
+};
 use serde::{Deserialize, Serialize};
-
-use crate::error::{DeliveryError, Result};
-
-/// The checkpoint anchor a succession statement was built from.
+use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
-    /// Last verified sequence.
     pub seq: Seq,
-    /// Hash of the checkpoint.
     pub hash: [u8; 32],
 }
-
-/// Quorum-signed sequencer succession statement. Signatures are represented by eligible
-/// principal IDs; the identity layer verifies their actual signatures before handing this input
-/// to the decision core.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessionStatement {
-    /// Space.
     pub space: SpaceId,
-    /// New sequencer holder.
-    pub new_holder: DeviceId,
-    /// New generation.
+    pub new_broker: BrokerId,
     pub generation: Generation,
-    /// Verified anchor.
     pub anchor: Anchor,
-    /// Eligible succession principals.
-    pub eligible_signers: Vec<PrincipalId>,
-    /// Distinct valid signatures.
-    pub signatures: Vec<PrincipalId>,
-    /// Required quorum.
-    pub quorum: usize,
 }
-
-impl SuccessionStatement {
-    /// Verify eligibility, uniqueness, quorum, and generation.
-    pub fn verify(&self, current_generation: Generation, expected_space: SpaceId) -> Result<()> {
-        if self.space != expected_space || self.generation <= current_generation || self.quorum == 0
-        {
-            return Err(DeliveryError::Outcome(Outcome::Fenced));
-        }
-        let eligible: std::collections::BTreeSet<_> =
-            self.eligible_signers.iter().copied().collect();
-        let signatures: std::collections::BTreeSet<_> = self.signatures.iter().copied().collect();
-        if signatures.len() < self.quorum || !signatures.is_subset(&eligible) {
-            return Err(DeliveryError::Outcome(Outcome::PolicyDenied));
-        }
-        Ok(())
+impl Statement for SuccessionStatement {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sequencer-succession", KeyClass::Device)
     }
 }
-
-/// Sequencer view accepted by an endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SequencerView {
-    pub generation: Generation,
-    pub holder: DeviceId,
-    pub anchor: Option<Anchor>,
+/// An eligible device's key and the checkpoint it actually verified, supplied from authenticated
+/// roster and checkpoint records. These facts never come from the succession statement itself.
+#[derive(Clone, Copy, Debug)]
+pub struct SuccessionSigner {
+    pub principal: PrincipalId,
+    pub key: VerifyingKey,
+    pub verified_anchor: Anchor,
 }
-
+#[derive(Clone, Debug)]
+pub enum SuccessionQuorum {
+    Admins {
+        principals: BTreeSet<PrincipalId>,
+        k: usize,
+    },
+    Direct {
+        first: PrincipalId,
+        second: PrincipalId,
+    },
+    Bridged {
+        counterpart: PrincipalId,
+        represented: Option<PrincipalId>,
+        bridge: PrincipalId,
+    },
+}
+impl SuccessionQuorum {
+    fn required(&self) -> Result<(BTreeSet<PrincipalId>, usize)> {
+        match self {
+            Self::Admins { principals, k }
+                if *k > principals.len() / 2 && *k <= principals.len() =>
+            {
+                Ok((principals.clone(), *k))
+            }
+            Self::Direct { first, second } if first != second => {
+                Ok((BTreeSet::from([*first, *second]), 2))
+            }
+            Self::Bridged {
+                counterpart,
+                represented,
+                bridge,
+            } if counterpart != bridge && represented.is_none_or(|p| p != *bridge) => {
+                let mut s = BTreeSet::from([*counterpart]);
+                if let Some(p) = represented {
+                    s.insert(*p);
+                }
+                let k = s.len();
+                Ok((s, k))
+            }
+            _ => Err(Outcome::PolicyDenied.into()),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct SuccessionPolicy {
+    pub space: SpaceId,
+    pub generation: Generation,
+    pub eligible_brokers: BTreeSet<BrokerId>,
+    pub quorum: SuccessionQuorum,
+    pub devices: BTreeMap<DeviceId, SuccessionSigner>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SuccessionVote {
+    pub device: DeviceId,
+    pub statement: Signed<SuccessionStatement>,
+}
+/// Every device signature is checked independently; multiple devices of one principal count once.
+pub fn verify_succession(
+    statement: &SuccessionStatement,
+    votes: &[SuccessionVote],
+    policy: &SuccessionPolicy,
+) -> Result<()> {
+    let (eligible, k) = policy.quorum.required()?;
+    if statement.space != policy.space
+        || Some(statement.generation) != policy.generation.next()
+        || !policy.eligible_brokers.contains(&statement.new_broker)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let mut principals = BTreeSet::new();
+    for vote in votes {
+        let signer = policy
+            .devices
+            .get(&vote.device)
+            .ok_or(Outcome::PolicyDenied)?;
+        if !eligible.contains(&signer.principal)
+            || signer.verified_anchor != statement.anchor
+            || vote.statement.statement != *statement
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        vote.statement
+            .verify(&signer.key)
+            .map_err(|e| DeliveryError::from(e.outcome()))?;
+        principals.insert(signer.principal);
+    }
+    if principals.len() < k {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+/// Bounded domain-frame decoder. Structural validity does not authenticate a vote: call
+/// `verify_succession` against the current roster and succession policy after decoding.
+pub fn decode_succession(bytes: &[u8]) -> Result<Vec<SuccessionVote>> {
+    rtk_codec::from_slice_with_limits(
+        bytes,
+        rtk_codec::Limits {
+            max_size: 64 * 1024,
+            max_depth: 16,
+            max_seq_len: 256,
+        },
+    )
+    .map_err(|e| DeliveryError::from(e.outcome()))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct SequencerView {
+    space: SpaceId,
+    generation: Generation,
+    broker: BrokerId,
+    anchor: Option<Anchor>,
+}
 impl SequencerView {
-    /// Apply a verified succession statement.
-    pub fn succeed(&mut self, statement: &SuccessionStatement) -> Result<()> {
-        statement.verify(self.generation, statement.space)?;
+    pub const fn new(space: SpaceId, generation: Generation, broker: BrokerId) -> Self {
+        Self {
+            space,
+            generation,
+            broker,
+            anchor: None,
+        }
+    }
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+    pub const fn anchor(&self) -> Option<Anchor> {
+        self.anchor
+    }
+    pub fn succeed(
+        &mut self,
+        statement: &SuccessionStatement,
+        votes: &[SuccessionVote],
+        policy: &SuccessionPolicy,
+    ) -> Result<()> {
+        if policy.space != self.space || policy.generation != self.generation {
+            return Err(Outcome::Fenced.into());
+        }
+        verify_succession(statement, votes, policy)?;
         self.generation = statement.generation;
-        self.holder = statement.new_holder;
+        self.broker = statement.new_broker;
         self.anchor = Some(statement.anchor);
         Ok(())
     }
-    /// Reject an item from a lower generation.
-    pub fn accepts(&self, generation: Generation) -> bool {
-        generation >= self.generation
+    pub fn accepts(&self, broker: BrokerId, generation: Generation) -> bool {
+        broker == self.broker && generation == self.generation
     }
 }
-
-/// What to do with items issued after the anchor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum AnchorReconciliation {
+    Retain,
     RevalidateE1,
     RecomputeRegister,
     ReconcileE2,
     OutcomeUnknownE3,
 }
-
-/// Classify post-anchor work.
-pub const fn reconcile_after_anchor(
-    class: Option<rtk_types::EffectClass>,
+pub fn reconcile_after_anchor(
+    seq: Seq,
+    anchor: Anchor,
+    class: Option<EffectClass>,
     register: bool,
+    secret_reservation: bool,
 ) -> AnchorReconciliation {
+    if seq <= anchor.seq {
+        return AnchorReconciliation::Retain;
+    }
+    if secret_reservation {
+        return AnchorReconciliation::OutcomeUnknownE3;
+    }
     if register {
-        AnchorReconciliation::RecomputeRegister
-    } else {
-        match class {
-            Some(rtk_types::EffectClass::E1) | None => AnchorReconciliation::RevalidateE1,
-            Some(rtk_types::EffectClass::E2) => AnchorReconciliation::ReconcileE2,
-            Some(rtk_types::EffectClass::E3) => AnchorReconciliation::OutcomeUnknownE3,
-        }
+        return AnchorReconciliation::RecomputeRegister;
+    }
+    match class {
+        Some(EffectClass::E2) => AnchorReconciliation::ReconcileE2,
+        Some(EffectClass::E3) => AnchorReconciliation::OutcomeUnknownE3,
+        _ => AnchorReconciliation::RevalidateE1,
     }
 }
-
-/// Equivocation key `(generation, seq)` and observed item digest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Position {
-    generation: Generation,
-    seq: Seq,
-}
-
-/// Detect sequencer equivocation. Detection is verified evidence and pauses automation; it is not
-/// a Byzantine-fault-tolerant prevention mechanism.
-#[derive(Clone, Debug, Default)]
-pub struct EquivocationDetector {
-    seen: BTreeMap<Position, [u8; 32]>,
-    contradicted: bool,
-}
-
-/// Result of observing one sequenced position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum EquivocationResult {
-    /// The position agrees with the observed history.
     Consistent,
-    /// The sequencer showed two different values at one position.
     Contradicted,
 }
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct EquivocationEvidence {
+    pub generation: Generation,
+    pub seq: Seq,
+    pub first: [u8; 32],
+    pub second: [u8; 32],
+}
+#[derive(Clone, Debug, Default)]
+pub struct EquivocationDetector {
+    seen: BTreeMap<(Generation, Seq), [u8; 32]>,
+    contradiction: Option<EquivocationEvidence>,
+}
 impl EquivocationDetector {
-    /// Observe one item. A differing digest at the same `(g, seq)` is a contradiction.
-    pub fn observe(&mut self, generation: Generation, seq: Seq, digest: [u8; 32]) -> Result<()> {
-        let position = Position { generation, seq };
-        if let Some(previous) = self.seen.get(&position) {
-            if previous != &digest {
-                self.contradicted = true;
-                return Err(DeliveryError::Outcome(Outcome::Unknown));
-            }
-        } else {
-            self.seen.insert(position, digest);
-        }
-        Ok(())
-    }
-    /// Whether a position was observed.
-    pub fn digest(&self, generation: Generation, seq: Seq) -> Option<[u8; 32]> {
-        self.seen.get(&Position { generation, seq }).copied()
-    }
-
-    /// Whether the space must pause automation and begin succession.
-    pub const fn contradicted(&self) -> bool {
-        self.contradicted
-    }
-
-    /// Observe a position while retaining a typed contradiction result for drivers.
-    pub fn observe_decision(
+    pub fn observe(
         &mut self,
         generation: Generation,
         seq: Seq,
         digest: [u8; 32],
     ) -> EquivocationResult {
-        match self.observe(generation, seq, digest) {
-            Ok(()) => EquivocationResult::Consistent,
-            Err(_) => EquivocationResult::Contradicted,
+        if let Some(old) = self.seen.get(&(generation, seq)) {
+            if old != &digest {
+                self.contradiction = Some(EquivocationEvidence {
+                    generation,
+                    seq,
+                    first: *old,
+                    second: digest,
+                });
+            }
+        } else {
+            self.seen.insert((generation, seq), digest);
+        }
+        if self.contradiction.is_some() {
+            EquivocationResult::Contradicted
+        } else {
+            EquivocationResult::Consistent
         }
     }
+    pub fn contradicted(&self) -> bool {
+        self.contradiction.is_some()
+    }
+    /// Preserve both conflicting digests for owner/operator evidence and succession.
+    pub fn evidence(&self) -> Option<EquivocationEvidence> {
+        self.contradiction
+    }
 }
-
-/// Minority partition state. Without quorum it cannot sequence, claim, or grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partition {
     pub has_quorum: bool,
 }
-
 impl Partition {
-    /// Gate all consequential actions.
     pub const fn can_sequence(&self) -> bool {
         self.has_quorum
     }
-    /// Claims and grants share the succession quorum gate.
     pub const fn can_claim_or_grant(&self) -> bool {
         self.has_quorum
     }
 }
-
-/// A generation/sequence stamp used on endpoint records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct SequenceStamp {
     pub generation: Generation,
     pub seq: Seq,
 }
-
-/// Compare stamps; lower generations and duplicate sequence positions are rejected by callers.
 pub fn valid_stamp(previous: Option<SequenceStamp>, next: SequenceStamp) -> bool {
-    match previous {
-        None => true,
-        Some(previous) => {
-            next.generation > previous.generation
-                || (next.generation == previous.generation && next.seq.0 > previous.seq.0)
-        }
-    }
+    next.seq.0 > 0 && previous.is_none_or(|p| next.generation >= p.generation && next.seq > p.seq)
 }
