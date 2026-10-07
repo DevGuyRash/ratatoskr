@@ -1,0 +1,247 @@
+//! OpenPGP keys as external signers (§4.11): a detached signature over the domain-separated
+//! canonical statement, verified with the adopted `pgp` (rPGP) implementation.
+//!
+//! A role binding names the exact signing-capable key or subkey by fingerprint, together with
+//! its primary key. Verification establishes exactly the §4.11 properties and nothing else:
+//! - the signature is a binary-document signature, valid over
+//!   [`signed_bytes`](crate::signed_bytes) of the statement, by the named key;
+//! - the key's algorithm and size are on the allowed list (Ed25519; ECDSA on P-256, P-384 or
+//!   P-521; RSA of at least 3072 bits);
+//! - a primary signer's current self-signature allows signing; a subkey signer's current binding
+//!   signature from the primary allows signing and carries a valid embedded primary-key binding
+//!   (back-)signature, as RFC 9580 requires. The current self-signature is the most recent valid
+//!   one, so a later signature that drops the signing flag takes effect;
+//! - neither the signer nor its primary carries a valid revocation in the certificate.
+//!
+//! [`OpenPgpCert::signing_key_expiry`] reports when the signing key stops being valid according
+//! to the same current self-signatures, so a role binding's expiry can be capped by the
+//! external key's own (§4.11). Third-party certifications are ignored: web-of-trust signatures
+//! are not trust. Binding lifetime, KT liveness and external revocation evidence are checked by
+//! the caller.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+use pgp::packet::{PublicKey, PublicSubkey, Signature, SignatureType};
+use pgp::types::{
+    EcdsaPublicParams, EddsaLegacyPublicParams, KeyDetails, PublicParams, Tag, Timestamp,
+};
+use rsa::traits::PublicKeyParts;
+use serde::Serialize;
+
+use crate::{CryptoError, StatementClass, signed_bytes};
+
+/// Upper bound on armored input we parse (a certificate or a signature).
+const MAX_ARMOR: usize = 1024 * 1024;
+/// Smallest RSA modulus accepted, in bits.
+const MIN_RSA_BITS: usize = 3072;
+
+/// A parsed OpenPGP certificate (transferable public key).
+#[derive(Debug, Clone)]
+pub struct OpenPgpCert(SignedPublicKey);
+
+impl OpenPgpCert {
+    /// Parse an ASCII-armored public key block.
+    pub fn from_armored(text: &str) -> Result<Self, CryptoError> {
+        if text.len() > MAX_ARMOR {
+            return Err(CryptoError::Malformed);
+        }
+        let (key, _headers) =
+            SignedPublicKey::from_string(text).map_err(|_| CryptoError::Malformed)?;
+        Ok(OpenPgpCert(key))
+    }
+
+    /// The primary key's fingerprint.
+    pub fn fingerprint(&self) -> Vec<u8> {
+        self.0.primary_key.fingerprint().as_bytes().to_vec()
+    }
+
+    /// Fingerprints of the certificate's subkeys (bindings are checked at verification).
+    pub fn subkey_fingerprints(&self) -> Vec<Vec<u8>> {
+        self.0
+            .public_subkeys
+            .iter()
+            .map(|subkey| subkey.key.fingerprint().as_bytes().to_vec())
+            .collect()
+    }
+
+    /// When the signing key with fingerprint `signer` stops being valid: the earliest of its own
+    /// key expiry, its primary's, and the expiry of the self-signatures that state them, all from
+    /// the current self-signatures. `None` when none of them expires. A role binding's expiry
+    /// is never later than this (§4.11).
+    ///
+    /// Refused exactly as [`verify_openpgp_detached`] refuses `signer`: not a key of this
+    /// certificate, off the allowed list, not currently bound for signing, or revoked.
+    pub fn signing_key_expiry(&self, signer: &[u8]) -> Result<Option<SystemTime>, CryptoError> {
+        signing_key(&self.0, signer).map(|(_, expiry)| expiry)
+    }
+}
+
+/// A signing-capable key of a certificate.
+enum Signer<'a> {
+    Primary(&'a PublicKey),
+    Subkey(&'a PublicSubkey),
+}
+
+/// The signing key with fingerprint `signer` and its expiry, if the certificate currently binds
+/// it for signing and nothing revokes it.
+fn signing_key<'a>(
+    cert: &'a SignedPublicKey,
+    signer: &[u8],
+) -> Result<(Signer<'a>, Option<SystemTime>), CryptoError> {
+    let primary = &cert.primary_key;
+    if primary_revoked(cert) {
+        return Err(CryptoError::VerificationFailed);
+    }
+    let primary_signature =
+        current_primary_signature(cert).ok_or(CryptoError::VerificationFailed)?;
+    let primary_expiry = expiry(primary.created_at(), primary_signature);
+
+    if primary.fingerprint().as_bytes() == signer {
+        check_allowed(primary.public_params())?;
+        if !primary_signature.key_flags().sign() {
+            return Err(CryptoError::VerificationFailed);
+        }
+        return Ok((Signer::Primary(primary), primary_expiry));
+    }
+
+    let subkey = cert
+        .public_subkeys
+        .iter()
+        .find(|subkey| subkey.key.fingerprint().as_bytes() == signer)
+        .ok_or(CryptoError::VerificationFailed)?;
+    check_allowed(subkey.key.public_params())?;
+    let revoked = subkey.signatures.iter().any(|sig| {
+        sig.typ() == Some(SignatureType::SubkeyRevocation)
+            && sig.verify_subkey_binding(primary, &subkey.key).is_ok()
+    });
+    let binding = latest(subkey.signatures.iter().filter(|sig| {
+        sig.typ() == Some(SignatureType::SubkeyBinding)
+            && sig.verify_subkey_binding(primary, &subkey.key).is_ok()
+    }))
+    .ok_or(CryptoError::VerificationFailed)?;
+    let bound_for_signing = binding.key_flags().sign()
+        && binding.embedded_signature().is_some_and(|back| {
+            back.verify_primary_key_binding(&subkey.key, primary)
+                .is_ok()
+        });
+    if revoked || !bound_for_signing {
+        return Err(CryptoError::VerificationFailed);
+    }
+    let expiry = earliest(primary_expiry, expiry(subkey.key.created_at(), binding));
+    Ok((Signer::Subkey(&subkey.key), expiry))
+}
+
+/// Verify an armored detached signature by the key with fingerprint `signer` in `cert`, over
+/// `value` as a statement of `class`.
+pub fn verify_openpgp_detached<T: Serialize + ?Sized>(
+    cert: &OpenPgpCert,
+    signer: &[u8],
+    class: StatementClass,
+    value: &T,
+    armored_signature: &str,
+) -> Result<(), CryptoError> {
+    if armored_signature.len() > MAX_ARMOR {
+        return Err(CryptoError::Malformed);
+    }
+    let (detached, _headers) =
+        DetachedSignature::from_string(armored_signature).map_err(|_| CryptoError::Malformed)?;
+    if detached.signature.typ() != Some(SignatureType::Binary) {
+        return Err(CryptoError::VerificationFailed);
+    }
+    let message = signed_bytes(class, value)?;
+    let verified = match signing_key(&cert.0, signer)?.0 {
+        Signer::Primary(key) => detached.verify(key, &message),
+        Signer::Subkey(key) => detached.verify(key, &message),
+    };
+    verified.map_err(|_| CryptoError::VerificationFailed)
+}
+
+fn check_allowed(params: &PublicParams) -> Result<(), CryptoError> {
+    let allowed = match params {
+        PublicParams::Ed25519(_) => true,
+        PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed25519 { .. }) => true,
+        PublicParams::ECDSA(
+            EcdsaPublicParams::P256 { .. }
+            | EcdsaPublicParams::P384 { .. }
+            | EcdsaPublicParams::P521 { .. },
+        ) => true,
+        PublicParams::RSA(rsa) => rsa.key.n().bits() >= MIN_RSA_BITS,
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(CryptoError::UnsupportedAlgorithm)
+    }
+}
+
+fn primary_revoked(key: &SignedPublicKey) -> bool {
+    key.details
+        .revocation_signatures
+        .iter()
+        .any(|sig| sig.verify_key(&key.primary_key).is_ok())
+}
+
+/// The primary key's current self-signature: the most recent valid user ID self-certification
+/// or direct-key signature.
+fn current_primary_signature(key: &SignedPublicKey) -> Option<&Signature> {
+    let primary = &key.primary_key;
+    let by_user_id = key.details.users.iter().flat_map(|user| {
+        user.signatures.iter().filter(move |sig| {
+            matches!(
+                sig.typ(),
+                Some(
+                    SignatureType::CertGeneric
+                        | SignatureType::CertPersona
+                        | SignatureType::CertCasual
+                        | SignatureType::CertPositive
+                )
+            ) && sig
+                .verify_certification(primary, Tag::UserId, &user.id)
+                .is_ok()
+        })
+    });
+    let by_direct_key = key
+        .details
+        .direct_signatures
+        .iter()
+        .filter(|sig| sig.typ() == Some(SignatureType::Key) && sig.verify_key(primary).is_ok());
+    latest(by_user_id.chain(by_direct_key))
+}
+
+/// The most recent of `signatures` by creation time; one without a creation time does not count.
+fn latest<'a>(signatures: impl Iterator<Item = &'a Signature>) -> Option<&'a Signature> {
+    signatures
+        .filter_map(|sig| sig.created().map(|created| (created.as_secs(), sig)))
+        .max_by_key(|(created, _)| *created)
+        .map(|(_, sig)| sig)
+}
+
+/// When a key created at `created` stops being valid under `signature`: its key expiry (counted
+/// from the key's creation) or the signature's own expiry (counted from the signature's), if
+/// either is set. A zero duration means "does not expire".
+fn expiry(created: Timestamp, signature: &Signature) -> Option<SystemTime> {
+    let after = |start: Timestamp, duration: Option<pgp::types::Duration>| {
+        duration
+            .filter(|duration| duration.as_secs() != 0)
+            .map(|duration| {
+                UNIX_EPOCH
+                    + Duration::from_secs(
+                        u64::from(start.as_secs()) + u64::from(duration.as_secs()),
+                    )
+            })
+    };
+    let key = after(created, signature.key_expiration_time());
+    let own = signature
+        .created()
+        .and_then(|signed| after(signed, signature.signature_expiration_time()));
+    earliest(key, own)
+}
+
+fn earliest(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}

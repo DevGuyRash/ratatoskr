@@ -61,6 +61,7 @@ rtk-e2e = { path = "crates/rtk-e2e" }
 # External crates. Versions verified to build together and to pass `cargo deny check licenses`.
 # Every entry is justified in docs/DEPENDENCIES.md.
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_bytes = "0.11"
 serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = "0.1"
@@ -89,6 +90,7 @@ age = "0.11"
 pgp = { version = "0.21", default-features = false }
 ssh-key = { version = "0.6", features = ["ed25519"] }
 opaque-ke = "3"
+rsa = { version = "0.9", default-features = false }
 # Async, HTTP, WebSocket, TLS.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
