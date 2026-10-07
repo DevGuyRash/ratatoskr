@@ -216,12 +216,13 @@ impl DisclosureLedger {
                 "disclosure intent belongs to another space",
             ));
         }
-        let undeclared_is_host_operated = !matches!(
+        let undeclared_is_host_operated = !(matches!(
             intent.path,
             DisclosurePath::Link(
                 rtk_types::LinkLevel::L0 | rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2
             ) | DisclosurePath::Snapshot
-        );
+        ) && intent.recipient_class
+            == rtk_proto::RecipientClass::LinkHolders);
         let derived_host_operated = destination
             .map(|(destination, host_parties)| destination.placement.host_operated(host_parties))
             .unwrap_or(undeclared_is_host_operated);
