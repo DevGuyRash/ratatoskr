@@ -41,8 +41,7 @@ pub use control::{
     TrustFloor, dispatch_level,
 };
 pub use delegation::{
-    Constraint, DelegationChain, DelegationStep, InheritedConstraints, Workflow, WorkflowStep,
-    WorkflowStepState,
+    Constraint, DelegationChain, InheritedConstraints, Workflow, WorkflowStep, WorkflowStepState,
 };
 pub use effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectDeclaration, EffectMachine,

@@ -46,17 +46,9 @@ impl InheritedConstraints {
     }
 }
 
-/// One attenuation in a delegation chain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DelegationStep {
-    /// Constraints carried into this hop.
-    pub constraints: InheritedConstraints,
-}
-
-/// Ordered delegation chain.
+/// Delegation constraints carried into the current hop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DelegationChain {
-    steps: Vec<DelegationStep>,
     effective: InheritedConstraints,
 }
 
@@ -72,9 +64,6 @@ impl DelegationChain {
     ) -> InheritedConstraints {
         let added: Vec<_> = constraints.into_iter().collect();
         self.effective.add(added.iter().cloned());
-        self.steps.push(DelegationStep {
-            constraints: self.effective.clone(),
-        });
         self.effective.clone()
     }
     /// Reject a proposed child that drops an inherited constraint.
@@ -88,10 +77,6 @@ impl DelegationChain {
     /// Effective constraints.
     pub fn effective(&self) -> &InheritedConstraints {
         &self.effective
-    }
-    /// Chain depth.
-    pub fn depth(&self) -> usize {
-        self.steps.len()
     }
 }
 
@@ -117,6 +102,7 @@ pub struct WorkflowStep {
 pub struct Workflow {
     steps: BTreeMap<RequestId, WorkflowStep>,
     states: BTreeMap<RequestId, WorkflowStepState>,
+    executing_generations: BTreeMap<RequestId, rtk_types::Generation>,
 }
 impl Workflow {
     pub fn new(steps: Vec<WorkflowStep>) -> Result<Self> {
@@ -160,7 +146,11 @@ impl Workflow {
             .keys()
             .map(|id| (*id, WorkflowStepState::Pending))
             .collect();
-        Ok(Self { steps: map, states })
+        Ok(Self {
+            steps: map,
+            states,
+            executing_generations: BTreeMap::new(),
+        })
     }
     pub fn state(&self, id: RequestId) -> Option<WorkflowStepState> {
         self.states.get(&id).copied()
@@ -191,6 +181,35 @@ impl Workflow {
             return Err(Outcome::DependencyMissing.into());
         }
         self.states.insert(id, WorkflowStepState::Executing);
+        self.executing_generations.insert(id, generation);
+        Ok(())
+    }
+
+    /// A replacement claimant may resume a step left executing by a dead executor. The new
+    /// claim must carry a strictly newer fencing generation than the recorded execution.
+    pub fn resume(
+        &mut self,
+        id: RequestId,
+        authority: core::result::Result<(), Outcome>,
+        claim: &crate::ClaimCoordinator,
+        holder: rtk_types::DeviceId,
+        generation: rtk_types::Generation,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        authority?;
+        if claim.request_id() != id {
+            return Err(Outcome::Fenced.into());
+        }
+        claim.check(holder, generation, now)?;
+        if self.state(id) != Some(WorkflowStepState::Executing)
+            || self
+                .executing_generations
+                .get(&id)
+                .is_none_or(|old| generation <= *old)
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        self.executing_generations.insert(id, generation);
         Ok(())
     }
     pub fn finish(&mut self, id: RequestId, outcome: Option<Outcome>) -> Result<()> {
@@ -203,6 +222,7 @@ impl Workflow {
             Some(_) => WorkflowStepState::Failed,
         };
         self.states.insert(id, state);
+        self.executing_generations.remove(&id);
         Ok(())
     }
     /// The resolution is supplied only after its evidence-journal commit; it unblocks dependent

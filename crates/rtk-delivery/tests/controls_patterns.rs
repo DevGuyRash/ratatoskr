@@ -238,6 +238,20 @@ fn inherited_constraints_and_durable_workflow_resume_after_reconciliation() {
         .unwrap();
     flow.begin(r(1), Ok(()), &claims, d(1), claim.claim_generation, t(1))
         .unwrap();
+    let mut replacement = flow.clone();
+    let replacement_claim = claims
+        .acquire(d(2), t(20_000), DurationMs::from_secs(10))
+        .unwrap();
+    replacement
+        .resume(
+            r(1),
+            Ok(()),
+            &claims,
+            d(2),
+            replacement_claim.claim_generation,
+            t(20_000),
+        )
+        .unwrap();
     flow.finish(r(1), Some(Outcome::OutcomeUnknown { reason: None }))
         .unwrap();
     let mut replacement = flow.clone();
