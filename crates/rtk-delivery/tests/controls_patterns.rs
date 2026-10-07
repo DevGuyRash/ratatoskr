@@ -21,20 +21,24 @@ fn cancellation_propagates_and_force_close_records_unknown_work() {
     assert_eq!(tree.cancel(r(1), Ok(())).unwrap().len(), 3);
     assert!(tree.check_boundary(r(3)).is_err());
     assert!(tree.add(r(4), Some(r(3))).is_err());
+    tree.add_cleanup(
+        r(2),
+        CleanupStep {
+            request: r(2),
+            deadline: t(1),
+            complete: false,
+        },
+    )
+    .unwrap();
     let c = tree.cancellation_mut(r(1)).unwrap();
     c.acknowledge().unwrap();
     c.stop().unwrap();
     c.cleanup().unwrap();
     assert_eq!(c.state(), CancellationState::CleanedUp);
     let child = tree.cancellation_mut(r(2)).unwrap();
-    assert!(
-        child
-            .force_close(Err(Outcome::PolicyDenied), BTreeSet::new(), t(2))
-            .is_err()
-    );
-    let record = child
-        .force_close(Ok(()), BTreeSet::from([a(1)]), t(2))
-        .unwrap();
+    child.record_unknown_attempt(a(1)).unwrap();
+    assert!(child.force_close(Err(Outcome::PolicyDenied), t(2)).is_err());
+    let record = child.force_close(Ok(()), t(2)).unwrap();
     assert!(record.unknown_attempts.contains(&a(1)));
 }
 #[test]
@@ -125,11 +129,25 @@ fn taint_summary_and_fork_crosspost_keep_sources_and_strictest_classes() {
         (m(1), lineage(TrustFloor::External)),
         (m(2), lineage(TrustFloor::MemberVerified)),
     ];
-    let derived = derive_summary(&sources, true, false, Confidentiality::Sealed).unwrap();
+    let derived = derive_summary(
+        &sources,
+        SummaryMembership::DeclaredMember,
+        SummaryProducer::MemberAgent,
+        Confidentiality::Sealed,
+    )
+    .unwrap();
     assert_eq!(derived.trust_floor, TrustFloor::External);
     assert_eq!(derived.derived_from.len(), 2);
     assert!(!derived.burn.is_none());
-    assert!(derive_summary(&sources, true, true, Confidentiality::Sealed).is_err());
+    assert!(
+        derive_summary(
+            &sources,
+            SummaryMembership::DeclaredMember,
+            SummaryProducer::Broker,
+            Confidentiality::Sealed,
+        )
+        .is_err()
+    );
     let mut input = DerivationInput {
         source_space: s(1),
         target_space: s(2),
@@ -233,6 +251,7 @@ fn inherited_constraints_and_durable_workflow_resume_after_reconciliation() {
     ])
     .unwrap();
     let mut claims = ClaimCoordinator::new(r(1));
+    claims.set_quorum(QuorumStatus::Established);
     let claim = claims
         .acquire(d(1), t(1), DurationMs::from_secs(10))
         .unwrap();

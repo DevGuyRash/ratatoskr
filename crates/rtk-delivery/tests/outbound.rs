@@ -1,7 +1,7 @@
 mod common;
 use common::*;
-use rtk_delivery::*;
 use rtk_crypto::SeededRng;
+use rtk_delivery::*;
 use rtk_proto::Signed;
 use rtk_types::*;
 use std::collections::BTreeSet;
@@ -17,20 +17,48 @@ fn auth() -> EgressAuthorization {
         network: Ok(()),
     }
 }
+
+#[test]
+fn outbound_event_id_uses_the_shared_effect_derivation() {
+    let registration = RegistrationId::from_bytes([1; 16]);
+    let message = m(2);
+    let request = r(3);
+    let generation = Generation(4);
+    let actual = outbound_event_id(registration, message, request, generation).unwrap();
+    let step = rtk_codec::to_vec(&(registration, message, generation)).unwrap();
+    assert_eq!(
+        actual,
+        rtk_crypto::effect_id(&message.space, &request, &step)
+    );
+}
+
+#[test]
+fn outbound_kind_rejects_a_mismatched_stance() {
+    assert_eq!(
+        OutboundMachine::new(
+            OutboundKind::BridgeEmail,
+            effect(1),
+            r(1),
+            contract(EffectClass::E3, E3Stance::AtLeastOnce),
+            t(1),
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+}
 fn machine(
     class: EffectClass,
     stance: E3Stance,
 ) -> (OutboundMachine, rtk_crypto::SigningKey, EffectKey) {
     let key = signer(1);
     let effect_key = EffectKey::from_bytes([1; 32]);
-    let mut m = OutboundMachine::new(
-        OutboundKind::EgressWebhook,
-        effect(1),
-        r(1),
-        contract(class, stance),
-        t(1),
-    )
-    .unwrap();
+    let kind = if stance == E3Stance::AtLeastOnce {
+        OutboundKind::BridgeChat
+    } else {
+        OutboundKind::EgressWebhook
+    };
+    let mut m = OutboundMachine::new(kind, effect(1), r(1), contract(class, stance), t(1)).unwrap();
     m.authorize(authorize_egress(&auth()), t(1)).unwrap();
     let e = m
         .prepare(
@@ -194,7 +222,7 @@ fn e2_and_duplicate_tolerant_variants_keep_event_id() {
             .unwrap();
         if class == EffectClass::E2 {
             assert_eq!(m.effect().state(), AttemptState::LookingUp);
-            m.lookup_result(Some(false), true).unwrap();
+            m.lookup_result(LookupResult::NotFound, true).unwrap();
         }
         assert_eq!(m.state(), OutboundState::Queued);
         assert_eq!(m.event_id(), id);
@@ -220,7 +248,7 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
     assert!(m.expire(dead));
     assert_eq!(
         m.redrive(
-            true,
+            RedriveMode::Manual { actor: d(1) },
             AuthorizationDecision::Authorized,
             contract(EffectClass::E3, E3Stance::AtMostOnce),
             dead
@@ -232,7 +260,7 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
     let late = dead.saturating_add(DurationMs::from_days(8));
     assert_eq!(
         m.redrive(
-            true,
+            RedriveMode::Manual { actor: d(1) },
             AuthorizationDecision::Authorized,
             contract(EffectClass::E3, E3Stance::AtMostOnce),
             late
@@ -317,13 +345,23 @@ fn manual_redrive_cannot_extend_the_original_dedup_horizon() {
     let dlq = t(1).saturating_add(defaults::RETRY_HORIZON);
     assert!(m.expire(dlq));
     let redrive = dlq.saturating_add(DurationMs::from_days(6));
-    m.redrive(true, AuthorizationDecision::Authorized, contract, redrive)
-        .unwrap();
+    m.redrive(
+        RedriveMode::Manual { actor: d(1) },
+        AuthorizationDecision::Authorized,
+        contract,
+        redrive,
+    )
+    .unwrap();
     let end = dlq.saturating_add(defaults::REDRIVE_WINDOW);
     assert!(m.expire(end));
     assert!(
-        m.redrive(true, AuthorizationDecision::Authorized, contract, end)
-            .is_err()
+        m.redrive(
+            RedriveMode::Manual { actor: d(1) },
+            AuthorizationDecision::Authorized,
+            contract,
+            end
+        )
+        .is_err()
     );
 }
 

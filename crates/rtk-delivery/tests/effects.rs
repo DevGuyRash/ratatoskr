@@ -203,7 +203,7 @@ fn e2_lookup_and_at_least_once_keep_key_and_report_duplicates() {
         record_result(&mut machine, &key, ExternalResult::Ambiguous);
         if class == EffectClass::E2 {
             assert_eq!(machine.state(), AttemptState::LookingUp);
-            machine.lookup_result(Some(false), true).unwrap();
+            machine.lookup_result(LookupResult::NotFound, true).unwrap();
         } else {
             assert_eq!(machine.duplicate_count(), 1);
         }
@@ -370,7 +370,7 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
         RecoveryAction::Lookup(_)
     ));
     assert_eq!(
-        e2.lookup_result(Some(false), false).unwrap(),
+        e2.lookup_result(LookupResult::NotFound, false).unwrap(),
         AttemptState::LookingUp
     );
 }
@@ -436,7 +436,21 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
     let mut c = checks();
     c.current_holder = d(2);
     c.claim_generation = Generation(2);
-    let found = restored.record_lookup(Some(Seq(5)), &c, t(2)).unwrap();
+    assert_eq!(
+        restored
+            .record_lookup(
+                LookupResult::Found,
+                Some(Seq(5)),
+                &c,
+                t(2).saturating_add(defaults::DEDUP_RETENTION)
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::ExpiredUndelivered
+    );
+    let found = restored
+        .record_lookup(LookupResult::Found, Some(Seq(5)), &c, t(2))
+        .unwrap();
     let signed = Signed::sign(found, &replacement_key).unwrap();
     let event = restored
         .record_outcome(signed.clone(), &binding(&replacement_key, d(2)), &c, t(2))

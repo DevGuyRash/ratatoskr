@@ -136,8 +136,6 @@ fn post_anchor_and_equivocation_decisions_preserve_evidence_and_stop_minority() 
         e.observe(Generation(1), Seq(7), [3; 32]),
         EquivocationResult::Contradicted
     );
-    assert!(!Partition { has_quorum: false }.can_sequence());
-    assert!(!Partition { has_quorum: false }.can_claim_or_grant());
 }
 #[test]
 fn succession_wire_roundtrip_and_bound() {
@@ -160,8 +158,9 @@ proptest::proptest! {
 fn sequencer_rewinds_dedup_and_schedule_to_the_verified_anchor() {
     let (statement, votes, policy) = setup();
     let mut seq = Sequencer::new(s(1), Generation(1), d(1), SequencerConfig::default());
+    seq.set_quorum(QuorumStatus::Established);
     for n in 1..=10 {
-        seq.accept(
+        seq.accept_and_commit(
             t(n),
             SendRequest {
                 sender_device: d(1),
@@ -191,9 +190,9 @@ fn sequencer_rewinds_dedup_and_schedule_to_the_verified_anchor() {
         },
         Some(statement.anchor)
     ));
-    seq.set_quorum(false);
+    seq.set_quorum(QuorumStatus::Lost);
     assert_eq!(
-        seq.accept(
+        seq.accept_and_commit(
             t(11),
             SendRequest {
                 sender_device: d(1),

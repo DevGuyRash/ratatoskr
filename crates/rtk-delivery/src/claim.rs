@@ -34,7 +34,12 @@ impl Claim {
 pub enum ClaimState {
     Unclaimed,
     Held(Claim),
-    Stale(Claim),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuorumStatus {
+    Unknown,
+    Established,
+    Lost,
 }
 
 /// A pure claim coordinator. The driver persists each transition as an E1 transaction.
@@ -45,7 +50,7 @@ pub struct ClaimCoordinator {
     next_generation: Generation,
     eligible: BTreeSet<DeviceId>,
     declined: BTreeSet<DeviceId>,
-    has_quorum: bool,
+    quorum: QuorumStatus,
 }
 
 impl ClaimCoordinator {
@@ -57,7 +62,7 @@ impl ClaimCoordinator {
             next_generation: Generation(0),
             eligible: BTreeSet::new(),
             declined: BTreeSet::new(),
-            has_quorum: true,
+            quorum: QuorumStatus::Unknown,
         }
     }
 
@@ -86,7 +91,7 @@ impl ClaimCoordinator {
             next_generation: last_generation,
             eligible,
             declined,
-            has_quorum: true,
+            quorum: QuorumStatus::Unknown,
         })
     }
     /// Role-addressed requests admit only these workers and remember declines.
@@ -99,8 +104,8 @@ impl ClaimCoordinator {
         Ok(c)
     }
     /// A partition without quorum must stop new claims and renewals.
-    pub fn set_quorum(&mut self, value: bool) {
-        self.has_quorum = value;
+    pub fn set_quorum(&mut self, value: QuorumStatus) {
+        self.quorum = value;
     }
     pub fn exhausted(&self) -> bool {
         !self.eligible.is_empty() && self.eligible.is_subset(&self.declined)
@@ -124,7 +129,7 @@ impl ClaimCoordinator {
         now: Timestamp,
         lease: DurationMs,
     ) -> Result<Claim> {
-        if !self.has_quorum {
+        if self.quorum != QuorumStatus::Established {
             return Err(Outcome::Fenced.into());
         }
         if self.exhausted() {
@@ -139,11 +144,10 @@ impl ClaimCoordinator {
             .checked_add(lease)
             .filter(|at| *at > now)
             .ok_or(Outcome::Malformed)?;
-        if let ClaimState::Held(current) = self.state {
-            if current.valid_at(now) {
-                return Err(DeliveryError::Outcome(Outcome::Overloaded));
-            }
-            self.state = ClaimState::Stale(current);
+        if let ClaimState::Held(current) = self.state
+            && current.valid_at(now)
+        {
+            return Err(DeliveryError::Invalid("claim already held"));
         }
         let generation = self
             .next_generation
@@ -168,7 +172,7 @@ impl ClaimCoordinator {
         now: Timestamp,
         lease: DurationMs,
     ) -> Result<Claim> {
-        if !self.has_quorum {
+        if self.quorum != QuorumStatus::Established {
             return Err(Outcome::Fenced.into());
         }
         let expiry = now
@@ -215,14 +219,5 @@ impl ClaimCoordinator {
         self.release(holder, generation, now)?;
         self.declined.insert(holder);
         Ok(Outcome::DeclinedByExecutor)
-    }
-}
-
-/// Result of trying all eligible anycast claimants.
-pub fn anycast_outcome(eligible: usize, declined: usize) -> Outcome {
-    if declined >= eligible {
-        Outcome::NoWillingExecutor
-    } else {
-        Outcome::DurablyQueued
     }
 }

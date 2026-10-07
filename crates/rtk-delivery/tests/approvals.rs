@@ -202,8 +202,6 @@ fn reactions_coalesce_inherit_classes_and_never_grant_authority_or_wake() {
         true,
     )
     .unwrap();
-    assert!(!semantics.authority);
-    assert_eq!(semantics.wake, WakeLevel::None);
     assert!(!semantics.broker_may_rank);
     assert_eq!(semantics.burn, burn);
     assert!(
@@ -232,6 +230,7 @@ fn reactions_coalesce_inherit_classes_and_never_grant_authority_or_wake() {
 #[test]
 fn progress_coalesces_without_wake_and_closes_with_request() {
     let mut claims = ClaimCoordinator::new(r(1));
+    claims.set_quorum(QuorumStatus::Established);
     let claim = claims
         .acquire(d(1), t(1), DurationMs::from_secs(10))
         .unwrap();
@@ -251,7 +250,6 @@ fn progress_coalesces_without_wake_and_closes_with_request() {
             .unwrap();
     }
     assert_eq!(reports.latest(r(1)).unwrap().note, "second");
-    assert_eq!(reports.wake(), WakeLevel::None);
     assert!(
         reports
             .update(

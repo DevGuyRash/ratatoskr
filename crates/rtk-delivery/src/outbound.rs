@@ -3,14 +3,14 @@
 use crate::Result;
 use crate::effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectMachine, ExternalResult,
-    JournalResult, ReconcilerDecision, SignerBinding,
+    JournalResult, LookupResult, ReconcilerDecision, SignerBinding,
 };
 use crate::retry::{RetryDecision, RetryPolicy, retry_after};
 use rtk_crypto::{EffectKey, Rng};
 use rtk_proto::{ArgsCommitment, AttemptEvent, DedupKey, EvidenceEvent, OutcomeRecord, Signed};
 use rtk_types::{
-    E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq, Timestamp,
-    defaults,
+    DeviceId, E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq,
+    Timestamp, defaults,
 };
 use serde::Serialize;
 
@@ -40,12 +40,12 @@ impl OutboundKind {
 pub fn outbound_event_id(
     registration: RegistrationId,
     message: MessageRef,
+    request: RequestId,
     generation: Generation,
 ) -> Result<EffectId> {
-    Ok(EffectId::from_bytes(rtk_proto::tagged_digest(
-        "ratatoskr.outbound.event",
-        &(registration, message, generation),
-    )?))
+    let step =
+        rtk_codec::to_vec(&(registration, message, generation)).map_err(|_| Outcome::Malformed)?;
+    Ok(rtk_crypto::effect_id(&message.space, &request, &step))
 }
 #[derive(Clone, Debug)]
 pub struct EgressAuthorization {
@@ -173,6 +173,11 @@ pub enum OutboundState {
     DeadLettered,
     Abandoned,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedriveMode {
+    Automatic,
+    Manual { actor: DeviceId },
+}
 #[derive(Clone, Debug)]
 pub struct OutboundMachine {
     kind: OutboundKind,
@@ -195,6 +200,9 @@ impl OutboundMachine {
         contract: EffectClassification,
         now: Timestamp,
     ) -> Result<Self> {
+        if contract.stance() != kind.default_stance() {
+            return Err(Outcome::PolicyDenied.into());
+        }
         Ok(Self {
             kind,
             event_id,
@@ -226,9 +234,21 @@ impl OutboundMachine {
         if !self.kind.disclosure() {
             return None;
         }
-        self.effect
-            .disclosure_state()
-            .or(Some(rtk_proto::DisclosureState::Authorized))
+        match self.state {
+            OutboundState::Authorized => self
+                .effect
+                .disclosure_state()
+                .or(Some(rtk_proto::DisclosureState::Authorized)),
+            OutboundState::Journaled
+            | OutboundState::Started
+            | OutboundState::OutcomePending
+            | OutboundState::Acknowledged
+            | OutboundState::OutcomeUnknown
+            | OutboundState::DeadLettered
+            | OutboundState::Abandoned => self.effect.disclosure_state(),
+            OutboundState::Queued => self.effect.disclosure_state(),
+            OutboundState::Deferred | OutboundState::Rejected => None,
+        }
     }
     pub fn effect(&self) -> &EffectMachine {
         &self.effect
@@ -463,16 +483,17 @@ impl OutboundMachine {
     }
     pub fn record_lookup(
         &mut self,
+        result: LookupResult,
         details: Option<Seq>,
         checks: &EffectChecks,
         now: Timestamp,
     ) -> Result<OutcomeRecord> {
-        let record = self.effect.record_lookup(details, checks, now)?;
+        let record = self.effect.record_lookup(result, details, checks, now)?;
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }
-    pub fn lookup_result(&mut self, found: Option<bool>, complete: bool) -> Result<OutboundState> {
-        let s = self.effect.lookup_result(found, complete)?;
+    pub fn lookup_result(&mut self, result: LookupResult, complete: bool) -> Result<OutboundState> {
+        let s = self.effect.lookup_result(result, complete)?;
         self.state = match s {
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::RetryReady => {
@@ -516,12 +537,13 @@ impl OutboundMachine {
     /// cannot use DLQ redrive to bypass reconciliation. The event ID remains unchanged.
     pub fn redrive(
         &mut self,
-        manual: bool,
+        mode: RedriveMode,
         decision: AuthorizationDecision,
         current_class: EffectClassification,
         now: Timestamp,
     ) -> Result<()> {
-        if self.state != OutboundState::DeadLettered || !manual {
+        if self.state != OutboundState::DeadLettered || !matches!(mode, RedriveMode::Manual { .. })
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         if self

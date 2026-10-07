@@ -298,13 +298,25 @@ pub fn fork_decision(a: &DerivationInput) -> Result<DerivationPlan> {
     }
     cross_post_decision(a)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryMembership {
+    DeclaredMember,
+    Undeclared,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryProducer {
+    MemberAgent,
+    Broker,
+}
 pub fn derive_summary(
     sources: &[(MessageRef, TaintLineage)],
-    declared_member: bool,
-    broker: bool,
+    membership: SummaryMembership,
+    producer: SummaryProducer,
     confidentiality: Confidentiality,
 ) -> Result<TaintLineage> {
-    if !declared_member || (broker && confidentiality == Confidentiality::Sealed) {
+    if membership != SummaryMembership::DeclaredMember
+        || (producer == SummaryProducer::Broker && confidentiality == Confidentiality::Sealed)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     TaintLineage::derive(sources)

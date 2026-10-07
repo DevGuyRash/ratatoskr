@@ -259,18 +259,6 @@ impl EquivocationDetector {
         self.contradiction
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Partition {
-    pub has_quorum: bool,
-}
-impl Partition {
-    pub const fn can_sequence(&self) -> bool {
-        self.has_quorum
-    }
-    pub const fn can_claim_or_grant(&self) -> bool {
-        self.has_quorum
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct SequenceStamp {
     pub generation: Generation,

@@ -214,7 +214,7 @@ impl Workflow {
     }
     pub fn finish(&mut self, id: RequestId, outcome: Option<Outcome>) -> Result<()> {
         if self.state(id) != Some(WorkflowStepState::Executing) {
-            return Err(Outcome::Fenced.into());
+            return Err(DeliveryError::Invalid("workflow step is not executing"));
         }
         let state = match outcome {
             None => WorkflowStepState::Done,

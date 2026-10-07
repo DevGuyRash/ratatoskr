@@ -182,6 +182,12 @@ pub enum RecoveryAction {
     Complete,
     Contradicted,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupResult {
+    Found,
+    NotFound,
+    Unknown,
+}
 /// Authenticated signer binding of an outcome recorded by the original or a replacement executor.
 #[derive(Clone, Debug)]
 pub struct RecoveredOutcome {
@@ -229,6 +235,7 @@ pub struct EffectMachine {
     used_attempts: BTreeSet<AttemptId>,
     possible_duplicates: u64,
     observed_duplicates: u64,
+    first_attempt_at: Option<Timestamp>,
     evidence_gap: bool,
     contradicted: bool,
     disclosure: Option<DisclosureState>,
@@ -262,6 +269,7 @@ impl EffectMachine {
             used_attempts: BTreeSet::new(),
             possible_duplicates: 0,
             observed_duplicates: 0,
+            first_attempt_at: None,
             evidence_gap: false,
             contradicted: false,
             disclosure: None,
@@ -378,6 +386,7 @@ impl EffectMachine {
         let next = match event {
             EvidenceEvent::Attempt(a) => {
                 self.used_attempts.insert(a.record().statement.attempt_id);
+                self.first_attempt_at = Some(a.record().statement.time);
                 AttemptState::Journaled
             }
             EvidenceEvent::Outcome(_) => match self
@@ -590,6 +599,7 @@ impl EffectMachine {
         };
         self.used_attempts.insert(record.statement.attempt_id);
         self.record = Some(record);
+        self.first_attempt_at = self.record.as_ref().map(|r| r.statement.time);
         self.pending = None;
         self.observed = None;
         self.evidence_gap = !evidence_complete;
@@ -669,13 +679,13 @@ impl EffectMachine {
     /// after the independent journal has been reconciled to completeness.
     pub fn lookup_result(
         &mut self,
-        found: Option<bool>,
+        result: LookupResult,
         evidence_complete: bool,
     ) -> Result<AttemptState> {
         if self.state != AttemptState::LookingUp {
             return Err(Outcome::PolicyDenied.into());
         }
-        if found == Some(false) && evidence_complete {
+        if result == LookupResult::NotFound && evidence_complete {
             self.evidence_gap = false;
             self.state = AttemptState::RetryReady;
         }
@@ -684,12 +694,22 @@ impl EffectMachine {
     }
     pub fn record_lookup(
         &mut self,
+        result: LookupResult,
         details: Option<Seq>,
         checks: &EffectChecks,
         now: Timestamp,
     ) -> Result<OutcomeRecord> {
         if self.state != AttemptState::LookingUp {
             return Err(Outcome::PolicyDenied.into());
+        }
+        if result != LookupResult::Found {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        if self
+            .first_attempt_at
+            .is_some_and(|at| now.saturating_since(at) >= rtk_types::defaults::DEDUP_RETENTION)
+        {
+            return Err(Outcome::ExpiredUndelivered.into());
         }
         let r = self.record.as_ref().ok_or(Outcome::OutcomeUnknown {
             reason: Some(UnknownReason::EvidenceGap),

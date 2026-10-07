@@ -1,12 +1,11 @@
 //! Signed approvals, reactions and progress (§6.9). Approval plans are evaluated under the
 //! sequencer transaction; consumption is applied at that transaction's durable commit point.
-use crate::{JournalResult, Result};
+use crate::{DeliveryError, JournalResult, Result};
 use rtk_crypto::VerifyingKey;
 use rtk_proto::{Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, AttemptEvent, Signed};
 use rtk_types::{
     BurnClass, BurnTrigger, Confidentiality, ControllerSeparation, DeviceId, Discoverability,
     Generation, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
-    WakeLevel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
@@ -251,8 +250,6 @@ impl ApprovalBook {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReactionSemantics {
-    pub wake: WakeLevel,
-    pub authority: bool,
     pub broker_may_rank: bool,
     pub burn: BurnClass,
     pub retention: RetentionClass,
@@ -268,8 +265,6 @@ pub fn reaction_semantics(
         return Err(Outcome::Overloaded.into());
     }
     Ok(ReactionSemantics {
-        wake: WakeLevel::None,
-        authority: false,
         broker_may_rank: confidentiality == Confidentiality::Transparent
             && discoverability == Discoverability::Listed,
         burn,
@@ -305,9 +300,6 @@ impl ReactionBook {
         self.reactions.retain(|(m, _), _| *m != target)
     }
 }
-pub fn reaction_has_authority() -> bool {
-    false
-}
 /// Progress is fenced by generation and lease as well as holder, and can renew the same lease.
 pub fn progress(
     claim: &mut crate::ClaimCoordinator,
@@ -338,7 +330,9 @@ impl ProgressBook {
         now: Timestamp,
     ) -> Result<BurnClass> {
         if payload.request != claim.request_id() {
-            return Err(Outcome::Fenced.into());
+            return Err(DeliveryError::Invalid(
+                "progress request does not match claim",
+            ));
         }
         let burn = progress(claim, sender, generation, now, None)?;
         self.reports.insert(payload.request, payload);
@@ -346,9 +340,6 @@ impl ProgressBook {
     }
     pub fn latest(&self, id: RequestId) -> Option<&rtk_proto::ProgressPayload> {
         self.reports.get(&id)
-    }
-    pub const fn wake(&self) -> WakeLevel {
-        WakeLevel::None
     }
     pub fn operationally_closed(&mut self, id: RequestId) {
         self.reports.remove(&id);

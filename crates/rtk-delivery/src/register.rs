@@ -166,6 +166,11 @@ pub struct SpendWrite {
     pub seq: Seq,
     pub total: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustodianRole {
+    Recipient,
+    Other,
+}
 /// Recipient custodians reserve against one latest-valid sequenced value. Conditional writes
 /// include the currently observed sequence (`Seq(0)` denotes the initially unset register).
 #[derive(Clone, Debug)]
@@ -198,9 +203,9 @@ impl SpendRegister {
         seq: Seq,
         expected: Seq,
         amount: u64,
-        recipient_custodian: bool,
+        recipient_custodian: CustodianRole,
     ) -> Result<SpendWrite> {
-        if !recipient_custodian {
+        if recipient_custodian != CustodianRole::Recipient {
             return Err(Outcome::PolicyDenied.into());
         }
         if expected != self.current().map_or(Seq(0), |w| w.seq) {
@@ -212,7 +217,7 @@ impl SpendRegister {
                 .last_key_value()
                 .is_some_and(|(last, _)| seq <= *last)
         {
-            return Err(Outcome::Fenced.into());
+            return Err(DeliveryError::Invalid("spend sequence is not increasing"));
         }
         let total = self
             .current()

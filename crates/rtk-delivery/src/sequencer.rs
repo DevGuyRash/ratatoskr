@@ -6,6 +6,7 @@ use rtk_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::QuorumStatus;
 use crate::error::{DeliveryError, Result};
 
 /// The key used for send deduplication. It deliberately includes the sender device, space, and
@@ -126,11 +127,10 @@ pub struct Sequencer {
     generation: Generation,
     holder: DeviceId,
     next_seq: Seq,
-    queue_depth: usize,
     config: SequencerConfig,
     dedup: BTreeMap<SendKey, Acceptance>,
     schedule: BTreeMap<Seq, SendKey>,
-    has_quorum: bool,
+    quorum: QuorumStatus,
 }
 
 impl Sequencer {
@@ -146,11 +146,10 @@ impl Sequencer {
             generation,
             holder,
             next_seq: Seq(1),
-            queue_depth: 0,
             config,
             dedup: BTreeMap::new(),
             schedule: BTreeMap::new(),
-            has_quorum: true,
+            quorum: QuorumStatus::Unknown,
         }
     }
 
@@ -185,7 +184,6 @@ impl Sequencer {
             result.dedup.insert(row.key, row.accepted);
         }
         result.next_seq = next_seq;
-        result.queue_depth = result.schedule.len();
         Ok(result)
     }
     /// The space this machine owns.
@@ -205,13 +203,8 @@ impl Sequencer {
         self.next_seq
     }
     /// Current queue depth.
-    pub const fn queue_depth(&self) -> usize {
-        self.queue_depth
-    }
-
-    /// Replace the observed queue depth after a driver commits or drains entries.
-    pub fn set_queue_depth(&mut self, queue_depth: usize) {
-        self.queue_depth = queue_depth;
+    pub fn queue_depth(&self) -> usize {
+        self.schedule.len()
     }
 
     /// Advance the fence to a strictly newer generation and holder.
@@ -245,24 +238,23 @@ impl Sequencer {
             .ok_or(rtk_types::Outcome::Overloaded)?;
         self.dedup.retain(|_, accepted| accepted.seq <= anchor.seq);
         self.schedule.retain(|seq, _| *seq <= anchor.seq);
-        self.queue_depth = self.schedule.len();
         self.next_seq = Seq(next);
         self.generation = view.generation();
         self.holder = holder;
         Ok(())
     }
     /// Quorum is supplied by the lease/succession driver. Minority actors stop sequencing.
-    pub fn set_quorum(&mut self, has_quorum: bool) {
-        self.has_quorum = has_quorum;
+    pub fn set_quorum(&mut self, quorum: QuorumStatus) {
+        self.quorum = quorum;
     }
     /// Scheduling is part of the same acceptance state transition as deduplication.
     pub fn scheduled(&self) -> impl Iterator<Item = (&Seq, &SendKey)> {
         self.schedule.iter()
     }
-    /// Accept a send. Deduplication is checked before queue pressure so a retry of an already
-    /// durable send always returns the original acceptance.
-    pub fn accept(&mut self, now: Timestamp, request: SendRequest) -> Result<SequencerDecision> {
-        if !self.has_quorum
+    /// Propose a send without changing the projection. The driver commits the returned decision
+    /// only after its acceptance, deduplication and scheduling transaction is durable.
+    pub fn accept(&self, now: Timestamp, request: SendRequest) -> Result<SequencerDecision> {
+        if self.quorum != QuorumStatus::Established
             || request.space != self.space
             || request.generation != self.generation
             || request.holder != self.holder
@@ -275,28 +267,65 @@ impl Sequencer {
             }
             return Ok(SequencerDecision::Deduplicated(prior));
         }
-        if self.queue_depth >= self.config.queue_limit {
+        if self.schedule.len() >= self.config.queue_limit {
             return Ok(SequencerDecision::Overloaded {
                 retry_after: self.config.retry_after,
-                queue_depth: self.queue_depth,
+                queue_depth: self.schedule.len(),
             });
         }
-        let next = self
-            .next_seq
-            .0
-            .checked_add(1)
-            .ok_or(DeliveryError::Outcome(rtk_types::Outcome::Overloaded))?;
         let acceptance = Acceptance {
             seq: self.next_seq,
             generation: self.generation,
             header_digest: request.header_digest,
             accepted_at: now,
         };
-        self.next_seq = Seq(next);
-        self.queue_depth = self.queue_depth.saturating_add(1);
-        self.schedule.insert(acceptance.seq, request.key());
-        self.dedup.insert(request.key(), acceptance);
         Ok(SequencerDecision::Accepted(acceptance))
+    }
+
+    /// Apply an accepted proposal after the driver's durable transaction commits.
+    pub fn commit(&mut self, request: SendRequest, decision: &SequencerDecision) -> Result<()> {
+        if self.quorum != QuorumStatus::Established
+            || request.space != self.space
+            || request.generation != self.generation
+            || request.holder != self.holder
+        {
+            return Err(DeliveryError::Outcome(Outcome::Fenced));
+        }
+        match decision {
+            SequencerDecision::Accepted(acceptance) => {
+                if self.dedup.contains_key(&request.key())
+                    || self.schedule.len() >= self.config.queue_limit
+                    || acceptance.seq != self.next_seq
+                    || acceptance.header_digest != request.header_digest
+                    || acceptance.generation != self.generation
+                {
+                    return Err(Outcome::CasConflict.into());
+                }
+                let next = acceptance.seq.0.checked_add(1).ok_or(Outcome::Overloaded)?;
+                self.next_seq = Seq(next);
+                self.schedule.insert(acceptance.seq, request.key());
+                self.dedup.insert(request.key(), *acceptance);
+            }
+            SequencerDecision::Deduplicated(prior) => {
+                if self.lookup(&request.key()) != Some(*prior) {
+                    return Err(Outcome::CasConflict.into());
+                }
+            }
+            SequencerDecision::Overloaded { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Convenience for a driver that has already obtained the same transaction's durability
+    /// result; callers that need a separate commit point should use `accept` then `commit`.
+    pub fn accept_and_commit(
+        &mut self,
+        now: Timestamp,
+        request: SendRequest,
+    ) -> Result<SequencerDecision> {
+        let decision = self.accept(now, request.clone())?;
+        self.commit(request, &decision)?;
+        Ok(decision)
     }
 
     /// Mark an accepted entry as drained by the scheduler.
@@ -304,70 +333,11 @@ impl Sequencer {
         for _ in 0..count.min(self.schedule.len()) {
             self.schedule.pop_first();
         }
-        self.queue_depth = self.queue_depth.saturating_sub(count);
     }
 
     /// Look up a previously accepted scoped key.
     pub fn lookup(&self, key: &SendKey) -> Option<Acceptance> {
         self.dedup.get(key).copied()
-    }
-}
-
-/// A bounded recipient pointer queue. Once catch-up is entered, individual entries are no longer
-/// queued; the recipient reads the space log from its cursor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecipientQueue {
-    limit: usize,
-    depth: usize,
-    catch_up: bool,
-}
-
-/// Result of queueing one pointer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueDecision {
-    Queued,
-    CatchUp,
-}
-
-impl RecipientQueue {
-    /// Create a bounded queue.
-    pub const fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            depth: 0,
-            catch_up: false,
-        }
-    }
-    /// Queue depth.
-    pub const fn depth(&self) -> usize {
-        self.depth
-    }
-    /// Whether the recipient is in cursor catch-up mode.
-    pub const fn catch_up(&self) -> bool {
-        self.catch_up
-    }
-    /// Enqueue a pointer, switching to catch-up at the limit.
-    pub fn enqueue(&mut self) -> QueueDecision {
-        if self.catch_up {
-            return QueueDecision::CatchUp;
-        }
-        if self.depth >= self.limit {
-            self.catch_up = true;
-            self.depth = 0;
-            QueueDecision::CatchUp
-        } else {
-            self.depth += 1;
-            QueueDecision::Queued
-        }
-    }
-    /// Consume queued pointers.
-    pub fn drain(&mut self, count: usize) {
-        self.depth = self.depth.saturating_sub(count);
-    }
-    /// Leave catch-up after the caller has caught up to the head.
-    pub fn caught_up(&mut self) {
-        self.catch_up = false;
-        self.depth = 0;
     }
 }
 

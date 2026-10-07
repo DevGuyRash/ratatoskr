@@ -28,56 +28,55 @@ mod sequencer;
 
 pub use approval::{
     ApprovalBook, ApprovalCandidate, ApprovalContext, ApprovalPlan, ProgressBook, ReactionBook,
-    ReactionSemantics, progress, reaction_has_authority, reaction_semantics,
+    ReactionSemantics, progress, reaction_semantics,
 };
 pub use budget::{
     BudgetId, BudgetLedger, BudgetMode, CostInput, CredentialControl, DefensibleCost, PriceTable,
     Reservation, ReservationState, defensible_maximum,
 };
-pub use claim::{Claim, ClaimCoordinator, ClaimState, anycast_outcome};
+pub use claim::{Claim, ClaimCoordinator, ClaimState, QuorumStatus};
 pub use control::{
     Andon, Cancellation, CancellationState, CancellationTree, CleanupStep, CooperativeInterrupt,
     ExecutionScope, ForceCloseRecord, InterruptState, Notice, NoticeBoard, TaintLineage,
-    TrustFloor, dispatch_level,
+    TrustFloor,
 };
 pub use delegation::{
     Constraint, DelegationChain, InheritedConstraints, Workflow, WorkflowStep, WorkflowStepState,
 };
 pub use effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectDeclaration, EffectMachine,
-    EpochResolution, ExternalResult, JournalResult, ReconcilerDecision, RecoveredOutcome,
-    RecoveryAction, SignerBinding, classify_operation, derive_attempt_commitment,
+    EpochResolution, ExternalResult, JournalResult, LookupResult, ReconcilerDecision,
+    RecoveredOutcome, RecoveryAction, SignerBinding, classify_operation, derive_attempt_commitment,
 };
 pub use error::{DeliveryError, Result};
 pub use federation::{
     Anchor, AnchorReconciliation, EquivocationDetector, EquivocationEvidence, EquivocationResult,
-    Partition, SequenceStamp, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
+    SequenceStamp, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
     SuccessionStatement, SuccessionVote, decode_succession, reconcile_after_anchor, valid_stamp,
     verify_succession,
 };
 pub use outbound::{
     AuthorizationDecision, BridgeAuthorization, BridgeRoute, EgressAuthorization,
-    NotifyAuthorization, OutboundKind, OutboundMachine, OutboundState, authorize_egress,
-    authorize_notify, bridge_route, outbound_event_id,
+    NotifyAuthorization, OutboundKind, OutboundMachine, OutboundState, RedriveMode,
+    authorize_egress, authorize_notify, bridge_route, outbound_event_id,
 };
 pub use patterns::{
     CommitRevealRound, Commitment, Dependency, DerivationInput, DerivationPlan, DerivativeCopy,
-    FloorControl, FloorState, RevealPhase, commit, cross_post_decision, derive_summary,
-    fork_decision, verify_opening, wait_for,
+    FloorControl, FloorState, RevealPhase, SummaryMembership, SummaryProducer, commit,
+    cross_post_decision, derive_summary, fork_decision, verify_opening, wait_for,
 };
-pub use register::{Register, RegisterHistory, RegisterVersion, SpendRegister, SpendWrite};
+pub use register::{
+    CustodianRole, Register, RegisterHistory, RegisterVersion, SpendRegister, SpendWrite,
+};
 pub use request::{
     ACCEPTANCE_DEADLINE, AcceptanceEvidence, AcceptanceStatement, CloseReason, DISPUTE_WINDOW,
     LifecycleEvent, RequestAdmission, RequestBook, RequestLifecycle, RequestState,
     validate_request_admission,
 };
-pub use retry::{
-    DeadLetter, DeliveryQueueItem, RedriveChecks, RetryDecision, RetryPolicy, retry_after,
-    safe_redrive,
-};
+pub use retry::{RetryDecision, RetryPolicy, retry_after};
 pub use sequencer::{
-    Acceptance, ParentAncestry, QueueDecision, RecipientQueue, SendKey, SendRequest, Sequencer,
-    SequencerConfig, SequencerDecision, StoredAcceptance, accept_generation, validate_ancestry,
+    Acceptance, ParentAncestry, SendKey, SendRequest, Sequencer, SequencerConfig,
+    SequencerDecision, StoredAcceptance, accept_generation, validate_ancestry,
     validate_header_ancestry,
 };
 

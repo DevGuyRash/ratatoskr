@@ -3,7 +3,7 @@ use crate::{DeliveryError, Result};
 use rtk_proto::{AndonControl, AndonScope, NoticePayload};
 use rtk_types::{
     AttemptId, BurnClass, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
-    ThreadId, Timestamp, WakeLevel,
+    ThreadId, Timestamp,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,7 @@ pub struct Cancellation {
     request: RequestId,
     state: CancellationState,
     cleanup: Vec<CleanupStep>,
+    unknown_attempts: BTreeSet<AttemptId>,
     force_close: Option<ForceCloseRecord>,
 }
 impl Cancellation {
@@ -41,6 +42,7 @@ impl Cancellation {
             request,
             state: CancellationState::Requested,
             cleanup,
+            unknown_attempts: BTreeSet::new(),
             force_close: None,
         }
     }
@@ -62,9 +64,7 @@ impl Cancellation {
             .iter_mut()
             .find(|s| s.request == request)
             .ok_or(Outcome::NotFound)?;
-        if now >= s.deadline {
-            return Err(Outcome::TimedOut.into());
-        }
+        let _late = now >= s.deadline;
         s.complete = true;
         Ok(())
     }
@@ -77,7 +77,6 @@ impl Cancellation {
     pub fn force_close(
         &mut self,
         operator_authority: core::result::Result<(), Outcome>,
-        unknown_attempts: BTreeSet<AttemptId>,
         now: Timestamp,
     ) -> Result<ForceCloseRecord> {
         operator_authority?;
@@ -95,12 +94,22 @@ impl Cancellation {
                 .filter(|s| !s.complete)
                 .map(|s| s.request)
                 .collect(),
-            unknown_attempts,
+            unknown_attempts: self.unknown_attempts.clone(),
             at: now,
         };
         self.force_close = Some(r.clone());
         self.state = CancellationState::ForceClosed;
         Ok(r)
+    }
+    pub fn record_unknown_attempt(&mut self, attempt: AttemptId) -> Result<()> {
+        if matches!(
+            self.state,
+            CancellationState::CleanedUp | CancellationState::ForceClosed
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.unknown_attempts.insert(attempt);
+        Ok(())
     }
     fn transition(&mut self, next: CancellationState) -> Result<()> {
         if !matches!(
@@ -122,6 +131,7 @@ impl Cancellation {
 #[derive(Clone, Debug, Default)]
 pub struct CancellationTree {
     parents: BTreeMap<RequestId, Option<RequestId>>,
+    children: BTreeMap<RequestId, BTreeSet<RequestId>>,
     cancellations: BTreeMap<RequestId, Cancellation>,
 }
 impl CancellationTree {
@@ -136,6 +146,9 @@ impl CancellationTree {
             self.check_boundary(p)?;
         }
         self.parents.insert(id, parent);
+        if let Some(parent) = parent {
+            self.children.entry(parent).or_default().insert(id);
+        }
         Ok(())
     }
     pub fn cancel(
@@ -150,13 +163,9 @@ impl CancellationTree {
         let mut work = vec![id];
         let mut at = 0;
         while let Some(parent) = work.get(at).copied() {
-            let children: Vec<_> = self
-                .parents
-                .iter()
-                .filter(|(_, p)| **p == Some(parent))
-                .map(|(r, _)| *r)
-                .collect();
-            work.extend(children);
+            if let Some(children) = self.children.get(&parent) {
+                work.extend(children.iter().copied());
+            }
             at += 1;
         }
         for r in &work {
@@ -175,6 +184,18 @@ impl CancellationTree {
     }
     pub fn cancellation_mut(&mut self, id: RequestId) -> Option<&mut Cancellation> {
         self.cancellations.get_mut(&id)
+    }
+
+    pub fn add_cleanup(&mut self, id: RequestId, step: CleanupStep) -> Result<()> {
+        let cancellation = self.cancellations.get_mut(&id).ok_or(Outcome::NotFound)?;
+        if matches!(
+            cancellation.state(),
+            CancellationState::CleanedUp | CancellationState::ForceClosed
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        cancellation.cleanup.push(step);
+        Ok(())
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,13 +451,4 @@ impl TaintLineage {
         result.burn = BurnClass::new(triggers);
         Ok(result)
     }
-}
-/// Wake grants and role/consent decisions are inputs from their owning domains.
-pub fn dispatch_level(
-    requested: WakeLevel,
-    granted: WakeLevel,
-    consent: WakeLevel,
-    role: WakeLevel,
-) -> WakeLevel {
-    requested.min(granted).min(consent).min(role)
 }

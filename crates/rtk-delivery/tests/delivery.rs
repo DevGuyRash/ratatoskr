@@ -12,10 +12,11 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
         Generation(1),
         d(1),
         SequencerConfig {
-            queue_limit: 10,
+            queue_limit: 3,
             retry_after: DurationMs::from_secs(1),
         },
     );
+    seq.set_quorum(QuorumStatus::Established);
     let send = SendRequest {
         sender_device: d(1),
         space: s(1),
@@ -26,14 +27,14 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
         header_digest: m(1).header_digest,
     };
     assert!(
-        matches!(seq.accept(t(1),send.clone()).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(1))
+        matches!(seq.accept_and_commit(t(1),send.clone()).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(1))
     );
     assert!(matches!(
-        seq.accept(t(2), send.clone()).unwrap(),
+        seq.accept_and_commit(t(2), send.clone()).unwrap(),
         SequencerDecision::Deduplicated(_)
     ));
     assert_eq!(
-        seq.accept(
+        seq.accept_and_commit(
             t(2),
             SendRequest {
                 header_digest: m(99).header_digest,
@@ -45,14 +46,13 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
         Outcome::HeaderMismatch
     );
     assert!(
-        matches!(seq.accept(t(2),SendRequest{sender_device:d(2),..send.clone()}).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(2))
+        matches!(seq.accept_and_commit(t(2),SendRequest{sender_device:d(2),..send.clone()}).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(2))
     );
     assert!(
-        matches!(seq.accept(t(2),SendRequest{request:r(2),..send.clone()}).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(3))
+        matches!(seq.accept_and_commit(t(2),SendRequest{request:r(2),..send.clone()}).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(3))
     );
-    seq.set_queue_depth(10);
     assert!(matches!(
-        seq.accept(
+        seq.accept_and_commit(
             t(2),
             SendRequest {
                 idempotency_key: IdempotencyKey([2; 16]),
@@ -64,16 +64,9 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
     ));
     seq.advance_generation(Generation(2), d(2)).unwrap();
     assert_eq!(
-        seq.accept(t(3), send).unwrap_err().outcome(),
+        seq.accept_and_commit(t(3), send).unwrap_err().outcome(),
         Outcome::Fenced
     );
-    let mut q = RecipientQueue::new(2);
-    assert_eq!(q.enqueue(), QueueDecision::Queued);
-    q.enqueue();
-    assert_eq!(q.enqueue(), QueueDecision::CatchUp);
-    assert_eq!(q.depth(), 0);
-    q.caught_up();
-    assert!(!q.catch_up());
 }
 #[test]
 fn request_deadline_ancestry_and_per_request_outcomes() {
@@ -201,6 +194,7 @@ fn recorded_request_outcome_survives_close_and_deadline() {
 #[test]
 fn claims_anycast_declines_leases_and_progress_are_fenced() {
     let mut c = ClaimCoordinator::anycast(r(1), BTreeSet::from([d(1), d(2), d(3)])).unwrap();
+    c.set_quorum(QuorumStatus::Established);
     let first = c.acquire(d(1), t(0), DurationMs::from_secs(1)).unwrap();
     assert!(c.acquire(d(2), t(1), DurationMs::from_secs(1)).is_err());
     let second = c.acquire(d(2), t(1000), DurationMs::from_secs(1)).unwrap();
@@ -220,7 +214,7 @@ fn claims_anycast_declines_leases_and_progress_are_fenced() {
     )
     .unwrap();
     assert!(progress(&mut c, d(1), first.claim_generation, t(1001), None).is_err());
-    c.set_quorum(false);
+    c.set_quorum(QuorumStatus::Lost);
     assert!(
         c.renew(
             d(2),
@@ -231,6 +225,7 @@ fn claims_anycast_declines_leases_and_progress_are_fenced() {
         .is_err()
     );
     let mut c = ClaimCoordinator::anycast(r(1), BTreeSet::from([d(1), d(2)])).unwrap();
+    c.set_quorum(QuorumStatus::Established);
     for holder in [d(1), d(2)] {
         let claim = c.acquire(holder, t(1), DurationMs::from_secs(1)).unwrap();
         c.decline(holder, claim.claim_generation, t(1)).unwrap();
@@ -244,7 +239,7 @@ fn claims_anycast_declines_leases_and_progress_are_fenced() {
     );
 }
 #[test]
-fn retry_poison_dlq_safe_redrive_and_determinism() {
+fn retry_policy_is_deterministic_and_stops_at_poison_or_horizon() {
     let policy = RetryPolicy::webhook(100, 3).unwrap();
     let mut x = SeededRng::from_u64(1);
     let mut y = SeededRng::from_u64(1);
@@ -254,36 +249,26 @@ fn retry_poison_dlq_safe_redrive_and_determinism() {
             retry_after(policy, failures, t(1), t(1), &mut y).unwrap()
         );
     }
-    let mut item = DeliveryQueueItem::new(r(1), m(1), EffectClass::E3, t(1), t(100000)).unwrap();
-    for _ in 0..2 {
-        assert!(matches!(
-            item.failed(t(1), Outcome::Failed, policy, &mut x).unwrap(),
-            RetryDecision::RetryAt(_)
-        ));
-    }
+    assert!(matches!(
+        retry_after(policy, 1, t(1), t(1), &mut x).unwrap(),
+        RetryDecision::RetryAt(_)
+    ));
+    assert!(matches!(
+        retry_after(policy, 2, t(1), t(1), &mut x).unwrap(),
+        RetryDecision::RetryAt(_)
+    ));
     assert_eq!(
-        item.failed(t(1), Outcome::Failed, policy, &mut x).unwrap(),
+        retry_after(policy, 3, t(1), t(1), &mut x).unwrap(),
         RetryDecision::Quarantine
     );
-    assert!(item.dead_letter().unwrap().quarantined);
-    let mut c = RedriveChecks {
-        authority: Ok(()),
-        budget: Ok(()),
-        burn: Ok(()),
-        consent: Ok(()),
-        effect_class: EffectClass::E3,
-        manual: false,
-        reconciled_not_done: false,
+    let short = RetryPolicy {
+        horizon: DurationMs::from_millis(1),
+        ..policy
     };
-    assert!(item.redrive(t(2), &c).is_err());
-    c.manual = true;
-    c.burn = Err(Outcome::BurnedBeforeDelivery);
     assert_eq!(
-        item.redrive(t(2), &c).unwrap_err().outcome(),
-        Outcome::BurnedBeforeDelivery
+        retry_after(short, 1, t(2), t(1), &mut x).unwrap(),
+        RetryDecision::DeadLetter
     );
-    c.burn = Ok(());
-    item.redrive(t(2), &c).unwrap();
 }
 #[test]
 fn registers_cas_burn_fallback_latest_only_and_spend_limits() {
@@ -314,22 +299,26 @@ fn registers_cas_burn_fallback_latest_only_and_spend_limits() {
     assert_eq!(after.current().unwrap().seq, Seq(2));
 
     let mut spend = SpendRegister::new(10);
-    spend.reserve(Seq(1), Seq(0), 7, true).unwrap();
+    spend
+        .reserve(Seq(1), Seq(0), 7, CustodianRole::Recipient)
+        .unwrap();
     assert_eq!(
         spend
-            .reserve(Seq(2), Seq(0), 7, true)
+            .reserve(Seq(2), Seq(0), 7, CustodianRole::Recipient)
             .unwrap_err()
             .outcome(),
         Outcome::CasConflict
     );
     assert_eq!(
         spend
-            .reserve(Seq(2), Seq(1), 4, true)
+            .reserve(Seq(2), Seq(1), 4, CustodianRole::Recipient)
             .unwrap_err()
             .outcome(),
         Outcome::SecretBudgetExhausted
     );
-    spend.reserve(Seq(2), Seq(1), 3, true).unwrap();
+    spend
+        .reserve(Seq(2), Seq(1), 3, CustodianRole::Recipient)
+        .unwrap();
     assert_eq!(spend.total(), 10);
     spend.reconcile_anchor(Seq(1));
     assert_eq!(spend.total(), 10);
@@ -449,14 +438,16 @@ fn locked_storage_projections_restore_dedup_scheduling_and_claim_generations() {
         }],
     )
     .unwrap();
+    seq.set_quorum(QuorumStatus::Established);
     assert_eq!(seq.next_seq(), Seq(10));
     assert_eq!(seq.scheduled().count(), 1);
     assert!(
-        matches!(seq.accept(t(2),SendRequest{sender_device:key.sender_device,space:key.space,request:key.request,idempotency_key:key.idempotency_key,generation:Generation(3),holder:d(3),header_digest:accepted.header_digest}).unwrap(),SequencerDecision::Deduplicated(a) if a.seq==Seq(9))
+        matches!(seq.accept_and_commit(t(2),SendRequest{sender_device:key.sender_device,space:key.space,request:key.request,idempotency_key:key.idempotency_key,generation:Generation(3),holder:d(3),header_digest:accepted.header_digest}).unwrap(),SequencerDecision::Deduplicated(a) if a.seq==Seq(9))
     );
     let mut claims =
         ClaimCoordinator::from_stored(r(1), Generation(12), None, BTreeSet::new(), BTreeSet::new())
             .unwrap();
+    claims.set_quorum(QuorumStatus::Established);
     let lease = claims
         .acquire(d(1), t(3), DurationMs::from_secs(1))
         .unwrap();
