@@ -385,7 +385,6 @@ fn host_readable_disclosure_from_non_host_confidential_space_uses_policy_denial(
     let now = Timestamp::from_millis(1_000);
     let mut input = base_input();
     input.admission = AdmissionPolicy::Open;
-    input.host_readable_exports_enabled = true;
     let mut history = LabelHistory::new();
     history
         .advance(
