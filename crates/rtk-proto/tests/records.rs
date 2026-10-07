@@ -99,6 +99,108 @@ fn attempt_records_carry_only_broker_visible_metadata() {
     assert_eq!(fields, expected);
 }
 
+/// An evidence event that must be refused where it is decoded and where it would be encoded.
+fn assert_refused_as_a_journal_body(event: EvidenceEvent, what: &str) {
+    assert!(event.to_body().is_err(), "{what}: encoded");
+    let bytes = rtk_codec::to_vec(&event).unwrap();
+    assert_eq!(
+        EvidenceEvent::from_body(&bytes).unwrap_err().outcome(),
+        Outcome::Malformed,
+        "{what}: decoded"
+    );
+}
+
+#[test]
+fn an_outcome_record_cannot_state_an_impossible_combination() {
+    use DisclosureState::*;
+    use OutcomeStatus::*;
+    let keys = keys();
+    let outcome = |status, details: bool, state| OutcomeRecord {
+        status,
+        details_seq: details.then_some(rtk_types::Seq(43)),
+        disclosure_state: state,
+        ..outcome_record()
+    };
+    let cases = [
+        // (status, has details, disclosure state, valid)
+        (Done, true, None, true),
+        (Done, true, Some(Acknowledged), true),
+        (Done, true, Some(EndpointClaimed), true),
+        (FailedDefinite, true, None, true),
+        (FailedDefinite, true, Some(Rejected), true),
+        (Unknown, false, None, true),
+        (Unknown, true, Some(Possible), true),
+        (Unknown, false, Some(Possible), true),
+        // A completed attempt names its sealed details.
+        (Done, false, None, false),
+        (FailedDefinite, false, Some(Rejected), false),
+        // The disclosure state is the one the status moves a ledger entry to.
+        (Done, true, Some(Rejected), false),
+        (Done, true, Some(Possible), false),
+        (Done, true, Some(Authorized), false),
+        (FailedDefinite, true, Some(Acknowledged), false),
+        (Unknown, false, Some(Acknowledged), false),
+        (Unknown, false, Some(Rejected), false),
+        // Authorized is the intent's state and not-occurred a reconciler's.
+        (Unknown, false, Some(Authorized), false),
+        (Unknown, false, Some(NotOccurred), false),
+        (Done, true, Some(NotOccurred), false),
+    ];
+    for (status, details, state, valid) in cases {
+        let record = outcome(status, details, state);
+        let what = format!("{status:?} details={details} state={state:?}");
+        assert_eq!(record.validate().is_ok(), valid, "{what}");
+        let event = EvidenceEvent::Outcome(Signed::sign(record, &keys.device).unwrap());
+        if valid {
+            assert_eq!(
+                EvidenceEvent::from_body(&event.to_body().unwrap()).unwrap(),
+                event,
+                "{what}"
+            );
+        } else {
+            assert_refused_as_a_journal_body(event, &what);
+        }
+    }
+}
+
+#[test]
+fn only_a_confirmed_not_done_reconciliation_names_a_next_attempt_epoch() {
+    use Resolution::*;
+    let keys = keys();
+    let cases = [
+        // (resolution, next epoch, valid)
+        (ConfirmedNotDone, Some(1), true),
+        (ConfirmedNotDone, Some(7), true),
+        (ConfirmedNotDone, None, false),
+        // The first attempt's epoch is 0; a re-run uses a higher one.
+        (ConfirmedNotDone, Some(0), false),
+        (ConfirmedDone, None, true),
+        (Abandoned, None, true),
+        (ConfirmedDone, Some(1), false),
+        (Abandoned, Some(1), false),
+        (Abandoned, Some(0), false),
+    ];
+    for (resolution, epoch, valid) in cases {
+        let record = ReconciliationRecord {
+            resolution,
+            next_attempt_epoch: epoch,
+            ..reconciliation_record()
+        };
+        let what = format!("{resolution:?} epoch={epoch:?}");
+        assert_eq!(record.validate().is_ok(), valid, "{what}");
+        let event = EvidenceEvent::Reconciliation(Signed::sign(record, &keys.device).unwrap());
+        if valid {
+            assert_eq!(
+                EvidenceEvent::from_body(&event.to_body().unwrap()).unwrap(),
+                event,
+                "{what}"
+            );
+        } else {
+            assert_refused_as_a_journal_body(event, &what);
+        }
+    }
+}
+
 #[test]
 fn journal_dedup_keys_recognize_retries() {
     let keys = keys();

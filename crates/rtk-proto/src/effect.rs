@@ -95,8 +95,10 @@ pub enum DisclosureState {
 }
 
 /// The outcome record (§10.3): the coarse status of an attempt and the sequence reference of the
-/// sealed control message holding its details. Signed by the executing device.
+/// sealed control message holding its details. Signed by the executing device. Decoding refuses
+/// a record that fails [`OutcomeRecord::validate`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawOutcomeRecord")]
 pub struct OutcomeRecord {
     /// The attempt this is the outcome of.
     pub attempt_id: AttemptId,
@@ -112,10 +114,81 @@ pub struct OutcomeRecord {
     pub time: Timestamp,
     /// The coarse status.
     pub status: OutcomeStatus,
-    /// The sealed outcome-details message, once sequenced.
+    /// The sealed outcome-details message. Present for every completed attempt (`done`,
+    /// `failed-definite`); an `unknown` outcome may have none to refer to.
     pub details_seq: Option<Seq>,
     /// For a disclosure, the state its ledger entry moves to.
     pub disclosure_state: Option<DisclosureState>,
+}
+
+impl OutcomeRecord {
+    /// Check the record's own invariants (§10.3, §7.10): a completed attempt references its
+    /// sealed details (the broker sees that it finished, never what it returned), and a
+    /// disclosure state is the one its status moves a ledger entry to: `acknowledged` or
+    /// `endpoint-claimed` for `done`, `rejected` for `failed-definite`, `possible` for `unknown`.
+    /// `authorized` is the intent's state and `not-occurred` a reconciler's, so neither is an
+    /// outcome's. Whether the attempt is a disclosure at all is for whoever holds its
+    /// [`AttemptRecord`].
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.status != OutcomeStatus::Unknown && self.details_seq.is_none() {
+            return Err(ProtoError::Invalid(
+                "outcome: completed attempt without its sealed details",
+            ));
+        }
+        let fits = matches!(
+            (self.status, self.disclosure_state),
+            (_, None)
+                | (
+                    OutcomeStatus::Done,
+                    Some(DisclosureState::Acknowledged | DisclosureState::EndpointClaimed)
+                )
+                | (
+                    OutcomeStatus::FailedDefinite,
+                    Some(DisclosureState::Rejected)
+                )
+                | (OutcomeStatus::Unknown, Some(DisclosureState::Possible))
+        );
+        if !fits {
+            return Err(ProtoError::Invalid(
+                "outcome: disclosure state its status cannot produce",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The decoded form before [`OutcomeRecord::validate`] runs.
+#[derive(Deserialize)]
+struct RawOutcomeRecord {
+    attempt_id: AttemptId,
+    effect_id: EffectId,
+    request_id: RequestId,
+    claim_generation: Generation,
+    executor: DeviceId,
+    time: Timestamp,
+    status: OutcomeStatus,
+    details_seq: Option<Seq>,
+    disclosure_state: Option<DisclosureState>,
+}
+
+impl TryFrom<RawOutcomeRecord> for OutcomeRecord {
+    type Error = ProtoError;
+
+    fn try_from(raw: RawOutcomeRecord) -> Result<Self, Self::Error> {
+        let record = OutcomeRecord {
+            attempt_id: raw.attempt_id,
+            effect_id: raw.effect_id,
+            request_id: raw.request_id,
+            claim_generation: raw.claim_generation,
+            executor: raw.executor,
+            time: raw.time,
+            status: raw.status,
+            details_seq: raw.details_seq,
+            disclosure_state: raw.disclosure_state,
+        };
+        record.validate()?;
+        Ok(record)
+    }
 }
 
 impl Statement for OutcomeRecord {
@@ -136,8 +209,10 @@ pub enum Resolution {
     Abandoned,
 }
 
-/// A reconciler's record, signed by the reconciler's device.
+/// A reconciler's record, signed by the reconciler's device. Decoding refuses a record that fails
+/// [`ReconciliationRecord::validate`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawReconciliationRecord")]
 pub struct ReconciliationRecord {
     /// The attempt resolved.
     pub attempt_id: AttemptId,
@@ -151,8 +226,59 @@ pub struct ReconciliationRecord {
     pub reconciler: DeviceId,
     /// When it was resolved.
     pub time: Timestamp,
-    /// The `attempt_epoch` a deliberate re-run uses, for `confirmed-not-done`.
+    /// The `attempt_epoch` a deliberate re-run uses: present for `confirmed-not-done` and for no
+    /// other resolution.
     pub next_attempt_epoch: Option<u64>,
+}
+
+impl ReconciliationRecord {
+    /// Check the record's own invariants (§10.2, §10.3 rule 37): the epoch increases only when a
+    /// reconciler records `confirmed-not-done`, so that resolution names a next epoch above 0 (the
+    /// first attempt's) and `confirmed-done` and `abandoned` name none. That it is exactly one
+    /// more than the effect's previous epoch needs the effect's earlier records, so whoever folds
+    /// them checks it.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match (self.resolution, self.next_attempt_epoch) {
+            (Resolution::ConfirmedNotDone, Some(epoch)) if epoch >= 1 => Ok(()),
+            (Resolution::ConfirmedNotDone, _) => Err(ProtoError::Invalid(
+                "reconciliation: confirmed-not-done without a next attempt epoch above 0",
+            )),
+            (_, None) => Ok(()),
+            (_, Some(_)) => Err(ProtoError::Invalid(
+                "reconciliation: a next attempt epoch outside confirmed-not-done",
+            )),
+        }
+    }
+}
+
+/// The decoded form before [`ReconciliationRecord::validate`] runs.
+#[derive(Deserialize)]
+struct RawReconciliationRecord {
+    attempt_id: AttemptId,
+    effect_id: EffectId,
+    request_id: RequestId,
+    resolution: Resolution,
+    reconciler: DeviceId,
+    time: Timestamp,
+    next_attempt_epoch: Option<u64>,
+}
+
+impl TryFrom<RawReconciliationRecord> for ReconciliationRecord {
+    type Error = ProtoError;
+
+    fn try_from(raw: RawReconciliationRecord) -> Result<Self, Self::Error> {
+        let record = ReconciliationRecord {
+            attempt_id: raw.attempt_id,
+            effect_id: raw.effect_id,
+            request_id: raw.request_id,
+            resolution: raw.resolution,
+            reconciler: raw.reconciler,
+            time: raw.time,
+            next_attempt_epoch: raw.next_attempt_epoch,
+        };
+        record.validate()?;
+        Ok(record)
+    }
 }
 
 impl Statement for ReconciliationRecord {
@@ -366,12 +492,20 @@ impl EvidenceEvent {
         )?))
     }
 
-    /// The journal entry body: the event's RCE encoding.
+    /// The journal entry body: the event's RCE encoding. Refused when an outcome or a
+    /// reconciliation breaks its invariants, so no body is produced that [`Self::from_body`]
+    /// would refuse.
     pub fn to_body(&self) -> Result<Vec<u8>, ProtoError> {
+        match self {
+            EvidenceEvent::Outcome(outcome) => outcome.statement.validate()?,
+            EvidenceEvent::Reconciliation(record) => record.statement.validate()?,
+            EvidenceEvent::Attempt(_) | EvidenceEvent::ApprovalConsumption(_) => {}
+        }
         Ok(rtk_codec::to_vec(self)?)
     }
 
-    /// Decode a journal entry body.
+    /// Decode a journal entry body; an outcome or a reconciliation that fails its invariants is
+    /// refused.
     pub fn from_body(body: &[u8]) -> Result<Self, ProtoError> {
         Ok(rtk_codec::from_slice(body)?)
     }
