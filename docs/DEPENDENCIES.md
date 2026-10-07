@@ -12,7 +12,7 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 
 ## serde_json
 
-- **Used by:** `rtk-env` (JSON-lines trace files); dev-dependency of `rtk-types`.
+- **Used by:** `rtk-env` (JSON-lines trace files); dev-dependency of `rtk-types`, `rtk-wake`.
 - **Why:** trace files and the local API speak JSON; a maintained, fuzzed parser is required (P16).
 - **Considered:** writing a JSON parser (a parser of untrusted input is exactly what P16 says to adopt).
 - **Attack surface:** parses trace files that the runtime itself wrote; records are digest-checked after parsing. Small amount of `unsafe` for UTF-8 fast paths. serde-rs organization, very active.
@@ -44,7 +44,7 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 
 ## proptest (dev)
 
-- **Used by:** tests of `rtk-types`, `rtk-env`.
+- **Used by:** tests of `rtk-types`, `rtk-env`, `rtk-wake`.
 - **Why:** property tests for every parser of untrusted input (§3.1 rule 8).
 - **Considered:** `quickcheck` (weaker shrinking and strategy combinators); fuzzing alone (kept for the wire codec, not a replacement for in-suite properties).
 - **Attack surface:** test-only; never in a shipped artifact.

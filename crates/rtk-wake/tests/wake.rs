@@ -74,6 +74,7 @@ fn dispatch_input<'a>(request: &'a WakeRequest, rights: &'a WakeRights) -> Dispa
         },
         now: time(1),
         interrupt_deadline: time(100),
+        expires_at: time(60_000),
     }
 }
 
@@ -111,7 +112,7 @@ fn none_and_non_target_messages_deliver_flags_and_deduplicate() {
         WakeRequest::none(),
         WakeRequest::new(WakeLevel::Urgent, [principal(3)]).unwrap(),
     ] {
-        let mut endpoint = EndpointWakeState::new(budget(1));
+        let mut endpoint = EndpointWakeState::new(budget(1), 1024);
         let input = dispatch_input(&request, &rights);
         let flags = input.flags;
         assert_eq!(
@@ -133,7 +134,7 @@ fn none_and_non_target_messages_deliver_flags_and_deduplicate() {
 fn validation_precedes_dedup_and_burn_discards_flags_while_hold_keeps_them() {
     let request = WakeRequest::none();
     let rights = WakeRights::none();
-    let mut endpoint = EndpointWakeState::new(budget(1));
+    let mut endpoint = EndpointWakeState::new(budget(1), 1024);
     let mut input = dispatch_input(&request, &rights);
     input.validation.header_honest = false;
     assert_eq!(
@@ -202,7 +203,7 @@ fn broker_no_right_and_recipient_policy_receipts_reach_inbox_without_a_run() {
         input.quiet_hours_ceiling = quiet;
         let grant = grant_wake(input).unwrap();
         assert_eq!(grant.receipt_reason().as_deref(), Some(expected));
-        let mut endpoint = EndpointWakeState::new(budget(1));
+        let mut endpoint = EndpointWakeState::new(budget(1), 1024);
         let mut input = dispatch_input(&request, &role);
         input.broker_grant = Some(grant.granted);
         let flags = input.flags;
@@ -219,7 +220,7 @@ fn consent_and_hostile_grants_cannot_raise_rights_or_start_unverified_dispatch()
     for role_level in [WakeLevel::None, WakeLevel::Normal, WakeLevel::Urgent] {
         let role = rights(role_level);
         for granted in [None, Some(WakeLevel::Interrupt)] {
-            let mut endpoint = EndpointWakeState::new(budget(1));
+            let mut endpoint = EndpointWakeState::new(budget(1), 1024);
             let mut input = dispatch_input(&request, &role);
             input.broker_grant = granted;
             let flags = input.flags;
@@ -245,7 +246,7 @@ fn interrupt_has_separate_authority_and_carries_its_deadline() {
     let mut role = rights(WakeLevel::Normal);
     role.interrupt = true;
     for consent in [WakeLevel::Normal, WakeLevel::Interrupt] {
-        let mut endpoint = EndpointWakeState::new(budget(1));
+        let mut endpoint = EndpointWakeState::new(budget(1), 1024);
         let mut input = dispatch_input(&request, &role);
         input.consent_ceiling = consent;
         let flags = input.flags;
@@ -429,7 +430,7 @@ fn loop_quarantine_is_enforced_by_broker_and_endpoint_without_holding_other_memb
                 WakeLevel::Urgent
             }
         );
-        let mut endpoint = EndpointWakeState::new(budget(1));
+        let mut endpoint = EndpointWakeState::new(budget(1), 1024);
         let mut input = dispatch_input(&request, &role);
         input.cycles = &cycles;
         input.sender = principal(sender);
@@ -441,4 +442,172 @@ fn loop_quarantine_is_enforced_by_broker_and_endpoint_without_holding_other_memb
             !quarantined
         );
     }
+}
+
+#[test]
+fn a_burn_after_delivery_deletes_flags_even_when_the_message_was_seen() {
+    let request = WakeRequest::none();
+    let role = WakeRights::none();
+    let mut endpoint = EndpointWakeState::new(budget(1), 1024);
+    assert!(matches!(
+        dispatch_wake(&mut endpoint, dispatch_input(&request, &role)),
+        Ok(DispatchDecision::InboxOnly { .. })
+    ));
+    let mut input = dispatch_input(&request, &role);
+    input.gate = DispatchGate::Burned;
+    assert_eq!(
+        dispatch_wake(&mut endpoint, input),
+        Ok(DispatchDecision::Discarded {
+            outcome: Outcome::BurnedBeforeDelivery,
+            flags: NotificationFlags::default()
+        })
+    );
+}
+
+#[test]
+fn held_messages_can_be_dispatched_after_the_gate_opens() {
+    let request = WakeRequest::new(WakeLevel::Normal, [principal(2)]).unwrap();
+    let role = rights(WakeLevel::Normal);
+    let mut endpoint = EndpointWakeState::new(budget(1), 1024);
+    let mut input = dispatch_input(&request, &role);
+    input.gate = DispatchGate::Held;
+    assert!(matches!(
+        dispatch_wake(&mut endpoint, input),
+        Ok(DispatchDecision::Held { .. })
+    ));
+    assert!(matches!(
+        dispatch_wake(&mut endpoint, dispatch_input(&request, &role)),
+        Ok(DispatchDecision::Wake { .. })
+    ));
+}
+
+#[test]
+fn dedup_capacity_recovers_only_after_verified_expiry_and_replays_stay_expired() {
+    let request = WakeRequest::new(WakeLevel::Normal, [principal(2)]).unwrap();
+    let role = rights(WakeLevel::Normal);
+    let mut endpoint = EndpointWakeState::new(budget(1), 1);
+    let mut first = dispatch_input(&request, &role);
+    first.expires_at = time(10);
+    assert!(matches!(
+        dispatch_wake(&mut endpoint, first),
+        Ok(DispatchDecision::Wake { .. })
+    ));
+    let mut second = dispatch_input(&request, &role);
+    second.message_id = digest(2);
+    assert_eq!(
+        dispatch_wake(&mut endpoint, second),
+        Err(WakeError::Overloaded)
+    );
+    let mut replay = dispatch_input(&request, &role);
+    replay.expires_at = time(10);
+    assert_eq!(
+        dispatch_wake(&mut endpoint, replay),
+        Ok(DispatchDecision::Duplicate)
+    );
+    let mut second = dispatch_input(&request, &role);
+    second.message_id = digest(2);
+    second.now = time(10);
+    assert!(matches!(
+        dispatch_wake(&mut endpoint, second),
+        Ok(DispatchDecision::Wake { .. })
+    ));
+    let mut expired = dispatch_input(&request, &role);
+    expired.now = time(11);
+    expired.expires_at = time(10);
+    assert_eq!(
+        dispatch_wake(&mut endpoint, expired),
+        Ok(DispatchDecision::Discarded {
+            outcome: Outcome::ExpiredUndelivered,
+            flags: NotificationFlags::default()
+        })
+    );
+}
+
+#[test]
+fn hierarchical_budget_failure_does_not_spend_other_buckets() {
+    let group = rtk_types::SpaceId::from_bytes([1; 16]);
+    let role = RoleId::new("reviewers").unwrap();
+    let mut ledger = WakeBudgetLedger::new(budget(2), budget(2));
+    ledger.set_group(group, budget(1));
+    ledger.set_role(role.clone(), budget(0));
+    assert!(!ledger.try_consume(
+        time(1),
+        principal(1),
+        principal(2),
+        Some(group),
+        Some(&role)
+    ));
+    ledger.set_role(role.clone(), budget(1));
+    assert!(ledger.try_consume(
+        time(1),
+        principal(1),
+        principal(2),
+        Some(group),
+        Some(&role)
+    ));
+    assert!(!ledger.try_consume(
+        time(1),
+        principal(1),
+        principal(2),
+        Some(group),
+        Some(&role)
+    ));
+    assert!(ledger.try_consume(time(1), principal(1), principal(2), None, None));
+    assert!(!ledger.try_consume(time(1), principal(1), principal(2), None, None));
+}
+
+#[test]
+fn w4_routes_five_hundred_distinct_agents_through_grants_dispatch_and_activation_limits() {
+    let role = rights(WakeLevel::Normal);
+    let mut budgets = WakeBudgetLedger::new(budget(400), budget(1));
+    let mut coalescer = WakeCoalescer::new(DurationMs::from_secs(1));
+    let mut activations = ActivationLimiter::new(8);
+    let mut granted = 0;
+    let mut coalesced = 0;
+    let mut rate_limited = 0;
+    let mut started = 0;
+    let mut overloaded = 0;
+    for target in (2..502).map(principal) {
+        let request = WakeRequest::new(WakeLevel::Normal, [target]).unwrap();
+        let mut endpoint = EndpointWakeState::new(budget(1), 2);
+        for message in 1..=2 {
+            let mut input = grant_input(&request, &role, &mut budgets, &mut coalescer);
+            input.recipient = target;
+            let grant = grant_wake(input).unwrap();
+            if grant.coalesced {
+                coalesced += 1;
+            } else if grant.granted == WakeLevel::Normal {
+                granted += 1;
+            } else {
+                rate_limited += 1;
+                assert_eq!(
+                    grant.receipt_reason().as_deref(),
+                    Some("delivered, wake-downgraded: rate-limit")
+                );
+            }
+            let mut input = dispatch_input(&request, &role);
+            input.target = target;
+            input.message_id = digest(message);
+            input.broker_grant = Some(grant.granted);
+            match dispatch_wake(&mut endpoint, input).unwrap() {
+                DispatchDecision::Wake { .. } => match activations.try_start() {
+                    Ok(()) => started += 1,
+                    Err(error) => {
+                        assert_eq!(error.outcome(), Outcome::Overloaded);
+                        overloaded += 1;
+                    }
+                },
+                DispatchDecision::InboxOnly { flags } => {
+                    assert!(flags.mentioned && flags.replied_to)
+                }
+                unexpected => panic!("unexpected storm dispatch: {unexpected:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        (granted, coalesced, rate_limited, started, overloaded),
+        (400, 400, 200, 8, 392)
+    );
+    activations.finish();
+    assert_eq!(activations.try_start(), Ok(()));
 }

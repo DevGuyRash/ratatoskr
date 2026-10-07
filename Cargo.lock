@@ -388,8 +388,10 @@ dependencies = [
 name = "rtk-wake"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "rtk-types",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

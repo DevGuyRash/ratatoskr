@@ -17,8 +17,8 @@
 #![forbid(unsafe_code)]
 
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, HeaderDigest, Outcome, PrincipalId, Seq, Timestamp,
-    WakeLevel, WakeReason,
+    DurationMs, Generation, HasOutcome, HeaderDigest, Outcome, PrincipalId, Seq, SpaceId,
+    Timestamp, WakeLevel, WakeReason,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
@@ -117,11 +117,43 @@ impl<'de> Deserialize<'de> for WakeRequest {
         #[derive(Deserialize)]
         struct RawWakeRequest {
             wake_requested: WakeLevel,
+            #[serde(deserialize_with = "deserialize_wake_targets")]
             wake_targets: BTreeSet<PrincipalId>,
         }
         let raw = RawWakeRequest::deserialize(deserializer)?;
         Self::new(raw.wake_requested, raw.wake_targets).map_err(serde::de::Error::custom)
     }
+}
+
+/// Operational resource cap for a single signed wake request. Bulk sends use bounded batches.
+pub const MAX_WAKE_TARGETS: usize = 256;
+
+fn deserialize_wake_targets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<PrincipalId>, D::Error> {
+    struct Targets;
+    impl<'de> serde::de::Visitor<'de> for Targets {
+        type Value = BTreeSet<PrincipalId>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a bounded set of unique wake targets")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut targets = BTreeSet::new();
+            while let Some(target) = sequence.next_element()? {
+                if targets.len() >= MAX_WAKE_TARGETS {
+                    return Err(serde::de::Error::custom(WakeError::InputTooLarge));
+                }
+                if !targets.insert(target) {
+                    return Err(serde::de::Error::custom(WakeError::InvalidHeader));
+                }
+            }
+            Ok(targets)
+        }
+    }
+    deserializer.deserialize_seq(Targets)
 }
 
 impl WakeRequest {
@@ -130,18 +162,12 @@ impl WakeRequest {
         wake_requested: WakeLevel,
         targets: impl IntoIterator<Item = PrincipalId>,
     ) -> Result<Self, WakeError> {
-        Self::new_with_max_targets(wake_requested, targets, 256)
-    }
-
-    /// Builds a request with an explicit maximum wake target count.
-    pub fn new_with_max_targets(
-        wake_requested: WakeLevel,
-        targets: impl IntoIterator<Item = PrincipalId>,
-        max_wake_targets: usize,
-    ) -> Result<Self, WakeError> {
-        let wake_targets: BTreeSet<_> = targets.into_iter().collect();
-        if wake_targets.len() > max_wake_targets {
-            return Err(WakeError::InputTooLarge);
+        let mut wake_targets = BTreeSet::new();
+        for (count, target) in targets.into_iter().enumerate() {
+            if count >= MAX_WAKE_TARGETS {
+                return Err(WakeError::InputTooLarge);
+            }
+            wake_targets.insert(target);
         }
         if (wake_requested == WakeLevel::None) != wake_targets.is_empty() {
             return Err(WakeError::InvalidHeader);
@@ -185,7 +211,7 @@ impl WakeRequest {
 }
 
 /// The set of principals a role proof permits a sender to wake.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WakeTargetScope {
     /// The role may wake any principal in the message audience.
     Any,
@@ -209,10 +235,12 @@ impl WakeTargetScope {
 }
 
 /// Effective role-derived wake rights. The caller computes this from roles and passes it to
-/// both the broker and endpoint; this crate never interprets role or capability tokens.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// both the broker and endpoint; this crate never interprets role or capability tokens. Validity
+/// intervals must come from the caller's authenticated, sequenced role history, including every
+/// tightening through the message sequence; an obsolete proof alone cannot establish its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeRights {
-    /// The highest ordinary wake level the role can authorize.
+    /// The highest ordinary wake level; capped at `urgent` when evaluated.
     pub ceiling: WakeLevel,
     /// `interrupt` is a separate right even though it is ordered above `urgent`.
     pub interrupt: bool,
@@ -275,7 +303,8 @@ pub struct WakeGrant {
     pub granted: WakeLevel,
     /// Why a lower grant was selected, if any.
     pub reason: Option<WakeReason>,
-    /// Whether this message joined an existing coalesced wake window.
+    /// Whether this message joined an existing coalesced wake window. Its own grant is `none`,
+    /// so it cannot launch a second run; its inbox entry joins the covering wake's briefing.
     pub coalesced: bool,
     /// The wake already covering a coalesced message, when there is one.
     pub coalesced_level: Option<WakeLevel>,
@@ -311,7 +340,7 @@ impl WakeGrant {
 
 /// A fixed-window counter used for sender, recipient, group, role and ping limits. A zero-length
 /// window is deny-all; it can never be interpreted as an unlimited policy.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeBudget {
     capacity: u32,
     used: u32,
@@ -369,17 +398,29 @@ impl WakeBudget {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// Role bucket identity. Kept separate from space IDs and principal IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RoleId(String);
+impl RoleId {
+    pub fn new(name: &str) -> Result<Self, WakeError> {
+        if name.is_empty() || name.len() > 128 {
+            return Err(WakeError::InputTooLarge);
+        }
+        Ok(Self(name.to_owned()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum BudgetKey {
     Sender(PrincipalId),
     Recipient(PrincipalId),
-    Group(String),
-    Role(String),
+    Group(SpaceId),
+    Role(RoleId),
 }
 
 /// Hierarchical wake budgets. Sender and recipient buckets are mandatory: unseen principals get
 /// the configured defaults rather than an unlimited path. Group and role buckets stay optional.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeBudgetLedger {
     default_sender: WakeBudget,
     default_recipient: WakeBudget,
@@ -416,13 +457,13 @@ impl WakeBudgetLedger {
     }
 
     /// Sets a group-address bucket.
-    pub fn set_group(&mut self, group: impl Into<String>, budget: WakeBudget) {
-        self.buckets.insert(BudgetKey::Group(group.into()), budget);
+    pub fn set_group(&mut self, group: SpaceId, budget: WakeBudget) {
+        self.buckets.insert(BudgetKey::Group(group), budget);
     }
 
     /// Sets a role-address bucket.
-    pub fn set_role(&mut self, role: impl Into<String>, budget: WakeBudget) {
-        self.buckets.insert(BudgetKey::Role(role.into()), budget);
+    pub fn set_role(&mut self, role: RoleId, budget: WakeBudget) {
+        self.buckets.insert(BudgetKey::Role(role), budget);
     }
 
     /// Atomically consumes one token from each configured applicable bucket.
@@ -431,8 +472,8 @@ impl WakeBudgetLedger {
         now: Timestamp,
         sender: PrincipalId,
         recipient: PrincipalId,
-        group: Option<&str>,
-        role: Option<&str>,
+        group: Option<SpaceId>,
+        role: Option<&RoleId>,
     ) -> bool {
         let sender_key = BudgetKey::Sender(sender);
         let recipient_key = BudgetKey::Recipient(recipient);
@@ -444,8 +485,8 @@ impl WakeBudgetLedger {
             .or_insert_with(|| self.default_recipient.clone());
         let mut keys = vec![sender_key, recipient_key];
         for key in [
-            group.map(|key| BudgetKey::Group(key.to_owned())),
-            role.map(|key| BudgetKey::Role(key.to_owned())),
+            group.map(BudgetKey::Group),
+            role.cloned().map(BudgetKey::Role),
         ]
         .into_iter()
         .flatten()
@@ -516,8 +557,8 @@ pub struct WakeGrantInput<'a> {
     pub quiet_hours_ceiling: WakeLevel,
     pub budgets: &'a mut WakeBudgetLedger,
     pub coalescer: &'a mut WakeCoalescer,
-    pub group: Option<&'a str>,
-    pub role: Option<&'a str>,
+    pub group: Option<SpaceId>,
+    pub role: Option<&'a RoleId>,
     pub message_seq: Option<Seq>,
     /// Per-space loop detector containing authenticated wake observations.
     pub cycles: &'a WakeCycleDetector,
@@ -756,10 +797,15 @@ pub struct DispatchInput<'a> {
     pub gate: DispatchGate,
     /// Local flags computed from the sealed body.
     pub flags: NotificationFlags,
-    /// Current decision time; used only for a cooperative interrupt deadline.
+    /// Current decision time, injected by the endpoint driver.
     pub now: Timestamp,
     /// Deadline selected by the adapter for an interrupt.
     pub interrupt_deadline: Timestamp,
+    /// Immutable expiry derived from the verified message lifetime by the retention driver.
+    /// Use the maximum timestamp for messages without a time ceiling. Never use a broker's
+    /// delivery timestamp or a new deadline on replay. Dedup records are safe to prune only
+    /// after this instant, when the message can no longer dispatch.
+    pub expires_at: Timestamp,
 }
 
 /// The action an endpoint may take after validation and the wake minimum.
@@ -791,19 +837,23 @@ pub enum DispatchDecision {
     },
 }
 
-/// Endpoint state for replay deduplication and content-free push-ping rate limiting.
+/// Endpoint state for replay deduplication and content-free push-ping rate limiting. The driver
+/// persists this state with inbox/dispatch updates. Never evict a live ID to make space: doing so
+/// would let a hostile broker replay it into a second model run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointWakeState {
-    seen: BTreeSet<HeaderDigest>,
+    seen: BTreeMap<HeaderDigest, Timestamp>,
+    capacity: usize,
     /// Local limiter for content-free pings. A ping can only lead to a fetch.
     pub pings: PingLimiter,
 }
 
 impl EndpointWakeState {
     /// Creates endpoint state with the supplied ping budget.
-    pub fn new(ping_budget: WakeBudget) -> Self {
+    pub fn new(ping_budget: WakeBudget, capacity: usize) -> Self {
         Self {
-            seen: BTreeSet::new(),
+            seen: BTreeMap::new(),
+            capacity,
             pings: PingLimiter::new(ping_budget),
         }
     }
@@ -825,11 +875,9 @@ pub fn dispatch_wake(
     if !input.validation.header_honest {
         return Err(WakeError::InvalidHeader);
     }
-    if !state.seen.insert(input.message_id) {
-        return Ok(DispatchDecision::Duplicate);
-    }
     match input.gate {
         DispatchGate::Burned => {
+            state.seen.remove(&input.message_id);
             return Ok(DispatchDecision::Discarded {
                 outcome: Outcome::BurnedBeforeDelivery,
                 flags: NotificationFlags::default(),
@@ -841,6 +889,16 @@ pub fn dispatch_wake(
         DispatchGate::Ready => {}
     }
 
+    state.seen.retain(|_, expires_at| input.now < *expires_at);
+    if input.now >= input.expires_at {
+        return Ok(DispatchDecision::Discarded {
+            outcome: Outcome::ExpiredUndelivered,
+            flags: NotificationFlags::default(),
+        });
+    }
+    if state.seen.contains_key(&input.message_id) {
+        return Ok(DispatchDecision::Duplicate);
+    }
     if input.cycles.is_quarantined(input.sender) || input.cycles.is_quarantined(input.target) {
         return Ok(DispatchDecision::Held { flags: input.flags });
     }
@@ -857,6 +915,10 @@ pub fn dispatch_wake(
         input.target,
         input.message_seq,
     );
+    if state.seen.len() >= state.capacity {
+        return Err(WakeError::Overloaded);
+    }
+    state.seen.insert(input.message_id, input.expires_at);
     Ok(match level {
         WakeLevel::None => DispatchDecision::InboxOnly { flags: input.flags },
         WakeLevel::Normal | WakeLevel::Urgent => DispatchDecision::Wake {
@@ -931,7 +993,7 @@ impl ActivationLimiter {
 }
 
 /// Quorum-wake state: k distinct principals over receipts and claims.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuorumWake {
     required: usize,
     participants: BTreeSet<PrincipalId>,
@@ -1161,24 +1223,6 @@ pub fn check_auto_reply_depth(
         Err(WakeError::ReplyDepthLimit)
     } else {
         Ok(())
-    }
-}
-
-/// Prevents a bridge from ingesting its own platform post again.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BridgeEchoGuard {
-    own_posts: BTreeSet<String>,
-}
-
-impl BridgeEchoGuard {
-    /// Records the platform event ID emitted by this bridge.
-    pub fn remember(&mut self, platform_event_id: impl Into<String>) {
-        self.own_posts.insert(platform_event_id.into());
-    }
-
-    /// Returns true when an incoming event is one this bridge emitted.
-    pub fn is_self_echo(&self, platform_event_id: &str) -> bool {
-        self.own_posts.contains(platform_event_id)
     }
 }
 
