@@ -385,6 +385,8 @@ pub struct TransparencyLog<S: LogStore> {
     storage: S,
     tree: MemoryBackedTree<Sha256, Vec<u8>>,
     latest: BTreeMap<[u8; 32], LogLeaf>,
+    map_nodes: BTreeMap<(u16, [u8; 32]), [u8; 32]>,
+    empty_hashes: [[u8; 32]; 257],
     checkpoint: Option<Vec<u8>>,
 }
 
@@ -394,46 +396,6 @@ fn value_hash(entry: &KtEntry, salt: &[u8; 32]) -> Result<[u8; 32], KtError> {
 
 fn map_parent(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     sha256(&[&[1][..], left, right].concat())
-}
-
-// Both present and absent queries traverse all 256 levels. Siblings reveal only hashes.
-fn map_root_and_path(
-    entries: &BTreeMap<[u8; 32], LogLeaf>,
-    key: [u8; 32],
-) -> Result<([u8; 32], Vec<[u8; 32]>), KtError> {
-    let mut level = BTreeMap::new();
-    for (key, record) in entries {
-        level.insert(
-            *key,
-            sha256(&[&[0][..], key, &value_hash(&record.entry, &record.salt)?].concat()),
-        );
-    }
-    let mut empty = sha256(b"ratatoskr.kt.empty");
-    let mut path = Vec::with_capacity(256);
-    let mut target = key;
-    for bit in (0..256).rev() {
-        let mask = 1 << (7 - bit % 8);
-        let mut sibling = target;
-        sibling[bit / 8] ^= mask;
-        path.push(level.get(&sibling).copied().unwrap_or(empty));
-        target[bit / 8] &= !mask;
-        let mut parents = BTreeMap::new();
-        for position in level.keys() {
-            let mut left = *position;
-            left[bit / 8] &= !mask;
-            let mut right = left;
-            right[bit / 8] |= mask;
-            parents.entry(left).or_insert_with(|| {
-                map_parent(
-                    level.get(&left).unwrap_or(&empty),
-                    level.get(&right).unwrap_or(&empty),
-                )
-            });
-        }
-        empty = map_parent(&empty, &empty);
-        level = parents;
-    }
-    Ok((level.get(&[0; 32]).copied().unwrap_or(empty), path))
 }
 
 fn verify_map(key: [u8; 32], value: [u8; 32], path: &[[u8; 32]]) -> Result<[u8; 32], KtError> {
@@ -463,12 +425,19 @@ impl<S: LogStore> TransparencyLog<S> {
     /// Rebuild the log, checking the VRF key and every recorded state-root commitment.
     pub fn open(origin: impl Into<String>, vrf: VrfKey, storage: S) -> Result<Self, KtError> {
         let origin = validate_origin(&origin.into())?;
+        let mut empty_hashes = [[0; 32]; 257];
+        empty_hashes[0] = sha256(b"ratatoskr.kt.empty");
+        for height in 1..=256 {
+            empty_hashes[height] = map_parent(&empty_hashes[height - 1], &empty_hashes[height - 1]);
+        }
         let mut log = Self {
             origin,
             vrf,
             storage,
             tree: MemoryBackedTree::new(),
             latest: BTreeMap::new(),
+            map_nodes: BTreeMap::new(),
+            empty_hashes,
             checkpoint: None,
         };
         log.storage.visit_leaves(&log.origin, &mut |bytes| {
@@ -482,16 +451,75 @@ impl<S: LogStore> TransparencyLog<S> {
                 return Err(KtError::SignatureInvalid);
             }
             let checkpoint = record.checkpoint.clone();
-            log.latest.insert(sha256(&output), record);
-            if map_root_and_path(&log.latest, [0; 32])?.0 != checkpoint.root {
+            let key = sha256(&output);
+            let path = Self::updated_map_path(
+                key,
+                value_hash(&record.entry, &record.salt)?,
+                &Self::map_path(&log.map_nodes, &log.empty_hashes, key),
+            );
+            if path[256] != checkpoint.root {
                 return Err(KtError::SignatureInvalid);
             }
+            Self::cache_map_path(&mut log.map_nodes, key, path);
+            log.latest.insert(key, record);
             let leaf = to_vec(&checkpoint)?;
             log.tree.push(leaf.clone());
             log.checkpoint = Some(leaf);
             Ok(())
         })?;
         Ok(log)
+    }
+
+    // Present and absent queries read the same 256 sibling positions. Only non-empty nodes
+    // are cached; prefixes have all bits below their depth cleared.
+    fn map_path(
+        nodes: &BTreeMap<(u16, [u8; 32]), [u8; 32]>,
+        empty: &[[u8; 32]; 257],
+        mut key: [u8; 32],
+    ) -> Vec<[u8; 32]> {
+        let mut path = Vec::with_capacity(256);
+        for bit in (0..256).rev() {
+            let mask = 1 << (7 - bit % 8);
+            let mut sibling = key;
+            sibling[bit / 8] ^= mask;
+            path.push(
+                nodes
+                    .get(&((bit + 1) as u16, sibling))
+                    .copied()
+                    .unwrap_or(empty[255 - bit]),
+            );
+            key[bit / 8] &= !mask;
+        }
+        path
+    }
+
+    // Prepare only the changed leaf-to-root path, without mutating state before durable commit.
+    fn updated_map_path(key: [u8; 32], value: [u8; 32], siblings: &[[u8; 32]]) -> [[u8; 32]; 257] {
+        let mut path = [[0; 32]; 257];
+        path[0] = sha256(&[&[0][..], &key, &value].concat());
+        for (height, sibling) in siblings.iter().enumerate() {
+            let bit = 255 - height;
+            path[height + 1] = if key[bit / 8] & (1 << (7 - bit % 8)) == 0 {
+                map_parent(&path[height], sibling)
+            } else {
+                map_parent(sibling, &path[height])
+            };
+        }
+        path
+    }
+
+    fn cache_map_path(
+        nodes: &mut BTreeMap<(u16, [u8; 32]), [u8; 32]>,
+        mut key: [u8; 32],
+        path: [[u8; 32]; 257],
+    ) {
+        for (height, hash) in path.into_iter().enumerate() {
+            nodes.insert(((256 - height) as u16, key), hash);
+            if height < 256 {
+                let bit = 255 - height;
+                key[bit / 8] &= !(1 << (7 - bit % 8));
+            }
+        }
     }
 
     pub fn origin(&self) -> &str {
@@ -549,24 +577,16 @@ impl<S: LogStore> TransparencyLog<S> {
                 root: [0; 32],
             },
         };
-        let previous = self.latest.insert(key, record.clone());
-        let append = (|| {
-            record.checkpoint.root = map_root_and_path(&self.latest, key)?.0;
-            let bytes = to_vec(&record)?;
-            self.storage.append_leaf(&self.origin, position, &bytes)?;
-            Ok::<_, KtError>(to_vec(&record.checkpoint)?)
-        })();
-        let leaf = match append {
-            Ok(leaf) => leaf,
-            Err(error) => {
-                if let Some(previous) = previous {
-                    self.latest.insert(key, previous);
-                } else {
-                    self.latest.remove(&key);
-                }
-                return Err(error);
-            }
-        };
+        let path = Self::updated_map_path(
+            key,
+            value_hash(&record.entry, &record.salt)?,
+            &Self::map_path(&self.map_nodes, &self.empty_hashes, key),
+        );
+        record.checkpoint.root = path[256];
+        let bytes = to_vec(&record)?;
+        let leaf = to_vec(&record.checkpoint)?;
+        self.storage.append_leaf(&self.origin, position, &bytes)?;
+        Self::cache_map_path(&mut self.map_nodes, key, path);
         self.latest.insert(key, record);
         self.tree.push(leaf.clone());
         self.checkpoint = Some(leaf.clone());
@@ -609,7 +629,7 @@ impl<S: LogStore> TransparencyLog<S> {
     pub fn lookup(&self, identifier: LookupIdentifier) -> Result<LookupResult, KtError> {
         let vrf_proof = self.vrf.prove(&identifier.alpha()?)?;
         let key = sha256(&vrf_proof.output);
-        let (_, map_proof) = map_root_and_path(&self.latest, key)?;
+        let map_proof = Self::map_path(&self.map_nodes, &self.empty_hashes, key);
         let Some(record) = self.latest.get(&key) else {
             return Ok(LookupResult::NotFound);
         };

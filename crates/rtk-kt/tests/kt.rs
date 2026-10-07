@@ -445,6 +445,71 @@ fn separate_witness_handles_must_read_the_durable_high_water_mark() {
 }
 
 #[test]
+fn failed_durable_appends_leave_the_current_map_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("conflict.db");
+    let principal = PrincipalId::from_bytes([21; 16]);
+    let other = PrincipalId::from_bytes([22; 16]);
+    let public = VrfKey::from_secret(&[13; 32]).public_key();
+    let open = || {
+        TransparencyLog::open(
+            "currency.test/kt",
+            VrfKey::from_secret(&[13; 32]),
+            SqliteStore::open(&path).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut log = open();
+    log.append(
+        LookupIdentifier::Principal(principal),
+        entry(principal),
+        Timestamp::UNIX_EPOCH,
+    )
+    .unwrap();
+    let head = log.head();
+    let LookupResult::Found(before) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
+    else {
+        panic!("entry")
+    };
+    // Another writer wins the next durable position, forcing both a new key and an update to fail.
+    let mut writer = open();
+    writer
+        .append(
+            LookupIdentifier::Principal(other),
+            entry(other),
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    for id in [other, principal] {
+        let mut changed = entry(id);
+        changed.attributes.push(KtAttribute::IdentityAttestation {
+            peer: other,
+            digest: [8; 32],
+        });
+        assert_eq!(
+            log.append(
+                LookupIdentifier::Principal(id),
+                changed,
+                Timestamp::from_millis(2)
+            ),
+            Err(KtError::StorageConflict)
+        );
+        assert_eq!(log.head(), head);
+        let LookupResult::Found(after) =
+            log.lookup(LookupIdentifier::Principal(principal)).unwrap()
+        else {
+            panic!("entry")
+        };
+        assert_eq!(before, after);
+        assert_eq!(verify_lookup(&after, public).unwrap(), &entry(principal));
+        assert_eq!(
+            log.lookup(LookupIdentifier::Principal(other)).unwrap(),
+            LookupResult::NotFound
+        );
+    }
+}
+
+#[test]
 fn checkpoint_size_is_canonical_unsigned_decimal() {
     let head = LogHead {
         origin: "parse.test/kt".into(),
