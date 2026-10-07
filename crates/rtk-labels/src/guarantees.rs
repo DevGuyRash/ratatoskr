@@ -40,14 +40,60 @@ pub struct ExternalKeyAssurance {
     pub external_revocation_verified: bool,
     pub people_statements_advisory: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssuranceProperty {
+    pub name: String,
+    pub assurance: AssuranceLevel,
+    pub holds: bool,
+}
 impl ExternalKeyAssurance {
     pub fn all_currently_hold(&self) -> bool {
-        self.signature_valid
-            && self.algorithm_allowed
-            && self.openpgp_back_signature_valid
-            && self.webauthn_user_presence_or_verification
-            && self.role_binding_live_at_fresh_kt_head
-            && self.external_revocation_verified
+        self.properties().iter().all(|property| property.holds)
+    }
+
+    pub fn properties(&self) -> Vec<AssuranceProperty> {
+        vec![
+            AssuranceProperty {
+                name: "signature valid".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.signature_valid,
+            },
+            AssuranceProperty {
+                name: "algorithm allowed".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.algorithm_allowed,
+            },
+            AssuranceProperty {
+                name: "OpenPGP back-signature valid".into(),
+                assurance: AssuranceLevel::Verified,
+                holds: self.openpgp_back_signature_valid,
+            },
+            AssuranceProperty {
+                name: "WebAuthn user presence or verification".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.webauthn_user_presence_or_verification,
+            },
+            AssuranceProperty {
+                name: "role binding live at a fresh KT head".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.role_binding_live_at_fresh_kt_head,
+            },
+            AssuranceProperty {
+                name: "hardware provenance".into(),
+                assurance: AssuranceLevel::NotProvided,
+                holds: self.hardware_provenance_claimed,
+            },
+            AssuranceProperty {
+                name: "external revocation verified".into(),
+                assurance: AssuranceLevel::Verified,
+                holds: self.external_revocation_verified,
+            },
+            AssuranceProperty {
+                name: "people statements".into(),
+                assurance: AssuranceLevel::Advisory,
+                holds: self.people_statements_advisory,
+            },
+        ]
     }
 }
 
@@ -232,12 +278,47 @@ type CatalogDetails = (
     &'static [&'static str],
 );
 
+const fn catalog_id(key: u8) -> &'static str {
+    match key {
+        0 => "confidentiality",
+        1 => "host-confidentiality",
+        2 => "admission",
+        3 => "direct-space-lock",
+        4 => "authenticity",
+        5 => "completeness",
+        6 => "authority",
+        7 => "consent",
+        8 => "secrets-containment",
+        9 => "secrets-opacity-veiled",
+        10 => "secrets-opacity-mediated-key-bound",
+        11 => "secrets-opacity-mediated-bearer-read-twin-gated",
+        12 => "secrets-opacity-mediated-bearer-write-or-twinless-read",
+        13 => "secrets-opacity-pass-through",
+        14 => "secrets-shared-basis",
+        15 => "secrets-use-policy-and-destination-pinning",
+        16 => "secrets-budgets",
+        17 => "locators",
+        18 => "non-discoverability",
+        19 => "effects",
+        20 => "authority-journal",
+        21 => "receipts",
+        22 => "budgets-cost-14-3",
+        23 => "burn-and-expiry",
+        24 => "exposure",
+        25 => "human-ceremonies",
+        26 => "wake",
+        27 => "metadata",
+        _ => panic!("invalid guarantee catalog key"),
+    }
+}
+
 const fn catalog_entry(
     key: u8,
     id: &'static str,
     assurance: AssuranceLevel,
     statement: &'static str,
 ) -> CatalogEntry {
+    assert!(catalog_id(key) == id);
     let (
         scope,
         issuer,

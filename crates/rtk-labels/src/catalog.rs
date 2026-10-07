@@ -120,6 +120,37 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "Connection IP addresses and session timing, except for unauthenticated reads made through an oblivious relay (§5).",
 ];
 
+pub const HOST_INVISIBLE: &[&str] = &[
+    "Message bodies, operation arguments, attachments, thread titles, reply references, and mentions.",
+    "Locator targets, register names and values, secret values, use policies, and budgets.",
+    "Call media, consent manifests except for the broker-enforced subset, and member egress declarations.",
+    "Egress webhook and notify payloads, sealed outcome details, and every field inside an encrypted envelope.",
+];
+
+pub const HOST_CAPABILITIES: &[&str] = &[
+    "Withhold or delay delivery, refuse service, reorder before sequencing, and equivocate between members.",
+    "Generate network traffic, content-free push pings, and forged ping webhooks.",
+    "Correlate metadata over time, serve malicious code to host-trusting sessions, and read content through a plaintext path it controls.",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SecretApplicability {
+    All,
+    Mediated,
+    Veiled,
+    TwinGated,
+    PassThrough,
+    HostInvisible,
+    HostCapabilities,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecretLimit {
+    pub id: &'static str,
+    pub applicability: SecretApplicability,
+    pub text: &'static str,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExposureKind {
     SealedLink,
@@ -143,6 +174,9 @@ pub enum ExposureKind {
     AudienceAndBurnMetadata,
     BrokerConsent,
     GatewayDelegate,
+    Projection,
+    Archive,
+    Report,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExposureRelation {
@@ -345,6 +379,30 @@ pub const EXPOSURE_PATHS: &[ExposurePathDef] = &[
         relation: ExposureRelation::Path4,
         default: ExposureDefault::Declared,
     },
+    ExposurePathDef {
+        kind: ExposureKind::Projection,
+        feature: "Projection (§7.10)",
+        exposed: "A plaintext projection of selected objects",
+        recipients: "The projection recipient and its services",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::Declared,
+    },
+    ExposurePathDef {
+        kind: ExposureKind::Archive,
+        feature: "Archive (§7.10)",
+        exposed: "A plaintext archive copy of selected objects",
+        recipients: "The archive operator",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::Declared,
+    },
+    ExposurePathDef {
+        kind: ExposureKind::Report,
+        feature: "Report (§7.10)",
+        exposed: "A report containing the selected object or details",
+        recipients: "The named moderator or report recipient",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::NeedsApproval,
+    },
 ];
 
 /// All ledger paths are closed enums; string subtypes are checked before construction.
@@ -365,9 +423,10 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
             ExposureKind::Notify
         }
         DisclosurePath::Notify(_) => return Err(Error::invalid("unregistered notify event")),
-        DisclosurePath::Projection | DisclosurePath::Archive => ExposureKind::GatewayDelegate,
+        DisclosurePath::Projection => ExposureKind::Projection,
+        DisclosurePath::Archive => ExposureKind::Archive,
         DisclosurePath::Snapshot => ExposureKind::SealedLink,
-        DisclosurePath::Report => ExposureKind::TransparentCrossPost,
+        DisclosurePath::Report => ExposureKind::Report,
         DisclosurePath::GatewayRead => ExposureKind::GatewayLink,
         DisclosurePath::CallRecording => ExposureKind::CallForwarding,
         DisclosurePath::Backup => ExposureKind::OpaqueBackup,
@@ -378,19 +437,47 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
         .ok_or_else(|| Error::invalid("exposure path is not registered"))
 }
 
-pub fn registered_disclosure_path(path: &DisclosurePath) -> Result<(), Error> {
-    path_for(path).map(|_| ())
-}
-
-pub const SECRET_LIMITS: &[&str] = &[
-    "L1. A destination receiving a bare bearer credential holds independently exercisable authority until issuer-side expiry or revocation; local budgets never bound the destination. Sender-constrained credentials are required where issuers support them. For a bearer or symmetric credential, the destination holds the value and can disclose it (MRA-5).",
-    "L2. The ledger bounds disclosure; it does not make it zero. At most Q_L bits per lineage through charged channels. The ≤ Q_L bound is a charged-channel guarantee: it covers veiled output, C1, C3, C4, declared predicates, and charged mode. It does not cover MRA-1/2/3 mediated responses, which carry their own per-class guarantees (construction; the p_f bound against a non-colluding, identity-blind destination; T-DNR).",
-    "L3. At-most-once external effect is impossible against a replaying network and hostile sink; the design guarantees at-most-once creation and at-most-once effect with an honest redemption endpoint.",
-    "L4. Review (ORP) is fallible. Twin gating detects a misclassified bearer read at release. Nothing in-band detects a misclassified bearer write, a twinless read, or a destination side effect (T-DNR, T-ORP-CHANNEL). Allowlists, seal-on-creation, and the revocation cascade bound authority.",
-    "L5. Pass-through uses are reveal-equivalent (MRA-4).",
-    "L6. A compromised custodian boundary, or an SC-3 deployment, exposes every value it holds.",
-    "L7. Creation by import exposes the value to the importing path before sealing.",
-    "L8. Any use right is the credential's authority within the allowed operations. An injected agent can exercise that authority for the attacker — through the gate, budgeted, audited, and revocable, but not beyond it.",
+pub const SECRET_LIMITS: &[SecretLimit] = &[
+    SecretLimit {
+        id: "L1",
+        applicability: SecretApplicability::Mediated,
+        text: "A destination receiving a bare bearer credential holds independently exercisable authority until issuer-side expiry or revocation; local budgets never bind the destination. Sender-constrained credentials are required where issuers support them. For a bearer or symmetric credential, the destination holds the value and can disclose it (MRA-5).",
+    },
+    SecretLimit {
+        id: "L2",
+        applicability: SecretApplicability::Veiled,
+        text: "The ledger bounds disclosure; it does not make it zero. At most Q_L bits per lineage through charged channels. The ≤ Q_L bound covers veiled output, C1, C3, C4, declared predicates, and charged mode; mediated responses carry their own per-class guarantees.",
+    },
+    SecretLimit {
+        id: "L3",
+        applicability: SecretApplicability::All,
+        text: "At-most-once external effect is impossible against a replaying network and hostile sink; the design guarantees at-most-once creation and at-most-once effect with an honest redemption endpoint.",
+    },
+    SecretLimit {
+        id: "L4",
+        applicability: SecretApplicability::TwinGated,
+        text: "Review (ORP) is fallible. Twin gating detects a misclassified bearer read at release. Nothing in-band detects a misclassified bearer write, a twinless read, or a destination side effect (T-DNR, T-ORP-CHANNEL).",
+    },
+    SecretLimit {
+        id: "L5",
+        applicability: SecretApplicability::PassThrough,
+        text: "Pass-through uses are reveal-equivalent (MRA-4).",
+    },
+    SecretLimit {
+        id: "L6",
+        applicability: SecretApplicability::All,
+        text: "A compromised custodian boundary, or an SC-3 deployment, exposes every value it holds.",
+    },
+    SecretLimit {
+        id: "L7",
+        applicability: SecretApplicability::All,
+        text: "Creation by import exposes the value to the importing path before sealing.",
+    },
+    SecretLimit {
+        id: "L8",
+        applicability: SecretApplicability::All,
+        text: "Any use right is the credential's authority within the allowed operations. An injected agent can exercise that authority for the attacker — through the gate, budgeted, audited, and revocable, but not beyond it.",
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +486,19 @@ pub struct ResidualTrust {
     pub assumption: &'static str,
     pub breach: &'static str,
     pub narrowed_by: &'static str,
+}
+impl ResidualTrust {
+    pub fn applicability(&self) -> SecretApplicability {
+        match self.id {
+            id if id.starts_with("T-TWIN") || id.starts_with("T-PROJ") || id == "T-ROLE-SIGNAL" => {
+                SecretApplicability::TwinGated
+            }
+            id if id.starts_with("T-DNR") || id.starts_with("T-ORP") => {
+                SecretApplicability::Mediated
+            }
+            _ => SecretApplicability::All,
+        }
+    }
 }
 pub const SECRET_RESIDUALS: &[ResidualTrust] = &[
     ResidualTrust {

@@ -22,16 +22,17 @@ pub mod labels;
 pub mod ledger;
 pub mod ux;
 
-pub use catalog::{ACTORS, EXPOSURE_PATHS, HOST_VISIBLE_METADATA, SECRET_LIMITS, SECRET_RESIDUALS};
+pub use catalog::{
+    ACTORS, EXPOSURE_PATHS, HOST_CAPABILITIES, HOST_INVISIBLE, HOST_VISIBLE_METADATA,
+    SECRET_LIMITS, SECRET_RESIDUALS, SecretApplicability, SecretLimit,
+};
 
-pub use combinations::validate as validate_combinations;
 pub use combinations::{CombinationReport, ConfigFacts, LabelReduction, Rule, RuleViolation};
 pub use evidence::{
     CapabilityEvidence, EvidenceManifest, EvidenceRequirement, GATED_CAPABILITIES, GatedCapability,
     InterpreterGateProperty, InterpreterSwapGate, REVIEW_GATED, VerifiedManifest, VettingRecord,
     require_capability,
 };
-pub use guarantees::evaluate as evaluate_guarantee;
 pub use guarantees::{
     AssuranceLevel, AssuranceProperty, Bounds, BridgeAssurance, ConditionId, ExternalKeyAssurance,
     GuaranteeRecord, GuaranteeView, ReportingMode, authority_presentation, bridge_assurance,
@@ -39,7 +40,6 @@ pub use guarantees::{
 };
 pub use inventory::{CryptographicMembershipInventory, EgressDeclaration, PlaintextInventory};
 pub use labels::{LabelDecision, LabelHistory, LabelInputs, RenderedLabel};
-pub use ledger::plan_retention;
 pub use ledger::{DetailView, DisclosureLedger, JournalAppend, ShredPlan};
 pub use ux::{
     ControllerSeparation, PreSendInput, ProbabilityBound, QuestionId, SecretAnswerInput,

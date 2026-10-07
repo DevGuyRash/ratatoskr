@@ -64,13 +64,6 @@ impl Placement {
     }
 }
 
-pub fn host_operated_for(
-    destination: &Destination,
-    host_parties: &BTreeSet<OperatingParty>,
-) -> bool {
-    destination.placement.host_operated(host_parties)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DestinationKind {
     ModelProvider {

@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use rtk_crypto::{KeyClass, SeededRng, SigningKey, StatementClass};
+use rtk_crypto::{KeyClass, SeededRng, Signature, SigningKey, StatementClass};
 use rtk_labels::{
     Epoch,
     combinations::{self, ConfigFacts},
@@ -561,6 +561,54 @@ proptest! {
         let replayed = input.clone();
         prop_assert_eq!(labels::evaluate(&input, now), labels::evaluate(&replayed, now));
     }
+
+    #[test]
+    fn advancing_current_inputs_matches_a_fresh_evaluation(
+        broker_readable in any::<bool>(),
+        open in any::<bool>(),
+        stale in any::<bool>(),
+        independent_witnesses in 0u64..4,
+    ) {
+        let now = Timestamp::from_millis(42_000);
+        let mut first = base_input();
+        first.broker_readable = broker_readable;
+        if open {
+            first.admission = AdmissionPolicy::Open;
+        }
+        let mut history = LabelHistory::new();
+        history.advance(Position { epoch: Epoch(1), seq: Seq(1) }, Generation(1), &first, now).unwrap();
+
+        let mut current = first;
+        current.kt.independent_witnesses = independent_witnesses;
+        if stale {
+            current.kt.head_at = None;
+        }
+        history.advance(Position { epoch: Epoch(1), seq: Seq(2) }, Generation(1), &current, now).unwrap();
+        prop_assert_eq!(
+            history.current().unwrap().decision.clone(),
+            labels::evaluate(&current, now)
+        );
+    }
+
+    #[test]
+    fn retention_planning_is_idempotent(
+        final_at in 0u64..10_000,
+        exposure_end in 0u64..10_000,
+        retention_days in 1u64..30,
+    ) {
+        let now = Timestamp::from_millis(20_000);
+        let entries = [RetentionEntry {
+            ledger: rtk_proto::LedgerId::from_bytes([90; 16]),
+            final_at: Some(Timestamp::from_millis(final_at)),
+            exposure_end: Some(Timestamp::from_millis(exposure_end)),
+            cohort: None,
+        }];
+        let retention = rtk_types::DurationMs::from_days(retention_days);
+        prop_assert_eq!(
+            ledger::plan_retention(&entries, &BTreeSet::new(), retention, now),
+            ledger::plan_retention(&entries, &BTreeSet::new(), retention, now)
+        );
+    }
 }
 
 #[test]
@@ -624,6 +672,13 @@ fn evidence_claims_require_signature_and_running_build_context() {
     let mut rng = SeededRng::from_u64(44);
     let release_key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
     sign_manifest(&mut manifest, &release_key);
+    let mut forged = manifest.clone();
+    let mut forged_bytes = forged.signature.unwrap().to_bytes();
+    forged_bytes[0] ^= 0x80;
+    forged.signature = Some(Signature::from_bytes(&forged_bytes));
+    assert!(forged
+        .verify(&release_key.verifying_key(), &[4; 32], "sqlite")
+        .is_err());
     let capability = manifest.capabilities.keys().next().cloned().unwrap();
     assert!(
         manifest
@@ -808,6 +863,18 @@ fn exposure_path_registry_distinguishes_l3_and_notify() {
     assert_eq!(
         rtk_labels::catalog::path_for(&notify).unwrap().kind,
         rtk_labels::catalog::ExposureKind::Notify
+    );
+    assert_eq!(
+        rtk_labels::catalog::path_for(&rtk_proto::DisclosurePath::Report)
+            .unwrap()
+            .kind,
+        rtk_labels::catalog::ExposureKind::Report
+    );
+    assert_eq!(
+        rtk_labels::catalog::path_for(&rtk_proto::DisclosurePath::Archive)
+            .unwrap()
+            .kind,
+        rtk_labels::catalog::ExposureKind::Archive
     );
 }
 
@@ -1270,6 +1337,14 @@ fn security_answer_constructors_bind_questions_and_normative_text() {
 
 #[test]
 fn normative_catalogs_and_status_registries_are_complete() {
-    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 21);
+    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 24);
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
+    assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
+    assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
+    assert!(rtk_labels::SECRET_LIMITS
+        .iter()
+        .any(|limit| limit.applicability == rtk_labels::SecretApplicability::PassThrough));
+    assert!(rtk_labels::SECRET_RESIDUALS
+        .iter()
+        .any(|residual| residual.applicability() == rtk_labels::SecretApplicability::TwinGated));
 }
