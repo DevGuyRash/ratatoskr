@@ -12,9 +12,12 @@
 #![forbid(unsafe_code)]
 
 mod error;
+pub mod ipc;
 pub mod keys;
 pub mod machine;
 pub mod media;
+#[cfg(unix)]
+pub mod process;
 
 pub use error::Error;
 
