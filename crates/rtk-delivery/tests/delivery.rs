@@ -32,6 +32,18 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
         seq.accept(t(2), send.clone()).unwrap(),
         SequencerDecision::Deduplicated(_)
     ));
+    assert_eq!(
+        seq.accept(
+            t(2),
+            SendRequest {
+                header_digest: m(99).header_digest,
+                ..send.clone()
+            }
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::HeaderMismatch
+    );
     assert!(
         matches!(seq.accept(t(2),SendRequest{sender_device:d(2),..send.clone()}).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(2))
     );

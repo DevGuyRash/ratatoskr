@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rtk_proto::{AncestryDigest, IdempotencyKey};
 use rtk_types::{
-    DeviceId, DurationMs, Generation, HeaderDigest, RequestId, Seq, SpaceId, Timestamp,
+    DeviceId, DurationMs, Generation, HeaderDigest, Outcome, RequestId, Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -270,6 +270,9 @@ impl Sequencer {
             return Err(DeliveryError::Outcome(rtk_types::Outcome::Fenced));
         }
         if let Some(prior) = self.dedup.get(&request.key()).copied() {
+            if prior.header_digest != request.header_digest {
+                return Err(Outcome::HeaderMismatch.into());
+            }
             return Ok(SequencerDecision::Deduplicated(prior));
         }
         if self.queue_depth >= self.config.queue_limit {
