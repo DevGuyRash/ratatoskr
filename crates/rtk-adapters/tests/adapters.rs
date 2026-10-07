@@ -14,7 +14,7 @@ use rtk_adapters::pty::{
     TierCDecision, TierCEnvelope, TierCListing, TierCWrapper, frame_quoted_message,
     strip_terminal_controls,
 };
-use rtk_crypto::{KeyClass, SeededRng, SigningKey, sha256};
+use rtk_crypto::{KeyClass, SeededRng, Signature, SigningKey, sha256};
 use rtk_types::{
     EnforcementClass, HasOutcome, HeaderDigest, MessageRef, ReachClass, Seq, SpaceId, Timestamp,
     WakeLevel,
@@ -77,6 +77,12 @@ fn file_drop_is_framed_secret_safe_and_write_protected() {
     let device = SigningKey::generate(&mut rng, KeyClass::Device);
     let signed = SignedDropMessage::sign(message.clone(), &device).unwrap();
     assert_eq!(drop.write_signed(&signed).unwrap().message, message.message);
+    let mut invalid_signed = signed.clone();
+    invalid_signed.signature = Signature::from_bytes(&[0; 64]);
+    assert!(matches!(
+        drop.write_signed(&invalid_signed),
+        Err(rtk_adapters::AdapterError::ListingSignatureInvalid)
+    ));
 
     #[cfg(unix)]
     {
@@ -89,6 +95,12 @@ fn file_drop_is_framed_secret_safe_and_write_protected() {
             fs::metadata(receipt.path).unwrap().permissions().mode() & 0o777,
             0o440
         );
+        fs::set_permissions(drop.root(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            FileDrop::open(drop.root()),
+            Err(rtk_adapters::AdapterError::PermissionDenied)
+        ));
+        fs::set_permissions(drop.root(), fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     let secret = rtk_adapters::file_drop::secret_drop_message(
@@ -247,8 +259,57 @@ fn tier_c_injects_only_at_idle_and_queues_refusals() {
             .unwrap(),
         TierCDecision::Fallback { .. }
     ));
-    assert_eq!(wrapper.pending_len(), 4);
+    assert!(matches!(
+        wrapper.decide_for_screen("different\n", "later5").unwrap(),
+        TierCDecision::Fallback { .. }
+    ));
+    assert_eq!(wrapper.pending_len(), 5);
     assert_eq!(wrapper.pop_pending().as_deref(), Some("later"));
+}
+
+#[test]
+fn tier_c_rejects_digest_mismatch_bad_signature_and_interrupt() {
+    let (wrapper, artifact) = signed_wrapper();
+    let listing = wrapper.listing().clone();
+    fs::write(artifact.path(), b"changed harness").unwrap();
+    assert!(matches!(
+        TierCWrapper::new(
+            listing.clone(),
+            artifact.path(),
+            wrapper.envelope().clone(),
+            WakeLevel::Normal
+        ),
+        Err(rtk_adapters::AdapterError::ArtifactDigestMismatch)
+    ));
+    let mut bad_listing = listing;
+    bad_listing.signatures[0].signature = Signature::from_bytes(&[0; 64]);
+    assert!(matches!(
+        bad_listing.verify(),
+        Err(rtk_adapters::AdapterError::ListingSignatureInvalid)
+    ));
+    let (wrapper, artifact) = signed_wrapper();
+    assert!(matches!(
+        TierCWrapper::new(
+            wrapper.listing().clone(),
+            artifact.path(),
+            wrapper.envelope().clone(),
+            WakeLevel::Interrupt
+        ),
+        Err(rtk_adapters::AdapterError::InterruptNotSupported)
+    ));
+}
+
+#[test]
+fn tier_e_data_never_claims_wake() {
+    assert_eq!(
+        rtk_adapters::skills::tier_e_skill().wake_tier,
+        rtk_types::WakeTier::E
+    );
+    assert!(
+        rtk_adapters::skills::tier_e_mcp_tools()
+            .iter()
+            .all(|tool| !tool.can_wake)
+    );
 }
 
 #[cfg(feature = "pty")]
