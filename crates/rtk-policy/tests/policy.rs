@@ -111,7 +111,7 @@ proptest::proptest! {
         let manifest = ConsentManifest { principal, version: 1, base_version: None, rules, issued_at: Timestamp::UNIX_EPOCH };
         let world = ConsentWorld { sender: Some(sender), ..Default::default() };
         let denied = matches!(
-            evaluate_consent(Timestamp::from_millis(1), Some(&manifest), true, ConsentAction::Contact, &world, PrincipalKind::Human, None),
+            evaluate_consent(Timestamp::from_millis(1), Some(PublishedConsent::new(Some(&manifest))), ConsentAction::Contact, &world, PrincipalKind::Human, None),
             ConsentResult::Deny { .. }
         );
         prop_assert!(denied);
@@ -669,8 +669,7 @@ fn consent_is_order_independent_and_narrowing_is_monotone() {
     assert!(matches!(
         evaluate_consent(
             Timestamp::from_millis(1),
-            Some(&manifest),
-            true,
+            Some(PublishedConsent::new(Some(&manifest))),
             ConsentAction::Contact,
             &world,
             PrincipalKind::Human,
@@ -736,8 +735,7 @@ fn consent_lattice_lapses_to_ask_and_never_weakens_non_allow_rules() {
     ));
     let expired = evaluate_consent(
         Timestamp::from_millis(3_000),
-        Some(&base),
-        true,
+        Some(PublishedConsent::new(Some(&base))),
         ConsentAction::Wake,
         &ConsentWorld::default(),
         PrincipalKind::Agent,
@@ -758,14 +756,13 @@ fn consent_lattice_lapses_to_ask_and_never_weakens_non_allow_rules() {
     .unwrap();
     let revealed = evaluate_consent(
         Timestamp::UNIX_EPOCH,
-        Some(&ConsentManifest {
+        Some(PublishedConsent::new(Some(&ConsentManifest {
             principal,
             version: 1,
             base_version: None,
             rules: vec![ref_rule],
             issued_at: Timestamp::UNIX_EPOCH,
-        }),
-        true,
+        }))),
         ConsentAction::Wake,
         &ConsentWorld::default(),
         PrincipalKind::Agent,
@@ -1580,7 +1577,7 @@ fn auxiliary_public_policy_decisions_are_bound_and_typed() {
     assert!(matches!(
         evaluate_published_consent(
             now,
-            Some(PublishedConsent::new(&manifest)),
+            Some(PublishedConsent::new(Some(&manifest))),
             ConsentAction::Wake,
             &ConsentWorld::default(),
             PrincipalKind::Human,
@@ -1672,6 +1669,13 @@ fn effective_authority_requires_all_six_terms() {
         now: Timestamp::UNIX_EPOCH,
     };
     assert!(effective_authority(&input).allowed);
+    assert!(
+        effective_authority(&AuthorityInput {
+            current_policy_generation: Generation(2),
+            ..input.clone()
+        })
+        .allowed
+    );
     let denied = AuthorityInput {
         revoked: true,
         ..input
@@ -1800,7 +1804,6 @@ fn unpublished_consent_is_unknown_and_projection_rollbacks_fail() {
         evaluate_consent(
             Timestamp::UNIX_EPOCH,
             None,
-            false,
             ConsentAction::Contact,
             &world,
             PrincipalKind::Agent,

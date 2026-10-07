@@ -156,11 +156,11 @@ pub struct BrokerConsentFilter {
 /// A manifest projection explicitly marked for publication. Private manifests never need this
 /// wrapper and therefore cannot be accidentally passed to the published evaluator.
 #[derive(Clone, Copy)]
-pub struct PublishedConsent<'a>(&'a ConsentManifest);
+pub struct PublishedConsent<'a>(Option<&'a ConsentManifest>);
 
 impl<'a> PublishedConsent<'a> {
     /// Mark a manifest projection as published at the caller's projection boundary.
-    pub fn new(manifest: &'a ConsentManifest) -> Self {
+    pub fn new(manifest: Option<&'a ConsentManifest>) -> Self {
         Self(manifest)
     }
 }
@@ -174,15 +174,7 @@ pub fn evaluate_published_consent(
     principal_kind: PrincipalKind,
     policy: Option<&AgentConsentPolicy>,
 ) -> ConsentResult {
-    evaluate_consent(
-        now,
-        published.map(|value| value.0),
-        published.is_some(),
-        action,
-        world,
-        principal_kind,
-        policy,
-    )
+    evaluate_consent(now, published, action, world, principal_kind, policy)
 }
 
 impl BrokerConsentFilter {
@@ -330,17 +322,16 @@ fn action_operation(action: ConsentAction) -> Result<String, PolicyError> {
 /// Evaluate a published manifest. Matching is order-independent and uses deny > ask > allow.
 pub fn evaluate_consent(
     now: Timestamp,
-    manifest: Option<&ConsentManifest>,
-    published: bool,
+    published: Option<PublishedConsent<'_>>,
     action: ConsentAction,
     world: &ConsentWorld,
     principal_kind: PrincipalKind,
     policy: Option<&AgentConsentPolicy>,
 ) -> ConsentResult {
-    if !published {
+    let Some(published) = published else {
         return ConsentResult::Unknown;
-    }
-    let Some(manifest) = manifest else {
+    };
+    let Some(manifest) = published.0 else {
         return default_consent(action, principal_kind, world, policy);
     };
     let mut deny = false;
@@ -407,7 +398,14 @@ pub fn evaluate_private_consent(
     principal_kind: PrincipalKind,
     policy: Option<&AgentConsentPolicy>,
 ) -> ConsentResult {
-    evaluate_consent(now, manifest, true, action, world, principal_kind, policy)
+    evaluate_consent(
+        now,
+        Some(PublishedConsent::new(manifest)),
+        action,
+        world,
+        principal_kind,
+        policy,
+    )
 }
 
 /// Apply the action defaults from §12.9 and F3.
