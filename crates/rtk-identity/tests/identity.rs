@@ -233,7 +233,7 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     let (principal, approving_device, _) = ids(210);
     let approving_key = SigningKey::generate(&mut rng, KeyClass::Device);
     let new_key = SigningKey::generate(&mut rng, KeyClass::Device);
-    let device_set = DeviceSet::from_initial(
+    let mut device_set = DeviceSet::from_initial(
         Signed::sign(
             certificate(
                 principal,
@@ -307,13 +307,25 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         )
         .is_err()
     );
-    assert!(
-        validate_device_link(
-            &request(sas.clone(), approving_key.verifying_key()),
-            &device_set
-        )
-        .is_ok()
+    let approved = validate_device_link(
+        &request(sas.clone(), approving_key.verifying_key()),
+        &device_set,
+    )
+    .unwrap();
+    let linked_certificate = certificate(
+        principal,
+        new_device,
+        &new_key,
+        Admitter::Device(approving_device),
     );
+    device_set
+        .admit_certificate_linked(
+            Signed::sign(linked_certificate, &approving_key).unwrap(),
+            &approving_key.verifying_key(),
+            &approved,
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
     let outsider = SigningKey::generate(&mut rng, KeyClass::Device);
     assert!(validate_device_link(&request(sas, outsider.verifying_key()), &device_set).is_err());
 }
@@ -798,6 +810,24 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         )
         .is_err()
     );
+    let later_device = rtk_types::DeviceId::from_bytes([143; 16]);
+    let later_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let later_certificate = certificate(
+        principal,
+        later_device,
+        &later_key,
+        Admitter::OrgEnrollment(org),
+    );
+    let later_signed = Signed::sign(later_certificate, &authority_key).unwrap();
+    assert_eq!(
+        set.admit_certificate(
+            later_signed,
+            &authority_key.verifying_key(),
+            Timestamp::from_millis(1000),
+        )
+        .unwrap_err(),
+        IdentityError::NotAdmitted
+    );
     let credential = PrincipalCredential {
         principal_id: principal,
         kind: PrincipalKind::Human,
@@ -957,6 +987,10 @@ fn handles_are_bounded_org_pinned_and_never_reused() {
             .issue("alice@org.example", PrincipalId::from_bytes([41; 16]))
             .is_err()
     );
+    assert_eq!(
+        namespace.retire("missing@org.example").unwrap_err(),
+        IdentityError::NotAdmitted
+    );
     namespace.issue("bob@org.example", principal).unwrap();
     namespace.reserve("reserved@org.example").unwrap();
     assert_eq!(
@@ -1047,6 +1081,39 @@ fn default_org_controller_set_rejects_duplicate_and_wrong_cc1_slot() {
     assert_eq!(
         default_org_managed_set(duplicate).unwrap_err(),
         IdentityError::DeviceSetConflict
+    );
+}
+
+#[test]
+fn controller_template_floor_rejects_cc3_and_agent_host_keys() {
+    let mut rng = SeededRng::from_u64(63);
+    let verifying_key = SigningKey::generate(&mut rng, KeyClass::Controller).verifying_key();
+    let key = |separation, on_agent_host| ControllerKeyInfo {
+        key: KeyMaterial::Ed25519(verifying_key),
+        separation,
+        on_agent_host,
+    };
+    assert_eq!(
+        check_template_floor(
+            &[
+                key(rtk_types::ControllerSeparation::Cc3, false),
+                key(rtk_types::ControllerSeparation::Cc3, false)
+            ],
+            1,
+        )
+        .unwrap_err(),
+        IdentityError::SeparationRequired
+    );
+    assert_eq!(
+        check_template_floor(
+            &[
+                key(rtk_types::ControllerSeparation::Cc1, true),
+                key(rtk_types::ControllerSeparation::Cc1, false)
+            ],
+            1,
+        )
+        .unwrap_err(),
+        IdentityError::PolicyDenied
     );
 }
 
@@ -1151,6 +1218,41 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
     )
     .unwrap();
     assert!(set.apply_device_key_rotation(forged).is_err());
+}
+
+#[test]
+fn custodian_rotation_requires_the_authenticated_device_certificate() {
+    let mut rng = SeededRng::from_u64(62);
+    let (principal, device, _) = ids(220);
+    let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device_certificate = certificate(principal, device, &device_key, Admitter::Device(device));
+    let signed_device_certificate = Signed::sign(device_certificate.clone(), &device_key).unwrap();
+    let set = DeviceSet::from_initial(
+        signed_device_certificate.clone(),
+        &device_key.verifying_key(),
+        None,
+    )
+    .unwrap();
+    let old = CustodianKeyCertificate {
+        device,
+        custodian_key: rtk_crypto::X25519Public::from_bytes([1; 32]),
+        custodian_class: rtk_types::CustodianClass::Sc1,
+        issued_at: Timestamp::from_millis(1),
+    };
+    let new = CustodianKeyCertificate {
+        custodian_key: rtk_crypto::X25519Public::from_bytes([2; 32]),
+        ..old.clone()
+    };
+    let rotation = CustodianKeyRotation {
+        old: Signed::sign(old, &device_key).unwrap(),
+        new: Signed::sign(new, &device_key).unwrap(),
+        device_certificate: signed_device_certificate,
+        spent_counters: vec![1, 3, 5],
+    };
+    assert_eq!(rotation.apply(&set).unwrap(), vec![1, 3, 5]);
+    let mut forged = rotation.clone();
+    forged.device_certificate.signature = Signature::from_bytes(&[0; 64]);
+    assert!(forged.apply(&set).is_err());
 }
 
 #[test]
@@ -1361,9 +1463,51 @@ fn pre_send_hold_and_recovery_authority_are_explicit() {
             PreSendDecision::Paused,
             proposal.id,
             None,
+            None,
         ),
         Err(IdentityError::CeremonyRequired { proposal: id }) if id == proposal.id
     ));
+    let mut rng = SeededRng::from_u64(64);
+    let device = rtk_types::DeviceId::from_bytes([183; 16]);
+    let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device_set = DeviceSet::from_initial(
+        Signed::sign(
+            certificate(
+                proposal.principal,
+                device,
+                &device_key,
+                Admitter::Device(device),
+            ),
+            &device_key,
+        )
+        .unwrap(),
+        &device_key.verifying_key(),
+        None,
+    )
+    .unwrap();
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: CeremonyClass::DestinationGrowth,
+            decision: CeremonyDecision::Confirm,
+            rendered: rendered_digest(&proposal, "growth").unwrap(),
+            channel: CeremonyChannel::SeparateDevice,
+            device,
+            confirmed_at: Timestamp::from_millis(2),
+        },
+        &device_key,
+    )
+    .unwrap();
+    assert_eq!(
+        confirm_expansion(
+            PreSendDecision::Paused,
+            proposal.id,
+            Some(&confirmation),
+            Some(&device_set),
+        )
+        .unwrap(),
+        PreSendDecision::Send
+    );
     assert!(
         authorize_recovery(
             RecoveryLossCase::ReplaceDevice,
