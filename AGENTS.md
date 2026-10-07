@@ -12,3 +12,7 @@ Ratatoskr is an end-to-end-encrypted, agent-first communication platform written
 - Commit small and often with conventional commits scoped to the crate (`feat(rtk-kt): …`, `fix(rtk-net): …`, `test(rtk-wake): …`). Commits are SSH-signed through 1Password, which can fail transiently under concurrent use; retry with a short backoff and never disable or bypass signing. Leave no uncommitted work.
 - Before finishing: `cargo fmt`, then `cargo build`, `cargo test`, and `cargo clippy --all-targets -- -D warnings` for your crates must pass.
 - PostgreSQL 18 binaries are in `/usr/bin`; `rtk-testkit` starts temporary clusters for tests.
+
+## Review policy
+
+Every change is reviewed by a model from the opposite family before it merges: work written by a GPT model (GPT-6 Astra via Codex) is reviewed by Claude Sonnet, and work written by a Claude model is reviewed by GPT-6 Astra. This includes fix commits and merge-time follow-up commits, not only first implementations. A review names correctness bugs, PRD/spec violations, security defects, missing or untested owned features, and over-engineering; the author's family then fixes, and the fix diff is reviewed again by the opposite family.
