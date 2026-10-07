@@ -52,8 +52,13 @@ pub fn compiled(host: &dyn ExtensionHost, m: Manifest, wat: &str) -> CompiledExt
     };
     let wasm = wat::parse_str(text).unwrap();
     let pin = rtk_crypto::sha256(&wasm);
+    let placement = match m.side {
+        Side::Broker => Placement::Broker,
+        Side::Endpoint => Placement::Endpoint,
+    };
     let p = ExtensionPackage::sign(m, wasm, &key).unwrap();
-    host.compile(&p, &key.verifying_key(), pin).unwrap()
+    host.compile(&p, &key.verifying_key(), pin, placement)
+        .unwrap()
 }
 pub fn install(
     host: &dyn ExtensionHost,

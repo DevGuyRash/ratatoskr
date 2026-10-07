@@ -21,6 +21,7 @@ pub trait ExtensionHost: Send + Sync {
         package: &ExtensionPackage,
         signer: &VerifyingKey,
         pin: [u8; 32],
+        placement: crate::Placement,
     ) -> Result<CompiledExtension>;
 }
 #[derive(Clone)]
@@ -103,7 +104,9 @@ impl ExtensionHost for WasmiHost {
         package: &ExtensionPackage,
         signer: &VerifyingKey,
         pin: [u8; 32],
+        placement: crate::Placement,
     ) -> Result<CompiledExtension> {
+        placement.check(&package.manifest)?;
         package.verify(signer, pin)?;
         let imports = validate_inner(&package.wasm, &package.manifest)?;
         let module = wasmi::Module::new(&self.engine, &package.wasm)
@@ -411,7 +414,9 @@ impl ExtensionHost for WasmtimeHost {
         package: &ExtensionPackage,
         signer: &VerifyingKey,
         pin: [u8; 32],
+        placement: crate::Placement,
     ) -> Result<CompiledExtension> {
+        placement.check(&package.manifest)?;
         package.verify(signer, pin)?;
         let imports = validate_inner(&package.wasm, &package.manifest)?;
         let module = wasmtime::Module::new(&self.engine.engine, &package.wasm)

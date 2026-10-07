@@ -216,24 +216,23 @@ fn plaintext_requires_inventory_and_broker_never_imports_body() {
     let m = manifest([Capability::Network {
         origin: "https://example.com".into(),
     }]);
-    let module = compiled(
-        &host,
-        m,
-        "(module (func (export \"run\") (result i32) i32.const 0))",
-    );
-    assert_eq!(
-        ExtensionInstance::install(
-            rtk_types::RegistrationId::from_bytes([1; 16]),
-            module,
-            Placement::Endpoint,
-            Budgets::default(),
-            HostServices::default()
-        )
-        .err()
-        .unwrap()
-        .outcome(),
-        Outcome::CapabilityAbsent
-    );
+    let key = signer();
+    // Even deliberately invalid WASM is refused for placement BEFORE the VM parser.
+    let package = ExtensionPackage::sign(m, vec![1, 2, 3], &key).unwrap();
+    for host in runtimes() {
+        assert_eq!(
+            host.compile(
+                &package,
+                &key.verifying_key(),
+                rtk_crypto::sha256(&package.wasm),
+                Placement::Endpoint
+            )
+            .err()
+            .unwrap()
+            .outcome(),
+            Outcome::CapabilityAbsent
+        );
+    }
 }
 #[test]
 fn modules_are_validated_before_instantiation() {

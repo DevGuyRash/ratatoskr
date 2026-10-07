@@ -180,7 +180,7 @@ pub async fn run_host_loop(
                     } else if budgets.invocation.output > rtk_ipc::MAX_FRAME_SIZE as u64 / 2 {
                         Response::Refused(Error::Invalid(Invalid::Limits))
                     } else {
-                        match compile(&host, package, signer, pin)
+                        match compile(&host, package, signer, pin, Placement::Isolated(isolated))
                             .await
                             .and_then(|module| {
                                 ExtensionInstance::install(
@@ -264,7 +264,15 @@ pub async fn run_host_loop(
                             grants,
                             declaration,
                             quiesce,
-                        } => match compile(&host, package, signer, pin).await {
+                        } => match compile(
+                            &host,
+                            package,
+                            signer,
+                            pin,
+                            Placement::Isolated(isolated),
+                        )
+                        .await
+                        {
                             Err(e) => Response::Refused(e),
                             Ok(module) => {
                                 let inst = inst.clone();
@@ -323,9 +331,10 @@ async fn compile(
     package: ExtensionPackage,
     signer: VerifyingKey,
     pin: [u8; 32],
+    placement: Placement,
 ) -> Result<CompiledExtension> {
     let host = host.clone();
-    tokio::task::spawn_blocking(move || host.compile(&package, &signer, pin))
+    tokio::task::spawn_blocking(move || host.compile(&package, &signer, pin, placement))
         .await
         .map_err(|_| Error::Host)?
 }
