@@ -264,9 +264,6 @@ impl DispatchPermit {
     pub fn ordinal(&self) -> u32 {
         self.ordinal
     }
-    pub fn device(&self) -> DeviceId {
-        self.device
-    }
 }
 fn read_limit(class: &HeaderBurnClass) -> Option<u32> {
     class

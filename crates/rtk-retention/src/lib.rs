@@ -31,3 +31,10 @@ pub mod receipts;
 pub mod report;
 
 pub use error::Error;
+
+// One bound for domain wire records and local cursor snapshots.
+pub(crate) const DECODE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: rtk_proto::MAX_FRAME_LEN,
+    max_depth: 32,
+    max_seq_len: 65_536,
+};

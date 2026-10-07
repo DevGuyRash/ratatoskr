@@ -23,7 +23,6 @@ impl BurnProvision {
 }
 pub const CHAIN_LIMIT: &str = "A valid chain shows consistent headers and authorized tombstones. It does not show deletion, agreement on rendered content, or application of a burn.";
 pub const WITHHOLDING_LIMIT: &str = "Withholding a message until its time trigger fires is indistinguishable from ordinary delay except by monitoring delivery latency.";
-pub const RECIPIENT_COPY_LIMIT: &str = "Recipient-copy burn is local deletion, not cryptographic isolation. Independent access requires a separate MLS space.";
 pub const BURN_LIMITS: [&str; 12] = [
     "Model providers that already received the content in a context window.",
     "Copies, screenshots, logs, or swap space an endpoint wrote outside Ratatoskr.",

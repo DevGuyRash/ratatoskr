@@ -13,7 +13,6 @@ use zeroize::Zeroizing;
 
 pub const REPORTING_EVIDENCE: EvidenceStatus = EvidenceStatus::Unreviewed;
 pub const REPORTING_LABEL: &str = "accountability, not prevention; unreviewed";
-pub const REPORTING_DISABLED_LABEL: &str = "reporting disabled; no reporting accountability";
 pub const REPORTING_LIMITS: &str = "Reporting cannot reverse a spend, retract a leak, or refund a wake. The moderator sees only what is reported; context may be omitted. A reported message is non-deniable to the moderator.";
 
 /// What the broker persists, containing no content or opening key.
@@ -131,11 +130,7 @@ impl FrankedReport {
         if !rest.is_empty() || opening.len() != 32 {
             return Err(Error::Invalid("report framing"));
         }
-        let limits = rtk_codec::Limits {
-            max_size: rtk_proto::MAX_FRAME_LEN,
-            max_depth: 32,
-            max_seq_len: 65_536,
-        };
+        let limits = crate::DECODE_LIMITS;
         let header = rtk_codec::from_slice_with_limits(header, limits)?;
         let annotation = rtk_codec::from_slice_with_limits(annotation, limits)?;
         let key = FrankingKey::from_bytes(

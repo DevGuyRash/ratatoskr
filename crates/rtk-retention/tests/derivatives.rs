@@ -3,7 +3,7 @@ use common::*;
 use rtk_proto::*;
 use rtk_retention::{derivatives::*, feed::*, integrity::verify_tombstone};
 use rtk_types::{
-    BurnClass, BurnTrigger::*, DurationMs, Generation, HasOutcome, Kind, Outcome, Seq, defaults,
+    BurnClass, BurnTrigger::*, DurationMs, Generation, HasOutcome, Outcome, Seq, defaults,
 };
 
 fn source(seq: u64, days: u64) -> SourceClass {
@@ -117,7 +117,7 @@ fn declassification_never_overrides_author_three_checks_or_secret_rule() {
     let mut checks = make();
     checks.relax_inheritance = true;
     let decision = check_export(checks, time(0)).unwrap();
-    assert!(decision.declassified && decision.audit_and_ledger_required);
+    assert!(decision.declassified);
     let denied = DerivativePolicy::default();
     let mut checks = make();
     checks.author_policy = &denied;
@@ -471,12 +471,7 @@ fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall(
 }
 
 #[test]
-fn edits_do_not_change_history_and_burned_acceptance_citation_is_exact() {
-    may_supersede(principal(1), principal(1), &Kind::Text).unwrap();
-    assert!(may_supersede(principal(1), principal(2), &Kind::Text).is_err());
-    for kind in [Kind::Request, Kind::Approval, Kind::Secret, Kind::Result] {
-        assert!(may_supersede(principal(1), principal(1), &kind).is_err());
-    }
+fn burned_acceptance_citation_is_exact() {
     assert_eq!(
         burned_citation(principal(1), time(42)),
         format!(

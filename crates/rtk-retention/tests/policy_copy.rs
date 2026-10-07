@@ -320,11 +320,11 @@ fn acceptance_deadline_46_days_and_cancelled_evidence_window() {
     let e = envelope(0, Some(90));
     let c = class([OnDisputeClose]);
     AcceptanceContract::c1(day(46))
-        .check(&e, &c, time(0), None)
+        .check(&e, &c, time(0))
         .unwrap();
     assert_eq!(
         AcceptanceContract::c1(day(47))
-            .check(&e, &c, time(0), None)
+            .check(&e, &c, time(0))
             .unwrap_err()
             .outcome(),
         Outcome::BurnConflictsAcceptanceContract
@@ -338,17 +338,12 @@ fn acceptance_deadline_46_days_and_cancelled_evidence_window() {
     ] {
         assert_eq!(
             AcceptanceContract::c1(day(46))
-                .check(&e, &class([trigger]), time(0), None)
+                .check(&e, &class([trigger]), time(0))
                 .unwrap_err()
                 .outcome(),
             Outcome::BurnConflictsAcceptanceContract
         );
     }
-    assert!(
-        AcceptanceContract::c1(day(46))
-            .check(&e, &c, time(0), Some(day(89)))
-            .is_err()
-    );
     assert_eq!(
         dispute_window_end(
             day(2),

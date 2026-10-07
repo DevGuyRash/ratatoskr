@@ -147,7 +147,8 @@ impl AuditLog {
         )?;
         let next = rtk_proto::verify_chain(&self.head, std::slice::from_ref(&record.entry))
             .map_err(|_| Error::Contradicted("audit gap or rewrite"))?;
-        let event: AuditEvent = rtk_codec::from_slice_with_limits(record.entry.body(), limits())?;
+        let event: AuditEvent =
+            rtk_codec::from_slice_with_limits(record.entry.body(), crate::DECODE_LIMITS)?;
         self.head = next;
         Ok(event)
     }
@@ -171,12 +172,8 @@ impl AuditLog {
 }
 
 pub fn decode_record(bytes: &[u8]) -> Result<Signed<AuditRecord>, Error> {
-    Ok(rtk_codec::from_slice_with_limits(bytes, limits())?)
-}
-fn limits() -> rtk_codec::Limits {
-    rtk_codec::Limits {
-        max_size: 65_536,
-        max_depth: 24,
-        max_seq_len: 65_536,
-    }
+    Ok(rtk_codec::from_slice_with_limits(
+        bytes,
+        crate::DECODE_LIMITS,
+    )?)
 }

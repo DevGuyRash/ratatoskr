@@ -559,14 +559,19 @@ fn burn_feed_is_ordered_first_in_catchup_and_every_gate_checks_freshness() {
         GatedAction::Notify,
         GatedAction::GatewayDerivative,
     ] {
-        feed.check_default_gate(
+        feed.check_gate(
             action,
             day(1).saturating_add(defaults::BURN_SYNC_MAX_STALENESS),
+            defaults::BURN_SYNC_MAX_STALENESS,
         )
         .unwrap();
         assert!(
-            feed.check_default_gate(action, day(1).saturating_add(DurationMs::from_mins(16)))
-                .is_err()
+            feed.check_gate(
+                action,
+                day(1).saturating_add(DurationMs::from_mins(16)),
+                defaults::BURN_SYNC_MAX_STALENESS
+            )
+            .is_err()
         );
         assert_eq!(
             feed.check_gate(action, day(1), DurationMs::from_hours(25))
@@ -577,9 +582,13 @@ fn burn_feed_is_ordered_first_in_catchup_and_every_gate_checks_freshness() {
         );
     }
     assert_eq!(
-        feed.check_default_gate(GatedAction::Quote { reply: Seq(11) }, day(1))
-            .unwrap_err()
-            .outcome(),
+        feed.check_gate(
+            GatedAction::Quote { reply: Seq(11) },
+            day(1),
+            defaults::BURN_SYNC_MAX_STALENESS
+        )
+        .unwrap_err()
+        .outcome(),
         Outcome::QuoteHiddenSyncRequired
     );
     assert_contradicted(feed.apply(&entry, Some(&t), false));

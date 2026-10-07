@@ -68,7 +68,7 @@ pub fn inherit(
 
 /// A partial order: every required event must be retained; time and read limits may tighten.
 /// Relative times are compared using each object's own sequencing time.
-pub fn at_least_as_strict(candidate: &SourceClass, source: &SourceClass) -> Result<bool, Error> {
+fn at_least_as_strict(candidate: &SourceClass, source: &SourceClass) -> Result<bool, Error> {
     let a_floor = add(candidate.sequenced_at, candidate.retention.floor())?;
     let b_floor = add(source.sequenced_at, source.retention.floor())?;
     if a_floor < b_floor {
@@ -157,12 +157,11 @@ pub struct ExportChecks<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DerivativeDecision {
     pub declassified: bool,
-    pub audit_and_ledger_required: bool,
 }
 
 pub fn check_export(c: ExportChecks<'_>, now: Timestamp) -> Result<DerivativeDecision, Error> {
     if c.source_is_secret {
-        return Err(prohibited("PC-40"));
+        return Err(prohibited(&crate::error::PC_40));
     }
     Param::ConsentFreshness
         .check(rtk_types::defaults::Value::Duration(c.consent_freshness))
@@ -193,7 +192,7 @@ pub fn check_export(c: ExportChecks<'_>, now: Timestamp) -> Result<DerivativeDec
             || (policy_value == DerivativeValue::WithinSpace && same_space));
     if !author_allows {
         return Err(if c.relax_inheritance {
-            prohibited("PC-35")
+            prohibited(&crate::error::PC_35)
         } else if c.kind == DerivativeKind::Quote {
             Error::Refused(Outcome::QuoteDeniedByAuthor)
         } else {
@@ -212,10 +211,7 @@ pub fn check_export(c: ExportChecks<'_>, now: Timestamp) -> Result<DerivativeDec
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
     let declassified = c.relax_inheritance || !c.space_allows;
-    Ok(DerivativeDecision {
-        declassified,
-        audit_and_ledger_required: declassified,
-    })
+    Ok(DerivativeDecision { declassified })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,19 +430,6 @@ pub fn external_delivery(
         }
         Err(error) => Err(error),
     }
-}
-
-/// Edits do not mutate history or inherit the target's lifecycle; each version burns under
-/// its own signed class. Selection follows the sequencer's total order.
-pub fn may_supersede(
-    author: PrincipalId,
-    actor: PrincipalId,
-    kind: &rtk_types::Kind,
-) -> Result<(), Error> {
-    if actor != author || *kind != rtk_types::Kind::Text {
-        return Err(Error::Refused(Outcome::PolicyDenied));
-    }
-    Ok(())
 }
 
 /// Burned evidence still supports the fact of acceptance, never correctness or re-verification.

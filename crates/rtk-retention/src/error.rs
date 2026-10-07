@@ -1,4 +1,5 @@
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{HasOutcome, Outcome, RuleId};
+use std::sync::LazyLock;
 
 /// Retention failures. Conditions without a PRD outcome use an existing generic outcome;
 /// `Contradicted` additionally requires the §7.7 response (stop sending and automation,
@@ -41,11 +42,16 @@ impl HasOutcome for Error {
     }
 }
 
-pub(crate) fn prohibited(rule: &'static str) -> Error {
-    match rule.parse() {
-        Ok(rule) => Error::Refused(Outcome::ProhibitedCombination { rule }),
-        Err(_) => Error::Invalid("unknown combination rule"),
-    }
+// RuleId owns a String and cannot be const-constructed by consumers. These fixed literals
+// are parsed once; no caller string or silent malformed-rule fallback exists.
+pub(crate) static PC_11: LazyLock<RuleId> =
+    LazyLock::new(|| "PC-11".parse().expect("fixed PC-11 rule"));
+pub(crate) static PC_35: LazyLock<RuleId> =
+    LazyLock::new(|| "PC-35".parse().expect("fixed PC-35 rule"));
+pub(crate) static PC_40: LazyLock<RuleId> =
+    LazyLock::new(|| "PC-40".parse().expect("fixed PC-40 rule"));
+pub(crate) fn prohibited(rule: &RuleId) -> Error {
+    Error::Refused(Outcome::ProhibitedCombination { rule: rule.clone() })
 }
 
 pub(crate) fn require(condition: bool, reason: &'static str) -> Result<(), Error> {

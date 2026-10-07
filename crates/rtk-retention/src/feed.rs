@@ -2,7 +2,7 @@
 use crate::{Error, error::require, integrity::VerifiedTombstone, policy::BurnScope};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_proto::{AuthorityEvent, FeedHead, JournalEntry, JournalHead, Scope, Signed, Statement};
-use rtk_types::{DurationMs, MessageRef, Outcome, Param, Seq, SpaceId, Timestamp, defaults};
+use rtk_types::{DurationMs, MessageRef, Outcome, Param, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -90,7 +90,7 @@ impl BurnFeed {
     /// Decode only an atomic snapshot from the endpoint's trusted store. Clear the serving
     /// confirmation on restore: catch-up requires a newly verified complete signed head.
     pub fn resume(bytes: &[u8]) -> Result<Self, Error> {
-        let mut feed: Self = rtk_codec::from_slice_with_limits(bytes, feed_limits())?;
+        let mut feed: Self = rtk_codec::from_slice_with_limits(bytes, crate::DECODE_LIMITS)?;
         if feed.head.scope != Scope::Space(feed.space) {
             return Err(Error::Invalid("saved feed scope mismatch"));
         }
@@ -111,7 +111,8 @@ impl BurnFeed {
     ) -> Result<Option<BurnEffects>, Error> {
         let next = rtk_proto::verify_chain(&self.head, std::slice::from_ref(entry))
             .map_err(|_| Error::Contradicted("authority feed gap or fork"))?;
-        let event: AuthorityEvent = rtk_codec::from_slice_with_limits(entry.body(), feed_limits())?;
+        let event: AuthorityEvent =
+            rtk_codec::from_slice_with_limits(entry.body(), crate::DECODE_LIMITS)?;
         let effects = if let AuthorityEvent::Burn(notice) = event {
             let t = tombstone.ok_or(Error::Unverifiable("burn authorization missing"))?;
             require(
@@ -206,19 +207,12 @@ impl BurnFeed {
             }))
         }
     }
-    pub fn check_default_gate(&self, action: GatedAction, now: Timestamp) -> Result<(), Error> {
-        self.check_gate(action, now, defaults::BURN_SYNC_MAX_STALENESS)
-    }
 }
 
 /// Bounded, canonical parsing; signatures/authorization are still required by `apply`.
 pub fn decode_entry(bytes: &[u8]) -> Result<JournalEntry, Error> {
-    Ok(rtk_codec::from_slice_with_limits(bytes, feed_limits())?)
-}
-fn feed_limits() -> rtk_codec::Limits {
-    rtk_codec::Limits {
-        max_size: rtk_proto::MAX_FRAME_LEN,
-        max_depth: 32,
-        max_seq_len: 65_536,
-    }
+    Ok(rtk_codec::from_slice_with_limits(
+        bytes,
+        crate::DECODE_LIMITS,
+    )?)
 }

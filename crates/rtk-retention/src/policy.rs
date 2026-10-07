@@ -46,7 +46,7 @@ impl Envelope {
     pub fn validate_allowed(&self, allowed: &BurnClass) -> Result<(), Error> {
         validate_triggers(allowed)?;
         if self.retention.ceiling().is_none() && allowed.triggers().iter().any(needs_ceiling) {
-            return Err(prohibited("PC-11"));
+            return Err(prohibited(&crate::error::PC_11));
         }
         Ok(())
     }
@@ -238,7 +238,6 @@ impl AcceptanceContract {
         envelope: &Envelope,
         class: &HeaderBurnClass,
         sequenced_at: Timestamp,
-        secret_expiry: Option<Timestamp>,
     ) -> Result<(), Error> {
         if !self.independently_reproducible {
             return Ok(());
@@ -248,7 +247,6 @@ impl AcceptanceContract {
         if envelope
             .ceiling_at(sequenced_at)?
             .is_some_and(|at| at < end)
-            || secret_expiry.is_some_and(|at| at < end)
         {
             return Err(conflict());
         }
