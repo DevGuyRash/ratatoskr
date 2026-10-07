@@ -162,7 +162,7 @@ fn report_fixture(f: &Fixture, text: &str, seed: u64, key: &BrokerFrankingKey) -
     let record = frank_at_broker(&h, &f.devices, 1, Seq(1), time(0), key).unwrap();
     let mut a = annotation(&h, Seq(1), time(0), &f.broker).statement;
     a.franking_tag = record.tag;
-    FrankedReport::from_body(&body, h, Signed::sign(a, &f.broker).unwrap()).unwrap()
+    FrankedReport::from_body(body, h, Signed::sign(a, &f.broker).unwrap()).unwrap()
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn secret_report_contains_handle_policy_and_only_opaque_custodian_ciphertext() {
     let record = frank_at_broker(&h, &f.devices, 1, Seq(1), time(0), &key).unwrap();
     let mut a = annotation(&h, Seq(1), time(0), &f.broker).statement;
     a.franking_tag = record.tag;
-    let report = FrankedReport::from_body(&body, h, Signed::sign(a, &f.broker).unwrap()).unwrap();
+    let report = FrankedReport::from_body(body, h, Signed::sign(a, &f.broker).unwrap()).unwrap();
     verify_report(&report, &f.devices, &f.broker_public, &key).unwrap();
     assert!(
         !report

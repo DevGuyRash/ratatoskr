@@ -71,16 +71,11 @@ impl FrankedReport {
     /// A secret payload contains a handle, policy and opaque custodian ciphertext, never the
     /// value; this function does not obtain the custodian keys or an MLS epoch secret.
     pub fn from_body(
-        body: &SealedBody,
+        body: SealedBody,
         header: SignedHeader,
         annotation: SignedAnnotation,
     ) -> Result<Self, Error> {
-        Self::from_parts(
-            body.encode()?,
-            FrankingKey::from_bytes(*body.franking_key.expose_secret()),
-            header,
-            annotation,
-        )
+        Self::from_parts(body.encode()?, body.franking_key, header, annotation)
     }
     /// Incoming moderator transport supplies bounded plaintext and the opening explicitly.
     /// This path also permits reporting malformed messages and dishonest headers.
@@ -103,11 +98,22 @@ impl FrankedReport {
     /// Explicit disclosure encoding, in a zeroizing buffer. Four canonical RCE byte strings:
     /// plaintext, opening, signed header, signed annotation. No secret type implements serde.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let mut out = Zeroizing::new(Vec::new());
+        let header = rtk_codec::to_vec(&self.header)?;
+        let annotation = rtk_codec::to_vec(&self.annotation)?;
+        // Each RCE length prefix is at most ten bytes. Allocate before copying any secret,
+        // so growth cannot leave plaintext/opening copies in freed allocations.
+        let capacity = self
+            .plaintext
+            .len()
+            .checked_add(32 + 40)
+            .and_then(|n| n.checked_add(header.len()))
+            .and_then(|n| n.checked_add(annotation.len()))
+            .ok_or(Error::Invalid("report too large"))?;
+        let mut out = Zeroizing::new(Vec::with_capacity(capacity));
         rtk_codec::write_bytes(&mut out, &self.plaintext);
         rtk_codec::write_bytes(&mut out, self.opening.expose_secret());
-        rtk_codec::write_bytes(&mut out, &rtk_codec::to_vec(&self.header)?);
-        rtk_codec::write_bytes(&mut out, &rtk_codec::to_vec(&self.annotation)?);
+        rtk_codec::write_bytes(&mut out, &header);
+        rtk_codec::write_bytes(&mut out, &annotation);
         if out.len() > rtk_proto::MAX_FRAME_LEN {
             return Err(Error::Invalid("report too large"));
         }
@@ -132,15 +138,12 @@ impl FrankedReport {
         };
         let header = rtk_codec::from_slice_with_limits(header, limits)?;
         let annotation = rtk_codec::from_slice_with_limits(annotation, limits)?;
-        let key = opening
-            .try_into()
-            .map_err(|_| Error::Invalid("opening length"))?;
-        Self::from_parts(
-            Zeroizing::new(plaintext.to_vec()),
-            FrankingKey::from_bytes(key),
-            header,
-            annotation,
-        )
+        let key = FrankingKey::from_bytes(
+            opening
+                .try_into()
+                .map_err(|_| Error::Invalid("opening length"))?,
+        );
+        Self::from_parts(Zeroizing::new(plaintext.to_vec()), key, header, annotation)
     }
     pub fn plaintext(&self) -> &[u8] {
         &self.plaintext
