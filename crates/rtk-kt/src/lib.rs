@@ -32,8 +32,7 @@ mod witness;
 pub use crypto::{TransparencyPublicKey, TransparencySigningKey, VrfKey, VrfProof, VrfPublicKey};
 pub use error::KtError;
 pub use handles::{
-    ExternalKeyRoleBinding, HandleBinding, HandleRegistry, HandleResolution, HandleStatus,
-    RoleBindingState, classify_role_binding, confusable_skeleton, normalize_handle,
+    ExternalKeyRoleBinding, HandleBinding, HandleStatus, RoleBindingState, classify_role_binding,
     verify_role_binding,
 };
 pub use log::{

@@ -30,12 +30,6 @@ pub enum KtError {
     /// A witness refused to sign a non-contiguous head.
     #[error("witness consistency refusal")]
     WitnessConsistency,
-    /// A handle collides with an issued, reserved, or retired skeleton.
-    #[error("handle-unavailable")]
-    HandleUnavailable,
-    /// A handle is a historical retired binding.
-    #[error("handle-retired")]
-    HandleRetired,
     /// An operation requires a ceremony acknowledgement.
     #[error("ceremony-required")]
     CeremonyRequired,
@@ -82,8 +76,6 @@ impl HasOutcome for KtError {
             },
             Self::Stale | Self::NoQuorum => Outcome::PolicyInputStale,
             Self::Contradicted | Self::WitnessConsistency => Outcome::Malformed,
-            Self::HandleUnavailable => Outcome::HandleUnavailable,
-            Self::HandleRetired => Outcome::HandleRetired,
             Self::CeremonyRequired => Outcome::CeremonyRequired,
             Self::ReleaseSignatureInvalid | Self::GatewayKeyConfigInvalid => {
                 Outcome::SignatureInvalid

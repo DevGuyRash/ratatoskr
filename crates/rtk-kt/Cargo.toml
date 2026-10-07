@@ -11,21 +11,18 @@ publish.workspace = true
 [dependencies]
 rtk-types.workspace = true
 rtk-codec.workspace = true
-rtk-env.workspace = true
 rtk-crypto.workspace = true
 rtk-proto.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true
 ed25519-dalek.workspace = true
-signature.workspace = true
 sha2.workspace = true
 data-encoding.workspace = true
 rusqlite.workspace = true
 signed_note.workspace = true
 ct-merkle.workspace = true
 vrf-rfc9381.workspace = true
-unicode-normalization.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

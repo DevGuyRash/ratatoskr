@@ -162,38 +162,6 @@ fn witness_persists_and_refuses_rollback() {
 }
 
 #[test]
-fn handles_are_normalized_confusable_and_retired() {
-    let mut registry = HandleRegistry::new();
-    let principal = PrincipalId::from_bytes([1; 16]);
-    registry.issue("ALICE@Example", principal, 1).unwrap();
-    assert_eq!(normalize_handle("alice@example").unwrap(), "alice@example");
-    assert!(matches!(
-        registry.issue("аlice@example", PrincipalId::from_bytes([2; 16]), 2),
-        Err(KtError::HandleUnavailable)
-    ));
-    let now = Timestamp::from_millis(0);
-    let (_, new_binding) = registry
-        .rename("alice@example", "bob@example", principal, 3, now, Some(1))
-        .unwrap();
-    assert_eq!(new_binding.handle, "bob@example");
-    assert!(matches!(
-        registry.resolve("alice@example", now),
-        Ok(HandleResolution::Forwarded { .. })
-    ));
-    assert!(matches!(
-        registry.resolve(
-            "alice@example",
-            Timestamp::from_millis(DurationMs::from_days(2).as_millis())
-        ),
-        Ok(HandleResolution::Retired)
-    ));
-    assert!(matches!(
-        registry.resolve("reserved@example", now),
-        Ok(HandleResolution::NotFound)
-    ));
-}
-
-#[test]
 fn verification_fork_and_send_gate_require_ceremony() {
     let head = LogHead {
         origin: "rtk.test/kt/1".to_owned(),
@@ -631,4 +599,33 @@ proptest! {
         let _ = LogHead::parse_checkpoint_text(&bytes);
         let _ = CheckpointNote::from_note(bytes);
     }
+}
+
+#[test]
+fn role_binding_cannot_authorize_a_statement_before_issuance() {
+    let binding = ExternalKeyRoleBinding {
+        key_fingerprint: vec![1],
+        role: "controller".into(),
+        kt_position: 10,
+        valid_from: Timestamp::UNIX_EPOCH,
+        expires_at: None,
+        revoked_at: Some(14),
+        compromised_since: Some(12),
+    };
+    assert_eq!(
+        classify_role_binding(&binding, 9, Timestamp::UNIX_EPOCH),
+        Err(KtError::RoleBindingRevoked)
+    );
+    assert_eq!(
+        classify_role_binding(&binding, 10, Timestamp::UNIX_EPOCH),
+        Ok(RoleBindingState::Active)
+    );
+    assert_eq!(
+        classify_role_binding(&binding, 12, Timestamp::UNIX_EPOCH),
+        Ok(RoleBindingState::Suspect)
+    );
+    assert_eq!(
+        classify_role_binding(&binding, 14, Timestamp::UNIX_EPOCH),
+        Err(KtError::RoleBindingRevoked)
+    );
 }

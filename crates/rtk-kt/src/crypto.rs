@@ -1,10 +1,10 @@
 //! Key wrappers used by the adopted signed-note and RFC 9381 formats.
 
 use crate::error::KtError;
+use ed25519_dalek::SignatureError;
 use ed25519_dalek::Signer as _;
 use rtk_crypto::Rng;
 use serde::{Deserialize, Serialize};
-use signature::Error as SignatureError;
 use vrf_rfc9381::ec::edwards25519::tai::{
     EdVrfEdwards25519TaiPublicKey, EdVrfEdwards25519TaiSecretKey,
 };
