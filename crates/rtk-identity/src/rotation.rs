@@ -1,8 +1,9 @@
 //! Key rotation, revocation scope, BYOK role matrix and continuity decisions.
 
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
-use rtk_proto::KeyMaterial;
-use rtk_types::{DeviceId, DurationMs, PrincipalId, Timestamp};
+pub use rtk_proto::RevocationTarget;
+use rtk_proto::{CustodianKeyCertificate, DeviceCertificate, RevocationId, Signed};
+use rtk_types::{DeviceId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IdentityError;
@@ -11,12 +12,6 @@ use crate::error::IdentityError;
 /// authorization shortcut for admission.
 pub const DEVICE_KEY_ROTATION: StatementClass =
     StatementClass::new("ratatoskr.identity.device-key-rotation", KeyClass::Device);
-
-/// Principal-key continuity statement.
-pub const PRINCIPAL_KEY_ROTATION: StatementClass = StatementClass::new(
-    "ratatoskr.identity.principal-key-rotation",
-    KeyClass::IdentityAuthority,
-);
 
 /// A low-key device-key rotation record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +26,12 @@ pub struct DeviceKeyRotation {
     pub rotated_at: Timestamp,
     /// Old-key continuity signature.
     pub old_signature: Signature,
+}
+
+impl rtk_proto::Statement for DeviceKeyRotation {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_KEY_ROTATION
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,50 +85,16 @@ impl DeviceKeyRotation {
     }
 }
 
-/// A principal-key rotation requires both the old principal key and one existing device.  The
-/// signatures are verified by their owning service; this type carries the two authenticated facts
-/// so the decision cannot accidentally accept only one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrincipalKeyRotation {
-    /// Principal.
-    pub principal: PrincipalId,
-    /// Old principal key.
-    pub old_key: VerifyingKey,
-    /// New principal key.
-    pub new_key: VerifyingKey,
-    /// Existing approving device.
-    pub approving_device: DeviceId,
-    /// Old principal signature was verified.
-    pub old_key_verified: bool,
-    /// Existing device signature was verified.
-    pub device_verified: bool,
-    /// Rotation time.
-    pub rotated_at: Timestamp,
-}
-
-impl PrincipalKeyRotation {
-    /// Validates both continuity signatures.
-    pub fn validate(&self) -> Result<(), IdentityError> {
-        if self.old_key_verified && self.device_verified {
-            Ok(())
-        } else {
-            Err(IdentityError::PolicyDenied)
-        }
-    }
-}
-
-/// Custodian-key rotation authorization.  Slice counters move with the envelope; this decision
-/// only gates the certifying device signature.
+/// Custodian-key rotation authorization. Slice counters move with the envelope. Both certificates
+/// are verified under the device certificate before counters are released to the custodian.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustodianKeyRotation {
-    /// Certifying device.
-    pub device: DeviceId,
-    /// Old custodian key.
-    pub old_key: rtk_crypto::X25519Public,
-    /// New custodian key.
-    pub new_key: rtk_crypto::X25519Public,
-    /// Device signature was verified.
-    pub device_signature_verified: bool,
+    /// Old signed custodian certificate.
+    pub old: Signed<CustodianKeyCertificate>,
+    /// New signed custodian certificate.
+    pub new: Signed<CustodianKeyCertificate>,
+    /// Device certificate that certifies both records.
+    pub device_certificate: DeviceCertificate,
     /// Partitioned spent counters preserved across reseal.
     pub spent_counters: Vec<u64>,
 }
@@ -135,7 +102,11 @@ pub struct CustodianKeyRotation {
 impl CustodianKeyRotation {
     /// Validates the local rotation and returns preserved slice counters.
     pub fn apply(&self) -> Result<Vec<u64>, IdentityError> {
-        if !self.device_signature_verified {
+        let old =
+            crate::core::verify_custodian_key_certificate(&self.old, &self.device_certificate)?;
+        let new =
+            crate::core::verify_custodian_key_certificate(&self.new, &self.device_certificate)?;
+        if old.device != new.device || old.custodian_key == new.custodian_key {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(self.spent_counters.clone())
@@ -159,6 +130,12 @@ pub enum KeyRole {
     OrgRoot,
     /// Custodian key.
     Custodian,
+    /// OPAQUE-backed bridge/gateway web-session sign-in.
+    WebSessionSignIn,
+    /// OPAQUE-backed encrypted-backup retrieval.
+    BackupRetrieval,
+    /// Broker login; deliberately refused for every material.
+    BrokerLogin,
 }
 
 /// Material classes accepted by the role matrix.
@@ -190,18 +167,10 @@ pub fn role_allowed(material: MaterialKind, role: KeyRole) -> bool {
         MaterialKind::PlatformKeystore => {
             matches!(role, KeyRole::Device | KeyRole::Custodian | KeyRole::Wrap)
         }
-        MaterialKind::Passkey => {
-            matches!(
-                role,
-                KeyRole::Controller | KeyRole::Wrap | KeyRole::IdentityAttestation
-            )
-        }
+        MaterialKind::Passkey => matches!(role, KeyRole::Controller | KeyRole::Wrap),
         MaterialKind::Fido2 => matches!(
             role,
-            KeyRole::Controller
-                | KeyRole::RecoverySigner
-                | KeyRole::Wrap
-                | KeyRole::IdentityAttestation
+            KeyRole::Controller | KeyRole::RecoverySigner | KeyRole::Wrap
         ),
         MaterialKind::OpenPgp => matches!(
             role,
@@ -210,14 +179,12 @@ pub fn role_allowed(material: MaterialKind, role: KeyRole) -> bool {
         MaterialKind::Ssh => matches!(role, KeyRole::Controller | KeyRole::IdentityAttestation),
         MaterialKind::HardwareModule => matches!(
             role,
-            KeyRole::Controller
-                | KeyRole::RecoverySigner
-                | KeyRole::OrgRoot
-                | KeyRole::Wrap
-                | KeyRole::Custodian
+            KeyRole::Controller | KeyRole::RecoverySigner | KeyRole::OrgRoot | KeyRole::Custodian
         ),
         MaterialKind::Passphrase => matches!(role, KeyRole::Wrap),
-        MaterialKind::OpaqueRecord => false,
+        MaterialKind::OpaqueRecord => {
+            matches!(role, KeyRole::WebSessionSignIn | KeyRole::BackupRetrieval)
+        }
         MaterialKind::RecoveryCode => matches!(role, KeyRole::RecoverySigner),
     }
 }
@@ -231,51 +198,43 @@ pub fn require_role(material: MaterialKind, role: KeyRole) -> Result<(), Identit
     }
 }
 
-/// External-key binding evidence that must be present for exact OpenPGP subkeys.
+/// Verifies an OpenPGP binding statement with the adopted certificate verifier. The verifier checks
+/// the named signing key, primary-key binding and subkey back-signature; no caller booleans are
+/// accepted as evidence.
 pub fn verify_openpgp_binding_evidence(
+    cert: &rtk_crypto::OpenPgpCert,
     fingerprint: &[u8],
-    primary: &[u8],
-    primary_binding: bool,
-    back_signature: bool,
+    class: StatementClass,
+    value: &impl Serialize,
+    armored_signature: &str,
 ) -> Result<(), IdentityError> {
     if fingerprint.is_empty()
-        || primary.is_empty()
-        || fingerprint == primary
-        || !primary_binding
-        || !back_signature
+        || (fingerprint != cert.fingerprint().as_slice()
+            && !cert
+                .subkey_fingerprints()
+                .iter()
+                .any(|subkey| subkey.as_slice() == fingerprint))
     {
         return Err(IdentityError::PolicyDenied);
     }
+    rtk_crypto::verify_openpgp_detached(cert, fingerprint, class, value, armored_signature)
+        .map_err(|_| IdentityError::SignatureInvalid)?;
     Ok(())
-}
-
-/// A revocation target and optional suspect range.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RevocationTarget {
-    /// Device.
-    Device(DeviceId),
-    /// Principal.
-    Principal(PrincipalId),
-    /// External controller/recovery binding.
-    ExternalBinding {
-        principal: PrincipalId,
-        key: KeyMaterial,
-    },
 }
 
 /// Journal-first revocation record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationRecord {
     /// Stable revocation identifier.
-    pub id: [u8; 16],
-    /// Target.
+    pub id: RevocationId,
+    /// Canonical authority target.
     pub target: RevocationTarget,
     /// KT/journal sequence time.
     pub sequenced_at: Timestamp,
     /// Optional OpenPGP/Ratatoskr suspect range start.
     pub compromised_since: Option<Timestamp>,
-    /// Journal append completed before apply/acknowledgment.
-    pub journal_committed: bool,
+    /// Durable journal position/receipt. `None` means the authority event was not committed.
+    pub journal_position: Option<Seq>,
 }
 
 /// Scope of effects a revocation must fan out to.
@@ -291,20 +250,61 @@ pub struct RevocationEffects {
     pub remove_from_spaces: bool,
     /// Revoke custodian key.
     pub revoke_custodian: bool,
+    /// End links owned by the revoked target.
+    pub end_links: bool,
+    /// Remove webhook, bridge and notify registrations owned by the target.
+    pub remove_registrations: bool,
+    /// Fence secret-use policies owned by the target.
+    pub fence_secret_policies: bool,
 }
 
 /// Journal-first means no effect is acknowledged until the authority journal has committed.
 pub fn revocation_effects(record: &RevocationRecord) -> Result<RevocationEffects, IdentityError> {
-    if !record.journal_committed {
+    if record.journal_position.is_none() {
         return Err(IdentityError::PolicyDenied);
     }
-    Ok(RevocationEffects {
-        end_sessions: true,
-        invalidate_tokens: true,
-        fence_claims: true,
-        remove_from_spaces: true,
-        revoke_custodian: matches!(record.target, RevocationTarget::Device(_)),
-    })
+    match &record.target {
+        RevocationTarget::Device { .. } => Ok(RevocationEffects {
+            end_sessions: true,
+            invalidate_tokens: true,
+            fence_claims: true,
+            remove_from_spaces: true,
+            revoke_custodian: true,
+            end_links: true,
+            remove_registrations: true,
+            fence_secret_policies: true,
+        }),
+        RevocationTarget::Principal(_) => Ok(RevocationEffects {
+            end_sessions: true,
+            invalidate_tokens: true,
+            fence_claims: true,
+            remove_from_spaces: true,
+            revoke_custodian: false,
+            end_links: true,
+            remove_registrations: true,
+            fence_secret_policies: true,
+        }),
+        RevocationTarget::ExternalBinding { .. } => Ok(RevocationEffects {
+            end_sessions: false,
+            invalidate_tokens: false,
+            fence_claims: false,
+            remove_from_spaces: false,
+            revoke_custodian: false,
+            end_links: false,
+            remove_registrations: false,
+            fence_secret_policies: false,
+        }),
+        RevocationTarget::Secret { .. } => Ok(RevocationEffects {
+            end_sessions: false,
+            invalidate_tokens: false,
+            fence_claims: false,
+            remove_from_spaces: false,
+            revoke_custodian: false,
+            end_links: false,
+            remove_registrations: false,
+            fence_secret_policies: false,
+        }),
+    }
 }
 
 /// Statement status for a key revoked with `compromised-since`.
@@ -336,50 +336,4 @@ pub fn classify_statement(
     } else {
         StatementStatus::Valid
     }
-}
-
-/// Scope of an identity re-issuance: a new principal and permanently retired old handle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReissuedIdentity {
-    /// New principal ID.
-    pub new_principal: PrincipalId,
-    /// Old principal ID.
-    pub old_principal: PrincipalId,
-    /// Exact member-visible marking.
-    pub marking: &'static str,
-    /// Existing direct spaces are closed; re-admission must be explicit.
-    pub direct_spaces_closed: bool,
-}
-
-impl ReissuedIdentity {
-    /// Constructs the no-continuity result after org re-identification.
-    pub fn new(old_principal: PrincipalId, new_principal: PrincipalId) -> Self {
-        Self {
-            new_principal,
-            old_principal,
-            marking: "reissued — no continuity",
-            direct_spaces_closed: true,
-        }
-    }
-}
-
-/// Checks a capability token lifetime against the sensitivity bound.
-pub fn check_token_lifetime(
-    issued_at: Timestamp,
-    expiry: Timestamp,
-    effect_sensitive: bool,
-) -> Result<(), IdentityError> {
-    let bound = if effect_sensitive {
-        DurationMs::from_hours(1)
-    } else {
-        DurationMs::from_hours(24)
-    };
-    if expiry <= issued_at || expiry.saturating_since(issued_at) > bound {
-        return Err(IdentityError::BoundViolated(if effect_sensitive {
-            rtk_types::Param::CapabilityTokenLifetimeSensitive
-        } else {
-            rtk_types::Param::CapabilityTokenLifetime
-        }));
-    }
-    Ok(())
 }
