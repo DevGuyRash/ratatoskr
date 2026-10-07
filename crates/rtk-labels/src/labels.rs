@@ -353,11 +353,12 @@ impl LabelHistory {
             {
                 return Err(Error::prohibited("PC-05"));
             }
-            let removed_weakening_device = previous
-                .weakening_devices
-                .difference(&weakening_devices)
-                .next()
-                .is_some();
+            let removed_weakening_device = previous.weakening_devices.iter().any(|device| {
+                !input
+                    .roster
+                    .iter()
+                    .any(|member| member.certificate.device == *device)
+            });
             if decision.label == ConfidentialityLabel::HostConfidential
                 && previous.decision.label != ConfidentialityLabel::HostConfidential
                 && removed_weakening_device
