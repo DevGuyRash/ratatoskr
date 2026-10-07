@@ -1,0 +1,191 @@
+use std::collections::{BTreeMap, BTreeSet};
+use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, sha256};
+use rtk_types::{DurationMs, E3Stance, EffectClass, ExtensionKind, OpClass, Outcome, PrincipalId, RegistrationId, SpaceId, Timestamp, Generation, RequestId, SecretHandleId};
+use serde::{Deserialize, Serialize};
+use crate::{Error, Invalid, Result};
+
+pub const MAX_MODULE_BYTES: usize = 512 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const MODULE_STATEMENT: StatementClass = StatementClass::new("ratatoskr.extension.module/1", KeyClass::ReleaseSigner);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side { Broker, Endpoint }
+
+/// Host privileges, distinct from wire negotiation IDs in `rtk_types::capabilities`.
+/// Shared-storage and arbitrary WASI imports are deliberately not provided.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Capability {
+    Metadata, Plaintext, Output, Log, State, Resources, Timer,
+    Network { origin: String },
+    SecretUse { handle: SecretHandleId, use_name: String },
+}
+
+/// Complete §6.4 descriptor for the policy/surface registry. The policy crate is the
+/// authority for argument-schema evaluation and request authorization, before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationDescriptor {
+    pub name: ExtensionKind,
+    pub export: String,
+    pub arguments_schema: String,
+    pub required_rights: BTreeSet<String>,
+    pub op_class: OpClass,
+    pub effect_class: Option<EffectClass>,
+    pub e3_stance: E3Stance,
+    pub duplicate_tolerant: bool,
+    pub external_retention: Option<DurationMs>,
+    pub approval_required: bool,
+    pub human_ceremony: bool,
+}
+impl OperationDescriptor {
+    /// §10.2's conservative default for undeclared external operations.
+    pub fn effective_class(&self) -> EffectClass { self.effect_class.unwrap_or(EffectClass::E3) }
+    pub fn effective_stance(&self) -> E3Stance {
+        if self.effect_class.is_none() { E3Stance::AtMostOnce } else { self.e3_stance }
+    }
+}
+
+/// State is an opaque, bounded blob. `migrate` must validate this schema and return
+/// zero on acceptance; `export_state` and `health_check` also return zero on success.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSchema { pub name: ExtensionKind, pub max_bytes: u32 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub namespace: String,
+    pub side: Side,
+    pub capabilities: BTreeSet<Capability>,
+    pub kinds: BTreeSet<ExtensionKind>,
+    pub operations: Vec<OperationDescriptor>,
+    pub state: Option<StateSchema>,
+    pub reentrant: bool,
+    /// Named downstream components that may forward output. Nonempty means egress.
+    pub output_destinations: BTreeSet<String>,
+    /// Exported logs must be declared before invocation; no implicit tracing export.
+    pub log_destinations: BTreeSet<String>,
+}
+impl Manifest {
+    pub fn validate(&self) -> Result<()> {
+        let example: ExtensionKind = format!("{}.probe", self.namespace).parse().map_err(|_| Error::Invalid(Invalid::Namespace))?;
+        if example.namespace() != self.namespace || self.namespace == "rtk" || self.namespace.starts_with("rtk.") { return Err(Error::Invalid(Invalid::Namespace)); }
+        if self.operations.is_empty() || self.operations.len() > 64 || self.kinds.len() > 64 || self.capabilities.len() > 64 || self.output_destinations.len() > 16 || self.log_destinations.len() > 16 { return Err(Error::Invalid(Invalid::Manifest)); }
+        for s in self.output_destinations.iter().chain(&self.log_destinations) {
+            if s.is_empty() || s.len() > 256 || s.chars().any(char::is_control) { return Err(Error::Invalid(Invalid::Manifest)); }
+        }
+        if (!self.output_destinations.is_empty() && !self.capabilities.contains(&Capability::Output)) || (!self.log_destinations.is_empty() && !self.capabilities.contains(&Capability::Log)) { return Err(Error::Invalid(Invalid::Manifest)); }
+        let mut names = BTreeSet::new();
+        for op in &self.operations {
+            if op.name.namespace() != self.namespace || !names.insert(&op.name) || op.export.is_empty() || op.export.len() > 128 || !op.export.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || matches!(op.export.as_str(), "migrate" | "export_state" | "health_check") { return Err(Error::Invalid(Invalid::Namespace)); }
+            if op.arguments_schema.len() > 8192 || op.required_rights.len() > 64 || op.required_rights.iter().any(|r| r.is_empty() || r.len() > 128 || r.chars().any(char::is_control)) || !serde_json::from_str::<serde_json::Value>(&op.arguments_schema).is_ok_and(|s| s.is_object()) { return Err(Error::Invalid(Invalid::Manifest)); }
+            if (op.human_ceremony && !op.approval_required) || (op.e3_stance == E3Stance::AtLeastOnce && !op.duplicate_tolerant) || (op.effect_class == Some(EffectClass::E2) && op.external_retention.is_none_or(|v| v == DurationMs::ZERO)) { return Err(Error::Invalid(Invalid::Manifest)); }
+        }
+        if self.kinds.iter().any(|k| k.namespace() != self.namespace) { return Err(Error::Invalid(Invalid::Namespace)); }
+        if let Some(s) = &self.state {
+            if s.name.namespace() != self.namespace || s.max_bytes as usize > MAX_MODULE_BYTES || !self.capabilities.contains(&Capability::State) { return Err(Error::Invalid(Invalid::StateSchema)); }
+        } else if self.capabilities.contains(&Capability::State) { return Err(Error::Invalid(Invalid::StateSchema)); }
+        for cap in &self.capabilities {
+            match cap {
+                Capability::Plaintext | Capability::SecretUse { .. } if self.side == Side::Broker => return Err(Error::Refused(Outcome::PolicyDenied)),
+                Capability::Network { origin } => { let parsed = rtk_net::Origin::parse(origin).map_err(|_| Error::Invalid(Invalid::Manifest))?; if !origin.starts_with("https://") || parsed.as_str() != origin { return Err(Error::Invalid(Invalid::Manifest)); } }
+                Capability::SecretUse { use_name, .. } if use_name.is_empty() || use_name.len() > 128 => return Err(Error::Invalid(Invalid::Manifest)),
+                _ => {}
+            }
+        }
+        if rtk_codec::to_vec(self).map_err(|_| Error::Invalid(Invalid::Manifest))?.len() > MAX_MANIFEST_BYTES { return Err(Error::Invalid(Invalid::Manifest)); }
+        Ok(())
+    }
+    pub fn has_egress(&self) -> bool {
+        !self.output_destinations.is_empty() || !self.log_destinations.is_empty() || self.capabilities.iter().any(|c| matches!(c, Capability::Network { .. } | Capability::SecretUse { .. }))
+    }
+    pub fn operation(&self, name: &ExtensionKind) -> Result<&OperationDescriptor> {
+        self.operations.iter().find(|o| &o.name == name).ok_or(Error::Refused(Outcome::CapabilityAbsent))
+    }
+}
+
+/// Signature covers both manifest and module digest. A separately trusted pin and
+/// signer are required; a key supplied inside an untrusted package is never trusted.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExtensionPackage {
+    pub manifest: Manifest,
+    #[serde(with = "serde_bytes")]
+    pub wasm: Vec<u8>,
+    pub signature: Signature,
+}
+impl ExtensionPackage {
+    pub fn sign(manifest: Manifest, wasm: Vec<u8>, signer: &SigningKey) -> Result<Self> {
+        manifest.validate()?;
+        if wasm.len() > MAX_MODULE_BYTES { return Err(Error::Invalid(Invalid::Module)); }
+        let signature = signer.sign(MODULE_STATEMENT, &(&manifest, sha256(&wasm))).map_err(|_| Error::Refused(Outcome::SignatureInvalid))?;
+        Ok(Self { manifest, wasm, signature })
+    }
+    pub fn verify(&self, signer: &VerifyingKey, pin: [u8;32]) -> Result<()> {
+        if self.wasm.len() > MAX_MODULE_BYTES { return Err(Error::Invalid(Invalid::Module)); }
+        self.manifest.validate()?;
+        if sha256(&self.wasm) != pin { return Err(Error::Refused(Outcome::SignatureInvalid)); }
+        signer.verify(MODULE_STATEMENT, &(&self.manifest, pin), &self.signature).map_err(|_| Error::Refused(Outcome::SignatureInvalid))
+    }
+}
+
+/// Authenticated policy inputs supplied by the assembler, like rtk-wake's WakeRights.
+/// Do not construct these from extension-controlled input. Installing code supplies none.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GrantAuthority {
+    pub issuer: PrincipalId,
+    pub space: SpaceId,
+    pub principal: PrincipalId,
+    pub operations: BTreeSet<ExtensionKind>,
+    pub capabilities: BTreeSet<Capability>,
+    pub expires_at: Timestamp,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub instance: RegistrationId,
+    pub generation: Generation,
+    pub space: SpaceId,
+    pub principal: PrincipalId,
+    pub operation: ExtensionKind,
+    pub capability: Capability,
+    pub invocation: Option<RequestId>,
+    pub expires_at: Timestamp,
+}
+impl GrantAuthority {
+    pub fn authorize(&self, grant: &Grant, now: Timestamp) -> Result<()> {
+        if self.space != grant.space || self.principal != grant.principal || !self.operations.contains(&grant.operation) || !self.capabilities.contains(&grant.capability) || now >= grant.expires_at || grant.expires_at > self.expires_at { return Err(Error::Refused(Outcome::PolicyDenied)); }
+        Ok(())
+    }
+}
+
+/// The assembler commits this inventory before acknowledging a plaintext grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Declaration {
+    pub instance: RegistrationId,
+    pub generation: Generation,
+    pub module_hash: [u8;32],
+    pub plaintext_recipient: bool,
+    pub destinations: BTreeSet<String>,
+}
+impl Declaration {
+    pub(crate) fn for_module(instance: RegistrationId, generation: Generation, manifest: &Manifest, module_hash: [u8;32]) -> Self {
+        let mut destinations = manifest.output_destinations.clone();
+        destinations.extend(manifest.log_destinations.iter().cloned());
+        for c in &manifest.capabilities { match c {
+            Capability::Network { origin } => { destinations.insert(origin.clone()); },
+            Capability::SecretUse { use_name, .. } => { destinations.insert(format!("gate:{use_name}")); },
+            _ => {}
+        }}
+        Self { instance, generation, module_hash, plaintext_recipient: manifest.capabilities.contains(&Capability::Plaintext), destinations }
+    }
+}
+
+/// Atomic registration owned by an instance; descriptors cannot escape their namespace.
+#[derive(Default)]
+pub struct ExtensionRegistry { entries: BTreeMap<String, (RegistrationId, Manifest)> }
+impl ExtensionRegistry {
+    pub fn register(&mut self, id: RegistrationId, manifest: &Manifest) -> Result<()> {
+        manifest.validate()?;
+        if self.entries.get(&manifest.namespace).is_some_and(|(owner,_)| *owner != id) { return Err(Error::Refused(Outcome::PolicyDenied)); }
+        self.entries.insert(manifest.namespace.clone(), (id, manifest.clone())); Ok(())
+    }
+    pub fn remove(&mut self, id: RegistrationId) { self.entries.retain(|_, (owner,_)| *owner != id); }
+    pub fn operation(&self, name: &ExtensionKind) -> Result<&OperationDescriptor> { self.entries.get(name.namespace()).ok_or(Error::Refused(Outcome::CapabilityAbsent))?.1.operation(name) }
+    pub fn kind(&self, kind: &ExtensionKind) -> Result<()> { if self.entries.get(kind.namespace()).is_some_and(|(_,m)| m.kinds.contains(kind)) { Ok(()) } else { Err(Error::Refused(Outcome::CapabilityAbsent)) } }
+}
