@@ -3,9 +3,9 @@
 use crate::Result;
 use crate::effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectMachine, ExternalResult,
-    JournalResult,
+    JournalResult, ReconcilerDecision, SignerBinding,
 };
-use rtk_crypto::{EffectKey, VerifyingKey};
+use rtk_crypto::EffectKey;
 use rtk_proto::{ArgsCommitment, AttemptEvent, DedupKey, EvidenceEvent, OutcomeRecord, Signed};
 use rtk_types::{
     E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq, Timestamp,
@@ -243,7 +243,7 @@ impl OutboundMachine {
     pub fn prepare(
         &mut self,
         event: AttemptEvent,
-        key: &VerifyingKey,
+        binding: &SignerBinding,
         checks: &EffectChecks,
         now: Timestamp,
     ) -> Result<EvidenceEvent> {
@@ -261,7 +261,9 @@ impl OutboundMachine {
         {
             return Err(Outcome::HeaderMismatch.into());
         }
-        let e = self.effect.prepare(event, key, commitment, checks, now)?;
+        let e = self
+            .effect
+            .prepare(event, binding, commitment, checks, now)?;
         self.payload_commitment = Some(commitment);
         Ok(e)
     }
@@ -366,25 +368,25 @@ impl OutboundMachine {
     pub fn record_outcome(
         &mut self,
         record: Signed<OutcomeRecord>,
-        key: &VerifyingKey,
+        binding: &SignerBinding,
         checks: &EffectChecks,
         now: Timestamp,
     ) -> Result<EvidenceEvent> {
-        self.effect.record_outcome(record, key, checks, now)
+        self.effect.record_outcome(record, binding, checks, now)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn recover(
         &mut self,
         record: Signed<rtk_proto::AttemptRecord>,
         outcome: Option<crate::RecoveredOutcome>,
-        key: &VerifyingKey,
+        binding: &SignerBinding,
         expected: ArgsCommitment,
         complete: bool,
         effect_key: &EffectKey,
     ) -> Result<crate::RecoveryAction> {
         let action = self
             .effect
-            .recover(record, outcome, key, expected, complete, effect_key)?;
+            .recover(record, outcome, binding, expected, complete, effect_key)?;
         self.state = match self.effect.state() {
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::FailedDefinite => OutboundState::Rejected,
@@ -396,11 +398,11 @@ impl OutboundMachine {
     pub fn reconcile(
         &mut self,
         record: Signed<rtk_proto::ReconciliationRecord>,
-        key: &VerifyingKey,
-        authorized: bool,
+        binding: &SignerBinding,
+        decision: ReconcilerDecision,
         now: Timestamp,
     ) -> Result<EvidenceEvent> {
-        self.effect.reconcile(record, key, authorized, now)
+        self.effect.reconcile(record, binding, decision, now)
     }
     pub fn record_lookup(
         &mut self,

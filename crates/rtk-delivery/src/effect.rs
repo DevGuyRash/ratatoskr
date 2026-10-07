@@ -186,17 +186,26 @@ pub enum RecoveryAction {
 #[derive(Clone, Debug)]
 pub struct RecoveredOutcome {
     pub record: Signed<OutcomeRecord>,
+    pub binding: SignerBinding,
+}
+/// A device identity and the verifying key admitted for that device.
+#[derive(Clone, Debug)]
+pub struct SignerBinding {
     pub device: DeviceId,
     pub key: VerifyingKey,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcilerDecision {
+    Authorized,
+    NotAuthorized,
 }
 /// A previously committed reconciler record, with the named-reconciler decision and signer
 /// binding obtained by the driver from the authority projection.
 #[derive(Clone, Debug)]
 pub struct EpochResolution {
     pub record: Signed<ReconciliationRecord>,
-    pub device: DeviceId,
-    pub key: VerifyingKey,
-    pub authorized: bool,
+    pub binding: SignerBinding,
+    pub decision: ReconcilerDecision,
 }
 /// The PB3 permit must be obtained once, immediately before the call. It contains the same
 /// external key for every executor in this epoch and the fence for systems that honor fences.
@@ -293,7 +302,7 @@ impl EffectMachine {
     pub fn prepare(
         &mut self,
         event: AttemptEvent,
-        key: &VerifyingKey,
+        binding: &SignerBinding,
         expected: ArgsCommitment,
         checks: &EffectChecks,
         now: Timestamp,
@@ -307,8 +316,11 @@ impl EffectMachine {
         }
         let r = event
             .record()
-            .verify(key)
+            .verify(&binding.key)
             .map_err(|e| DeliveryError::from(e.outcome()))?;
+        if r.executor != binding.device {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         checks.check(r.executor, r.claim_generation, now)?;
         if r.effect_id != self.effect
             || r.request_id != self.request
@@ -323,7 +335,7 @@ impl EffectMachine {
         }
         if let Some(intent) = event.disclosure() {
             intent
-                .verify(key)
+                .verify(&binding.key)
                 .map_err(|e| DeliveryError::from(e.outcome()))?;
         }
         self.disclosure = event.disclosure().map(|_| DisclosureState::Authorized);
@@ -476,7 +488,7 @@ impl EffectMachine {
     pub fn record_outcome(
         &mut self,
         outcome: Signed<OutcomeRecord>,
-        key: &VerifyingKey,
+        binding: &SignerBinding,
         checks: &EffectChecks,
         now: Timestamp,
     ) -> Result<EvidenceEvent> {
@@ -484,8 +496,11 @@ impl EffectMachine {
             return Err(Outcome::PolicyDenied.into());
         }
         let o = outcome
-            .verify(key)
+            .verify(&binding.key)
             .map_err(|e| DeliveryError::from(e.outcome()))?;
+        if o.executor != binding.device {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         checks.check_fence(o.executor, o.claim_generation, now)?;
         if self.expected_outcome.as_ref() != Some(o) {
             return Err(Outcome::HeaderMismatch.into());
@@ -501,15 +516,18 @@ impl EffectMachine {
         &mut self,
         record: Signed<AttemptRecord>,
         outcome: Option<RecoveredOutcome>,
-        key: &VerifyingKey,
+        binding: &SignerBinding,
         expected: ArgsCommitment,
         evidence_complete: bool,
         effect_key: &EffectKey,
     ) -> Result<RecoveryAction> {
         self.state = AttemptState::OutcomeUnknown;
         let r = record
-            .verify(key)
+            .verify(&binding.key)
             .map_err(|e| DeliveryError::from(e.outcome()))?;
+        if r.executor != binding.device {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         if r.effect_id != self.effect
             || r.request_id != self.request
             || r.effect_class != self.contract.class
@@ -525,12 +543,12 @@ impl EffectMachine {
             let signed_outcome = o;
             let o = o
                 .record
-                .verify(&o.key)
+                .verify(&o.binding.key)
                 .map_err(|e| DeliveryError::from(e.outcome()))?;
             if o.attempt_id != r.attempt_id
                 || o.effect_id != r.effect_id
                 || o.request_id != r.request_id
-                || o.executor != signed_outcome.device
+                || o.executor != signed_outcome.binding.device
                 || o.claim_generation < r.claim_generation
             {
                 return Err(Outcome::HeaderMismatch.into());
@@ -595,17 +613,17 @@ impl EffectMachine {
         }
         let mut epoch = 0u64;
         for evidence in records {
-            if !evidence.authorized {
+            if evidence.decision != ReconcilerDecision::Authorized {
                 return Err(Outcome::PolicyDenied.into());
             }
             let r = evidence
                 .record
-                .verify(&evidence.key)
+                .verify(&evidence.binding.key)
                 .map_err(|e| DeliveryError::from(e.outcome()))?;
             epoch = epoch.checked_add(1).ok_or(Outcome::Malformed)?;
             if r.effect_id != self.effect
                 || r.request_id != self.request
-                || r.reconciler != evidence.device
+                || r.reconciler != evidence.binding.device
                 || r.resolution != Resolution::ConfirmedNotDone
                 || r.next_attempt_epoch != Some(epoch)
             {
@@ -704,12 +722,11 @@ impl EffectMachine {
     pub fn reconcile(
         &mut self,
         record: Signed<ReconciliationRecord>,
-        key: &VerifyingKey,
-        authorized: bool,
+        binding: &SignerBinding,
+        decision: ReconcilerDecision,
         now: Timestamp,
     ) -> Result<EvidenceEvent> {
-        if !authorized
-            || self.contradicted
+        if decision != ReconcilerDecision::Authorized
             || !matches!(
                 self.state,
                 AttemptState::OutcomeUnknown | AttemptState::LookingUp
@@ -718,8 +735,11 @@ impl EffectMachine {
             return Err(Outcome::PolicyDenied.into());
         }
         let r = record
-            .verify(key)
+            .verify(&binding.key)
             .map_err(|e| DeliveryError::from(e.outcome()))?;
+        if r.reconciler != binding.device {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         let expected_epoch = if r.resolution == Resolution::ConfirmedNotDone {
             Some(self.epoch.checked_add(1).ok_or(Outcome::PolicyDenied)?)
         } else {

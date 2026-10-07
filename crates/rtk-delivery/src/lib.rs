@@ -45,8 +45,8 @@ pub use delegation::{
 };
 pub use effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectDeclaration, EffectMachine,
-    EpochResolution, ExternalResult, JournalResult, RecoveredOutcome, RecoveryAction,
-    classify_operation, derive_attempt_commitment,
+    EpochResolution, ExternalResult, JournalResult, ReconcilerDecision, RecoveredOutcome,
+    RecoveryAction, SignerBinding, classify_operation, derive_attempt_commitment,
 };
 pub use error::{DeliveryError, Result};
 pub use federation::{

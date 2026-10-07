@@ -38,6 +38,12 @@ pub fn m(n: u64) -> MessageRef {
 pub fn signer(seed: u64) -> SigningKey {
     SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Device)
 }
+pub fn binding(key: &SigningKey, device: DeviceId) -> SignerBinding {
+    SignerBinding {
+        device,
+        key: key.verifying_key(),
+    }
+}
 pub fn contract(class: EffectClass, stance: E3Stance) -> EffectClassification {
     classify_operation(Some(declaration(class, stance))).unwrap()
 }
@@ -118,7 +124,7 @@ pub fn start_machine(
     let event = machine
         .prepare(
             attempt(&key, a(1), class, false, BTreeSet::new()),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             ArgsCommitment([1; 32]),
             &checks(),
             t(1),
@@ -134,7 +140,7 @@ pub fn record_result(machine: &mut EffectMachine, key: &SigningKey, result: Exte
     let event = machine
         .record_outcome(
             Signed::sign(record, key).unwrap(),
-            &key.verifying_key(),
+            &binding(key, d(1)),
             &checks(),
             t(2),
         )

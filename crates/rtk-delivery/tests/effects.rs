@@ -46,7 +46,7 @@ fn journal_first_requires_matching_durable_ack_and_no_repeated_call() {
     let event = machine
         .prepare(
             attempt(&key, a(1), EffectClass::E3, true, BTreeSet::new()),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             ArgsCommitment([1; 32]),
             &checks(),
             t(1),
@@ -77,7 +77,7 @@ fn journal_first_requires_matching_durable_ack_and_no_repeated_call() {
         machine
             .prepare(
                 attempt(&key, a(2), EffectClass::E3, false, BTreeSet::new()),
-                &key.verifying_key(),
+                &binding(&key, d(1)),
                 ArgsCommitment([1; 32]),
                 &checks(),
                 t(2)
@@ -122,7 +122,7 @@ fn outcome_is_not_complete_until_its_own_append_is_durable() {
     let event = machine
         .record_outcome(
             Signed::sign(record, &key).unwrap(),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             &checks(),
             t(2),
         )
@@ -155,8 +155,7 @@ fn pb1_to_pb5_crash_matrix_never_reexecutes_ambiguous_e3() {
                 .unwrap();
             Some(RecoveredOutcome {
                 record: Signed::sign(record, &key).unwrap(),
-                device: d(1),
-                key: key.verifying_key(),
+                binding: binding(&key, d(1)),
             })
         } else {
             None
@@ -171,7 +170,7 @@ fn pb1_to_pb5_crash_matrix_never_reexecutes_ambiguous_e3() {
             .recover(
                 recorded,
                 outcome,
-                &key.verifying_key(),
+                &binding(&key, d(1)),
                 ArgsCommitment([1; 32]),
                 true,
                 &ek,
@@ -203,7 +202,7 @@ fn e2_lookup_and_at_least_once_keep_key_and_report_duplicates() {
         let next = machine
             .prepare(
                 attempt(&key, a(2), class, false, BTreeSet::new()),
-                &key.verifying_key(),
+                &binding(&key, d(1)),
                 ArgsCommitment([1; 32]),
                 &checks(),
                 t(3),
@@ -244,11 +243,34 @@ fn reconciler_resolutions_are_authorized_and_epoch_advances_on_append_only() {
         .unwrap();
         assert!(
             machine
-                .reconcile(r.clone(), &key.verifying_key(), false, t(3))
+                .reconcile(
+                    r.clone(),
+                    &SignerBinding {
+                        device: d(2),
+                        key: key.verifying_key(),
+                    },
+                    ReconcilerDecision::Authorized,
+                    t(3)
+                )
+                .is_err()
+        );
+        assert!(
+            machine
+                .reconcile(
+                    r.clone(),
+                    &binding(&key, d(1)),
+                    ReconcilerDecision::NotAuthorized,
+                    t(3)
+                )
                 .is_err()
         );
         let event = machine
-            .reconcile(r, &key.verifying_key(), true, t(3))
+            .reconcile(
+                r,
+                &binding(&key, d(1)),
+                ReconcilerDecision::Authorized,
+                t(3),
+            )
             .unwrap();
         assert_eq!(machine.attempt_epoch(), 0);
         machine
@@ -272,7 +294,7 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
             .recover(
                 record.clone(),
                 None,
-                &signer(2).verifying_key(),
+                &binding(&signer(2), d(1)),
                 ArgsCommitment([1; 32]),
                 true,
                 &ek
@@ -284,7 +306,7 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
             .recover(
                 record.clone(),
                 None,
-                &key.verifying_key(),
+                &binding(&key, d(1)),
                 ArgsCommitment([2; 32]),
                 true,
                 &ek
@@ -293,12 +315,27 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
         RecoveryAction::Contradicted
     );
     assert!(replacement.contradicted());
+    assert!(
+        replacement
+            .recover(
+                record.clone(),
+                None,
+                &SignerBinding {
+                    device: d(2),
+                    key: key.verifying_key(),
+                },
+                ArgsCommitment([1; 32]),
+                true,
+                &ek
+            )
+            .is_err()
+    );
     let mut gap = machine.clone();
     assert_eq!(
         gap.recover(
             record,
             None,
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             ArgsCommitment([1; 32]),
             false,
             &ek
@@ -353,9 +390,8 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
     restored
         .restore_epochs(&[EpochResolution {
             record: resolution,
-            key: original.verifying_key(),
-            device: d(1),
-            authorized: true,
+            binding: binding(&original, d(1)),
+            decision: ReconcilerDecision::Authorized,
         }])
         .unwrap();
     assert_eq!(restored.attempt_epoch(), 1);
@@ -366,7 +402,7 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
         .recover(
             record.clone(),
             None,
-            &original.verifying_key(),
+            &binding(&original, d(1)),
             ArgsCommitment([1; 32]),
             true,
             &ek,
@@ -382,7 +418,7 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
     let found = restored.record_lookup(Some(Seq(5)), &c, t(2)).unwrap();
     let signed = Signed::sign(found, &replacement_key).unwrap();
     let event = restored
-        .record_outcome(signed.clone(), &replacement_key.verifying_key(), &c, t(2))
+        .record_outcome(signed.clone(), &binding(&replacement_key, d(2)), &c, t(2))
         .unwrap();
     restored
         .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
@@ -394,10 +430,9 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
                 record,
                 Some(RecoveredOutcome {
                     record: signed,
-                    device: d(2),
-                    key: replacement_key.verifying_key()
+                    binding: binding(&replacement_key, d(2))
                 }),
-                &original.verifying_key(),
+                &binding(&original, d(1)),
                 ArgsCommitment([1; 32]),
                 true,
                 &ek
@@ -415,7 +450,7 @@ fn decisions_and_evidence_replay_to_identical_canonical_bytes() {
         let event = m
             .record_outcome(
                 Signed::sign(record, &key).unwrap(),
-                &key.verifying_key(),
+                &binding(&key, d(1)),
                 &checks(),
                 t(2),
             )

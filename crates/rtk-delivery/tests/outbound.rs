@@ -33,7 +33,7 @@ fn machine(
     let e = m
         .prepare(
             attempt(&key, a(1), class, true, BTreeSet::new()),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             &checks(),
             t(1),
         )
@@ -78,7 +78,7 @@ fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
         let e = m
             .record_outcome(
                 Signed::sign(outcome, &key).unwrap(),
-                &key.verifying_key(),
+                &binding(&key, d(1)),
                 &checks(),
                 t(3),
             )
@@ -101,7 +101,7 @@ fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
     let event = m
         .record_outcome(
             Signed::sign(out, &key).unwrap(),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             &checks(),
             t(2),
         )
@@ -124,7 +124,7 @@ fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
     let event = m
         .record_outcome(
             Signed::sign(out, &key).unwrap(),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             &checks(),
             late,
         )
@@ -155,7 +155,7 @@ fn e2_and_duplicate_tolerant_variants_keep_event_id() {
         let e = m
             .record_outcome(
                 Signed::sign(o, &key).unwrap(),
-                &key.verifying_key(),
+                &binding(&key, d(1)),
                 &checks(),
                 t(3),
             )
@@ -179,7 +179,7 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
     let e = m
         .record_outcome(
             Signed::sign(o, &key).unwrap(),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             &checks(),
             t(3),
         )
@@ -254,7 +254,7 @@ fn bridge_g1_to_g6_and_notify_hold_content_until_ledger_commit() {
     assert!(
         m.prepare(
             attempt(&key, a(1), EffectClass::E3, false, BTreeSet::new()),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             &checks(),
             t(1)
         )
@@ -302,7 +302,7 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
     let event = m
         .record_outcome(
             Signed::sign(o, &key).unwrap(),
-            &key.verifying_key(),
+            &binding(&key, d(1)),
             &checks(),
             t(3),
         )
@@ -323,7 +323,12 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
     )
     .unwrap();
     let event = m
-        .reconcile(resolution, &key.verifying_key(), true, t(4))
+        .reconcile(
+            resolution,
+            &binding(&key, d(1)),
+            ReconcilerDecision::Authorized,
+            t(4),
+        )
         .unwrap();
     m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
         .unwrap();
