@@ -424,6 +424,25 @@ fn freshness_pins_the_log_enforces_bounds_and_expires_with_actual_signatures() {
         fresh.require_fresh(now().saturating_add(DurationMs::from_mins(61))),
         Err(KtError::Stale)
     );
+    assert_eq!(
+        fresh
+            .require_fresh(now().saturating_add(DurationMs::from_mins(61)))
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-input-stale"
+    );
+    assert_eq!(KtError::Stale.outcome().to_string(), "policy-input-stale");
+    assert_eq!(KtError::Stale.to_string(), "policy-input-stale");
+    assert_eq!(
+        KtError::NoQuorum.outcome().to_string(),
+        "policy-input-stale"
+    );
+    assert_eq!(KtError::VerificationStale.to_string(), "verification-stale");
+    assert_eq!(
+        KtError::VerificationStale.outcome().to_string(),
+        "policy-denied"
+    );
     assert!(matches!(
         eval(
             &note,

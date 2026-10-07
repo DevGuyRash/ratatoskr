@@ -32,14 +32,11 @@ pub enum KtError {
     /// A signature or proof did not verify.
     #[error("signature or proof invalid")]
     SignatureInvalid,
-    /// The requested exact-match identifier does not resolve.
-    #[error("not-found")]
-    NotFound,
     /// The configured security bound is outside its allowed range.
     #[error("bound-violated:{0}")]
     Bound(Param),
     /// A head is not fresh or does not have the required independent signatures.
-    #[error("kt-stale")]
+    #[error("policy-input-stale")]
     Stale,
     #[error("verification-stale")]
     VerificationStale,
@@ -51,9 +48,6 @@ pub enum KtError {
     /// Fewer than the required independent witnesses signed the head.
     #[error("not enough independent witnesses")]
     NoQuorum,
-    /// A witness refused to sign a non-contiguous head.
-    #[error("witness consistency refusal")]
-    WitnessConsistency,
     /// An operation requires a ceremony acknowledgement.
     #[error("ceremony-required")]
     CeremonyRequired,
@@ -100,12 +94,11 @@ impl HasOutcome for KtError {
             Self::WitnessRefused(_) => Outcome::PolicyDenied,
             Self::Malformed(_) => Outcome::Malformed,
             Self::SignatureInvalid => Outcome::SignatureInvalid,
-            Self::NotFound => Outcome::NotFound,
             Self::Bound(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::Stale | Self::NoQuorum | Self::VerificationStale => Outcome::PolicyDenied,
-            Self::Contradicted | Self::WitnessConsistency => Outcome::PolicyDenied,
+            Self::Stale | Self::NoQuorum => Outcome::PolicyInputStale,
+            Self::VerificationStale | Self::Contradicted => Outcome::PolicyDenied,
             Self::CeremonyRequired => Outcome::CeremonyRequired,
             Self::ReleaseSignatureInvalid | Self::GatewayKeyConfigInvalid => {
                 Outcome::SignatureInvalid
