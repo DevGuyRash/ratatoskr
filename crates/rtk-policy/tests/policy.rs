@@ -1,3 +1,5 @@
+use biscuit_auth::builder::Algorithm;
+use biscuit_auth::{Biscuit, BlockBuilder, KeyPair, PrivateKey};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_policy::*;
 use rtk_proto::{
@@ -12,6 +14,15 @@ use std::collections::BTreeSet;
 
 fn right(value: &str) -> Right {
     Right::new(value).unwrap()
+}
+
+fn public(seed: [u8; 32]) -> [u8; 32] {
+    let private = PrivateKey::from_bytes(&seed, Algorithm::Ed25519).unwrap();
+    KeyPair::from(&private)
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap()
 }
 
 #[test]
@@ -31,10 +42,11 @@ fn capability_mint_verify_and_bounds() {
     let token = issuer.mint(now, &claims, &mut rng).unwrap();
     let root = issuer.root().unwrap();
     let request = OperationRequest::new("send", vec![]);
-    let verified = verify_capability(&token, root, now, &request, "endpoint", holder, &[]).unwrap();
+    let verified =
+        verify_capability(&token, root, now, &request, "endpoint", holder, &[], now).unwrap();
     assert!(verified.rights.contains(&right("send")));
     assert_eq!(
-        verify_capability(&token, root, now, &request, "endpoint", [8; 32], &[])
+        verify_capability(&token, root, now, &request, "endpoint", [8; 32], &[], now)
             .unwrap_err()
             .outcome(),
         rtk_types::Outcome::PolicyDenied
@@ -60,7 +72,7 @@ fn capability_mint_verify_and_bounds() {
 fn attenuation_can_only_narrow() {
     let now = Timestamp::from_millis(10_000_000);
     let issuer = CapabilityIssuer::from_bytes([11; 32]);
-    let holder = [12; 32];
+    let holder = public([12; 32]);
     let claims = CapabilityClaims::new(
         "authority",
         "endpoint",
@@ -71,10 +83,13 @@ fn attenuation_can_only_narrow() {
     );
     let mut rng = SeededRng::from_u64(8);
     let token = issuer.mint(now, &claims, &mut rng).unwrap();
+    let delegator = PrivateKey::from_bytes(&[12; 32], Algorithm::Ed25519).unwrap();
+    let child_holder = public([13; 32]);
     let child = token
-        .attenuate(
+        .attenuate_to(
             issuer.root().unwrap(),
-            holder,
+            &delegator,
+            child_holder,
             &Attenuation {
                 rights: Some([right("send")].into_iter().collect()),
                 ..Default::default()
@@ -82,28 +97,29 @@ fn attenuation_can_only_narrow() {
             &mut rng,
         )
         .unwrap();
-    let child_holder = child.holder_public().unwrap();
     let send = OperationRequest::new("send", vec![]);
     let child_send = verify_capability(
-        &child.token,
+        &child,
         issuer.root().unwrap(),
         now,
         &send,
         "endpoint",
         child_holder,
         &[],
+        now,
     );
     assert!(child_send.is_ok());
     let claim = OperationRequest::new("claim", vec![]);
     assert_eq!(
         verify_capability(
-            &child.token,
+            &child,
             issuer.root().unwrap(),
             now,
             &claim,
             "endpoint",
             child_holder,
-            &[]
+            &[],
+            now,
         )
         .unwrap_err()
         .outcome(),
@@ -391,7 +407,7 @@ fn regression_public_holder_is_not_a_delegation_signature() {
     let now = Timestamp::from_millis(10_000);
     let issuer = CapabilityIssuer::from_bytes([22; 32]);
     let root = issuer.root().unwrap();
-    let holder = [23; 32];
+    let holder = public([23; 32]);
     let claims = CapabilityClaims::new(
         "authority",
         "endpoint",
@@ -403,21 +419,154 @@ fn regression_public_holder_is_not_a_delegation_signature() {
     let token = issuer
         .mint(now, &claims, &mut SeededRng::from_u64(10))
         .unwrap();
-    let attacker_seed = [24; 32];
-    let child = token
-        .attenuate_to(root, holder, attacker_seed, &Attenuation::default())
-        .unwrap();
+    let attacker = PrivateKey::from_bytes(&[24; 32], Algorithm::Ed25519).unwrap();
+    assert!(matches!(
+        token.attenuate_to(
+            root,
+            &attacker,
+            public([24; 32]),
+            &Attenuation::default(),
+            &mut SeededRng::from_u64(11),
+        ),
+        Err(PolicyError::HolderMismatch)
+    ));
     assert!(
         verify_capability(
-            &child,
+            &token,
             root,
             now,
             &OperationRequest::new("send", vec![]),
             "endpoint",
             [99; 32],
-            &[]
+            &[],
+            now,
         )
         .is_err(),
         "a wrong holder key must not rebind the token"
+    );
+}
+
+#[test]
+fn attacker_appended_third_party_block_does_not_bind_holder() {
+    let now = Timestamp::from_millis(10_000);
+    let issuer = CapabilityIssuer::from_bytes([30; 32]);
+    let victim = public([31; 32]);
+    let token = issuer
+        .mint(
+            now,
+            &CapabilityClaims::new(
+                "authority",
+                "endpoint",
+                victim,
+                [right("send")],
+                now,
+                now.saturating_add(rtk_types::DurationMs::from_mins(5)),
+            ),
+            &mut SeededRng::from_u64(33),
+        )
+        .unwrap();
+    let root = issuer.root().unwrap();
+    let root_key =
+        biscuit_auth::PublicKey::from_bytes(root.as_bytes(), Algorithm::Ed25519).unwrap();
+    let biscuit = Biscuit::from(token.to_bytes(), root_key).unwrap();
+    let attacker = KeyPair::from(&PrivateKey::from_bytes(&[32; 32], Algorithm::Ed25519).unwrap());
+    let next = KeyPair::from(&PrivateKey::from_bytes(&[33; 32], Algorithm::Ed25519).unwrap());
+    let third_party = biscuit
+        .third_party_request()
+        .unwrap()
+        .create_block(&attacker.private(), BlockBuilder::new().code("").unwrap())
+        .unwrap();
+    let forged = biscuit
+        .append_third_party_with_keypair(attacker.public(), third_party, next)
+        .unwrap();
+    let forged = CapabilityToken::from_bytes(forged.to_vec().unwrap()).unwrap();
+    assert!(matches!(
+        verify_capability(
+            &forged,
+            root,
+            now,
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            attacker.public().to_bytes().try_into().unwrap(),
+            &[],
+            now,
+        ),
+        Err(PolicyError::HolderMismatch)
+    ));
+}
+
+#[test]
+fn attenuation_scope_and_constraint_are_checked_at_the_boundary() {
+    let now = Timestamp::from_millis(10_000);
+    let issuer = CapabilityIssuer::from_bytes([34; 32]);
+    let delegator = PrivateKey::from_bytes(&[35; 32], Algorithm::Ed25519).unwrap();
+    let holder = KeyPair::from(&delegator)
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap();
+    let token = issuer
+        .mint(
+            now,
+            &CapabilityClaims::new(
+                "authority",
+                "endpoint",
+                holder,
+                [right("send")],
+                now,
+                now.saturating_add(rtk_types::DurationMs::from_mins(5)),
+            ),
+            &mut SeededRng::from_u64(36),
+        )
+        .unwrap();
+    let space = SpaceId::from_bytes([37; 16]);
+    let child_holder = public([38; 32]);
+    let child = token
+        .attenuate_to(
+            issuer.root().unwrap(),
+            &delegator,
+            child_holder,
+            &Attenuation {
+                scopes: [format!("space:{space}")].into_iter().collect(),
+                constraints: [
+                    Constraint::Space(space),
+                    Constraint::WakeCeiling(WakeLevel::Normal),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            &mut SeededRng::from_u64(39),
+        )
+        .unwrap();
+    let mut allowed = OperationRequest::new("send", vec![]);
+    allowed.space = Some(space);
+    allowed.wake_requested = WakeLevel::Normal;
+    assert!(
+        verify_capability(
+            &child,
+            issuer.root().unwrap(),
+            now,
+            &allowed,
+            "endpoint",
+            child_holder,
+            &[],
+            now,
+        )
+        .is_ok()
+    );
+    allowed.wake_requested = WakeLevel::Interrupt;
+    assert!(
+        verify_capability(
+            &child,
+            issuer.root().unwrap(),
+            now,
+            &allowed,
+            "endpoint",
+            child_holder,
+            &[],
+            now,
+        )
+        .is_err()
     );
 }

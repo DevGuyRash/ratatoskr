@@ -61,7 +61,6 @@ pub use templates::{
     TemplateFloor, TemplatePolicy, TemplatePreview, TemplatePublisher, validate_template_floor,
 };
 pub use token::{
-    Attenuation, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
-    DelegatedCapability, MAX_FACTS, MAX_ITERATIONS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification,
-    verify_capability,
+    Attenuation, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken, MAX_FACTS,
+    MAX_ITERATIONS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification, verify_capability,
 };

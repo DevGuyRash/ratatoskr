@@ -6,11 +6,11 @@
 
 use crate::authority::{Constraint, OperationRequest, Right};
 use crate::error::PolicyError;
-use biscuit_auth::builder::{Algorithm, Term};
+use biscuit_auth::builder::{Algorithm, Rule, Term};
 use biscuit_auth::datalog::SymbolTable;
 use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, KeyPair, PrivateKey, PublicKey};
 use rtk_crypto::Rng;
-use rtk_types::{Param, Timestamp, defaults};
+use rtk_types::{EffectClass, Param, Timestamp, WakeLevel, defaults};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -169,9 +169,7 @@ impl CapabilityClaims {
 
     /// Whether any right needs the one-hour lifetime ceiling.
     pub fn sensitive(&self) -> bool {
-        self.rights
-            .iter()
-            .any(Right::requires_sensitive_token_lifetime)
+        self.rights.iter().any(right_requires_sensitive_lifetime)
     }
 }
 
@@ -199,16 +197,6 @@ impl CapabilityToken {
         self.bytes.to_vec()
     }
 
-    /// Number of bytes, without exposing them.
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Whether the token is empty (always false for a constructed token).
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
     fn parse(&self, root: CapabilityRoot) -> Result<Biscuit, PolicyError> {
         let public = PublicKey::from_bytes(root.as_bytes(), Algorithm::Ed25519)
             .map_err(|_| PolicyError::InvalidToken)?;
@@ -220,85 +208,45 @@ impl CapabilityToken {
         Ok(self.parse(root)?.revocation_identifiers())
     }
 
-    /// Attenuate a token and bind the result to a newly generated holder key. The returned holder
-    /// secret is zeroizing and must be handed to the delegate/session that will present it.
-    pub fn attenuate(
-        &self,
-        root: CapabilityRoot,
-        delegator_holder: [u8; 32],
-        attenuation: &Attenuation,
-        rng: &mut dyn Rng,
-    ) -> Result<DelegatedCapability, PolicyError> {
-        let biscuit = self.parse(root)?;
-        let current = token_holders(&biscuit)?;
-        if !current.contains(&delegator_holder) {
-            return Err(PolicyError::HolderMismatch);
-        }
-        let claims = token_claims(&biscuit)?;
-        validate_attenuation(&claims, attenuation)?;
-        let mut rng_ref = rng;
-        let keypair = KeyPair::new_with_rng(Algorithm::Ed25519, &mut rng_ref);
-        let holder: [u8; 32] = keypair
-            .public()
-            .to_bytes()
-            .try_into()
-            .map_err(|_| PolicyError::InvalidToken)?;
-        let source = attenuation_source(attenuation, holder, claims.expires)?;
-        let block = biscuit_auth::BlockBuilder::new()
-            .code(source)
-            .map_err(|_| PolicyError::InvalidToken)?;
-        let third_party = biscuit
-            .third_party_request()
-            .map_err(|_| PolicyError::InvalidToken)?
-            .create_block(&keypair.private(), block)
-            .map_err(|_| PolicyError::InvalidToken)?;
-        let next_keypair = KeyPair::new_with_rng(Algorithm::Ed25519, &mut rng_ref);
-        let child = biscuit
-            .append_third_party_with_keypair(keypair.public(), third_party, next_keypair)
-            .map_err(|_| PolicyError::InvalidToken)?;
-        let bytes = child.to_vec().map_err(|_| PolicyError::InvalidToken)?;
-        Ok(DelegatedCapability {
-            token: CapabilityToken::from_bytes(bytes)?,
-            holder: Zeroizing::new(holder),
-        })
-    }
-
-    /// Attenuate using a caller-supplied delegate seed. This is useful when the session key was
-    /// created by the endpoint rather than by the delegating process.
+    /// Attenuate with a proof from the current holder and bind the child to an existing public
+    /// session key. The caller must possess the current holder's private key; a public key or a
+    /// delegate seed is never accepted as proof.
     pub fn attenuate_to(
         &self,
         root: CapabilityRoot,
-        delegator_holder: [u8; 32],
-        delegate_seed: [u8; 32],
+        delegator: &PrivateKey,
+        delegate_holder: [u8; 32],
         attenuation: &Attenuation,
+        rng: &mut dyn Rng,
     ) -> Result<Self, PolicyError> {
         let biscuit = self.parse(root)?;
         let current = token_holders(&biscuit)?;
-        if !current.contains(&delegator_holder) {
-            return Err(PolicyError::HolderMismatch);
-        }
-        let claims = token_claims(&biscuit)?;
-        validate_attenuation(&claims, attenuation)?;
-        let private = PrivateKey::from_bytes(&delegate_seed, Algorithm::Ed25519)
-            .map_err(|_| PolicyError::InvalidToken)?;
-        let keypair = KeyPair::from(&private);
-        let holder: [u8; 32] = keypair
+        let delegator_keypair = KeyPair::from(delegator);
+        let delegator_holder: [u8; 32] = delegator_keypair
             .public()
             .to_bytes()
             .try_into()
             .map_err(|_| PolicyError::InvalidToken)?;
-        let source = attenuation_source(attenuation, holder, claims.expires)?;
+        if !current.contains(&delegator_holder) {
+            return Err(PolicyError::HolderMismatch);
+        }
+        let claims = token_claims_with_holders(&biscuit, &current)?;
+        validate_attenuation(&claims, attenuation)?;
+        let _delegate = PublicKey::from_bytes(&delegate_holder, Algorithm::Ed25519)
+            .map_err(|_| PolicyError::InvalidToken)?;
+        let source = attenuation_source(attenuation, delegate_holder, claims.expires)?;
         let block = biscuit_auth::BlockBuilder::new()
             .code(source)
             .map_err(|_| PolicyError::InvalidToken)?;
         let third_party = biscuit
             .third_party_request()
             .map_err(|_| PolicyError::InvalidToken)?
-            .create_block(&keypair.private(), block)
+            .create_block(delegator, block)
             .map_err(|_| PolicyError::InvalidToken)?;
-        let next_keypair = KeyPair::from(&keypair.private());
+        let mut rng_ref = rng;
+        let next_keypair = KeyPair::new_with_rng(Algorithm::Ed25519, &mut rng_ref);
         let child = biscuit
-            .append_third_party_with_keypair(keypair.public(), third_party, next_keypair)
+            .append_third_party_with_keypair(delegator_keypair.public(), third_party, next_keypair)
             .map_err(|_| PolicyError::InvalidToken)?;
         CapabilityToken::from_bytes(child.to_vec().map_err(|_| PolicyError::InvalidToken)?)
     }
@@ -333,26 +281,6 @@ pub struct Attenuation {
     pub constraints: BTreeSet<Constraint>,
 }
 
-/// Result of generated-key attenuation.
-pub struct DelegatedCapability {
-    /// The attenuated token.
-    pub token: CapabilityToken,
-    holder: Zeroizing<[u8; 32]>,
-}
-
-impl DelegatedCapability {
-    /// The holder's public session key. The endpoint keeps the corresponding private session
-    /// material in its own session layer.
-    pub fn holder_public(&self) -> Result<[u8; 32], PolicyError> {
-        Ok(*self.holder)
-    }
-
-    /// Consume the result and return the token while keeping the holder secret private.
-    pub fn into_token(self) -> CapabilityToken {
-        self.token
-    }
-}
-
 /// A verified capability result used by the six-conjunct authority function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenVerification {
@@ -380,24 +308,13 @@ impl TokenVerification {
 
     /// Check token scope against a request.
     pub fn scopes_operation(&self, operation: &OperationRequest) -> bool {
-        let space_ok = operation.space.is_none_or(|space| {
-            let text = format!("space:{space}");
-            self.scopes.is_empty() || self.scopes.contains(&text)
-        });
-        let thread_ok = operation.thread.is_none_or(|thread| {
-            let text = format!("thread:{thread}");
-            self.scopes.is_empty() || self.scopes.contains(&text)
-        });
-        let op_ok = self
-            .scopes
-            .iter()
-            .all(|scope| !scope.starts_with("op:") || *scope == format!("op:{}", operation.op));
-        space_ok && thread_ok && op_ok
+        scopes_allow(&self.scopes, operation)
     }
 }
 
 /// Verify a token at one action boundary. Time facts are injected into the authorizer; no wall
 /// clock is read by this function.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_capability(
     token: &CapabilityToken,
     root: CapabilityRoot,
@@ -406,6 +323,7 @@ pub fn verify_capability(
     audience: &str,
     holder: [u8; 32],
     revoked: &[Vec<u8>],
+    revocation_as_of: Timestamp,
 ) -> Result<TokenVerification, PolicyError> {
     let biscuit = token.parse(root)?;
     let ids = biscuit.revocation_identifiers();
@@ -415,7 +333,12 @@ pub fn verify_capability(
     {
         return Err(PolicyError::TokenRevoked);
     }
-    let claims = token_claims(&biscuit)?;
+    let age = now.saturating_since(revocation_as_of);
+    if revocation_as_of > now || age > defaults::REVOCATION_FEED_FRESHNESS {
+        return Err(PolicyError::PolicyInputStale);
+    }
+    let holders = token_holders(&biscuit)?;
+    let claims = token_claims_with_holders(&biscuit, &holders)?;
     if claims.audience != audience {
         return Err(PolicyError::PolicyDenied);
     }
@@ -432,18 +355,52 @@ pub fn verify_capability(
     params.insert("holder".to_owned(), Term::Bytes(holder.to_vec()));
     params.insert("audience".to_owned(), Term::Str(audience.to_owned()));
     params.insert("operation".to_owned(), Term::Str(operation.op.clone()));
+    let mut source = String::from(
+        r#"
+            time({now});
+            request_holder({holder});
+            request_audience({audience});
+            operation({operation});
+        "#,
+    );
+    if let Some(space) = operation.space {
+        params.insert(
+            "request_space".to_owned(),
+            Term::Bytes(space.as_bytes().to_vec()),
+        );
+        source.push_str("request_space({request_space});\n");
+    }
+    if let Some(thread) = operation.thread {
+        params.insert(
+            "request_thread".to_owned(),
+            Term::Bytes(thread.as_bytes().to_vec()),
+        );
+        source.push_str("request_thread({request_thread});\n");
+    }
+    if let Some(target) = operation.target {
+        params.insert(
+            "request_target".to_owned(),
+            Term::Bytes(target.as_bytes().to_vec()),
+        );
+        source.push_str("request_target({request_target});\n");
+    }
+    params.insert(
+        "request_wake".to_owned(),
+        Term::Integer(wake_value(operation.wake_requested)),
+    );
+    source.push_str("request_wake({request_wake});\n");
+    params.insert(
+        "request_effect".to_owned(),
+        Term::Integer(effect_value(operation.effect_class)),
+    );
+    source.push_str("request_effect({request_effect});\n");
+    if let Some(budget) = &operation.budget {
+        params.insert("request_budget".to_owned(), Term::Str(budget.clone()));
+        source.push_str("request_budget({request_budget});\n");
+    }
+    source.push_str("allow if right($o), operation($o);\n");
     let mut authorizer = AuthorizerBuilder::new()
-        .code_with_params(
-            r#"
-                time({now});
-                request_holder({holder});
-                request_audience({audience});
-                operation({operation});
-                allow if right($o), operation($o);
-            "#,
-            params,
-            HashMap::new(),
-        )
+        .code_with_params(source, params, HashMap::new())
         .map_err(|_| PolicyError::InvalidToken)?
         .set_limits(biscuit_auth::AuthorizerLimits {
             max_facts: MAX_FACTS,
@@ -456,7 +413,6 @@ pub fn verify_capability(
         .authorize()
         .map_err(|_| PolicyError::PolicyDenied)?;
 
-    let holders = token_holders(&biscuit)?;
     if !holders.contains(&holder) {
         return Err(PolicyError::HolderMismatch);
     }
@@ -476,7 +432,10 @@ pub fn verify_capability(
         issued_at: claims.issued_at,
         expires: claims.expires,
     };
-    if !verification.scopes_operation(operation) {
+    if !verification.scopes_operation(operation)
+        || !crate::authority::InheritedConstraints::new(verification.constraints.clone())
+            .permits(operation, None)
+    {
         return Err(PolicyError::PolicyDenied);
     }
     Ok(verification)
@@ -491,7 +450,103 @@ fn validate_claims(now: Timestamp, claims: &CapabilityClaims) -> Result<(), Poli
     {
         return Err(PolicyError::InvalidToken);
     }
+    claims
+        .scopes
+        .iter()
+        .try_for_each(|scope| validate_scope(scope))?;
     enforce_lifetime(claims.issued_at, claims.expires, &claims.rights)
+}
+
+fn right_requires_sensitive_lifetime(right: &Right) -> bool {
+    let value = right.as_str();
+    matches!(
+        value,
+        "spend"
+            | "secret"
+            | "declassify"
+            | "admit"
+            | "invite"
+            | "bridge:attach"
+            | "call:start"
+            | "call:join"
+            | "effect:e2"
+            | "effect:e3"
+    ) || value.starts_with("spend:")
+        || value.starts_with("secret:")
+        || value.starts_with("relay:")
+        || value.starts_with("webhook:register:")
+        || matches!(
+            value,
+            "link:create:L1" | "link:create:L2" | "link:create:L3"
+        )
+}
+
+fn validate_scope(scope: &str) -> Result<(), PolicyError> {
+    let (kind, value) = scope.split_once(':').ok_or(PolicyError::InvalidToken)?;
+    if value.is_empty()
+        || !matches!(kind, "space" | "thread" | "op")
+        || value.contains('"')
+        || value.contains('\\')
+    {
+        return Err(PolicyError::InvalidToken);
+    }
+    Ok(())
+}
+
+fn scopes_allow(scopes: &BTreeSet<String>, operation: &OperationRequest) -> bool {
+    if scopes.is_empty() {
+        return true;
+    }
+    let mut spaces = BTreeSet::new();
+    let mut threads = BTreeSet::new();
+    let mut operations = BTreeSet::new();
+    for scope in scopes {
+        let Some((kind, value)) = scope.split_once(':') else {
+            return false;
+        };
+        match kind {
+            "space" => {
+                spaces.insert(value);
+            }
+            "thread" => {
+                threads.insert(value);
+            }
+            "op" => {
+                operations.insert(value);
+            }
+            _ => return false,
+        }
+    }
+    let space_string = operation.space.map(|space| space.to_string());
+    let thread_string = operation.thread.map(|thread| thread.to_string());
+    let space_ok = spaces.is_empty()
+        || space_string
+            .as_deref()
+            .is_some_and(|space| spaces.contains(space));
+    let thread_ok = threads.is_empty()
+        || thread_string
+            .as_deref()
+            .is_some_and(|thread| threads.contains(thread))
+        || (threads.is_empty() && space_ok);
+    let op_ok = operations.is_empty() || operations.contains(operation.op.as_str());
+    space_ok && thread_ok && op_ok
+}
+
+fn wake_value(level: WakeLevel) -> i64 {
+    match level {
+        WakeLevel::None => 0,
+        WakeLevel::Normal => 1,
+        WakeLevel::Urgent => 2,
+        WakeLevel::Interrupt => 3,
+    }
+}
+
+fn effect_value(effect: EffectClass) -> i64 {
+    match effect {
+        EffectClass::E1 => 1,
+        EffectClass::E2 => 2,
+        EffectClass::E3 => 3,
+    }
 }
 
 fn enforce_lifetime(
@@ -500,7 +555,7 @@ fn enforce_lifetime(
     rights: &BTreeSet<Right>,
 ) -> Result<(), PolicyError> {
     let lifetime = expires.saturating_since(issued_at);
-    let max = if rights.iter().any(Right::requires_sensitive_token_lifetime) {
+    let max = if rights.iter().any(right_requires_sensitive_lifetime) {
         defaults::CAPABILITY_TOKEN_LIFETIME
     } else {
         defaults::CAPABILITY_TOKEN_LIFETIME
@@ -508,7 +563,7 @@ fn enforce_lifetime(
             .unwrap_or(defaults::CAPABILITY_TOKEN_LIFETIME)
     };
     if lifetime > max {
-        let parameter = if rights.iter().any(Right::requires_sensitive_token_lifetime) {
+        let parameter = if rights.iter().any(right_requires_sensitive_lifetime) {
             Param::CapabilityTokenLifetimeSensitive
         } else {
             Param::CapabilityTokenLifetime
@@ -532,12 +587,11 @@ fn validate_attenuation(
             rights,
         )?;
     }
-    if attenuation
-        .scopes
-        .iter()
-        .any(|scope| !claims.scopes.is_empty() && !claims.scopes.contains(scope))
-    {
-        return Err(PolicyError::PolicyDenied);
+    for scope in &attenuation.scopes {
+        validate_scope(scope)?;
+        if !claims.scopes.is_empty() && !claims.scopes.contains(scope) {
+            return Err(PolicyError::PolicyDenied);
+        }
     }
     if let Some(expires) = attenuation.expires
         && (expires < claims.issued_at || expires > claims.expires)
@@ -563,11 +617,8 @@ fn attenuation_source(
             "check if operation($o), {{{set}}}.contains($o);\n"
         ));
     }
-    if !attenuation.scopes.is_empty() {
-        for scope in &attenuation.scopes {
-            source.push_str(&format!("allowed_scope(\"{}\");\n", escape(scope)));
-        }
-        source.push_str("check if request_scope($s), allowed_scope($s);\n");
+    for scope in &attenuation.scopes {
+        source.push_str(&format!("scope(\"{}\");\n", escape(scope)));
     }
     if let Some(expires) = attenuation.expires {
         if expires > parent_expiry {
@@ -587,7 +638,10 @@ fn attenuation_source(
     Ok(source)
 }
 
-fn token_claims(biscuit: &Biscuit) -> Result<CapabilityClaims, PolicyError> {
+fn token_claims_with_holders(
+    biscuit: &Biscuit,
+    proven_holders: &BTreeSet<[u8; 32]>,
+) -> Result<CapabilityClaims, PolicyError> {
     let mut authorizer = biscuit
         .authorizer()
         .map_err(|_| PolicyError::InvalidToken)?;
@@ -597,7 +651,7 @@ fn token_claims(biscuit: &Biscuit) -> Result<CapabilityClaims, PolicyError> {
     let audience: Vec<(String,)> = authorizer
         .query_with_limits("x($x) <- audience($x)", limits())
         .map_err(|_| PolicyError::InvalidToken)?;
-    let holders: Vec<(Vec<u8>,)> = authorizer
+    let authority_holders: Vec<(Vec<u8>,)> = authorizer
         .query_with_limits("x($x) <- holder($x)", limits())
         .map_err(|_| PolicyError::InvalidToken)?;
     let issued: Vec<(std::time::SystemTime,)> = authorizer
@@ -616,7 +670,7 @@ fn token_claims(biscuit: &Biscuit) -> Result<CapabilityClaims, PolicyError> {
         .map(|v| v.0)
         .next()
         .ok_or(PolicyError::InvalidToken)?;
-    let holder = holders
+    let holder = authority_holders
         .into_iter()
         .map(|v| v.0)
         .next()
@@ -648,14 +702,26 @@ fn token_claims(biscuit: &Biscuit) -> Result<CapabilityClaims, PolicyError> {
     let scope_facts: Vec<(String,)> = authorizer
         .query_with_limits("x($x) <- scope($x)", limits())
         .map_err(|_| PolicyError::InvalidToken)?;
-    let scopes = scope_facts.into_iter().map(|v| v.0).collect();
+    let mut scopes = scope_facts
+        .into_iter()
+        .map(|v| v.0)
+        .collect::<BTreeSet<_>>();
     let constraint_facts: Vec<(String,)> = authorizer
         .query_with_limits("x($x) <- constraint($x)", limits())
         .map_err(|_| PolicyError::InvalidToken)?;
-    let constraints = constraint_facts
+    let mut constraints = constraint_facts
         .into_iter()
         .map(|v| parse_constraint(&v.0))
         .collect::<Result<BTreeSet<_>, _>>()?;
+    if !proven_holders.is_empty() {
+        scopes.extend(query_trusted_strings(biscuit, "scope($x)", proven_holders)?);
+        constraints.extend(
+            query_trusted_strings(biscuit, "constraint($x)", proven_holders)?
+                .into_iter()
+                .map(|value| parse_constraint(&value))
+                .collect::<Result<BTreeSet<_>, _>>()?,
+        );
+    }
     Ok(CapabilityClaims {
         issuer,
         audience,
@@ -672,40 +738,78 @@ fn token_holders(biscuit: &Biscuit) -> Result<BTreeSet<[u8; 32]>, PolicyError> {
     let mut authorizer = biscuit
         .authorizer()
         .map_err(|_| PolicyError::InvalidToken)?;
-    let mut result = BTreeSet::new();
     let holder_facts: Vec<(Vec<u8>,)> = authorizer
         .query_with_limits("x($x) <- holder($x)", limits())
         .map_err(|_| PolicyError::InvalidToken)?;
-    for (bytes,) in holder_facts {
-        if let Ok(bytes) = bytes.try_into() {
-            result.insert(bytes);
+    let mut proven = holder_facts
+        .into_iter()
+        .filter_map(|(bytes,)| bytes.try_into().ok())
+        .collect::<BTreeSet<[u8; 32]>>();
+    if proven.is_empty() {
+        return Err(PolicyError::InvalidToken);
+    }
+
+    // A delegate fact is meaningful only when it came from a block signed by a holder already
+    // proven. Re-evaluate this fixed point with Biscuit's signer scopes; merely appearing as a
+    // block key or as an external signer is not proof of possession of the current holder key.
+    for _ in 0..=biscuit.block_count() {
+        let delegates = query_trusted_bytes(biscuit, "delegate_to($x)", &proven)?;
+        let before = proven.len();
+        proven.extend(
+            delegates
+                .into_iter()
+                .filter_map(|bytes| <Vec<u8> as TryInto<[u8; 32]>>::try_into(bytes).ok()),
+        );
+        if proven.len() == before {
+            break;
         }
     }
-    let delegate_facts: Vec<(Vec<u8>,)> = authorizer
-        .query_with_limits("x($x) <- delegate_to($x)", limits())
+    Ok(proven)
+}
+
+fn query_trusted_strings(
+    biscuit: &Biscuit,
+    predicate: &str,
+    holders: &BTreeSet<[u8; 32]>,
+) -> Result<Vec<String>, PolicyError> {
+    let mut authorizer = biscuit
+        .authorizer()
         .map_err(|_| PolicyError::InvalidToken)?;
-    for (bytes,) in delegate_facts {
-        if let Ok(bytes) = bytes.try_into() {
-            result.insert(bytes);
-        }
+    let rule = trusted_rule(predicate, holders)?;
+    authorizer
+        .query_with_limits(rule, limits())
+        .map(|facts: Vec<(String,)>| facts.into_iter().map(|(value,)| value).collect())
+        .map_err(|_| PolicyError::InvalidToken)
+}
+
+fn query_trusted_bytes(
+    biscuit: &Biscuit,
+    predicate: &str,
+    holders: &BTreeSet<[u8; 32]>,
+) -> Result<Vec<Vec<u8>>, PolicyError> {
+    let mut authorizer = biscuit
+        .authorizer()
+        .map_err(|_| PolicyError::InvalidToken)?;
+    let rule = trusted_rule(predicate, holders)?;
+    authorizer
+        .query_with_limits(rule, limits())
+        .map(|facts: Vec<(Vec<u8>,)>| facts.into_iter().map(|(value,)| value).collect())
+        .map_err(|_| PolicyError::InvalidToken)
+}
+
+fn trusted_rule(predicate: &str, holders: &BTreeSet<[u8; 32]>) -> Result<Rule, PolicyError> {
+    let mut source = format!("x($x) <- {predicate} trusting authority");
+    for index in 0..holders.len() {
+        source.push_str(&format!(", {{k{index}}}"));
     }
-    for index in 0..biscuit.block_count() {
-        let keys = biscuit
-            .block_public_keys(index)
-            .map_err(|_| PolicyError::InvalidToken)?
-            .into_inner();
-        for key in keys {
-            if let Ok(bytes) = key.to_bytes().try_into() {
-                result.insert(bytes);
-            }
-        }
+    let mut rule: Rule = source.parse().map_err(|_| PolicyError::InvalidToken)?;
+    for (index, holder) in holders.iter().enumerate() {
+        let key = PublicKey::from_bytes(holder, Algorithm::Ed25519)
+            .map_err(|_| PolicyError::InvalidToken)?;
+        rule.set_scope(&format!("k{index}"), key)
+            .map_err(|_| PolicyError::InvalidToken)?;
     }
-    for key in biscuit.external_public_keys().into_iter().flatten() {
-        if let Ok(bytes) = key.to_bytes().try_into() {
-            result.insert(bytes);
-        }
-    }
-    Ok(result)
+    Ok(rule)
 }
 
 fn constraint_text(constraint: &Constraint) -> String {
@@ -726,13 +830,50 @@ fn parse_constraint(value: &str) -> Result<Constraint, PolicyError> {
     if let Some(value) = value.strip_prefix("operation:") {
         return Ok(Constraint::Operation(value.to_owned()));
     }
+    if let Some(value) = value.strip_prefix("space:") {
+        return value
+            .parse()
+            .map(Constraint::Space)
+            .map_err(|_| PolicyError::InvalidToken);
+    }
+    if let Some(value) = value.strip_prefix("thread:") {
+        let (space, thread) = value.split_once(':').ok_or(PolicyError::InvalidToken)?;
+        return Ok(Constraint::Thread(
+            space.parse().map_err(|_| PolicyError::InvalidToken)?,
+            thread.parse().map_err(|_| PolicyError::InvalidToken)?,
+        ));
+    }
+    if let Some(value) = value.strip_prefix("target:") {
+        return value
+            .parse()
+            .map(Constraint::Target)
+            .map_err(|_| PolicyError::InvalidToken);
+    }
+    if let Some(value) = value.strip_prefix("wake:") {
+        return value
+            .parse()
+            .map(Constraint::WakeCeiling)
+            .map_err(|_| PolicyError::InvalidToken);
+    }
+    if let Some(value) = value.strip_prefix("enforcement:") {
+        return value
+            .parse()
+            .map(Constraint::MinimumEnforcement)
+            .map_err(|_| PolicyError::InvalidToken);
+    }
+    if let Some(value) = value.strip_prefix("controller:") {
+        return value
+            .parse()
+            .map(Constraint::MinimumControllerSeparation)
+            .map_err(|_| PolicyError::InvalidToken);
+    }
     if let Some(value) = value.strip_prefix("named:") {
         return Ok(Constraint::Named(value.to_owned()));
     }
     if value == "no-external-effects" {
         return Ok(Constraint::NoExternalEffects);
     }
-    Ok(Constraint::Named(value.to_owned()))
+    Err(PolicyError::InvalidToken)
 }
 
 fn bytes_literal(bytes: &[u8; 32]) -> String {
