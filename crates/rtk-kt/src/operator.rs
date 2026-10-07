@@ -1,69 +1,72 @@
-//! Signed operator statements and A4's dated gateway-key configuration rule.
+//! Signed operator statements and witnessed daily gateway configurations (§3.8, A4).
 
+use crate::{
+    CheckpointNote, FreshHead, KtError, KtFreshness, TransparencyPublicKey, WitnessPolicy,
+    evaluate_freshness, verify_consistency, verify_inclusion,
+};
 use rtk_crypto::{KeyClass, SigningKey, StatementClass, VerifyingKey};
 use rtk_proto::{Signed, Statement};
-pub const OPERATOR_STATEMENT: StatementClass =
-    StatementClass::new("ratatoskr.kt.operator-statement", KeyClass::Broker);
-use crate::error::KtError;
-use crate::log::verify_inclusion;
-use crate::witness::validate_staleness_bound;
 use rtk_types::{DurationMs, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// A gateway key configuration valid for one UTC day only.
+pub const OPERATOR_STATEMENT: StatementClass =
+    StatementClass::new("ratatoskr.kt.operator-statement", KeyClass::Broker);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayKeyConfig {
-    /// Broker identity (opaque digest).
     pub broker: [u8; 32],
-    /// UTC day number since the Unix epoch.
     pub utc_day: u64,
-    /// Exactly one gateway endpoint.
     pub gateway: String,
-    /// Digest of the gateway's OHTTP key configuration.
     pub key_config_digest: [u8; 32],
-    /// Publication time; must precede the UTC day start.
-    pub published_at: Timestamp,
-    /// Revocation state.
     pub revoked: bool,
 }
-
-/// The signed operator statement carried in the release transparency log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OperatorStatement {
-    /// Operator identity.
-    pub operator: String,
-    /// Jurisdiction statement.
-    pub jurisdiction: String,
-    /// Client-IP retention statement.
-    pub client_ip_retention: String,
-    /// Other Ratatoskr roles held by this operator.
-    pub roles: Vec<String>,
-    /// At-rest encryption declaration.
-    pub at_rest_encryption: String,
-    /// Backup retention declaration in milliseconds.
-    pub backup_retention_ms: Option<u64>,
-    /// One or more dated gateway configurations; verification enforces at most one per day.
-    pub gateway_configs: Vec<GatewayKeyConfig>,
-    /// Sequenced time.
-    pub sequenced_at: Timestamp,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperatorRole {
+    ReleaseSigner,
+    EnrollmentService,
+    KtWitness,
+    Proxy,
+    Custodian,
+    Gateway,
+    Bridge,
+    ObliviousRelay,
+    OpaqueServer,
+    MediaForwarder,
 }
 
-/// Broker-signed operator statement; the release log authenticates its publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorStatement {
+    pub operator: String,
+    pub jurisdiction: String,
+    pub client_ip_retention: String,
+    pub session_log_retention: String,
+    pub audit_log_retention: String,
+    pub delivery_record_retention: String,
+    pub link_webhook_log_retention: String,
+    pub join_request_retention: String,
+    pub call_metadata_retention: String,
+    pub roles: BTreeSet<OperatorRole>,
+    pub at_rest_encryption: String,
+    pub backup_retention_ms: Option<u64>,
+    pub legal_demand_policy: String,
+    pub transparency_report_cadence: String,
+    pub gateway_configs: Vec<GatewayKeyConfig>,
+}
 pub type SignedOperatorStatement = Signed<OperatorStatement>;
 impl Statement for OperatorStatement {
     fn statement_class(&self) -> StatementClass {
         OPERATOR_STATEMENT
     }
 }
-
 impl OperatorStatement {
-    /// Canonical digest used by the signature and release log leaf.
     pub fn digest(&self) -> Result<[u8; 32], KtError> {
-        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(self)?))
+        Ok(rtk_crypto::sha256(&rtk_crypto::signed_bytes(
+            OPERATOR_STATEMENT,
+            self,
+        )?))
     }
 }
-
 pub fn sign_operator_statement(
     statement: OperatorStatement,
     signer: &SigningKey,
@@ -71,96 +74,166 @@ pub fn sign_operator_statement(
     Ok(Signed::sign(statement, signer)?)
 }
 
-/// Verify the operator signature and exact release-log inclusion leaf.
+/// Verify the exact statement against an authenticated current release-log head. The driver pins
+/// that release log in evaluate_freshness; no bare head or claimed head age can satisfy this gate.
 pub fn verify_operator_statement(
     signed: &SignedOperatorStatement,
     key: &VerifyingKey,
-    log_head: &crate::log::LogHead,
+    freshness: &KtFreshness,
     log_index: u64,
-    log_leaf: &[u8],
     inclusion_proof: &[u8],
+    now: Timestamp,
 ) -> Result<(), KtError> {
-    validate_gateway_configs(&signed.statement.gateway_configs)?;
-    let digest = signed.statement.digest()?;
     signed.verify(key)?;
-    if log_leaf != digest.as_slice() {
-        return Err(KtError::SignatureInvalid);
-    }
-    verify_inclusion(log_head, log_index, log_leaf, inclusion_proof)
-        .map_err(|_| KtError::ReleaseNotLogged)
+    validate_gateway_configs(&signed.statement.gateway_configs)?;
+    let fresh = freshness.require_fresh(now)?;
+    verify_inclusion(
+        fresh.head(),
+        log_index,
+        &signed.statement.digest()?,
+        inclusion_proof,
+    )
+    .map_err(|_| KtError::ReleaseNotLogged)
 }
-
-/// Check the A4 operator-statement invariant: one non-revoked gateway/key configuration per UTC
-/// day, published before that day starts.
 pub fn validate_gateway_configs(configs: &[GatewayKeyConfig]) -> Result<(), KtError> {
-    let mut days = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for config in configs {
-        if config.gateway.is_empty()
-            || config.published_at.as_millis() / 86_400_000 >= config.utc_day
-            || !days.insert(config.utc_day)
-        {
+        if config.gateway.trim().is_empty() || !seen.insert((config.broker, config.utc_day)) {
             return Err(KtError::GatewayKeyConfigInvalid);
         }
     }
     Ok(())
 }
 
-/// Cache enforcing one current gateway configuration per broker and UTC day.
-#[derive(Clone, Debug, Default)]
+/// One broker's pinned trust and observed daily configurations. A signed, included contradictory
+/// configuration suspends the day even when it is late or its witnesses are now stale.
 pub struct GatewayKeyConfigCache {
-    by_day: BTreeMap<u64, GatewayKeyConfig>,
-    suspended_until: Option<u64>,
+    broker: [u8; 32],
+    operator_key: VerifyingKey,
+    origin: String,
+    log_key: TransparencyPublicKey,
+    witnesses: WitnessPolicy,
+    by_day: BTreeMap<u64, (GatewayKeyConfig, Timestamp)>,
+    suspended: BTreeSet<u64>,
 }
-
 impl GatewayKeyConfigCache {
-    /// Create an empty cache.
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(
+        broker: [u8; 32],
+        operator_key: VerifyingKey,
+        origin: impl Into<String>,
+        log_key: TransparencyPublicKey,
+        witnesses: WitnessPolicy,
+    ) -> Result<Self, KtError> {
+        witnesses.validate()?;
+        Ok(Self {
+            broker,
+            operator_key,
+            origin: origin.into(),
+            log_key,
+            witnesses,
+            by_day: BTreeMap::new(),
+            suspended: BTreeSet::new(),
+        })
     }
-
-    /// Accept today's witnessed configuration. A duplicate or revocation suspends until next day.
+    #[allow(clippy::too_many_arguments)]
     pub fn accept(
         &mut self,
-        config: GatewayKeyConfig,
-        today: u64,
-        head_age: DurationMs,
+        signed: &SignedOperatorStatement,
+        publication: &CheckpointNote,
+        index: u64,
+        inclusion: &[u8],
+        current: &CheckpointNote,
+        consistency: &[u8],
+        now: Timestamp,
         max_staleness: DurationMs,
     ) -> Result<(), KtError> {
-        validate_staleness_bound(max_staleness)?;
-        if config.utc_day != today
-            || config.gateway.is_empty()
-            || config.revoked
-            || head_age > max_staleness
-            || config.published_at.as_millis() / 86_400_000 >= today
-        {
-            if config.utc_day == today && config.revoked {
-                self.suspended_until = Some(today.saturating_add(1));
-            }
-            return Err(KtError::GatewayKeyConfigInvalid);
+        crate::validate_staleness_bound(max_staleness)?;
+        signed.verify(&self.operator_key)?;
+        if publication.head().origin != self.origin {
+            return Err(KtError::SignatureInvalid);
         }
-        if self.by_day.contains_key(&today) {
-            self.suspended_until = Some(today.saturating_add(1));
+        publication.verify_log_signature(&self.log_key)?;
+        verify_inclusion(
+            publication.head(),
+            index,
+            &signed.statement.digest()?,
+            inclusion,
+        )?;
+        let today = now.as_millis() / 86_400_000;
+        self.by_day.retain(|day, _| *day >= today);
+        self.suspended.retain(|day| *day >= today);
+        let configs = signed
+            .statement
+            .gateway_configs
+            .iter()
+            .filter(|c| c.broker == self.broker && c.utc_day == today)
+            .collect::<Vec<_>>();
+        if self.suspended.contains(&today) {
             return Err(KtError::ObliviousFetchSuspended);
         }
-        self.by_day.insert(today, config);
+        if configs.len() > 1
+            || configs.iter().any(|config| config.revoked)
+            || configs.first().is_some_and(|config| {
+                self.by_day
+                    .get(&today)
+                    .is_some_and(|(old, _)| old != *config)
+            })
+        {
+            self.suspended.insert(today);
+            return Err(KtError::ObliviousFetchSuspended);
+        }
+        let config = configs.first().ok_or(KtError::GatewayKeyConfigInvalid)?;
+        validate_gateway_configs(&signed.statement.gateway_configs)?;
+        // Actual quorum timestamps establish prepublication; the operator's own timestamp is
+        // deliberately absent. Requiring an old inclusion plus consistency proves current use.
+        let before_day = Timestamp::from_millis(
+            today
+                .checked_mul(86_400_000)
+                .and_then(|t| t.checked_sub(1))
+                .ok_or(KtError::GatewayKeyConfigInvalid)?,
+        );
+        evaluate_freshness(
+            publication,
+            None,
+            &[],
+            &self.witnesses,
+            before_day,
+            DurationMs::from_hours(24),
+            &self.origin,
+            &self.log_key,
+        )?
+        .require_fresh(before_day)
+        .map_err(|_| KtError::GatewayKeyConfigInvalid)?;
+        let freshness = evaluate_freshness(
+            current,
+            None,
+            &[],
+            &self.witnesses,
+            now,
+            max_staleness,
+            &self.origin,
+            &self.log_key,
+        )?;
+        let fresh: &FreshHead = freshness
+            .require_fresh(now)
+            .map_err(|_| KtError::GatewayKeyConfigInvalid)?;
+        verify_consistency(publication.head(), fresh.head(), consistency)
+            .map_err(|_| KtError::GatewayKeyConfigInvalid)?;
+        self.by_day
+            .insert(today, ((*config).clone(), fresh.expires_at()));
         Ok(())
     }
-
-    /// Record a revocation and suspend today's oblivious path.
-    pub fn revoke_today(&mut self, today: u64) {
-        self.suspended_until = Some(today.saturating_add(1));
-    }
-
-    /// Return the usable current-day configuration, if any.
-    pub fn current(&self, today: u64) -> Option<&GatewayKeyConfig> {
-        if self.suspended_until.is_some_and(|day| today < day) {
+    pub fn current(&self, now: Timestamp) -> Option<&GatewayKeyConfig> {
+        let day = now.as_millis() / 86_400_000;
+        if self.suspended.contains(&day) {
             return None;
         }
-        self.by_day.get(&today)
+        self.by_day
+            .get(&day)
+            .filter(|(_, expires)| now <= *expires)
+            .map(|(config, _)| config)
     }
-
-    /// Whether the cache is suspended through the current day.
-    pub fn is_suspended(&self, today: u64) -> bool {
-        self.suspended_until.is_some_and(|day| today < day)
+    pub fn is_suspended(&self, now: Timestamp) -> bool {
+        self.suspended.contains(&(now.as_millis() / 86_400_000))
     }
 }

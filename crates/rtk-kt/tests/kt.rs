@@ -229,34 +229,6 @@ fn a4_relay_and_daily_config_rules_are_fail_closed() {
     assert_eq!(selected.label, RelayLabel::Oblivious);
     let direct = select_relay(&[], None, Some("broker-op"), Some("broker-host")).unwrap();
     assert_eq!(direct.disclosure, Some(FetchDisclosure::HostSeesIp));
-    let mut cache = GatewayKeyConfigCache::new();
-    let config = GatewayKeyConfig {
-        broker: [1; 32],
-        utc_day: 10,
-        gateway: "gateway.example".to_owned(),
-        key_config_digest: [2; 32],
-        published_at: Timestamp::from_millis(9 * 86_400_000),
-        revoked: false,
-    };
-    cache
-        .accept(
-            config.clone(),
-            10,
-            DurationMs::from_mins(30),
-            DurationMs::from_hours(1),
-        )
-        .unwrap();
-    assert!(cache.current(10).is_some());
-    assert!(matches!(
-        cache.accept(
-            config,
-            10,
-            DurationMs::from_mins(30),
-            DurationMs::from_hours(1)
-        ),
-        Err(KtError::ObliviousFetchSuspended)
-    ));
-    assert!(cache.current(10).is_none());
 }
 
 #[test]

@@ -640,3 +640,212 @@ fn admission_sealing_and_self_monitor_use_the_exact_current_certificates() {
         observed.attributes[0].clone()
     )));
 }
+
+fn operator_statement(configs: Vec<GatewayKeyConfig>) -> SignedOperatorStatement {
+    sign_operator_statement(
+        OperatorStatement {
+            operator: "operator".into(),
+            jurisdiction: "US".into(),
+            client_ip_retention: "none".into(),
+            session_log_retention: "7d".into(),
+            audit_log_retention: "90d".into(),
+            delivery_record_retention: "7d".into(),
+            link_webhook_log_retention: "none".into(),
+            join_request_retention: "1d".into(),
+            call_metadata_retention: "none".into(),
+            roles: [OperatorRole::Gateway, OperatorRole::ObliviousRelay]
+                .into_iter()
+                .collect(),
+            at_rest_encryption: "volume encryption".into(),
+            backup_retention_ms: Some(DurationMs::from_days(7).as_millis()),
+            legal_demand_policy: "publish permitted requests".into(),
+            transparency_report_cadence: "quarterly".into(),
+            gateway_configs: configs,
+        },
+        &signer(70, KeyClass::Broker),
+    )
+    .unwrap()
+}
+fn gateway_config(day: u64, digest: u8) -> GatewayKeyConfig {
+    GatewayKeyConfig {
+        broker: [7; 32],
+        utc_day: day,
+        gateway: "gateway.example".into(),
+        key_config_digest: [digest; 32],
+        revoked: false,
+    }
+}
+fn gateway_cache() -> GatewayKeyConfigCache {
+    GatewayKeyConfigCache::new(
+        [7; 32],
+        signer(70, KeyClass::Broker).verifying_key(),
+        "release.test/log",
+        log_key().public_key(),
+        witness_policy(),
+    )
+    .unwrap()
+}
+#[test]
+fn operator_statement_is_exactly_included_at_a_fresh_authenticated_head() {
+    let statement = operator_statement(vec![]);
+    let (note, proof) = logged(
+        statement.statement.digest().unwrap().to_vec(),
+        "release.test/log",
+        now(),
+        &[1, 2],
+    );
+    let fresh = evaluate_freshness(
+        &note,
+        None,
+        &[],
+        &witness_policy(),
+        now(),
+        DurationMs::from_hours(1),
+        "release.test/log",
+        &log_key().public_key(),
+    )
+    .unwrap();
+    let key = signer(70, KeyClass::Broker).verifying_key();
+    verify_operator_statement(&statement, &key, &fresh, 0, &proof, now()).unwrap();
+    let mut changed = statement.clone();
+    changed.statement.audit_log_retention = "forever".into();
+    assert!(verify_operator_statement(&changed, &key, &fresh, 0, &proof, now()).is_err());
+    let changed =
+        sign_operator_statement(changed.statement, &signer(70, KeyClass::Broker)).unwrap();
+    assert!(verify_operator_statement(&changed, &key, &fresh, 0, &proof, now()).is_err());
+    assert!(
+        verify_operator_statement(&statement, &key, &KtFreshness::Unchecked, 0, &proof, now())
+            .is_err()
+    );
+    assert!(
+        verify_operator_statement(
+            &statement,
+            &key,
+            &fresh,
+            0,
+            &proof,
+            now().saturating_add(DurationMs::from_hours(2))
+        )
+        .is_err()
+    );
+    assert!(
+        sign_operator_statement(statement.statement, &signer(70, KeyClass::ReleaseSigner)).is_err()
+    );
+}
+
+#[test]
+fn daily_config_uses_witnessed_publication_and_suspends_even_for_late_or_stale_changes() {
+    let at = now().saturating_add(DurationMs::from_mins(10));
+    let before = now().checked_sub(DurationMs::from_mins(10)).unwrap();
+    let first = operator_statement(vec![gateway_config(31, 1)]);
+    let (published, proof) = logged(
+        first.statement.digest().unwrap().to_vec(),
+        "release.test/log",
+        before,
+        &[1, 2],
+    );
+    let (current, _) = logged(
+        first.statement.digest().unwrap().to_vec(),
+        "release.test/log",
+        at,
+        &[1, 2],
+    );
+    let accept = |cache: &mut GatewayKeyConfigCache,
+                  statement: &SignedOperatorStatement,
+                  publication: &CheckpointNote,
+                  proof: &[u8],
+                  current: &CheckpointNote| {
+        cache.accept(
+            statement,
+            publication,
+            0,
+            proof,
+            current,
+            &[],
+            at,
+            DurationMs::from_hours(1),
+        )
+    };
+    let mut cache = gateway_cache();
+    accept(&mut cache, &first, &published, &proof, &current).unwrap();
+    assert_eq!(cache.current(at), Some(&gateway_config(31, 1)));
+    // A replay of the same configuration is still one configuration.
+    accept(&mut cache, &first, &published, &proof, &current).unwrap();
+    for (day, pub_time, read_time) in [
+        (30, before, at),
+        (31, at, at),
+        (
+            31,
+            before,
+            before.checked_sub(DurationMs::from_hours(2)).unwrap(),
+        ),
+    ] {
+        let candidate = operator_statement(vec![gateway_config(day, 2)]);
+        let (publication, proof) = logged(
+            candidate.statement.digest().unwrap().to_vec(),
+            "release.test/log",
+            pub_time,
+            &[1, 2],
+        );
+        let (read, _) = logged(
+            candidate.statement.digest().unwrap().to_vec(),
+            "release.test/log",
+            read_time,
+            &[1, 2],
+        );
+        assert!(
+            accept(
+                &mut gateway_cache(),
+                &candidate,
+                &publication,
+                &proof,
+                &read
+            )
+            .is_err()
+        );
+    }
+    for (pub_time, read_time) in [
+        (at, at),
+        (
+            before,
+            before.checked_sub(DurationMs::from_hours(2)).unwrap(),
+        ),
+    ] {
+        let mut cache = gateway_cache();
+        accept(&mut cache, &first, &published, &proof, &current).unwrap();
+        let second = operator_statement(vec![gateway_config(31, 2)]);
+        let (publication, proof) = logged(
+            second.statement.digest().unwrap().to_vec(),
+            "release.test/log",
+            pub_time,
+            &[1, 2],
+        );
+        let (read, _) = logged(
+            second.statement.digest().unwrap().to_vec(),
+            "release.test/log",
+            read_time,
+            &[1, 2],
+        );
+        assert_eq!(
+            accept(&mut cache, &second, &publication, &proof, &read),
+            Err(KtError::ObliviousFetchSuspended)
+        );
+        assert!(cache.current(at).is_none());
+        assert!(cache.is_suspended(at));
+        assert!(!cache.is_suspended(at.saturating_add(DurationMs::from_days(1))));
+    }
+    let mut revoked = gateway_config(31, 1);
+    revoked.revoked = true;
+    let statement = operator_statement(vec![revoked]);
+    let (publication, proof) = logged(
+        statement.statement.digest().unwrap().to_vec(),
+        "release.test/log",
+        at,
+        &[1, 2],
+    );
+    assert_eq!(
+        accept(&mut cache, &statement, &publication, &proof, &publication),
+        Err(KtError::ObliviousFetchSuspended)
+    );
+    assert!(cache.current(at).is_none());
+}

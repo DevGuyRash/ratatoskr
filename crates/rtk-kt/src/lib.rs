@@ -47,8 +47,9 @@ pub use monitor::{
     monitor_principal, require_custodian_inclusion_at_fresh_head, require_inclusion_at_fresh_head,
 };
 pub use operator::{
-    GatewayKeyConfig, GatewayKeyConfigCache, OperatorStatement, SignedOperatorStatement,
-    sign_operator_statement, validate_gateway_configs, verify_operator_statement,
+    GatewayKeyConfig, GatewayKeyConfigCache, OperatorRole, OperatorStatement,
+    SignedOperatorStatement, sign_operator_statement, validate_gateway_configs,
+    verify_operator_statement,
 };
 pub use policy::{
     FreshHead, KT_EVIDENCE_STATUS, KtFreshness, StaleReason, WitnessList,
