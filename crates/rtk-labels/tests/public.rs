@@ -1300,9 +1300,21 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
             },
         )
         .unwrap();
+    assert!(
+        ledger
+            .entry(ledger_id)
+            .unwrap()
+            .live(Timestamp::from_millis(200))
+    );
     ledger
         .revoke(ledger_id, Timestamp::from_millis(1_000))
         .unwrap();
+    assert!(
+        !ledger
+            .entry(ledger_id)
+            .unwrap()
+            .live(Timestamp::from_millis(1_000))
+    );
     assert_eq!(
         ledger
             .entry(ledger_id)
