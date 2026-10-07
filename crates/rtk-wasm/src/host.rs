@@ -1,6 +1,6 @@
 use crate::*;
 use crate::{
-    instance::{Inner, InvocationLease},
+    instance::{EFFECT_REPORT_BYTES, EffectReservation, Inner, InvocationLease},
     meter::Meter,
     runtime::HostFunction,
 };
@@ -215,7 +215,10 @@ impl HostContext {
                     return Err(Error::Invalid(Invalid::Abi));
                 }
                 self.meter.charge(MeterAxis::Output, (b as u64).max(1))?;
-                self.meter.charge(MeterAxis::HostAllocation, 256)?;
+                let metadata = 2 * std::mem::size_of::<ExtensionOutput>() as u64
+                    + self.manifest.namespace.len() as u64
+                    + 128;
+                self.meter.charge(MeterAxis::HostAllocation, metadata)?;
                 let kind = if c == 0 {
                     None
                 } else {
@@ -511,8 +514,15 @@ impl HostContext {
             )?;
         }
         let (status, outcome) = match &result {
-            Ok(r) if r.status.is_success() => (OutcomeStatus::Done, None),
-            Ok(_) => (OutcomeStatus::FailedDefinite, Some(Outcome::PolicyDenied)),
+            Ok(response) => {
+                let status = gateway.http_outcome(&context, request, response);
+                let outcome = match status {
+                    OutcomeStatus::Done => None,
+                    OutcomeStatus::FailedDefinite => Some(Outcome::Failed),
+                    OutcomeStatus::Unknown => Some(Outcome::OutcomeUnknown { reason: None }),
+                };
+                (status, outcome)
+            }
             Err(e) if !progress.first_byte_written() => {
                 (OutcomeStatus::FailedDefinite, Some(e.outcome()))
             }
@@ -540,7 +550,7 @@ impl HostContext {
         }
         recorded?;
         let response = result.map_err(|_| Error::Host)?;
-        if !response.status.is_success() {
+        if status != OutcomeStatus::Done {
             return Err(Error::Refused(outcome.unwrap_or(Outcome::Failed)));
         }
         self.capability(&cap)?;
@@ -607,40 +617,22 @@ impl HostContext {
         context: &EffectContext,
         request: EffectRequest<'_>,
     ) -> Result<JournaledAttempt> {
-        // A durable started record owns reconciliation. Never start an external
-        // effect unless its bounded report slot has been retained locally.
-        self.meter.charge(MeterAxis::HostAllocation, 512)?;
-        if self
-            .inner
-            .control
-            .lock()
-            .map_err(|_| Error::Host)?
-            .effects
-            .len()
-            >= 256
-        {
-            return Err(Error::Refused(Outcome::Overloaded));
-        }
+        let reservation = EffectReservation::new(self.inner.clone())?;
+        self.meter
+            .charge(MeterAxis::HostAllocation, EFFECT_REPORT_BYTES)?;
         let attempt = self.wait(gateway.begin(context, request))?;
         if attempt.record.request_id != self.scope.request
             || attempt.record.effect_class != context.class
         {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        let mut control = self.inner.control.lock().map_err(|_| Error::Host)?;
-        if control.effects.len() >= 256 || control.effects.contains_key(&attempt.record.attempt_id)
-        {
-            return Err(Error::Refused(Outcome::Overloaded));
-        }
-        control.effects.insert(
-            attempt.record.attempt_id,
-            EffectReport {
-                generation: self.generation,
-                attempt: attempt.record.clone(),
-                status: OutcomeStatus::Unknown,
-                outcome: Some(Outcome::OutcomeUnknown { reason: None }),
-            },
-        );
+        reservation.retain(EffectReport {
+            generation: self.generation,
+            attempt: attempt.record.clone(),
+            status: OutcomeStatus::Unknown,
+            outcome: Some(Outcome::OutcomeUnknown { reason: None }),
+        })?;
+        self.meter.retain_allocation(EFFECT_REPORT_BYTES)?;
         Ok(attempt)
     }
     pub fn grow_memory(

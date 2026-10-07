@@ -8,6 +8,14 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 struct ProjectionGate;
 impl HostGateway for ProjectionGate {
+    fn http_outcome(
+        &self,
+        _: &EffectContext,
+        _: &NetworkRequest,
+        _: &rtk_net::HttpResponse,
+    ) -> rtk_proto::OutcomeStatus {
+        rtk_proto::OutcomeStatus::Unknown
+    }
     fn begin<'a>(
         &'a self,
         c: &'a EffectContext,
@@ -313,7 +321,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
       (import "rtk" "secret_use" (func $use (param i64 i64 i64) (result i64)))
       (import "rtk" "buffer_read" (func $read (param i64 i64 i64) (result i64)))
       (import "rtk" "emit" (func $emit (param i64 i64 i64) (result i64)))
-      (memory (export "memory") 1) (data (i32.const 0) "{escaped}")
+      (memory (export "memory") 1) (data (i32.const 0) "{escaped}") (func (export "health_check") (result i32) i32.const 0)
       (func (export "run") (result i32) i64.const 0 i64.const {} i64.const 0 call $use i64.const 4096 i64.const 32 call $read drop i64.const 4096 i64.const 9 i64.const 0 call $emit drop i32.const 0))"#,
         bytes.len()
     );

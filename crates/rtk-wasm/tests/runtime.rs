@@ -348,3 +348,67 @@ fn concurrent_invocations_cannot_overspend_instance_fuel() {
         assert_eq!(instance.active_invocations().unwrap(), 0);
     }
 }
+
+#[test]
+fn broker_input_contains_only_scoped_public_metadata() {
+    use rtk_proto::*;
+    use rtk_types::*;
+    let s = scope();
+    let mut header = PublicHeader {
+        space: s.space,
+        thread: ThreadId::from_bytes([5; 16]),
+        sender_device: DeviceId::from_bytes([6; 16]),
+        kind: Kind::Text,
+        op_class: OpClass::Inform,
+        request_id: s.request,
+        parent_request: None,
+        ancestry_digest: AncestryDigest::root(&s.space, &s.request),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: Generation(1),
+        size_bucket: SizeBucket(1024),
+        audience: Audience::ThreadSubscribers,
+        wake_requested: WakeLevel::None,
+        wake_targets: Default::default(),
+        budget_claim: None,
+        burn_class: HeaderBurnClass::default(),
+        retention_class: RetentionClass::default(),
+        effect_class: None,
+        idempotency_key: IdempotencyKey([0; 16]),
+        content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+        policy_generation: Generation(1),
+        capability_ref: None,
+        prev_link: ChainLink::GENESIS,
+    };
+    let mut m = manifest([Capability::Metadata]);
+    m.side = Side::Broker;
+    let w = module(
+        &["metadata_len"],
+        "i64.const 0 i64.const 0 i64.const 0 call $metadata_len i32.wrap_i64",
+    );
+    let instance = ExtensionInstance::install(
+        RegistrationId::from_bytes([4; 16]),
+        compiled(&WasmiHost::new(), m, &w),
+        Placement::Broker,
+        Budgets::default(),
+        HostServices::default(),
+    )
+    .unwrap();
+    authorize(&instance, [Capability::Metadata]);
+    assert_eq!(
+        instance
+            .invoke(s.clone(), InvocationInput::Broker(header.clone()))
+            .unwrap()
+            .value as usize,
+        rtk_codec::to_vec(&header).unwrap().len()
+    );
+    header.space = SpaceId::from_bytes([9; 16]);
+    assert_eq!(
+        instance
+            .invoke(s, InvocationInput::Broker(header))
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+}

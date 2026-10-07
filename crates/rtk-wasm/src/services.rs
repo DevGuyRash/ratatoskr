@@ -73,6 +73,14 @@ pub enum EffectRequest<'a> {
     Secret(&'a SecretRequest),
 }
 pub trait HostGateway: Send + Sync {
+    /// Pure, bounded interpretation under the registered external operation's
+    /// contract. An HTTP acknowledgment alone must not establish effect completion.
+    fn http_outcome(
+        &self,
+        context: &EffectContext,
+        request: &NetworkRequest,
+        response: &rtk_net::HttpResponse,
+    ) -> OutcomeStatus;
     fn begin<'a>(
         &'a self,
         context: &'a EffectContext,

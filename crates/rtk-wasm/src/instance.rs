@@ -130,6 +130,7 @@ pub(crate) struct Control {
     pub active: BTreeMap<u64, CancellationToken>,
     pub next_invocation: u64,
     pub effects: BTreeMap<AttemptId, EffectReport>,
+    pub pending_effects: usize,
 }
 pub(crate) struct Inner {
     pub id: RegistrationId,
@@ -174,6 +175,7 @@ impl ExtensionInstance {
                     active: BTreeMap::new(),
                     next_invocation: 1,
                     effects: BTreeMap::new(),
+                    pending_effects: 0,
                 }),
                 finished: Condvar::new(),
                 account: Arc::new(Mutex::new(Account::default())),
@@ -527,8 +529,8 @@ impl ExtensionInstance {
             if old.manifest().state.is_some() {
                 state = self.maintenance(&old, next, state, "export_state")?;
                 state = self.maintenance(&new, next, state, "migrate")?;
-                state = self.maintenance(&new, next, state, "health_check")?;
             }
+            state = self.maintenance(&new, next, state, "health_check")?;
             Ok::<_, Error>(state)
         })();
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
@@ -616,12 +618,18 @@ impl ExtensionInstance {
     /// After durable reconciliation/recording, release bounded report storage. This
     /// never deletes an attempt from the independent journal.
     pub fn acknowledge_effect(&self, attempt: AttemptId) -> Result<()> {
-        self.inner
+        let removed = self
+            .inner
             .control
             .lock()
             .map_err(|_| Error::Host)?
             .effects
-            .remove(&attempt);
+            .remove(&attempt)
+            .is_some();
+        if removed {
+            let mut a = self.inner.account.lock().map_err(|_| Error::Host)?;
+            a.usage.host_allocation = a.usage.host_allocation.saturating_sub(EFFECT_REPORT_BYTES);
+        }
         Ok(())
     }
 }
@@ -641,5 +649,45 @@ impl Inner {
         self.next_handle
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| Error::Host)
+    }
+}
+
+pub(crate) const EFFECT_REPORT_BYTES: u64 = 2 * std::mem::size_of::<EffectReport>() as u64 + 256;
+/// A report slot is owned before journaling starts, including while begin awaits.
+pub(crate) struct EffectReservation {
+    inner: Arc<Inner>,
+    active: bool,
+}
+impl EffectReservation {
+    pub fn new(inner: Arc<Inner>) -> Result<Self> {
+        {
+            let mut c = inner.control.lock().map_err(|_| Error::Host)?;
+            if c.effects.len() + c.pending_effects >= 256 {
+                return Err(Error::Refused(Outcome::Overloaded));
+            }
+            c.pending_effects += 1;
+        }
+        Ok(Self {
+            inner,
+            active: true,
+        })
+    }
+    pub fn retain(mut self, report: EffectReport) -> Result<()> {
+        let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        if c.effects.contains_key(&report.attempt.attempt_id) {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        c.effects.insert(report.attempt.attempt_id, report);
+        c.pending_effects -= 1;
+        self.active = false;
+        Ok(())
+    }
+}
+impl Drop for EffectReservation {
+    fn drop(&mut self) {
+        if self.active {
+            let mut c = self.inner.control.lock().unwrap_or_else(|p| p.into_inner());
+            c.pending_effects = c.pending_effects.saturating_sub(1);
+        }
     }
 }

@@ -362,8 +362,9 @@ fn validate_inner(bytes: &[u8], manifest: &Manifest) -> Result<Vec<HostFunction>
         .iter()
         .map(|o| o.export.as_str())
         .collect();
+    required.push("health_check");
     if manifest.state.is_some() {
-        required.extend(["export_state", "migrate", "health_check"]);
+        required.extend(["export_state", "migrate"]);
     }
     if imports.contains(&HostFunction::Reenter) {
         required.push("callback");

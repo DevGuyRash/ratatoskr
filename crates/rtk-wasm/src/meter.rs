@@ -230,12 +230,24 @@ impl Meter {
     /// Round the final fraction UP once, so repeated tiny invocations cannot
     /// escape the aggregate instance wall-clock budget.
     pub fn finish_time(&mut self) -> Result<()> {
-        self.check_time()?;
-        if Instant::now() > self.last {
-            self.charge(MeterAxis::WallClock, 1)?;
-            self.last = Instant::now();
-        }
+        let result = self.check_time();
+        let now = Instant::now();
+        let fraction = now
+            .duration_since(self.last)
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(u128::from(u64::MAX)) as u64;
+        let mut shared = self.shared.lock().map_err(|_| Error::Host)?;
+        self.usage.wall_clock_ms = self.usage.wall_clock_ms.saturating_add(fraction);
+        shared.usage.wall_clock_ms = shared.usage.wall_clock_ms.saturating_add(fraction);
+        self.last = now;
         self.time_finished = true;
+        result?;
+        if self.usage.wall_clock_ms > self.budgets.invocation.wall_clock.as_millis()
+            || shared.usage.wall_clock_ms > self.budgets.instance.wall_clock.as_millis()
+        {
+            return Err(Error::budget(MeterAxis::WallClock));
+        }
         Ok(())
     }
     pub fn fuel_grant(&mut self, wanted: u64, need: u64) -> Result<u64> {

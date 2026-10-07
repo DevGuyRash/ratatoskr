@@ -42,7 +42,15 @@ pub fn scope() -> InvocationScope {
 }
 pub fn compiled(host: &dyn ExtensionHost, m: Manifest, wat: &str) -> CompiledExtension {
     let key = signer();
-    let wasm = wat::parse_str(wat).unwrap();
+    let text = if wat.contains("export \"health_check\"") {
+        wat.to_owned()
+    } else {
+        format!(
+            "{} (func (export \"health_check\") (result i32) i32.const 0))",
+            wat.trim().strip_suffix(')').unwrap()
+        )
+    };
+    let wasm = wat::parse_str(text).unwrap();
     let pin = rtk_crypto::sha256(&wasm);
     let p = ExtensionPackage::sign(m, wasm, &key).unwrap();
     host.compile(&p, &key.verifying_key(), pin).unwrap()
@@ -110,6 +118,6 @@ pub fn module(imports: &[&str], body: &str) -> String {
         .map(|s| format!("(import \"rtk\" \"{s}\" (func ${s} (param i64 i64 i64) (result i64)))"))
         .collect::<String>();
     format!(
-        "(module {imports} (memory (export \"memory\") 1) (data (i32.const 0) \"hello\\00\\1b\") (func (export \"run\") (result i32) {body}))"
+        "(module {imports} (memory (export \"memory\") 1) (data (i32.const 0) \"hello\\00\\1b\") (func (export \"run\") (result i32) {body}) (func (export \"health_check\") (result i32) i32.const 0))"
     )
 }

@@ -30,8 +30,45 @@ struct Journal {
     started: Mutex<Vec<AttemptRecord>>,
     finished: Mutex<Vec<OutcomeStatus>>,
     deny: bool,
+    unproven: bool,
+    block_classifier: Option<Arc<NativeBlock>>,
+    block_begin: Option<Arc<BeginBlock>>,
 }
+struct NativeBlock {
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    released: Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+struct BeginBlock {
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: tokio::sync::Notify,
+}
+
 impl HostGateway for Journal {
+    fn http_outcome(
+        &self,
+        _: &EffectContext,
+        _: &NetworkRequest,
+        response: &rtk_net::HttpResponse,
+    ) -> OutcomeStatus {
+        if let Some(block) = &self.block_classifier {
+            if let Some(tx) = block.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let released = block.released.lock().unwrap();
+            let _guard = block
+                .wake
+                .wait_timeout_while(released, std::time::Duration::from_secs(3), |released| {
+                    !*released
+                })
+                .unwrap();
+        }
+        if !self.unproven && response.status.is_success() {
+            OutcomeStatus::Done
+        } else {
+            OutcomeStatus::Unknown
+        }
+    }
     fn begin<'a>(
         &'a self,
         context: &'a EffectContext,
@@ -43,6 +80,14 @@ impl HostGateway for Journal {
             }
             assert_eq!(context.class, EffectClass::E3);
             let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 256
+                && let Some(block) = &self.block_begin
+            {
+                if let Some(tx) = block.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                block.release.notified().await;
+            }
             let mut id = [0; 16];
             id[..8].copy_from_slice(&n.to_le_bytes());
             let record = AttemptRecord {
@@ -483,4 +528,180 @@ async fn per_destination_windows_persist_across_calls_and_reset_at_boundary() {
         call(&inst).await.err().unwrap().outcome(),
         Outcome::JournalUnavailable
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_acknowledgment_does_not_establish_external_effect_completion() {
+    let tls = Tls::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!(
+        "https://sink.test:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let journal = Arc::new(Journal {
+        unproven: true,
+        ..Journal::default()
+    });
+    let services = HostServices {
+        network: Some(tls.network(&origin, dns(vec![vec!["127.0.0.1".parse().unwrap()]]), true)),
+        gateway: Some(journal.clone()),
+        async_runtime: Some(tokio::runtime::Handle::current()),
+        ..HostServices::default()
+    };
+    let config = rtk_net::tls::server_config(&tls.identity, None, tls.clock).unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = tokio_rustls::TlsAcceptor::from(config)
+            .accept(tcp)
+            .await
+            .unwrap();
+        read_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let req = NetworkRequest {
+        destination: format!("{origin}/api"),
+        body: vec![],
+        response_limit: 16,
+    };
+    let instance = instance(
+        &WasmiHost::new(),
+        &origin,
+        &req,
+        services,
+        Budgets::default(),
+    );
+    assert_eq!(
+        call(&instance).await.err().unwrap().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    server.await.unwrap();
+    assert_eq!(journal.finished.lock().unwrap()[0], OutcomeStatus::Unknown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn report_slot_is_reserved_before_durable_begin() {
+    let tls = Tls::new();
+    let origin = "https://sink.test";
+    let (tx, entered) = tokio::sync::oneshot::channel();
+    let block = Arc::new(BeginBlock {
+        entered: Mutex::new(Some(tx)),
+        release: tokio::sync::Notify::new(),
+    });
+    let journal = Arc::new(Journal {
+        block_begin: Some(block.clone()),
+        ..Journal::default()
+    });
+    let services = HostServices {
+        network: Some(tls.network(origin, dns(vec![vec!["127.0.0.1".parse().unwrap()]]), false)),
+        gateway: Some(journal.clone()),
+        async_runtime: Some(tokio::runtime::Handle::current()),
+        ..HostServices::default()
+    };
+    let mut budgets = Budgets::default();
+    budgets.instance.external_requests = 512;
+    budgets.instance.external_bytes = 1024 * 1024;
+    let request = NetworkRequest {
+        destination: format!("{origin}/api"),
+        body: vec![],
+        response_limit: 16,
+    };
+    let inst = instance(&WasmiHost::new(), origin, &request, services, budgets);
+    for _ in 0..255 {
+        assert!(call(&inst).await.is_err());
+    }
+    let last = inst.clone();
+    let pending = tokio::task::spawn_blocking(move || last.invoke(scope(), InvocationInput::Empty));
+    entered.await.unwrap();
+    let excess = call(&inst).await.err().unwrap().outcome();
+    block.release.notify_one();
+    assert_eq!(excess, Outcome::Overloaded);
+    assert!(pending.await.unwrap().is_err());
+    assert_eq!(journal.next.load(Ordering::SeqCst), 256);
+    let mut m = manifest([]);
+    m.side = Side::Broker;
+    let new = compiled(&WasmiHost::new(), m, &module(&[], "i32.const 0"));
+    let report = inst.hot_swap(new, vec![], None, DurationMs::ZERO).unwrap();
+    assert_eq!(report.effects.len(), 256);
+    assert!(inst.usage().unwrap().host_allocation > 0);
+    for effect in report.effects {
+        inst.acknowledge_effect(effect.attempt.attempt_id).unwrap();
+    }
+    assert_eq!(inst.usage().unwrap().host_allocation, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn uncooperative_native_service_leaves_instance_closed_after_quiesce_timeout() {
+    let tls = Tls::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!(
+        "https://sink.test:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let (tx, entered) = tokio::sync::oneshot::channel();
+    let block = Arc::new(NativeBlock {
+        entered: Mutex::new(Some(tx)),
+        released: Mutex::new(false),
+        wake: std::sync::Condvar::new(),
+    });
+    let journal = Arc::new(Journal {
+        block_classifier: Some(block.clone()),
+        ..Journal::default()
+    });
+    let services = HostServices {
+        network: Some(tls.network(&origin, dns(vec![vec!["127.0.0.1".parse().unwrap()]]), true)),
+        gateway: Some(journal),
+        async_runtime: Some(tokio::runtime::Handle::current()),
+        ..HostServices::default()
+    };
+    let config = rtk_net::tls::server_config(&tls.identity, None, tls.clock).unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = tokio_rustls::TlsAcceptor::from(config)
+            .accept(tcp)
+            .await
+            .unwrap();
+        read_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let request = NetworkRequest {
+        destination: format!("{origin}/api"),
+        body: vec![],
+        response_limit: 16,
+    };
+    let inst = instance(
+        &WasmiHost::new(),
+        &origin,
+        &request,
+        services,
+        Budgets::default(),
+    );
+    let worker = inst.clone();
+    let pending =
+        tokio::task::spawn_blocking(move || worker.invoke(scope(), InvocationInput::Empty));
+    entered.await.unwrap();
+    let mut m = manifest([]);
+    m.side = Side::Broker;
+    let module = compiled(&WasmiHost::new(), m, &module(&[], "i32.const 0"));
+    let swapper = inst.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        swapper.hot_swap(module, vec![], None, DurationMs::ZERO)
+    })
+    .await
+    .unwrap();
+    *block.released.lock().unwrap() = true;
+    block.wake.notify_all();
+    assert!(matches!(result, Err(Error::QuiesceTimeout)));
+    assert!(matches!(
+        inst.invoke(scope(), InvocationInput::Empty),
+        Err(Error::Quiescing)
+    ));
+    assert!(pending.await.unwrap().is_err());
+    server.await.unwrap();
+    assert_eq!(inst.active_invocations().unwrap(), 0);
 }

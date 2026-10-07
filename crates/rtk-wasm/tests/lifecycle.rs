@@ -411,3 +411,35 @@ async fn synchronous_invoke_on_tokio_worker_does_not_panic() {
         3
     );
 }
+
+#[test]
+fn stateless_swap_also_requires_a_healthy_candidate() {
+    let host = WasmiHost::new();
+    let instance = install(
+        &host,
+        manifest([]),
+        &module(&[], "i32.const 7"),
+        Budgets::default(),
+    );
+    let w = module(&[], "i32.const 8").replace(
+        "(export \"health_check\") (result i32) i32.const 0",
+        "(export \"health_check\") (result i32) i32.const 1",
+    );
+    let report = instance
+        .hot_swap(
+            compiled(&host, manifest([]), &w),
+            vec![],
+            None,
+            DurationMs::ZERO,
+        )
+        .unwrap();
+    assert!(matches!(report.status, SwapStatus::RolledBack { .. }));
+    assert_eq!(instance.generation().unwrap(), Generation(3));
+    assert_eq!(
+        instance
+            .invoke(scope(), InvocationInput::Empty)
+            .unwrap()
+            .value,
+        7
+    );
+}
