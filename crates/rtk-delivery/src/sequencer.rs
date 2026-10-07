@@ -82,6 +82,17 @@ pub enum SequencerDecision {
     },
 }
 
+impl SequencerDecision {
+    /// Exact outcome for the sender; the driver acknowledges an accepted decision only after
+    /// acceptance, dedup and scheduling are persisted together with synchronous durability.
+    pub fn outcome(&self) -> rtk_types::Outcome {
+        match self {
+            Self::Overloaded { .. } => rtk_types::Outcome::Overloaded,
+            _ => rtk_types::Outcome::DurablyQueued,
+        }
+    }
+}
+
 /// Queue policy for a sequencer and its recipient queues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequencerConfig {
@@ -100,6 +111,13 @@ impl Default for SequencerConfig {
     }
 }
 
+/// One row from the driver's fenced acceptance/dedup/scheduling projection.
+#[derive(Clone, Debug)]
+pub struct StoredAcceptance {
+    pub key: SendKey,
+    pub accepted: Acceptance,
+    pub scheduled: bool,
+}
 /// A deterministic per-space sequencer machine. Storage drivers persist the state represented by
 /// this value under their row lock; this type performs no I/O and never reads a clock.
 #[derive(Clone, Debug)]
@@ -136,6 +154,40 @@ impl Sequencer {
         }
     }
 
+    /// Rehydrate from rows read under the sequencer lock, rather than making decisions from a
+    /// stale actor cache. The caller discards the mutated snapshot if its transaction aborts.
+    pub fn from_stored(
+        space: SpaceId,
+        generation: Generation,
+        holder: DeviceId,
+        next_seq: Seq,
+        config: SequencerConfig,
+        entries: Vec<StoredAcceptance>,
+    ) -> Result<Self> {
+        if next_seq.0 == 0 {
+            return Err(rtk_types::Outcome::Malformed.into());
+        }
+        let mut result = Self::new(space, generation, holder, config);
+        let mut positions = std::collections::BTreeSet::new();
+        for row in entries {
+            if row.key.space != space
+                || row.accepted.generation > generation
+                || row.accepted.seq.0 == 0
+                || row.accepted.seq >= next_seq
+                || !positions.insert(row.accepted.seq)
+                || result.dedup.contains_key(&row.key)
+            {
+                return Err(rtk_types::Outcome::Malformed.into());
+            }
+            if row.scheduled {
+                result.schedule.insert(row.accepted.seq, row.key);
+            }
+            result.dedup.insert(row.key, row.accepted);
+        }
+        result.next_seq = next_seq;
+        result.queue_depth = result.schedule.len();
+        Ok(result)
+    }
     /// The space this machine owns.
     pub const fn space(&self) -> SpaceId {
         self.space
@@ -172,6 +224,33 @@ impl Sequencer {
         Ok(())
     }
 
+    /// Federation succession discards the old branch after its verified anchor. The view must
+    /// already have accepted quorum signatures; cluster-only lease changes use advance_generation.
+    pub fn reconcile_succession(
+        &mut self,
+        view: &crate::SequencerView,
+        holder: DeviceId,
+    ) -> Result<()> {
+        if view.space() != self.space || view.generation() <= self.generation {
+            return Err(rtk_types::Outcome::Fenced.into());
+        }
+        let anchor = view.anchor().ok_or(rtk_types::Outcome::PolicyDenied)?;
+        if anchor.seq >= self.next_seq {
+            return Err(rtk_types::Outcome::DependencyMissing.into());
+        }
+        let next = anchor
+            .seq
+            .0
+            .checked_add(1)
+            .ok_or(rtk_types::Outcome::Overloaded)?;
+        self.dedup.retain(|_, accepted| accepted.seq <= anchor.seq);
+        self.schedule.retain(|seq, _| *seq <= anchor.seq);
+        self.queue_depth = self.schedule.len();
+        self.next_seq = Seq(next);
+        self.generation = view.generation();
+        self.holder = holder;
+        Ok(())
+    }
     /// Quorum is supplied by the lease/succession driver. Minority actors stop sequencing.
     pub fn set_quorum(&mut self, has_quorum: bool) {
         self.has_quorum = has_quorum;
@@ -340,4 +419,28 @@ pub fn accept_generation(high_water: Generation, item: Generation) -> Result<()>
     } else {
         Ok(())
     }
+}
+
+/// Check the header's declared parent against the authenticated local record or remote ancestry
+/// receipt the driver supplied; then validate the chained digest and increment.
+pub fn validate_header_ancestry(
+    header: &rtk_proto::PublicHeader,
+    parent: Option<ParentAncestry>,
+    root_authorized: bool,
+    max_hops: u32,
+) -> Result<()> {
+    if header.parent_request != parent.map(|p| p.request)
+        || header.parent_request == Some(header.request_id)
+    {
+        return Err(rtk_types::Outcome::PolicyDenied.into());
+    }
+    validate_ancestry(
+        &header.space,
+        &header.request_id,
+        parent,
+        header.ancestry_digest,
+        header.hop_count,
+        root_authorized,
+        max_hops,
+    )
 }

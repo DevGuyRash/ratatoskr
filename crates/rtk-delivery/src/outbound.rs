@@ -210,6 +210,15 @@ impl OutboundMachine {
     pub const fn event_id(&self) -> EffectId {
         self.event_id
     }
+    /// Coarse disclosure status for the label/ledger driver. This never contains outcome details.
+    pub fn disclosure_state(&self) -> Option<rtk_proto::DisclosureState> {
+        if !self.kind.disclosure() {
+            return None;
+        }
+        self.effect
+            .disclosure_state()
+            .or(Some(rtk_proto::DisclosureState::Authorized))
+    }
     pub fn effect(&self) -> &EffectMachine {
         &self.effect
     }
@@ -394,7 +403,12 @@ impl OutboundMachine {
         Ok(self.state)
     }
     fn check_horizon(&self, now: Timestamp) -> Result<()> {
-        if now.saturating_since(self.queued_at) >= defaults::RETRY_HORIZON {
+        if now < self.queued_at
+            || now.saturating_since(self.queued_at) >= defaults::RETRY_HORIZON
+            || self
+                .dead_lettered_at
+                .is_some_and(|at| now.saturating_since(at) >= defaults::REDRIVE_WINDOW)
+        {
             return Err(Outcome::ExpiredUndelivered.into());
         }
         Ok(())
@@ -413,7 +427,7 @@ impl OutboundMachine {
                 AttemptState::NoAttempt | AttemptState::RetryReady
             );
             self.state = OutboundState::DeadLettered;
-            self.dead_lettered_at = Some(now);
+            self.dead_lettered_at.get_or_insert(now);
             true
         } else {
             false
@@ -433,7 +447,7 @@ impl OutboundMachine {
         }
         if self
             .dead_lettered_at
-            .is_none_or(|at| now.saturating_since(at) > defaults::REDRIVE_WINDOW)
+            .is_none_or(|at| now < at || now.saturating_since(at) >= defaults::REDRIVE_WINDOW)
         {
             return Err(Outcome::ExpiredUndelivered.into());
         }
@@ -450,7 +464,6 @@ impl OutboundMachine {
             return Err(Outcome::OutcomeUnknown { reason: None }.into());
         }
         self.queued_at = now;
-        self.dead_lettered_at = None;
         self.state = OutboundState::Queued;
         Ok(())
     }

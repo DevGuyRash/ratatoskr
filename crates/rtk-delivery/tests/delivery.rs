@@ -254,7 +254,8 @@ fn retry_poison_dlq_safe_redrive_and_determinism() {
 }
 #[test]
 fn registers_cas_burn_fallback_latest_only_and_spend_limits() {
-    let mut register = Register::new("plan");
+    let mut register =
+        Register::with_history("plan", RegisterHistory::LatestOnly(BurnTrigger::AfterAck)).unwrap();
     register.write(Seq(1), vec![1], None).unwrap();
     register.write(Seq(2), vec![2], Some(Seq(1))).unwrap();
     assert_eq!(
@@ -264,6 +265,7 @@ fn registers_cas_burn_fallback_latest_only_and_spend_limits() {
             .outcome(),
         Outcome::CasConflict
     );
+    assert_eq!(register.replacement_burns().count(), 1);
     register.burn(Seq(2)).unwrap();
     assert_eq!(register.current().unwrap().seq, Seq(1));
     let mut spend = SpendRegister::new(10);
@@ -359,4 +361,85 @@ proptest::proptest! {
   for (i,amount) in amounts.into_iter().enumerate(){let c=defensible_maximum(CostInput{max_input:Some(0),max_output:Some(0),provider_output_cap:true,tool_cost:Some(amount)},Some(PriceTable{version:Generation(1),input_price:0,output_price:0}),BudgetMode::Strict).unwrap().unwrap();let child=if i%2==0{&mut left}else{&mut right};let _=child.reserve(a(i as u8),effect(i as u8),c,Ok(()),t(i as u64));}
   let (lr,ls,_)=left.totals();let (rr,rs,_)=right.totals();proptest::prop_assert!(lr+ls+rr+rs<=100);
  }
+}
+
+#[test]
+fn locked_storage_projections_restore_dedup_scheduling_and_claim_generations() {
+    let key = SendKey {
+        sender_device: d(1),
+        space: s(1),
+        request: r(1),
+        idempotency_key: IdempotencyKey([1; 16]),
+    };
+    let accepted = Acceptance {
+        seq: Seq(9),
+        generation: Generation(3),
+        header_digest: m(9).header_digest,
+        accepted_at: t(1),
+    };
+    let mut seq = Sequencer::from_stored(
+        s(1),
+        Generation(3),
+        d(3),
+        Seq(10),
+        SequencerConfig::default(),
+        vec![StoredAcceptance {
+            key,
+            accepted,
+            scheduled: true,
+        }],
+    )
+    .unwrap();
+    assert_eq!(seq.next_seq(), Seq(10));
+    assert_eq!(seq.scheduled().count(), 1);
+    assert!(
+        matches!(seq.accept(t(2),SendRequest{sender_device:key.sender_device,space:key.space,request:key.request,idempotency_key:key.idempotency_key,generation:Generation(3),holder:d(3),header_digest:accepted.header_digest}).unwrap(),SequencerDecision::Deduplicated(a) if a.seq==Seq(9))
+    );
+    let mut claims =
+        ClaimCoordinator::from_stored(r(1), Generation(12), None, BTreeSet::new(), BTreeSet::new())
+            .unwrap();
+    let lease = claims
+        .acquire(d(1), t(3), DurationMs::from_secs(1))
+        .unwrap();
+    assert_eq!(lease.claim_generation, Generation(13));
+}
+
+#[test]
+fn restored_budget_projection_keeps_ambiguous_charge() {
+    let cost = defensible_maximum(
+        CostInput {
+            max_input: Some(0),
+            max_output: Some(0),
+            provider_output_cap: true,
+            tool_cost: Some(10),
+        },
+        Some(PriceTable {
+            version: Generation(1),
+            input_price: 0,
+            output_price: 0,
+        }),
+        BudgetMode::Strict,
+    )
+    .unwrap()
+    .unwrap();
+    let mut ledger = BudgetLedger::new(
+        budget(1),
+        BudgetMode::Strict,
+        CredentialControl::Controlled,
+        10,
+        1,
+    );
+    ledger.reserve(a(1), effect(1), cost, Ok(()), t(1)).unwrap();
+    ledger.settle_ambiguous(a(1)).unwrap();
+    let restored = BudgetLedger::new(
+        budget(1),
+        BudgetMode::Strict,
+        CredentialControl::Controlled,
+        10,
+        1,
+    )
+    .restore_reservations(ledger.reservations().cloned().collect())
+    .unwrap();
+    assert_eq!(restored.headroom(), 0);
+    assert_eq!(restored.totals(), (0, 10, 10));
 }

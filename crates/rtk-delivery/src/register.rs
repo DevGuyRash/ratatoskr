@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use rtk_types::{Outcome, Seq};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::error::{DeliveryError, Result};
 
 /// One sequenced register version.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RegisterVersion {
     /// Sequence at which this write committed.
     pub seq: Seq,
@@ -17,13 +17,22 @@ pub struct RegisterVersion {
     pub valid: bool,
 }
 
+/// In latest-only mode the replacement schedules a burn of the old write. Until the burn
+/// decision arrives it remains a valid fallback, as required by §6.13.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RegisterHistory {
+    All,
+    LatestOnly(rtk_types::BurnTrigger),
+}
 /// Latest-valid register state. History is retained even when a caller requests latest-only
 /// projections, so a burned current value can safely fall back to the previous valid write.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Register {
     /// Sealed register name.
     pub name: String,
     history: BTreeMap<Seq, RegisterVersion>,
+    mode: RegisterHistory,
+    replacement_burns: BTreeMap<Seq, rtk_types::BurnTrigger>,
 }
 
 impl Register {
@@ -32,9 +41,29 @@ impl Register {
         Self {
             name: name.into(),
             history: BTreeMap::new(),
+            mode: RegisterHistory::All,
+            replacement_burns: BTreeMap::new(),
         }
     }
 
+    pub fn with_history(name: impl Into<String>, mode: RegisterHistory) -> Result<Self> {
+        if let RegisterHistory::LatestOnly(trigger) = mode
+            && !matches!(
+                trigger,
+                rtk_types::BurnTrigger::AfterAck
+                    | rtk_types::BurnTrigger::AtTime { .. }
+                    | rtk_types::BurnTrigger::AfterDuration { .. }
+            )
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut register = Self::new(name);
+        register.mode = mode;
+        Ok(register)
+    }
+    pub fn replacement_burns(&self) -> impl Iterator<Item = (&Seq, &rtk_types::BurnTrigger)> {
+        self.replacement_burns.iter()
+    }
     /// Latest valid version.
     pub fn current(&self) -> Option<&RegisterVersion> {
         self.history.values().rev().find(|version| version.valid)
@@ -65,6 +94,11 @@ impl Register {
         {
             return Err(DeliveryError::Outcome(Outcome::CasConflict));
         }
+        if let RegisterHistory::LatestOnly(trigger) = self.mode
+            && let Some(prior) = self.current()
+        {
+            self.replacement_burns.insert(prior.seq, trigger);
+        }
         let version = RegisterVersion {
             seq,
             value,
@@ -81,12 +115,15 @@ impl Register {
             .get_mut(&seq)
             .ok_or(DeliveryError::Outcome(Outcome::NotFound))?;
         version.valid = false;
+        version.value.clear();
+        self.replacement_burns.remove(&seq);
         Ok(())
     }
 
     /// Discard post-anchor writes, then resolve from the retained valid history.
     pub fn reconcile_anchor(&mut self, anchor: Seq) {
         self.history.retain(|seq, _| *seq <= anchor);
+        self.replacement_burns.clear();
     }
     /// Apply the shared sealed wire record after the driver's current authority decision.
     pub fn apply(

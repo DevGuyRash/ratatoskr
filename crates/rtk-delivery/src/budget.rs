@@ -125,6 +125,40 @@ impl BudgetLedger {
             advisory_spend: 0,
         }
     }
+    /// Rebuild a freshly constructed ledger from its locked reservation projection. The driver
+    /// reconstructs each defensible maximum from the reservation's immutable price-table version.
+    pub fn restore_reservations(mut self, rows: Vec<Reservation>) -> Result<Self> {
+        if !self.reservations.is_empty() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        for row in rows {
+            let valid = match row.state {
+                ReservationState::Reserved => row.settled == 0 && row.disputed == 0,
+                ReservationState::Settled => row.settled <= row.maximum.amount && row.disputed == 0,
+                ReservationState::Disputed => {
+                    row.settled == row.maximum.amount && row.disputed == row.maximum.amount
+                }
+            };
+            if !valid || self.reservations.contains_key(&row.id) {
+                return Err(Outcome::Malformed.into());
+            }
+            self.reservations.insert(row.id, row);
+        }
+        if self.committed() > u128::from(self.ceiling)
+            || self
+                .reservations
+                .values()
+                .filter(|r| r.state == ReservationState::Reserved)
+                .count()
+                > self.concurrency_cap as usize
+        {
+            return Err(Outcome::BudgetDenied.into());
+        }
+        Ok(self)
+    }
+    pub fn reservations(&self) -> impl Iterator<Item = &Reservation> {
+        self.reservations.values()
+    }
     pub const fn id(&self) -> BudgetId {
         self.id
     }

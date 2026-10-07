@@ -51,6 +51,9 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
             stance: E3Stance::AtMostOnce,
         });
     };
+    if d.class.is_none() {
+        return classify_operation(None);
+    }
     if d.class == Some(EffectClass::E1) {
         if !d.internal_transaction_dedup_fence || !d.synchronous_durability {
             return Err(Outcome::CapabilityAbsent.into());
@@ -66,7 +69,9 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
     let horizon = d
         .retry_horizon
         .checked_add(d.redrive_horizon)
-        .ok_or(Outcome::BudgetUnboundable)?;
+        .ok_or(Outcome::BoundViolated {
+            parameter: rtk_types::Param::DedupRetention,
+        })?;
     let class = if d.class == Some(EffectClass::E2)
         && d.durable_external_keys
         && d.external_lookup
@@ -79,11 +84,7 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
     };
     Ok(EffectClassification {
         class,
-        stance: if d.class.is_none() {
-            E3Stance::AtMostOnce
-        } else {
-            d.stance
-        },
+        stance: d.stance,
     })
 }
 /// Other domains' decisions, evaluated afresh by the driver at each boundary.
@@ -205,6 +206,7 @@ pub struct EffectMachine {
     observed_duplicates: u64,
     evidence_gap: bool,
     contradicted: bool,
+    disclosure: Option<DisclosureState>,
 }
 fn unknown(gap: bool) -> Outcome {
     Outcome::OutcomeUnknown {
@@ -237,7 +239,11 @@ impl EffectMachine {
             observed_duplicates: 0,
             evidence_gap: false,
             contradicted: false,
+            disclosure: None,
         })
+    }
+    pub const fn disclosure_state(&self) -> Option<DisclosureState> {
+        self.disclosure
     }
     pub const fn state(&self) -> AttemptState {
         self.state
@@ -304,6 +310,7 @@ impl EffectMachine {
                 .verify(key)
                 .map_err(|e| DeliveryError::from(e.outcome()))?;
         }
+        self.disclosure = event.disclosure().map(|_| DisclosureState::Authorized);
         self.record = Some(event.record().clone());
         let event = EvidenceEvent::Attempt(Box::new(event));
         self.pending = Some(event.clone());
@@ -364,6 +371,18 @@ impl EffectMachine {
                 }
             }
             EvidenceEvent::ApprovalConsumption(_) => return Err(Outcome::Malformed.into()),
+        };
+        self.disclosure = match event {
+            EvidenceEvent::Attempt(a) => a.disclosure().map(|_| DisclosureState::Possible),
+            EvidenceEvent::Outcome(o) => o.statement.disclosure_state,
+            EvidenceEvent::Reconciliation(r) => {
+                self.disclosure.map(|_| match r.statement.resolution {
+                    Resolution::ConfirmedDone => DisclosureState::Acknowledged,
+                    Resolution::ConfirmedNotDone => DisclosureState::NotOccurred,
+                    Resolution::Abandoned => DisclosureState::Possible,
+                })
+            }
+            EvidenceEvent::ApprovalConsumption(_) => self.disclosure,
         };
         self.pending = None;
         self.state = next;
@@ -501,6 +520,20 @@ impl EffectMachine {
                 return Err(Outcome::HeaderMismatch.into());
             }
         }
+        self.disclosure = if evidence_complete {
+            outcome
+                .as_ref()
+                .and_then(|o| o.record.statement.disclosure_state)
+                .or(record
+                    .statement
+                    .disclosure_ref
+                    .map(|_| DisclosureState::Possible))
+        } else {
+            record
+                .statement
+                .disclosure_ref
+                .map(|_| DisclosureState::Possible)
+        };
         self.used_attempts.insert(record.statement.attempt_id);
         self.record = Some(record);
         self.pending = None;

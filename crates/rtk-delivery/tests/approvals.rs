@@ -188,3 +188,44 @@ fn reactions_coalesce_inherit_classes_and_never_grant_authority_or_wake() {
     book.burn(m(1));
     assert_eq!(book.count(m(1), ReactionToken::Agree), 0);
 }
+
+#[test]
+fn progress_coalesces_without_wake_and_closes_with_request() {
+    let mut claims = ClaimCoordinator::new(r(1));
+    let claim = claims
+        .acquire(d(1), t(1), DurationMs::from_secs(10))
+        .unwrap();
+    let mut reports = ProgressBook::default();
+    for note in ["first", "second"] {
+        reports
+            .update(
+                rtk_proto::ProgressPayload {
+                    request: r(1),
+                    note: note.into(),
+                },
+                &mut claims,
+                d(1),
+                claim.claim_generation,
+                t(2),
+            )
+            .unwrap();
+    }
+    assert_eq!(reports.latest(r(1)).unwrap().note, "second");
+    assert_eq!(reports.wake(), WakeLevel::None);
+    assert!(
+        reports
+            .update(
+                rtk_proto::ProgressPayload {
+                    request: r(2),
+                    note: "wrong request".into()
+                },
+                &mut claims,
+                d(1),
+                claim.claim_generation,
+                t(2)
+            )
+            .is_err()
+    );
+    reports.operationally_closed(r(1));
+    assert!(reports.latest(r(1)).is_none());
+}

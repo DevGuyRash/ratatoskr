@@ -219,10 +219,12 @@ pub struct DerivationInput {
     pub target_retention: RetentionClass,
     pub sources: Vec<(MessageRef, TaintLineage)>,
     pub consent: core::result::Result<(), Outcome>,
+    pub burn: core::result::Result<(), Outcome>,
     pub declassify: core::result::Result<(), Outcome>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DerivativeCopy {
+    pub target_retention: RetentionClass,
     pub source_space: SpaceId,
     pub target_space: SpaceId,
     pub lineage: TaintLineage,
@@ -253,6 +255,7 @@ pub fn cross_post_decision(a: &DerivationInput) -> Result<DerivationPlan> {
         return Err(Outcome::PolicyDenied.into());
     }
     a.consent.clone()?;
+    a.burn.clone()?;
     if a.sources.iter().any(|(r, _)| r.space != a.source_space) {
         return Err(Outcome::TargetMismatch.into());
     }
@@ -281,6 +284,7 @@ pub fn cross_post_decision(a: &DerivationInput) -> Result<DerivationPlan> {
     }
     Ok(DerivationPlan {
         copy: DerivativeCopy {
+            target_retention: a.target_retention,
             source_space: a.source_space,
             target_space: a.target_space,
             lineage,

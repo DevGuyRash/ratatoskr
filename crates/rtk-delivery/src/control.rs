@@ -373,6 +373,7 @@ impl NoticeBoard {
     }
     pub fn burn(&mut self, id: MessageRef) {
         self.inactive.insert(id);
+        self.notices.remove(&id);
     }
     /// Drivers select the scopes applicable to a spawn/resume/join briefing; exactly that active set
     /// is returned, including non-waivable safety notices.

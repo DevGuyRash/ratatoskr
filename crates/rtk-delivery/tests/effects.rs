@@ -427,3 +427,22 @@ fn decisions_and_evidence_replay_to_identical_canonical_bytes() {
     }
     assert_eq!(replay(), replay());
 }
+
+#[test]
+fn undeclared_effect_and_retention_overflow_have_their_own_outcomes() {
+    let mut d = declaration(EffectClass::E3, E3Stance::AtLeastOnce);
+    d.class = None;
+    d.duplicate_tolerant = false;
+    assert_eq!(
+        classify_operation(Some(d)).unwrap().stance(),
+        E3Stance::AtMostOnce
+    );
+    let mut d = declaration(EffectClass::E2, E3Stance::AtMostOnce);
+    d.retry_horizon = DurationMs::from_millis(u64::MAX);
+    assert_eq!(
+        classify_operation(Some(d)).unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::DedupRetention
+        }
+    );
+}

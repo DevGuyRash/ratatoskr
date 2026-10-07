@@ -152,6 +152,9 @@ impl SequencerView {
             anchor: None,
         }
     }
+    pub const fn space(&self) -> SpaceId {
+        self.space
+    }
     pub const fn generation(&self) -> Generation {
         self.generation
     }
@@ -274,6 +277,18 @@ pub struct SequenceStamp {
     pub generation: Generation,
     pub seq: Seq,
 }
-pub fn valid_stamp(previous: Option<SequenceStamp>, next: SequenceStamp) -> bool {
-    next.seq.0 > 0 && previous.is_none_or(|p| next.generation >= p.generation && next.seq > p.seq)
+pub fn valid_stamp(
+    previous: Option<SequenceStamp>,
+    next: SequenceStamp,
+    anchor: Option<Anchor>,
+) -> bool {
+    if next.seq.0 == 0 {
+        return false;
+    }
+    match previous {
+        None => true,
+        Some(old) if next.generation < old.generation => false,
+        Some(old) if next.generation == old.generation => next.seq > old.seq,
+        Some(_) => anchor.is_some_and(|anchor| next.seq > anchor.seq),
+    }
 }

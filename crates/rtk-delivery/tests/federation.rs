@@ -145,3 +145,58 @@ proptest::proptest! {
   if let Ok(v)=decode_succession(&bytes){proptest::prop_assert_eq!(rtk_codec::to_vec(&v).unwrap(),bytes);}
  }
 }
+
+#[test]
+fn sequencer_rewinds_dedup_and_schedule_to_the_verified_anchor() {
+    let (statement, votes, policy) = setup();
+    let mut seq = Sequencer::new(s(1), Generation(1), d(1), SequencerConfig::default());
+    for n in 1..=10 {
+        seq.accept(
+            t(n),
+            SendRequest {
+                sender_device: d(1),
+                space: s(1),
+                request: r(n as u8),
+                idempotency_key: rtk_proto::IdempotencyKey([n as u8; 16]),
+                generation: Generation(1),
+                holder: d(1),
+                header_digest: m(n).header_digest,
+            },
+        )
+        .unwrap();
+    }
+    let mut view = SequencerView::new(s(1), Generation(1), BrokerId([1; 32]));
+    view.succeed(&statement, &votes, &policy).unwrap();
+    seq.reconcile_succession(&view, d(2)).unwrap();
+    assert_eq!(seq.next_seq(), Seq(8));
+    assert_eq!(seq.scheduled().count(), 7);
+    assert!(valid_stamp(
+        Some(SequenceStamp {
+            generation: Generation(1),
+            seq: Seq(10)
+        }),
+        SequenceStamp {
+            generation: Generation(2),
+            seq: Seq(8)
+        },
+        Some(statement.anchor)
+    ));
+    seq.set_quorum(false);
+    assert_eq!(
+        seq.accept(
+            t(11),
+            SendRequest {
+                sender_device: d(1),
+                space: s(1),
+                request: r(11),
+                idempotency_key: rtk_proto::IdempotencyKey([11; 16]),
+                generation: Generation(2),
+                holder: d(2),
+                header_digest: m(11).header_digest
+            }
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::Fenced
+    );
+}

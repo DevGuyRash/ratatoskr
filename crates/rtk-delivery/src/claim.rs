@@ -61,6 +61,34 @@ impl ClaimCoordinator {
         }
     }
 
+    /// Restore the last allocated generation and current lease from the locked request row.
+    /// Last-generation survives release/expiry so a restart cannot reuse a stale holder's fence.
+    pub fn from_stored(
+        request: RequestId,
+        last_generation: Generation,
+        claim: Option<Claim>,
+        eligible: BTreeSet<DeviceId>,
+        declined: BTreeSet<DeviceId>,
+    ) -> Result<Self> {
+        if !eligible.is_empty() && !declined.is_subset(&eligible) {
+            return Err(Outcome::Malformed.into());
+        }
+        if claim.is_some_and(|c| {
+            c.request_id != request
+                || c.claim_generation != last_generation
+                || declined.contains(&c.holder)
+        }) {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(Self {
+            request_id: request,
+            state: claim.map_or(ClaimState::Unclaimed, ClaimState::Held),
+            next_generation: last_generation,
+            eligible,
+            declined,
+            has_quorum: true,
+        })
+    }
     /// Role-addressed requests admit only these workers and remember declines.
     pub fn anycast(request: RequestId, eligible: BTreeSet<DeviceId>) -> Result<Self> {
         if eligible.is_empty() {
@@ -183,10 +211,10 @@ impl ClaimCoordinator {
         holder: DeviceId,
         generation: Generation,
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<Outcome> {
         self.release(holder, generation, now)?;
         self.declined.insert(holder);
-        Ok(())
+        Ok(Outcome::DeclinedByExecutor)
     }
 }
 

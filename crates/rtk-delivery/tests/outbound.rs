@@ -245,3 +245,61 @@ fn bridge_g1_to_g6_and_notify_hold_content_until_ledger_commit() {
         E3Stance::AtLeastOnce
     );
 }
+
+#[test]
+fn manual_redrive_cannot_extend_the_original_dedup_horizon() {
+    let contract = contract(EffectClass::E3, E3Stance::AtMostOnce);
+    let mut m =
+        OutboundMachine::new(OutboundKind::EgressWebhook, effect(1), r(1), contract, t(1)).unwrap();
+    let dlq = t(1).saturating_add(defaults::RETRY_HORIZON);
+    assert!(m.expire(dlq));
+    let redrive = dlq.saturating_add(DurationMs::from_days(6));
+    m.redrive(true, AuthorizationDecision::Authorized, contract, redrive)
+        .unwrap();
+    let end = dlq.saturating_add(defaults::REDRIVE_WINDOW);
+    assert!(m.expire(end));
+    assert!(
+        m.redrive(true, AuthorizationDecision::Authorized, contract, end)
+            .is_err()
+    );
+}
+
+#[test]
+fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
+    let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    m.start(&ek, &checks(), t(1)).unwrap();
+    m.first_byte_written(t(2)).unwrap();
+    let o = m.response(None, None, t(3)).unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(o, &key).unwrap(),
+            &key.verifying_key(),
+            &checks(),
+            t(3),
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    let resolution = Signed::sign(
+        ReconciliationRecord {
+            attempt_id: a(1),
+            effect_id: effect(1),
+            request_id: r(1),
+            resolution: Resolution::ConfirmedNotDone,
+            reconciler: d(1),
+            time: t(4),
+            next_attempt_epoch: Some(1),
+        },
+        &key,
+    )
+    .unwrap();
+    let event = m
+        .reconcile(resolution, &key.verifying_key(), true, t(4))
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    assert_eq!(
+        m.disclosure_state(),
+        Some(rtk_proto::DisclosureState::NotOccurred)
+    );
+}

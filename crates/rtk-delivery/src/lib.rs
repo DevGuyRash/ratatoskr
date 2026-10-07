@@ -1,6 +1,14 @@
-//! Decisions: sequencer, claims, effects, retries, registers, budgets, delivery machines.
+//! Deterministic delivery decisions for PRD §6.5–6.6, §6.9, §6.13, §10, §14, §15.1–15.2, §17.3, §17.6 and §18.2–18.5.
 //!
-//! PRD: §6.5, §6.6, §6.9, §6.13, §10, §14, §18, §19.
+//! `Sequencer` and `ClaimCoordinator` consume fenced storage projections. Mutations represent one transaction's proposed state: the driver persists acceptance, deduplication, scheduling and fence checks together, discards the snapshot on abort, and acknowledges only after the configured synchronous durability condition holds. Use `from_stored` to reconstruct these projections under the storage lock.
+//!
+//! `effect::EffectMachine` owns the journal-first external-call protocol. `prepare` emits the shared `EvidenceEvent`; only `JournalResult::DurableApplied` for that exact event permits `start_call`. `observe` and `record_outcome` create the signed coarse outcome append, and completion waits for its acknowledgement. `recover`, `restore_epochs`, E2 lookup, evidence-gap decisions and signed reconciliations govern restart. Persist local attempt copies and emit `attempt_copy` into the sender chain in the driver.
+//!
+//! `OutboundMachine` uses that same protocol for webhooks, bridge posts, notify notices, pings and burn deletions, adding authorization, byte-boundary semantics, payload commitments and C1 horizons. `ApprovalBook` verifies signatures and immutable bindings, returns a non-consuming plan, and applies consumption at the same commit point as the effect.
+//!
+//! `RequestLifecycle`, `RequestBook`, `BudgetLedger`, `Register`, `SpendRegister`, `Workflow`, `CancellationTree`, `Andon`, `CooperativeInterrupt`, `NoticeBoard`, `TaintLineage`, floor control and commit-reveal expose the remaining pure decisions. `verify_succession` uses a separate trusted quorum policy; `SequencerView` admits successors and `EquivocationDetector` preserves contradictions. This is crash-fault succession and verified detection, not BFT ordering.
+//!
+//! All authority, consent, burn, wake, identity bindings, journal completeness and network-policy facts are explicit driver inputs. They must be current and authenticated. Time is always a supplied `Timestamp`; retry randomness is an injected `rtk_crypto::Rng`. There are no storage, transport, process, clock or OS-randomness calls in this crate. Every public error implements `rtk_types::HasOutcome`.
 #![forbid(unsafe_code)]
 
 mod approval;
@@ -8,7 +16,7 @@ mod budget;
 mod claim;
 mod control;
 mod delegation;
-mod effect;
+pub mod effect;
 mod error;
 mod federation;
 mod outbound;
@@ -19,7 +27,7 @@ mod retry;
 mod sequencer;
 
 pub use approval::{
-    ApprovalBook, ApprovalCandidate, ApprovalContext, ApprovalPlan, ReactionBook,
+    ApprovalBook, ApprovalCandidate, ApprovalContext, ApprovalPlan, ProgressBook, ReactionBook,
     ReactionSemantics, progress, reaction_has_authority, reaction_semantics, scope_allows,
 };
 pub use budget::{
@@ -58,7 +66,7 @@ pub use patterns::{
     FloorControl, FloorState, RevealPhase, commit, cross_post_decision, derive_summary,
     fork_decision, verify_opening, wait_for,
 };
-pub use register::{Register, RegisterVersion, SpendRegister, SpendWrite};
+pub use register::{Register, RegisterHistory, RegisterVersion, SpendRegister, SpendWrite};
 pub use request::{
     ACCEPTANCE_DEADLINE, AcceptanceEvidence, AcceptanceStatement, CloseReason, DISPUTE_WINDOW,
     LifecycleEvent, RequestAdmission, RequestBook, RequestLifecycle, RequestState,
@@ -70,7 +78,8 @@ pub use retry::{
 };
 pub use sequencer::{
     Acceptance, ParentAncestry, QueueDecision, RecipientQueue, SendKey, SendRequest, Sequencer,
-    SequencerConfig, SequencerDecision, accept_generation, validate_ancestry,
+    SequencerConfig, SequencerDecision, StoredAcceptance, accept_generation, validate_ancestry,
+    validate_header_ancestry,
 };
 
 pub use rtk_crypto::{EffectKey, args_commitment, effect_id, ext_key};

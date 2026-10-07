@@ -143,6 +143,7 @@ fn taint_summary_and_fork_crosspost_keep_sources_and_strictest_classes() {
         target_retention: RetentionClass::default(),
         sources,
         consent: Ok(()),
+        burn: Ok(()),
         declassify: Ok(()),
     };
     assert!(cross_post_decision(&input).is_err());

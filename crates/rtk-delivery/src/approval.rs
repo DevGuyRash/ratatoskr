@@ -277,3 +277,35 @@ pub fn progress(
     }
     Ok(BurnClass::new([BurnTrigger::OnOperationalClose]))
 }
+
+/// Coalesced progress is the latest report for a request, and never requests wake.
+#[derive(Clone, Debug, Default)]
+pub struct ProgressBook {
+    reports: BTreeMap<RequestId, rtk_proto::ProgressPayload>,
+}
+impl ProgressBook {
+    pub fn update(
+        &mut self,
+        payload: rtk_proto::ProgressPayload,
+        claim: &mut crate::ClaimCoordinator,
+        sender: DeviceId,
+        generation: Generation,
+        now: Timestamp,
+    ) -> Result<BurnClass> {
+        if payload.request != claim.request_id() {
+            return Err(Outcome::Fenced.into());
+        }
+        let burn = progress(claim, sender, generation, now, None)?;
+        self.reports.insert(payload.request, payload);
+        Ok(burn)
+    }
+    pub fn latest(&self, id: RequestId) -> Option<&rtk_proto::ProgressPayload> {
+        self.reports.get(&id)
+    }
+    pub const fn wake(&self) -> WakeLevel {
+        WakeLevel::None
+    }
+    pub fn operationally_closed(&mut self, id: RequestId) {
+        self.reports.remove(&id);
+    }
+}
