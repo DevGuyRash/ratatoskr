@@ -139,10 +139,8 @@ async fn duplicated_sequencers_same_generation_serialize_at_commit() {
 #[tokio::test]
 async fn journal_first_append_before_apply_is_repaired_on_restart() {
     let primary = SqlitePrimaryStore::in_memory().unwrap();
-    let journal = rtk_store::SqliteJournalStoreBuilder::in_memory()
-        .independent()
-        .build()
-        .unwrap();
+    let journal = SqliteJournalStore::in_memory().unwrap();
+    assert_eq!(journal.qualification(), Qualification::LocalOnly);
     let scope = Scope::Deployment;
     let lease = SequencerLease::new(Generation(1), broker(30));
     journal
@@ -182,10 +180,10 @@ fn restore_is_fail_closed_for_local_only_or_incomplete_evidence() {
         &authority,
         &evidence,
         Qualification::Independent {
-            kind: IndependentKind::SqliteFile,
+            kind: IndependentKind::PostgresSynchronous,
         },
         Qualification::Independent {
-            kind: IndependentKind::SqliteFile,
+            kind: IndependentKind::PostgresSynchronous,
         },
         gaps.clone(),
     );

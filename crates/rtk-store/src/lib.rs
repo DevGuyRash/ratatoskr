@@ -26,7 +26,7 @@ mod primary_sqlite;
 mod restore;
 
 pub use endpoint::EndpointStore;
-pub use journal_sqlite::{SqliteJournalStore, SqliteJournalStoreBuilder};
+pub use journal_sqlite::SqliteJournalStore;
 #[cfg(feature = "object-journal")]
 pub use object_journal::{ObjectJournalConfig, ObjectJournalStore};
 pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn, WriterConfig, WriterStats};
@@ -69,8 +69,6 @@ pub enum IndependentKind {
     PostgresSynchronous,
     /// An append-only object store with a linearizable head CAS and retention lock.
     ObjectStore,
-    /// A separately operated SQLite file explicitly declared independent by the operator.
-    SqliteFile,
 }
 
 /// The result of a successful conditional append, or the earlier entry for a retry.
@@ -443,9 +441,6 @@ where
     P: JournalApplier,
     J: JournalStore,
 {
-    if matches!(journal.qualification(), Qualification::LocalOnly) {
-        return Err(StoreError::Unavailable);
-    }
     replay_journal(primary, journal, scope).await?;
     let head = journal.head(scope).await?;
     let position = head

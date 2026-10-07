@@ -1,6 +1,6 @@
 //! SQLite journal backend with a durable hash chain and generation fence.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,106 +10,34 @@ use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope}
 use rtk_types::Generation;
 
 use crate::{
-    AppendOutcome, IndependentKind, Qualification, StoreError, StoreResult, encode_scope, i64_u64,
-    u64_i64,
+    AppendOutcome, Qualification, StoreError, StoreResult, encode_scope, i64_u64, u64_i64,
 };
 
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Builder for [`SqliteJournalStore`].
-#[derive(Clone, Debug)]
-pub struct SqliteJournalStoreBuilder {
-    path: Option<PathBuf>,
-    qualification: Qualification,
-    busy_timeout: Duration,
-}
-
-impl SqliteJournalStoreBuilder {
-    /// Creates a builder for a SQLite file. The default qualification is `LocalOnly`.
-    pub fn new(path: impl AsRef<Path>) -> Self {
-        Self {
-            path: Some(path.as_ref().to_owned()),
-            qualification: Qualification::LocalOnly,
-            busy_timeout: DEFAULT_BUSY_TIMEOUT,
-        }
-    }
-
-    /// Creates an in-memory journal, useful for conformance tests.
-    pub fn in_memory() -> Self {
-        Self {
-            path: None,
-            qualification: Qualification::LocalOnly,
-            busy_timeout: DEFAULT_BUSY_TIMEOUT,
-        }
-    }
-
-    /// Explicitly declares this SQLite file independent. The operator is responsible for keeping
-    /// it outside the primary database and its backups.
-    pub fn independent(mut self) -> Self {
-        self.qualification = Qualification::Independent {
-            kind: IndependentKind::SqliteFile,
-        };
-        self
-    }
-
-    /// Sets the SQLite busy timeout used by readers and the single writer.
-    pub fn busy_timeout(mut self, timeout: Duration) -> Self {
-        self.busy_timeout = timeout;
-        self
-    }
-
-    /// Opens and migrates the journal database.
-    pub fn build(self) -> StoreResult<SqliteJournalStore> {
-        let connection = match self.path {
-            Some(path) => Connection::open(path),
-            None => Connection::open_in_memory(),
-        }
-        .map_err(sqlite_error)?;
-        configure(&connection, self.busy_timeout)?;
-        migrate(&connection)?;
-        Ok(SqliteJournalStore {
-            connection: Arc::new(Mutex::new(connection)),
-            qualification: self.qualification,
-        })
-    }
-}
-
-/// A WAL SQLite journal store. A single mutex serializes writes while WAL permits readers to
-/// proceed concurrently with a committed writer.
+/// A local SQLite journal. It never qualifies as an independent C3 store.
 #[derive(Clone)]
 pub struct SqliteJournalStore {
     pub(crate) connection: Arc<Mutex<Connection>>,
-    qualification: Qualification,
-}
-
-impl std::fmt::Debug for SqliteJournalStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqliteJournalStore")
-            .field("qualification", &self.qualification)
-            .finish_non_exhaustive()
-    }
 }
 
 impl SqliteJournalStore {
     /// Opens a local-only SQLite journal at `path`.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
-        SqliteJournalStoreBuilder::new(path).build()
+        Self::from_connection(Connection::open(path).map_err(sqlite_error)?)
     }
 
     /// Opens an in-memory local-only journal.
     pub fn in_memory() -> StoreResult<Self> {
-        SqliteJournalStoreBuilder::in_memory().build()
+        Self::from_connection(Connection::open_in_memory().map_err(sqlite_error)?)
     }
 
-    /// Opens a SQLite journal explicitly declared independent.
-    pub fn open_independent(path: impl AsRef<Path>) -> StoreResult<Self> {
-        SqliteJournalStoreBuilder::new(path).independent().build()
-    }
-
-    /// Returns the underlying database path only when the caller supplied one. This is a
-    /// diagnostic helper and never exposes journal content.
-    pub fn is_local_only(&self) -> bool {
-        matches!(self.qualification, Qualification::LocalOnly)
+    fn from_connection(connection: Connection) -> StoreResult<Self> {
+        configure(&connection, DEFAULT_BUSY_TIMEOUT)?;
+        migrate(&connection)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+        })
     }
 }
 
@@ -306,7 +234,7 @@ impl crate::JournalStore for SqliteJournalStore {
     }
 
     fn qualification(&self) -> Qualification {
-        self.qualification
+        Qualification::LocalOnly
     }
 }
 
