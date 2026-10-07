@@ -199,7 +199,7 @@ impl Database {
         .await?;
         waiting.await.map_err(|_| StoreError::Unavailable)??;
         Ok(Session {
-            sender,
+            sender: Some(sender),
             _database: self.clone(),
         })
     }
@@ -212,7 +212,7 @@ enum Command {
 
 // Sender drops before the owner: dropping a transaction wakes its writer and rolls it back.
 pub(crate) struct Session {
-    sender: mpsc::Sender<Command>,
+    sender: Option<mpsc::Sender<Command>>,
     _database: Database,
 }
 impl Session {
@@ -220,8 +220,11 @@ impl Session {
         &mut self,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
+        // Move the channel into this future. Cancellation closes it and rolls the
+        // session back even if the caller retains the transaction object.
+        let sender = self.sender.take().ok_or(StoreError::Unavailable)?;
         let (reply, response) = oneshot::channel();
-        self.sender
+        sender
             .send(Command::Call(Box::new(move |db| {
                 let result = operation(db);
                 let valid = result.is_ok();
@@ -229,11 +232,15 @@ impl Session {
             })))
             .await
             .map_err(|_| StoreError::Unavailable)?;
-        response.await.map_err(|_| StoreError::Unavailable)?
+        let result = response.await.map_err(|_| StoreError::Unavailable)??;
+        self.sender = Some(sender);
+        Ok(result)
     }
-    pub async fn commit(self) -> StoreResult<()> {
+    pub async fn commit(mut self) -> StoreResult<()> {
         let (reply, response) = oneshot::channel();
         self.sender
+            .take()
+            .ok_or(StoreError::Unavailable)?
             .send(Command::Commit(reply))
             .await
             .map_err(|_| StoreError::Unavailable)?;
@@ -260,6 +267,7 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
             };
             let mut finished = Vec::new();
             let mut count = 0;
+            let mut healthy = true;
             while count < BATCH {
                 let Some(scope) = rotation.pop_front() else {
                     break;
@@ -272,6 +280,7 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                         };
                         count += 1;
                         if tx.execute_batch("SAVEPOINT rtk_work").is_err() {
+                            healthy = false;
                             break;
                         }
                         let completed = (work.run)(&tx);
@@ -282,6 +291,7 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                         };
                         if tx.execute_batch(sql).is_err() {
                             (completed.finish)(false);
+                            healthy = false;
                             break;
                         }
                         finished.push(completed.finish);
@@ -292,9 +302,13 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                         queues.remove(&scope);
                     }
                 }
+                if !healthy {
+                    break;
+                }
             }
-            let committed =
-                rtk_env::failpoint!("sqlite.before_group_commit").is_ok() && tx.commit().is_ok();
+            let committed = healthy
+                && rtk_env::failpoint!("sqlite.before_group_commit").is_ok()
+                && tx.commit().is_ok();
             for finish in finished {
                 finish(committed);
             }
