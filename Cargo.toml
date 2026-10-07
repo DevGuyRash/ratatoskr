@@ -67,10 +67,10 @@ thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 # MLS and the crypto stack it fixes (align direct primitives with openmls_rust_crypto 0.6).
-openmls = "0.9"
-openmls_rust_crypto = "0.6"
+openmls = { version = "0.9", default-features = false }
+openmls_rust_crypto = { version = "0.6", default-features = false }
 openmls_basic_credential = "0.6"
-openmls_traits = "0.6"
+openmls_traits = { version = "0.6", default-features = false }
 hpke-rs = { version = "0.7", default-features = false }
 hpke-rs-crypto = { version = "0.7", default-features = false }
 hpke-rs-rust-crypto = { version = "0.7", default-features = false }

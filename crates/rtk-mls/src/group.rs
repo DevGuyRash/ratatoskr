@@ -1,0 +1,845 @@
+use crate::{
+    DeviceSigner, Error, GroupPolicy, MlsKv, Provider, Validation, VerifiedJoinConsent, identity,
+    policy,
+};
+use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::*;
+use openmls_traits::storage::StorageProvider as _;
+use rtk_proto::{DeviceCertificate, KeyPackageRef, SignedHeader};
+use rtk_types::{DeviceId, DurationMs, Outcome, SpaceId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use zeroize::Zeroizing;
+
+/// A non-secret handle. Every operation loads fresh MLS state from the caller's transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group {
+    space: SpaceId,
+}
+#[derive(Clone, Debug)]
+pub struct AddedMember {
+    pub certificate: DeviceCertificate,
+    pub key_package_ref: KeyPackageRef,
+}
+/// Public authenticated facts for the SDK's rights, KT, consent, label and policy checks.
+#[derive(Clone, Debug)]
+pub struct CommitSummary {
+    pub space: SpaceId,
+    pub from_epoch: u64,
+    pub to_epoch: u64,
+    pub committer: DeviceCertificate,
+    pub adds: Vec<AddedMember>,
+    pub removes: Vec<DeviceCertificate>,
+    pub updates: Vec<DeviceCertificate>,
+    pub previous_policy: GroupPolicy,
+    pub policy: GroupPolicy,
+    pub self_removed: bool,
+}
+impl CommitSummary {
+    /// Check (f) at each receiving endpoint against the independently authenticated Add facts.
+    /// The SDK must also check the other admission conditions in the merge callback.
+    pub fn verify_join_consents(
+        &self,
+        proofs: &[rtk_proto::Signed<rtk_proto::JoinConsent>],
+        now: rtk_types::Timestamp,
+    ) -> Result<(), Error> {
+        for added in &self.adds {
+            let proof = proofs
+                .iter()
+                .find(|p| p.statement.key_package_ref == added.key_package_ref)
+                .ok_or(Error::JoinConsent)?;
+            proof
+                .verify(&added.certificate.device_key)
+                .map_err(|_| Error::JoinConsent)?;
+            if proof.statement.space != self.space
+                || proof.statement.inviter_principal != self.committer.principal
+                || proof.statement.expiry <= now
+            {
+                return Err(Error::JoinConsent);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Cannot be serialized, cloned or moved beyond the provider borrow. Only merge consumes it.
+pub struct StagedCommit<'tx> {
+    inner: openmls::prelude::StagedCommit,
+    summary: CommitSummary,
+    base_authenticator: Vec<u8>,
+    // Derived secrets belong to this local leaf, even when another endpoint has
+    // the same group ID and epoch authenticator. A lifetime is not a receiver identity.
+    receiver: LeafNodeIndex,
+    _transaction: std::marker::PhantomData<&'tx ()>,
+}
+impl StagedCommit<'_> {
+    pub fn summary(&self) -> &CommitSummary {
+        &self.summary
+    }
+}
+/// Decrypted bytes are zeroizing and not printable/serializable. AAD is exactly SignedHeader::aad.
+pub struct ApplicationMessage {
+    pub plaintext: Zeroizing<Vec<u8>>,
+    pub aad: Vec<u8>,
+    pub sender: DeviceCertificate,
+    pub epoch: u64,
+}
+pub enum Processed<'tx> {
+    Application(Box<ApplicationMessage>),
+    Commit(Box<StagedCommit<'tx>>),
+}
+/// Publish only after the transaction commits and the broker accepts/sequences the commit.
+/// No GroupInfo/ExternalPub is ever returned.
+pub struct AddMessages {
+    /// Deliver to current members as member-encrypted admission data so they can reverify it.
+    pub consent: rtk_proto::Signed<rtk_proto::JoinConsent>,
+    pub commit: Vec<u8>,
+    pub welcome: Vec<u8>,
+}
+#[derive(Clone, Debug)]
+pub struct GroupSnapshot {
+    pub space: SpaceId,
+    pub epoch: u64,
+    pub policy: GroupPolicy,
+    pub members: Vec<DeviceCertificate>,
+    pub active: bool,
+}
+/// Exported key material: zeroizing, with no Debug, Display, Clone or serialization.
+///
+/// ```compile_fail
+/// fn log_key(key: &rtk_mls::ExporterSecret) { println!("{key:?}"); }
+/// ```
+/// ```compile_fail
+/// fn serialize_key(key: &rtk_mls::ExporterSecret) { let _ = rtk_codec::to_vec(key); }
+/// ```
+pub struct ExporterSecret(Zeroizing<Vec<u8>>);
+impl ExporterSecret {
+    /// Borrow only for the named consumer's key construction (locator AEAD or SFrame).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Fixed application purposes; callers cannot accidentally reuse another protocol's label.
+#[derive(Clone, Copy, Debug)]
+pub enum ExporterPurpose {
+    Locator,
+    SFrame,
+}
+impl ExporterPurpose {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Locator => "ratatoskr.locator.v1",
+            Self::SFrame => "ratatoskr.sframe.v1",
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct LocalState {
+    blocked: bool,
+    retired: Option<(u64, GroupPolicy)>,
+}
+
+impl Group {
+    pub fn from_space(space: SpaceId) -> Self {
+        Self { space }
+    }
+    pub fn space(&self) -> SpaceId {
+        self.space
+    }
+    fn id(&self) -> GroupId {
+        GroupId::from_slice(self.space.as_bytes())
+    }
+    fn load<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<MlsGroup, Error> {
+        // In particular, no failed process_message or rolled-back merge retains MlsGroup.
+        if let Some(group) = MlsGroup::load(p.storage(), &self.id())? {
+            return Ok(group);
+        }
+        let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
+        if state.is_some_and(|state| state.retired.is_some()) {
+            Err(Error::Inactive)
+        } else {
+            Err(Error::GroupNotFound)
+        }
+    }
+    fn operational<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        v: &Validation<'_>,
+    ) -> Result<MlsGroup, Error> {
+        let group = self.load(p)?;
+        self.check_operational(p, group, v)
+    }
+    fn check_operational<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        group: MlsGroup,
+        v: &Validation<'_>,
+    ) -> Result<MlsGroup, Error> {
+        let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
+        if !group.is_active() || state.is_some_and(|s| s.blocked || s.retired.is_some()) {
+            return Err(Error::Inactive);
+        }
+        self.validate_policy(&group, v)?;
+        Ok(group)
+    }
+    fn validate_policy(&self, group: &MlsGroup, v: &Validation<'_>) -> Result<GroupPolicy, Error> {
+        let policy = GroupPolicy::from_extensions(group.extensions())?;
+        policy.check(v.supported)?;
+        if group.ciphersuite() != v.profiles.require(policy.profile)? {
+            return Err(Error::PolicyChanged);
+        }
+        Ok(policy)
+    }
+    pub fn create<K: MlsKv>(
+        p: &Provider<'_, K>,
+        space: SpaceId,
+        signer: &DeviceSigner,
+        cert: &DeviceCertificate,
+        policy: GroupPolicy,
+        v: &Validation<'_>,
+    ) -> Result<Self, Error> {
+        let cs = v.profiles.require(policy.profile)?;
+        policy.check(v.supported)?;
+        policy.membership.check(cert)?;
+        if cert.issued_at > v.now.saturating_add(DurationMs::from_secs(60)) {
+            return Err(Error::Credential);
+        }
+        (v.verify_certificate)(cert)?;
+        let handle = Self { space };
+        if MlsGroup::load(p.storage(), &handle.id())?.is_some()
+            || p.storage()
+                .read::<LocalState>("local-state", &space)?
+                .is_some()
+        {
+            return Err(Error::GroupExists);
+        }
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(cs)
+            .capabilities(policy::capabilities())
+            .with_group_context_extensions(policy.extensions()?)
+            .with_leaf_node_extensions(policy::leaf_extensions(v.supported)?)
+            .map_err(|_| Error::Malformed)?
+            .lifetime(identity::lifetime(v.now, DurationMs::from_days(28))?)
+            .max_past_epochs(0)
+            .number_of_resumption_psks(0)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(0, 1000))
+            .use_ratchet_tree_extension(true)
+            .build();
+        let group =
+            MlsGroup::new_with_group_id(p, signer, &config, handle.id(), signer.credential(cert)?)
+                .map_err(|_| Error::Protocol("create group"))?;
+        handle.validate_policy(&group, v)?;
+        p.storage().write(
+            "local-state",
+            &space,
+            &LocalState {
+                blocked: false,
+                retired: None,
+            },
+        )?;
+        Ok(handle)
+    }
+    /// Run the invitee's fresh manifest decision before parsing/decrypting the Welcome or
+    /// consuming its KeyPackage. A refusal means discard the Welcome and request a Remove.
+    pub fn join<K: MlsKv>(
+        p: &Provider<'_, K>,
+        welcome: &[u8],
+        consent: &VerifiedJoinConsent,
+        expected: &GroupPolicy,
+        v: &Validation<'_>,
+        recheck: impl FnOnce(&rtk_proto::JoinConsent) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        if consent.statement().expiry <= v.now {
+            return Err(Error::JoinConsent);
+        }
+        recheck(consent.statement())?;
+        expected.check(v.supported)?;
+        let cs = v.profiles.require(expected.profile)?;
+        let handle = Self {
+            space: consent.statement().space,
+        };
+        if MlsGroup::load(p.storage(), &handle.id())?.is_some() {
+            return Err(Error::GroupExists);
+        }
+        let MlsMessageBodyIn::Welcome(welcome) = decode_message(welcome)?.extract() else {
+            return Err(Error::Malformed);
+        };
+        if welcome.ciphersuite() != cs {
+            return Err(Error::PolicyChanged);
+        }
+        if !welcome
+            .secrets()
+            .iter()
+            .any(|s| s.new_member().as_slice() == consent.statement().key_package_ref.0)
+        {
+            return Err(Error::JoinConsent);
+        }
+        let config = MlsGroupJoinConfig::builder()
+            .max_past_epochs(0)
+            .number_of_resumption_psks(0)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(0, 1000))
+            .use_ratchet_tree_extension(true)
+            .build();
+        let staged = ProcessedWelcome::new_from_welcome(p, &config, welcome)
+            .map_err(Error::from)?
+            .into_staged_welcome(p, None)
+            .map_err(Error::from)?;
+        if staged.group_context().group_id() != &handle.id() {
+            return Err(Error::JoinConsent);
+        }
+        let policy = GroupPolicy::from_extensions(staged.group_context().extensions())?;
+        if &policy != expected {
+            return Err(Error::PolicyChanged);
+        }
+        for member in staged.members() {
+            let cert = v.credential(&member.credential, &member.signature_key)?;
+            policy.membership.check(&cert)?;
+        }
+        let sender = staged.welcome_sender().map_err(|_| Error::Authentication)?;
+        let sender = v.credential(sender.credential(), sender.signature_key().as_slice())?;
+        if sender.principal != consent.statement().inviter_principal {
+            return Err(Error::JoinConsent);
+        }
+        let own = staged.own_leaf_node().ok_or(Error::Credential)?;
+        let own = v.credential(own.credential(), own.signature_key().as_slice())?;
+        if own != consent.invitee {
+            return Err(Error::JoinConsent);
+        }
+        let group = staged
+            .into_group(p)
+            .map_err(|_| Error::Protocol("join group"))?;
+        handle.validate_policy(&group, v)?;
+        let mut devices = BTreeSet::new();
+        for leaf in group.export_ratchet_tree().leaves() {
+            policy::check_leaf(leaf, &policy.required)?;
+            let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
+            if !devices.insert(cert.device) {
+                return Err(Error::Credential);
+            }
+        }
+        p.storage().write(
+            "local-state",
+            &handle.space,
+            &LocalState {
+                blocked: false,
+                retired: None,
+            },
+        )?;
+        Ok(handle)
+    }
+    /// Reload and expose only public policy/roster state, including after rollback or eviction.
+    pub fn info<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        v: &Validation<'_>,
+    ) -> Result<GroupSnapshot, Error> {
+        let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
+        if let Some((epoch, policy)) = state.as_ref().and_then(|s| s.retired.as_ref()) {
+            return Ok(GroupSnapshot {
+                space: self.space,
+                epoch: *epoch,
+                policy: policy.clone(),
+                members: Vec::new(),
+                active: false,
+            });
+        }
+        let group = self.load(p)?;
+        let policy = self.validate_policy(&group, v)?;
+        let members = group
+            .members()
+            .map(|m| v.recorded_credential(&m.credential, &m.signature_key))
+            .collect::<Result<_, _>>()?;
+        Ok(GroupSnapshot {
+            space: self.space,
+            epoch: group.epoch().as_u64(),
+            policy,
+            members,
+            active: group.is_active() && !state.is_some_and(|s| s.blocked || s.retired.is_some()),
+        })
+    }
+    fn own(
+        &self,
+        group: &MlsGroup,
+        signer: &DeviceSigner,
+        v: &Validation<'_>,
+    ) -> Result<DeviceCertificate, Error> {
+        let leaf = group.own_leaf_node().ok_or(Error::Inactive)?;
+        let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
+        if cert.device_key != signer.verifying_key()? {
+            return Err(Error::Credential);
+        }
+        Ok(cert)
+    }
+    fn header(&self, header: &SignedHeader, cert: &DeviceCertificate) -> Result<Vec<u8>, Error> {
+        header.statement.validate()?;
+        if header.statement.space != self.space || header.statement.sender_device != cert.device {
+            return Err(Error::AadMismatch);
+        }
+        header.verify(&cert.device_key)?;
+        Ok(header.aad()?)
+    }
+    /// Checks the certificate, lock, supported requirements, consent, and the caller's admission
+    /// decision before invoking OpenMLS, which creates Welcome secrets immediately.
+    pub fn add_member<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        consent: &VerifiedJoinConsent,
+        v: &Validation<'_>,
+        admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
+    ) -> Result<AddMessages, Error> {
+        let mut group = self.operational(p, v)?;
+        let policy = self.validate_policy(&group, v)?;
+        let own = self.own(&group, signer, v)?;
+        let kp = &consent.key_package;
+        consent.check(self.space, own.principal, kp.reference(), v.now)?;
+        let cert = v.leaf(kp.inner.leaf_node(), &policy.required)?;
+        if cert != consent.invitee {
+            return Err(Error::JoinConsent);
+        }
+        policy.membership.check(&cert)?;
+        for member in group.members() {
+            let existing = v.recorded_credential(&member.credential, &member.signature_key)?;
+            if existing.device == cert.device || existing.device_key == cert.device_key {
+                return Err(Error::Credential);
+            }
+        }
+        admit(&cert)?;
+        group.set_aad(self.header(header, &own)?);
+        let (commit, welcome, _group_info) = group
+            .add_members(p, signer, std::slice::from_ref(&kp.inner))
+            .map_err(|_| Error::Protocol("add member"))?;
+        Ok(AddMessages {
+            consent: consent.signed.clone(),
+            commit: commit.to_bytes().map_err(|_| Error::Malformed)?,
+            welcome: welcome.to_bytes().map_err(|_| Error::Malformed)?,
+        })
+    }
+    pub fn remove_member<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        device: DeviceId,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut group = self.operational(p, v)?;
+        let own = self.own(&group, signer, v)?;
+        let mut target = None;
+        for member in group.members() {
+            if v.recorded_credential(&member.credential, &member.signature_key)?
+                .device
+                == device
+            {
+                target = Some(member.index)
+            }
+        }
+        let target = target.ok_or(Error::Refused(Outcome::NotFound))?;
+        group.set_aad(self.header(header, &own)?);
+        let (commit, _welcome, _group_info) = group
+            .remove_members(p, signer, &[target])
+            .map_err(|_| Error::Protocol("remove member"))?;
+        commit.to_bytes().map_err(|_| Error::Malformed)
+    }
+    /// Called by the SDK's scheduled PCS update driver; this crate starts no timer or thread.
+    pub fn self_update<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut group = self.operational(p, v)?;
+        let own = self.own(&group, signer, v)?;
+        group.set_aad(self.header(header, &own)?);
+        let params = LeafNodeParameters::builder()
+            .with_capabilities(policy::capabilities())
+            .with_extensions(policy::leaf_extensions(v.supported)?)
+            .build();
+        group
+            .self_update(p, signer, params)
+            .map_err(|_| Error::Protocol("self update"))?
+            .into_commit()
+            .to_bytes()
+            .map_err(|_| Error::Malformed)
+    }
+    pub fn update_policy<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        next: &GroupPolicy,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut group = self.operational(p, v)?;
+        let current = self.validate_policy(&group, v)?;
+        current.transition(next)?;
+        next.check(v.supported)?;
+        for leaf in group.export_ratchet_tree().leaves() {
+            policy::check_leaf(leaf, &next.required)?;
+        }
+        let own = self.own(&group, signer, v)?;
+        group.set_aad(self.header(header, &own)?);
+        let (commit, _welcome, _group_info) = group
+            .update_group_context_extensions(p, next.extensions()?, signer)
+            .map_err(|_| Error::Protocol("update policy"))?;
+        commit.to_bytes().map_err(|_| Error::Malformed)
+    }
+    pub fn encrypt<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        plaintext: &[u8],
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        if plaintext.len() > rtk_proto::MAX_FRAME_LEN {
+            return Err(Error::Malformed);
+        }
+        let mut group = self.operational(p, v)?;
+        let own = self.own(&group, signer, v)?;
+        group.set_aad(self.header(header, &own)?);
+        group
+            .create_message(p, signer, plaintext)
+            .map_err(|_| Error::Protocol("encrypt"))?
+            .to_bytes()
+            .map_err(|_| Error::Malformed)
+    }
+    pub fn process<'tx, K: MlsKv>(
+        &self,
+        p: &'tx Provider<'_, K>,
+        message: &[u8],
+        header: &SignedHeader,
+        v: &Validation<'_>,
+    ) -> Result<Processed<'tx>, Error> {
+        let protocol = decode_message(message)?
+            .try_into_protocol_message()
+            .map_err(|_| Error::Malformed)?;
+        if protocol.is_external() {
+            return Err(Error::ExternalCommit);
+        }
+        if protocol.group_id() != &self.id() {
+            return Err(Error::AadMismatch);
+        }
+        let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
+        if state.as_ref().is_some_and(|s| s.retired.is_some()) {
+            return Err(Error::Inactive);
+        }
+        let loaded = self.load(p)?;
+        if protocol.epoch() < loaded.epoch() {
+            return Err(Error::EpochStale);
+        }
+        if protocol.epoch() > loaded.epoch() {
+            return Err(Error::CatchUpRequired);
+        }
+        let mut group = self.check_operational(p, loaded, v)?;
+        let base_authenticator = group.epoch_authenticator().as_slice().to_vec();
+        let processed = group.process_message(p, protocol).map_err(Error::from)?;
+        let Sender::Member(index) = processed.sender() else {
+            return Err(Error::ExternalCommit);
+        };
+        let member = group.member_at(*index).ok_or(Error::Credential)?;
+        let cert = v.recorded_credential(processed.credential(), &member.signature_key)?;
+        let expected = self.header(header, &cert)?;
+        if processed.aad() != expected {
+            return Err(Error::AadMismatch);
+        }
+        match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(message) => {
+                Ok(Processed::Application(Box::new(ApplicationMessage {
+                    plaintext: Zeroizing::new(message.into_bytes()),
+                    aad: expected,
+                    sender: cert,
+                    epoch: group.epoch().as_u64(),
+                })))
+            }
+            ProcessedMessageContent::StagedCommitMessage(staged) => {
+                let summary = self.summarize(p, &group, &staged, cert, v)?;
+                Ok(Processed::Commit(Box::new(StagedCommit {
+                    inner: *staged,
+                    summary,
+                    base_authenticator,
+                    receiver: group.own_leaf_index(),
+                    _transaction: std::marker::PhantomData,
+                })))
+            }
+            _ => Err(Error::Refused(Outcome::PolicyDenied)), // Only atomic inline commits; no ambient proposal queue.
+        }
+    }
+    fn summarize<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        group: &MlsGroup,
+        staged: &openmls::prelude::StagedCommit,
+        committer: DeviceCertificate,
+        v: &Validation<'_>,
+    ) -> Result<CommitSummary, Error> {
+        let old = GroupPolicy::from_extensions(group.extensions())?;
+        let next = GroupPolicy::from_extensions(staged.group_context().extensions())?;
+        old.transition(&next)?;
+        next.check(v.supported)?;
+        if staged.group_context().ciphersuite() != v.profiles.require(next.profile)? {
+            return Err(Error::PolicyChanged);
+        }
+        let mut adds = Vec::new();
+        let mut removes = Vec::new();
+        let mut updates = Vec::new();
+        // This is the exact set OpenMLS asks applications to authenticate. Bind every one to
+        // its leaf key, including the commit's update-path leaf, not only Add credentials.
+        let mut changed_leaves = Vec::new();
+        for proposal in staged.queued_proposals() {
+            match proposal.proposal() {
+                Proposal::Add(add) => changed_leaves.push(add.key_package().leaf_node()),
+                Proposal::Update(update) => changed_leaves.push(update.leaf_node()),
+                Proposal::Remove(_) | Proposal::GroupContextExtensions(_) => {}
+                _ => return Err(Error::PolicyChanged), // ReInit/ExternalInit/PSK have no Ratatoskr admission path.
+            }
+        }
+        if let Some(leaf) = staged.update_path_leaf_node() {
+            changed_leaves.push(leaf);
+        }
+        let verify_update = |leaf: &LeafNode| -> Result<DeviceCertificate, Error> {
+            policy::check_leaf(leaf, &next.required)?;
+            let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
+            // An unchanged authenticated identity needs no new admission input. A member
+            // changing its certificate must still authenticate the new identity evidence.
+            if !group.members().any(|member| {
+                member.credential == *leaf.credential()
+                    && member.signature_key == leaf.signature_key().as_slice()
+            }) {
+                v.credential(leaf.credential(), leaf.signature_key().as_slice())?;
+            }
+            next.membership.check(&cert)?;
+            Ok(cert)
+        };
+        for credential in staged.credentials_to_verify() {
+            let mut found = false;
+            for leaf in &changed_leaves {
+                if leaf.credential() == credential {
+                    verify_update(leaf)?;
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(Error::Credential);
+            }
+        }
+        for proposal in staged.add_proposals() {
+            let kp = proposal.add_proposal().key_package();
+            let certificate = v.leaf(kp.leaf_node(), &next.required)?;
+            next.membership.check(&certificate)?;
+            let reference = kp.hash_ref(p.crypto()).map_err(|_| Error::Malformed)?;
+            adds.push(AddedMember {
+                certificate,
+                key_package_ref: KeyPackageRef(
+                    reference
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Malformed)?,
+                ),
+            });
+        }
+        for proposal in staged.remove_proposals() {
+            let member = group
+                .member_at(proposal.remove_proposal().removed())
+                .ok_or(Error::Credential)?;
+            removes.push(v.recorded_credential(&member.credential, &member.signature_key)?);
+        }
+        for proposal in staged.update_proposals() {
+            updates.push(verify_update(proposal.update_proposal().leaf_node())?);
+        }
+        if let Some(leaf) = staged.update_path_leaf_node() {
+            updates.push(verify_update(leaf)?);
+        }
+        if let Some(tree) = staged
+            .export_ratchet_tree(p.crypto(), group.export_ratchet_tree())
+            .map_err(|_| Error::Credential)?
+        {
+            let mut devices = BTreeSet::new();
+            for leaf in tree.leaves() {
+                policy::check_leaf(leaf, &next.required)?;
+                let cert =
+                    v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
+                next.membership.check(&cert)?;
+                if !devices.insert(cert.device) {
+                    return Err(Error::Credential);
+                }
+            }
+        }
+        Ok(CommitSummary {
+            space: self.space,
+            from_epoch: group.epoch().as_u64(),
+            to_epoch: staged.epoch().as_u64(),
+            committer,
+            adds,
+            removes,
+            updates,
+            previous_policy: old,
+            policy: next,
+            self_removed: staged.self_removed(),
+        })
+    }
+    /// Verify every Add's signed consent, then require the SDK's identity/KT/rights/label and
+    /// policy checks. Roll back on error; only authenticated hostile evidence warrants contradiction.
+    pub fn merge<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        staged: StagedCommit<'_>,
+        consents: &[rtk_proto::Signed<rtk_proto::JoinConsent>],
+        v: &Validation<'_>,
+        checks: impl FnOnce(&CommitSummary) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut group = self.operational(p, v)?;
+        if staged.summary.space != self.space
+            || staged.receiver != group.own_leaf_index()
+            || staged.base_authenticator != group.epoch_authenticator().as_slice()
+        {
+            return Err(Error::StaleCommit);
+        }
+        // Re-run certificate/policy checks with the caller's current inputs at the merge point.
+        let summary = self.summarize(p, &group, &staged.inner, staged.summary.committer, v)?;
+        summary.verify_join_consents(consents, v.now)?;
+        let self_removed = summary.self_removed;
+        checks(&summary)?;
+        group
+            .merge_staged_commit(p, staged.inner)
+            .map_err(Error::from)?;
+        if self_removed {
+            self.retire(p)?;
+        }
+        Ok(())
+    }
+    /// Merge our sequenced commit, with the same Ratatoskr validation hook as a received one.
+    pub fn merge_pending<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        consents: &[rtk_proto::Signed<rtk_proto::JoinConsent>],
+        v: &Validation<'_>,
+        checks: impl FnOnce(&CommitSummary) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut group = self.operational(p, v)?;
+        let staged = group.pending_commit().ok_or(Error::StaleCommit)?;
+        let own = self.own(&group, signer, v)?;
+        let summary = self.summarize(p, &group, staged, own, v)?;
+        summary.verify_join_consents(consents, v.now)?;
+        let self_removed = summary.self_removed;
+        checks(&summary)?;
+        group.merge_pending_commit(p).map_err(Error::from)?;
+        if self_removed {
+            self.retire(p)?;
+        }
+        Ok(())
+    }
+    pub fn discard_pending<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
+        self.load(p)?
+            .clear_pending_commit(p.storage())
+            .map_err(|_| Error::Protocol("discard pending commit"))
+    }
+    pub fn mark_contradicted<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
+        self.load(p)?;
+        p.storage().write(
+            "local-state",
+            &self.space,
+            &LocalState {
+                blocked: true,
+                retired: None,
+            },
+        )?;
+        Ok(())
+    }
+    /// Retire after a visible replacement-group link is sequenced. Removes persisted MLS
+    /// secrets; history remains the SDK's responsibility and keeps its original profile.
+    pub fn retire<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
+        let mut group = self.load(p)?;
+        // OpenMLS advances only public state on self-removal. Its delete() addresses
+        // the new epoch, while the removed endpoint still has the preceding HPKE keys.
+        if !group.is_active()
+            && let Some(previous) = group.epoch().as_u64().checked_sub(1)
+        {
+            p.storage().delete_encryption_epoch_key_pairs(
+                &self.id(),
+                &GroupEpoch::from(previous),
+                group.own_leaf_index().u32(),
+            )?;
+        }
+        let retired = Some((
+            group.epoch().as_u64(),
+            GroupPolicy::from_extensions(group.extensions())?,
+        ));
+        group.delete(p.storage())?;
+        p.storage().write(
+            "local-state",
+            &self.space,
+            &LocalState {
+                blocked: false,
+                retired,
+            },
+        )?;
+        Ok(())
+    }
+    pub fn export_secret<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        purpose: ExporterPurpose,
+        context: &[u8],
+        v: &Validation<'_>,
+    ) -> Result<ExporterSecret, Error> {
+        if context.len() > 64 * 1024 {
+            return Err(Error::Malformed);
+        }
+        let group = self.operational(p, v)?;
+        let context = rtk_codec::to_vec(&(self.space, group.epoch().as_u64(), context))?;
+        group
+            .export_secret(p.crypto(), purpose.label(), &context, 32)
+            .map(|bytes| ExporterSecret(Zeroizing::new(bytes)))
+            .map_err(|_| Error::Protocol("export secret"))
+    }
+    pub fn epoch_authenticator<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<Vec<u8>, Error> {
+        Ok(self.load(p)?.epoch_authenticator().as_slice().to_vec())
+    }
+}
+
+/// Bounded, exact TLS decoding, shared by all untrusted MLS entry points.
+pub(crate) fn decode_message(bytes: &[u8]) -> Result<MlsMessageIn, Error> {
+    if bytes.len() > rtk_proto::MAX_FRAME_LEN {
+        return Err(Error::Malformed);
+    }
+    MlsMessageIn::tls_deserialize_exact(bytes).map_err(|_| Error::Malformed)
+}
+/// The broker's read-only envelope view; these fields are not authenticated until process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    pub space: SpaceId,
+    pub epoch: u64,
+    pub aad: Vec<u8>,
+    pub external: bool,
+}
+impl Envelope {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let protocol = decode_message(bytes)?
+            .try_into_protocol_message()
+            .map_err(|_| Error::Malformed)?;
+        let space = SpaceId::from_bytes(
+            protocol
+                .group_id()
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Malformed)?,
+        );
+        let epoch = protocol.epoch().as_u64();
+        let external = protocol.is_external();
+        let aad = match protocol {
+            ProtocolMessage::PrivateMessage(m) => m.aad().to_vec(),
+            ProtocolMessage::PublicMessage(_) => Vec::new(),
+        };
+        Ok(Self {
+            space,
+            epoch,
+            aad,
+            external,
+        })
+    }
+}

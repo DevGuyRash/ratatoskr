@@ -75,20 +75,23 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** group E2EE (§22.6 A-01, `rtk-mls`): RFC 9420 MLS with a staged-commit API that lets Ratatoskr run its own checks before merging.
 - **Alternatives considered:** `mls-rs` (AWS; also mature, Apache-2.0/MIT — OpenMLS was chosen for its provider/storage traits that the endpoint store implements inside one SQLite transaction); a first-party MLS (rejected by P16).
 - **Attack surface:** privileged position — parses MLS messages relayed by the untrusted broker and holds group secrets; unsafe/native — no `unsafe` sites in its own source; `rayon` is reachable for parallel tree hashing; reachable code — the full TLS-presentation decoder and tree validation; publishers — 23 crates beneath it; maintenance — active, with protocol interop testing; ownership — OpenMLS project (Phoenix R&D and Cryspen maintainers).
-- **Features:** none (its defaults are empty).
+- **Features:** none (its defaults are empty). `rtk-mls` enables no draft, debug, test-utils, or SQLite-storage features. The PQ feature on `openmls` conflicts with the workspace SQLite version and is not enabled; no hybrid suite is selectable.
+- **Integration:** `rtk-mls` implements `StorageProvider<1>` over its three-method `MlsKv` transaction trait; OpenMLS state is reloaded for each operation and excluded from endpoint backups. The wrapper fixes `max_past_epochs = 0` and keeps no resumption PSKs. An OpenMLS upgrade requires storage migration and rerunning the integration evidence.
 
 ### `openmls_rust_crypto`
 
 - **Version · license:** 0.6.0 · `MIT`
-- **Why:** OpenMLS's RustCrypto-based crypto provider; `rtk-mls` wraps it so the RNG is injected through `rtk-crypto::Rng`.
+- **Why:** OpenMLS's RustCrypto-based crypto provider; `rtk-mls` wraps it so OpenMLS core randomness is injected through `rtk-crypto::Rng`. HPKE encapsulation still draws OS entropy inside hpke-rs; MLS is outside the deterministic harness domain. Upstream lifetime checks also use system time; the wrapper constructs lifetimes with `Lifetime::init` and makes its own admission expiry checks with injected `Timestamp`.
 - **Alternatives considered:** `openmls_libcrux_crypto` (formally verified primitives, but a younger provider); a first-party provider over `rtk-crypto` (rejected for now: the provider is security-relevant glue better taken from the MLS project).
 - **Attack surface:** privileged position — performs every MLS cryptographic operation and holds keys; unsafe/native — none in its own source; RustCrypto and libcrux code beneath; reachable code — AEAD, HPKE, signatures on attacker-supplied ciphertexts; publishers — 129 crates beneath it in the unified graph; maintenance — released with OpenMLS; ownership — OpenMLS project.
 - **Features:** none.
 
+The `rtk-mls` review reproduced eight additional duplicate-crate failures from the pinned provider: `curve25519-dalek` 4.1.3/5.0.0, `der` 0.7.10/0.8.2, `keccak` 0.1.6/0.2.2, `pkcs8` 0.10.2/0.11.0, `sha3` 0.10.9/0.11.0/0.12.0, `signature` 2.2.0/3.0.0, `spki` 0.7.3/0.8.1 and `x25519-dalek` 2.0.1/3.0.0. ML-DSA 0.1 in `openmls_rust_crypto` requires the new PKCS#8/DER/SPKI/signature generation; X-Wing 0.1 under its HPKE provider requires X25519 3/Curve25519 5 and SHA3 0.12, while ML-KEM 0.3 uses SHA3 0.11 and PGP uses 0.10. These cannot converge within the pinned adopted releases. The integrator must record nine version-specific skips (two for SHA3), retaining the existing deny policy, licenses and advisories; the review's prepared shared-file patch supplies the exact entries. They are not selectable hybrid profiles in `rtk-mls`.
+
 ### `openmls_basic_credential`
 
 - **Version · license:** 0.6.0 · `MIT`
-- **Why:** the basic credential type and its signature keypair for MLS leaves; Ratatoskr binds it to device certificates.
+- **Why:** reserved workspace dependency; unused by `rtk-mls`. `BasicCredential` comes from `openmls`, and the wrapper uses a zeroizing Ed25519 device signer instead of this crate's OS-generated, serializable keypair.
 - **Alternatives considered:** X.509 credentials (heavier, and Ratatoskr's device certificates are its own signed statements).
 - **Attack surface:** privileged position — holds the leaf signing key; unsafe/native — none in its own source; reachable code — credential encoding; publishers — 75 crates beneath it (shared with the provider); maintenance — released with OpenMLS; ownership — OpenMLS project.
 - **Features:** none.
@@ -96,7 +99,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `openmls_traits`
 
 - **Version · license:** 0.6.0 · `MIT`
-- **Why:** the provider, storage and crypto traits that `rtk-mls` implements (the `MlsStorage` adapter inside the endpoint's SQLite transaction).
+- **Why:** the provider, storage and crypto traits that `rtk-mls` implements (the generic `StorageProvider<1>` implementation over `MlsKv` inside the endpoint's SQLite transaction).
 - **Alternatives considered:** none; it is the interface of the adopted MLS library.
 - **Attack surface:** privileged position — none (traits); unsafe/native — none; reachable code — type definitions; publishers — 12 crates beneath it; maintenance — released with OpenMLS; ownership — OpenMLS project.
 - **Features:** none (its defaults are empty).
