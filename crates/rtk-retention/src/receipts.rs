@@ -62,6 +62,11 @@ pub fn verify(
     key: &VerifyingKey,
 ) -> Result<(), Error> {
     let receipt = receipt.verify(key)?;
+    if let Issuer::Broker(id) = expected_issuer
+        && id != rtk_proto::BrokerId::from_key(key)
+    {
+        return Err(Error::Refused(Outcome::PolicyDenied));
+    }
     if receipt.issuer() != expected_issuer {
         return Err(Error::Refused(Outcome::PolicyDenied));
     }

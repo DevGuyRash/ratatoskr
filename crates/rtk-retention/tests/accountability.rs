@@ -312,3 +312,67 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
         Err(Error::ReportingDisabled)
     ));
 }
+
+#[test]
+fn secret_report_contains_handle_policy_and_only_opaque_custodian_ciphertext() {
+    use rtk_crypto::{X25519Secret, hpke_seal};
+    use rtk_types::{SecretHandle, SecretHandleId, SecretKind};
+    let f = Fixture::new([]);
+    let key = BrokerFrankingKey::from_bytes([9; 32]);
+    let mut rng = SeededRng::from_u64(77);
+    let custodian = X25519Secret::generate(&mut rng);
+    let canary = b"SECRET_VALUE_ONLY_THE_CUSTODIAN_MAY_SEE";
+    let handle = SecretHandle::new(
+        SecretHandleId::from_bytes([5; 16]),
+        "test credential".into(),
+        SecretKind::Token,
+        vec![],
+        None,
+        day(1),
+        vec![],
+    );
+    let envelope = SecretEnvelope {
+        device: device(2),
+        custodian_key: custodian.public_key(),
+        envelope: hpke_seal(
+            &custodian.public_key(),
+            b"test secret",
+            b"test policy",
+            canary,
+        )
+        .unwrap(),
+    };
+    let body = SealedBody::new(
+        Payload::Secret(SecretPayload {
+            handle,
+            envelopes: vec![envelope],
+            policy: b"signed use policy".to_vec(),
+        }),
+        FrankingKey::generate(&mut rng),
+    );
+    let mut h = header([]);
+    h.kind = rtk_types::Kind::Secret;
+    h.content_commitment = commit(
+        &body.franking_key,
+        &h.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
+    let h = Signed::sign(h, &f.sender).unwrap();
+    let record = frank_at_broker(&h, &f.sender.verifying_key(), 1, Seq(1), time(0), &key).unwrap();
+    let mut a = annotation(&h, Seq(1), time(0), &f.broker).statement;
+    a.franking_tag = record.tag;
+    let report = FrankedReport::from_body(&body, h, Signed::sign(a, &f.broker).unwrap()).unwrap();
+    verify_report(&report, &f.sender.verifying_key(), &f.broker_public, &key).unwrap();
+    assert!(
+        !report
+            .plaintext()
+            .windows(canary.len())
+            .any(|b| b == canary)
+    );
+    assert!(
+        report
+            .plaintext()
+            .windows(b"signed use policy".len())
+            .any(|b| b == b"signed use policy")
+    );
+}

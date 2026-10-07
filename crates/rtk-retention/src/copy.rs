@@ -287,11 +287,11 @@ impl ReadClaims {
         self.attempts >= self.limit && !self.recorded
     }
     pub fn claim(&mut self, device: DeviceId) -> Result<(), Error> {
-        if self.attempts >= self.limit {
-            return Err(Error::Refused(Outcome::ViewConsumedUnconfirmed));
-        }
         if self.owner.is_some() {
             return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        if self.attempts >= self.limit {
+            return Err(Error::Refused(Outcome::BurnedBeforeDelivery));
         }
         self.owner = Some(device);
         Ok(())

@@ -174,7 +174,9 @@ pub fn resolve_policy(
     recipient_copy: &HeaderBurnClass,
     attachment: &HeaderBurnClass,
 ) -> ResolvedPolicy {
-    let message = tighten(thread.unwrap_or(space), message);
+    let mut resolved_message = tighten(thread.unwrap_or(space), message);
+    resolved_message.hide_until_floor = message.hide_until_floor;
+    let message = resolved_message;
     ResolvedPolicy {
         attachment: tighten(&tighten(&message, recipient_copy), attachment),
         recipient_copy: tighten(&message, recipient_copy),
@@ -201,7 +203,7 @@ pub fn tighten(original: &HeaderBurnClass, additional: &HeaderBurnClass) -> Head
                 .chain(additional.triggers.triggers())
                 .copied(),
         ),
-        hide_until_floor: original.hide_until_floor || additional.hide_until_floor,
+        hide_until_floor: original.hide_until_floor,
     }
 }
 
@@ -388,4 +390,89 @@ pub fn evaluate(
         });
     }
     Ok(BurnDecision::Delete(cause))
+}
+
+/// Combine the current space envelope with a message's stricter retention class. The
+/// send-time envelope distinguishes an inherited space default (which a legal hold may raise)
+/// from a message-specific ceiling. The current floor still wins over all non-ceiling burns;
+/// a legal hold raises a shorter message ceiling to the floor in the same generation.
+/// Pass this result to copy/trigger decisions and tombstone verification.
+pub fn effective_envelope(
+    current: &Envelope,
+    at_send: &Envelope,
+    header: &rtk_proto::PublicHeader,
+) -> Result<Envelope, Error> {
+    if header.policy_generation != at_send.generation || current.generation < at_send.generation {
+        return Err(Error::Refused(Outcome::PolicyInputStale));
+    }
+    let sent = header.retention_class;
+    if sent.floor() < at_send.retention.floor()
+        || at_send
+            .retention
+            .ceiling()
+            .is_some_and(|c| sent.ceiling().is_none_or(|s| s > c))
+    {
+        return Err(Error::Refused(Outcome::HeaderMismatch));
+    }
+    let floor = if sent.floor() == at_send.retention.floor() {
+        current.retention.floor()
+    } else {
+        current.retention.floor().max(sent.floor())
+    };
+    let ceiling = if sent.ceiling() == at_send.retention.ceiling() {
+        current.retention.ceiling()
+    } else {
+        match (current.retention.ceiling(), sent.ceiling()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    .map(|c| c.max(floor));
+    Ok(Envelope {
+        retention: RetentionClass::new(floor, ceiling)
+            .ok_or(Error::Invalid("effective envelope"))?,
+        generation: current.generation,
+    })
+}
+
+/// Secret expiry is a mandatory time trigger, so hide-until-floor cannot make an invalid
+/// send fit. An already sequenced message may subsequently be retained by a legal hold.
+pub fn check_secret_expiry(
+    envelope: &Envelope,
+    sequenced_at: Timestamp,
+    expiry: Timestamp,
+) -> Result<(), Error> {
+    if expiry < envelope.floor_at(sequenced_at)? {
+        return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+    }
+    Ok(())
+}
+
+/// Earliest known deadline for an expiry scheduler. Event triggers are driven by their
+/// sequenced facts; time triggers never wait for an acknowledgment. This function reads no clock.
+pub fn next_deadline(
+    envelope: &Envelope,
+    class: &HeaderBurnClass,
+    sequenced_at: Timestamp,
+    secret_expiry: Option<Timestamp>,
+    pending: Option<BurnCause>,
+) -> Result<Option<Timestamp>, Error> {
+    let floor = envelope.floor_at(sequenced_at)?;
+    let mut deadline = envelope.ceiling_at(sequenced_at)?;
+    let mut include = |at: Timestamp| {
+        let at = at.max(floor);
+        deadline = Some(deadline.map_or(at, |old| old.min(at)));
+    };
+    if pending.is_some() {
+        include(floor);
+    }
+    if let Some(at) = secret_expiry {
+        include(at);
+    }
+    for trigger in class.triggers.triggers() {
+        if let Some(at) = trigger_deadline(*trigger, sequenced_at)? {
+            include(at);
+        }
+    }
+    Ok(deadline)
 }

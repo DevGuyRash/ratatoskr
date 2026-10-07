@@ -27,3 +27,18 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
+    #[test]
+    fn mutations_of_valid_wire_records_remain_bounded_and_canonical(index in any::<usize>(), replacement in any::<u8>()) {
+        for original in [include_bytes!("golden/report.rce").as_slice(), include_bytes!("golden/audit-record.rce").as_slice(), include_bytes!("golden/feed-head.rce").as_slice()] {
+            let mut bytes = original.to_vec();
+            let offset = index % bytes.len(); bytes[offset] = replacement;
+            if let Ok(report) = FrankedReport::decode(&bytes) { let encoded = report.encode().unwrap(); prop_assert_eq!(encoded.as_slice(), bytes.as_slice()); }
+            if let Ok(record) = audit::decode_record(&bytes) { prop_assert_eq!(rtk_codec::to_vec(&record).unwrap(), bytes.clone()); }
+            let limits = rtk_codec::Limits { max_size: 65_536, max_depth: 32, max_seq_len: 65_536 };
+            if let Ok(head) = rtk_codec::from_slice_with_limits::<rtk_proto::Signed<feed::BurnFeedHead>>(&bytes, limits) { prop_assert_eq!(rtk_codec::to_vec(&head).unwrap(), bytes); }
+        }
+    }
+}

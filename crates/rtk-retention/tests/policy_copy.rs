@@ -600,3 +600,59 @@ fn dispatch_permits_bind_message_principal_and_count_at_the_public_boundary() {
         .unwrap();
     assert_eq!(decision.state, CopyState::Burned);
 }
+
+#[test]
+fn effective_message_retention_distinguishes_default_ceiling_from_stricter_class() {
+    let original = envelope(0, Some(90));
+    let mut h = header([]);
+    let held = original.legal_hold(DurationMs::from_days(100)).unwrap();
+    assert_eq!(
+        effective_envelope(&held, &original, &h)
+            .unwrap()
+            .retention
+            .ceiling(),
+        Some(DurationMs::from_days(100))
+    );
+    h.retention_class =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(2))).unwrap();
+    let effective = effective_envelope(&original, &original, &h).unwrap();
+    assert_eq!(
+        effective.retention.ceiling(),
+        Some(DurationMs::from_days(2))
+    );
+    let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
+    assert_eq!(
+        copy.evaluate(&effective, &h.burn_class, day(2), TriggerFacts::default())
+            .unwrap()
+            .sender_outcome,
+        Some(Outcome::ExpiredUndelivered)
+    );
+    assert_eq!(
+        next_deadline(&effective, &h.burn_class, time(0), None, None).unwrap(),
+        Some(day(2))
+    );
+    assert_eq!(
+        check_secret_expiry(&envelope(7, Some(90)), time(0), day(1))
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    assert_eq!(
+        next_deadline(
+            &envelope(7, Some(90)),
+            &class([AtTime { at: day(1) }]),
+            time(0),
+            None,
+            None
+        )
+        .unwrap(),
+        Some(day(7))
+    );
+    h.policy_generation = Generation(99);
+    assert_eq!(
+        effective_envelope(&original, &original, &h)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+}

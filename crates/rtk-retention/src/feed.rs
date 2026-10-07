@@ -37,6 +37,7 @@ pub enum GatedAction {
 pub struct BurnEffects {
     pub target: MessageRef,
     pub scope: BurnScope,
+    pub recipient: Option<rtk_types::PrincipalId>,
     pub remove_plaintext_and_message_keys: bool,
     pub remove_shared_ciphertext: bool,
     pub remove_recipient_queue_entries: bool,
@@ -55,6 +56,7 @@ impl BurnEffects {
         Ok(Self {
             target: t.target()?,
             scope: t.scope(),
+            recipient: t.principal(),
             remove_plaintext_and_message_keys: true,
             remove_shared_ciphertext: t.scope() == BurnScope::Global,
             remove_recipient_queue_entries: true,

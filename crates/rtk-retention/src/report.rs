@@ -72,12 +72,12 @@ impl FrankedReport {
         header: SignedHeader,
         annotation: SignedAnnotation,
     ) -> Result<Self, Error> {
-        Ok(Self {
-            plaintext: body.encode()?,
-            opening: FrankingKey::from_bytes(*body.franking_key.expose_secret()),
+        Self::from_parts(
+            body.encode()?,
+            FrankingKey::from_bytes(*body.franking_key.expose_secret()),
             header,
             annotation,
-        })
+        )
     }
     /// Incoming moderator transport supplies bounded plaintext and the opening explicitly.
     /// This path also permits reporting malformed messages and dishonest headers.
