@@ -106,8 +106,14 @@ pub fn verify_tombstone(
     tombstone: &Signed<Tombstone>,
     context: &BurnVerification<'_>,
 ) -> Result<VerifiedTombstone, Error> {
-    verify_tombstone_inner(tombstone, context)
-        .map_err(|_| Error::Contradicted("invalid tombstone authorization"))
+    // A forged outer signature cannot implicate the broker. Missing historical inputs
+    // require synchronization, not the stop-sending response for authenticated suppression.
+    tombstone.verify(context.broker_key)?;
+    context.annotation.verify(context.broker_key)?;
+    verify_tombstone_inner(tombstone, context).map_err(|error| match error {
+        Error::Unverifiable(_) => error,
+        _ => Error::Contradicted("invalid tombstone authorization"),
+    })
 }
 
 fn verify_tombstone_inner(
@@ -119,7 +125,7 @@ fn verify_tombstone_inner(
     let sender = c
         .devices
         .get(&h.sender_device)
-        .ok_or(Error::Contradicted("unknown sender"))?;
+        .ok_or(Error::Unverifiable("unknown sender"))?;
     t.signed_header.verify(&sender.key)?;
     h.validate()?;
     let a = c.annotation.verify(c.broker_key)?;
@@ -211,7 +217,7 @@ fn verify_tombstone_inner(
             let d = c
                 .devices
                 .get(&request.statement.requester)
-                .ok_or(Error::Contradicted("unknown burner"))?;
+                .ok_or(Error::Unverifiable("unknown burner"))?;
             let request = request.verify(&d.key)?;
             require(
                 request.target == target
@@ -253,7 +259,7 @@ fn verify_tombstone_inner(
         } => {
             let close = c
                 .request_closure
-                .ok_or(Error::Contradicted("missing request decision"))?;
+                .ok_or(Error::Unverifiable("missing request decision"))?;
             require(
                 close.request == h.request_id
                     && close.closed_at <= t.time
@@ -347,7 +353,7 @@ fn resolve_receipts(
             .receipts
             .iter()
             .find(|r| receipt_digest(r).ok() == Some(*digest))
-            .ok_or(Error::Contradicted("receipt unavailable"))?;
+            .ok_or(Error::Unverifiable("receipt unavailable"))?;
         let Issuer::Device(device) = receipt.statement.issuer() else {
             return Err(Error::Contradicted(
                 "broker cannot attest recipient observation",
@@ -360,7 +366,7 @@ fn resolve_receipts(
         let authority = c
             .devices
             .get(&device)
-            .ok_or(Error::Contradicted("unknown receipt device"))?;
+            .ok_or(Error::Unverifiable("unknown receipt device"))?;
         let r = receipt.verify(&authority.key)?;
         require(
             r.kind() == kind
@@ -383,11 +389,11 @@ fn verify_state_message<'a>(
         .state_messages
         .iter()
         .find(|m| m.header.digest().ok() == Some(digest))
-        .ok_or(Error::Contradicted("state message missing"))?;
+        .ok_or(Error::Unverifiable("state message missing"))?;
     let d = c
         .devices
         .get(&m.header.statement.sender_device)
-        .ok_or(Error::Contradicted("state signer unknown"))?;
+        .ok_or(Error::Unverifiable("state signer unknown"))?;
     m.header.verify(&d.key)?;
     let a = m.annotation.verify(c.broker_key)?;
     require(
@@ -499,14 +505,16 @@ pub fn verify_checkpoint<'a>(
     let c = &signed.statement;
     let d = devices
         .get(&c.signer)
-        .ok_or(Error::Contradicted("checkpoint signer unknown"))?;
-    signed
-        .verify(&d.key)
-        .map_err(|_| Error::Contradicted("checkpoint signature"))?;
+        .ok_or(Error::Unverifiable("checkpoint signer unknown"))?;
+    signed.verify(&d.key)?;
+    if c.space != expected_space {
+        return Err(Error::Invalid("checkpoint space mismatch"));
+    }
+    if c.epoch != expected_epoch {
+        return Err(Error::Unverifiable("checkpoint epoch unavailable"));
+    }
     require(
-        c.space == expected_space
-            && c.epoch == expected_epoch
-            && c.epoch_authenticator == epoch_authenticator,
+        c.epoch_authenticator == epoch_authenticator,
         "checkpoint epoch disagreement",
     )?;
     require(
@@ -563,7 +571,9 @@ pub fn covering_checkpoint(
         signed_by.insert(d.principal);
         if let Some(f) = first {
             compare_checkpoints(f, c)?;
-            require(f.position == c.position, "different compaction coverage")?;
+            if f.position != c.position {
+                return Err(Error::CompactionPending);
+            }
         } else {
             first = Some(c);
         }

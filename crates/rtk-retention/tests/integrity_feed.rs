@@ -29,7 +29,12 @@ fn all_seven_tombstone_authorizations_reject_forgery() {
     ));
     let mut forged = valid.clone();
     forged.statement.seq = Seq(2);
-    assert_contradicted(verify_tombstone(&forged, &f.context()));
+    assert_eq!(
+        verify_tombstone(&forged, &f.context())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
 
     // 2. Acknowledgments: every endpoint, signed, unique, subject-bound.
     let mut f = Fixture::new([AfterAck]);
@@ -46,7 +51,7 @@ fn all_seven_tombstone_authorizations_reject_forgery() {
         &f.context(),
     )
     .unwrap();
-    for refs in [vec![], vec![[99; 32]], vec![digest, digest]] {
+    for refs in [vec![], vec![digest, digest]] {
         assert_contradicted(verify_tombstone(
             &f.tombstone(
                 BurnAuthorization::AcknowledgmentBased {
@@ -486,8 +491,14 @@ fn burn_feed_is_ordered_first_in_catchup_and_every_gate_checks_freshness() {
         &f.broker,
     )
     .unwrap();
-    assert_contradicted(feed.finish_sync(&signed_head, &f.broker_public, day(1)));
-    assert_contradicted(feed.apply(&entry, None, false));
+    assert!(matches!(
+        feed.finish_sync(&signed_head, &f.broker_public, day(1)),
+        Err(Error::Unverifiable(_))
+    ));
+    assert!(matches!(
+        feed.apply(&entry, None, false),
+        Err(Error::Unverifiable(_))
+    ));
     let effects = feed.apply(&entry, Some(&t), true).unwrap().unwrap();
     assert!(
         effects.remove_plaintext_and_message_keys
@@ -657,4 +668,68 @@ fn compaction_does_not_admit_a_signed_header_from_a_different_chain_branch() {
         &chain,
         &[(verified, fork_head)],
     ));
+}
+
+#[test]
+fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
+    let mut f = Fixture::new([AfterAck]);
+    let receipt = f.receipt(ReceiptKind::AcknowledgedByAgent, day(1));
+    let t = f.tombstone(
+        BurnAuthorization::AcknowledgmentBased {
+            acknowledgments: vec![receipt_digest(&receipt).unwrap()],
+        },
+        day(1),
+    );
+    assert_eq!(
+        verify_tombstone(&t, &f.context()).unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
+    f.receipts.push(receipt);
+    let mut devices = f.devices.clone();
+    devices.remove(&device(1));
+    let mut c = f.context();
+    c.devices = &devices;
+    assert_eq!(
+        verify_tombstone(&t, &c).unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
+    let mut feed = BurnFeed::new(space());
+    let head = Signed::sign(
+        BurnFeedHead {
+            space: space(),
+            journal: FeedHead {
+                position: 0,
+                hash: feed.journal_head().hash.0,
+            },
+            through: Seq(0),
+            at: time(1001),
+        },
+        &f.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        feed.finish_sync(&head, &f.broker_public, time(1000))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert!(!feed.catch_up_ready());
+    let checkpoint = Signed::sign(
+        Checkpoint {
+            space: space(),
+            position: Seq(1),
+            chain_heads: vec![],
+            epoch: 2,
+            epoch_authenticator: [1; 32],
+            signer: device(1),
+        },
+        &f.sender,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_checkpoint(&checkpoint, &f.devices, space(), 1, [1; 32])
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
 }

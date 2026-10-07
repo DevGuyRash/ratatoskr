@@ -113,7 +113,7 @@ impl BurnFeed {
             .map_err(|_| Error::Contradicted("authority feed gap or fork"))?;
         let event: AuthorityEvent = rtk_codec::from_slice_with_limits(entry.body(), feed_limits())?;
         let effects = if let AuthorityEvent::Burn(notice) = event {
-            let t = tombstone.ok_or(Error::Contradicted("burn authorization missing"))?;
+            let t = tombstone.ok_or(Error::Unverifiable("burn authorization missing"))?;
             require(
                 notice.space == self.space && t.notice()? == notice,
                 "burn notice/tombstone mismatch",
@@ -142,16 +142,14 @@ impl BurnFeed {
         key: &VerifyingKey,
         now: Timestamp,
     ) -> Result<(), Error> {
-        let head = signed
-            .verify(key)
-            .map_err(|_| Error::Contradicted("burn head signature"))?;
-        require(
-            head.space == self.space
-                && head.journal.position == self.head.position
-                && head.journal.hash == self.head.hash.0
-                && head.at <= now,
-            "incomplete burn sync",
-        )?;
+        let head = signed.verify(key)?;
+        if head.space != self.space {
+            return Err(Error::Invalid("burn head space mismatch"));
+        }
+        if head.journal.position != self.head.position || head.at > now {
+            return Err(Error::Unverifiable("incomplete burn sync or clock skew"));
+        }
+        require(head.journal.hash == self.head.hash.0, "burn head fork")?;
         if let Some(old) = &self.confirmed {
             require(
                 head.through >= old.through && head.at >= old.at,

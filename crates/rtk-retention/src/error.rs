@@ -12,6 +12,8 @@ pub enum Error {
     Invalid(&'static str),
     #[error("contradicted: {0}")]
     Contradicted(&'static str),
+    #[error("unverifiable: {0}")]
+    Unverifiable(&'static str),
     #[error("compaction awaits a covering checkpoint from every member")]
     CompactionPending,
     #[error("reporting is disabled")]
@@ -29,8 +31,8 @@ impl HasOutcome for Error {
         match self {
             Self::Refused(outcome) => outcome.clone(),
             Self::Invalid(_) => Outcome::Malformed,
-            Self::Contradicted(_) => Outcome::Failed,
-            Self::CompactionPending => Outcome::PolicyInputStale,
+            Self::Contradicted(_) => Outcome::PolicyDenied,
+            Self::Unverifiable(_) | Self::CompactionPending => Outcome::PolicyInputStale,
             Self::ReportingDisabled => Outcome::PolicyDenied,
             Self::Proto(error) => error.outcome(),
             Self::Crypto(error) => error.outcome(),

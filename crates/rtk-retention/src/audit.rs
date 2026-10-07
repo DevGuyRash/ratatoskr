@@ -136,9 +136,7 @@ impl AuditLog {
         signed: &Signed<AuditRecord>,
         broker: &VerifyingKey,
     ) -> Result<AuditEvent, Error> {
-        let record = signed
-            .verify(broker)
-            .map_err(|_| Error::Contradicted("audit signature"))?;
+        let record = signed.verify(broker)?;
         require(
             record.broker == BrokerId::from_key(broker),
             "audit broker mismatch",
