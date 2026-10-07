@@ -1,4 +1,5 @@
 use crate::authority::{MemberDeclaration, proposal_id};
+use crate::enforcement::template_floor_right;
 use crate::error::PolicyError;
 use crate::operation::OperationDescriptor;
 use rtk_types::{ControllerSeparation, ProposalId, Timestamp};
@@ -26,14 +27,6 @@ pub struct ApprovalContext {
     pub approval_policy_generation: u64,
     /// Current operation policy generation.
     pub current_policy_generation: u64,
-    /// Whether all signatures are valid and unconsumed.
-    pub signatures_valid: bool,
-    /// Whether the revocation feed was fresh enough to check standing.
-    pub revocation_fresh: bool,
-    /// Whether an approval has already been consumed.
-    pub consumed: bool,
-    /// Whether the approval is inside its time window.
-    pub time_valid: bool,
 }
 
 /// A commit-time approval decision.
@@ -69,7 +62,8 @@ impl ApprovalRequirement {
             threshold: if descriptor.approval_required { 1 } else { 0 },
             human_required: descriptor.ceremony_required,
             high_risk: descriptor.approval_required
-                && descriptor.effect_class != rtk_types::EffectClass::E1,
+                && (descriptor.effect_class == rtk_types::EffectClass::E3
+                    || descriptor.required_rights.iter().any(template_floor_right)),
         }
     }
 }
@@ -77,8 +71,8 @@ impl ApprovalRequirement {
 /// Evaluate approval at the operation commit point. Approval never adds an otherwise-missing
 /// right; callers run `effective_authority` separately.
 pub fn evaluate_approval(
-    now: Timestamp,
-    descriptor: &OperationDescriptor,
+    _now: Timestamp,
+    _descriptor: &OperationDescriptor,
     requirement: ApprovalRequirement,
     profile: ApprovalProfile,
     context: ApprovalContext,
@@ -88,19 +82,7 @@ pub fn evaluate_approval(
     if requirement.threshold == 0 && !requirement.human_required {
         return ApprovalDecision::Approved;
     }
-    if !context.signatures_valid {
-        return ApprovalDecision::Denied(PolicyError::InvalidApproval);
-    }
-    if context.consumed {
-        return ApprovalDecision::Denied(PolicyError::InvalidApproval);
-    }
-    if !context.time_valid {
-        return ApprovalDecision::Denied(PolicyError::InvalidApproval);
-    }
     if context.approval_policy_generation != context.current_policy_generation {
-        return ApprovalDecision::Denied(PolicyError::PolicyInputStale);
-    }
-    if !context.revocation_fresh {
         return ApprovalDecision::Denied(PolicyError::PolicyInputStale);
     }
     if requirement.human_required {
@@ -115,9 +97,6 @@ pub fn evaluate_approval(
         return ApprovalDecision::ObjectionWindow { proposal };
     }
     if context.distinct_approvers < requirement.threshold {
-        return ApprovalDecision::Denied(PolicyError::InvalidApproval);
-    }
-    if now < Timestamp::UNIX_EPOCH || descriptor.op_name.is_empty() {
         return ApprovalDecision::Denied(PolicyError::InvalidApproval);
     }
     ApprovalDecision::Approved

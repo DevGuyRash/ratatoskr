@@ -604,6 +604,272 @@ fn consent_defaults_are_action_specific_and_missing_manifest_is_not_allow() {
 }
 
 #[test]
+fn f3_defaults_enforce_admission_secret_dispatch_and_posture_inputs() {
+    let own_org = rtk_types::OrgId::from_bytes([76; 16]);
+    let partner_org = rtk_types::OrgId::from_bytes([77; 16]);
+    let sender = rtk_types::PrincipalId::from_bytes([78; 16]);
+    let space = SpaceId::from_bytes([79; 16]);
+    let policy = AgentConsentPolicy {
+        own_org: Some(own_org),
+        allowed_org_roles: [(partner_org, "partner".to_owned())].into_iter().collect(),
+        contained_secret_principals: BTreeSet::new(),
+        operation_allow_list: ["send".to_owned()].into_iter().collect(),
+        approved_destinations: ["approved.example".to_owned()].into_iter().collect(),
+    };
+    let mut world = ConsentWorld {
+        sender: Some(sender),
+        sender_org: Some(own_org),
+        space: Some(space),
+        space_confidentiality: Some(rtk_types::Confidentiality::Sealed),
+        sender_rights: [right("invite")].into_iter().collect(),
+        ..Default::default()
+    };
+    assert!(
+        default_consent(
+            ConsentAction::Admission,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        )
+        .is_allow()
+    );
+    world.space_confidentiality = Some(rtk_types::Confidentiality::Transparent);
+    assert!(matches!(
+        default_consent(
+            ConsentAction::Admission,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        ),
+        ConsentResult::Deny { .. }
+    ));
+    world.sender_org = Some(partner_org);
+    world.sender_roles.insert((space, "partner".to_owned()));
+    world.space_confidentiality = Some(rtk_types::Confidentiality::Sealed);
+    assert!(matches!(
+        default_consent(
+            ConsentAction::Admission,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        ),
+        ConsentResult::Ask
+    ));
+    world.operation = Some("vendor.external.call".to_owned());
+    world.operation_effect_class = Some(EffectClass::E3);
+    assert!(matches!(
+        default_consent(
+            ConsentAction::Dispatch,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        ),
+        ConsentResult::Ask
+    ));
+    world.shared_space = false;
+    world.secret_class = Some("S1".to_owned());
+    assert!(matches!(
+        default_consent(
+            ConsentAction::Secrets,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        ),
+        ConsentResult::Deny { .. }
+    ));
+    world.secret_class = Some("S2".to_owned());
+    world.secret_contained = true;
+    assert!(matches!(
+        default_consent(
+            ConsentAction::Secrets,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        ),
+        ConsentResult::Deny { .. }
+    ));
+    world.destination = Some("outside.example".to_owned());
+    assert!(matches!(
+        default_consent(
+            ConsentAction::SpacePosture,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        ),
+        ConsentResult::Deny { .. }
+    ));
+}
+
+#[test]
+fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
+    let principal = rtk_types::PrincipalId::from_bytes([80; 16]);
+    let deny = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Contact,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let wake = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Wake,
+        ConsentDecision::Allow,
+        Some(WakeLevel::Normal),
+        ConsentScope::Global,
+        Some(Timestamp::from_millis(90_000)),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let manifest = ConsentManifest {
+        principal,
+        version: 1,
+        base_version: None,
+        rules: vec![deny, wake],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let opt_in = [
+        RuleRef {
+            action: ConsentAction::Contact,
+            subject: "anyone".to_owned(),
+            scope: "global".to_owned(),
+            bridge: None,
+        },
+        RuleRef {
+            action: ConsentAction::Wake,
+            subject: "anyone".to_owned(),
+            scope: "global".to_owned(),
+            bridge: None,
+        },
+    ]
+    .into_iter()
+    .collect();
+    let issuer = CapabilityIssuer::from_bytes([81; 32]);
+    let holder = public([82; 32]);
+    let filter = BrokerConsentFilter::issue(
+        &manifest,
+        &opt_in,
+        &issuer,
+        Timestamp::from_millis(1_000),
+        "broker",
+        holder,
+        &mut SeededRng::from_u64(83),
+    )
+    .unwrap();
+    assert!(filter.disclosed_to_host);
+    assert!(filter.closed_to_introductions);
+    assert!(
+        !filter
+            .permits(
+                Timestamp::from_millis(1_000),
+                ConsentAction::Contact,
+                WakeLevel::None,
+                &[],
+                Timestamp::from_millis(1_000)
+            )
+            .unwrap()
+    );
+    assert!(
+        filter
+            .permits(
+                Timestamp::from_millis(1_000),
+                ConsentAction::Wake,
+                WakeLevel::Normal,
+                &[],
+                Timestamp::from_millis(1_000)
+            )
+            .unwrap()
+    );
+    assert!(
+        !filter
+            .permits(
+                Timestamp::from_millis(1_000),
+                ConsentAction::Wake,
+                WakeLevel::Urgent,
+                &[],
+                Timestamp::from_millis(1_000)
+            )
+            .unwrap()
+    );
+    assert!(
+        filter
+            .permits(
+                Timestamp::from_millis(1_000),
+                ConsentAction::Dispatch,
+                WakeLevel::None,
+                &[],
+                Timestamp::from_millis(1_000)
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn concurrent_narrowing_replaces_a_broader_subject_rule() {
+    let principal = rtk_types::PrincipalId::from_bytes([84; 16]);
+    let sender = rtk_types::PrincipalId::from_bytes([85; 16]);
+    let base_rule = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Contact,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        Some(Timestamp::from_millis(10_000)),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let base = ConsentManifest {
+        principal,
+        version: 1,
+        base_version: None,
+        rules: vec![base_rule.clone()],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let narrowed = ConsentManifest {
+        principal,
+        version: 2,
+        base_version: Some(1),
+        rules: vec![
+            ConsentRule::new(
+                ConsentSubject::Principal(sender),
+                ConsentAction::Contact,
+                ConsentDecision::Allow,
+                None,
+                ConsentScope::Global,
+                Some(Timestamp::from_millis(10_000)),
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let unchanged = ConsentManifest {
+        principal,
+        version: 2,
+        base_version: Some(1),
+        rules: vec![base_rule],
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let merged = merge_narrowings(&base, &narrowed, &unchanged).unwrap();
+    assert!(
+        merged
+            .rules
+            .iter()
+            .all(|rule| rule.subject() != &ConsentSubject::Anyone)
+    );
+}
+
+#[test]
 fn concurrent_consent_narrowings_take_the_strictest_ceiling_and_expiry() {
     let principal = rtk_types::PrincipalId::from_bytes([45; 16]);
     let subject = ConsentSubject::Principal(principal);
