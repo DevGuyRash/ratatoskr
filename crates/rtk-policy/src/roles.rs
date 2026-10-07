@@ -75,20 +75,6 @@ pub struct RoleChangeEffect {
     pub loosening_added_rights: BTreeSet<Right>,
 }
 
-/// Apply an edited role while preserving the tighten-now/loosen-later semantics.
-pub fn apply_role_edit(
-    old: &RoleDocument,
-    new: RoleDocument,
-    editor: PrincipalId,
-    reason: impl Into<String>,
-    edited_at: Timestamp,
-) -> Result<RoleChangeEffect, PolicyError> {
-    // The legacy entry point has no verification key and therefore cannot safely accept a role
-    // document. Callers must use `apply_role_edit_verified`.
-    let _ = (old, new, editor, reason, edited_at);
-    Err(PolicyError::SignatureInvalid)
-}
-
 /// Apply an edit after verifying the role signature and the editor's `role:edit` right.
 pub fn apply_role_edit_verified(
     old: &RoleDocument,

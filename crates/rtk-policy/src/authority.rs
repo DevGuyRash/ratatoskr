@@ -86,7 +86,8 @@ impl TryFrom<String> for Right {
 
 impl Right {
     pub(crate) fn literal(value: &str) -> Self {
-        Self::new(value).unwrap_or_else(|_| Self("invalid-operation".to_owned()))
+        debug_assert!(Self::new(value).is_ok());
+        Self(value.to_owned())
     }
 }
 

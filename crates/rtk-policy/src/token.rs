@@ -638,14 +638,13 @@ fn attenuation_source(
     let mut source = format!("delegate_to({});\n", bytes_literal(&holder));
     if let Some(rights) = &attenuation.rights {
         for right in rights {
-            source.push_str(&format!("right(\"{}\");\n", escape(right.as_str())));
-            let parent = parent_rights
+            parent_rights
                 .iter()
                 .find(|candidate| candidate.covers(right))
                 .ok_or(PolicyError::PolicyDenied)?;
             source.push_str(&format!(
-                "check if right(\"{}\");\n",
-                escape(parent.as_str())
+                "attenuation_right(\"{}\");\n",
+                escape(right.as_str())
             ));
         }
     }
@@ -657,10 +656,9 @@ fn attenuation_source(
             return Err(PolicyError::PolicyDenied);
         }
         source.push_str(&format!(
-            "check if time($t), $t <= {};\n",
+            "attenuation_expires(\"{}\");\n",
             expires.as_millis() / 1_000
         ));
-        source.push_str(&format!("expires({});\n", expires.as_millis() / 1_000));
     }
     for constraint in &attenuation.constraints {
         source.push_str(&format!(
@@ -702,7 +700,11 @@ fn token_claims_with_holders(
     let mut constraints = parse_constraints(query_authority_strings(biscuit, "constraint($x)")?)?;
     let mut expires = authority_expiry;
     for holder_key in proven_holders {
-        let rights = parse_rights(query_scoped_strings(biscuit, "right($x)", holder_key)?)?;
+        let rights = parse_rights(query_scoped_strings(
+            biscuit,
+            "attenuation_right($x)",
+            holder_key,
+        )?)?;
         if !rights.is_empty() {
             right_groups.push(rights);
         }
@@ -717,8 +719,12 @@ fn token_claims_with_holders(
             "constraint($x)",
             holder_key,
         )?)?);
-        for candidate in query_scoped_dates(biscuit, "expires($x)", holder_key)? {
-            expires = expires.min(candidate);
+        let expiry_values = query_scoped_strings(biscuit, "attenuation_expires($x)", holder_key)?;
+        for candidate in expiry_values {
+            let seconds = candidate
+                .parse::<u64>()
+                .map_err(|_| PolicyError::InvalidToken)?;
+            expires = expires.min(Timestamp::from_millis(seconds.saturating_mul(1_000)));
         }
     }
     let rights = intersect_right_groups(&right_groups)?;
@@ -899,33 +905,6 @@ fn query_scoped_strings(
         .query_with_limits(rule, limits())
         .map(|facts: Vec<(String,)>| facts.into_iter().map(|(value,)| value).collect())
         .map_err(|_| PolicyError::InvalidToken)
-}
-
-fn query_scoped_dates(
-    biscuit: &Biscuit,
-    predicate: &str,
-    holder: &[u8; 32],
-) -> Result<Vec<Timestamp>, PolicyError> {
-    let mut authorizer = biscuit
-        .authorizer()
-        .map_err(|_| PolicyError::InvalidToken)?;
-    let rule = trusted_rule_for_holder(predicate, holder)?;
-    authorizer
-        .query_with_limits(rule, limits())
-        .map(|facts: Vec<(std::time::SystemTime,)>| {
-            facts
-                .into_iter()
-                .map(|(value,)| {
-                    value
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|duration| {
-                            Timestamp::from_millis(duration.as_secs().saturating_mul(1_000))
-                        })
-                        .map_err(|_| PolicyError::InvalidToken)
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(|_| PolicyError::InvalidToken)?
 }
 
 fn query_trusted_bytes(

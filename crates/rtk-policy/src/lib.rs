@@ -56,7 +56,7 @@ pub use links::{
 pub use operation::{ArgsSchema, OperationDescriptor, OperationRegistry};
 pub use roles::{
     InFlightAuthority, ReplacementAuthority, RoleChangeEffect, RoleEditKind, RoleEditRecord,
-    apply_role_edit, apply_role_edit_verified, replace_authority,
+    apply_role_edit_verified, replace_authority,
 };
 pub use templates::{
     ControllerProfile, ORG_TEMPLATE, RELEASE_TEMPLATE, SpaceTemplate, TemplateDocument,

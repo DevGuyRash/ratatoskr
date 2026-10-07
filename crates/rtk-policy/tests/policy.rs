@@ -1,6 +1,6 @@
 use biscuit_auth::builder::Algorithm;
 use biscuit_auth::{Biscuit, BlockBuilder, KeyPair, PrivateKey};
-use proptest::{prop_assert, prop_assert_eq};
+use proptest::{prelude::any, prop_assert, prop_assert_eq};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_policy::*;
 use rtk_proto::{
@@ -59,6 +59,62 @@ proptest::proptest! {
         let bytes = vec![0u8; size];
         let result = CapabilityToken::from_bytes(bytes);
         prop_assert_eq!(result.is_ok(), size > 0 && size <= MAX_TOKEN_BYTES);
+    }
+
+    #[test]
+    fn arbitrary_token_bytes_never_panic_in_verification(
+        bytes in proptest::collection::vec(any::<u8>(), 0..=MAX_TOKEN_BYTES)
+    ) {
+        let issuer = CapabilityIssuer::from_bytes([93; 32]);
+        if let Ok(token) = CapabilityToken::from_bytes(bytes) {
+            let request = OperationRequest::new("send", vec![]);
+            let _ = verify_capability(
+                &token,
+                issuer.root().unwrap(),
+                Timestamp::UNIX_EPOCH,
+                &request,
+                "endpoint",
+                [94; 32],
+                &[],
+                Timestamp::UNIX_EPOCH,
+            );
+        }
+    }
+
+    #[test]
+    fn consent_rule_order_is_irrelevant(order in any::<bool>()) {
+        let principal = rtk_types::PrincipalId::from_bytes([95; 16]);
+        let sender = rtk_types::PrincipalId::from_bytes([96; 16]);
+        let allow = ConsentRule::new(
+            ConsentSubject::Principal(sender),
+            ConsentAction::Contact,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            Some(Timestamp::from_millis(100_000)),
+            false,
+            None,
+            None,
+        ).unwrap();
+        let deny = ConsentRule::new(
+            ConsentSubject::Anyone,
+            ConsentAction::Contact,
+            ConsentDecision::Deny,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        ).unwrap();
+        let rules = if order { vec![allow, deny] } else { vec![deny, allow] };
+        let manifest = ConsentManifest { principal, version: 1, base_version: None, rules, issued_at: Timestamp::UNIX_EPOCH };
+        let world = ConsentWorld { sender: Some(sender), ..Default::default() };
+        let denied = matches!(
+            evaluate_consent(Timestamp::from_millis(1), Some(&manifest), true, ConsentAction::Contact, &world, PrincipalKind::Human, None),
+            ConsentResult::Deny { .. }
+        );
+        prop_assert!(denied);
     }
 }
 
@@ -395,6 +451,180 @@ fn attenuation_can_only_narrow() {
         .outcome(),
         rtk_types::Outcome::PolicyDenied
     );
+}
+
+#[test]
+fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
+    let now = Timestamp::from_millis(100_000);
+    let issuer = CapabilityIssuer::from_bytes([97; 32]);
+    let root_private = PrivateKey::from_bytes(&[98; 32], Algorithm::Ed25519).unwrap();
+    let child_private = PrivateKey::from_bytes(&[99; 32], Algorithm::Ed25519).unwrap();
+    let grandchild_private = PrivateKey::from_bytes(&[100; 32], Algorithm::Ed25519).unwrap();
+    let root_holder: [u8; 32] = KeyPair::from(&root_private)
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap();
+    let child_holder: [u8; 32] = KeyPair::from(&child_private)
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap();
+    let grandchild_holder: [u8; 32] = KeyPair::from(&grandchild_private)
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap();
+    let first_expiry = now.saturating_add(rtk_types::DurationMs::from_mins(20));
+    let second_expiry = first_expiry;
+    let claims = CapabilityClaims::new(
+        "authority",
+        "endpoint",
+        root_holder,
+        [right("send"), right("claim")],
+        now,
+        now.saturating_add(rtk_types::DurationMs::from_mins(30)),
+    );
+    let mut rng = SeededRng::from_u64(101);
+    let root = issuer.mint(now, &claims, &mut rng).unwrap();
+    let first = root
+        .attenuate_to(
+            issuer.root().unwrap(),
+            &root_private,
+            child_holder,
+            &Attenuation {
+                rights: Some([right("send")].into_iter().collect()),
+                expires: Some(first_expiry),
+                ..Default::default()
+            },
+            &mut rng,
+        )
+        .unwrap();
+    let second = first
+        .attenuate_to(
+            issuer.root().unwrap(),
+            &child_private,
+            grandchild_holder,
+            &Attenuation::default(),
+            &mut rng,
+        )
+        .unwrap();
+    let twice_result = verify_capability(
+        &second,
+        issuer.root().unwrap(),
+        now,
+        &OperationRequest::new("send", vec![]),
+        "endpoint",
+        grandchild_holder,
+        &[],
+        now,
+    );
+    assert!(
+        twice_result.is_ok(),
+        "twice attenuation failed: {twice_result:?}"
+    );
+    assert!(matches!(
+        second.attenuate_to(
+            issuer.root().unwrap(),
+            &grandchild_private,
+            public([102; 32]),
+            &Attenuation {
+                expires: Some(first_expiry.saturating_add(rtk_types::DurationMs::from_mins(1))),
+                ..Default::default()
+            },
+            &mut rng,
+        ),
+        Err(PolicyError::PolicyDenied)
+    ));
+    assert_eq!(
+        verify_capability(
+            &second,
+            issuer.root().unwrap(),
+            second_expiry.saturating_add(rtk_types::DurationMs::from_mins(1)),
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            grandchild_holder,
+            &[],
+            second_expiry.saturating_add(rtk_types::DurationMs::from_mins(1)),
+        )
+        .unwrap_err()
+        .outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+}
+
+#[test]
+fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
+    let now = Timestamp::from_millis(110_000);
+    let issuer = CapabilityIssuer::from_bytes([103; 32]);
+    let holder = public([104; 32]);
+    let token = issuer
+        .mint(
+            now,
+            &CapabilityClaims::new(
+                "authority",
+                "endpoint",
+                holder,
+                [right("send")],
+                now,
+                now.saturating_add(rtk_types::DurationMs::from_mins(5)),
+            ),
+            &mut SeededRng::from_u64(105),
+        )
+        .unwrap();
+    let ids = token.revocation_ids(issuer.root().unwrap()).unwrap();
+    assert!(matches!(
+        verify_capability(
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            holder,
+            &ids,
+            now
+        ),
+        Err(PolicyError::TokenRevoked)
+    ));
+    assert!(matches!(
+        verify_capability(
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("send", vec![]),
+            "other",
+            holder,
+            &[],
+            now
+        ),
+        Err(PolicyError::PolicyDenied)
+    ));
+    assert!(matches!(
+        verify_capability(
+            &token,
+            issuer.root().unwrap(),
+            now.saturating_add(rtk_types::DurationMs::from_mins(6)),
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            holder,
+            &[],
+            now.saturating_add(rtk_types::DurationMs::from_mins(6))
+        ),
+        Err(PolicyError::PolicyDenied)
+    ));
+    assert!(matches!(
+        verify_capability(
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            holder,
+            &[],
+            now.saturating_add(rtk_types::DurationMs::from_mins(1))
+        ),
+        Err(PolicyError::PolicyInputStale)
+    ));
 }
 
 #[test]
@@ -1073,6 +1303,341 @@ fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
 }
 
 #[test]
+fn link_verdict_table_covers_all_normative_cells() {
+    #[derive(Debug)]
+    enum Expected {
+        Verdict(LinkVerdict),
+        Denied,
+    }
+    let now = Timestamp::UNIX_EPOCH;
+    let day = Timestamp::from_millis(86_400_000);
+    let gateway = GatewayDeclaration {
+        operator: Some("operator".to_owned()),
+        infrastructure: Some("infra".to_owned()),
+        host_independent: true,
+    };
+    let mut base = LinkRequest {
+        level: LinkLevel::L1,
+        reader: ReachClass::R2,
+        expiry: Some(day),
+        now,
+        author_allows: true,
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    rows.push((
+        1,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::SafeOnOpeningPath),
+    ));
+    base.reader = ReachClass::R1;
+    rows.push((
+        2,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::NotHostProof),
+    ));
+    base.level = LinkLevel::L2;
+    base.reader = ReachClass::R2;
+    rows.push((
+        3,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::SafeOnOpeningPath),
+    ));
+    base.passphrase_only = true;
+    rows.push((4, base.clone(), Expected::Denied));
+    base.passphrase_only = false;
+    base.passphrase_outside_identity = true;
+    rows.push((5, base.clone(), Expected::Denied));
+    base.passphrase_outside_identity = false;
+    base.passphrase_checked_by_server = true;
+    rows.push((
+        6,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::LabeledDowngrade(
+            "access control only".to_owned(),
+        )),
+    ));
+    base.passphrase_checked_by_server = false;
+    base.secret_in_query = true;
+    rows.push((7, base.clone(), Expected::Denied));
+    base.secret_in_query = false;
+    base.credential_in_path = true;
+    rows.push((8, base.clone(), Expected::Denied));
+    base.credential_in_path = false;
+    base.through_shortener = true;
+    rows.push((9, base.clone(), Expected::Denied));
+    base = LinkRequest {
+        level: LinkLevel::L3,
+        reader: ReachClass::R1,
+        expiry: Some(Timestamp::from_millis(12 * 3_600_000)),
+        now,
+        author_allows: true,
+        gateway: Some(gateway.clone()),
+        ..Default::default()
+    };
+    rows.push((
+        10,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::LabeledDowngrade(
+            "gateway operator and reader services read plaintext".to_owned(),
+        )),
+    ));
+    base.plaintext_by_broker = true;
+    rows.push((
+        11,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::NotProvided),
+    ));
+    base.plaintext_by_broker = false;
+    base.holder_bound = true;
+    rows.push((
+        12,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::PreferredHolderBound),
+    ));
+    base.holder_bound = false;
+    base.consuming_get = true;
+    rows.push((13, base.clone(), Expected::Denied));
+    base.consuming_get = false;
+    base.retrieval = RetrievalMode::Once;
+    base.get_only_reader = true;
+    rows.push((
+        14,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::NotAvailable),
+    ));
+    base.get_only_reader = false;
+    base.contains_view_once = true;
+    rows.push((15, base.clone(), Expected::Denied));
+    base.contains_view_once = false;
+    base.contains_secret = true;
+    rows.push((16, base.clone(), Expected::Denied));
+    base.contains_secret = false;
+    base.earliest_trigger = Some(Timestamp::from_millis(3_600_000));
+    rows.push((
+        17,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::LabeledDowngrade(
+            "serving expiry only; acquired copies are not recalled".to_owned(),
+        )),
+    ));
+    base = LinkRequest {
+        level: LinkLevel::L1,
+        verb: LinkVerb::JoinGuest,
+        reader: ReachClass::R2,
+        expiry: Some(day),
+        now,
+        author_allows: true,
+        target_confidentiality: rtk_types::Confidentiality::Sealed,
+        ..Default::default()
+    };
+    rows.push((
+        18,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::LabeledDowngrade(
+            "open-sealed while live".to_owned(),
+        )),
+    ));
+    base.target_host_confidential = true;
+    rows.push((19, base.clone(), Expected::Denied));
+    base.target_host_confidential = false;
+    base.target_locked = true;
+    rows.push((20, base.clone(), Expected::Denied));
+    base = LinkRequest {
+        level: LinkLevel::L3,
+        reader: ReachClass::R1,
+        expiry: Some(Timestamp::from_millis(12 * 3_600_000)),
+        now,
+        author_allows: true,
+        gateway: Some(GatewayDeclaration {
+            operator: None,
+            infrastructure: None,
+            host_independent: false,
+        }),
+        ..Default::default()
+    };
+    rows.push((
+        21,
+        base.clone(),
+        Expected::Verdict(LinkVerdict::LabeledDowngrade(
+            "gateway operator and services read plaintext".to_owned(),
+        )),
+    ));
+    base = LinkRequest {
+        level: LinkLevel::L1,
+        reader: ReachClass::R2,
+        expiry: Some(day),
+        now,
+        author_allows: true,
+        ceiling_rights: [right("declassify")].into_iter().collect(),
+        ..Default::default()
+    };
+    rows.push((22, base.clone(), Expected::Denied));
+    base.action_link = true;
+    rows.push((23, base.clone(), Expected::Denied));
+    base.action_link = false;
+    base.expiry = None;
+    rows.push((24, base.clone(), Expected::Denied));
+    base.expiry = Some(day);
+    base.creator_capability_expires = Some(Timestamp::from_millis(3_600_000));
+    rows.push((25, base.clone(), Expected::Verdict(LinkVerdict::Impossible)));
+    base.creator_present = false;
+    rows.push((26, base, Expected::Verdict(LinkVerdict::NotProvided)));
+
+    assert_eq!(rows.len(), 26);
+    for (number, request, expected) in rows {
+        match (evaluate_link(&request), expected) {
+            (Ok(actual), Expected::Verdict(expected)) => {
+                assert_eq!(actual.verdict, expected, "cell {number}")
+            }
+            (Err(_), Expected::Denied) => {}
+            (actual, expected) => panic!("cell {number}: got {actual:?}, expected {expected:?}"),
+        }
+    }
+}
+
+#[test]
+fn auxiliary_public_policy_decisions_are_bound_and_typed() {
+    let now = Timestamp::from_millis(rtk_types::DurationMs::from_days(100).as_millis());
+    let rule = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Wake,
+        ConsentDecision::Allow,
+        Some(WakeLevel::Normal),
+        ConsentScope::Global,
+        Some(now.saturating_add(rtk_types::DurationMs::from_days(1))),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        renew_allow_rule(
+            &rule,
+            now,
+            Timestamp::from_millis(
+                now.as_millis()
+                    .saturating_sub(rtk_types::DurationMs::from_days(80).as_millis()),
+            )
+        )
+        .is_ok()
+    );
+    assert!(
+        renew_allow_rule(
+            &rule,
+            now,
+            Timestamp::from_millis(
+                now.as_millis()
+                    .saturating_sub(rtk_types::DurationMs::from_days(95).as_millis()),
+            )
+        )
+        .is_err()
+    );
+    assert!(
+        renew_allow_rule(
+            &rule,
+            now,
+            now.saturating_add(rtk_types::DurationMs::from_mins(1))
+        )
+        .is_err()
+    );
+    assert!(
+        validate_agent_bridge_opt_in(
+            &rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes([106; 16])),
+            now.saturating_add(rtk_types::DurationMs::from_days(30)),
+            now,
+            ControllerSeparation::Cc2,
+            true,
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_agent_bridge_opt_in(
+            &rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes([106; 16])),
+            now.saturating_add(rtk_types::DurationMs::from_days(31)),
+            now,
+            ControllerSeparation::Cc2,
+            true,
+        ),
+        Err(PolicyError::PolicyDenied)
+    ));
+    let join_policy = JoinPolicy {
+        mode: rtk_proto::JoinMode::RequestToJoin,
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        host_independent_admission: true,
+    };
+    assert_eq!(
+        evaluate_join_policy(&join_policy, true),
+        (JoinDecision::RequestAccepted, JoinLabel::HostConfidential)
+    );
+    let manifest = ConsentManifest {
+        principal: rtk_types::PrincipalId::from_bytes([107; 16]),
+        version: 1,
+        base_version: None,
+        rules: vec![rule],
+        issued_at: now,
+    };
+    assert!(matches!(
+        evaluate_published_consent(
+            now,
+            Some(PublishedConsent::new(&manifest)),
+            ConsentAction::Wake,
+            &ConsentWorld::default(),
+            PrincipalKind::Human,
+            None,
+        ),
+        ConsentResult::Allow { .. }
+    ));
+    assert!(matches!(
+        compare_and_set_loosen(&manifest, manifest.clone()),
+        Err(PolicyError::CasConflict)
+    ));
+    assert!(combine_executor_results(&[ConsentResult::Allow { ceiling: None }]).is_ok());
+    assert_eq!(
+        combine_executor_results(&[ConsentResult::Deny {
+            revealed_rule: None
+        }])
+        .unwrap_err()
+        .outcome(),
+        rtk_types::Outcome::NoWillingExecutor
+    );
+    assert_eq!(
+        replace_authority(Generation(1), Generation(2), InFlightAuthority::default())
+            .unwrap()
+            .in_flight,
+        InFlightAuthority::ContinueUnderOriginalLimits
+    );
+    let mut role = RoleDocument::unsigned(
+        "foreign",
+        1,
+        [right("send")].into_iter().collect(),
+        BTreeSet::new(),
+        None,
+        Generation(1),
+        None,
+        "foreign role",
+    )
+    .unwrap();
+    role.issuer_org = Some(rtk_types::OrgId::from_bytes([108; 16]));
+    let local = rtk_types::OrgId::from_bytes([109; 16]);
+    assert!(!role.permits_foreign_delegation(local, &BTreeSet::new()));
+    assert!(
+        role.permits_foreign_delegation(
+            local,
+            &[Constraint::Space(SpaceId::from_bytes([110; 16]))]
+                .into_iter()
+                .collect()
+        )
+    );
+    assert_eq!(
+        TemplateDocument::builtin(SpaceTemplate::Team)
+            .preview()
+            .earned_label,
+        rtk_types::ConfidentialityLabel::HostConfidential
+    );
+}
+
+#[test]
 fn effective_authority_requires_all_six_terms() {
     let descriptor = OperationRegistry::core().resolve("send");
     let rights = [right("send")].into_iter().collect();
@@ -1114,6 +1679,34 @@ fn effective_authority_requires_all_six_terms() {
     assert_eq!(
         effective_authority(&denied).outcome,
         Some(rtk_types::Outcome::PolicyDenied)
+    );
+    let empty_rights = BTreeSet::new();
+    assert!(
+        !effective_authority(&AuthorityInput {
+            role_rights: &empty_rights,
+            ..input.clone()
+        })
+        .allowed
+    );
+    let mut constrained = InheritedConstraints::default();
+    constrained = constrained.attenuate([Constraint::Space(SpaceId::from_bytes([111; 16]))]);
+    assert!(
+        !effective_authority(&AuthorityInput {
+            inherited: &constrained,
+            ..input.clone()
+        })
+        .allowed
+    );
+    let restricted = MandatoryRestrictions {
+        denied_operations: ["send".to_owned()].into_iter().collect(),
+        ..Default::default()
+    };
+    assert!(
+        !effective_authority(&AuthorityInput {
+            restrictions: &restricted,
+            ..input
+        })
+        .allowed
     );
 }
 
@@ -1414,16 +2007,6 @@ fn role_edit_requires_signed_editor_authority_and_preserves_split() {
         "grant read",
     )
     .unwrap();
-    assert!(
-        apply_role_edit(
-            &old,
-            unsigned.clone(),
-            editor,
-            "grant read",
-            Timestamp::UNIX_EPOCH
-        )
-        .is_err()
-    );
     let signed = unsigned.sign(&key).unwrap();
     let effect = apply_role_edit_verified(
         &old,

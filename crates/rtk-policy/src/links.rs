@@ -108,6 +108,10 @@ pub struct LinkRequest {
     pub plaintext_by_broker: bool,
     /// Whether the serving request is bound to the preferred holder key.
     pub holder_bound: bool,
+    /// Creator capability expiry; a link cannot outlive it.
+    pub creator_capability_expires: Option<Timestamp>,
+    /// Whether a creator principal exists (anonymous pastes are unavailable).
+    pub creator_present: bool,
 }
 
 impl Default for LinkRequest {
@@ -140,6 +144,8 @@ impl Default for LinkRequest {
             passphrase_checked_by_server: false,
             plaintext_by_broker: false,
             holder_bound: false,
+            creator_capability_expires: None,
+            creator_present: true,
         }
     }
 }
@@ -161,6 +167,8 @@ pub enum LinkVerdict {
     NotHostProof,
     /// Preferred holder-bound request signature path.
     PreferredHolderBound,
+    /// The link cannot outlive its creator capability.
+    Impossible,
 }
 
 /// A verdict and the serving label it earns.
@@ -215,6 +223,12 @@ pub fn link_grants_allowed(rights: &BTreeSet<Right>) -> bool {
 
 /// Evaluate all cells of §13.6 in a fail-closed order.
 pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError> {
+    if !request.creator_present {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::NotProvided,
+            label: None,
+        });
+    }
     if request.expiry.is_none() {
         return Err(PolicyError::LinkForbidden(LinkForbiddenReason::NoExpiry));
     }
@@ -237,10 +251,13 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
             return Err(PolicyError::BoundViolated(parameter));
         }
         if request
-            .earliest_trigger
-            .is_some_and(|trigger| expiry > trigger)
+            .creator_capability_expires
+            .is_some_and(|creator_expiry| expiry > creator_expiry)
         {
-            return Err(PolicyError::PolicyDenied);
+            return Ok(LinkDecision {
+                verdict: LinkVerdict::Impossible,
+                label: None,
+            });
         }
     }
     if !request.ceiling_rights.is_empty() && !link_grants_allowed(&request.ceiling_rights) {
@@ -398,10 +415,17 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
                     label: Some("transparent".to_owned()),
                 });
             }
-            Ok(LinkDecision {
-                verdict: LinkVerdict::LabeledDowngrade(
+            let verdict = if request.earliest_trigger.is_some() {
+                LinkVerdict::LabeledDowngrade(
+                    "serving expiry only; acquired copies are not recalled".to_owned(),
+                )
+            } else {
+                LinkVerdict::LabeledDowngrade(
                     "gateway operator and reader services read plaintext".to_owned(),
-                ),
+                )
+            };
+            Ok(LinkDecision {
+                verdict,
                 label: Some("transparent".to_owned()),
             })
         }
