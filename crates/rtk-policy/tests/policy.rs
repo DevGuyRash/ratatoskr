@@ -65,7 +65,7 @@ proptest::proptest! {
     fn arbitrary_token_bytes_never_panic_in_verification(
         bytes in proptest::collection::vec(any::<u8>(), 0..=MAX_TOKEN_BYTES)
     ) {
-        let issuer = CapabilityIssuer::from_bytes([93; 32]);
+        let issuer = CapabilityIssuer::from_bytes(&[93; 32]);
         if let Ok(token) = CapabilityToken::from_bytes(bytes) {
             let request = OperationRequest::new("send", vec![]);
             let _ = verify_capability(
@@ -134,7 +134,7 @@ fn public(seed: [u8; 32]) -> [u8; 32] {
 #[test]
 fn capability_mint_verify_and_bounds() {
     let now = Timestamp::from_millis(10_000_000);
-    let issuer = CapabilityIssuer::from_bytes([7; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[7; 32]);
     let holder = [9; 32];
     let claims = CapabilityClaims::new(
         "authority",
@@ -177,7 +177,7 @@ fn capability_mint_verify_and_bounds() {
 #[test]
 fn registry_rights_and_sensitive_lifetimes_follow_descriptors() {
     let now = Timestamp::from_millis(10_000_000);
-    let issuer = CapabilityIssuer::from_bytes([61; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[61; 32]);
     let holder = public([62; 32]);
     let mut rng = SeededRng::from_u64(63);
     let secret = CapabilityClaims::new(
@@ -247,7 +247,7 @@ fn registry_rights_and_sensitive_lifetimes_follow_descriptors() {
 #[test]
 fn delegate_scope_facts_cannot_widen_an_existing_scope() {
     let now = Timestamp::from_millis(20_000);
-    let issuer = CapabilityIssuer::from_bytes([64; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[64; 32]);
     let delegator = PrivateKey::from_bytes(&[65; 32], Algorithm::Ed25519).unwrap();
     let delegator_holder: [u8; 32] = KeyPair::from(&delegator)
         .public()
@@ -323,7 +323,7 @@ fn delegate_scope_facts_cannot_widen_an_existing_scope() {
 #[test]
 fn unknown_constraints_fail_closed_and_member_constraints_wait_for_authority() {
     let now = Timestamp::from_millis(30_000);
-    let issuer = CapabilityIssuer::from_bytes([72; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[72; 32]);
     let holder = public([73; 32]);
     let mut claims = CapabilityClaims::new(
         "authority",
@@ -377,7 +377,7 @@ fn unknown_constraints_fail_closed_and_member_constraints_wait_for_authority() {
 #[test]
 fn bearer_class_cannot_carry_ceiling_rights() {
     let now = Timestamp::from_millis(10_000);
-    let issuer = CapabilityIssuer::from_bytes([50; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[50; 32]);
     let holder = public([51; 32]);
     let claims = CapabilityClaims::new(
         "authority",
@@ -397,7 +397,7 @@ fn bearer_class_cannot_carry_ceiling_rights() {
 #[test]
 fn attenuation_can_only_narrow() {
     let now = Timestamp::from_millis(10_000_000);
-    let issuer = CapabilityIssuer::from_bytes([11; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[11; 32]);
     let holder = public([12; 32]);
     let claims = CapabilityClaims::new(
         "authority",
@@ -456,7 +456,7 @@ fn attenuation_can_only_narrow() {
 #[test]
 fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
     let now = Timestamp::from_millis(100_000);
-    let issuer = CapabilityIssuer::from_bytes([97; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[97; 32]);
     let root_private = PrivateKey::from_bytes(&[98; 32], Algorithm::Ed25519).unwrap();
     let child_private = PrivateKey::from_bytes(&[99; 32], Algorithm::Ed25519).unwrap();
     let grandchild_private = PrivateKey::from_bytes(&[100; 32], Algorithm::Ed25519).unwrap();
@@ -556,7 +556,7 @@ fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
 #[test]
 fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
     let now = Timestamp::from_millis(110_000);
-    let issuer = CapabilityIssuer::from_bytes([103; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[103; 32]);
     let holder = public([104; 32]);
     let token = issuer
         .mint(
@@ -977,7 +977,7 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
     ]
     .into_iter()
     .collect();
-    let issuer = CapabilityIssuer::from_bytes([81; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[81; 32]);
     let holder = public([82; 32]);
     let filter = BrokerConsentFilter::issue(
         &manifest,
@@ -2056,7 +2056,7 @@ fn role_edit_requires_signed_editor_authority_and_preserves_split() {
 #[test]
 fn regression_public_holder_is_not_a_delegation_signature() {
     let now = Timestamp::from_millis(10_000);
-    let issuer = CapabilityIssuer::from_bytes([22; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[22; 32]);
     let root = issuer.root().unwrap();
     let holder = public([23; 32]);
     let claims = CapabilityClaims::new(
@@ -2100,7 +2100,7 @@ fn regression_public_holder_is_not_a_delegation_signature() {
 #[test]
 fn attacker_appended_third_party_block_does_not_bind_holder() {
     let now = Timestamp::from_millis(10_000);
-    let issuer = CapabilityIssuer::from_bytes([30; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[30; 32]);
     let victim = public([31; 32]);
     let token = issuer
         .mint(
@@ -2149,7 +2149,7 @@ fn attacker_appended_third_party_block_does_not_bind_holder() {
 #[test]
 fn attenuation_scope_and_constraint_are_checked_at_the_boundary() {
     let now = Timestamp::from_millis(10_000);
-    let issuer = CapabilityIssuer::from_bytes([34; 32]);
+    let issuer = CapabilityIssuer::from_bytes(&[34; 32]);
     let delegator = PrivateKey::from_bytes(&[35; 32], Algorithm::Ed25519).unwrap();
     let holder = KeyPair::from(&delegator)
         .public()

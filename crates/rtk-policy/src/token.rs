@@ -49,9 +49,9 @@ pub struct CapabilityIssuer {
 
 impl CapabilityIssuer {
     /// Construct an issuer from a key-store seed.
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
         Self {
-            seed: Zeroizing::new(bytes),
+            seed: Zeroizing::new(*bytes),
         }
     }
 
