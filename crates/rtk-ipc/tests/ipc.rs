@@ -330,12 +330,8 @@ async fn peer_required_is_counted_and_released_by_authenticated_streams() {
     let (registry, token, _) = tokens();
     let directory = tempdir().expect("temporary directory");
     let socket = directory.path().join("ipc.sock");
-    let required = PeerRequired::new();
-    let authorization = PeerAuthorization::with_required_peer(
-        nix::unistd::geteuid().as_raw(),
-        registry,
-        required.clone(),
-    );
+    let authorization = PeerAuthorization::for_current_user(registry);
+    let required = authorization.required_peer();
     let listener = UnixIpcListener::bind(&socket, authorization)
         .await
         .expect("bind listener");
@@ -359,15 +355,72 @@ async fn peer_required_is_counted_and_released_by_authenticated_streams() {
     });
     let first_client = connect_unix(&socket, &token).await.expect("first client");
     let second_client = connect_unix(&socket, &token).await.expect("second client");
-    let (first_server_connection, second_server_connection) = server.await.expect("server task");
+    let (mut first_server_connection, second_server_connection) =
+        server.await.expect("server task");
     assert!(required.check().is_ok());
 
     drop(first_client);
+    assert!(matches!(
+        first_server_connection.recv().await,
+        Err(IpcError::UnexpectedEof)
+    ));
+    assert!(required.check().is_ok());
     drop(first_server_connection);
     assert!(required.check().is_ok());
     drop(second_client);
     drop(second_server_connection);
     assert!(matches!(required.check(), Err(IpcError::PeerRequired)));
+}
+
+#[tokio::test]
+async fn client_required_peer_fails_closed_on_server_eof_and_client_drop() {
+    let (registry, token, _) = tokens();
+    let directory = tempdir().expect("temporary directory");
+    let socket = directory.path().join("ipc.sock");
+    let listener = UnixIpcListener::bind(&socket, PeerAuthorization::for_current_user(registry))
+        .await
+        .expect("bind listener");
+    let required = PeerRequired::new();
+    assert!(matches!(required.check(), Err(IpcError::PeerRequired)));
+
+    let (client, server) = tokio::join!(connect_unix(&socket, &token), async {
+        listener
+            .accept()
+            .await
+            .expect("accept")
+            .authenticate()
+            .await
+    });
+    let mut client = client.expect("client authentication").hold(&required);
+    let server = server.expect("server authentication");
+    assert!(required.check().is_ok());
+
+    drop(server);
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client.recv())
+            .await
+            .expect("observe server EOF"),
+        Err(IpcError::UnexpectedEof)
+    ));
+    let error = required.check().expect_err("required server disappeared");
+    assert!(matches!(error, IpcError::PeerRequired));
+    assert_eq!(error.outcome().to_string(), "target-unavailable");
+
+    let (reconnected, server) = tokio::join!(connect_unix(&socket, &token), async {
+        listener
+            .accept()
+            .await
+            .expect("accept")
+            .authenticate()
+            .await
+    });
+    let reconnected = reconnected.expect("client reconnection").hold(&required);
+    let server = server.expect("server reconnection");
+    drop(client);
+    assert!(required.check().is_ok());
+    drop(reconnected);
+    assert!(matches!(required.check(), Err(IpcError::PeerRequired)));
+    drop(server);
 }
 
 #[test]
@@ -378,6 +431,48 @@ fn peer_required_starts_fail_closed() {
         peer.check().expect_err("missing peer").outcome(),
         rtk_types::Outcome::TargetUnavailable
     );
+}
+
+#[tokio::test]
+async fn oversized_send_preserves_the_connection_and_required_peer() {
+    let (registry, token, _) = tokens();
+    let directory = tempdir().expect("temporary directory");
+    let socket = directory.path().join("ipc.sock");
+    let authorization = PeerAuthorization::for_current_user(registry);
+    let required = authorization.required_peer();
+    let listener = UnixIpcListener::bind(&socket, authorization)
+        .await
+        .expect("bind listener");
+    let (client, server) = tokio::join!(connect_unix(&socket, &token), async {
+        listener
+            .accept()
+            .await
+            .expect("accept")
+            .authenticate()
+            .await
+    });
+    let mut client = client.expect("client authentication");
+    let mut server = server.expect("server authentication");
+    assert!(required.check().is_ok());
+
+    assert!(matches!(
+        server.send(&vec![0; MAX_FRAME_SIZE + 1]).await,
+        Err(IpcError::FrameTooLarge { size, limit })
+            if size == MAX_FRAME_SIZE + 1 && limit == MAX_FRAME_SIZE
+    ));
+    assert!(required.check().is_ok());
+    server.send(b"still connected").await.expect("valid send");
+    assert_eq!(
+        client.recv().await.expect("valid frame"),
+        b"still connected"
+    );
+
+    drop(client);
+    assert!(matches!(
+        server.send(b"peer gone").await,
+        Err(IpcError::Io(_))
+    ));
+    assert!(matches!(required.check(), Err(IpcError::PeerRequired)));
 }
 
 #[test]

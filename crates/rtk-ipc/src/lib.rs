@@ -485,19 +485,10 @@ pub struct PeerAuthorization {
 impl PeerAuthorization {
     /// Creates a guard for one OS user and its per-client tokens.
     pub fn new(expected_uid: u32, tokens: TokenRegistry) -> Self {
-        Self::with_required_peer(expected_uid, tokens, PeerRequired::new())
-    }
-
-    /// Creates a guard using a caller-owned fail-closed peer state.
-    pub fn with_required_peer(
-        expected_uid: u32,
-        tokens: TokenRegistry,
-        required: PeerRequired,
-    ) -> Self {
         Self {
             expected_uid,
             tokens,
-            required,
+            required: PeerRequired::new(),
         }
     }
 
@@ -538,9 +529,15 @@ impl PeerAuthorization {
 }
 
 /// A fail-closed state guard for a process dependency. It starts unavailable and becomes present
-/// only while one or more authenticated streams hold a lease from the associated authorization
-/// guard. A stream releases its lease on EOF, I/O error, or drop; the count prevents an older
-/// connection from clearing a newer reconnect.
+/// only while one or more authenticated streams hold a lease. Accepted streams acquire a lease
+/// from their authorization guard; clients attach one with [`AuthenticatedUnixStream::hold`].
+/// The count prevents an older connection from clearing a newer reconnect.
+///
+/// This guard does not monitor sockets: a lease is released when `recv` observes a framing or
+/// transport error, `send` observes an I/O error, or the stream is dropped. The holder must keep
+/// a `recv` pending while idle and continue receiving frames to observe peer loss. Token
+/// revocation does not close streams or release leases; services must check
+/// [`TokenRegistry::is_active`] and drop revoked streams themselves.
 #[derive(Clone, Default)]
 pub struct PeerRequired {
     connections: Arc<AtomicUsize>,
@@ -565,14 +562,17 @@ impl PeerRequired {
         }
     }
 
+    #[cfg(unix)]
     fn acquire(&self) -> PeerLease {
         self.connections.fetch_add(1, Ordering::SeqCst);
         PeerLease(self.clone())
     }
 }
 
+#[cfg(unix)]
 struct PeerLease(PeerRequired);
 
+#[cfg(unix)]
 impl Drop for PeerLease {
     fn drop(&mut self) {
         let _ = self.0.connections.fetch_sub(1, Ordering::SeqCst);
@@ -580,6 +580,11 @@ impl Drop for PeerLease {
 }
 
 /// An authenticated Unix socket connection with bounded byte framing and token identity.
+///
+/// Required-peer leases track failures observed by `recv`/`send`, not background liveness.
+/// Keep a `recv` pending while idle to observe peer loss, and discard the stream after a framing
+/// or transport error. [`TokenRegistry::revoke`] does not release the lease; the service must
+/// check [`TokenRegistry::is_active`] and drop revoked streams.
 #[cfg(unix)]
 pub struct AuthenticatedUnixStream {
     stream: tokio::net::UnixStream,
@@ -590,6 +595,13 @@ pub struct AuthenticatedUnixStream {
 
 #[cfg(unix)]
 impl AuthenticatedUnixStream {
+    /// Holds a lease for this peer dependency until the stream observes failure or is dropped.
+    /// Replaces any lease already held by this stream.
+    pub fn hold(mut self, required: &PeerRequired) -> Self {
+        self.lease = Some(required.acquire());
+        self
+    }
+
     /// The authenticated peer credentials.
     pub const fn peer_credentials(&self) -> PeerCredentials {
         self.peer
@@ -615,7 +627,7 @@ impl AuthenticatedUnixStream {
     /// a frame; cancellation can leave a partial frame on the stream.
     pub async fn send(&mut self, payload: &[u8]) -> Result<(), IpcError> {
         let result = write_frame(&mut self.stream, payload, MAX_FRAME_SIZE).await;
-        if result.is_err() {
+        if matches!(result, Err(IpcError::Io(_))) {
             self.lease.take();
         }
         result
