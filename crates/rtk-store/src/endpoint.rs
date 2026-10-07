@@ -33,6 +33,24 @@ impl EndpointStore {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(std::path::PathBuf::from(sidecar))
+                {
+                    Ok(file) => file
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(|e| StoreError::Backend(e.to_string()))?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(StoreError::Backend(error.to_string())),
+                }
+            }
+        }
         drop(file);
         Self::from_connection(Connection::open(path).map_err(sqlite_error)?)
     }
@@ -73,9 +91,14 @@ impl EndpointStore {
         tx.commit().map_err(sqlite_error)?;
         rtk_env::failpoint!("endpoint.after_commit").map_err(|_| StoreError::Unavailable)?;
         // Deleted plaintext must not remain in this connection's WAL after a burn.
-        connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        let busy: i64 = connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
             .map_err(sqlite_error)?;
+        if busy != 0 {
+            return Err(StoreError::Backend(
+                "endpoint WAL checkpoint blocked by a reader".into(),
+            ));
+        }
         Ok(value)
     }
 }

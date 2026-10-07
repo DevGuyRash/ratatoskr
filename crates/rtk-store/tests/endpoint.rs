@@ -114,3 +114,26 @@ fn endpoint_files_are_private_and_deleted_plaintext_is_not_in_database_or_wal() 
         assert!(!bytes.windows(canary.len()).any(|w| w == canary));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn reopening_an_existing_endpoint_tightens_legacy_wal_and_shm_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE legacy(value BLOB); INSERT INTO legacy VALUES (X'0102');").unwrap();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        std::fs::set_permissions(file.unwrap().path(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+    }
+    let endpoint = EndpointStore::open(&path).unwrap();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        assert_eq!(
+            file.unwrap().metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    drop(endpoint);
+    drop(legacy);
+}
