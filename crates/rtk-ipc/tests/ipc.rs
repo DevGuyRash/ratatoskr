@@ -403,10 +403,10 @@ async fn peer_required_is_counted_and_released_by_authenticated_streams() {
         Err(IpcError::UnexpectedEof)
     ));
     assert!(required.check().is_ok());
-    drop(first_server_connection);
-    assert!(required.check().is_ok());
     drop(second_client);
     drop(second_server_connection);
+    assert!(matches!(required.check(), Err(IpcError::PeerRequired)));
+    drop(first_server_connection);
     assert!(matches!(required.check(), Err(IpcError::PeerRequired)));
 }
 
@@ -698,11 +698,16 @@ proptest! {
 
     #[test]
     fn frame_parser_never_panics_or_exceeds_the_limit(
-        advertised in any::<u32>(),
+        advertised in prop_oneof![
+            0_u32..2048,
+            Just(MAX_FRAME_SIZE as u32),
+            Just(MAX_FRAME_SIZE as u32 + 1),
+            any::<u32>(),
+        ],
         payload in proptest::collection::vec(any::<u8>(), 0..2048),
     ) {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        runtime.block_on(async {
+        let result = runtime.block_on(async {
             let mut bytes = Vec::with_capacity(4 + payload.len());
             bytes.extend_from_slice(&advertised.to_be_bytes());
             bytes.extend_from_slice(&payload);
@@ -710,8 +715,27 @@ proptest! {
             let writer_task = tokio::spawn(async move {
                 writer.write_all(&bytes).await.expect("test bytes");
             });
-            let _ = read_frame(&mut reader, MAX_FRAME_SIZE).await;
+            let result = read_frame(&mut reader, MAX_FRAME_SIZE).await;
             writer_task.await.expect("writer task");
+            result
         });
+        let advertised = advertised as usize;
+        if advertised > MAX_FRAME_SIZE {
+            prop_assert!(
+                matches!(result, Err(IpcError::FrameTooLarge { size, limit })
+                    if size == advertised && limit == MAX_FRAME_SIZE),
+                "oversized frame result: {result:?}"
+            );
+        } else if advertised <= payload.len() {
+            prop_assert_eq!(
+                result.as_ref().ok().map(Vec::as_slice),
+                Some(&payload[..advertised])
+            );
+        } else {
+            prop_assert!(
+                matches!(result, Err(IpcError::UnexpectedEof)),
+                "truncated frame result: {result:?}"
+            );
+        }
     }
 }
