@@ -22,6 +22,7 @@ const PRD_OUTCOMES: &[&str] = &[
     "expired-undelivered",
     "expired-unacknowledged",
     "epoch-stale",
+    "unsupported-requirement",
     "unsupported-for-recipient",
     "unsupported-for-reach-class",
     "capability-absent",

@@ -203,6 +203,8 @@ outcome_enum! {
             ExpiredUnacknowledged => "expired-unacknowledged",
             /// Sent from a stale MLS epoch; re-send (§5.1).
             EpochStale => "epoch-stale",
+            /// A named cryptographic profile is unavailable in this build (§7.2).
+            UnsupportedRequirementUnqualified => "unsupported-requirement",
             /// The recipient cannot receive this (for example S2 to an X0 or SC-3 member).
             UnsupportedForRecipient => "unsupported-for-recipient",
             /// The member's reach class cannot perform this operation (§17.4).
