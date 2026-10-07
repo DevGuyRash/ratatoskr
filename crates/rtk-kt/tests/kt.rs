@@ -125,7 +125,17 @@ fn signed_checkpoint_and_witness_count_only_independent_timely_cosigs() {
         1
     );
     assert!(matches!(
-        evaluate_freshness(&note, None, &[], &policy, now, DurationMs::from_hours(1)),
+        evaluate_freshness(
+            &note,
+            None,
+            &[],
+            &policy,
+            now,
+            DurationMs::from_hours(1),
+            "rtk.test/kt/1",
+            &log_key.public_key()
+        )
+        .unwrap(),
         KtFreshness::Stale { .. }
     ));
     let stale = Timestamp::from_millis(now.as_millis() - DurationMs::from_hours(2).as_millis());
@@ -250,19 +260,7 @@ fn a4_relay_and_daily_config_rules_are_fail_closed() {
 }
 
 #[test]
-fn monitor_admission_and_sqlite_state_cover_restart_paths() {
-    let principal = PrincipalId::from_bytes([3; 16]);
-    let expected = entry(principal);
-    let mut observed = expected.clone();
-    observed.attributes.push(KtAttribute::IdentityAttestation {
-        peer: PrincipalId::from_bytes([4; 16]),
-        digest: [1; 32],
-    });
-    assert_eq!(
-        monitor_principal(&expected, &observed),
-        vec![MonitorAlert::UnexpectedAttribute]
-    );
-
+fn sqlite_log_store_streams_private_updates() {
     let mut store = SqliteStore::open(":memory:").unwrap();
     store.append_leaf("rtk.test/kt/1", 1, b"leaf").unwrap();
     let mut leaves = Vec::new();

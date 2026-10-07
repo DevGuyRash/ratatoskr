@@ -691,7 +691,7 @@ pub fn verify_consistency(old: &LogHead, new: &LogHead, proof: &[u8]) -> Result<
     validate_head(old)?;
     validate_head(new)?;
     if old.origin != new.origin || old.size > new.size {
-        return Err(KtError::Contradicted);
+        return Err(KtError::Stale);
     }
     if old.size == 0 {
         return if old.root == sha256(b"") && proof.is_empty() {

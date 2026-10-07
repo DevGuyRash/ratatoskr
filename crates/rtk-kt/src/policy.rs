@@ -10,65 +10,146 @@ use serde::{Deserialize, Serialize};
 /// Evidence status for this Ratatoskr-designed construction.
 pub const KT_EVIDENCE_STATUS: EvidenceStatus = EvidenceStatus::Unreviewed;
 
-/// The state of a client view of one KT log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum KtFreshness {
-    /// A head has enough actual independent timely signatures.
-    Fresh { head: LogHead, counted: usize },
-    /// The log cannot currently meet its witness/freshness policy.
-    Stale { reason: StaleReason },
-    /// A consistency proof or same-size root comparison failed.
-    Contradicted { reason: String },
-    /// No head has yet been accepted.
-    Unchecked,
+/// A verified freshness result cannot be built or deserialized by a caller as a claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FreshHead {
+    note: CheckpointNote,
+    counted: usize,
+    checked_at: Timestamp,
+    expires_at: Timestamp,
+}
+impl FreshHead {
+    pub fn head(&self) -> &LogHead {
+        self.note.head()
+    }
+    pub fn checkpoint(&self) -> &CheckpointNote {
+        &self.note
+    }
+    pub fn counted(&self) -> usize {
+        self.counted
+    }
+    pub fn expires_at(&self) -> Timestamp {
+        self.expires_at
+    }
+    pub fn require_current(&self, now: Timestamp) -> Result<(), KtError> {
+        if now < self.checked_at || now > self.expires_at {
+            return Err(KtError::Stale);
+        }
+        Ok(())
+    }
 }
 
-/// Why KT is stale.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KtFreshness {
+    Fresh(FreshHead),
+    Stale {
+        reason: StaleReason,
+    },
+    /// Only two authenticated same-size conflicting heads prove equivocation by this log.
+    Contradicted {
+        left: CheckpointNote,
+        right: CheckpointNote,
+    },
+    Unchecked,
+}
+impl KtFreshness {
+    pub fn require_fresh(&self, now: Timestamp) -> Result<&FreshHead, KtError> {
+        match self {
+            Self::Fresh(head) => {
+                head.require_current(now)?;
+                Ok(head)
+            }
+            Self::Contradicted { .. } => Err(KtError::Contradicted),
+            _ => Err(KtError::Stale),
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StaleReason {
-    /// Fewer than k independent witnesses signed.
     WitnessQuorum,
-    /// All signatures were outside the configured freshness window.
     WitnessesTimely,
+    ReplayedHead,
+    InvalidConsistencyProof,
 }
 
-/// Evaluate consistency, actual signature count, and freshness without reading a clock.
+/// Verify the pinned log signature and actual independent timely cosignatures. Bad configuration
+/// returns its bound error; network/proof failures never manufacture authenticated fork evidence.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_freshness(
     note: &CheckpointNote,
-    previous: Option<&LogHead>,
+    previous: Option<&CheckpointNote>,
     consistency_proof: &[u8],
     policy: &WitnessPolicy,
     now: Timestamp,
     max_staleness: DurationMs,
-) -> KtFreshness {
-    if validate_staleness_bound(max_staleness).is_err() {
-        return KtFreshness::Stale {
-            reason: StaleReason::WitnessQuorum,
-        };
+    origin: &str,
+    log_key: &TransparencyPublicKey,
+) -> Result<KtFreshness, KtError> {
+    policy.validate()?;
+    validate_staleness_bound(max_staleness)?;
+    if note.head().origin != origin {
+        return Err(KtError::SignatureInvalid);
     }
-    if let Some(previous) = previous
-        && crate::log::verify_consistency(previous, &note.head, consistency_proof).is_err()
-    {
-        return KtFreshness::Contradicted {
-            reason: "a KT inconsistency".to_owned(),
-        };
+    note.verify_log_signature(log_key)?;
+    if let Some(old) = previous {
+        if old.head().origin != origin {
+            return Err(KtError::SignatureInvalid);
+        }
+        old.verify_log_signature(log_key)?;
+        if old.head().size > note.head().size {
+            return Ok(KtFreshness::Stale {
+                reason: StaleReason::ReplayedHead,
+            });
+        }
+        if old.head().size == note.head().size && old.head().root != note.head().root {
+            return Ok(KtFreshness::Contradicted {
+                left: old.clone(),
+                right: note.clone(),
+            });
+        }
+        if crate::verify_consistency(old.head(), note.head(), consistency_proof).is_err() {
+            return Ok(KtFreshness::Stale {
+                reason: StaleReason::InvalidConsistencyProof,
+            });
+        }
     }
     let counted = policy.count_independent(note, now, max_staleness);
     if counted < usize::from(policy.k) {
-        return KtFreshness::Stale {
+        return Ok(KtFreshness::Stale {
             reason: if counted == 0 {
                 StaleReason::WitnessesTimely
             } else {
                 StaleReason::WitnessQuorum
             },
-        };
+        });
     }
-    KtFreshness::Fresh {
-        head: note.head.clone(),
+    // Expire when the actual quorum expires, never now + max_staleness. A nonessential old
+    // signature cannot shorten the lifetime of a still-complete independent quorum.
+    let mut expiries = note
+        .signatures()
+        .iter()
+        .filter_map(|signature| crate::Cosignature::from_note_signature(signature).ok())
+        .filter(|cosig| cosig.is_timely(now, max_staleness))
+        .map(|cosig| {
+            Timestamp::from_millis(cosig.timestamp.saturating_mul(1000))
+                .saturating_add(max_staleness)
+        })
+        .collect::<Vec<_>>();
+    expiries.sort_unstable();
+    expiries.dedup();
+    let expires_at = expiries
+        .into_iter()
+        .rev()
+        .find(|at| policy.count_independent(note, *at, max_staleness) >= usize::from(policy.k))
+        .ok_or(KtError::NoQuorum)?;
+    Ok(KtFreshness::Fresh(FreshHead {
+        note: note.clone(),
         counted,
-    }
+        checked_at: now,
+        expires_at,
+    }))
 }
 
 pub const WITNESS_LIST: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
@@ -156,7 +237,18 @@ impl WitnessList {
         }
         note.verify_log_signature(log_key)?;
         let policy = WitnessPolicy::new(self.k, self.witnesses.clone())?;
-        policy.accepts(note, None, &[], now, max_staleness)
+        evaluate_freshness(
+            note,
+            None,
+            &[],
+            &policy,
+            now,
+            max_staleness,
+            origin,
+            log_key,
+        )?
+        .require_fresh(now)
+        .map(|_| ())
     }
 }
 pub fn sign_witness_list(

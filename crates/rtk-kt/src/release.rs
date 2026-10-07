@@ -1,7 +1,7 @@
 //! Threshold-signed releases, rollback authorizations, signer rotation and dated listings.
 
 use crate::policy::{KtFreshness, evaluate_freshness};
-use crate::{CheckpointNote, KtError, LogHead, WitnessPolicy, verify_inclusion};
+use crate::{CheckpointNote, KtError, WitnessPolicy, verify_inclusion};
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
 use rtk_types::{DurationMs, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -192,7 +192,7 @@ pub fn verify_release_update(
     installed_version: u64,
     signer_set: &ReleaseSignerSet,
     witness_policy: &WitnessPolicy,
-    previous_head: Option<&LogHead>,
+    previous_head: Option<&CheckpointNote>,
     now: Timestamp,
     max_staleness: DurationMs,
     release_origin: &str,
@@ -235,8 +235,10 @@ pub fn verify_release_update(
         witness_policy,
         now,
         max_staleness,
-    );
-    if !matches!(freshness, KtFreshness::Fresh { .. }) {
+        release_origin,
+        release_log_key,
+    )?;
+    if !matches!(freshness, KtFreshness::Fresh(_)) {
         return Err(KtError::ReleaseNotLogged);
     }
     Ok(())
@@ -306,9 +308,11 @@ impl TestedListing {
                 &[],
                 witness_policy,
                 now,
-                max_staleness
-            ),
-            KtFreshness::Fresh { .. }
+                max_staleness,
+                release_origin,
+                release_log_key
+            )?,
+            KtFreshness::Fresh(_)
         ) {
             return Err(KtError::ReleaseNotLogged);
         }

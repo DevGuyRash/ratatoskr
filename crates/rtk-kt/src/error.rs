@@ -19,7 +19,7 @@ pub enum KtError {
     #[error("bound-violated:{0}")]
     Bound(Param),
     /// A head is not fresh or does not have the required independent signatures.
-    #[error("policy-input-stale")]
+    #[error("kt-stale")]
     Stale,
     /// A consistency or authenticated comparison found a contradiction.
     #[error("contradicted")]
@@ -79,13 +79,13 @@ impl HasOutcome for KtError {
             Self::Bound(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::Stale | Self::NoQuorum => Outcome::PolicyInputStale,
-            Self::Contradicted | Self::WitnessConsistency => Outcome::Malformed,
+            Self::Stale | Self::NoQuorum => Outcome::PolicyDenied,
+            Self::Contradicted | Self::WitnessConsistency => Outcome::PolicyDenied,
             Self::CeremonyRequired => Outcome::CeremonyRequired,
             Self::ReleaseSignatureInvalid | Self::GatewayKeyConfigInvalid => {
                 Outcome::SignatureInvalid
             }
-            Self::ReleaseNotLogged | Self::WitnessListInvalid => Outcome::NotVisible,
+            Self::ReleaseNotLogged | Self::WitnessListInvalid => Outcome::PolicyDenied,
             Self::PoolRegistrationDenied => Outcome::PolicyDenied,
             Self::ReleaseRollbackRefused | Self::ListingLapsed => Outcome::PolicyDenied,
             Self::RelayNotAllowed | Self::ObliviousFetchSuspended => Outcome::PolicyDenied,

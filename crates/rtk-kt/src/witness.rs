@@ -154,7 +154,10 @@ pub struct WitnessPolicy {
 impl WitnessPolicy {
     /// Construct a policy and enforce the security lower bound `k >= 2`.
     pub fn new(k: u8, witnesses: Vec<WitnessRecord>) -> Result<Self, KtError> {
-        if k < 2 || usize::from(k) > witnesses.len() {
+        rtk_types::Param::KtWitnessK
+            .check(rtk_types::defaults::Value::Count(u64::from(k)))
+            .map_err(|_| KtError::Bound(rtk_types::Param::KtWitnessK))?;
+        if usize::from(k) > witnesses.len() {
             return Err(KtError::Bound(rtk_types::Param::KtWitnessK));
         }
         Ok(Self {
@@ -217,33 +220,21 @@ impl WitnessPolicy {
         count_components(parties, &excluded)
     }
 
-    /// Whether a note is fresh and has the required independent signatures.
-    pub fn accepts(
-        &self,
-        note: &CheckpointNote,
-        previous: Option<&LogHead>,
-        consistency_proof: &[u8],
-        now: Timestamp,
-        max_staleness: DurationMs,
-    ) -> Result<(), KtError> {
-        validate_staleness_bound(max_staleness)?;
-        if let Some(previous) = previous {
-            verify_consistency(previous, &note.head, consistency_proof)?;
-        }
-        if self.count_independent(note, now, max_staleness) < usize::from(self.k) {
-            return Err(KtError::NoQuorum);
+    pub(crate) fn validate(&self) -> Result<(), KtError> {
+        rtk_types::Param::KtWitnessK
+            .check(rtk_types::defaults::Value::Count(u64::from(self.k)))
+            .map_err(|_| KtError::Bound(rtk_types::Param::KtWitnessK))?;
+        if usize::from(self.k) > self.witnesses.len() {
+            return Err(KtError::Bound(rtk_types::Param::KtWitnessK));
         }
         Ok(())
     }
 }
 
-/// Validate the fixed 24-hour upper bound for `kt-max-staleness`.
 pub fn validate_staleness_bound(max_staleness: DurationMs) -> Result<(), KtError> {
-    if max_staleness > DurationMs::from_hours(24) {
-        Err(KtError::Bound(rtk_types::Param::KtMaxStaleness))
-    } else {
-        Ok(())
-    }
+    rtk_types::Param::KtMaxStaleness
+        .check(rtk_types::defaults::Value::Duration(max_staleness))
+        .map_err(|_| KtError::Bound(rtk_types::Param::KtMaxStaleness))
 }
 
 /// A C2SP tlog-cosignature/v1 payload.

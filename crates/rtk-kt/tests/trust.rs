@@ -371,3 +371,272 @@ fn c2sp_keys_are_confined_to_their_purpose() {
     assert!(TransparencyPublicKey::new("bad name", [1; 32]).is_err());
     assert!(TransparencyPublicKey::new("weak", [0; 32]).is_err());
 }
+
+#[test]
+fn policy_cannot_bypass_the_witness_floor_at_use_time() {
+    let (note, _) = logged(vec![1], "release.test/log", now(), &[]);
+    let mut policy = witness_policy();
+    policy.k = 0;
+    assert_eq!(
+        evaluate_freshness(
+            &note,
+            None,
+            &[],
+            &policy,
+            now(),
+            DurationMs::from_hours(1),
+            "release.test/log",
+            &log_key().public_key()
+        ),
+        Err(KtError::Bound(rtk_types::Param::KtWitnessK))
+    );
+}
+
+#[test]
+fn freshness_pins_the_log_enforces_bounds_and_expires_with_actual_signatures() {
+    use rtk_types::HasOutcome;
+    let (note, _) = logged(vec![1], "release.test/log", now(), &[1, 2, 3]);
+    let later = now().saturating_add(DurationMs::from_mins(50));
+    let eval = |note: &CheckpointNote, policy: &WitnessPolicy, at, age| {
+        evaluate_freshness(
+            note,
+            None,
+            &[],
+            policy,
+            at,
+            age,
+            "release.test/log",
+            &log_key().public_key(),
+        )
+    };
+    let fresh = eval(&note, &witness_policy(), later, DurationMs::from_hours(1)).unwrap();
+    assert_eq!(
+        fresh.require_fresh(later).unwrap().expires_at(),
+        now().saturating_add(DurationMs::from_hours(1))
+    );
+    assert_eq!(
+        fresh.require_fresh(now().saturating_add(DurationMs::from_mins(61))),
+        Err(KtError::Stale)
+    );
+    assert!(matches!(
+        eval(
+            &note,
+            &witness_policy(),
+            now().saturating_add(DurationMs::from_mins(61)),
+            DurationMs::from_hours(1)
+        )
+        .unwrap(),
+        KtFreshness::Stale { .. }
+    ));
+    assert_eq!(
+        eval(&note, &witness_policy(), later, DurationMs::from_hours(25))
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "bound-violated:kt-max-staleness"
+    );
+    let mut policy = witness_policy();
+    policy.k = 1;
+    assert_eq!(
+        eval(&note, &policy, later, DurationMs::from_hours(1))
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "bound-violated:kt-witness-k"
+    );
+    let (foreign, _) = logged(vec![1], "foreign.test/log", now(), &[1, 2, 3]);
+    assert!(
+        eval(
+            &foreign,
+            &witness_policy(),
+            later,
+            DurationMs::from_hours(1)
+        )
+        .is_err()
+    );
+    let forged = CheckpointNote::sign(
+        note.head().clone(),
+        &TransparencySigningKey::from_seed("release-log", NoteRole::Log, &[99; 32]).unwrap(),
+    )
+    .unwrap();
+    assert!(eval(&forged, &witness_policy(), later, DurationMs::from_hours(1)).is_err());
+    let advanced = CheckpointNote::sign(
+        LogHead {
+            size: 2,
+            root: [2; 32],
+            ..note.head().clone()
+        },
+        &log_key(),
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_freshness(
+            &note,
+            Some(&advanced),
+            &[],
+            &witness_policy(),
+            now(),
+            DurationMs::from_hours(1),
+            "release.test/log",
+            &log_key().public_key()
+        )
+        .unwrap(),
+        KtFreshness::Stale {
+            reason: StaleReason::ReplayedHead
+        }
+    ));
+    let conflict = CheckpointNote::sign(
+        LogHead {
+            root: [9; 32],
+            ..note.head().clone()
+        },
+        &log_key(),
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_freshness(
+            &conflict,
+            Some(&note),
+            &[],
+            &witness_policy(),
+            now(),
+            DurationMs::from_hours(1),
+            "release.test/log",
+            &log_key().public_key()
+        )
+        .unwrap(),
+        KtFreshness::Contradicted { .. }
+    ));
+}
+
+#[test]
+fn admission_sealing_and_self_monitor_use_the_exact_current_certificates() {
+    use rtk_proto::{
+        Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, KeyMaterial,
+    };
+    use rtk_types::{ClientClass, CustodianClass, DeviceId, KeyCustody, PrincipalId};
+    let principal = PrincipalId::from_bytes([1; 16]);
+    let device_id = DeviceId::from_bytes([2; 16]);
+    let device = DeviceCertificate {
+        device: device_id,
+        principal,
+        device_key: signer(1, KeyClass::Device).verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::Device(device_id),
+        issued_at: now(),
+    };
+    let expected = KtEntry {
+        principal,
+        devices: vec![device.clone()],
+        custodian_keys: vec![],
+        credentials: vec![],
+        controller_set: None,
+        attributes: vec![],
+    };
+    let mut observed = expected.clone();
+    observed.devices[0].device_key = signer(2, KeyClass::Device).verifying_key();
+    let custodian = CustodianKeyCertificate {
+        device: device_id,
+        custodian_key: rtk_crypto::X25519Secret::generate(&mut SeededRng::from_seed([3; 32]))
+            .public_key(),
+        custodian_class: CustodianClass::Sc1,
+        issued_at: now(),
+    };
+    observed.custodian_keys.push(custodian.clone());
+    observed.controller_set = Some(
+        ControllerSet::new(
+            1,
+            vec![KeyMaterial::Ed25519(
+                signer(3, KeyClass::Controller).verifying_key(),
+            )],
+            1,
+            1,
+        )
+        .unwrap(),
+    );
+    observed.attributes.push(KtAttribute::IdentityAttestation {
+        peer: PrincipalId::from_bytes([3; 16]),
+        digest: [3; 32],
+    });
+    let vrf = VrfKey::from_secret(&[5; 32]);
+    let public = vrf.public_key();
+    let mut log = TransparencyLog::open("admission.test/kt", vrf, MemoryStore::new()).unwrap();
+    log.append(
+        LookupIdentifier::Principal(principal),
+        observed.clone(),
+        now(),
+    )
+    .unwrap();
+    let LookupResult::Found(response) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
+    else {
+        panic!("entry")
+    };
+    let mut note = CheckpointNote::sign(log.head(), &log_key()).unwrap();
+    for seed in [1, 2, 3] {
+        let mut witness = Witness::new(
+            record(seed),
+            witness_key(seed),
+            log_key().public_key(),
+            log.origin(),
+            MemoryStore::new(),
+        )
+        .unwrap();
+        let result = witness.add_checkpoint(
+            &AddCheckpointRequest {
+                old_size: 0,
+                consistency_proof: vec![],
+                checkpoint: note.as_bytes().to_vec(),
+            },
+            now(),
+        );
+        assert_eq!(result.status, WitnessHttpStatus::Ok);
+        note = note.with_signature(result.cosignature.unwrap()).unwrap();
+    }
+    let fresh = evaluate_freshness(
+        &note,
+        None,
+        &[],
+        &witness_policy(),
+        now(),
+        DurationMs::from_hours(1),
+        log.origin(),
+        &log_key().public_key(),
+    )
+    .unwrap();
+    require_inclusion_at_fresh_head(&fresh, &response, public, &observed.devices[0], now())
+        .unwrap();
+    assert!(require_inclusion_at_fresh_head(&fresh, &response, public, &device, now()).is_err());
+    require_custodian_inclusion_at_fresh_head(&fresh, &response, public, &custodian, now())
+        .unwrap();
+    let mut substituted = custodian.clone();
+    substituted.custodian_class = CustodianClass::Sc2;
+    assert!(
+        require_custodian_inclusion_at_fresh_head(&fresh, &response, public, &substituted, now())
+            .is_err()
+    );
+    assert!(
+        require_inclusion_at_fresh_head(
+            &fresh,
+            &response,
+            public,
+            &observed.devices[0],
+            now().saturating_add(DurationMs::from_hours(2))
+        )
+        .is_err()
+    );
+    assert!(
+        require_inclusion_at_fresh_head(&KtFreshness::Unchecked, &response, public, &device, now())
+            .is_err()
+    );
+    let alerts = monitor_principal(&expected, &response, public, &fresh, now()).unwrap();
+    assert!(alerts.contains(&MonitorAlert::UnexpectedDevice(observed.devices[0].clone())));
+    assert!(alerts.contains(&MonitorAlert::UnexpectedCustodianKey(custodian)));
+    assert!(alerts.contains(&MonitorAlert::UnexpectedControllerSet {
+        principal,
+        controller_set: observed.controller_set.clone()
+    }));
+    assert!(alerts.contains(&MonitorAlert::UnexpectedAttribute(
+        observed.attributes[0].clone()
+    )));
+}

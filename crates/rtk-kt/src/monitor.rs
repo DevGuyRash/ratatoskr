@@ -1,75 +1,107 @@
 //! Endpoint self-monitoring, admission proof gates, epoch comparison, and journal mirroring.
 
 use crate::error::KtError;
-use crate::log::{KtEntry, LogHead, verify_inclusion};
+use crate::log::{KtEntry, LogHead};
 use crate::policy::KtFreshness;
 use rtk_proto::JournalHead;
-use rtk_types::{DeviceId, PrincipalId, Timestamp};
+use rtk_types::{PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-/// A local expected principal state used by the self-monitor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrincipalMonitorState {
-    /// Principal whose own endpoints perform the check.
-    pub principal: PrincipalId,
-    /// Last locally authorized KT entry.
-    pub expected: KtEntry,
-}
-
-/// An unexpected change that must alert the principal's endpoints.
+/// Unexpected signed/recorded items are preserved so the alert names what changed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MonitorAlert {
-    /// A device appeared without a local authorization.
-    UnexpectedDevice(DeviceId),
-    /// A custodian key or class changed unexpectedly.
-    UnexpectedCustodianKey,
-    /// Controller set changed unexpectedly.
-    UnexpectedControllerSet,
-    /// A handle or external-key binding changed unexpectedly.
-    UnexpectedAttribute,
+    UnexpectedDevice(rtk_proto::DeviceCertificate),
+    UnexpectedCustodianKey(rtk_proto::CustodianKeyCertificate),
+    UnexpectedControllerSet {
+        principal: PrincipalId,
+        controller_set: Option<rtk_proto::ControllerSet>,
+    },
+    UnexpectedAttribute(crate::KtAttribute),
 }
 
-/// Compare a locally authorized entry with a fresh witnessed entry.
-pub fn monitor_principal(expected: &KtEntry, observed: &KtEntry) -> Vec<MonitorAlert> {
+pub fn monitor_principal(
+    expected: &KtEntry,
+    response: &crate::LookupResponse,
+    vrf: crate::VrfPublicKey,
+    freshness: &KtFreshness,
+    now: Timestamp,
+) -> Result<Vec<MonitorAlert>, KtError> {
+    let observed = current_entry(freshness, response, vrf, now)?;
+    if observed.principal != expected.principal {
+        return Err(KtError::SignatureInvalid);
+    }
     let mut alerts = Vec::new();
     for device in &observed.devices {
-        if !expected
-            .devices
-            .iter()
-            .any(|known| known.device == device.device)
-        {
-            alerts.push(MonitorAlert::UnexpectedDevice(device.device));
+        if !expected.devices.contains(device) {
+            alerts.push(MonitorAlert::UnexpectedDevice(device.clone()));
         }
     }
-    if expected.custodian_keys != observed.custodian_keys {
-        alerts.push(MonitorAlert::UnexpectedCustodianKey);
+    for key in &observed.custodian_keys {
+        if !expected.custodian_keys.contains(key) {
+            alerts.push(MonitorAlert::UnexpectedCustodianKey(key.clone()));
+        }
     }
     if expected.controller_set != observed.controller_set {
-        alerts.push(MonitorAlert::UnexpectedControllerSet);
+        alerts.push(MonitorAlert::UnexpectedControllerSet {
+            principal: observed.principal,
+            controller_set: observed.controller_set.clone(),
+        });
     }
-    if expected.attributes != observed.attributes {
-        alerts.push(MonitorAlert::UnexpectedAttribute);
+    for attribute in &observed.attributes {
+        if !expected.attributes.contains(attribute) {
+            alerts.push(MonitorAlert::UnexpectedAttribute(attribute.clone()));
+        }
     }
-    alerts
+    Ok(alerts)
 }
 
-/// Require a fresh KT head and verify the device/custodian inclusion proof before admission or
-/// sealing. Network isolation is `stale`; a bad proof is a contradiction.
+fn current_entry<'a>(
+    freshness: &KtFreshness,
+    response: &'a crate::LookupResponse,
+    vrf: crate::VrfPublicKey,
+    now: Timestamp,
+) -> Result<&'a KtEntry, KtError> {
+    let accepted = freshness.require_fresh(now)?;
+    if accepted.head() != &response.head {
+        return Err(KtError::Stale);
+    }
+    crate::verify_lookup(response, vrf)
+}
+
+/// Admission requires the exact certificate in the current authenticated state. Certificate-chain
+/// authorization is rtk-identity's separate check; the KT proof cannot substitute an unrelated leaf.
 pub fn require_inclusion_at_fresh_head(
     freshness: &KtFreshness,
-    head: &LogHead,
-    index: u64,
-    leaf: &[u8],
-    inclusion_proof: &[u8],
+    response: &crate::LookupResponse,
+    vrf: crate::VrfPublicKey,
+    certificate: &rtk_proto::DeviceCertificate,
+    now: Timestamp,
 ) -> Result<(), KtError> {
-    match freshness {
-        KtFreshness::Fresh { head: accepted, .. } if accepted == head => {
-            verify_inclusion(head, index, leaf, inclusion_proof)
-        }
-        KtFreshness::Contradicted { .. } => Err(KtError::Contradicted),
-        _ => Err(KtError::Stale),
+    let entry = current_entry(freshness, response, vrf, now)?;
+    if certificate.principal != entry.principal || !entry.devices.contains(certificate) {
+        return Err(KtError::SignatureInvalid);
     }
+    Ok(())
+}
+
+/// Sealing requires the exact current custodian certificate and its principal's device.
+pub fn require_custodian_inclusion_at_fresh_head(
+    freshness: &KtFreshness,
+    response: &crate::LookupResponse,
+    vrf: crate::VrfPublicKey,
+    certificate: &rtk_proto::CustodianKeyCertificate,
+    now: Timestamp,
+) -> Result<(), KtError> {
+    let entry = current_entry(freshness, response, vrf, now)?;
+    if !entry.custodian_keys.contains(certificate)
+        || !entry.devices.iter().any(|device| {
+            device.device == certificate.device && device.principal == entry.principal
+        })
+    {
+        return Err(KtError::SignatureInvalid);
+    }
+    Ok(())
 }
 
 /// Compare MLS epoch authenticators through a direct member path.
