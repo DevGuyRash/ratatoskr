@@ -119,6 +119,206 @@ fn capability_mint_verify_and_bounds() {
 }
 
 #[test]
+fn registry_rights_and_sensitive_lifetimes_follow_descriptors() {
+    let now = Timestamp::from_millis(10_000_000);
+    let issuer = CapabilityIssuer::from_bytes([61; 32]);
+    let holder = public([62; 32]);
+    let mut rng = SeededRng::from_u64(63);
+    let secret = CapabilityClaims::new(
+        "authority",
+        "endpoint",
+        holder,
+        [right("secret:use")],
+        now,
+        now.saturating_add(rtk_types::DurationMs::from_mins(30)),
+    );
+    let token = issuer.mint(now, &secret, &mut rng).unwrap();
+    assert!(
+        verify_capability(
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("secret.use", vec![]),
+            "endpoint",
+            holder,
+            &[],
+            now,
+        )
+        .is_ok()
+    );
+
+    let send = CapabilityClaims::new(
+        "authority",
+        "endpoint",
+        holder,
+        [right("send")],
+        now,
+        now.saturating_add(rtk_types::DurationMs::from_hours(2)),
+    );
+    let token = issuer.mint(now, &send, &mut rng).unwrap();
+    assert!(
+        verify_capability(
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("join.request", vec![]),
+            "endpoint",
+            holder,
+            &[],
+            now,
+        )
+        .is_ok()
+    );
+
+    for operation in ["webhook:register", "vendor.external.call"] {
+        let claims = CapabilityClaims::new(
+            "authority",
+            "endpoint",
+            holder,
+            [right(operation)],
+            now,
+            now.saturating_add(rtk_types::DurationMs::from_hours(2)),
+        );
+        assert!(matches!(
+            issuer.mint(now, &claims, &mut rng),
+            Err(PolicyError::BoundViolated(
+                rtk_types::Param::CapabilityTokenLifetimeSensitive
+            ))
+        ));
+    }
+}
+
+#[test]
+fn delegate_scope_facts_cannot_widen_an_existing_scope() {
+    let now = Timestamp::from_millis(20_000);
+    let issuer = CapabilityIssuer::from_bytes([64; 32]);
+    let delegator = PrivateKey::from_bytes(&[65; 32], Algorithm::Ed25519).unwrap();
+    let delegator_holder: [u8; 32] = KeyPair::from(&delegator)
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap();
+    let first = SpaceId::from_bytes([66; 16]);
+    let second = SpaceId::from_bytes([67; 16]);
+    let mut claims = CapabilityClaims::new(
+        "authority",
+        "endpoint",
+        delegator_holder,
+        [right("send")],
+        now,
+        now.saturating_add(rtk_types::DurationMs::from_mins(30)),
+    );
+    claims.scopes.insert(format!("space:{first}"));
+    let token = issuer
+        .mint(now, &claims, &mut SeededRng::from_u64(68))
+        .unwrap();
+    let delegate_holder = public([69; 32]);
+    let child = token
+        .attenuate_to(
+            issuer.root().unwrap(),
+            &delegator,
+            delegate_holder,
+            &Attenuation::default(),
+            &mut SeededRng::from_u64(70),
+        )
+        .unwrap();
+    let root_key =
+        biscuit_auth::PublicKey::from_bytes(issuer.root().unwrap().as_bytes(), Algorithm::Ed25519)
+            .unwrap();
+    let biscuit = Biscuit::from(child.to_bytes(), root_key).unwrap();
+    let delegate = KeyPair::from(&PrivateKey::from_bytes(&[69; 32], Algorithm::Ed25519).unwrap());
+    let third_party = biscuit
+        .third_party_request()
+        .unwrap()
+        .create_block(
+            &delegate.private(),
+            BlockBuilder::new()
+                .code(format!("scope(\"space:{second}\");"))
+                .unwrap(),
+        )
+        .unwrap();
+    let forged = biscuit
+        .append_third_party_with_keypair(
+            delegate.public(),
+            third_party,
+            KeyPair::from(&PrivateKey::from_bytes(&[71; 32], Algorithm::Ed25519).unwrap()),
+        )
+        .unwrap();
+    let forged = CapabilityToken::from_bytes(forged.to_vec().unwrap()).unwrap();
+    let mut request = OperationRequest::new("send", vec![]);
+    request.space = Some(second);
+    assert_eq!(
+        verify_capability(
+            &forged,
+            issuer.root().unwrap(),
+            now,
+            &request,
+            "endpoint",
+            delegate_holder,
+            &[],
+            now,
+        )
+        .unwrap_err()
+        .outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+}
+
+#[test]
+fn unknown_constraints_fail_closed_and_member_constraints_wait_for_authority() {
+    let now = Timestamp::from_millis(30_000);
+    let issuer = CapabilityIssuer::from_bytes([72; 32]);
+    let holder = public([73; 32]);
+    let mut claims = CapabilityClaims::new(
+        "authority",
+        "endpoint",
+        holder,
+        [right("send")],
+        now,
+        now.saturating_add(rtk_types::DurationMs::from_mins(30)),
+    );
+    claims
+        .constraints
+        .insert(Constraint::Named("future".to_owned()));
+    let token = issuer
+        .mint(now, &claims, &mut SeededRng::from_u64(74))
+        .unwrap();
+    assert!(matches!(
+        verify_capability(
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            holder,
+            &[],
+            now,
+        ),
+        Err(PolicyError::PolicyDenied)
+    ));
+
+    claims.constraints = [Constraint::MinimumEnforcement(EnforcementClass::X2)]
+        .into_iter()
+        .collect();
+    let token = issuer
+        .mint(now, &claims, &mut SeededRng::from_u64(75))
+        .unwrap();
+    assert!(
+        verify_capability(
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            holder,
+            &[],
+            now,
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn bearer_class_cannot_carry_ceiling_rights() {
     let now = Timestamp::from_millis(10_000);
     let issuer = CapabilityIssuer::from_bytes([50; 32]);
@@ -365,6 +565,7 @@ fn consent_defaults_are_action_specific_and_missing_manifest_is_not_allow() {
         ..Default::default()
     };
     let policy = AgentConsentPolicy {
+        own_org: Some(sender_org),
         allowed_org_roles: [(sender_org, "ops".to_owned())].into_iter().collect(),
         operation_allow_list: ["message.send".to_owned()].into_iter().collect(),
         ..Default::default()
@@ -661,10 +862,6 @@ fn approval_defaults_fail_closed_and_high_risk_one_key_waits() {
         distinct_approvers: 1,
         approval_policy_generation: 1,
         current_policy_generation: 1,
-        signatures_valid: true,
-        revocation_fresh: true,
-        consumed: false,
-        time_valid: true,
     };
     assert!(matches!(
         evaluate_approval(

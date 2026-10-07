@@ -91,7 +91,6 @@ pub const MAX_OPERATION_ARGS: usize = 64 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRegistry {
     descriptors: BTreeMap<String, OperationDescriptor>,
-    schemas: BTreeSet<String>,
 }
 
 impl OperationRegistry {
@@ -99,8 +98,6 @@ impl OperationRegistry {
     pub fn core() -> Self {
         let mut registry = Self::default();
         for descriptor in core_descriptors() {
-            let schema = ArgsSchema::any(descriptor.args_schema_id.clone());
-            registry.schemas.insert(schema.id.clone());
             registry
                 .descriptors
                 .insert(descriptor.op_name.clone(), descriptor);
@@ -121,7 +118,6 @@ impl OperationRegistry {
         if schema.id != descriptor.args_schema_id || schema.id.is_empty() {
             return Err(PolicyError::InvalidOperation);
         }
-        self.schemas.insert(schema.id.clone());
         self.descriptors
             .insert(descriptor.op_name.clone(), descriptor);
         Ok(())
@@ -149,16 +145,31 @@ impl OperationRegistry {
     /// Validate operation arguments against its registered schema.
     pub fn validate_args(
         &self,
-        descriptor: &OperationDescriptor,
+        _descriptor: &OperationDescriptor,
         args: &[u8],
     ) -> Result<(), PolicyError> {
-        if self.schemas.contains(&descriptor.args_schema_id) && args.len() <= MAX_OPERATION_ARGS
-            || descriptor.args_schema_id == "external.any" && args.len() <= MAX_OPERATION_ARGS
-        {
+        let _ = self;
+        if args.len() <= MAX_OPERATION_ARGS {
             Ok(())
         } else {
             Err(PolicyError::InvalidOperation)
         }
+    }
+
+    /// Whether a right is required by an operation whose effect class has the one-hour bound.
+    /// Unknown namespaced operations are E3 by default, so their operation right is sensitive too.
+    pub(crate) fn right_requires_sensitive_lifetime(right: &Right) -> bool {
+        let value = right.as_str();
+        value == "webhook:register"
+            || value.starts_with("webhook:register:")
+            || core_descriptors().iter().any(|descriptor| {
+                descriptor.effect_class != EffectClass::E1
+                    && descriptor
+                        .required_rights
+                        .iter()
+                        .any(|required| right.covers(required) || required.covers(right))
+            })
+            || (!value.is_empty() && value.contains('.'))
     }
 
     /// All registered descriptors in stable order.

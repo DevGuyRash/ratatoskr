@@ -60,31 +60,6 @@ impl Right {
                 .is_some_and(|prefix| granted.starts_with(&format!("{prefix}:")))
             || granted.starts_with(&format!("{required}:"))
     }
-
-    /// Whether this right starts an effect or handles a secret and therefore has the one-hour
-    /// capability-token lifetime bound.
-    pub fn requires_sensitive_token_lifetime(&self) -> bool {
-        let value = self.as_str();
-        matches!(
-            value,
-            "spend"
-                | "secret"
-                | "declassify"
-                | "admit"
-                | "invite"
-                | "bridge:attach"
-                | "call:start"
-                | "call:join"
-                | "effect:e2"
-                | "effect:e3"
-                | "link:create:L1"
-                | "link:create:L2"
-                | "link:create:L3"
-        ) || value.starts_with("spend:")
-            || value.starts_with("secret:")
-            || value.starts_with("relay:")
-            || value.starts_with("webhook:register:")
-    }
 }
 
 impl fmt::Display for Right {
@@ -309,8 +284,36 @@ impl InheritedConstraints {
                 .map(|m| m.controller_separation <= *minimum)
                 .unwrap_or(false),
             Constraint::NoExternalEffects => operation.effect_class == EffectClass::E1,
-            Constraint::Named(_) => true,
+            // A free-form constraint has no policy handler in this crate. Unknown constraints
+            // therefore deny until a named operation-specific handler is added at the boundary.
+            Constraint::Named(_) => false,
         })
+    }
+
+    /// Check only constraints that can be evaluated without a member declaration.
+    pub fn permits_without_member(&self, operation: &OperationRequest) -> bool {
+        self.constraints
+            .iter()
+            .filter(|constraint| {
+                !matches!(
+                    constraint,
+                    Constraint::MinimumEnforcement(_) | Constraint::MinimumControllerSeparation(_)
+                )
+            })
+            .all(|constraint| match constraint {
+                Constraint::Space(space) => operation.space == Some(*space),
+                Constraint::Thread(space, thread) => {
+                    operation.space == Some(*space) && operation.thread == Some(*thread)
+                }
+                Constraint::Operation(op) => operation.op == *op,
+                Constraint::Target(target) => operation.target == Some(*target),
+                Constraint::WakeCeiling(ceiling) => operation.wake_requested <= *ceiling,
+                Constraint::NoExternalEffects => operation.effect_class == EffectClass::E1,
+                Constraint::MinimumEnforcement(_) | Constraint::MinimumControllerSeparation(_) => {
+                    true
+                }
+                Constraint::Named(_) => false,
+            })
     }
 }
 
@@ -357,7 +360,8 @@ impl ScopedGrant {
         if self.expiry < self.issued_at {
             return Err(PolicyError::PolicyDenied);
         }
-        let sensitive = self.right.requires_sensitive_token_lifetime();
+        let sensitive =
+            crate::operation::OperationRegistry::right_requires_sensitive_lifetime(&self.right);
         let max = if sensitive {
             rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
         } else {
@@ -744,14 +748,6 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
         );
     }
 
-    if input.policy_generation < input.current_policy_generation {
-        return AuthorizationDecision::deny(
-            input.boundary,
-            AuthorityConjunct::OperationScope,
-            Outcome::PolicyInputStale,
-        );
-    }
-
     if input.operation.args.len() > MAX_OPERATION_ARGS {
         return AuthorizationDecision::deny(
             input.boundary,
@@ -788,13 +784,8 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
         );
     }
 
-    let safety_operation = matches!(
-        input.operation.op.as_str(),
-        "andon" | "cancel" | "revoke" | "remove" | "safety.notice" | "space:admin.notice"
-    );
     if let Some(consent) = input.consent
         && !input.descriptor.consent_exempt
-        && !safety_operation
     {
         match consent {
             ConsentResult::Allow { .. } => {}
