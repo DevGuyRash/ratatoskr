@@ -136,6 +136,76 @@ fn freshness_marks_decide_stale_and_offline_stale_content() {
 }
 
 #[test]
+fn a_head_at_the_same_position_with_another_hash_is_a_fork_not_a_fresh_mark() {
+    let stamp = stamp();
+    let fresh = HighWaterMarks {
+        sequencer_generation: Some(stamp.sequencer_generation),
+        policy_generation: Some(stamp.policy_generation),
+        burn_feed_head: Some(stamp.burn_feed_head),
+        revocation_feed_head: Some(stamp.revocation_feed_head),
+        kt_head: Some(stamp.kt_head),
+    };
+    assert!(stamp.rolled_back(&fresh).is_empty());
+    assert!(stamp.contradicted(&fresh).is_empty());
+
+    // Equivocation on each feed and on the KT tree: same position or size, another hash.
+    let forked_burn = HighWaterMarks {
+        burn_feed_head: Some(FeedHead {
+            hash: [0xbb; 32],
+            ..stamp.burn_feed_head
+        }),
+        ..fresh
+    };
+    let forked_revocation = HighWaterMarks {
+        revocation_feed_head: Some(FeedHead {
+            hash: [0xcc; 32],
+            ..stamp.revocation_feed_head
+        }),
+        ..fresh
+    };
+    let forked_kt = HighWaterMarks {
+        kt_head: Some(KtTreeHead {
+            root_hash: [0xdd; 32],
+            ..stamp.kt_head
+        }),
+        ..fresh
+    };
+    for (marks, mark) in [
+        (forked_burn, Mark::BurnFeed),
+        (forked_revocation, Mark::RevocationFeed),
+        (forked_kt, Mark::Kt),
+    ] {
+        assert_eq!(stamp.rolled_back(&marks), vec![mark], "{mark:?}");
+        assert_eq!(stamp.contradicted(&marks), vec![mark], "{mark:?}");
+    }
+
+    // A head ahead of the stamp is stale, not contradicted; one behind it is neither, because
+    // the stamp is then the fresher side and its hash cannot be compared at another position.
+    let ahead = HighWaterMarks {
+        burn_feed_head: Some(FeedHead {
+            position: stamp.burn_feed_head.position + 1,
+            hash: [0xee; 32],
+        }),
+        ..fresh
+    };
+    assert_eq!(stamp.rolled_back(&ahead), vec![Mark::BurnFeed]);
+    assert!(stamp.contradicted(&ahead).is_empty());
+    let behind = HighWaterMarks {
+        burn_feed_head: Some(FeedHead {
+            position: stamp.burn_feed_head.position - 1,
+            hash: [0xee; 32],
+        }),
+        kt_head: Some(KtTreeHead {
+            tree_size: stamp.kt_head.tree_size - 1,
+            root_hash: [0xee; 32],
+        }),
+        ..fresh
+    };
+    assert!(stamp.rolled_back(&behind).is_empty());
+    assert!(stamp.contradicted(&behind).is_empty());
+}
+
+#[test]
 fn a_large_export_splits_into_numbered_bundles_within_the_limits() {
     let keys = keys();
     let items: Vec<BundleItem> = (0..50u8)

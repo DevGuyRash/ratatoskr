@@ -4,7 +4,7 @@
 //! would validate them, and whoever carries it sees headers and never content. Freshness is not
 //! portable, so every bundle carries the exporter's high-water marks in a signed
 //! [`FreshnessStamp`]; the importer compares them with its own ([`FreshnessStamp::rolled_back`],
-//! [`FreshnessStamp::missing`]).
+//! [`FreshnessStamp::contradicted`], [`FreshnessStamp::missing`]).
 //!
 //! Limits (§5.1, §25 C1): at most 256 MiB, at most 100,000 items, at most 256 QR parts per
 //! sequence, and QR reassembly within 10 minutes. The parser checks the size before reading, and
@@ -99,42 +99,88 @@ pub enum Mark {
     Kt,
 }
 
+/// How an endpoint's head stands against a stamp's head at the same feed.
+enum Standing {
+    /// The endpoint's head is behind or equal: the stamp is no older than the endpoint.
+    Current,
+    /// The endpoint's head is ahead of the stamp's: applying the stamp would roll it back.
+    Ahead,
+    /// Both heads are at one position with different hashes: two histories, a fork.
+    Forked,
+}
+
+fn standing(endpoint: Option<(u64, [u8; 32])>, stamp: (u64, [u8; 32])) -> Standing {
+    match endpoint {
+        Some((position, _)) if position > stamp.0 => Standing::Ahead,
+        Some((position, hash)) if position == stamp.0 && hash != stamp.1 => Standing::Forked,
+        _ => Standing::Current,
+    }
+}
+
 impl FreshnessStamp {
-    /// The marks the endpoint holds higher than the stamp: importing state from this bundle would
-    /// roll them back, so the bundle is `bundle-stale` there and its content is history only.
+    /// Each mark's standing, in the order of [`Mark`]: the generations compare as integers, the
+    /// feed heads as `(position, hash)` and the KT head as `(tree size, root hash)`.
+    fn standings(&self, endpoint: &HighWaterMarks) -> [(Mark, Standing); 5] {
+        let integer = |held: Option<Generation>, stamped: Generation| match held {
+            Some(held) if held > stamped => Standing::Ahead,
+            _ => Standing::Current,
+        };
+        let feed = |held: Option<FeedHead>, stamped: FeedHead| {
+            standing(
+                held.map(|h| (h.position, h.hash)),
+                (stamped.position, stamped.hash),
+            )
+        };
+        [
+            (
+                Mark::SequencerGeneration,
+                integer(endpoint.sequencer_generation, self.sequencer_generation),
+            ),
+            (
+                Mark::PolicyGeneration,
+                integer(endpoint.policy_generation, self.policy_generation),
+            ),
+            (
+                Mark::BurnFeed,
+                feed(endpoint.burn_feed_head, self.burn_feed_head),
+            ),
+            (
+                Mark::RevocationFeed,
+                feed(endpoint.revocation_feed_head, self.revocation_feed_head),
+            ),
+            (
+                Mark::Kt,
+                standing(
+                    endpoint.kt_head.map(|h| (h.tree_size, h.root_hash)),
+                    (self.kt_head.tree_size, self.kt_head.root_hash),
+                ),
+            ),
+        ]
+    }
+
+    /// The marks importing this bundle's state would not move forward: the endpoint holds a
+    /// higher mark than the stamp, or a feed or KT head at the stamp's own position with a
+    /// different hash (a fork, also reported by [`Self::contradicted`]). The bundle is
+    /// `bundle-stale` there and its content is history only; an authority-bearing item is never
+    /// applied against such a mark.
     pub fn rolled_back(&self, endpoint: &HighWaterMarks) -> Vec<Mark> {
-        let mut marks = Vec::new();
-        if endpoint
-            .sequencer_generation
-            .is_some_and(|g| g > self.sequencer_generation)
-        {
-            marks.push(Mark::SequencerGeneration);
-        }
-        if endpoint
-            .policy_generation
-            .is_some_and(|g| g > self.policy_generation)
-        {
-            marks.push(Mark::PolicyGeneration);
-        }
-        if endpoint
-            .burn_feed_head
-            .is_some_and(|h| h.position > self.burn_feed_head.position)
-        {
-            marks.push(Mark::BurnFeed);
-        }
-        if endpoint
-            .revocation_feed_head
-            .is_some_and(|h| h.position > self.revocation_feed_head.position)
-        {
-            marks.push(Mark::RevocationFeed);
-        }
-        if endpoint
-            .kt_head
-            .is_some_and(|h| h.tree_size > self.kt_head.tree_size)
-        {
-            marks.push(Mark::Kt);
-        }
-        marks
+        self.standings(endpoint)
+            .into_iter()
+            .filter(|(_, standing)| !matches!(standing, Standing::Current))
+            .map(|(mark, _)| mark)
+            .collect()
+    }
+
+    /// The marks where the endpoint and the stamp name one position but different hashes: the
+    /// exporter, or whoever carried the bundle, presents a history that contradicts the
+    /// endpoint's own (an equivocated burn or revocation feed, or a KT split view). Never a
+    /// matter of staleness, so the importer reports it as a contradiction.
+    pub fn contradicted(&self, endpoint: &HighWaterMarks) -> Vec<Mark> {
+        self.standings(endpoint)
+            .into_iter()
+            .filter(|(_, standing)| matches!(standing, Standing::Forked))
+            .map(|(mark, _)| mark)
+            .collect()
     }
 
     /// The marks the endpoint has no value for: its content is `offline-stale` until it
