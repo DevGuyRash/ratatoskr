@@ -89,14 +89,14 @@ pub struct LabelDecision {
 impl LabelDecision {
     /// The assurance label is withheld when a security bound it depends on is outside §3.9.
     pub fn presentable_label(&self) -> Option<ConfidentialityLabel> {
-        if !self.unavailable_bounds.is_empty() {
+        if self.bound_unavailable_for_label() {
             None
         } else {
             Some(self.label)
         }
     }
     pub fn render(&self) -> String {
-        if !self.unavailable_bounds.is_empty() {
+        if self.bound_unavailable_for_label() {
             return format!(
                 "Host-confidential unavailable: {}.",
                 self.unavailable_bounds
@@ -115,6 +115,14 @@ impl LabelDecision {
             ConfidentialityLabel::OpenSealed => "Encrypted between participants and at rest on the broker. Anyone who meets the admission rule can join and read, and that may include the host operator.".into(),
             ConfidentialityLabel::Transparent => "The host and its moderators can read this space.".into(),
         }
+    }
+
+    fn bound_unavailable_for_label(&self) -> bool {
+        !self.unavailable_bounds.is_empty()
+            && matches!(
+                self.label,
+                ConfidentialityLabel::HostConfidential | ConfidentialityLabel::Sealed
+            )
     }
 
     /// Render all three lines carried with a sealed label. The current line comes from

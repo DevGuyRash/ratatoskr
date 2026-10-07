@@ -318,6 +318,37 @@ fn unrelated_security_bound_does_not_hide_space_label() {
 }
 
 #[test]
+fn security_bound_text_does_not_rewrite_transparent_or_open_sealed_labels() {
+    let now = Timestamp::from_millis(1_000);
+    let mut transparent = base_input();
+    transparent.broker_readable = true;
+    transparent.violated_bounds.insert(Param::KtMaxStaleness);
+    let transparent_decision = labels::evaluate(&transparent, now);
+    assert_eq!(
+        transparent_decision.presentable_label(),
+        Some(ConfidentialityLabel::Transparent)
+    );
+    assert_eq!(
+        transparent_decision.render(),
+        "The host and its moderators can read this space."
+    );
+
+    let mut open = base_input();
+    open.admission = AdmissionPolicy::Open;
+    open.violated_bounds.insert(Param::KtMaxStaleness);
+    let open_decision = labels::evaluate(&open, now);
+    assert_eq!(
+        open_decision.presentable_label(),
+        Some(ConfidentialityLabel::OpenSealed)
+    );
+    assert!(
+        open_decision
+            .render()
+            .starts_with("Encrypted between participants")
+    );
+}
+
+#[test]
 fn host_readable_disclosure_from_non_host_confidential_space_uses_policy_denial() {
     let now = Timestamp::from_millis(1_000);
     let mut input = base_input();
