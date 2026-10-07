@@ -2,7 +2,7 @@
 //! approvals and enforcement classes.
 //!
 //! This crate implements the policy portions of PRD §6.4/§6.9/§6.15, §12, §13.2/§13.5–§13.6,
-//! §14.1/§14.9, §19 F1/F3 and the §4.10 capability-token contract. It is tier 1: every decision
+//! §14.1/§14.9, §25 F1/F3 and the §4.10 capability-token contract. It is tier 1: every decision
 //! takes an explicit [`rtk_types::Timestamp`] and any randomness through [`rtk_crypto::Rng`].
 //! No function reads a clock, performs I/O, or draws OS randomness.
 //!
@@ -35,13 +35,15 @@ pub use authority::{
     controller_separation_satisfies, effective_authority, proposal_digest, proposal_id,
 };
 pub use consent::{
-    AgentConsentPolicy, ConsentProjection, ConsentResult, ConsentWorld, DerivativeExportDecision,
-    ProjectionStore, bridge_target_matches, default_consent, evaluate_consent,
-    evaluate_derivative_export, evaluate_private_consent, is_non_waivable, merge_narrowings,
+    AgentConsentPolicy, BrokerConsentFilter, ConsentProjection, ConsentResult, ConsentWorld,
+    DerivativeExportDecision, DerivativeKind, ProjectionStore, PublishedConsent, RuleRef,
+    bridge_target_matches, combine_executor_results, compare_and_set_loosen, default_consent,
+    evaluate_consent, evaluate_derivative_export, evaluate_derivative_export_kind,
+    evaluate_private_consent, evaluate_published_consent, is_non_waivable, merge_narrowings,
     reference_agent_manifest, renew_allow_rule, validate_agent_bridge_opt_in, validate_narrowing,
 };
 pub use enforcement::{
-    EnforcementMapRow, EnforcementReport, EnforcementStatus, SENDER_PRIVACY_STATEMENT,
+    Assurance, EnforcementMapRow, EnforcementReport, EnforcementStatus, SENDER_PRIVACY_STATEMENT,
     check_space_minimum, enforcement_map, enforcement_map_row, enforcement_status,
     permits_contained_secret, permits_s2, template_floor_right,
 };
@@ -49,18 +51,18 @@ pub use error::{LinkForbiddenReason, PolicyError};
 pub use links::{
     GatewayDeclaration, JoinDecision, JoinLabel, JoinPolicy, LinkDecision, LinkRequest, LinkScope,
     LinkVerb, LinkVerdict, RetrievalMode, evaluate_join_policy, evaluate_link, guest_rights,
-    link_grants_allowed, link_rights_ceiling,
+    link_grants_allowed, link_rights_ceiling, listed_space_join_mode,
 };
 pub use operation::{ArgsSchema, OperationDescriptor, OperationRegistry};
 pub use roles::{
     InFlightAuthority, ReplacementAuthority, RoleChangeEffect, RoleEditKind, RoleEditRecord,
-    apply_role_edit, replace_authority,
+    apply_role_edit, apply_role_edit_verified, replace_authority, replace_authority_default,
 };
 pub use templates::{
     ControllerProfile, ORG_TEMPLATE, RELEASE_TEMPLATE, SpaceTemplate, TemplateDocument,
     TemplateFloor, TemplatePolicy, TemplatePreview, TemplatePublisher, validate_template_floor,
 };
 pub use token::{
-    Attenuation, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken, MAX_FACTS,
-    MAX_ITERATIONS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification, verify_capability,
+    Attenuation, BearerClass, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
+    MAX_FACTS, MAX_ITERATIONS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification, verify_capability,
 };

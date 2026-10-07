@@ -1,5 +1,6 @@
-use crate::authority::{Constraint, RoleDocument};
+use crate::authority::{Constraint, Right, RoleDocument};
 use crate::error::PolicyError;
+use rtk_crypto::VerifyingKey;
 use rtk_types::{Generation, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -68,6 +69,10 @@ pub struct RoleChangeEffect {
     pub tightens_existing: bool,
     /// New authority generation for explicit replacement authority.
     pub authority_generation: Generation,
+    /// Restrictions applied immediately to existing work.
+    pub tightening_denied_rights: BTreeSet<Right>,
+    /// Rights available only to future grants.
+    pub loosening_added_rights: BTreeSet<Right>,
 }
 
 /// Apply an edited role while preserving the tighten-now/loosen-later semantics.
@@ -78,11 +83,40 @@ pub fn apply_role_edit(
     reason: impl Into<String>,
     edited_at: Timestamp,
 ) -> Result<RoleChangeEffect, PolicyError> {
+    // The legacy entry point has no verification key and therefore cannot safely accept a role
+    // document. Callers must use `apply_role_edit_verified`.
+    let _ = (old, new, editor, reason, edited_at);
+    Err(PolicyError::SignatureInvalid)
+}
+
+/// Apply an edit after verifying the role signature and the editor's `role:edit` right.
+pub fn apply_role_edit_verified(
+    old: &RoleDocument,
+    new: RoleDocument,
+    editor: PrincipalId,
+    editor_rights: &BTreeSet<Right>,
+    verifying_key: &VerifyingKey,
+    reason: impl Into<String>,
+    edited_at: Timestamp,
+) -> Result<RoleChangeEffect, PolicyError> {
+    if !editor_rights
+        .iter()
+        .any(|right| right.covers(&Right::literal("role:edit")))
+    {
+        return Err(PolicyError::PolicyDenied);
+    }
+    new.verify(verifying_key)?;
+    if new.issuer != Some(editor) {
+        return Err(PolicyError::PolicyDenied);
+    }
     if new.role_id != old.role_id || new.version != old.version.saturating_add(1) {
         return Err(PolicyError::PolicyDenied);
     }
     let reason = reason.into();
     if reason.trim().is_empty() {
+        return Err(PolicyError::Malformed);
+    }
+    if new.reason != reason {
         return Err(PolicyError::Malformed);
     }
     let removed_rights = old
@@ -115,20 +149,25 @@ pub fn apply_role_edit(
         removed_constraints,
         reason,
         edited_at,
-        signature: Vec::new(),
+        signature: new.signature.clone(),
     };
     let tightens_existing = edit.applies_to_existing();
+    let tightening_denied_rights = old.rights.difference(&new.rights).cloned().collect();
+    let loosening_added_rights = new.rights.difference(&old.rights).cloned().collect();
     Ok(RoleChangeEffect {
         authority_generation: new.authority_generation,
         role: new,
         edit,
         tightens_existing,
+        tightening_denied_rights,
+        loosening_added_rights,
     })
 }
 
 /// Emergency loosening issues replacement authority; it never mutates a signed chain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InFlightAuthority {
+    #[default]
     ContinueUnderOriginalLimits,
     StopAtSafePointAndResumeUnderNewGeneration,
 }
@@ -158,4 +197,12 @@ pub fn replace_authority(
         new_generation: requested,
         in_flight,
     })
+}
+
+/// Issue a replacement using the PRD's continue-under-original-limits default.
+pub fn replace_authority_default(
+    current: Generation,
+    requested: Generation,
+) -> Result<ReplacementAuthority, PolicyError> {
+    replace_authority(current, requested, InFlightAuthority::default())
 }

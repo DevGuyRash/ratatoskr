@@ -13,6 +13,9 @@ pub enum PolicyError {
     /// An input used for a decision is older than its allowed freshness window.
     #[error("policy input stale")]
     PolicyInputStale,
+    /// A derivative projection is missing or stale and must be synchronized.
+    #[error("policy stale: sync required")]
+    PolicyStaleSyncRequired,
     /// A configured security bound is outside the registry.
     #[error("bound violated: {0}")]
     BoundViolated(Param),
@@ -148,9 +151,12 @@ impl HasOutcome for PolicyError {
             | Self::NonMonotoneConsent
             | Self::SignatureInvalid
             | Self::Malformed
-            | Self::ProjectionRegressed
-            | Self::ProhibitedCombination(_) => Outcome::PolicyDenied,
+            | Self::ProjectionRegressed => Outcome::PolicyDenied,
+            Self::ProhibitedCombination(rule) => {
+                Outcome::ProhibitedCombination { rule: rule.clone() }
+            }
             Self::PolicyInputStale => Outcome::PolicyInputStale,
+            Self::PolicyStaleSyncRequired => Outcome::PolicyStaleSyncRequired,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },

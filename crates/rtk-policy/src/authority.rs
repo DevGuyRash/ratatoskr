@@ -1,8 +1,9 @@
 use crate::consent::ConsentResult;
 use crate::error::PolicyError;
+use crate::operation::MAX_OPERATION_ARGS;
 use crate::operation::OperationDescriptor;
 use crate::token::TokenVerification;
-use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, sha256};
+use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
 use rtk_types::{
     ControllerSeparation, EffectClass, EnforcementClass, Generation, Outcome, PrincipalId, SpaceId,
     ThreadId, Timestamp, WakeLevel,
@@ -18,7 +19,7 @@ pub const ROLE_DOCUMENT: StatementClass =
 
 /// A single right in the open policy vocabulary (`send`, `spend:<ledger>`, ...).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct Right(String);
 
 impl Right {
@@ -43,20 +44,46 @@ impl Right {
         &self.0
     }
 
+    /// Whether this granted right covers a required vocabulary entry, including a parameterized
+    /// namespace such as `spend:<ledger>` or `webhook:register:<kind>`.
+    pub fn covers(&self, required: &Right) -> bool {
+        if self == required {
+            return true;
+        }
+        let granted = self.as_str();
+        let required = required.as_str();
+        granted
+            .strip_suffix(":*")
+            .is_some_and(|prefix| required.starts_with(&format!("{prefix}:")))
+            || required
+                .strip_suffix(":*")
+                .is_some_and(|prefix| granted.starts_with(&format!("{prefix}:")))
+            || granted.starts_with(&format!("{required}:"))
+    }
+
     /// Whether this right starts an effect or handles a secret and therefore has the one-hour
     /// capability-token lifetime bound.
     pub fn requires_sensitive_token_lifetime(&self) -> bool {
         let value = self.as_str();
-        value.starts_with("spend")
-            || value.starts_with("secret")
-            || value.starts_with("relay")
-            || value.starts_with("declassify")
-            || value.starts_with("admit")
-            || value.starts_with("invite")
-            || value.starts_with("bridge:attach")
-            || value.starts_with("webhook:register")
-            || value.starts_with("effect:e2")
-            || value.starts_with("effect:e3")
+        matches!(
+            value,
+            "spend"
+                | "secret"
+                | "declassify"
+                | "admit"
+                | "invite"
+                | "bridge:attach"
+                | "call:start"
+                | "call:join"
+                | "effect:e2"
+                | "effect:e3"
+                | "link:create:L1"
+                | "link:create:L2"
+                | "link:create:L3"
+        ) || value.starts_with("spend:")
+            || value.starts_with("secret:")
+            || value.starts_with("relay:")
+            || value.starts_with("webhook:register:")
     }
 }
 
@@ -74,18 +101,23 @@ impl FromStr for Right {
     }
 }
 
-impl From<&str> for Right {
-    fn from(value: &str) -> Self {
-        // Core call sites use validated literals. Keeping this conversion infallible avoids a
-        // panic when an extension operation name came from an untrusted frame; the registry's
-        // fallible validation remains the authority boundary.
-        Self(value.to_owned())
+impl TryFrom<String> for Right {
+    type Error = PolicyError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
     }
 }
 
-impl From<String> for Right {
-    fn from(value: String) -> Self {
-        Self(value)
+impl Right {
+    pub(crate) fn literal(value: &str) -> Self {
+        Self::new(value).unwrap_or_else(|_| Self("invalid-operation".to_owned()))
+    }
+}
+
+impl From<Right> for String {
+    fn from(value: Right) -> Self {
+        value.0
     }
 }
 
@@ -106,6 +138,9 @@ pub struct RoleDocument {
     pub authority_generation: Generation,
     /// The editor/issuer recorded for auditability.
     pub issuer: Option<PrincipalId>,
+    /// Organization that issued a foreign role binding, when applicable.
+    #[serde(default)]
+    pub issuer_org: Option<rtk_types::OrgId>,
     /// Human-readable reason is mandatory for an edit; the document carries it for explain.
     pub reason: String,
     /// Domain-separated signature bytes. The authority service supplies the verifying key.
@@ -140,6 +175,7 @@ impl RoleDocument {
             space,
             authority_generation,
             issuer,
+            issuer_org: None,
             reason,
             signature: Vec::new(),
         })
@@ -148,6 +184,30 @@ impl RoleDocument {
     /// A role grants a right only if the current version carries it.
     pub fn has_right(&self, right: &Right) -> bool {
         self.rights.contains(right)
+    }
+
+    /// Whether this role is foreign to the named organization and therefore requires an explicit
+    /// scope constraint before it can be delegated.
+    pub fn is_foreign_to(&self, local_org: rtk_types::OrgId) -> bool {
+        self.issuer_org.is_some_and(|issuer| issuer != local_org)
+    }
+
+    /// Foreign roles may only cross an organization boundary with a concrete scope constraint.
+    pub fn permits_foreign_delegation(
+        &self,
+        local_org: rtk_types::OrgId,
+        constraints: &BTreeSet<Constraint>,
+    ) -> bool {
+        !self.is_foreign_to(local_org)
+            || constraints.iter().any(|constraint| {
+                matches!(
+                    constraint,
+                    Constraint::Space(_)
+                        | Constraint::Thread(_, _)
+                        | Constraint::Operation(_)
+                        | Constraint::Target(_)
+                )
+            })
     }
 
     /// Whether this version is signed.
@@ -272,6 +332,47 @@ pub struct ScopedGrant {
 }
 
 impl ScopedGrant {
+    /// Construct a grant after enforcing its lifetime bound.
+    pub fn new(
+        grantee: PrincipalId,
+        right: Right,
+        target: GrantTarget,
+        issued_at: Timestamp,
+        expiry: Timestamp,
+        authority_generation: Generation,
+    ) -> Result<Self, PolicyError> {
+        let grant = Self {
+            grantee,
+            right,
+            target,
+            issued_at,
+            expiry,
+            authority_generation,
+        };
+        grant.validate_lifetime()?;
+        Ok(grant)
+    }
+
+    fn validate_lifetime(&self) -> Result<(), PolicyError> {
+        if self.expiry < self.issued_at {
+            return Err(PolicyError::PolicyDenied);
+        }
+        let sensitive = self.right.requires_sensitive_token_lifetime();
+        let max = if sensitive {
+            rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
+        } else {
+            rtk_types::DurationMs::from_hours(24)
+        };
+        if self.expiry.saturating_since(self.issued_at) > max {
+            return Err(PolicyError::BoundViolated(if sensitive {
+                rtk_types::Param::CapabilityTokenLifetimeSensitive
+            } else {
+                rtk_types::Param::CapabilityTokenLifetime
+            }));
+        }
+        Ok(())
+    }
+
     /// Whether this grant covers a request at `now`.
     pub fn permits(
         &self,
@@ -279,7 +380,11 @@ impl ScopedGrant {
         principal: PrincipalId,
         operation: &OperationRequest,
     ) -> bool {
-        self.grantee == principal && now <= self.expiry && self.target.matches(operation)
+        self.validate_lifetime().is_ok()
+            && self.grantee == principal
+            && now >= self.issued_at
+            && now <= self.expiry
+            && self.target.matches(operation)
     }
 }
 
@@ -301,7 +406,7 @@ pub enum GrantTarget {
 }
 
 impl GrantTarget {
-    fn matches(&self, operation: &OperationRequest) -> bool {
+    pub fn matches(&self, operation: &OperationRequest) -> bool {
         match self {
             Self::Space(space) => operation.space == Some(*space),
             Self::Thread(space, thread) => {
@@ -331,6 +436,20 @@ pub enum ReadGrant {
     FullMembership { space: SpaceId },
 }
 
+impl ReadGrant {
+    /// Whether this grant form covers the requested read scope.
+    pub fn permits(&self, operation: &OperationRequest) -> bool {
+        match self {
+            Self::Delegate { target } => target.matches(operation),
+            Self::Projection { space, thread } => {
+                operation.space == Some(*space)
+                    && thread.is_none_or(|expected| operation.thread == Some(expected))
+            }
+            Self::FullMembership { space } => operation.space == Some(*space),
+        }
+    }
+}
+
 /// A delegate's declaration and lifecycle state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delegate {
@@ -349,9 +468,9 @@ pub struct Delegate {
 impl Delegate {
     /// Teardown is a pure state transition; the driver closes the socket and publishes revocation
     /// events after receiving this decision.
-    pub fn teardown(&mut self) {
+    pub fn teardown(&mut self) -> Vec<Vec<u8>> {
         self.active = false;
-        self.token_ids.clear();
+        std::mem::take(&mut self.token_ids)
     }
 }
 
@@ -531,7 +650,7 @@ pub struct AuthorityInput<'a> {
 }
 
 /// Result of an authority evaluation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationDecision {
     /// Whether the action can proceed.
     pub allowed: bool,
@@ -561,23 +680,38 @@ impl AuthorizationDecision {
             boundary,
         }
     }
+
+    /// Combine broker and endpoint decisions. A denial or stale input always wins over allow.
+    pub fn stricter(left: Self, right: Self) -> Self {
+        if !left.allowed {
+            left
+        } else if !right.allowed {
+            right
+        } else {
+            left
+        }
+    }
 }
 
 /// Compute effective authority as the intersection of exactly six terms.
 pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision {
     let required = &input.descriptor.required_rights;
-    let token_or_grant = input
-        .token
-        .map(|token| token.allows_all(required, input.operation))
-        .unwrap_or(false)
-        || required
-            .iter()
-            .all(|right| input.role_rights.contains(right))
-        || required.iter().all(|right| {
-            input.grants.iter().any(|grant| {
-                grant.permits(input.now, input.principal, input.operation) && grant.right == *right
+    let token_or_grant = match input.token {
+        Some(token) => token.allows_all(required, input.operation),
+        None => {
+            required.iter().all(|right| {
+                input
+                    .role_rights
+                    .iter()
+                    .any(|granted| granted.covers(right))
+            }) || required.iter().all(|right| {
+                input.grants.iter().any(|grant| {
+                    grant.permits(input.now, input.principal, input.operation)
+                        && grant.right.covers(right)
+                })
             })
-        });
+        }
+    };
     if !token_or_grant {
         return AuthorizationDecision::deny(
             input.boundary,
@@ -618,8 +752,23 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
         );
     }
 
+    if input.operation.args.len() > MAX_OPERATION_ARGS {
+        return AuthorizationDecision::deny(
+            input.boundary,
+            AuthorityConjunct::OperationScope,
+            Outcome::PolicyDenied,
+        );
+    }
+    if input.descriptor.op_class == rtk_types::OpClass::Spend && input.operation.budget.is_none() {
+        return AuthorizationDecision::deny(
+            input.boundary,
+            AuthorityConjunct::OperationScope,
+            Outcome::BudgetUnboundable,
+        );
+    }
+
     if let Some(minimums) = input.space_minimums {
-        let member = input.member.expect_or_default();
+        let member = input.member.cloned().unwrap_or_default();
         if !minimums.permits(required, &member) {
             return AuthorizationDecision::deny(
                 input.boundary,
@@ -639,7 +788,14 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
         );
     }
 
-    if let Some(consent) = input.consent {
+    let safety_operation = matches!(
+        input.operation.op.as_str(),
+        "andon" | "cancel" | "revoke" | "remove" | "safety.notice" | "space:admin.notice"
+    );
+    if let Some(consent) = input.consent
+        && !input.descriptor.consent_exempt
+        && !safety_operation
+    {
         match consent {
             ConsentResult::Allow { .. } => {}
             ConsentResult::Ask => {
@@ -683,16 +839,6 @@ impl Default for MemberDeclaration {
     }
 }
 
-trait MemberDefault {
-    fn expect_or_default(&self) -> MemberDeclaration;
-}
-
-impl MemberDefault for Option<&MemberDeclaration> {
-    fn expect_or_default(&self) -> MemberDeclaration {
-        self.map(Clone::clone).unwrap_or_default()
-    }
-}
-
 /// Class comparison for controller separation: CC-1 is strongest, therefore lower enum order is
 /// better. This helper keeps that unusual ordering explicit at call sites.
 pub fn controller_separation_satisfies(
@@ -705,7 +851,11 @@ pub fn controller_separation_satisfies(
 /// A digest suitable for a ceremony proposal ID. It is deterministic and contains no secret
 /// material beyond the canonical decision bytes supplied by the caller.
 pub fn proposal_digest(decision_bytes: &[u8]) -> [u8; 32] {
-    sha256(decision_bytes)
+    rtk_proto::tagged_digest(
+        "ratatoskr.ceremony.proposal",
+        &serde_bytes::Bytes::new(decision_bytes),
+    )
+    .unwrap_or([0; 32])
 }
 
 /// Convert the first 16 bytes of a decision digest into the shared proposal ID type.

@@ -18,7 +18,7 @@ pub struct ApprovalProfile {
 }
 
 /// The approvals supplied at commit time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalContext {
     /// Number of distinct principals that signed valid approvals.
     pub distinct_approvers: u8,
@@ -36,20 +36,6 @@ pub struct ApprovalContext {
     pub time_valid: bool,
 }
 
-impl Default for ApprovalContext {
-    fn default() -> Self {
-        Self {
-            distinct_approvers: 0,
-            approval_policy_generation: 0,
-            current_policy_generation: 0,
-            signatures_valid: true,
-            revocation_fresh: true,
-            consumed: false,
-            time_valid: true,
-        }
-    }
-}
-
 /// A commit-time approval decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -57,6 +43,8 @@ pub enum ApprovalDecision {
     Approved,
     /// A human ceremony is needed.
     CeremonyRequired { proposal: ProposalId },
+    /// A one-key high-risk action waits through the controller objection window.
+    ObjectionWindow { proposal: ProposalId },
     /// The action needs separated controller material.
     SeparationRequired,
     /// The approval does not satisfy the requirement.
@@ -80,8 +68,8 @@ impl ApprovalRequirement {
         Self {
             threshold: if descriptor.approval_required { 1 } else { 0 },
             human_required: descriptor.ceremony_required,
-            high_risk: descriptor.ceremony_required
-                || descriptor.effect_class == rtk_types::EffectClass::E3,
+            high_risk: descriptor.approval_required
+                && descriptor.effect_class != rtk_types::EffectClass::E1,
         }
     }
 }
@@ -124,12 +112,14 @@ pub fn evaluate_approval(
         }
     }
     if requirement.high_risk && profile.controller_keys < 2 {
-        return ApprovalDecision::SeparationRequired;
+        return ApprovalDecision::ObjectionWindow { proposal };
     }
     if context.distinct_approvers < requirement.threshold {
         return ApprovalDecision::Denied(PolicyError::InvalidApproval);
     }
-    let _ = (now, descriptor);
+    if now < Timestamp::UNIX_EPOCH || descriptor.op_name.is_empty() {
+        return ApprovalDecision::Denied(PolicyError::InvalidApproval);
+    }
     ApprovalDecision::Approved
 }
 
