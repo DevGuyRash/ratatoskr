@@ -550,7 +550,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the TOML configuration of `rtkd` (`rtkd-core`) and reading manifests in `xtask`.
 - **Alternatives considered:** `toml_edit` (preserves formatting, not needed); JSON or YAML configuration (TOML is the Rust ecosystem's norm and has no implicit typing traps).
 - **Attack surface:** privileged position — parses operator-written configuration (never secrets, architecture §3.1 rule 10); unsafe/native — none (`#![forbid(unsafe_code)]`); reachable code — the parser; publishers — 10 crates beneath it; maintenance — active; ownership — toml-rs (Ed Page).
-- **Features:** `default-features = false`; `std`, `parse`, `serde` (parsing manifests into `toml::Table`). The default `display` (serializing) is unused.
+- **Features:** `default-features = false`; `std`, `parse`, `serde`, `display` (parsing and rendering bounded operator configuration tables).
 
 ### `data-encoding`
 
@@ -583,3 +583,11 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).
+
+### `portable-pty`
+
+- **Version · license:** 0.9.0 · `MIT`
+- **Why:** the optional `rtk-adapters/pty` Tier C wrapper owns the harness PTY, fixed 120×40 terminal geometry, child launch and byte injection. The wrapper supplies the tested environment and performs whole-screen recognition before writing anything.
+- **Alternatives considered:** `pty-process` (Unix-only and less suitable for the Windows target set); direct libc/ConPTY bindings (platform-specific and would put unsafe process and terminal code in Ratatoskr).
+- **Attack surface:** privileged position — starts the selected harness and transports its terminal bytes; unsafe/native — the upstream Unix and Windows PTY implementations use platform bindings; reachable code — PTY setup, child lifecycle, terminal reads and writes; publishers — its small WezTerm-maintained dependency set; maintenance — active and used by WezTerm; ownership — WezTerm project.
+- **Features:** `default-features = false`; the crate has no default runtime features. It is optional and compiled only for the `pty` feature; no terminal parser or shell is enabled by the dependency itself.

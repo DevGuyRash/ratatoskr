@@ -129,11 +129,12 @@ landlock = "0.4"
 seccompiler = "0.5"
 nix = { version = "0.30", default-features = false, features = ["user", "socket"] }
 clap = { version = "4", features = ["derive", "env"] }
-toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde", "display"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 qrcode = { version = "0.14", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", default-features = false }
+portable-pty = { version = "0.9", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"

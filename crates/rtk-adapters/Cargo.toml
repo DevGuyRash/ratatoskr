@@ -8,7 +8,24 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+pty = ["dep:portable-pty"]
+
 [dependencies]
+rtk-codec.workspace = true
+rtk-crypto.workspace = true
+rtk-types.workspace = true
+rtk-wake.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+portable-pty = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
