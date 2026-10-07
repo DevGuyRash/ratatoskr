@@ -44,6 +44,8 @@ impl HasOutcome for Error {
 
 // RuleId owns a String and cannot be const-constructed by consumers. These fixed literals
 // are parsed once; no caller string or silent malformed-rule fallback exists.
+pub(crate) static PC_05: LazyLock<RuleId> =
+    LazyLock::new(|| "PC-05".parse().expect("fixed PC-05 rule"));
 pub(crate) static PC_11: LazyLock<RuleId> =
     LazyLock::new(|| "PC-11".parse().expect("fixed PC-11 rule"));
 pub(crate) static PC_35: LazyLock<RuleId> =

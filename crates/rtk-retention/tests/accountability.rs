@@ -235,63 +235,177 @@ fn reports_verify_opening_signature_tag_context_and_independent_adjacent_message
     assert!(REPORTING_LIMITS.contains("cannot reverse"));
 }
 
+fn report_policy() -> ReportPolicy {
+    ReportPolicy {
+        enabled: true,
+        moderator: Some(ModeratorOperator::Independent),
+        label: rtk_types::ConfidentialityLabel::HostConfidential,
+    }
+}
+fn report_intent(
+    f: &Fixture,
+    target: rtk_types::MessageRef,
+    host: bool,
+) -> Signed<DisclosureIntent> {
+    Signed::sign(
+        DisclosureIntent {
+            ledger_id: LedgerId::from_bytes([5; 16]),
+            attempt_id: rtk_types::AttemptId::from_bytes([6; 16]),
+            space: target.space,
+            object: DisclosedObject::Message(target),
+            path: DisclosurePath::Report,
+            recipient_class: RecipientClass::NamedSink,
+            host_operated: host,
+            actor: device(1),
+            time: time(1),
+            expiry: None,
+        },
+        &f.sender,
+    )
+    .unwrap()
+}
 #[test]
 fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
-    let mut r = Reportability::new(reference(1));
+    let f = Fixture::new([rtk_types::BurnTrigger::AtTime { at: day(1) }]);
+    let target = f.annotation.statement.message_ref();
+    let mut r = Reportability::new(target);
+    let mut policy = report_policy();
+    let mut log = AuditLog::new(Scope::Space(space()));
+    let record = log
+        .prepare(
+            AuditEvent {
+                kind: AuditKind::Declassified,
+                subject: AuditSubject::Message(target),
+                actor: Some(device(2)),
+                at: time(0),
+            },
+            Generation(1),
+            &f.broker,
+        )
+        .unwrap();
+    log.apply(&record, &f.broker_public).unwrap();
     assert_eq!(
-        r.preserve(false, true, true).unwrap_err().outcome(),
+        r.preserve(
+            Err(Outcome::PolicyDenied),
+            &policy,
+            Some(&record),
+            &f.broker_public
+        )
+        .unwrap_err()
+        .outcome(),
         Outcome::PolicyDenied
     );
     assert_eq!(
-        r.preserve(true, true, false).unwrap_err().outcome(),
+        r.preserve(Ok(()), &policy, None, &f.broker_public)
+            .unwrap_err()
+            .outcome(),
         Outcome::JournalUnavailable
     );
+    policy.enabled = false;
     assert!(matches!(
-        r.preserve(true, false, true),
+        r.preserve(Ok(()), &policy, Some(&record), &f.broker_public),
         Err(Error::ReportingDisabled)
     ));
-    let preservation = r.preserve(true, true, true).unwrap();
-    assert!(preservation.declassification && preservation.ledger_required);
-    r.burn();
-    assert!(r.authorize(true, true, false, false, true).is_ok());
+    policy.enabled = true;
+    let wrong = log
+        .prepare(
+            AuditEvent {
+                kind: AuditKind::Declassified,
+                subject: AuditSubject::Message(reference(99)),
+                actor: None,
+                at: time(0),
+            },
+            Generation(1),
+            &f.broker,
+        )
+        .unwrap();
     assert_eq!(
-        r.preserve(true, true, true).unwrap_err().outcome(),
-        Outcome::TargetBurned
-    );
-    assert_eq!(
-        r.authorize(true, false, false, false, true)
+        r.preserve(Ok(()), &policy, Some(&wrong), &f.broker_public)
             .unwrap_err()
             .outcome(),
-        Outcome::PolicyDenied
+        Outcome::TargetMismatch
     );
+    assert!(
+        r.preserve(Ok(()), &policy, Some(&record), &f.broker_public)
+            .unwrap()
+            .declassification
+    );
+    let t = rtk_retention::integrity::verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: day(1),
+            },
+            day(1),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    r.burn(&t, principal(2)).unwrap();
+    let r: Reportability = rtk_codec::from_slice(&rtk_codec::to_vec(&r).unwrap()).unwrap();
+    let intent = report_intent(&f, target, false);
+    r.authorize(&policy, Some(&intent), &f.devices).unwrap();
+    let wrong_intent = report_intent(&f, reference(99), false);
     assert_eq!(
-        r.authorize(true, true, true, true, true)
+        r.authorize(&policy, Some(&wrong_intent), &f.devices)
             .unwrap_err()
             .outcome(),
-        Outcome::PolicyDenied
+        Outcome::TargetMismatch
+    );
+    let mut forged = intent.clone();
+    forged.statement.actor = device(2);
+    assert_eq!(
+        r.authorize(&policy, Some(&forged), &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
     );
     assert_eq!(
-        r.authorize(true, true, false, false, false)
+        r.authorize(&policy, None, &f.devices)
             .unwrap_err()
             .outcome(),
         Outcome::JournalUnavailable
     );
+    policy.moderator = None;
+    assert_eq!(
+        r.authorize(&policy, Some(&intent), &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    policy.moderator = Some(ModeratorOperator::Host);
+    assert_eq!(
+        r.authorize(&policy, Some(&intent), &f.devices)
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "prohibited-combination:PC-05"
+    );
+    policy.label = rtk_types::ConfidentialityLabel::Sealed;
     assert!(
-        r.authorize(true, true, true, false, true)
+        r.authorize(&policy, Some(&report_intent(&f, target, true)), &f.devices)
             .unwrap()
             .host_exposure_mark
     );
-    let mut unpreserved = Reportability::new(reference(1));
-    unpreserved.burn();
+    let mut unpreserved = Reportability::new(target);
+    unpreserved.burn(&t, principal(2)).unwrap();
     assert_eq!(
         unpreserved
-            .authorize(true, true, false, false, true)
+            .authorize(&policy, Some(&intent), &f.devices)
             .unwrap_err()
             .outcome(),
         Outcome::TargetBurned
     );
+    assert_eq!(
+        unpreserved
+            .preserve(Ok(()), &policy, Some(&record), &f.broker_public)
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    policy.enabled = false;
     assert!(matches!(
-        r.authorize(false, true, false, false, true),
+        r.authorize(&policy, Some(&intent), &f.devices),
         Err(Error::ReportingDisabled)
     ));
 }

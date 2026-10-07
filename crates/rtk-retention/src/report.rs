@@ -9,6 +9,7 @@ use rtk_crypto::{
 };
 use rtk_proto::{SealedBody, SignedAnnotation, SignedHeader};
 use rtk_types::{DeviceId, EvidenceStatus, MessageRef, Outcome, Seq, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub const REPORTING_EVIDENCE: EvidenceStatus = EvidenceStatus::Unreviewed;
@@ -198,18 +199,30 @@ pub fn verify_report(
     })
 }
 
-/// Endpoint reportability, stored with the message. Preservation is a declassification
-/// under `report`, recorded in the audit and disclosure ledger before making a durable copy.
-#[derive(Clone, Debug)]
+/// Endpoint reportability. Persist this with the message. The store/SDK owns journal
+/// durability: pass records loaded from its committed rows, and commit preservation before
+/// retaining the copy. Signatures and object/path bindings are checked here, never booleans.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reportability {
     target: MessageRef,
     burned: bool,
     preserved: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeratorOperator {
+    Independent,
+    Host,
+}
+
+/// Current reporting/recipient declaration and label supplied by rtk-policy/rtk-labels.
+pub struct ReportPolicy {
+    pub enabled: bool,
+    pub moderator: Option<ModeratorOperator>,
+    pub label: rtk_types::ConfidentialityLabel,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReportDisclosure {
     pub target: MessageRef,
-    pub ledger_required: bool,
     pub declassification: bool,
     pub host_exposure_mark: bool,
 }
@@ -221,60 +234,96 @@ impl Reportability {
             preserved: false,
         }
     }
-    pub fn burn(&mut self) {
-        self.burned = true;
+    pub fn burn(
+        &mut self,
+        tombstone: &crate::integrity::VerifiedTombstone,
+        local: rtk_types::PrincipalId,
+    ) -> Result<(), Error> {
+        if tombstone.target()? != self.target {
+            return Err(Error::Refused(Outcome::TargetMismatch));
+        }
+        if tombstone.scope() == crate::policy::BurnScope::Global
+            || tombstone.principal() == Some(local)
+        {
+            self.burned = true;
+        }
+        Ok(())
     }
     pub fn preserve(
         &mut self,
-        report_right: bool,
-        reporting_enabled: bool,
-        preservation_record_durable: bool,
+        report_right: Result<(), Outcome>,
+        policy: &ReportPolicy,
+        record: Option<&rtk_proto::Signed<crate::audit::AuditRecord>>,
+        broker: &VerifyingKey,
     ) -> Result<ReportDisclosure, Error> {
-        if !reporting_enabled {
+        if !policy.enabled {
             return Err(Error::ReportingDisabled);
         }
         if self.burned {
             return Err(Error::Refused(Outcome::TargetBurned));
         }
-        if !report_right {
-            return Err(Error::Refused(Outcome::PolicyDenied));
+        report_right.map_err(Error::Refused)?;
+        let record = record
+            .ok_or(Error::Refused(Outcome::JournalUnavailable))?
+            .verify(broker)?;
+        if record.broker != rtk_proto::BrokerId::from_key(broker)
+            || record.entry.scope() != rtk_proto::Scope::Space(self.target.space)
+        {
+            return Err(Error::Refused(Outcome::TargetMismatch));
         }
-        if !preservation_record_durable {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
+        let event: crate::audit::AuditEvent =
+            rtk_codec::from_slice_with_limits(record.entry.body(), crate::DECODE_LIMITS)?;
+        if event.kind != crate::audit::AuditKind::Declassified
+            || event.subject != crate::audit::AuditSubject::Message(self.target)
+        {
+            return Err(Error::Refused(Outcome::TargetMismatch));
         }
         self.preserved = true;
         Ok(ReportDisclosure {
             target: self.target,
-            ledger_required: true,
             declassification: true,
             host_exposure_mark: false,
         })
     }
+    /// Every successful report is a ledgered disclosure. The signed intent must already be
+    /// durable in the rtk-store evidence journal before the SDK sends any report bytes.
     pub fn authorize(
         &self,
-        reporting_enabled: bool,
-        moderator_declared: bool,
-        host_operated: bool,
-        host_confidential: bool,
-        disclosure_intent_durable: bool,
+        policy: &ReportPolicy,
+        disclosure: Option<&rtk_proto::Signed<rtk_proto::DisclosureIntent>>,
+        devices: &DeviceRoster,
     ) -> Result<ReportDisclosure, Error> {
-        if !reporting_enabled {
+        if !policy.enabled {
             return Err(Error::ReportingDisabled);
         }
         if self.burned && !self.preserved {
             return Err(Error::Refused(Outcome::TargetBurned));
         }
-        if !moderator_declared || (host_operated && host_confidential) {
-            return Err(Error::Refused(Outcome::PolicyDenied));
+        let moderator = policy
+            .moderator
+            .ok_or(Error::Refused(Outcome::PolicyDenied))?;
+        if moderator == ModeratorOperator::Host
+            && policy.label == rtk_types::ConfidentialityLabel::HostConfidential
+        {
+            return Err(crate::error::prohibited(&crate::error::PC_05));
         }
-        if !disclosure_intent_durable {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
+        let signed = disclosure.ok_or(Error::Refused(Outcome::JournalUnavailable))?;
+        let actor = devices
+            .get(&signed.statement.actor)
+            .ok_or(Error::Unverifiable("disclosure actor missing"))?;
+        let intent = signed.verify(&actor.key)?;
+        let host = moderator == ModeratorOperator::Host;
+        if intent.space != self.target.space
+            || intent.object != rtk_proto::DisclosedObject::Message(self.target)
+            || intent.path != rtk_proto::DisclosurePath::Report
+            || intent.host_operated != host
+        {
+            return Err(Error::Refused(Outcome::TargetMismatch));
         }
         Ok(ReportDisclosure {
             target: self.target,
-            ledger_required: true,
             declassification: self.preserved,
-            host_exposure_mark: host_operated,
+            host_exposure_mark: host,
         })
     }
 }
