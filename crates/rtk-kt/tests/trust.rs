@@ -820,16 +820,68 @@ fn operator_statement_is_exactly_included_at_a_fresh_authenticated_head() {
     )
     .unwrap();
     let key = signer(70, KeyClass::Broker).verifying_key();
-    verify_operator_statement(&statement, &key, &fresh, 0, &proof, now()).unwrap();
+    verify_operator_statement(
+        &statement,
+        &key,
+        &fresh,
+        0,
+        &proof,
+        "release.test/log",
+        now(),
+    )
+    .unwrap();
+    let (foreign, foreign_proof) = logged(
+        statement.statement.digest().unwrap().to_vec(),
+        "other.test/log",
+        now(),
+        &[1, 2],
+    );
+    let foreign_fresh = evaluate_freshness(
+        &foreign,
+        None,
+        &[],
+        &witness_policy(),
+        now(),
+        DurationMs::from_hours(1),
+        "other.test/log",
+        &log_key().public_key(),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_operator_statement(
+            &statement,
+            &key,
+            &foreign_fresh,
+            0,
+            &foreign_proof,
+            "release.test/log",
+            now(),
+        ),
+        Err(KtError::ReleaseNotLogged)
+    );
     let mut changed = statement.clone();
     changed.statement.audit_log_retention = "forever".into();
-    assert!(verify_operator_statement(&changed, &key, &fresh, 0, &proof, now()).is_err());
+    assert!(
+        verify_operator_statement(&changed, &key, &fresh, 0, &proof, "release.test/log", now())
+            .is_err()
+    );
     let changed =
         sign_operator_statement(changed.statement, &signer(70, KeyClass::Broker)).unwrap();
-    assert!(verify_operator_statement(&changed, &key, &fresh, 0, &proof, now()).is_err());
     assert!(
-        verify_operator_statement(&statement, &key, &KtFreshness::Unchecked, 0, &proof, now())
+        verify_operator_statement(&changed, &key, &fresh, 0, &proof, "release.test/log", now())
             .is_err()
+    );
+    assert!(
+        verify_operator_statement(
+            &statement,
+            &key,
+            &KtFreshness::Unchecked,
+            0,
+            &proof,
+            "release.test/log",
+            now()
+        )
+        .is_err()
     );
     assert!(
         verify_operator_statement(
@@ -838,6 +890,7 @@ fn operator_statement_is_exactly_included_at_a_fresh_authenticated_head() {
             &fresh,
             0,
             &proof,
+            "release.test/log",
             now().saturating_add(DurationMs::from_hours(2))
         )
         .is_err()
@@ -962,6 +1015,52 @@ fn daily_config_uses_witnessed_publication_and_suspends_even_for_late_or_stale_c
         Err(KtError::ObliviousFetchSuspended)
     );
     assert!(cache.current(at).is_none());
+}
+
+#[test]
+fn gateway_accepts_early_publication_but_requires_pre_day_quorum_and_a_fresh_read() {
+    let at = now().saturating_add(DurationMs::from_mins(10));
+    let early = now().checked_sub(DurationMs::from_days(3)).unwrap();
+    let statement = operator_statement(vec![gateway_config(31, 1)]);
+    let leaf = statement.statement.digest().unwrap().to_vec();
+    let (publication, proof) = logged(leaf.clone(), "release.test/log", early, &[1, 2]);
+    let (current, _) = logged(leaf.clone(), "release.test/log", at, &[1, 2]);
+    let accept = |cache: &mut GatewayKeyConfigCache,
+                  publication: &CheckpointNote,
+                  current: &CheckpointNote| {
+        cache.accept(
+            &statement,
+            publication,
+            0,
+            &proof,
+            current,
+            &[],
+            at,
+            DurationMs::from_hours(1),
+        )
+    };
+    let mut cache = gateway_cache();
+    accept(&mut cache, &publication, &current).unwrap();
+    assert_eq!(cache.current(at), Some(&gateway_config(31, 1)));
+    assert_eq!(
+        accept(&mut gateway_cache(), &publication, &publication),
+        Err(KtError::GatewayKeyConfigInvalid)
+    );
+
+    let (one_before, _) = logged(leaf, "release.test/log", early, &[1]);
+    // The second witness first cosigns at midnight: the configuration was not witnessed before the day.
+    let key = witness_key(2);
+    let midnight = one_before
+        .with_signature(
+            Cosignature::sign(&key, &one_before, now())
+                .unwrap()
+                .to_note_signature(&key.public_key()),
+        )
+        .unwrap();
+    assert_eq!(
+        accept(&mut gateway_cache(), &midnight, &current),
+        Err(KtError::GatewayKeyConfigInvalid)
+    );
 }
 
 #[test]

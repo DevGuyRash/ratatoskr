@@ -76,19 +76,23 @@ pub fn sign_operator_statement(
     Ok(Signed::sign(statement, signer)?)
 }
 
-/// Verify the exact statement against an authenticated current release-log head. The driver pins
-/// that release log in evaluate_freshness; no bare head or claimed head age can satisfy this gate.
+/// Verify the exact statement against an authenticated current head of `release_origin`. The
+/// driver pins the release log key in evaluate_freshness; another log's fresh head cannot qualify.
 pub fn verify_operator_statement(
     signed: &SignedOperatorStatement,
     key: &VerifyingKey,
     freshness: &KtFreshness,
     log_index: u64,
     inclusion_proof: &[u8],
+    release_origin: &str,
     now: Timestamp,
 ) -> Result<(), KtError> {
     signed.verify(key)?;
     validate_gateway_configs(&signed.statement.gateway_configs)?;
     let fresh = freshness.require_fresh(now)?;
+    if fresh.head().origin != release_origin {
+        return Err(KtError::ReleaseNotLogged);
+    }
     verify_inclusion(
         fresh.head(),
         log_index,
@@ -194,18 +198,16 @@ impl GatewayKeyConfigCache {
                 .and_then(|t| t.checked_sub(1))
                 .ok_or(KtError::GatewayKeyConfigInvalid)?,
         );
-        evaluate_freshness(
+        // Publication has only an upper time bound (A4-5). Freshness is required of the current
+        // read below (A4-6), not of the historical proof that the configuration was published.
+        if self.witnesses.count_independent(
             publication,
-            None,
-            &[],
-            &self.witnesses,
             before_day,
-            DurationMs::from_hours(24),
-            &self.origin,
-            &self.log_key,
-        )?
-        .require_fresh(before_day)
-        .map_err(|_| KtError::GatewayKeyConfigInvalid)?;
+            DurationMs::from_millis(u64::MAX),
+        ) < usize::from(self.witnesses.k)
+        {
+            return Err(KtError::GatewayKeyConfigInvalid);
+        }
         let freshness = evaluate_freshness(
             current,
             None,
