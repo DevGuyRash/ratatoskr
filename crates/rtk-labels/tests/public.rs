@@ -100,6 +100,26 @@ fn label_order_and_embedded_wording_are_exact() {
 }
 
 #[test]
+fn host_trusting_members_are_named_as_open_paths() {
+    let mut input = base_input();
+    let mut certificate = unsafe_cert();
+    certificate.client_class = rtk_types::ClientClass::HostTrusting;
+    input.roster = vec![inventory::Member {
+        certificate,
+        custodian_class: rtk_types::CustodianClass::Sc1,
+        admission: AdmissionProvenance::new(Epoch(1), "invite".into(), true, false),
+    }];
+    let decision = labels::evaluate(&input, Timestamp::from_millis(1_000));
+    assert_eq!(decision.label, ConfidentialityLabel::Sealed);
+    assert!(
+        decision
+            .open_paths
+            .iter()
+            .any(|path| path.description.contains("host-trusting device"))
+    );
+}
+
+#[test]
 fn history_is_append_only_and_host_disclosure_is_check_then_disclose() {
     let now = Timestamp::from_millis(1000);
     let mut input = base_input();
@@ -365,6 +385,7 @@ fn host_readable_disclosure_from_non_host_confidential_space_uses_policy_denial(
     let now = Timestamp::from_millis(1_000);
     let mut input = base_input();
     input.admission = AdmissionPolicy::Open;
+    input.host_readable_exports_enabled = true;
     let mut history = LabelHistory::new();
     history
         .advance(
@@ -429,7 +450,7 @@ fn inventories_keep_roster_and_plaintext_declarations_separate() {
     let views = inventory::plaintext_inventory(
         SpaceId::from_bytes([2; 16]),
         &roster,
-        &[seq],
+        &[seq.clone()],
         &BTreeMap::from([(
             (
                 roster[0].certificate.principal,
@@ -449,6 +470,27 @@ fn inventories_keep_roster_and_plaintext_declarations_separate() {
             .contains("Declarations are statements by members, not verified facts.")
     );
     assert_eq!(views.destinations.len(), 1);
+    assert!(
+        seq.authorize_destination(
+            d.id,
+            Generation(1),
+            Timestamp::from_millis(500),
+            Some(&BTreeSet::from([d.id])),
+        )
+        .is_ok()
+    );
+    assert!(seq.check_admission(&BTreeSet::from([d.id])).is_ok());
+    let expansion = inventory::expansion(
+        &BTreeSet::from([d.id]),
+        &BTreeSet::from([d.id, DestinationId([7; 16])]),
+        inventory::ExpansionPolicy::Hold,
+        false,
+    );
+    assert!(expansion.sends_paused);
+    assert_eq!(
+        expansion.outcome,
+        Some(rtk_types::Outcome::CeremonyRequired)
+    );
 
     let mut invalid = d;
     invalid.name = "spoof\u{202e}label".into();
@@ -590,6 +632,60 @@ fn undeclared_gateway_and_mirror_paths_fail_closed_in_host_confidential_spaces()
             rtk_types::Outcome::PolicyDenied
         );
     }
+}
+
+#[test]
+fn host_operated_effects_append_an_exposure_mark_before_effect_execution() {
+    let mut rng = SeededRng::from_u64(124);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([125; 16]);
+    let now = Timestamp::from_millis(1_000);
+    let mut input = base_input();
+    input.admission = AdmissionPolicy::Open;
+    input.host_readable_exports_enabled = true;
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            now,
+        )
+        .unwrap();
+    let mut ledger = DisclosureLedger::new(space);
+    let event = disclosure_event(&key, 126, space, DisclosurePath::Webhook, true);
+    let authorized = ledger
+        .authorize_intent(
+            event,
+            &key.verifying_key(),
+            &history,
+            Generation(1),
+            now,
+            None,
+        )
+        .unwrap();
+    let ledger_id = rtk_proto::LedgerId::from_bytes([126; 16]);
+    ledger
+        .apply(
+            authorized,
+            JournalAppend::Durable {
+                position: Seq(2),
+                independent: true,
+            },
+        )
+        .unwrap();
+    ledger
+        .start(ledger_id, &mut history, Generation(1), now)
+        .unwrap();
+    assert_eq!(history.exposures().len(), 1);
+    assert!(
+        history
+            .render()
+            .contains("delivered to a host-operated destination")
+    );
 }
 
 #[test]
@@ -1115,6 +1211,19 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
     );
     log.start(ledger_id, &mut hist, Generation(1), now).unwrap();
     assert!(log.entry(ledger_id).unwrap().counts_as_exposure());
+    let receipt = Receipt::new(
+        ReceiptKind::WebhookDelivered,
+        ReceiptSubject::Effect {
+            effect_id: effect,
+            attempt_id: attempt,
+        },
+        Issuer::Device(device),
+        Timestamp::from_millis(10_500),
+    )
+    .unwrap();
+    log.observe(Signed::sign(receipt, &key).unwrap(), &key.verifying_key())
+        .unwrap();
+    assert_eq!(log.broker_observations().count(), 1);
     let out = OutcomeRecord {
         attempt_id: attempt,
         effect_id: effect,
