@@ -4,15 +4,16 @@ use rtk_crypto::{
     BrokerFrankingKey, CryptoError, FrankingContext, FrankingKey, FrankingTag, SeededRng,
     broker_tag, commit, sha256, verify_broker_tag, verify_opening,
 };
+use rtk_types::{DeviceId, Seq, SpaceId};
 
 const HEADER: &[u8] = b"canonical header without content_commitment";
 
-fn context() -> FrankingContext<'static> {
+fn context() -> FrankingContext {
     FrankingContext {
-        sender: b"device-A",
-        space: b"space-1",
+        sender: DeviceId::from_bytes([0xaa; 16]),
+        space: SpaceId::from_bytes([0x11; 16]),
         epoch: 7,
-        seq: 42,
+        seq: Seq(42),
     }
 }
 
@@ -52,7 +53,7 @@ fn golden_vectors() {
     );
     assert_eq!(
         hex(&tag.0),
-        "d15cba8854a391206abcb6dd7808450761aa149325428bda02eb8bad7c644116"
+        "6deae015614fceb3e7d3a078001e1e7433a3e007fa8a083d0350b3e895fb4688"
     );
 }
 
@@ -93,7 +94,7 @@ fn forged_context_or_tag_fails_the_tag_check() {
 
     let altered = [
         FrankingContext {
-            seq: 43,
+            seq: Seq(43),
             ..context()
         },
         FrankingContext {
@@ -101,11 +102,11 @@ fn forged_context_or_tag_fails_the_tag_check() {
             ..context()
         },
         FrankingContext {
-            space: b"space-2",
+            space: SpaceId::from_bytes([0x12; 16]),
             ..context()
         },
         FrankingContext {
-            sender: b"device-B",
+            sender: DeviceId::from_bytes([0xab; 16]),
             ..context()
         },
     ];

@@ -15,6 +15,7 @@
 //! opens to at most one `(k_f, header, plaintext)` (no "invisible salamanders"), and a random
 //! 256-bit `k_f` makes it hiding, so equal low-entropy plaintexts never yield equal commitments.
 
+use rtk_types::{DeviceId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -75,15 +76,15 @@ pub struct FrankingTag(pub [u8; 32]);
 
 /// What the broker binds a commitment to when it accepts a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrankingContext<'a> {
-    /// Canonical bytes of the sender device ID.
-    pub sender: &'a [u8],
-    /// Canonical bytes of the space ID.
-    pub space: &'a [u8],
+pub struct FrankingContext {
+    /// The sender's device.
+    pub sender: DeviceId,
+    /// The space the message was accepted in.
+    pub space: SpaceId,
     /// The MLS epoch.
     pub epoch: u64,
     /// The sequence number the broker assigned.
-    pub seq: u64,
+    pub seq: Seq,
 }
 
 /// The sender's commitment to `header_for_commitment ‖ plaintext` under `key`.
@@ -115,15 +116,14 @@ pub fn verify_opening(
     }
 }
 
-fn tag_input(commitment: &ContentCommitment, context: &FrankingContext<'_>) -> Vec<u8> {
-    let mut framed =
-        Vec::with_capacity(TAG_TAG.len() + 32 + context.sender.len() + context.space.len() + 32);
+fn tag_input(commitment: &ContentCommitment, context: &FrankingContext) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(TAG_TAG.len() + 32 + 16 + 16 + 32);
     rtk_codec::write_bytes(&mut framed, TAG_TAG);
     rtk_codec::write_bytes(&mut framed, &commitment.0);
-    rtk_codec::write_bytes(&mut framed, context.sender);
-    rtk_codec::write_bytes(&mut framed, context.space);
+    rtk_codec::write_bytes(&mut framed, context.sender.as_bytes());
+    rtk_codec::write_bytes(&mut framed, context.space.as_bytes());
     rtk_codec::write_uvarint(&mut framed, context.epoch);
-    rtk_codec::write_uvarint(&mut framed, context.seq);
+    rtk_codec::write_uvarint(&mut framed, context.seq.0);
     framed
 }
 
@@ -131,7 +131,7 @@ fn tag_input(commitment: &ContentCommitment, context: &FrankingContext<'_>) -> V
 pub fn broker_tag(
     key: &BrokerFrankingKey,
     commitment: &ContentCommitment,
-    context: &FrankingContext<'_>,
+    context: &FrankingContext,
 ) -> FrankingTag {
     FrankingTag(hmac_parts(&key.0[..], &[&tag_input(commitment, context)]))
 }
@@ -140,7 +140,7 @@ pub fn broker_tag(
 pub fn verify_broker_tag(
     key: &BrokerFrankingKey,
     commitment: &ContentCommitment,
-    context: &FrankingContext<'_>,
+    context: &FrankingContext,
     tag: &FrankingTag,
 ) -> Result<(), CryptoError> {
     let expected = broker_tag(key, commitment, context);
