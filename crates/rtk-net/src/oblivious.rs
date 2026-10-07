@@ -47,17 +47,6 @@ pub enum RelayProtection {
     UserSet,
     DirectFetchEquivalent,
 }
-impl RelayProtection {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ObliviousConditional => {
-                "enforced-conditional on the relay and the broker not colluding"
-            }
-            Self::UserSet => "user-set",
-            Self::DirectFetchEquivalent => "direct fetch: no oblivious protection",
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct OperatorIdentity {
@@ -81,7 +70,7 @@ impl OperatorIdentity {
 pub struct RelayRecord {
     pub destination: Destination,
     pub identity: OperatorIdentity,
-    pub registered_gateways: Vec<Origin>,
+    pub registered_gateway: Origin,
 }
 
 /// Relay records authenticated by the release-channel/org verifier in the assembler.
@@ -102,10 +91,9 @@ impl VerifiedRelayList {
         relays: Vec<RelayRecord>,
     ) -> Result<Self> {
         if relays.len() > 128
-            || relays.iter().any(|relay| {
-                relay.destination.protocol() != Protocol::Https
-                    || relay.registered_gateways.len() > 128
-            })
+            || relays
+                .iter()
+                .any(|relay| relay.destination.protocol() != Protocol::Https)
         {
             return Err(Error::new(ErrorKind::RelayNotAllowed));
         }
@@ -115,7 +103,8 @@ impl VerifiedRelayList {
             source,
         })
     }
-    /// Fetcher choice only; callers never use a broker-supplied relay URL here.
+    /// Select the relay endpoint registered for the accepted gateway origin.
+    /// Callers never use a broker-supplied relay URL here.
     pub fn select(
         &self,
         index: usize,
@@ -130,11 +119,7 @@ impl VerifiedRelayList {
             .relays
             .get(index)
             .ok_or_else(|| Error::new(ErrorKind::RelayNotAllowed))?;
-        if !relay
-            .registered_gateways
-            .iter()
-            .any(|origin| origin == target)
-        {
+        if &relay.registered_gateway != target {
             return Err(Error::new(ErrorKind::RelayNotAllowed));
         }
         Ok(SelectedRelay {
@@ -160,6 +145,7 @@ pub struct SelectedRelay {
 }
 impl SelectedRelay {
     /// Explicit manual configuration is always `user-set`, regardless of operator claims.
+    /// `target` is the gateway origin this relay endpoint forwards to.
     pub fn user_set(destination: Destination, target: Origin) -> Result<Self> {
         if destination.protocol() != Protocol::Https {
             return Err(Error::new(ErrorKind::RelayNotAllowed));
@@ -346,14 +332,6 @@ impl AcceptedGatewayConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum UnauthenticatedRead {
-    LinkBox,
-    L0Handle,
-    LocatorPage,
-    DirectorySearch,
-    KeyTransparency,
-}
 pub struct EncapsulatedRequest {
     pub body: Vec<u8>,
     response: ClientResponse,
@@ -362,7 +340,6 @@ impl EncapsulatedRequest {
     pub fn create(
         config: &AcceptedGatewayConfig,
         destination: &Destination,
-        _purpose: UnauthenticatedRead,
         now: Timestamp,
     ) -> Result<Self> {
         config.check(now)?;
@@ -607,7 +584,6 @@ pub struct ObliviousFetch<'a> {
     pub relay: &'a SelectedRelay,
     pub config: &'a AcceptedGatewayConfig,
     pub destination: &'a Destination,
-    pub purpose: UnauthenticatedRead,
     pub now: Timestamp,
     pub limits: Limits,
     pub disclosure: Option<&'a DirectFetchPermit>,
@@ -618,20 +594,19 @@ impl Network {
             relay,
             config,
             destination,
-            purpose,
             now,
             limits,
             disclosure,
         } = fetch;
-        if now >= relay.expires || relay.target != *destination.origin() {
+        if now >= relay.expires || relay.target != *config.gateway().origin() {
             return Err(Error::new(ErrorKind::RelayNotAllowed));
         }
-        if relay.protection != RelayProtection::ObliviousConditional
+        if relay.protection == RelayProtection::DirectFetchEquivalent
             && disclosure.is_none_or(|permit| &permit.origin != destination.origin())
         {
             return Err(Error::new(ErrorKind::DirectFetchDisclosureRequired));
         }
-        let encapsulated = EncapsulatedRequest::create(config, destination, purpose, now)?;
+        let encapsulated = EncapsulatedRequest::create(config, destination, now)?;
         let response =
             post_ohttp(self, relay.destination.clone(), &encapsulated.body, limits).await?;
         encapsulated.decapsulate(&response, limits)

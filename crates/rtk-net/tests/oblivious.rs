@@ -54,7 +54,7 @@ fn verified_list(
                 operator: operator.map(|name| name.parse().unwrap()),
                 infrastructure: infrastructure.map(|name| name.parse().unwrap()),
             },
-            registered_gateways: vec![Origin::parse(gateway).unwrap()],
+            registered_gateway: Origin::parse(gateway).unwrap(),
         }],
     )
     .unwrap()
@@ -116,15 +116,7 @@ fn a4_keys_advance_publication_freshness_conflict_revocation_and_midnight() {
         .observe(statement(&gateway, NOW), NOW, DurationMs::from_hours(1))
         .unwrap();
     let destination = Destination::parse("https://sink.test/kt?q=principal").unwrap();
-    assert!(
-        EncapsulatedRequest::create(
-            &config,
-            &destination,
-            UnauthenticatedRead::KeyTransparency,
-            NOW
-        )
-        .is_ok()
-    );
+    assert!(EncapsulatedRequest::create(&config, &destination, NOW).is_ok());
     let mut revoked = statement(&gateway, NOW);
     revoked.revoked = true;
     assert_eq!(
@@ -136,15 +128,10 @@ fn a4_keys_advance_publication_freshness_conflict_revocation_and_midnight() {
         ErrorKind::GatewaySuspended
     );
     assert_eq!(
-        EncapsulatedRequest::create(
-            &config,
-            &destination,
-            UnauthenticatedRead::KeyTransparency,
-            NOW
-        )
-        .err()
-        .unwrap()
-        .kind,
+        EncapsulatedRequest::create(&config, &destination, NOW)
+            .err()
+            .unwrap()
+            .kind,
         ErrorKind::GatewaySuspended
     );
     assert!(
@@ -223,15 +210,7 @@ fn a4_keys_advance_publication_freshness_conflict_revocation_and_midnight() {
             .kind,
         ErrorKind::GatewaySuspended
     );
-    assert!(
-        EncapsulatedRequest::create(
-            &accepted,
-            &destination,
-            UnauthenticatedRead::KeyTransparency,
-            NOW
-        )
-        .is_err()
-    );
+    assert!(EncapsulatedRequest::create(&accepted, &destination, NOW).is_err());
 }
 
 #[test]
@@ -303,38 +282,28 @@ fn verified_relay_list_requires_registration_fetcher_selection_and_honest_labels
 fn ohttp_round_trip_tampering_wrong_key_and_only_unauthenticated_gets() {
     let gateway = gateway(1, NOW);
     let config = configured(&gateway, NOW);
-    for purpose in [
-        UnauthenticatedRead::LinkBox,
-        UnauthenticatedRead::L0Handle,
-        UnauthenticatedRead::LocatorPage,
-        UnauthenticatedRead::DirectorySearch,
-        UnauthenticatedRead::KeyTransparency,
-    ] {
-        let target = Destination::parse("https://sink.test/link/secret-id").unwrap();
-        let request = EncapsulatedRequest::create(&config, &target, purpose, NOW).unwrap();
-        assert!(
-            !request
-                .body
-                .windows(b"secret-id".len())
-                .any(|part| part == b"secret-id")
-        );
-        let (received, response) = gateway.decapsulate(&request.body, NOW).unwrap();
-        assert_eq!(received.url(), target.url());
-        let encrypted = response
-            .encapsulate(http::StatusCode::OK, b"link box")
-            .unwrap();
-        assert_eq!(
-            &*request
-                .decapsulate(&encrypted, Limits::default())
-                .unwrap()
-                .body,
-            b"link box"
-        );
-    }
+    let target = Destination::parse("https://sink.test/link/secret-id").unwrap();
+    let request = EncapsulatedRequest::create(&config, &target, NOW).unwrap();
+    assert!(
+        !request
+            .body
+            .windows(b"secret-id".len())
+            .any(|part| part == b"secret-id")
+    );
+    let (received, response) = gateway.decapsulate(&request.body, NOW).unwrap();
+    assert_eq!(received.url(), target.url());
+    let encrypted = response
+        .encapsulate(http::StatusCode::OK, b"link box")
+        .unwrap();
+    assert_eq!(
+        &*request
+            .decapsulate(&encrypted, Limits::default())
+            .unwrap()
+            .body,
+        b"link box"
+    );
     let target = Destination::parse("https://sink.test/kt").unwrap();
-    let mut request =
-        EncapsulatedRequest::create(&config, &target, UnauthenticatedRead::KeyTransparency, NOW)
-            .unwrap();
+    let mut request = EncapsulatedRequest::create(&config, &target, NOW).unwrap();
     let last = request.body.len() - 1;
     request.body[last] ^= 1;
     assert!(gateway.decapsulate(&request.body, NOW).is_err());
@@ -344,9 +313,7 @@ fn ohttp_round_trip_tampering_wrong_key_and_only_unauthenticated_gets() {
         GatewaySeed::from_storage(Zeroizing::new([4; 32])),
     )
     .unwrap();
-    let request =
-        EncapsulatedRequest::create(&config, &target, UnauthenticatedRead::KeyTransparency, NOW)
-            .unwrap();
+    let request = EncapsulatedRequest::create(&config, &target, NOW).unwrap();
     assert!(wrong.decapsulate(&request.body, NOW).is_err());
     for auth in [true, false] {
         let mut message = bhttp::Message::request(
@@ -383,93 +350,100 @@ fn ohttp_round_trip_tampering_wrong_key_and_only_unauthenticated_gets() {
 
 #[tokio::test]
 async fn real_tls_relay_and_gateway_forward_ciphertext_without_client_identity() {
-    let ca = Ca::new();
-    let gateway_listener = listener().await;
-    let gateway_url = destination(&gateway_listener, "https", "/ohttp");
-    let target_origin = gateway_url.origin().clone();
-    let gateway = Gateway::new(
-        UtcDay::at(NOW),
-        target_origin.clone(),
-        GatewaySeed::from_storage(Zeroizing::new([1; 32])),
-    )
-    .unwrap();
-    let mut key_state = GatewayKeyState::new(target_origin.clone());
-    let mut record = statement(&gateway, NOW);
-    record.broker = target_origin.clone();
-    record.configurations[0].0 = gateway_url.clone();
-    let accepted = key_state
-        .observe(record, NOW, DurationMs::from_hours(1))
+    for manual in [false, true] {
+        let ca = Ca::new();
+        let gateway_listener = listener().await;
+        let gateway_url = destination(&gateway_listener, "https", "/ohttp");
+        let target_origin = gateway_url.origin().clone();
+        let gateway = Gateway::new(
+            UtcDay::at(NOW),
+            target_origin.clone(),
+            GatewaySeed::from_storage(Zeroizing::new([1; 32])),
+        )
         .unwrap();
-    let target = Destination::parse(&format!("{}/kt/private-id", target_origin.as_str())).unwrap();
-    let relay_listener = listener().await;
-    let relay_url = destination(&relay_listener, "https", "/forward");
-    let client_net = network(&ca, &[relay_url.origin().clone()], FakeDns::loopback());
-    let relay_net = network(&ca, &[gateway_url.origin().clone()], FakeDns::loopback());
-    let list = verified_list(
-        relay_url.url(),
-        target_origin.as_str(),
-        Some("relay operator"),
-        Some("relay infrastructure"),
-    );
-    let selected = list
-        .select(0, &target_origin, &host_identity(), NOW)
-        .unwrap();
-    let acceptor = TlsAcceptor::from(ca.server());
-    let gateway_acceptor = acceptor.clone();
-    let gateway_task = tokio::spawn(async move {
-        let (tcp, _) = gateway_listener.accept().await.unwrap();
-        let mut tls = gateway_acceptor.accept(tcp).await.unwrap();
-        let (headers, body) = read_http(&mut tls).await;
-        for header in ["forwarded", "x-real-ip", "authorization", "cookie"] {
-            assert!(!headers.to_lowercase().contains(header));
-        }
-        let (request, response) = gateway.decapsulate(&body, NOW).unwrap();
-        assert!(request.url().ends_with("/kt/private-id"));
-        let encrypted = response
-            .encapsulate(http::StatusCode::OK, b"KT answer")
+        let mut key_state = GatewayKeyState::new(target_origin.clone());
+        let mut record = statement(&gateway, NOW);
+        record.broker = target_origin.clone();
+        record.configurations[0].0 = gateway_url.clone();
+        let accepted = key_state
+            .observe(record, NOW, DurationMs::from_hours(1))
             .unwrap();
-        write_http(
-            &mut tls,
-            200,
-            &[("content-type", "message/ohttp-res")],
-            &encrypted,
-        )
-        .await;
-    });
-    let relay_task = tokio::spawn(async move {
-        let (tcp, _) = relay_listener.accept().await.unwrap();
-        let mut tls = acceptor.accept(tcp).await.unwrap();
-        let (headers, body) = read_http(&mut tls).await;
-        assert!(!headers.contains("private-id"));
-        assert!(!body.windows(10).any(|part| part == b"private-id"));
-        let relay = RelayForwarder::new(relay_net, gateway_url).unwrap();
-        let body = relay.forward(&body, Limits::default()).await.unwrap();
-        write_http(
-            &mut tls,
-            200,
-            &[("content-type", "message/ohttp-res")],
-            &body,
-        )
-        .await;
-    });
-    let response = client_net
-        .oblivious_fetch(ObliviousFetch {
-            relay: &selected,
-            config: &accepted,
-            destination: &target,
-            purpose: UnauthenticatedRead::KeyTransparency,
-            now: NOW,
-            limits: Limits::default(),
-            disclosure: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(&*response.body, b"KT answer");
-    joined(relay_task).await;
-    joined(gateway_task).await;
-    let notice = DirectFetchNotice::new(target_origin);
-    assert_eq!(notice.text(), "The host sees the fetch IP.");
-    let _permit = notice.displayed();
+        let target =
+            Destination::parse(&format!("{}/kt/private-id", target_origin.as_str())).unwrap();
+        let relay_listener = listener().await;
+        let relay_url = destination(&relay_listener, "https", "/forward");
+        let client_net = network(&ca, &[relay_url.origin().clone()], FakeDns::loopback());
+        let relay_net = network(&ca, &[gateway_url.origin().clone()], FakeDns::loopback());
+        let list = verified_list(
+            relay_url.url(),
+            target_origin.as_str(),
+            Some("relay operator"),
+            Some("relay infrastructure"),
+        );
+        let selected = list
+            .select(0, &target_origin, &host_identity(), NOW)
+            .unwrap();
+        let selected = if manual {
+            SelectedRelay::user_set(relay_url.clone(), accepted.gateway().origin().clone()).unwrap()
+        } else {
+            selected
+        };
+        let acceptor = TlsAcceptor::from(ca.server());
+        let gateway_acceptor = acceptor.clone();
+        let gateway_task = tokio::spawn(async move {
+            let (tcp, _) = gateway_listener.accept().await.unwrap();
+            let mut tls = gateway_acceptor.accept(tcp).await.unwrap();
+            let (headers, body) = read_http(&mut tls).await;
+            for header in ["forwarded", "x-real-ip", "authorization", "cookie"] {
+                assert!(!headers.to_lowercase().contains(header));
+            }
+            let (request, response) = gateway.decapsulate(&body, NOW).unwrap();
+            assert!(request.url().ends_with("/kt/private-id"));
+            let encrypted = response
+                .encapsulate(http::StatusCode::OK, b"KT answer")
+                .unwrap();
+            write_http(
+                &mut tls,
+                200,
+                &[("content-type", "message/ohttp-res")],
+                &encrypted,
+            )
+            .await;
+        });
+        let relay_task = tokio::spawn(async move {
+            let (tcp, _) = relay_listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let (headers, body) = read_http(&mut tls).await;
+            assert!(!headers.contains("private-id"));
+            assert!(!body.windows(10).any(|part| part == b"private-id"));
+            let relay = RelayForwarder::new(relay_net, gateway_url).unwrap();
+            let body = relay.forward(&body, Limits::default()).await.unwrap();
+            write_http(
+                &mut tls,
+                200,
+                &[("content-type", "message/ohttp-res")],
+                &body,
+            )
+            .await;
+        });
+        let response = client_net
+            .oblivious_fetch(ObliviousFetch {
+                relay: &selected,
+                config: &accepted,
+                destination: &target,
+                now: NOW,
+                limits: Limits::default(),
+                disclosure: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(&*response.body, b"KT answer");
+        joined(relay_task).await;
+        joined(gateway_task).await;
+        let notice = DirectFetchNotice::new(target_origin);
+        assert_eq!(notice.text(), "The host sees the fetch IP.");
+        let _permit = notice.displayed();
+    }
 }
 
 proptest::proptest! {
@@ -525,7 +499,7 @@ fn a4_checkpoint_preserves_suspension_and_detects_conflict_after_restart() {
 }
 
 #[tokio::test]
-async fn user_set_relays_require_disclosure_and_direct_fetch_never_falls_back_silently() {
+async fn user_set_relays_need_no_ip_disclosure_and_direct_fetch_is_origin_bound() {
     let ca = Ca::new();
     let listener = listener().await;
     let target = destination(&listener, "https", "/link");
@@ -544,7 +518,7 @@ async fn user_set_relays_require_disclosure_and_direct_fetch_never_falls_back_si
         .unwrap();
     let relay = SelectedRelay::user_set(
         Destination::parse("https://relay.test/").unwrap(),
-        target.origin().clone(),
+        config.gateway().origin().clone(),
     )
     .unwrap();
     assert_eq!(
@@ -552,7 +526,6 @@ async fn user_set_relays_require_disclosure_and_direct_fetch_never_falls_back_si
             relay: &relay,
             config: &config,
             destination: &target,
-            purpose: UnauthenticatedRead::LinkBox,
             now: NOW,
             limits: Limits::default(),
             disclosure: None
@@ -561,7 +534,7 @@ async fn user_set_relays_require_disclosure_and_direct_fetch_never_falls_back_si
         .err()
         .unwrap()
         .kind,
-        ErrorKind::DirectFetchDisclosureRequired
+        ErrorKind::AddressDenied
     );
     let wrong = DirectFetchNotice::new(origin()).displayed();
     assert!(
@@ -622,4 +595,73 @@ fn failed_injected_entropy_is_a_typed_failure_without_a_gateway_key() {
     let error = Gateway::generate_seed(&mut FailedEntropy).err().unwrap();
     assert_eq!(error.kind, ErrorKind::EntropyUnavailable);
     assert_eq!(error.outcome().to_string(), "failed");
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(128))]
+    #[test]
+    fn structured_gateway_configs_reject_unsupported_suites_without_panicking(
+        suites in proptest::collection::vec((0u16..5, 0u16..5), 0..16)
+    ) {
+        let gateway = gateway(1, NOW);
+        let mut record = statement(&gateway, NOW);
+        let encoded = &mut record.configurations[0].1;
+        encoded.truncate(35);
+        encoded.extend_from_slice(&((suites.len() * 4) as u16).to_be_bytes());
+        for (kdf, aead) in suites {
+            encoded.extend_from_slice(&kdf.to_be_bytes());
+            encoded.extend_from_slice(&aead.to_be_bytes());
+        }
+        let supported = ohttp::KeyConfig::decode(encoded)
+            .and_then(|config| config.encode()).ok().as_deref() == Some(&encoded[..]);
+        let result = GatewayKeyState::new(origin()).observe(record, NOW, DurationMs::from_hours(1));
+        proptest::prop_assert_eq!(result.is_ok(), supported);
+        if let Ok(config) = result {
+            let target = Destination::parse("https://sink.test/kt").unwrap();
+            let request = EncapsulatedRequest::create(&config, &target, NOW).unwrap();
+            // Decoding may fail when the suite is supported by the client but not this gateway.
+            let _ = gateway.decapsulate(&request.body, NOW);
+        }
+    }
+}
+
+#[tokio::test]
+async fn relay_registration_must_match_the_accepted_gateway_and_host_relays_need_disclosure() {
+    let gateway = gateway(1, NOW);
+    let config = configured(&gateway, NOW);
+    let target = Destination::parse("https://sink.test/kt").unwrap();
+    let ca = Ca::new();
+    let net = network(&ca, &[], FakeDns::loopback());
+    let wrong = SelectedRelay::user_set(
+        Destination::parse("https://relay.test/fetch").unwrap(),
+        origin(),
+    )
+    .unwrap();
+    let list = verified_list(
+        "https://relay.test/fetch",
+        config.gateway().origin().as_str(),
+        None,
+        None,
+    );
+    let host = list
+        .select(0, config.gateway().origin(), &host_identity(), NOW)
+        .unwrap();
+    for (relay, expected) in [
+        (&wrong, ErrorKind::RelayNotAllowed),
+        (&host, ErrorKind::DirectFetchDisclosureRequired),
+    ] {
+        let error = net
+            .oblivious_fetch(ObliviousFetch {
+                relay,
+                config: &config,
+                destination: &target,
+                now: NOW,
+                limits: Limits::default(),
+                disclosure: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, expected);
+    }
 }

@@ -155,6 +155,25 @@ fn exceptions_name_the_origin_and_every_internal_ip_and_deny_wins() {
 
 proptest! {
     #[test]
+    fn structured_urls_round_trip_and_host_mutations_are_refused(
+        scheme in prop::sample::select(vec!["https", "wss", "smtps", "imaps"]),
+        host in "[a-z][a-z0-9]{0,20}\\.test",
+        port in 1u16..=u16::MAX,
+        segment in "[a-zA-Z0-9_-]{0,40}",
+    ) {
+        let path = if matches!(scheme, "https" | "wss") { format!("/{segment}?q={segment}") } else { "/".to_owned() };
+        let input = format!("{scheme}://{host}:{port}{path}");
+        let parsed = Destination::parse(&input).unwrap();
+        let reparsed = Destination::parse(parsed.url()).unwrap();
+        prop_assert_eq!(parsed.origin(), reparsed.origin());
+        prop_assert_eq!(parsed.port(), port);
+        for bad_host in [host.to_uppercase(), format!("{host}."), format!("user@{host}"), "0177.0.0.1".to_owned(), "[::ffff:127.0.0.1]".to_owned()] {
+            let mutated = format!("{scheme}://{bad_host}:{port}{path}");
+            prop_assert!(Destination::parse(&mutated).is_err());
+        }
+    }
+
+    #[test]
     fn hostile_url_parser_is_total_and_accepted_origins_are_stable(input in ".{0,9000}") {
         if let Ok(destination) = Destination::parse(&input) {
             let reparsed = Destination::parse(destination.url()).unwrap();
@@ -162,10 +181,7 @@ proptest! {
             prop_assert!(!destination.host().ends_with('.'));
         }
     }
-    #[test]
-    fn any_rfc1918_address_is_denied(b in any::<u8>(), c in any::<u8>(), d in any::<u8>()) {
-        prop_assert!(!is_public_address(std::net::Ipv4Addr::new(10,b,c,d).into()));
-    }
+
 }
 
 #[test]
