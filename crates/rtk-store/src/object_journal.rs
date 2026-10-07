@@ -1,0 +1,488 @@
+//! Conditional S3 object protocol. rtk-net/rtk-broker supplies the pinned, no-redirect,
+//! no-proxy TLS client; rtk-custodian's AWS adapter supplies request signing. This crate
+//! constructs no outbound connections and stores no credentials. C3 deployment/retention
+//! evidence is owned by the broker's operator-statement verifier: until that hand-off is
+//! implemented this backend truthfully reports LocalOnly, never caller-asserted independence.
+use crate::{
+    AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
+    Scope, SequencerLease, StoreError, StoreResult, encode_scope,
+};
+use reqwest::{Client, Method, Request, StatusCode};
+use rtk_proto::BrokerId;
+use rtk_types::Generation;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::time::Duration;
+
+const MAX_BODY: usize = 16 * 1024 * 1024;
+#[derive(Clone)]
+pub struct ObjectJournalStore<S> {
+    client: Client,
+    endpoint: String,
+    sign: S,
+}
+#[derive(Serialize, Deserialize)]
+struct HeadDocument {
+    head: JournalHead,
+    holder: BrokerId,
+}
+struct Object {
+    status: StatusCode,
+    tag: Option<String>,
+    body: Vec<u8>,
+}
+
+impl<S, F> ObjectJournalStore<S>
+where
+    S: Fn(Request) -> F + Send + Sync,
+    F: Future<Output = StoreResult<Request>> + Send,
+{
+    /// Accepts the network owner's configured client and a custodian signing operation.
+    /// HTTPS and a real stale-ETag CAS probe are mandatory. Deployment independence cannot
+    /// be claimed by configuration flags; qualification remains LocalOnly pending C3 evidence.
+    pub async fn new(client: Client, endpoint: &str, sign: S) -> StoreResult<Self> {
+        let url = reqwest::Url::parse(endpoint).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(StoreError::Invalid(
+                "object journal requires a credential-free HTTPS endpoint".into(),
+            ));
+        }
+        let store = Self {
+            client,
+            endpoint: endpoint.trim_end_matches('/').into(),
+            sign,
+        };
+        // The probe has its own permanent reserved key; it is never a journal entry.
+        let mut old = store
+            .request(Method::GET, "_rtk_cas_probe", None, None)
+            .await?;
+        if old.status == StatusCode::NOT_FOUND {
+            let created = store
+                .request(
+                    Method::PUT,
+                    "_rtk_cas_probe",
+                    Some(vec![0]),
+                    Some(("if-none-match", "*".into())),
+                )
+                .await?;
+            if !created.status.is_success() && created.status != StatusCode::PRECONDITION_FAILED {
+                return Err(StoreError::Unavailable);
+            }
+            old = store
+                .request(Method::GET, "_rtk_cas_probe", None, None)
+                .await?;
+        }
+        let tag = old
+            .tag
+            .ok_or_else(|| StoreError::Invalid("object CAS probe missing ETag".into()))?;
+        let changed = if old.body == [0] { vec![1] } else { vec![0] };
+        let moved = store
+            .request(
+                Method::PUT,
+                "_rtk_cas_probe",
+                Some(changed),
+                Some(("if-match", tag.clone())),
+            )
+            .await?;
+        if !moved.status.is_success() {
+            return Err(StoreError::Fenced);
+        }
+        let stale = store
+            .request(
+                Method::PUT,
+                "_rtk_cas_probe",
+                Some(vec![2]),
+                Some(("if-match", tag)),
+            )
+            .await?;
+        if stale.status != StatusCode::PRECONDITION_FAILED {
+            return Err(StoreError::Invalid("object journal requires linearizable conditional head writes; stale If-Match succeeded".into()));
+        }
+        let duplicate = store
+            .request(
+                Method::PUT,
+                "_rtk_cas_probe",
+                Some(vec![3]),
+                Some(("if-none-match", "*".into())),
+            )
+            .await?;
+        if duplicate.status != StatusCode::PRECONDITION_FAILED {
+            return Err(StoreError::Invalid(
+                "object journal requires atomic put-if-absent".into(),
+            ));
+        }
+        Ok(store)
+    }
+    fn key(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
+        Ok(format!("{}/{}", hex(&encode_scope(scope)?), suffix))
+    }
+    async fn request(
+        &self,
+        method: Method,
+        key: &str,
+        body: Option<Vec<u8>>,
+        condition: Option<(&str, String)>,
+    ) -> StoreResult<Object> {
+        if body.as_ref().is_some_and(|b| b.len() > MAX_BODY) {
+            return Err(StoreError::Invalid(
+                "object body exceeds journal limit".into(),
+            ));
+        }
+        let mut builder = self
+            .client
+            .request(method, format!("{}/{key}", self.endpoint))
+            .timeout(Duration::from_secs(10));
+        if let Some(body) = body {
+            builder = builder.body(body);
+        }
+        if let Some((name, value)) = condition {
+            builder = builder.header(name, value);
+        }
+        let request = builder
+            .build()
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let headers = request.headers().clone();
+        let digest = rtk_crypto::sha256(
+            request
+                .body()
+                .and_then(|b| b.as_bytes())
+                .unwrap_or_default(),
+        );
+        let url = request.url().clone();
+        let method = request.method().clone();
+        let signed = (self.sign)(request).await?;
+        if headers
+            .iter()
+            .any(|(k, v)| signed.headers().get(k) != Some(v))
+            || rtk_crypto::sha256(signed.body().and_then(|b| b.as_bytes()).unwrap_or_default())
+                != digest
+            || signed.url() != &url
+            || signed.method() != method
+            || !signed
+                .headers()
+                .contains_key(reqwest::header::AUTHORIZATION)
+        {
+            return Err(StoreError::Invalid(
+                "custodian must authenticate the original object request".into(),
+            ));
+        }
+        let mut response = self
+            .client
+            .execute(signed)
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        if response.url() != &url || response.status().is_redirection() {
+            return Err(StoreError::Invalid("object redirect refused".into()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_BODY as u64)
+        {
+            return Err(StoreError::Invalid(
+                "object response exceeds journal limit".into(),
+            ));
+        }
+        let status = response.status();
+        let tag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .map(|v| v.to_str().map(str::to_owned))
+            .transpose()
+            .map_err(|_| StoreError::Invalid("object ETag is not text".into()))?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+        {
+            if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
+                return Err(StoreError::Invalid(
+                    "object response exceeds journal limit".into(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Object { status, tag, body })
+    }
+    async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
+        let object = self
+            .request(Method::GET, &self.key(scope, "head")?, None, None)
+            .await?;
+        if object.status == StatusCode::NOT_FOUND {
+            return Ok((
+                HeadDocument {
+                    head: JournalHead::genesis(scope),
+                    holder: BrokerId::from_bytes([0; 32]),
+                },
+                None,
+            ));
+        }
+        if !object.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        let document: HeadDocument = decode(&object.body)?;
+        if document.head.scope != scope || object.tag.is_none() {
+            return Err(StoreError::Invalid(
+                "object head scope or ETag mismatch".into(),
+            ));
+        }
+        Ok((document, object.tag))
+    }
+    async fn entry(&self, head: JournalHead) -> StoreResult<JournalEntry> {
+        let key = self.key(
+            head.scope,
+            &format!("{}-{}", head.position, hex(&head.hash.0)),
+        )?;
+        let object = self.request(Method::GET, &key, None, None).await?;
+        if object.status == StatusCode::NOT_FOUND {
+            return Err(StoreError::Invalid("committed object entry missing".into()));
+        }
+        if !object.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        let entry: JournalEntry = decode(&object.body)?;
+        if entry.scope() != head.scope
+            || entry.position() != head.position
+            || entry.hash() != head.hash
+            || entry.generation() > head.generation
+        {
+            return Err(StoreError::Invalid(
+                "committed object entry mismatch".into(),
+            ));
+        }
+        Ok(entry)
+    }
+    async fn save_head(&self, document: &HeadDocument, tag: Option<String>) -> StoreResult<()> {
+        let condition = tag
+            .map(|t| ("if-match", t))
+            .unwrap_or(("if-none-match", "*".into()));
+        let response = self
+            .request(
+                Method::PUT,
+                &self.key(document.head.scope, "head")?,
+                Some(encode(document)?),
+                Some(condition),
+            )
+            .await?;
+        match response.status {
+            StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
+            s if s.is_success() => Ok(()),
+            _ => Err(StoreError::Unavailable),
+        }
+    }
+    async fn register_scope(&self, scope: Scope) -> StoreResult<()> {
+        for _ in 0..16 {
+            let object = self.request(Method::GET, "scopes", None, None).await?;
+            let mut scopes: BTreeSet<Scope> = if object.status == StatusCode::NOT_FOUND {
+                BTreeSet::new()
+            } else if object.status.is_success() {
+                decode(&object.body)?
+            } else {
+                return Err(StoreError::Unavailable);
+            };
+            if !scopes.insert(scope) {
+                return Ok(());
+            }
+            let condition = if object.status == StatusCode::NOT_FOUND {
+                ("if-none-match", "*".into())
+            } else {
+                (
+                    "if-match",
+                    object
+                        .tag
+                        .ok_or_else(|| StoreError::Invalid("scope registry missing ETag".into()))?,
+                )
+            };
+            let result = self
+                .request(
+                    Method::PUT,
+                    "scopes",
+                    Some(encode(&scopes)?),
+                    Some(condition),
+                )
+                .await?;
+            if result.status.is_success() {
+                return Ok(());
+            }
+            if result.status != StatusCode::PRECONDITION_FAILED {
+                return Err(StoreError::Unavailable);
+            }
+        }
+        Err(StoreError::Fenced)
+    }
+}
+impl<S, F> JournalStore for ObjectJournalStore<S>
+where
+    S: Fn(Request) -> F + Send + Sync,
+    F: Future<Output = StoreResult<Request>> + Send,
+{
+    async fn scopes(&self) -> StoreResult<Vec<Scope>> {
+        let object = self.request(Method::GET, "scopes", None, None).await?;
+        if object.status == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !object.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        let scopes: BTreeSet<Scope> = decode(&object.body)?;
+        Ok(scopes.into_iter().collect())
+    }
+    async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
+        Ok(self.load_head(scope).await?.0.head)
+    }
+    async fn read_from(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let mut head = self.head(scope).await?;
+        let start = position.max(1);
+        let end = start.saturating_add(max as u64 - 1);
+        let mut result = Vec::new();
+        while head.position >= start {
+            let entry = self.entry(head).await?;
+            head = JournalHead {
+                scope,
+                position: entry.position() - 1,
+                generation: entry.generation(),
+                hash: entry.prev_hash(),
+            };
+            if entry.position() <= end {
+                result.push(entry);
+            }
+        }
+        result.reverse();
+        Ok(result)
+    }
+    async fn advance_generation(
+        &self,
+        scope: Scope,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> StoreResult<()> {
+        self.register_scope(scope).await?;
+        let (mut document, tag) = self.load_head(scope).await?;
+        if generation < document.head.generation
+            || (generation == document.head.generation
+                && tag.is_some()
+                && holder != document.holder)
+        {
+            return Err(StoreError::Fenced);
+        }
+        if generation == document.head.generation && holder == document.holder && tag.is_some() {
+            return Ok(());
+        }
+        document.head.generation = generation;
+        document.holder = holder;
+        self.save_head(&document, tag).await
+    }
+    async fn append_cas(
+        &self,
+        scope: Scope,
+        position: u64,
+        lease: SequencerLease,
+        prev_hash: EntryHash,
+        key: DedupKey,
+        body: Vec<u8>,
+    ) -> StoreResult<AppendOutcome> {
+        self.register_scope(scope).await?;
+        let (mut document, tag) = self.load_head(scope).await?;
+        if document.head.generation != lease.generation || document.holder != lease.holder {
+            return Err(StoreError::Fenced);
+        }
+        let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
+        let index = self.request(Method::GET, &index_key, None, None).await?;
+        let prior: Option<JournalHead> = if index.status == StatusCode::NOT_FOUND {
+            None
+        } else if index.status.is_success() {
+            Some(decode(&index.body)?)
+        } else {
+            return Err(StoreError::Unavailable);
+        };
+        if let Some(prior) = prior {
+            if prior.scope != scope || prior.position == 0 {
+                return Err(StoreError::Invalid("dedup index scope or position".into()));
+            }
+            // The first reference is append-only. It may name an orphan, so only an
+            // entry reachable from the committed head is a deduplication result.
+            // New keys avoid this walk; retries never need to mutate a retained index.
+            let mut cursor = document.head;
+            while cursor.position > 0 {
+                let entry = self.entry(cursor).await?;
+                if entry.dedup_key() == key {
+                    return Ok(AppendOutcome::Deduplicated(entry));
+                }
+                cursor = JournalHead {
+                    scope,
+                    position: entry.position() - 1,
+                    generation: entry.generation(),
+                    hash: entry.prev_hash(),
+                };
+            }
+        }
+        if Some(position) != document.head.position.checked_add(1)
+            || prev_hash != document.head.hash
+        {
+            return Err(StoreError::Fenced);
+        }
+        let entry = JournalEntry::new(scope, position, lease.generation, prev_hash, key, body)
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        if prior.is_none() {
+            let written = self
+                .request(
+                    Method::PUT,
+                    &index_key,
+                    Some(encode(&entry.head())?),
+                    Some(("if-none-match", "*".into())),
+                )
+                .await?;
+            if written.status == StatusCode::PRECONDITION_FAILED {
+                return Err(StoreError::Fenced);
+            }
+            if !written.status.is_success() {
+                return Err(StoreError::Unavailable);
+            }
+        }
+        let object_key = self.key(scope, &format!("{position}-{}", hex(&entry.hash().0)))?;
+        let response = self
+            .request(
+                Method::PUT,
+                &object_key,
+                Some(encode(&entry)?),
+                Some(("if-none-match", "*".into())),
+            )
+            .await?;
+        if response.status == StatusCode::PRECONDITION_FAILED {
+            self.entry(entry.head()).await?;
+        } else if !response.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        rtk_env::failpoint!("object.after_entry_put").map_err(|_| StoreError::Unavailable)?;
+        document.head = entry.head();
+        self.save_head(&document, tag).await?;
+        Ok(AppendOutcome::Committed(entry.head()))
+    }
+    fn qualification(&self) -> Qualification {
+        Qualification::LocalOnly
+    }
+}
+fn encode<T: Serialize>(value: &T) -> StoreResult<Vec<u8>> {
+    rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()))
+}
+fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResult<T> {
+    rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

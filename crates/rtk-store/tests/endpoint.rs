@@ -1,0 +1,139 @@
+use rtk_store::{EndpointStore, StoreError};
+use rusqlite::{OptionalExtension, params};
+
+fn sql(e: rusqlite::Error) -> StoreError {
+    StoreError::Backend(e.to_string())
+}
+
+#[test]
+fn endpoint_read_modify_write_is_isolated_and_errors_rollback_all_records() {
+    let store = EndpointStore::in_memory().unwrap();
+    store
+        .with_txn(|tx| {
+            tx.execute(
+                "INSERT INTO endpoint_kv VALUES (?1,?2)",
+                params![b"epoch", [0u8]],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+        .unwrap();
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| {
+                store
+                    .with_txn(|tx| {
+                        let epoch: Vec<u8> = tx
+                            .query_row(
+                                "SELECT value FROM endpoint_kv WHERE key=?1",
+                                [b"epoch"],
+                                |r| r.get(0),
+                            )
+                            .map_err(sql)?;
+                        tx.execute(
+                            "UPDATE endpoint_kv SET value=?1 WHERE key=?2",
+                            params![[epoch[0] + 1], b"epoch"],
+                        )
+                        .map_err(sql)?;
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+        }
+    });
+    let failed: Result<(), _> = store.with_txn(|tx| {
+        tx.execute(
+            "UPDATE endpoint_kv SET value=?1 WHERE key=?2",
+            params![[9u8], b"epoch"],
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "INSERT INTO endpoint_kv VALUES (?1,?2)",
+            params![b"outbox", b"frame"],
+        )
+        .map_err(sql)?;
+        Err(StoreError::Invalid("reject staged MLS commit".into()))
+    });
+    assert!(failed.is_err());
+    store
+        .with_txn(|tx| {
+            let epoch: Vec<u8> = tx
+                .query_row(
+                    "SELECT value FROM endpoint_kv WHERE key=?1",
+                    [b"epoch"],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?;
+            assert_eq!(epoch, [2]);
+            let outbox: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT value FROM endpoint_kv WHERE key=?1",
+                    [b"outbox"],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql)?;
+            assert!(outbox.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn endpoint_files_are_private_and_deleted_plaintext_is_not_in_database_or_wal() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("endpoint.db");
+    let store = EndpointStore::open(&path).unwrap();
+    let canary = b"secret-plaintext-canary-44f1-8469-22bc";
+    store
+        .with_txn(|tx| {
+            tx.execute(
+                "INSERT INTO endpoint_kv VALUES (?1,?2)",
+                params![b"history", canary],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .with_txn(|tx| {
+            tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [b"history"])
+                .map_err(sql)?;
+            Ok(())
+        })
+        .unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        assert_eq!(
+            entry.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bytes = std::fs::read(entry.path()).unwrap();
+        assert!(!bytes.windows(canary.len()).any(|w| w == canary));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reopening_an_existing_endpoint_tightens_legacy_wal_and_shm_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE legacy(value BLOB); INSERT INTO legacy VALUES (X'0102');").unwrap();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        std::fs::set_permissions(file.unwrap().path(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+    }
+    let endpoint = EndpointStore::open(&path).unwrap();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        assert_eq!(
+            file.unwrap().metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    drop(endpoint);
+    drop(legacy);
+}

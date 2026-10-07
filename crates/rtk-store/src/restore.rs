@@ -1,0 +1,210 @@
+//! Restore decisions from observed chains and recorded claims (§19). Witness verification and
+//! durable witness-head custody are owned by rtk-kt; the broker supplies its last verified head.
+use crate::{JournalKind, JournalStore, Qualification, SeqClaim};
+use rtk_proto::{JournalHead, Scope, verify_chain};
+use rtk_types::{EffectClass, RequestId, Timestamp, UnknownReason};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreFailure {
+    Unavailable,
+    HashChainGap,
+    BehindWitness,
+    LocalOnly,
+}
+
+/// Created only by inspection; callers cannot assert that a chain is complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalHealth {
+    head: Option<JournalHead>,
+    failures: Vec<RestoreFailure>,
+}
+impl JournalHealth {
+    pub fn unavailable() -> Self {
+        Self {
+            head: None,
+            failures: vec![RestoreFailure::Unavailable],
+        }
+    }
+    pub fn complete(&self) -> bool {
+        self.failures.is_empty()
+    }
+    pub fn head(&self) -> Option<JournalHead> {
+        self.head
+    }
+    pub fn failures(&self) -> &[RestoreFailure] {
+        &self.failures
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceGap {
+    pub request_id: RequestId,
+    pub outcome: rtk_types::Outcome,
+}
+impl EvidenceGap {
+    pub fn new(request_id: RequestId) -> Self {
+        Self {
+            request_id,
+            outcome: rtk_types::Outcome::OutcomeUnknown {
+                reason: Some(UnknownReason::EvidenceGap),
+            },
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreDecision {
+    Serve,
+    FailClosed {
+        failures: Vec<(JournalKind, RestoreFailure)>,
+        evidence_gaps: Vec<EvidenceGap>,
+    },
+}
+
+/// Verify from genesis in bounded pages, including the exact witnessed hash even when the
+/// current head is later. An empty or shortened suffix cannot prove a nonempty head complete.
+pub async fn inspect_journal<J: JournalStore>(
+    journal: &J,
+    scope: Scope,
+    applied_through: u64,
+    witnessed_head: Option<JournalHead>,
+) -> JournalHealth {
+    let head = match journal.head(scope).await {
+        Ok(h) => h,
+        Err(_) => return JournalHealth::unavailable(),
+    };
+    let mut failures = Vec::new();
+    if head.scope != scope || applied_through > head.position {
+        failures.push(RestoreFailure::HashChainGap);
+    }
+    if let Some(w) = witnessed_head
+        && (w.scope != scope || w.position > head.position || w.generation > head.generation)
+    {
+        failures.push(RestoreFailure::BehindWitness);
+    }
+    let mut current = JournalHead::genesis(scope);
+    let mut witnessed = witnessed_head
+        .is_none_or(|w| w.position == 0 && w.hash == current.hash && w.scope == scope);
+    while current.position < head.position {
+        let entries = match journal.read_from(scope, current.position + 1, 128).await {
+            Ok(e) => e,
+            Err(crate::StoreError::Unavailable) => {
+                failures.push(RestoreFailure::Unavailable);
+                break;
+            }
+            Err(_) => {
+                failures.push(RestoreFailure::HashChainGap);
+                break;
+            }
+        };
+        let before = current.position;
+        for entry in entries.iter().take_while(|e| e.position() <= head.position) {
+            match verify_chain(&current, std::slice::from_ref(entry)) {
+                Ok(next) => current = next,
+                Err(_) => {
+                    failures.push(RestoreFailure::HashChainGap);
+                    break;
+                }
+            }
+            if let Some(w) = witnessed_head
+                && current.position == w.position
+            {
+                witnessed = current.hash == w.hash && current.generation <= w.generation;
+            }
+        }
+        if current.position == before || failures.contains(&RestoreFailure::HashChainGap) {
+            break;
+        }
+    }
+    if !failures.contains(&RestoreFailure::Unavailable)
+        && (current.position != head.position
+            || current.hash != head.hash
+            || current.generation > head.generation
+            || (!witnessed && !failures.contains(&RestoreFailure::BehindWitness)))
+    {
+        failures.push(RestoreFailure::HashChainGap);
+    }
+    failures.dedup();
+    JournalHealth {
+        head: Some(head),
+        failures,
+    }
+}
+
+/// Returns every affected journal and its reason; cursor reads remain available to the broker.
+pub fn decide_restore(
+    authority: &JournalHealth,
+    evidence: &JournalHealth,
+    authority_qualification: Qualification,
+    evidence_qualification: Qualification,
+    evidence_gaps: Vec<EvidenceGap>,
+) -> RestoreDecision {
+    let mut failures = Vec::new();
+    for (kind, health, qualification) in [
+        (JournalKind::Authority, authority, authority_qualification),
+        (JournalKind::Evidence, evidence, evidence_qualification),
+    ] {
+        failures.extend(health.failures.iter().cloned().map(|f| (kind, f)));
+        if qualification == Qualification::LocalOnly {
+            failures.push((kind, RestoreFailure::LocalOnly));
+        }
+    }
+    if failures.is_empty() {
+        RestoreDecision::Serve
+    } else {
+        RestoreDecision::FailClosed {
+            failures,
+            evidence_gaps,
+        }
+    }
+}
+
+/// Every E2/E3 request that remained claimable at or after the last witness is ambiguous
+/// when the suffix is incomplete. A surviving outcome cannot rule out a later lost attempt.
+/// In particular an older still-open claim is included; only a request closed before the
+/// witness can be excluded using the primary's recorded state (INV-RST-5).
+pub fn evidence_gap_requests(claims: &[SeqClaim], since: Timestamp) -> BTreeSet<RequestId> {
+    claims
+        .iter()
+        .filter(|c| c.effect_class != EffectClass::E1 && c.closed_at.is_none_or(|t| t >= since))
+        .map(|c| c.request)
+        .collect()
+}
+
+pub fn evidence_gap_id(request: RequestId) -> crate::DedupKey {
+    let mut bytes = b"ratatoskr.store.evidence-gap".to_vec();
+    bytes.extend_from_slice(request.as_bytes());
+    crate::DedupKey(rtk_crypto::sha256(&bytes))
+}
+/// Persists every unprovable candidate from actual primary claims. Attempt submission checks
+/// these marks; a broker's authorized reconciliation handler clears them after resolution.
+pub async fn mark_evidence_gaps<P: crate::JournalApplier, J: JournalStore>(
+    primary: &P,
+    journal: &J,
+    space: rtk_types::SpaceId,
+    since: Timestamp,
+    witness: Option<JournalHead>,
+) -> crate::StoreResult<Vec<EvidenceGap>> {
+    use crate::ApplyTxn;
+    let scope = Scope::Space(space);
+    let health = inspect_journal(journal, scope, 0, witness).await;
+    if health.complete() && matches!(journal.qualification(), Qualification::Independent { .. }) {
+        return Ok(Vec::new());
+    }
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await?;
+    let claims = tx.claims().await?;
+    let gaps: Vec<_> = evidence_gap_requests(&claims, since)
+        .into_iter()
+        .map(EvidenceGap::new)
+        .collect();
+    for gap in &gaps {
+        tx.put(
+            evidence_gap_id(gap.request_id),
+            gap.outcome.to_string().into_bytes(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(gaps)
+}

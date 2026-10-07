@@ -1,0 +1,330 @@
+//! Bounded shard writer and WAL readers. Only this thread runs SQLite writes.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::{Scope, StoreError, StoreResult};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+const CAPACITY: usize = 128;
+const BATCH: usize = 64;
+const READERS: usize = 4;
+
+type Finish = Box<dyn FnOnce(bool) + Send>;
+struct Completed {
+    success: bool,
+    finish: Finish,
+}
+struct Work {
+    scope: Scope,
+    weight: u16,
+    run: Box<dyn FnOnce(&Connection) -> Completed + Send>,
+}
+struct Owner {
+    sender: Option<mpsc::Sender<Work>>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Database {
+    owner: Arc<Owner>,
+    readers: Arc<Vec<Mutex<Connection>>>,
+    reader_slots: Arc<Semaphore>,
+}
+
+impl Database {
+    pub fn open(
+        path: Option<&Path>,
+        migrate: fn(&Connection) -> StoreResult<()>,
+    ) -> StoreResult<Self> {
+        let connection = match path {
+            Some(p) => Connection::open(p),
+            None => Connection::open_in_memory(),
+        }
+        .map_err(error)?;
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+            .map_err(error)?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(error)?;
+        migrate(&connection)?;
+        let mut readers = Vec::new();
+        if let Some(path) = path {
+            for _ in 0..READERS {
+                let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(error)?;
+                reader.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+                readers.push(Mutex::new(reader));
+            }
+        }
+        let (sender, receiver) = mpsc::channel(CAPACITY);
+        let thread = std::thread::Builder::new()
+            .name("rtk-sqlite-writer".into())
+            .spawn(move || writer(connection, receiver))
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(Self {
+            owner: Arc::new(Owner {
+                sender: Some(sender),
+                thread: Some(thread),
+            }),
+            readers: Arc::new(readers),
+            reader_slots: Arc::new(Semaphore::new(READERS)),
+        })
+    }
+
+    async fn submit(&self, work: Work) -> StoreResult<()> {
+        self.owner
+            .sender
+            .as_ref()
+            .ok_or(StoreError::Unavailable)?
+            .send(work)
+            .await
+            .map_err(|_| StoreError::Unavailable)
+    }
+
+    pub async fn write<T: Send + 'static>(
+        &self,
+        scope: Scope,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        let (reply, response) = oneshot::channel();
+        self.submit(Work {
+            scope,
+            weight: 1,
+            run: Box::new(move |db| {
+                let result = operation(db);
+                Completed {
+                    success: result.is_ok(),
+                    finish: Box::new(move |committed| {
+                        let _ = reply.send(if committed {
+                            result
+                        } else {
+                            result.and(Err(StoreError::Unavailable))
+                        });
+                    }),
+                }
+            }),
+        })
+        .await?;
+        response.await.map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub async fn read<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        if self.readers.is_empty() {
+            return self.write(Scope::Deployment, operation).await;
+        }
+        let permit = self
+            .reader_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        let readers = self.readers.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            for reader in readers.iter() {
+                if let Ok(db) = reader.try_lock() {
+                    return operation(&db);
+                }
+            }
+            Err(StoreError::Backend("WAL reader pool unavailable".into()))
+        })
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?
+    }
+
+    pub async fn session(
+        &self,
+        scope: Scope,
+        weight: u16,
+        check: impl FnOnce(&Connection) -> StoreResult<()> + Send + 'static,
+    ) -> StoreResult<Session> {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (ready, waiting) = oneshot::channel();
+        self.submit(Work {
+            scope,
+            weight: weight.max(1),
+            run: Box::new(move |db| {
+                let checked = check(db);
+                let valid = checked.is_ok();
+                if ready.send(checked).is_err() || !valid {
+                    return Completed {
+                        success: false,
+                        finish: Box::new(|_| {}),
+                    };
+                }
+                while let Some(command) = receiver.blocking_recv() {
+                    match command {
+                        Command::Call(call) => {
+                            if !call(db) {
+                                break;
+                            }
+                        }
+                        Command::Commit(reply) => {
+                            return Completed {
+                                success: true,
+                                finish: Box::new(move |committed| {
+                                    let _ = reply.send(if committed {
+                                        Ok(())
+                                    } else {
+                                        Err(StoreError::Unavailable)
+                                    });
+                                }),
+                            };
+                        }
+                    }
+                }
+                Completed {
+                    success: false,
+                    finish: Box::new(|_| {}),
+                }
+            }),
+        })
+        .await?;
+        waiting.await.map_err(|_| StoreError::Unavailable)??;
+        Ok(Session {
+            sender: Some(sender),
+            _database: self.clone(),
+        })
+    }
+}
+
+enum Command {
+    Call(Box<dyn FnOnce(&Connection) -> bool + Send>),
+    Commit(oneshot::Sender<StoreResult<()>>),
+}
+
+// Sender drops before the owner: dropping a transaction wakes its writer and rolls it back.
+pub(crate) struct Session {
+    sender: Option<mpsc::Sender<Command>>,
+    _database: Database,
+}
+impl Session {
+    pub async fn call<T: Send + 'static>(
+        &mut self,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        // Move the channel into this future. Cancellation closes it and rolls the
+        // session back even if the caller retains the transaction object.
+        let sender = self.sender.take().ok_or(StoreError::Unavailable)?;
+        let (reply, response) = oneshot::channel();
+        sender
+            .send(Command::Call(Box::new(move |db| {
+                let result = operation(db);
+                let valid = result.is_ok();
+                reply.send(result).is_ok() && valid
+            })))
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        let result = response.await.map_err(|_| StoreError::Unavailable)??;
+        self.sender = Some(sender);
+        Ok(result)
+    }
+    pub async fn commit(mut self) -> StoreResult<()> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .take()
+            .ok_or(StoreError::Unavailable)?
+            .send(Command::Commit(reply))
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        response.await.map_err(|_| StoreError::Unavailable)?
+    }
+}
+
+fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
+    let mut queues: BTreeMap<Scope, VecDeque<Work>> = BTreeMap::new();
+    let mut rotation = VecDeque::new();
+    while let Some(first) = receiver.blocking_recv() {
+        enqueue(first, &mut queues, &mut rotation);
+        for _ in 1..CAPACITY {
+            let Ok(work) = receiver.try_recv() else {
+                break;
+            };
+            enqueue(work, &mut queues, &mut rotation);
+        }
+        while !rotation.is_empty() {
+            let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+                queues.clear();
+                rotation.clear();
+                break;
+            };
+            let mut finished = Vec::new();
+            let mut count = 0;
+            let mut healthy = true;
+            while count < BATCH {
+                let Some(scope) = rotation.pop_front() else {
+                    break;
+                };
+                if let Some(queue) = queues.get_mut(&scope) {
+                    let weight = queue.front().map_or(1, |w| w.weight) as usize;
+                    for _ in 0..weight.min(BATCH - count) {
+                        let Some(work) = queue.pop_front() else {
+                            break;
+                        };
+                        count += 1;
+                        if tx.execute_batch("SAVEPOINT rtk_work").is_err() {
+                            healthy = false;
+                            break;
+                        }
+                        let completed = (work.run)(&tx);
+                        let sql = if completed.success {
+                            "RELEASE rtk_work"
+                        } else {
+                            "ROLLBACK TO rtk_work; RELEASE rtk_work"
+                        };
+                        if tx.execute_batch(sql).is_err() {
+                            (completed.finish)(false);
+                            healthy = false;
+                            break;
+                        }
+                        finished.push(completed.finish);
+                    }
+                    if !queue.is_empty() {
+                        rotation.push_back(scope);
+                    } else {
+                        queues.remove(&scope);
+                    }
+                }
+                if !healthy {
+                    break;
+                }
+            }
+            let committed = healthy
+                && rtk_env::failpoint!("sqlite.before_group_commit").is_ok()
+                && tx.commit().is_ok();
+            for finish in finished {
+                finish(committed);
+            }
+        }
+    }
+}
+fn enqueue(
+    work: Work,
+    queues: &mut BTreeMap<Scope, VecDeque<Work>>,
+    rotation: &mut VecDeque<Scope>,
+) {
+    if !queues.contains_key(&work.scope) {
+        rotation.push_back(work.scope);
+    }
+    queues.entry(work.scope).or_default().push_back(work);
+}
+pub(crate) fn error(error: rusqlite::Error) -> StoreError {
+    StoreError::Backend(error.to_string())
+}

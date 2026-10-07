@@ -1,0 +1,377 @@
+//! One journal commit/replay algorithm for every backend. Domain handlers run inside the
+//! primary transaction; rtk-broker supplies authority policy and delivery-state handlers.
+use crate::{
+    AppendOutcome, DedupKey, JournalEntry, JournalHead, JournalStore, PrimaryStore, Scope,
+    SequencerLease, StoreError, StoreResult,
+};
+use std::future::Future;
+use std::pin::Pin;
+
+/// Authority and evidence have independent counters even when their scopes coincide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JournalKind {
+    Authority,
+    Evidence,
+}
+impl JournalKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Authority => "authority",
+            Self::Evidence => "evidence",
+        }
+    }
+}
+
+/// The borrowed future of a domain handler executing in a primary transaction.
+pub type ApplyFuture<'a> = Pin<Box<dyn Future<Output = StoreResult<()>> + Send + 'a>>;
+
+/// Cancelling an in-flight operation invalidates this transaction.
+pub trait ApplyTxn: Send {
+    /// Reads this space's recorded claims after acquiring its fence.
+    fn claims(&mut self) -> impl Future<Output = StoreResult<Vec<crate::SeqClaim>>> + Send;
+    /// Reads and writes the actual sequenced domain tables in the same apply transaction.
+    fn get_sequenced(
+        &mut self,
+        table: crate::StateTable,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    fn put_sequenced(
+        &mut self,
+        table: crate::StateTable,
+        key: DedupKey,
+        value: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn put_claim(&mut self, claim: crate::SeqClaim)
+    -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes ciphertext and pointers, retaining the dedup tombstone and sequence boundary.
+    fn burn_ciphertext(
+        &mut self,
+        seq: rtk_types::Seq,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Actual progress read under the primary's scope lock, including the recorded hash.
+    fn head(&self) -> JournalHead;
+    fn claim(
+        &mut self,
+        request: rtk_types::RequestId,
+    ) -> impl Future<Output = StoreResult<Option<crate::SeqClaim>>> + Send;
+    fn get(&mut self, key: DedupKey) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    fn put(
+        &mut self,
+        key: DedupKey,
+        value: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn delete(&mut self, key: DedupKey) -> impl Future<Output = StoreResult<()>> + Send;
+    fn record_applied(
+        &mut self,
+        entry: &JournalEntry,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn commit(self) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+pub trait JournalApplier: PrimaryStore {
+    type ApplyTxn: ApplyTxn + 'static;
+    /// A live scope transaction. Commit callers supply a lease; replay takes the scope lock
+    /// without impersonating the historical holder. Space transactions lock sequencer first.
+    fn begin_apply(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        lease: Option<SequencerLease>,
+    ) -> impl Future<Output = StoreResult<Self::ApplyTxn>> + Send;
+    fn applied_head(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+    ) -> impl Future<Output = StoreResult<JournalHead>> + Send;
+    fn state(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+}
+
+/// Replays a bounded page at a time, checking the primary's recorded predecessor hash and the
+/// actual journal head. The transaction is rolled back if any suffix is missing or corrupt.
+pub(crate) async fn apply_to_head<T, J, F>(
+    tx: &mut T,
+    journal: &J,
+    head: JournalHead,
+    apply: &F,
+) -> StoreResult<()>
+where
+    T: ApplyTxn,
+    J: JournalStore,
+    F: for<'a> Fn(&'a mut T, &'a JournalEntry) -> ApplyFuture<'a> + Sync,
+{
+    if tx.head().scope != head.scope || tx.head().position > head.position {
+        return Err(StoreError::Invalid("primary is ahead of journal".into()));
+    }
+    while tx.head().position < head.position {
+        let start = tx.head();
+        let entries = journal
+            .read_from(head.scope, start.position + 1, 128)
+            .await?;
+        if entries.is_empty() {
+            return Err(StoreError::Invalid("journal suffix missing".into()));
+        }
+        for entry in entries
+            .into_iter()
+            .take_while(|e| e.position() <= head.position)
+        {
+            rtk_proto::verify_chain(&tx.head(), std::slice::from_ref(&entry))
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+            apply(tx, &entry).await?;
+            rtk_env::failpoint!("journal.after_domain_write")
+                .map_err(|_| StoreError::Unavailable)?;
+            tx.record_applied(&entry).await?;
+        }
+        if tx.head().position == start.position {
+            return Err(StoreError::Invalid("journal page made no progress".into()));
+        }
+    }
+    if tx.head().hash != head.hash || tx.head().generation > head.generation {
+        return Err(StoreError::Invalid("journal head mismatch".into()));
+    }
+    Ok(())
+}
+
+pub async fn replay_journal<P, J, F>(
+    primary: &P,
+    journal: &J,
+    kind: JournalKind,
+    scope: Scope,
+    apply: &F,
+) -> StoreResult<()>
+where
+    P: JournalApplier,
+    J: JournalStore,
+    F: for<'a> Fn(&'a mut P::ApplyTxn, &'a JournalEntry) -> ApplyFuture<'a> + Sync,
+{
+    let mut tx = primary.begin_apply(kind, scope, None).await?;
+    let head = journal.head(scope).await?;
+    apply_to_head(&mut tx, journal, head, apply).await?;
+    tx.commit().await
+}
+
+/// Validate recorded primary state under the fence, append durably, then apply the domain
+/// mutation and progress atomically. Neither handler can be replaced by a caller boolean.
+pub async fn commit_journal_first<P, J, V, F>(
+    primary: &P,
+    journal: &J,
+    kind: JournalKind,
+    lease: SequencerLease,
+    event: (Scope, DedupKey, Vec<u8>),
+    validate: V,
+    apply: &F,
+) -> StoreResult<AppendOutcome>
+where
+    P: JournalApplier,
+    J: JournalStore,
+    V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    F: for<'a> Fn(&'a mut P::ApplyTxn, &'a JournalEntry) -> ApplyFuture<'a> + Sync,
+{
+    let (scope, key, body) = event;
+    // Catch-up is already committed journal work. Persist it before evaluating the
+    // new request, whose refusal/cancellation must not roll that recovery back.
+    let (mut tx, head) = loop {
+        let mut tx = primary.begin_apply(kind, scope, Some(lease)).await?;
+        let head = journal.head(scope).await?;
+        let behind = tx.head().position < head.position;
+        apply_to_head(&mut tx, journal, head, apply).await?;
+        if !behind {
+            break (tx, head);
+        }
+        tx.commit().await?;
+        // Reacquire the fence and re-read the head: another holder may have progressed.
+    };
+    validate(&mut tx).await?;
+    rtk_env::failpoint!("journal.before_append").map_err(|_| StoreError::Unavailable)?;
+    let position = head
+        .position
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Invalid("journal position overflow".into()))?;
+    let outcome = journal
+        .append_cas(scope, position, lease, head.hash, key, body)
+        .await?;
+    rtk_env::failpoint!("journal.after_append").map_err(|_| StoreError::Unavailable)?;
+    let committed_head = match &outcome {
+        AppendOutcome::Committed(head) => *head,
+        AppendOutcome::Deduplicated(entry) => entry.head(),
+    };
+    if committed_head.position > tx.head().position {
+        apply_to_head(&mut tx, journal, committed_head, apply).await?;
+    }
+
+    tx.commit().await?;
+    rtk_env::failpoint!("journal.after_apply").map_err(|_| StoreError::Unavailable)?;
+    Ok(outcome)
+}
+
+pub async fn commit_authority_event<P, J, V, F>(
+    primary: &P,
+    journal: &J,
+    lease: SequencerLease,
+    event: &rtk_proto::AuthorityEvent,
+    validate: V,
+    apply: &F,
+) -> StoreResult<AppendOutcome>
+where
+    P: JournalApplier,
+    J: JournalStore,
+    V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    F: for<'a> Fn(&'a mut P::ApplyTxn, &'a JournalEntry) -> ApplyFuture<'a> + Sync,
+{
+    let body = event
+        .to_body()
+        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+    let key = event
+        .dedup_key()
+        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+    commit_journal_first(
+        primary,
+        journal,
+        JournalKind::Authority,
+        lease,
+        (event.scope(), key, body),
+        validate,
+        apply,
+    )
+    .await
+}
+
+/// Evidence belongs to the request's space. The signed disclosure, when present, must agree.
+/// The broker validates executor signatures, current claims and approval rights in `validate`
+/// using recorded admission state, then applies its delivery machine with `apply`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit borrowed compute pool and existing commit inputs"
+)]
+pub async fn commit_evidence_event<P, J, V, F>(
+    primary: &P,
+    journal: &J,
+    space: rtk_types::SpaceId,
+    lease: SequencerLease,
+    event: &rtk_proto::EvidenceEvent,
+    compute: std::sync::Arc<rtk_crypto::ComputePool>,
+    validate: V,
+    apply: &F,
+) -> StoreResult<AppendOutcome>
+where
+    P: JournalApplier,
+    J: JournalStore,
+    V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
+    F: for<'a> Fn(&'a mut P::ApplyTxn, &'a JournalEntry) -> ApplyFuture<'a> + Sync,
+{
+    if let rtk_proto::EvidenceEvent::Attempt(attempt) = event
+        && let Some(disclosure) = attempt.disclosure()
+        && disclosure.statement.space != space
+    {
+        return Err(StoreError::Invalid("evidence space mismatch".into()));
+    }
+    let body = event
+        .to_body()
+        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+    let key = event
+        .dedup_key()
+        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+    let event = event.clone();
+    commit_journal_first(
+        primary,
+        journal,
+        JournalKind::Evidence,
+        lease,
+        (Scope::Space(space), key, body),
+        move |tx| {
+            Box::pin(async move {
+                verify_evidence(tx, &event, &compute).await?;
+                validate(tx).await
+            })
+        },
+        apply,
+    )
+    .await
+}
+
+/// Key of a device's admitted public verification key in this scope's evidence state.
+/// rtk-broker records it after admission/reconciler authorization; it contains no private key.
+pub fn device_key_id(device: rtk_types::DeviceId) -> DedupKey {
+    let mut bytes = b"ratatoskr.store.admitted-device-key".to_vec();
+    bytes.extend_from_slice(device.as_bytes());
+    DedupKey(rtk_crypto::sha256(&bytes))
+}
+async fn verify_evidence<T: ApplyTxn>(
+    tx: &mut T,
+    event: &rtk_proto::EvidenceEvent,
+    compute: &rtk_crypto::ComputePool,
+) -> StoreResult<()> {
+    use rtk_proto::EvidenceEvent;
+    let (request, executor, generation) = match event {
+        EvidenceEvent::Attempt(a) => (
+            a.record().statement.request_id,
+            a.record().statement.executor,
+            Some(a.record().statement.claim_generation),
+        ),
+        EvidenceEvent::Outcome(o) => (
+            o.statement.request_id,
+            o.statement.executor,
+            Some(o.statement.claim_generation),
+        ),
+        EvidenceEvent::Reconciliation(r) => (r.statement.request_id, r.statement.reconciler, None),
+        EvidenceEvent::ApprovalConsumption(_) => return Ok(()), // broker-owned E1 decision; validate checks its approval state.
+    };
+    if matches!(event, EvidenceEvent::Attempt(_))
+        && tx.get(crate::evidence_gap_id(request)).await?.is_some()
+    {
+        return Err(StoreError::EvidenceGap);
+    }
+    let claim = tx.claim(request).await?.ok_or(StoreError::Fenced)?;
+    if matches!(event, EvidenceEvent::Attempt(_)) && claim.closed_at.is_some() {
+        return Err(StoreError::Fenced);
+    }
+    let key = if let Some(generation) = generation {
+        if claim.generation != generation || claim.executor != executor {
+            return Err(StoreError::Fenced);
+        }
+        claim.executor_key
+    } else {
+        let bytes = tx
+            .get(device_key_id(executor))
+            .await?
+            .ok_or(StoreError::Fenced)?;
+        rtk_crypto::VerifyingKey::from_bytes(
+            &bytes
+                .try_into()
+                .map_err(|_| StoreError::Invalid("device key length".into()))?,
+        )
+        .map_err(|e| StoreError::Invalid(e.to_string()))?
+    };
+    if let EvidenceEvent::Attempt(a) = event
+        && (a.record().statement.effect_class != claim.effect_class
+            || claim.effect_class == rtk_types::EffectClass::E1)
+    {
+        return Err(StoreError::Invalid(
+            "attempt effect class does not match recorded claim".into(),
+        ));
+    }
+    let event = event.clone();
+    compute
+        .submit(move || {
+            let result = match event {
+                EvidenceEvent::Attempt(a) => {
+                    a.record().verify(&key).and_then(|_| match a.disclosure() {
+                        Some(d) => d.verify(&key).map(|_| ()),
+                        None => Ok(()),
+                    })
+                }
+                EvidenceEvent::Outcome(o) => o.verify(&key).map(|_| ()),
+                EvidenceEvent::Reconciliation(r) => r.verify(&key).map(|_| ()),
+                EvidenceEvent::ApprovalConsumption(_) => Ok(()),
+            };
+            result.map_err(|e| StoreError::Invalid(format!("evidence signature: {e}")))
+        })
+        .map_err(StoreError::Compute)?
+        .await
+        .map_err(StoreError::Compute)?
+}
