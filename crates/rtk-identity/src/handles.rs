@@ -4,13 +4,29 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use precis_profiles::UsernameCaseMapped;
 use precis_profiles::precis_core::profile::Profile;
+use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
 use rtk_proto::{BindingRole, KeyMaterial};
 use rtk_types::{DurationMs, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use unicode_security::skeleton;
 
 use crate::error::IdentityError;
+use crate::org::OrgRoot;
 use crate::org::check_external_binding_lifetime;
+
+const IDENTITY_ATTESTATION: StatementClass = StatementClass::new(
+    "ratatoskr.identity.identity-attestation",
+    KeyClass::Controller,
+);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct IdentityAttestationBody<'a> {
+    principal: PrincipalId,
+    key: &'a KeyMaterial,
+    validity_start: Timestamp,
+    expiry: Timestamp,
+    direction: &'static str,
+}
 
 /// A normalized `name@org` handle and its UTS #39 skeleton.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -32,10 +48,13 @@ impl Handle {
 
 /// Normalizes a handle with PRECIS UsernameCaseMapped and computes its confusable skeleton.
 pub fn normalize_handle(input: &str) -> Result<Handle, IdentityError> {
+    if input.len() > 256 {
+        return Err(IdentityError::Invalid("handle length"));
+    }
     let Some((local, org)) = input.rsplit_once('@') else {
         return Err(IdentityError::Invalid("handle"));
     };
-    if local.is_empty() || org.is_empty() || org.contains('@') {
+    if local.is_empty() || org.is_empty() || org.contains('@') || local.contains('@') {
         return Err(IdentityError::Invalid("handle"));
     }
     let local = UsernameCaseMapped::new()
@@ -45,6 +64,14 @@ pub fn normalize_handle(input: &str) -> Result<Handle, IdentityError> {
     let skeleton = skeleton(&local).collect::<String>();
     if skeleton.is_empty() {
         return Err(IdentityError::Invalid("handle skeleton"));
+    }
+    let org = org.to_ascii_lowercase();
+    if org.is_empty()
+        || !org
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+    {
+        return Err(IdentityError::Invalid("handle org"));
     }
     Ok(Handle {
         local,
@@ -56,8 +83,6 @@ pub fn normalize_handle(input: &str) -> Result<Handle, IdentityError> {
 /// A principal's handle status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandleStatus {
-    /// Not issued (or reserved, which resolves identically).
-    Unissued,
     /// Reserved by the identity authority, but not visible in KT.
     Reserved,
     /// Bound to a principal.
@@ -74,6 +99,8 @@ pub enum HandleStatus {
 pub struct HandleForward {
     /// Successor principal.
     pub principal: PrincipalId,
+    /// Successor organization. Cross-org forwards carry the destination namespace explicitly.
+    pub org: String,
     /// Forward expiry.
     pub until: Timestamp,
 }
@@ -101,21 +128,24 @@ pub struct HandleNamespace {
     org: String,
     records: BTreeMap<String, HandleRecord>,
     skeletons: BTreeSet<String>,
-    org_root_verified: bool,
+    org_root: OrgRoot,
 }
 
 impl HandleNamespace {
     /// Creates a namespace after the caller has verified the org against its pinned root.
-    pub fn new(org: impl Into<String>, org_root_verified: bool) -> Result<Self, IdentityError> {
+    pub fn new(org: impl Into<String>, org_root: &OrgRoot) -> Result<Self, IdentityError> {
         let org = org.into();
-        if org.is_empty() || org.contains('@') {
+        if org.is_empty() || org.contains('@') || org != org.to_ascii_lowercase() {
             return Err(IdentityError::Invalid("handle org"));
+        }
+        if org_root.is_compromised() {
+            return Err(IdentityError::PolicyDenied);
         }
         Ok(Self {
             org,
             records: BTreeMap::new(),
             skeletons: BTreeSet::new(),
-            org_root_verified,
+            org_root: org_root.clone(),
         })
     }
 
@@ -162,17 +192,23 @@ impl HandleNamespace {
 
     /// Retires a current or former handle permanently.  A retired skeleton remains reserved
     /// forever, so it can never be rebound.
-    pub fn retire(
-        &mut self,
-        raw: &str,
-        principal: Option<PrincipalId>,
-    ) -> Result<(), IdentityError> {
+    pub fn retire(&mut self, raw: &str) -> Result<(), IdentityError> {
         let handle = self.parse_own(raw)?;
         let Some(record) = self.records.get_mut(&handle.as_str()) else {
             return Err(IdentityError::HandleRetired);
         };
+        let principal = match &record.status {
+            HandleStatus::Issued(principal) => *principal,
+            status => {
+                return Err(match status {
+                    HandleStatus::Retired { .. } => IdentityError::HandleRetired,
+                    HandleStatus::Reserved => IdentityError::PolicyDenied,
+                    HandleStatus::Issued(_) => IdentityError::PolicyDenied,
+                });
+            }
+        };
         record.status = HandleStatus::Retired {
-            former_principal: principal,
+            former_principal: Some(principal),
             forward: None,
         };
         Ok(())
@@ -243,6 +279,40 @@ impl HandleNamespace {
             } if former_principal.is_some_and(|id| id == principal) => {
                 *forward = Some(HandleForward {
                     principal,
+                    org: self.org.clone(),
+                    until: now.saturating_add(duration),
+                });
+                Ok(())
+            }
+            _ => Err(IdentityError::PolicyDenied),
+        }
+    }
+
+    /// Publishes a bounded forward to a successor in another organization after the old principal
+    /// has opted in. The old namespace remains permanently retired.
+    pub fn publish_cross_org_forward(
+        &mut self,
+        old: &str,
+        principal: PrincipalId,
+        successor_org: &str,
+        now: Timestamp,
+        duration: DurationMs,
+    ) -> Result<(), IdentityError> {
+        if duration > DurationMs::from_days(90) || successor_org.is_empty() {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let handle = self.parse_own(old)?;
+        let Some(record) = self.records.get_mut(&handle.as_str()) else {
+            return Err(IdentityError::HandleRetired);
+        };
+        match &mut record.status {
+            HandleStatus::Retired {
+                former_principal,
+                forward,
+            } if former_principal.is_some_and(|id| id == principal) => {
+                *forward = Some(HandleForward {
+                    principal,
+                    org: successor_org.to_ascii_lowercase(),
                     until: now.saturating_add(duration),
                 });
                 Ok(())
@@ -260,7 +330,7 @@ impl HandleNamespace {
             return HandleResolution::NotFound;
         };
         match &record.status {
-            HandleStatus::Unissued | HandleStatus::Reserved => HandleResolution::NotFound,
+            HandleStatus::Reserved => HandleResolution::NotFound,
             HandleStatus::Issued(principal) => HandleResolution::Principal(*principal),
             HandleStatus::Retired { forward, .. } => HandleResolution::Retired {
                 forward: forward
@@ -279,7 +349,7 @@ impl HandleNamespace {
     }
 
     fn parse_own(&self, raw: &str) -> Result<Handle, IdentityError> {
-        if !self.org_root_verified {
+        if self.org_root.is_compromised() {
             return Err(IdentityError::PolicyDenied);
         }
         let handle = normalize_handle(raw)?;
@@ -312,44 +382,99 @@ pub struct RenameEvent {
     pub initiator: RenameInitiator,
 }
 
-/// Two-way identity attestation between a principal controller and an external key.
+/// The two domain-separated signatures required for an identity attestation. Empty values cannot
+/// represent an attestation, so callers must provide the actual signed evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityAttestation {
     /// Principal.
-    pub principal: PrincipalId,
+    principal: PrincipalId,
     /// Exact external key.
-    pub key: KeyMaterial,
-    /// Controller statement was signed.
-    pub controller_signed: bool,
-    /// External key signed its reverse statement.
-    pub external_signed: bool,
+    key: KeyMaterial,
+    /// Controller direction signature.
+    controller_signature: Signature,
+    /// External-key direction signature.
+    external_signature: Signature,
     /// Statement validity interval.
-    pub validity_start: Timestamp,
+    validity_start: Timestamp,
     /// Expiry.
-    pub expiry: Timestamp,
+    expiry: Timestamp,
 }
 
 impl IdentityAttestation {
-    /// A binding is displayable only when both directions are present and within the validity
-    /// ceiling.
-    pub fn new(
+    /// The bound principal.
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// The exact bound key material.
+    pub fn key(&self) -> &KeyMaterial {
+        &self.key
+    }
+
+    /// Validity start.
+    pub fn validity_start(&self) -> Timestamp {
+        self.validity_start
+    }
+
+    /// Expiry.
+    pub fn expiry(&self) -> Timestamp {
+        self.expiry
+    }
+
+    /// Signs both directions of the canonical attestation with the controller and external keys.
+    pub fn sign_ed25519(
         principal: PrincipalId,
         key: KeyMaterial,
         validity_start: Timestamp,
         expiry: Timestamp,
-        controller_signed: bool,
-        external_signed: bool,
+        controller: &SigningKey,
+        external: &SigningKey,
+        external_key_expiry: Option<Timestamp>,
+    ) -> Result<Self, IdentityError> {
+        let controller_body = IdentityAttestationBody {
+            principal,
+            key: &key,
+            validity_start,
+            expiry,
+            direction: "controller-to-external",
+        };
+        let external_body = IdentityAttestationBody {
+            direction: "external-to-controller",
+            ..controller_body.clone()
+        };
+        let controller_signature = controller
+            .sign(IDENTITY_ATTESTATION, &controller_body)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        let external_signature = external
+            .sign(IDENTITY_ATTESTATION, &external_body)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        Self::new(
+            principal,
+            key,
+            validity_start,
+            expiry,
+            controller_signature,
+            external_signature,
+            external_key_expiry,
+        )
+    }
+
+    /// Constructs an attestation from both signed directions.
+    fn new(
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: Timestamp,
+        expiry: Timestamp,
+        controller_signature: Signature,
+        external_signature: Signature,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<Self, IdentityError> {
         check_external_binding_lifetime(validity_start, expiry, external_key_expiry)?;
-        if !controller_signed || !external_signed {
-            return Err(IdentityError::PolicyDenied);
-        }
         Ok(Self {
             principal,
             key,
-            controller_signed,
-            external_signed,
+            controller_signature,
+            external_signature,
             validity_start,
             expiry,
         })
@@ -357,10 +482,37 @@ impl IdentityAttestation {
 
     /// Whether it is live at `now`.
     pub fn is_live(&self, now: Timestamp) -> bool {
-        self.controller_signed
-            && self.external_signed
-            && now >= self.validity_start
-            && now < self.expiry
+        now >= self.validity_start && now < self.expiry
+    }
+
+    /// Verifies both domain-separated directions for native Ed25519 keys. SSH and OpenPGP
+    /// callers use the adopted `rtk-crypto` verifiers over the same canonical body.
+    pub fn verify_ed25519(
+        &self,
+        controller_key: &VerifyingKey,
+        external_key: &VerifyingKey,
+    ) -> Result<(), IdentityError> {
+        let controller = IdentityAttestationBody {
+            principal: self.principal,
+            key: &self.key,
+            validity_start: self.validity_start,
+            expiry: self.expiry,
+            direction: "controller-to-external",
+        };
+        let external = IdentityAttestationBody {
+            direction: "external-to-controller",
+            ..controller.clone()
+        };
+        controller_key
+            .verify(
+                IDENTITY_ATTESTATION,
+                &controller,
+                &self.controller_signature,
+            )
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        external_key
+            .verify(IDENTITY_ATTESTATION, &external, &self.external_signature)
+            .map_err(|_| IdentityError::SignatureInvalid)
     }
 }
 
@@ -392,8 +544,8 @@ pub struct ExternalRoleBinding {
     pub validity_start: Timestamp,
     /// Expiry.
     pub expiry: Timestamp,
-    /// Whether both directions are signed.
-    pub attested_both_directions: bool,
+    /// Two-way identity attestation evidence.
+    pub attestation: IdentityAttestation,
     /// Last successful status poll.
     pub status_high_water: Timestamp,
     /// Explicit revocation time, if any.
@@ -403,20 +555,43 @@ pub struct ExternalRoleBinding {
 }
 
 impl ExternalRoleBinding {
+    /// Creates a role binding only after both native Ed25519 attestation directions verify.
+    pub fn new_verified_ed25519(
+        principal: PrincipalId,
+        role: BindingRole,
+        attestation: IdentityAttestation,
+        controller_key: &VerifyingKey,
+        external_key: &VerifyingKey,
+        status_high_water: Timestamp,
+        external_key_expiry: Option<Timestamp>,
+    ) -> Result<Self, IdentityError> {
+        attestation.verify_ed25519(controller_key, external_key)?;
+        Self::new(
+            principal,
+            role,
+            attestation.key.clone(),
+            attestation.validity_start,
+            attestation.expiry,
+            status_high_water,
+            attestation,
+            external_key_expiry,
+        )
+    }
+
     /// Creates a live binding after checking the lifetime ceiling.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    fn new(
         principal: PrincipalId,
         role: BindingRole,
         key: KeyMaterial,
         validity_start: Timestamp,
         expiry: Timestamp,
         status_high_water: Timestamp,
-        attested_both_directions: bool,
+        attestation: IdentityAttestation,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<Self, IdentityError> {
         check_external_binding_lifetime(validity_start, expiry, external_key_expiry)?;
-        if !attested_both_directions {
+        if attestation.principal != principal || attestation.key != key {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(Self {
@@ -425,7 +600,7 @@ impl ExternalRoleBinding {
             key,
             validity_start,
             expiry,
-            attested_both_directions,
+            attestation,
             status_high_water,
             revoked_at: None,
             compromised_since: None,
@@ -439,57 +614,72 @@ impl ExternalRoleBinding {
         polling_bound: DurationMs,
         sequenced_at: Timestamp,
     ) -> BindingState {
-        if self
-            .revoked_at
-            .is_some_and(|revoked| sequenced_at >= revoked)
-        {
-            return BindingState::Revoked;
+        match crate::rotation::classify_statement(
+            sequenced_at,
+            self.expiry,
+            self.revoked_at,
+            self.compromised_since,
+        ) {
+            crate::rotation::StatementStatus::Rejected if self.revoked_at.is_some() => {
+                BindingState::Revoked
+            }
+            crate::rotation::StatementStatus::Rejected => BindingState::Expired,
+            crate::rotation::StatementStatus::Suspect => BindingState::Suspect,
+            crate::rotation::StatementStatus::Valid
+                if now < self.validity_start || now >= self.expiry =>
+            {
+                BindingState::Expired
+            }
+            crate::rotation::StatementStatus::Valid
+                if polling_bound > DurationMs::from_days(7)
+                    || now.saturating_since(self.status_high_water) > polling_bound =>
+            {
+                BindingState::ExternalStatusStale
+            }
+            crate::rotation::StatementStatus::Valid => BindingState::Live,
         }
-        if self
-            .compromised_since
-            .is_some_and(|since| sequenced_at >= since)
-        {
-            return BindingState::Suspect;
-        }
-        if now >= self.expiry {
-            return BindingState::Expired;
-        }
-        if now.saturating_since(self.status_high_water) > polling_bound {
-            return BindingState::ExternalStatusStale;
-        }
-        BindingState::Live
     }
 
     /// Revokes the binding at a KT sequence and optionally marks a suspect range.
     pub fn revoke(&mut self, at: Timestamp, compromised_since: Option<Timestamp>) {
-        self.revoked_at = Some(at);
-        self.compromised_since = compromised_since;
+        self.revoked_at = Some(self.revoked_at.map_or(at, |old| old.max(at)));
+        self.compromised_since = match (self.compromised_since, compromised_since) {
+            (Some(old), Some(new)) => Some(old.min(new)),
+            (old, new) => old.or(new),
+        };
+    }
+
+    /// Re-signs both directions before the current binding expires.
+    pub fn renew(
+        &mut self,
+        validity_start: Timestamp,
+        expiry: Timestamp,
+        attestation: IdentityAttestation,
+        external_key_expiry: Option<Timestamp>,
+    ) -> Result<(), IdentityError> {
+        if validity_start >= self.expiry {
+            return Err(IdentityError::PolicyDenied);
+        }
+        check_external_binding_lifetime(validity_start, expiry, external_key_expiry)?;
+        if attestation.principal != self.principal || attestation.key != self.key {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.validity_start = validity_start;
+        self.expiry = expiry;
+        self.attestation = attestation;
+        Ok(())
     }
 
     /// Whether a statement sequenced at `at` is suspect.
     pub fn statement_is_suspect(&self, at: Timestamp) -> bool {
-        self.compromised_since.is_some_and(|since| at >= since)
-    }
-}
-
-/// A cross-org successor attestation.  It carries no authority or membership.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SuccessorAttestation {
-    /// Old principal/org.
-    pub old_principal: PrincipalId,
-    /// New principal/org.
-    pub new_principal: PrincipalId,
-    /// Controller sets on both sides signed.
-    pub old_controller_signed: bool,
-    /// New controller set signed.
-    pub new_controller_signed: bool,
-    /// Statement time.
-    pub signed_at: Timestamp,
-}
-
-impl SuccessorAttestation {
-    /// Valid only as a two-way statement.
-    pub fn verify(&self) -> bool {
-        self.old_controller_signed && self.new_controller_signed
+        matches!(
+            crate::rotation::classify_statement(
+                at,
+                self.expiry,
+                self.revoked_at,
+                self.compromised_since,
+            ),
+            crate::rotation::StatementStatus::Suspect
+        )
     }
 }

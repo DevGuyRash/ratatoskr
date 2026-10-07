@@ -1,9 +1,10 @@
 //! Join-consent verification and the ordering that keeps Welcome construction behind it.
 
 use rtk_crypto::{SigningKey, VerifyingKey};
-use rtk_proto::{ConsentDecision, JoinConsent, KeyPackageRef, Signed};
+use rtk_proto::{ConsentDecision, DeviceCertificate, JoinConsent, KeyPackageRef, Signed};
 use rtk_types::{PrincipalId, SpaceId, Timestamp};
 
+use crate::admission::AdmissionAccepted;
 use crate::error::IdentityError;
 
 /// A join-consent that has been verified against the invitee's device key and expected context.
@@ -18,14 +19,14 @@ impl VerifiedJoinConsent {
     /// Verifies a signed consent and all context values before returning the gate token.
     pub fn verify(
         signed: &Signed<JoinConsent>,
-        invitee_key: &VerifyingKey,
+        invitee_certificate: &DeviceCertificate,
         space: SpaceId,
         key_package_ref: KeyPackageRef,
         inviter_principal: PrincipalId,
         now: Timestamp,
     ) -> Result<Self, IdentityError> {
         let consent = signed
-            .verify(invitee_key)
+            .verify(&invitee_certificate.device_key)
             .map_err(|_| IdentityError::SignatureInvalid)?
             .clone();
         if consent.space != space
@@ -39,7 +40,7 @@ impl VerifiedJoinConsent {
         }
         Ok(Self {
             consent,
-            verified_by: *invitee_key,
+            verified_by: invitee_certificate.device_key,
         })
     }
 
@@ -166,10 +167,13 @@ impl JoinState {
     /// Creates a Welcome authorization.  No API accepts an unverified `JoinConsent` here.
     pub fn commit(self, now: Timestamp) -> Result<Self, IdentityError> {
         match self {
-            JoinState::Consented(consent) => {
+            JoinState::Consented(consent) if now < consent.expiry() => {
                 let auth = WelcomeAuthorization::new(consent, now);
                 Ok(JoinState::Committed(auth))
             }
+            JoinState::Consented(_) => Err(IdentityError::AdmissionRejected {
+                check: crate::error::AdmissionCheck::JoinConsent,
+            }),
             _ => Err(IdentityError::AdmissionRejected {
                 check: crate::error::AdmissionCheck::JoinConsent,
             }),
@@ -177,18 +181,21 @@ impl JoinState {
     }
 
     /// Marks the commit as accepted by all existing members.
-    pub fn accept_commit(self) -> Result<Self, IdentityError> {
+    pub fn accept_commit(self, _admission: AdmissionAccepted) -> Result<Self, IdentityError> {
         match self {
             JoinState::Committed(auth) => Ok(JoinState::WelcomePending(auth)),
             _ => Err(IdentityError::Invalid("join commit state")),
         }
     }
 
-    /// Re-checks the manifest immediately before Welcome processing.
-    pub fn process_welcome(self, still_allowed: bool) -> Result<Self, IdentityError> {
-        match self {
-            JoinState::WelcomePending(_) if still_allowed => Ok(JoinState::Joined),
-            JoinState::WelcomePending(_) => Ok(JoinState::Ended),
+    /// Re-checks the manifest immediately before Welcome processing. The policy engine owns the
+    /// manifest evaluation; identity consumes its typed decision instead of a caller boolean.
+    pub fn process_welcome(self, decision: ConsentDecision) -> Result<Self, IdentityError> {
+        match (self, decision) {
+            (JoinState::WelcomePending(_), ConsentDecision::Allow) => Ok(JoinState::Joined),
+            (JoinState::WelcomePending(_), ConsentDecision::Ask | ConsentDecision::Deny) => {
+                Ok(JoinState::Ended)
+            }
             _ => Err(IdentityError::Invalid("welcome state")),
         }
     }
@@ -197,6 +204,24 @@ impl JoinState {
     pub fn reject_commit(self) -> Self {
         match self {
             JoinState::Committed(_) | JoinState::WelcomePending(_) => Self::Contradicted,
+            other => other,
+        }
+    }
+
+    /// Declines an airlocked or consented invitation before a commit exists.
+    pub fn decline(self) -> Self {
+        match self {
+            JoinState::Invited | JoinState::AirlockHeld { .. } | JoinState::Consented(_) => {
+                Self::Ended
+            }
+            other => other,
+        }
+    }
+
+    /// Lapses an airlock at its recorded deadline.
+    pub fn lapse(self, now: Timestamp) -> Self {
+        match self {
+            JoinState::AirlockHeld { until } if now >= until => Self::Ended,
             other => other,
         }
     }

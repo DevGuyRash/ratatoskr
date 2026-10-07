@@ -1,10 +1,13 @@
 //! Short-lived, single-use enrollment tickets and proof-of-possession decisions.
 
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
-use rtk_proto::{Admitter, DeviceCertificate, Statement};
+use rtk_proto::{
+    Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
+    ControllerSet, DeviceCertificate, KeyMaterial, Proposal, Signed, Statement, rendered_digest,
+};
 use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::IdentityError;
 use crate::recovery::{RecoveryCode, RecoverySignerId};
@@ -38,10 +41,21 @@ pub enum EnrollmentMode {
 }
 
 /// A non-secret presentation of a ticket's public metadata.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnrollmentTicketId(pub [u8; 16]);
+
+impl EnrollmentTicketId {
+    /// Wraps the random ticket bytes.
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// A non-secret presentation of a ticket's public metadata.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentTicket {
     /// Stable ticket identifier.
-    pub id: [u8; 16],
+    pub id: EnrollmentTicketId,
     /// Issuer.
     pub issuer: TicketIssuer,
     /// Target organization, if constrained.
@@ -50,8 +64,6 @@ pub struct EnrollmentTicket {
     pub principal: Option<PrincipalId>,
     /// Ticket mode.
     pub mode: EnrollmentMode,
-    /// Existing device that must admit a principal-issued device ticket, when applicable.
-    pub admitting_device: Option<DeviceId>,
     /// Issue time.
     pub issued_at: Timestamp,
     /// Expiry time.
@@ -64,12 +76,6 @@ pub struct EnrollmentTicket {
 /// serialization implementation: callers may only pass it to proof/redeem methods.
 pub struct EnrollmentToken(Zeroizing<Vec<u8>>);
 
-impl Clone for EnrollmentToken {
-    fn clone(&self) -> Self {
-        Self(Zeroizing::new(self.0.to_vec()))
-    }
-}
-
 impl EnrollmentToken {
     fn digest(&self) -> [u8; 32] {
         rtk_crypto::sha256(&self.0)
@@ -80,7 +86,7 @@ impl EnrollmentToken {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentProof {
     /// Ticket identifier.
-    pub ticket: [u8; 16],
+    pub ticket: EnrollmentTicketId,
     /// Device being enrolled.
     pub device: DeviceId,
     /// Public key generated locally by that device.
@@ -91,7 +97,7 @@ pub struct EnrollmentProof {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct EnrollmentProofStatement {
-    ticket: [u8; 16],
+    ticket: EnrollmentTicketId,
     device: DeviceId,
     device_key: VerifyingKey,
 }
@@ -175,11 +181,9 @@ impl EnrollmentTicket {
         lifetime: DurationMs,
         rng: &mut dyn rtk_crypto::Rng,
     ) -> Result<(Self, EnrollmentToken), IdentityError> {
-        if lifetime > DurationMs::from_days(7) {
-            return Err(IdentityError::BoundViolated(
-                rtk_types::Param::TicketLifetime,
-            ));
-        }
+        rtk_types::defaults::Param::TicketLifetime
+            .check(rtk_types::defaults::Value::Duration(lifetime))
+            .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::TicketLifetime))?;
         let expiry = now
             .checked_add(lifetime)
             .ok_or(IdentityError::Invalid("ticket expiry"))?;
@@ -189,12 +193,11 @@ impl EnrollmentTicket {
         rng.fill_bytes(&mut token);
         let token = EnrollmentToken(Zeroizing::new(token));
         let ticket = EnrollmentTicket {
-            id,
+            id: EnrollmentTicketId::from_bytes(id),
             issuer,
             org,
             principal,
             mode,
-            admitting_device: None,
             issued_at: now,
             expiry,
             token_digest: token.digest(),
@@ -226,13 +229,6 @@ impl EnrollmentTicket {
     /// Whether this ticket has already been redeemed.
     pub fn is_used(&self) -> bool {
         self.used
-    }
-
-    /// Binds a principal-issued ticket to the already admitted device that will sign the new
-    /// certificate.  This is a public reference only; the signer still proves possession when
-    /// the certificate is signed.
-    pub fn set_admitting_device(&mut self, device: DeviceId) {
-        self.admitting_device = Some(device);
     }
 
     /// Redeems the ticket exactly once and checks expiry and proof of possession before any
@@ -269,13 +265,15 @@ impl EnrollmentTicket {
         principal: PrincipalId,
         client_class: rtk_types::ClientClass,
         custody: rtk_types::KeyCustody,
+        issued_at: Timestamp,
+        admitting_device: Option<DeviceId>,
     ) -> Result<DeviceCertificate, IdentityError> {
         if claim.org != self.org || self.principal.is_some_and(|expected| expected != principal) {
             return Err(IdentityError::Invalid("enrollment claim"));
         }
         let admitted_by = match self.mode {
             EnrollmentMode::OrgManaged => Admitter::OrgEnrollment(self.org),
-            _ => Admitter::Device(self.admitting_device.ok_or(IdentityError::NotAdmitted)?),
+            _ => Admitter::Device(admitting_device.ok_or(IdentityError::NotAdmitted)?),
         };
         Ok(DeviceCertificate {
             device: claim.device,
@@ -284,7 +282,7 @@ impl EnrollmentTicket {
             client_class,
             key_custody: custody,
             admitted_by,
-            issued_at: self.issued_at,
+            issued_at,
         })
     }
 }
@@ -299,35 +297,79 @@ pub struct HumanEnrollmentPlan {
     pub first_device: DeviceId,
     /// Working controller key.
     pub working_controller: VerifyingKey,
+    /// Offline/recovery controller key in the default two-key set.
+    pub recovery_controller: VerifyingKey,
+    /// Default controller set created as part of first-device enrollment.
+    pub controller_set: ControllerSet,
     /// Public recovery-signer identifier derived locally from the recovery code.
     pub recovery_signer: RecoverySignerId,
-    /// Whether the unrecoverable-loss acknowledgment was recorded.
-    pub acknowledged: bool,
+}
+
+/// The second recovery method selected during human enrollment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RecoveryMethod {
+    /// A second device or hardware recovery key is available.
+    AdditionalMethod,
+    /// FIDO2 is the only recovery method and the ceremony explicitly acknowledges that loss is
+    /// unrecoverable without it.
+    Fido2Only,
 }
 
 /// Prepares a human first-device enrollment.  The recovery code is returned separately so it can
 /// be shown/printed by a native client and is never sent to an authority.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_human_enrollment(
     principal: PrincipalId,
     first_device: DeviceId,
     working_controller: VerifyingKey,
-    second_recovery_method: bool,
-    acknowledged: bool,
+    recovery_controller: VerifyingKey,
+    recovery_method: Option<RecoveryMethod>,
     recovery_code: RecoveryCode,
+    proposal: &Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    confirmation_key: &VerifyingKey,
+    rendered: &str,
 ) -> Result<(HumanEnrollmentPlan, RecoveryCode), IdentityError> {
-    if !second_recovery_method || !acknowledged {
+    let confirmed = confirmation
+        .verify(confirmation_key)
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    if confirmed.proposal != proposal.id
+        || confirmed.class != CeremonyClass::FirstDeviceEnrollment
+        || confirmed.decision != CeremonyDecision::Confirm
+        || confirmed.device != first_device
+        || confirmed.confirmed_at > proposal.expiry
+        || rendered_digest(proposal, rendered)
+            .map_err(|_| IdentityError::Invalid("ceremony digest"))?
+            != confirmed.rendered
+        || !matches!(
+            confirmed.channel,
+            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
+        )
+        || (recovery_method.is_none() && recovery_controller == working_controller)
+    {
         return Err(IdentityError::CeremonyRequired {
-            proposal: rtk_types::ProposalId::from_bytes([0; 16]),
+            proposal: proposal.id,
         });
     }
+    let controller_set = ControllerSet::new(
+        0,
+        vec![
+            KeyMaterial::Ed25519(working_controller),
+            KeyMaterial::Ed25519(recovery_controller),
+        ],
+        1,
+        2,
+    )
+    .map_err(|_| IdentityError::Invalid("human controller set"))?;
     let recovery_signer = recovery_code.signer_id();
     Ok((
         HumanEnrollmentPlan {
             principal,
             first_device,
             working_controller,
+            recovery_controller,
+            controller_set,
             recovery_signer,
-            acknowledged,
         },
         recovery_code,
     ))
@@ -340,31 +382,72 @@ pub struct DeviceLinkRequest {
     pub approving_device: DeviceId,
     /// New device.
     pub new_device: DeviceId,
-    /// SAS rendered by the existing device.
-    pub expected_sas: String,
+    /// Existing device key.
+    pub approving_key: VerifyingKey,
+    /// New device key.
+    pub new_key: VerifyingKey,
+    /// Transcript bytes exchanged over the off-broker channel.
+    pub transcript: Vec<u8>,
     /// SAS compared by the user on the new device.
     pub presented_sas: String,
-    /// The channel was out of band.
-    pub out_of_band: bool,
-    /// The user completed the ceremony confirmation.
-    pub ceremony_confirmed: bool,
+    /// The rendered ceremony proposal.
+    pub proposal: Proposal,
+    /// Signed confirmation of the exact rendered proposal.
+    pub confirmation: Signed<CeremonyConfirmation>,
+    /// Exact text shown to the user before confirmation.
+    pub rendered: String,
+}
+
+/// An unforgeable result that can be supplied to the device-set append path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkApproved {
+    /// Existing approving device.
+    pub approving_device: DeviceId,
+    /// Newly linked device.
+    pub new_device: DeviceId,
+    /// Digest of the derived short authenticated string.
+    pub sas_digest: [u8; 32],
+}
+
+fn link_sas(request: &DeviceLinkRequest) -> String {
+    let mut input = Vec::with_capacity(64 + request.transcript.len());
+    input.extend_from_slice(b"ratatoskr.device-link.sas\0");
+    input.extend_from_slice(&request.approving_key.to_bytes());
+    input.extend_from_slice(&request.new_key.to_bytes());
+    input.extend_from_slice(&request.transcript);
+    let digest = rtk_crypto::sha256(&input);
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Validates the link ceremony before appending a device-set entry.
-pub fn validate_device_link(request: &DeviceLinkRequest) -> Result<(), IdentityError> {
-    if !request.out_of_band || request.expected_sas != request.presented_sas {
+pub fn validate_device_link(request: &DeviceLinkRequest) -> Result<LinkApproved, IdentityError> {
+    let confirmation = request
+        .confirmation
+        .verify(&request.approving_key)
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    if confirmation.proposal != request.proposal.id
+        || confirmation.class != CeremonyClass::DeviceLinking
+        || confirmation.decision != CeremonyDecision::Confirm
+        || confirmation.device != request.approving_device
+        || confirmation.confirmed_at > request.proposal.expiry
+        || !matches!(
+            confirmation.channel,
+            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
+        )
+        || rendered_digest(&request.proposal, &request.rendered)
+            .map_err(|_| IdentityError::Invalid("ceremony digest"))?
+            != confirmation.rendered
+        || request.presented_sas.is_empty()
+        || request.presented_sas != link_sas(request)
+    {
         return Err(IdentityError::NotAdmitted);
     }
-    if !request.ceremony_confirmed {
-        return Err(IdentityError::CeremonyRequired {
-            proposal: rtk_types::ProposalId::from_bytes([0; 16]),
-        });
-    }
-    Ok(())
-}
-
-impl Drop for EnrollmentToken {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
+    Ok(LinkApproved {
+        approving_device: request.approving_device,
+        new_device: request.new_device,
+        sas_digest: rtk_crypto::sha256(request.presented_sas.as_bytes()),
+    })
 }
