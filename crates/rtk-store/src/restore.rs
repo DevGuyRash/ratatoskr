@@ -115,7 +115,6 @@ pub struct RestoreReport {
 }
 
 /// Inspects a journal's entries from `applied_through` through its current head.
-#[allow(async_fn_in_trait)]
 pub async fn inspect_journal<J: JournalStore>(
     journal: &J,
     scope: Scope,
@@ -206,7 +205,6 @@ pub fn decide_restore(
 }
 
 /// Replays every journal entry after the primary's applied-through mark before serving.
-#[allow(async_fn_in_trait)]
 pub async fn replay_journal<P, J>(primary: &P, journal: &J, scope: Scope) -> StoreResult<()>
 where
     P: JournalApplier,

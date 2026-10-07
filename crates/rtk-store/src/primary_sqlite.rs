@@ -218,9 +218,28 @@ impl SqlitePrimaryStore {
     }
 }
 
-#[allow(async_fn_in_trait)]
 impl PrimaryStore for SqlitePrimaryStore {
     type Txn = SqliteSequencedTxn;
+
+    async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
+        SqlitePrimaryStore::ensure_space(self, space)
+    }
+    async fn advance_generation(
+        &self,
+        space: SpaceId,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> StoreResult<()> {
+        SqlitePrimaryStore::advance_generation(self, space, generation, holder)
+    }
+    async fn read_space_from(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+    ) -> StoreResult<Vec<SequencedItem>> {
+        SqlitePrimaryStore::read_space_from(self, space, from, max)
+    }
 
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         let mut guard = self.lock_connection()?;
@@ -304,7 +323,6 @@ impl std::fmt::Debug for SqliteSequencedTxn {
     }
 }
 
-#[allow(async_fn_in_trait)]
 impl SequencedTxn for SqliteSequencedTxn {
     async fn append_ciphertext(
         &mut self,
@@ -510,7 +528,6 @@ impl SequencedTxn for SqliteSequencedTxn {
     }
 }
 
-#[allow(async_fn_in_trait)]
 impl JournalApplier for SqlitePrimaryStore {
     async fn applied_through(&self, scope: Scope) -> StoreResult<u64> {
         let guard = self.lock_connection()?;

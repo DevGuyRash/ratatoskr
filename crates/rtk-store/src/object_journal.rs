@@ -159,7 +159,6 @@ impl ObjectJournalStore {
     }
 }
 
-#[allow(async_fn_in_trait)]
 impl JournalStore for ObjectJournalStore {
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         self.get_head_with_tag(scope).await.map(|(head, _)| head)

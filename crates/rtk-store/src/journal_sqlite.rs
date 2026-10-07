@@ -113,7 +113,6 @@ impl SqliteJournalStore {
     }
 }
 
-#[allow(async_fn_in_trait)]
 impl crate::JournalStore for SqliteJournalStore {
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         let key = encode_scope(scope)?;

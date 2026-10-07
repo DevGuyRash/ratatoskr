@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 
 use rtk_proto::BrokerId;
 pub use rtk_proto::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
@@ -126,27 +127,26 @@ pub type StoreResult<T> = Result<T, StoreError>;
 ///
 /// Implementations must make `append_cas` durable before returning `Committed`. The caller can
 /// therefore use the returned append as the commit point and apply it to a derived primary.
-#[allow(async_fn_in_trait)]
 pub trait JournalStore: Send + Sync {
     /// Reads the current head, including the fenced generation for an empty journal.
-    async fn head(&self, scope: Scope) -> StoreResult<JournalHead>;
+    fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send;
     /// Reads entries at positions `position..position + max`, inclusive of `position`.
-    async fn read_from(
+    fn read_from(
         &self,
         scope: Scope,
         position: u64,
         max: usize,
-    ) -> StoreResult<Vec<JournalEntry>>;
+    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send;
     /// Advances the generation and holder before a new sequencer appends anything.
-    async fn advance_generation(
+    fn advance_generation(
         &self,
         scope: Scope,
         generation: Generation,
         holder: BrokerId,
-    ) -> StoreResult<()>;
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Appends one entry if the expected position, generation and previous hash still name the
     /// current head. A retry with the same deduplication key returns the original entry.
-    async fn append_cas(
+    fn append_cas(
         &self,
         scope: Scope,
         position: u64,
@@ -154,48 +154,84 @@ pub trait JournalStore: Send + Sync {
         prev_hash: EntryHash,
         dedup_key: DedupKey,
         body: Vec<u8>,
-    ) -> StoreResult<AppendOutcome>;
+    ) -> impl Future<Output = StoreResult<AppendOutcome>> + Send;
     /// States whether the journal is independent for restore purposes.
     fn qualification(&self) -> Qualification;
 }
 
 /// The single write path for state sequenced in a space. All state that affects sequencing goes
 /// through these methods; direct table writes are private to each backend.
-#[allow(async_fn_in_trait)]
 pub trait PrimaryStore: Send + Sync {
     /// The transaction returned by this backend.
     type Txn: SequencedTxn + Send;
 
+    /// Ensures a space's fence row exists.
+    fn ensure_space(&self, space: SpaceId) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Advances the generation/holder under the same lock as sequencing.
+    fn advance_generation(
+        &self,
+        space: SpaceId,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Cursor reads remain available during fail-closed restoration.
+    fn read_space_from(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+    ) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send;
+
     /// Locks/checks the space's fence and returns a transaction builder. The final check is
     /// repeated while committing, so a succession racing with a paused writer cannot be passed.
-    async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn>;
+    fn sequenced(
+        &self,
+        space: SpaceId,
+        lease: SequencerLease,
+    ) -> impl Future<Output = StoreResult<Self::Txn>> + Send;
 }
 
 /// Methods available on a backend's sequenced transaction.
-#[allow(async_fn_in_trait)]
-pub trait SequencedTxn: Sized {
+pub trait SequencedTxn: Sized + Send {
     /// Appends one ciphertext to the space log and returns its assigned sequence on commit.
-    async fn append_ciphertext(
+    fn append_ciphertext(
         &mut self,
         dedup_key: DedupKey,
         ciphertext: Vec<u8>,
-    ) -> StoreResult<SequencedItem>;
+    ) -> impl Future<Output = StoreResult<SequencedItem>> + Send;
     /// Adds a pointer into the space log for a recipient.
-    async fn queue_pointer(&mut self, pointer: QueuePointer) -> StoreResult<()>;
+    fn queue_pointer(
+        &mut self,
+        pointer: QueuePointer,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Stores a recipient cursor.
-    async fn set_cursor(&mut self, recipient: DeviceId, cursor: Seq) -> StoreResult<()>;
+    fn set_cursor(
+        &mut self,
+        recipient: DeviceId,
+        cursor: Seq,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Stores an opaque receipt record.
-    async fn put_receipt(&mut self, receipt: SeqReceipt) -> StoreResult<()>;
+    fn put_receipt(&mut self, receipt: SeqReceipt) -> impl Future<Output = StoreResult<()>> + Send;
     /// Stores an opaque claim/lease record.
-    async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()>;
+    fn put_claim(&mut self, claim: SeqClaim) -> impl Future<Output = StoreResult<()>> + Send;
     /// Stores an opaque ledger slice.
-    async fn put_ledger_slice(&mut self, slice: SeqLedgerSlice) -> StoreResult<()>;
+    fn put_ledger_slice(
+        &mut self,
+        slice: SeqLedgerSlice,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Stores an opaque register value.
-    async fn put_register(&mut self, register: SeqRegister) -> StoreResult<()>;
+    fn put_register(
+        &mut self,
+        register: SeqRegister,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Stores a deduplication result for an E1 state transition.
-    async fn put_dedup(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<()>;
+    fn put_dedup(
+        &mut self,
+        key: DedupKey,
+        value: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Commits all queued operations under the generation/holder fence.
-    async fn commit(self) -> StoreResult<Vec<SequencedItem>>;
+    fn commit(self) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send;
 }
 
 /// One ciphertext in the sequenced space log.
@@ -384,16 +420,17 @@ pub(crate) fn i64_u64(value: i64, field: &'static str) -> StoreResult<u64> {
 /// A primary backend which can apply a journal entry and expose its applied-through mark. The
 /// public `PrimaryStore` remains the narrow sequencing contract; this extension is what the
 /// shared restore/commit protocol uses.
-#[allow(async_fn_in_trait)]
 pub trait JournalApplier: PrimaryStore {
     /// Current journal position applied to this primary scope.
-    async fn applied_through(&self, scope: Scope) -> StoreResult<u64>;
+    fn applied_through(&self, scope: Scope) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Applies one journal entry and advances `applied_through` in the same transaction.
-    async fn apply_journal_entry(&self, entry: &JournalEntry) -> StoreResult<()>;
+    fn apply_journal_entry(
+        &self,
+        entry: &JournalEntry,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
 /// The journal-first commit protocol, shared by all primary and journal backends.
-#[allow(async_fn_in_trait)]
 pub async fn commit_journal_first<P, J>(
     primary: &P,
     journal: &J,
@@ -442,7 +479,6 @@ where
 
 /// Journal-first authority event helper. The event's protocol scope and stable dedup key are
 /// used, so retries return the earlier `AppendOutcome`.
-#[allow(async_fn_in_trait)]
 pub async fn commit_authority_event<P, J>(
     primary: &P,
     journal: &J,
@@ -465,7 +501,6 @@ where
 /// Journal-first evidence helper. Evidence records are deployment-scoped because the journal is
 /// the independent execution-evidence authority; callers can still partition primary application
 /// by the sealed record's own space/request fields.
-#[allow(async_fn_in_trait)]
 pub async fn commit_evidence_event<P, J>(
     primary: &P,
     journal: &J,

@@ -274,9 +274,28 @@ impl PostgresPrimaryStore {
     }
 }
 
-#[allow(async_fn_in_trait)]
 impl PrimaryStore for PostgresPrimaryStore {
     type Txn = PgSequencedTxn;
+
+    async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
+        PostgresPrimaryStore::ensure_space(self, space).await
+    }
+    async fn advance_generation(
+        &self,
+        space: SpaceId,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> StoreResult<()> {
+        PostgresPrimaryStore::advance_generation(self, space, generation, holder).await
+    }
+    async fn read_space_from(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+    ) -> StoreResult<Vec<SequencedItem>> {
+        PostgresPrimaryStore::read_space_from(self, space, from, max).await
+    }
 
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         let client = TransactionClient::begin(self.client().await?).await?;
@@ -340,7 +359,6 @@ enum PendingOp {
     },
 }
 
-#[allow(async_fn_in_trait)]
 impl SequencedTxn for PgSequencedTxn {
     async fn append_ciphertext(
         &mut self,
@@ -586,7 +604,6 @@ impl PostgresJournalStore {
     }
 }
 
-#[allow(async_fn_in_trait)]
 impl JournalStore for PostgresJournalStore {
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         self.head_tag(scope).await.map(|(head, _, _)| head)
@@ -701,7 +718,6 @@ impl JournalStore for PostgresJournalStore {
     }
 }
 
-#[allow(async_fn_in_trait)]
 impl JournalApplier for PostgresPrimaryStore {
     async fn applied_through(&self, scope: Scope) -> StoreResult<u64> {
         let client = self.client().await?;
