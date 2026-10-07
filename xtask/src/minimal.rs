@@ -29,6 +29,7 @@ pub const FORBIDDEN_FEATURES: &[(&str, &str)] = &[
 /// The `cargo tree` arguments whose output [`check_tree`] reads.
 pub const TREE_ARGS: &[&str] = &[
     "tree",
+    "--locked",
     "--package",
     "rtkd",
     "--no-default-features",

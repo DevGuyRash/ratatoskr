@@ -45,9 +45,10 @@ fn ci() -> Step {
     check_tiers()?;
     check_unsafe()?;
     check_deps()?;
-    cargo(&["deny", "check", "licenses", "bans", "sources"])?;
+    cargo(&["deny", "--locked", "check", "licenses", "bans", "sources"])?;
     cargo(&[
         "clippy",
+        "--locked",
         "--workspace",
         "--all-targets",
         "--",
@@ -57,7 +58,7 @@ fn ci() -> Step {
     check_minimal()?;
     let results = fresh_results_dir()?;
     cargo_with(
-        &["test", "--workspace"],
+        &["test", "--locked", "--workspace"],
         &[(results::RESULTS_ENV, results.as_os_str())],
     )?;
     let unproven = results::unproven(&results)?;
@@ -101,7 +102,13 @@ fn check_deps() -> Step {
 }
 
 fn check_minimal() -> Step {
-    cargo(&["build", "--package", "rtkd", "--no-default-features"])?;
+    cargo(&[
+        "build",
+        "--locked",
+        "--package",
+        "rtkd",
+        "--no-default-features",
+    ])?;
     let output = workspace::cargo()
         .args(minimal::TREE_ARGS)
         .output()
