@@ -337,6 +337,45 @@ fn more_than_256_qr_parts_are_refused() {
 }
 
 #[test]
+fn a_qr_part_never_exceeds_the_limit_its_own_decoder_enforces() {
+    // The largest data a part can carry is what leaves room for the envelope.
+    let fits = |len: usize| QrPart::new([5; 16], 255, 256, vec![9; len]);
+    let largest = (0..=MAX_QR_PART_LEN)
+        .rev()
+        .find(|len| fits(*len).is_ok())
+        .expect("some part fits");
+    assert!(largest < MAX_QR_PART_LEN, "the envelope takes room");
+    let part = fits(largest).unwrap();
+    let encoded = part.encode().unwrap();
+    assert!(encoded.len() <= MAX_QR_PART_LEN);
+    assert_eq!(QrPart::decode(&encoded).unwrap(), part);
+
+    // One byte more is refused where the part is built, with the decoder's own error.
+    let error = fits(largest + 1).unwrap_err();
+    assert!(matches!(
+        error,
+        ProtoError::FrameTooLarge {
+            limit: MAX_QR_PART_LEN,
+            ..
+        }
+    ));
+    assert_eq!(error.outcome(), Outcome::Malformed);
+
+    // Cutting a file at the limit leaves no room for the envelope, so it is refused instead of
+    // producing parts a scanner would reject; a cut that leaves room round-trips.
+    let file = vec![3u8; 3 * MAX_QR_PART_LEN];
+    assert!(qr_parts([6; 16], &file, MAX_QR_PART_LEN).is_err());
+    let parts = qr_parts([6; 16], &file, largest).unwrap();
+    let mut reassembly = QrReassembly::start(&parts[0], T0);
+    let mut result = None;
+    for part in &parts {
+        let scanned = QrPart::decode(&part.encode().unwrap()).unwrap();
+        result = reassembly.add(&scanned, T0).unwrap();
+    }
+    assert_eq!(result.expect("complete"), file);
+}
+
+#[test]
 fn an_incomplete_qr_sequence_times_out_after_ten_minutes() {
     let parts = qr_parts([2; 16], &[7u8; 100], 10).unwrap();
     let mut reassembly = QrReassembly::start(&parts[0], T0);

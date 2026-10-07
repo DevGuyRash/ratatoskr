@@ -464,8 +464,9 @@ pub struct QrPart {
 }
 
 impl QrPart {
-    /// Part `index` of `total` of sequence `sequence`. Refused when `total` is outside 1..=256 or
-    /// `index` is not below it.
+    /// Part `index` of `total` of sequence `sequence`. Refused when `total` is outside 1..=256, when
+    /// `index` is not below it, or when the part's encoding, envelope included, would exceed
+    /// [`MAX_QR_PART_LEN`]: a part that exists is a part [`Self::decode`] accepts.
     pub fn new(
         sequence: [u8; 16],
         index: u16,
@@ -478,12 +479,20 @@ impl QrPart {
         if index >= total {
             return Err(ProtoError::Invalid("QR part index"));
         }
-        Ok(QrPart {
+        let part = QrPart {
             sequence,
             index,
             total,
             data,
-        })
+        };
+        let len = rtk_codec::to_vec(&part)?.len();
+        if len > MAX_QR_PART_LEN {
+            return Err(ProtoError::FrameTooLarge {
+                len,
+                limit: MAX_QR_PART_LEN,
+            });
+        }
+        Ok(part)
     }
 
     /// The sequence this part belongs to.
@@ -547,7 +556,8 @@ impl TryFrom<RawQrPart> for QrPart {
 }
 
 /// Cut a bundle file into QR parts of at most `part_data_len` bytes each. Refused when that
-/// takes more than 256 parts.
+/// takes more than 256 parts, and when a part's encoding, envelope included, would exceed
+/// [`MAX_QR_PART_LEN`], so no part is produced that a scanner's [`QrPart::decode`] refuses.
 pub fn qr_parts(
     sequence: [u8; 16],
     bundle: &[u8],
