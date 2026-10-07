@@ -67,6 +67,48 @@ fn host_identity() -> OperatorIdentity {
 }
 
 #[test]
+fn unsupported_gateway_suites_are_rejected_without_panicking() {
+    let gateway = gateway(1, NOW);
+    let mut record = statement(&gateway, NOW);
+    // Valid X25519 key with HKDF-SHA384/AES-256-GCM, unsupported by ohttp.
+    let encoded = &mut record.configurations[0].1;
+    encoded.truncate(35);
+    encoded.extend_from_slice(&[0, 4, 0, 2, 0, 2]);
+    let error = GatewayKeyState::new(origin())
+        .observe(record, NOW, DurationMs::from_hours(1))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::InvalidOhttp);
+}
+
+#[test]
+fn empty_gateway_reads_do_not_suspend_later_fresh_configuration() {
+    let gateway = gateway(1, NOW);
+    for stale in [false, true] {
+        let mut state = GatewayKeyState::new(origin());
+        let mut record = statement(&gateway, NOW);
+        record.configurations.clear();
+        if stale {
+            record.witnessed_head_at = NOW.checked_sub(DurationMs::from_hours(2)).unwrap();
+        }
+        assert_eq!(
+            state
+                .observe(record, NOW, DurationMs::from_hours(1))
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::GatewayConfigStale
+        );
+        let mut state = GatewayKeyState::restore(origin(), &state.checkpoint().unwrap()).unwrap();
+        assert!(
+            state
+                .observe(statement(&gateway, NOW), NOW, DurationMs::from_hours(1))
+                .is_ok()
+        );
+    }
+}
+
+#[test]
 fn a4_keys_advance_publication_freshness_conflict_revocation_and_midnight() {
     let gateway = gateway(1, NOW);
     let mut state = GatewayKeyState::new(origin());

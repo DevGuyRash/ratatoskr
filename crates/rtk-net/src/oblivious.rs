@@ -278,7 +278,7 @@ impl GatewayKeyState {
         if statement.broker != self.broker || statement.day != today {
             return Err(Error::new(ErrorKind::GatewayConfigStale));
         }
-        if statement.revoked || statement.configurations.len() != 1 {
+        if statement.revoked || statement.configurations.len() > 1 {
             self.suspended = true;
         }
         if self.suspended {
@@ -297,7 +297,7 @@ impl GatewayKeyState {
             .configurations
             .into_iter()
             .next()
-            .ok_or_else(|| Error::new(ErrorKind::GatewaySuspended))?;
+            .ok_or_else(|| Error::new(ErrorKind::GatewayConfigStale))?;
         if gateway.protocol() != Protocol::Https || encoded.len() > MAX_CONFIG {
             return Err(Error::new(ErrorKind::InvalidOhttp));
         }
@@ -309,6 +309,14 @@ impl GatewayKeyState {
             self.suspended = true;
             self.usable.store(false, Ordering::Release);
             return Err(Error::new(ErrorKind::GatewaySuspended));
+        }
+        let decoded =
+            KeyConfig::decode(&encoded).map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
+        let canonical = decoded
+            .encode()
+            .map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
+        if canonical != encoded {
+            return Err(Error::new(ErrorKind::InvalidOhttp));
         }
         ClientRequest::from_encoded_config(&encoded)
             .map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
