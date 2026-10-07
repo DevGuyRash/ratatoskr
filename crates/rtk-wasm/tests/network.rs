@@ -1,0 +1,486 @@
+mod common;
+use common::*;
+use rtk_net::tls::{ClientTls, TlsIdentity, TrustRoots};
+use rtk_net::{Destination, Dns, InternalDestination, Network, NetworkPolicy, Origin};
+use rtk_proto::{ArgsCommitment, AttemptRecord, ExtKey, OutcomeStatus};
+use rtk_types::{
+    AttemptId, DeviceId, DurationMs, EffectClass, EffectId, Generation, HasOutcome, MeterAxis,
+    Outcome, RegistrationId, Timestamp,
+};
+use rtk_wasm::*;
+use std::{
+    collections::VecDeque,
+    future::Future,
+    net::IpAddr,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct Journal {
+    next: AtomicU64,
+    started: Mutex<Vec<AttemptRecord>>,
+    finished: Mutex<Vec<OutcomeStatus>>,
+    deny: bool,
+}
+impl HostGateway for Journal {
+    fn begin<'a>(
+        &'a self,
+        context: &'a EffectContext,
+        _: EffectRequest<'a>,
+    ) -> HostFuture<'a, JournaledAttempt> {
+        Box::pin(async move {
+            if self.deny {
+                return Err(Error::Refused(Outcome::JournalUnavailable));
+            }
+            assert_eq!(context.class, EffectClass::E3);
+            let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut id = [0; 16];
+            id[..8].copy_from_slice(&n.to_le_bytes());
+            let record = AttemptRecord {
+                attempt_id: AttemptId::from_bytes(id),
+                effect_id: EffectId::from_bytes([0; 32]),
+                request_id: context.scope.request,
+                claim_generation: Generation(1),
+                effect_class: context.class,
+                executor: DeviceId::from_bytes([5; 16]),
+                time: Timestamp::UNIX_EPOCH,
+                disclosure_ref: None,
+                args_commitment: ArgsCommitment([0; 32]),
+            };
+            self.started.lock().unwrap().push(record.clone());
+            Ok(JournaledAttempt {
+                record,
+                ext_key: ExtKey([0; 32]),
+            })
+        })
+    }
+    fn finish<'a>(&'a self, _: &'a JournaledAttempt, status: OutcomeStatus) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            self.finished.lock().unwrap().push(status);
+            Ok(())
+        })
+    }
+    fn use_secret<'a>(
+        &'a self,
+        _: &'a EffectContext,
+        _: &'a SecretRequest,
+        _: &'a JournaledAttempt,
+    ) -> HostFuture<'a, Zeroizing<Vec<u8>>> {
+        Box::pin(async { Err(Error::Refused(Outcome::CapabilityAbsent)) })
+    }
+}
+struct Answers {
+    values: Mutex<VecDeque<Vec<IpAddr>>>,
+    calls: AtomicUsize,
+}
+impl Dns for Answers {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>>
+    {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut a = self.values.lock().unwrap();
+        let result = if a.len() > 1 {
+            a.pop_front()
+        } else {
+            a.front().cloned()
+        };
+        Box::pin(async { Ok(result.unwrap()) })
+    }
+}
+struct Tls {
+    root: rustls::pki_types::CertificateDer<'static>,
+    identity: TlsIdentity,
+    clock: Arc<rtk_env::ManualClock>,
+}
+impl Tls {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::new(vec!["test root".into()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["sink.test".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2027, 1, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &ca).unwrap();
+        Self {
+            root: ca.der().clone(),
+            identity: TlsIdentity::from_pkcs8(
+                vec![cert.der().clone()],
+                Zeroizing::new(key.serialize_der()),
+            )
+            .unwrap(),
+            clock: Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+                1_791_000_000_000,
+            ))),
+        }
+    }
+    fn network(&self, origin: &str, dns: Arc<dyn Dns>, allow_internal: bool) -> Network {
+        let d = Destination::parse(origin).unwrap();
+        let mut policy = NetworkPolicy::default();
+        policy.allowed_ports.insert((d.protocol(), d.port()));
+        if allow_internal {
+            policy.internal_destinations.push(InternalDestination {
+                origin: Origin::parse(origin).unwrap(),
+                addresses: ["127.0.0.1".parse().unwrap()].into(),
+            });
+        }
+        Network::new(
+            policy,
+            dns,
+            ClientTls::new(
+                TrustRoots::Private(vec![self.root.clone()]),
+                None,
+                None,
+                self.clock.clone(),
+            )
+            .unwrap(),
+        )
+    }
+}
+fn dns(values: Vec<Vec<IpAddr>>) -> Arc<Answers> {
+    Arc::new(Answers {
+        values: Mutex::new(values.into()),
+        calls: AtomicUsize::new(0),
+    })
+}
+fn request_wat(request: &NetworkRequest) -> String {
+    let bytes = rtk_codec::to_vec(request).unwrap();
+    let escaped = bytes
+        .iter()
+        .map(|b| format!("\\{b:02x}"))
+        .collect::<String>();
+    format!(
+        r#"(module
+      (import "rtk" "http" (func $http (param i64 i64 i64) (result i64)))
+      (import "rtk" "buffer_read" (func $read (param i64 i64 i64) (result i64)))
+      (import "rtk" "emit" (func $emit (param i64 i64 i64) (result i64)))
+      (memory (export "memory") 1) (data (i32.const 0) "{escaped}")
+      (func (export "run") (result i32) (local $len i64)
+        i64.const 0 i64.const {} i64.const 0 call $http
+        i64.const 8192 i64.const {} call $read local.set $len
+        i64.const 8192 local.get $len i64.const 0 call $emit drop local.get $len i32.wrap_i64))"#,
+        bytes.len(),
+        request.response_limit
+    )
+}
+fn instance(
+    host: &dyn ExtensionHost,
+    origin: &str,
+    request: &NetworkRequest,
+    services: HostServices,
+    budgets: Budgets,
+) -> ExtensionInstance {
+    let caps = [
+        Capability::Network {
+            origin: origin.into(),
+        },
+        Capability::Output,
+    ];
+    let mut m = manifest(caps.clone());
+    m.side = Side::Broker;
+    let inst = ExtensionInstance::install(
+        RegistrationId::from_bytes([4; 16]),
+        compiled(host, m, &request_wat(request)),
+        Placement::Broker,
+        budgets,
+        services,
+    )
+    .unwrap();
+    inst.acknowledge_declaration(inst.declaration().unwrap())
+        .unwrap();
+    authorize(&inst, caps);
+    inst
+}
+async fn read_request(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    let mut bytes = vec![];
+    while !bytes.ends_with(b"\r\n\r\n") {
+        bytes.push(stream.read_u8().await.unwrap());
+        assert!(bytes.len() < 32768);
+    }
+    let headers = String::from_utf8(bytes).unwrap();
+    let len = headers
+        .lines()
+        .find_map(|l| {
+            l.to_lowercase()
+                .strip_prefix("content-length:")
+                .map(|s| s.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    stream.read_exact(&mut vec![0; len]).await.unwrap();
+}
+async fn call(inst: &ExtensionInstance) -> Result<InvocationResult> {
+    let inst = inst.clone();
+    tokio::task::spawn_blocking(move || inst.invoke(scope(), InvocationInput::Empty))
+        .await
+        .unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pinned_tls_request_is_journaled_and_dns_changes_are_revalidated() {
+    for host in runtimes() {
+        let tls = Tls::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!(
+            "https://sink.test:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let dns = dns(vec![
+            vec!["127.0.0.1".parse().unwrap()],
+            vec!["169.254.169.254".parse().unwrap()],
+        ]);
+        let journal = Arc::new(Journal::default());
+        let services = HostServices {
+            network: Some(tls.network(&origin, dns.clone(), true)),
+            gateway: Some(journal.clone()),
+            async_runtime: Some(tokio::runtime::Handle::current()),
+            ..HostServices::default()
+        };
+        let config = rtk_net::tls::server_config(&tls.identity, None, tls.clock.clone()).unwrap();
+        let observe = journal.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = tokio_rustls::TlsAcceptor::from(config)
+                .accept(tcp)
+                .await
+                .unwrap();
+            read_request(&mut stream).await;
+            assert_eq!(observe.started.lock().unwrap().len(), 1);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let req = NetworkRequest {
+            destination: format!("{origin}/api"),
+            body: b"data".to_vec(),
+            response_limit: 128,
+        };
+        let inst = instance(&*host, &origin, &req, services, Budgets::default());
+        let out = call(&inst).await.unwrap();
+        assert_eq!(&*out.output[0].bytes, b"ok");
+        server.await.unwrap();
+        assert_eq!(journal.finished.lock().unwrap()[0], OutcomeStatus::Done);
+        assert!(call(&inst).await.is_err());
+        assert_eq!(dns.calls.load(Ordering::SeqCst), 2);
+        let replacement = compiled(
+            &*host,
+            {
+                let mut m = manifest([]);
+                m.side = Side::Broker;
+                m
+            },
+            &module(&[], "i32.const 0"),
+        );
+        let report = inst
+            .hot_swap(replacement, vec![], None, DurationMs::ZERO)
+            .unwrap();
+        assert_eq!(report.effects.len(), 2);
+        assert_eq!(report.effects[0].attempt.effect_class, EffectClass::E3);
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn origin_private_address_and_external_budgets_fail_closed() {
+    let tls = Tls::new();
+    let origin = "https://sink.test";
+    let answers = dns(vec![vec!["127.0.0.1".parse().unwrap()]]);
+    let journal = Arc::new(Journal::default());
+    let services = HostServices {
+        network: Some(tls.network(origin, answers.clone(), false)),
+        gateway: Some(journal.clone()),
+        async_runtime: Some(tokio::runtime::Handle::current()),
+        ..HostServices::default()
+    };
+    let host = WasmiHost::new();
+    for destination in [
+        "https://other.test/api",
+        "https://2130706433/api",
+        "https://sink.test/api",
+    ] {
+        let req = NetworkRequest {
+            destination: destination.into(),
+            body: vec![],
+            response_limit: 128,
+        };
+        let inst = instance(&host, origin, &req, services.clone(), Budgets::default());
+        assert!(call(&inst).await.is_err());
+    }
+    assert_eq!(answers.calls.load(Ordering::SeqCst), 1);
+    for bytes in [false, true] {
+        let mut b = Budgets::default();
+        if bytes {
+            b.instance.external_bytes = 10;
+        } else {
+            b.instance.external_requests = 0;
+        }
+        let req = NetworkRequest {
+            destination: format!("{origin}/api"),
+            body: vec![],
+            response_limit: 128,
+        };
+        let inst = instance(&host, origin, &req, services.clone(), b);
+        assert_eq!(
+            call(&inst).await.err().unwrap().outcome(),
+            Outcome::ExtensionBudgetExceeded {
+                axis: MeterAxis::ExternalRequests
+            }
+        );
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirects_and_oversized_responses_are_not_consumed() {
+    for response in [
+        b"HTTP/1.1 302 Found\r\nlocation: https://elsewhere.test/\r\ncontent-length: 0\r\n\r\n"
+            .to_vec(),
+        b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n012345678901234567890123456789".to_vec(),
+    ] {
+        let tls = Tls::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!(
+            "https://sink.test:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let answers = dns(vec![vec!["127.0.0.1".parse().unwrap()]]);
+        let journal = Arc::new(Journal::default());
+        let services = HostServices {
+            network: Some(tls.network(&origin, answers.clone(), true)),
+            gateway: Some(journal),
+            async_runtime: Some(tokio::runtime::Handle::current()),
+            ..HostServices::default()
+        };
+        let config = rtk_net::tls::server_config(&tls.identity, None, tls.clock).unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut s = tokio_rustls::TlsAcceptor::from(config)
+                .accept(tcp)
+                .await
+                .unwrap();
+            read_request(&mut s).await;
+            s.write_all(&response).await.unwrap();
+        });
+        let req = NetworkRequest {
+            destination: format!("{origin}/api"),
+            body: vec![],
+            response_limit: 16,
+        };
+        let inst = instance(
+            &WasmiHost::new(),
+            &origin,
+            &req,
+            services,
+            Budgets::default(),
+        );
+        assert!(call(&inst).await.is_err());
+        server.await.unwrap();
+        assert_eq!(answers.calls.load(Ordering::SeqCst), 1);
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swap_preserves_ambiguous_external_effect_and_cancels_socket() {
+    let tls = Tls::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!(
+        "https://sink.test:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let journal = Arc::new(Journal::default());
+    let services = HostServices {
+        network: Some(tls.network(&origin, dns(vec![vec!["127.0.0.1".parse().unwrap()]]), true)),
+        gateway: Some(journal.clone()),
+        async_runtime: Some(tokio::runtime::Handle::current()),
+        ..HostServices::default()
+    };
+    let config = rtk_net::tls::server_config(&tls.identity, None, tls.clock).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut s = tokio_rustls::TlsAcceptor::from(config)
+            .accept(tcp)
+            .await
+            .unwrap();
+        read_request(&mut s).await;
+        tx.send(()).unwrap();
+        let mut b = [0];
+        let result = s.read(&mut b).await;
+        assert!(matches!(result, Ok(0) | Err(_)));
+    });
+    let req = NetworkRequest {
+        destination: format!("{origin}/api"),
+        body: vec![],
+        response_limit: 128,
+    };
+    let host = WasmiHost::new();
+    let inst = instance(&host, &origin, &req, services, Budgets::default());
+    let caller = inst.clone();
+    let task = tokio::task::spawn_blocking(move || caller.invoke(scope(), InvocationInput::Empty));
+    rx.await.unwrap();
+    let mut m = manifest([]);
+    m.side = Side::Broker;
+    let new = compiled(&host, m, &module(&[], "i32.const 1"));
+    let swapper = inst.clone();
+    let report =
+        tokio::task::spawn_blocking(move || swapper.hot_swap(new, vec![], None, DurationMs::ZERO))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(report.effects.len(), 1);
+    assert_eq!(report.effects[0].status, OutcomeStatus::Unknown);
+    assert_eq!(
+        report.effects[0].outcome,
+        Some(Outcome::OutcomeUnknown { reason: None })
+    );
+    assert_eq!(journal.started.lock().unwrap().len(), 1);
+    assert!(task.await.unwrap().is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_destination_windows_persist_across_calls_and_reset_at_boundary() {
+    let tls = Tls::new();
+    let origin = "https://sink.test";
+    let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::UNIX_EPOCH));
+    let journal = Arc::new(Journal {
+        deny: true,
+        ..Journal::default()
+    });
+    let services = HostServices {
+        clock: clock.clone(),
+        network: Some(tls.network(origin, dns(vec![vec!["127.0.0.1".parse().unwrap()]]), false)),
+        gateway: Some(journal),
+        async_runtime: Some(tokio::runtime::Handle::current()),
+    };
+    let mut budgets = Budgets::default();
+    budgets.instance.external_requests = 1;
+    budgets.instance.external_window = DurationMs::from_millis(10);
+    let req = NetworkRequest {
+        destination: format!("{origin}/api"),
+        body: vec![],
+        response_limit: 16,
+    };
+    let inst = instance(&WasmiHost::new(), origin, &req, services, budgets);
+    assert_eq!(
+        call(&inst).await.err().unwrap().outcome(),
+        Outcome::JournalUnavailable
+    );
+    assert_eq!(
+        call(&inst).await.err().unwrap().outcome(),
+        Outcome::ExtensionBudgetExceeded {
+            axis: MeterAxis::ExternalRequests
+        }
+    );
+    clock.advance(DurationMs::from_millis(10));
+    assert_eq!(
+        call(&inst).await.err().unwrap().outcome(),
+        Outcome::JournalUnavailable
+    );
+}
