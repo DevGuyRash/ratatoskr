@@ -83,7 +83,8 @@ pub enum IdentityError {
 impl HasOutcome for IdentityError {
     fn outcome(&self) -> Outcome {
         match self {
-            IdentityError::Invalid(_) | IdentityError::SignatureInvalid => Outcome::Malformed,
+            IdentityError::Invalid(_) => Outcome::Malformed,
+            IdentityError::SignatureInvalid => Outcome::SignatureInvalid,
             IdentityError::AdmissionRejected { .. }
             | IdentityError::TicketNotUsable
             | IdentityError::NotAdmitted
