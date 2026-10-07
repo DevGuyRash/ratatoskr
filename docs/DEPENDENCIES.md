@@ -508,3 +508,19 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).
+
+### `precis-profiles`
+
+- **Version · license:** 0.2.0 · `MIT/Apache-2.0`
+- **Why:** PRECIS UsernameCaseMapped enforcement for F4 handles (§13.9, §25 F4), including width mapping, case mapping, normalization and prohibited-code-point checks before a handle enters an org namespace.
+- **Alternatives considered:** hand-maintained Unicode tables (rejected: protocol correctness depends on the IANA PRECIS profile); `idna` (DNS labels are a different profile and permit a different character set).
+- **Attack surface:** parses caller-supplied Unicode handle strings; the crate is pure Rust and first-party code bounds the surrounding handle and namespace state. It uses generated Unicode tables and has no network or secret handling.
+- **Features:** `default-features = false`; the profile and its `precis-core` re-export only.
+
+### `unicode-security`
+
+- **Version · license:** 0.1.2 · `MIT/Apache-2.0`
+- **Why:** UTS #39 confusable skeleton computation over the normalized PRECIS local part. `rtk-identity` indexes this skeleton across issued, reserved and retired names and returns the single `handle-unavailable` outcome on collision.
+- **Alternatives considered:** a local confusables table (rejected: it would drift from UTS #39); Unicode normalization alone (does not detect cross-script confusables).
+- **Attack surface:** consumes untrusted Unicode but is a `no_std`, `unsafe_code`-free table lookup with no I/O; namespace code limits the input through PRECIS and stores only the normalized form/skeleton.
+- **Features:** `default-features = false`; skeleton and security-profile modules only.
