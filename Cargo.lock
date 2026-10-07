@@ -2508,6 +2508,15 @@ version = "0.1.0"
 [[package]]
 name = "rtk-delivery"
 version = "0.1.0"
+dependencies = [
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-proto",
+ "rtk-types",
+ "serde",
+ "serde_bytes",
+ "thiserror",
+]
 
 [[package]]
 name = "rtk-e2e"
