@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use rtk_codec::{Error, Limits, from_slice, from_slice_with_limits, to_vec};
+use rtk_codec::{
+    Error, Limits, from_slice, from_slice_with_limits, read_bytes, read_uvarint, to_vec,
+    write_bytes, write_uvarint,
+};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -93,6 +96,31 @@ fn unsorted_and_duplicate_keys_are_refused() {
         from_slice::<BTreeMap<u8, bool>>(&map_duplicate),
         Err(Error::DuplicateKey)
     );
+}
+
+#[test]
+fn hand_framed_fields_read_back_with_the_decoders_checks() {
+    let mut framed = Vec::new();
+    write_uvarint(&mut framed, 300);
+    write_bytes(&mut framed, b"key");
+    let mut input = &framed[..];
+    assert_eq!(read_uvarint(&mut input), Ok(300));
+    assert_eq!(read_bytes(&mut input), Ok(&b"key"[..]));
+    assert!(input.is_empty());
+
+    assert_eq!(
+        read_uvarint(&mut &[0x80, 0x00][..]),
+        Err(Error::NonMinimalVarint)
+    );
+    assert_eq!(
+        read_uvarint(&mut &[0xff; 11][..]),
+        Err(Error::VarintOverflow)
+    );
+    assert_eq!(
+        read_bytes(&mut &[0x05, b'a'][..]),
+        Err(Error::UnexpectedEnd)
+    );
+    assert_eq!(read_uvarint(&mut &[][..]), Err(Error::UnexpectedEnd));
 }
 
 #[test]

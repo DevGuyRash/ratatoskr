@@ -5,6 +5,24 @@ use serde::de::{self, DeserializeSeed, Visitor};
 
 use crate::{Error, Limits};
 
+/// Read one unsigned varint, as [`write_uvarint`](crate::write_uvarint) writes it, from the front
+/// of `input`, and advance `input` past it. Non-minimal and overflowing varints are refused.
+pub fn read_uvarint(input: &mut &[u8]) -> Result<u64, Error> {
+    let mut decoder = Decoder::new(input, Limits::DEFAULT);
+    let value = decoder.unsigned(64)?;
+    *input = &input[decoder.pos..];
+    Ok(value)
+}
+
+/// Read one byte string, as [`write_bytes`](crate::write_bytes) writes it, from the front of
+/// `input`, and advance `input` past it.
+pub fn read_bytes<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let mut decoder = Decoder::new(input, Limits::DEFAULT);
+    let bytes = decoder.byte_string()?;
+    *input = &input[decoder.pos..];
+    Ok(bytes)
+}
+
 pub(crate) struct Decoder<'de> {
     input: &'de [u8],
     pos: usize,

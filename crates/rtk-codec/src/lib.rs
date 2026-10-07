@@ -12,7 +12,7 @@
 //!   caller's [`Limits`] (maximum input size, nesting depth, and sequence/map element count).
 //! - [`write_uvarint`] and [`write_bytes`] append the encoding of one integer or byte string, for
 //!   callers that frame a few fields by hand (key derivations, MAC inputs) without a fallible
-//!   serializer.
+//!   serializer; [`read_uvarint`] and [`read_bytes`] read them back with the decoder's checks.
 //! - [`Error`] is the single error type for both directions.
 //!
 //! # The encoding
@@ -62,6 +62,7 @@ mod ser;
 
 use serde::{Deserialize, Serialize};
 
+pub use de::{read_bytes, read_uvarint};
 pub use error::Error;
 pub use ser::{write_bytes, write_uvarint};
 
