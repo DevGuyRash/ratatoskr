@@ -117,6 +117,11 @@ skip = [
     { crate = "sha1@0.10.7", reason = "pgp 0.21 and sha1-checked use sha1 0.10; tungstenite 0.30 (rtk-net's WebSocket framing) uses sha1 0.11" },
     { crate = "synstructure@0.13.2", reason = "build-time proc macros only: asn1-rs-derive (x509-parser's) uses synstructure 0.13; yoke-derive and zerofrom-derive use synstructure 0.14" },
     { crate = "untrusted@0.7.1", reason = "aws-lc-rs 1 uses untrusted 0.7; rustls-webpki 0.103 uses untrusted 0.9" },
+    # rtk-store and rtk-store-pg: the PostgreSQL client against rusqlite, and macOS-only system bindings
+    # (the resolver's system configuration against the platform verifier under `reqwest`, which
+    # rtk-store's `object-journal` feature uses). The older version of each is skipped.
+    { crate = "core-foundation@0.9.4", reason = "macOS only: system-configuration 0.7 (hickory-resolver's `system-config` in rtk-net) uses core-foundation 0.9; security-framework 3 under reqwest 0.13's platform verifier (rtk-store's `object-journal`) uses 0.10" },
+    { crate = "fallible-iterator@0.2.0", reason = "tokio-postgres's postgres-protocol 0.6 and postgres-types use fallible-iterator 0.2; rusqlite 0.40 uses 0.3" },
 ]
 # GPL-family, AGPL, SSPL, BSL and use-restricting licenses never enter the tree
 # (they are not in the allow list, so cargo-deny rejects them).
