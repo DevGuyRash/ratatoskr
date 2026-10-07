@@ -270,7 +270,7 @@ impl Cosignature {
     /// Verify the signature against the exact checkpoint body.
     pub fn verify(&self, checkpoint_text: &[u8], key: &TransparencyPublicKey) -> bool {
         key.name() == self.witness_name
-            && key.verify_note_text(
+            && key.verify_message(
                 &cosignature_message(self.timestamp, checkpoint_text),
                 &self.signature,
             )
@@ -291,63 +291,154 @@ fn cosignature_message(timestamp: u64, checkpoint_text: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-/// Request body for the witness `add-checkpoint` endpoint.
+/// C2SP tlog-witness v1.0.0 request, bounded before parsing or copying the note.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddCheckpointRequest {
-    /// Origin whose trusted log key is configured.
-    pub origin: String,
-    /// Client's previous tree size.
     pub old_size: u64,
-    /// RFC 6962 consistency proof from `old_size` to the note's head.
     #[serde(with = "serde_bytes")]
     pub consistency_proof: Vec<u8>,
-    /// C2SP signed checkpoint note.
     #[serde(with = "serde_bytes")]
     pub checkpoint: Vec<u8>,
 }
+impl AddCheckpointRequest {
+    pub fn parse(bytes: &[u8]) -> Result<Self, KtError> {
+        if bytes.len() > 16_384 + 63 * 45 + 26 {
+            return Err(KtError::Malformed("checkpoint request size"));
+        }
+        let split = bytes
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .ok_or(KtError::Malformed("checkpoint request header"))?;
+        let header = std::str::from_utf8(&bytes[..split])
+            .map_err(|_| KtError::Malformed("checkpoint request UTF-8"))?;
+        let mut lines = header.split('\n');
+        let size = lines
+            .next()
+            .and_then(|line| line.strip_prefix("old "))
+            .ok_or(KtError::Malformed("checkpoint old size"))?;
+        if size.is_empty()
+            || !size.bytes().all(|byte| byte.is_ascii_digit())
+            || (size.len() > 1 && size.starts_with('0'))
+        {
+            return Err(KtError::Malformed("checkpoint old size"));
+        }
+        let old_size = size
+            .parse::<u64>()
+            .map_err(|_| KtError::Malformed("checkpoint old size"))?;
+        let mut consistency_proof = Vec::new();
+        for (index, line) in lines.enumerate() {
+            if index >= 63 || line.len() != 44 {
+                return Err(KtError::Malformed("consistency proof size"));
+            }
+            let hash = data_encoding::BASE64
+                .decode(line.as_bytes())
+                .map_err(|_| KtError::Malformed("consistency proof"))?;
+            if hash.len() != 32 || data_encoding::BASE64.encode(&hash) != line {
+                return Err(KtError::Malformed("consistency proof"));
+            }
+            consistency_proof.extend(hash);
+        }
+        let checkpoint = &bytes[split + 2..];
+        if checkpoint.len() > 16_384 {
+            return Err(KtError::Malformed("checkpoint note size"));
+        }
+        CheckpointNote::from_note(checkpoint.to_vec())?;
+        Ok(Self {
+            old_size,
+            consistency_proof,
+            checkpoint: checkpoint.to_vec(),
+        })
+    }
+    pub fn to_bytes(&self) -> Result<Vec<u8>, KtError> {
+        self.check_size()?;
+        CheckpointNote::from_note(self.checkpoint.clone())?;
+        let mut bytes = format!("old {}\n", self.old_size).into_bytes();
+        for hash in self.consistency_proof.chunks_exact(32) {
+            bytes.extend(data_encoding::BASE64.encode(hash).as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes.push(b'\n');
+        bytes.extend(&self.checkpoint);
+        Ok(bytes)
+    }
+    fn check_size(&self) -> Result<(), KtError> {
+        if self.checkpoint.len() > 16_384
+            || self.consistency_proof.len() > 63 * 32
+            || !self.consistency_proof.len().is_multiple_of(32)
+        {
+            return Err(KtError::Malformed("checkpoint request size"));
+        }
+        Ok(())
+    }
+}
 
-/// Wire-compatible status class for a future HTTP binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WitnessHttpStatus {
-    /// Accepted and signed.
     Ok = 200,
-    /// Malformed request.
     BadRequest = 400,
-    /// No valid log signature.
     Forbidden = 403,
-    /// Unknown origin.
     NotFound = 404,
-    /// Stored head does not equal the request's old size/root.
     Conflict = 409,
-    /// A proof or root is invalid.
     UnprocessableEntity = 422,
-    /// Storage failed.
     ServiceUnavailable = 503,
 }
 
-/// Response from the witness endpoint core.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddCheckpointResponse {
-    /// HTTP status to use when binding this value to a server.
     pub status: WitnessHttpStatus,
-    /// Cosignature on success.
     pub cosignature: Option<NoteSignature>,
-    /// Stored size for a 409 conflict.
     pub stored_size: Option<u64>,
 }
+impl AddCheckpointResponse {
+    fn refusal(status: WitnessHttpStatus) -> Self {
+        Self {
+            status,
+            cosignature: None,
+            stored_size: None,
+        }
+    }
+    fn conflict(size: u64) -> Self {
+        Self {
+            status: WitnessHttpStatus::Conflict,
+            cosignature: None,
+            stored_size: Some(size),
+        }
+    }
+    /// Content type and body for the C2SP HTTP binding owned by rtkd-core.
+    pub fn wire_body(&self) -> Result<(&'static str, Vec<u8>), KtError> {
+        match self.status {
+            WitnessHttpStatus::Conflict => Ok((
+                "text/x.tlog.size",
+                format!("{}\n", self.stored_size.ok_or(KtError::Storage)?).into_bytes(),
+            )),
+            WitnessHttpStatus::Ok => {
+                let signature = self.cosignature.as_ref().ok_or(KtError::Storage)?;
+                let mut payload = signature.key_id.to_be_bytes().to_vec();
+                payload.extend(&signature.payload);
+                Ok((
+                    "text/plain; charset=utf-8",
+                    format!(
+                        "— {} {}\n",
+                        signature.name,
+                        data_encoding::BASE64.encode(&payload)
+                    )
+                    .into_bytes(),
+                ))
+            }
+            _ => Ok(("text/plain; charset=utf-8", Vec::new())),
+        }
+    }
+}
 
-/// A witness with durable last-head state.
+/// Witness decisions always read durable state; handles do not cache the high-water mark.
 pub struct Witness<S: WitnessStore> {
     record: WitnessRecord,
     signer: TransparencySigningKey,
     log_key: TransparencyPublicKey,
     origin: String,
     storage: S,
-    last_head: Option<StoredHead>,
 }
-
 impl<S: WitnessStore> Witness<S> {
-    /// Load a witness and its rollback-protected high-water mark.
     pub fn new(
         record: WitnessRecord,
         signer: TransparencySigningKey,
@@ -355,137 +446,118 @@ impl<S: WitnessStore> Witness<S> {
         origin: impl Into<String>,
         storage: S,
     ) -> Result<Self, KtError> {
-        let origin = origin.into();
-        if signer.public_key().name() != record.name
-            || signer.public_key().key_id() != record.public_key.key_id()
-        {
+        if signer.public_key() != record.public_key || signer.name() != record.name {
             return Err(KtError::SignatureInvalid);
         }
-        let last_head = storage.witness_head(&record.name, &origin)?;
         Ok(Self {
             record,
             signer,
             log_key,
-            origin,
+            origin: origin.into(),
             storage,
-            last_head,
         })
     }
-
-    /// Witness metadata.
     pub fn record(&self) -> &WitnessRecord {
         &self.record
     }
-
-    /// Last accepted head, if any.
-    pub fn last_head(&self) -> Option<StoredHead> {
-        self.last_head
+    pub fn last_head(&self) -> Result<Option<StoredHead>, KtError> {
+        self.storage.witness_head(&self.record.name, &self.origin)
     }
-
-    /// Borrow storage for integration with a surrounding writer transaction.
-    pub fn storage_mut(&mut self) -> &mut S {
-        &mut self.storage
+    /// The persisted note includes this witness's actual cosignature, including after restart.
+    pub fn latest_cosigned(&self) -> Result<Option<CheckpointNote>, KtError> {
+        self.storage
+            .witness_checkpoint(&self.record.name, &self.origin)?
+            .map(CheckpointNote::from_note)
+            .transpose()
     }
-
-    /// Check, persist, and cosign a checkpoint. Persistence occurs before the response is built.
     pub fn add_checkpoint(
         &mut self,
         request: &AddCheckpointRequest,
         now: Timestamp,
     ) -> AddCheckpointResponse {
-        let parsed = match CheckpointNote::from_note(request.checkpoint.clone()) {
+        match self.check_and_store(request, now) {
+            Ok(response) => response,
+            Err(_) => AddCheckpointResponse::refusal(WitnessHttpStatus::ServiceUnavailable),
+        }
+    }
+    fn check_and_store(
+        &mut self,
+        request: &AddCheckpointRequest,
+        now: Timestamp,
+    ) -> Result<AddCheckpointResponse, KtError> {
+        if request.check_size().is_err() {
+            return Ok(AddCheckpointResponse::refusal(
+                WitnessHttpStatus::BadRequest,
+            ));
+        }
+        let note = match CheckpointNote::from_note(request.checkpoint.clone()) {
             Ok(note) => note,
             Err(_) => {
-                return AddCheckpointResponse {
-                    status: WitnessHttpStatus::BadRequest,
-                    cosignature: None,
-                    stored_size: None,
-                };
+                return Ok(AddCheckpointResponse::refusal(
+                    WitnessHttpStatus::BadRequest,
+                ));
             }
         };
-        if request.origin != self.origin || parsed.head.origin != self.origin {
-            return AddCheckpointResponse {
-                status: WitnessHttpStatus::NotFound,
-                cosignature: None,
-                stored_size: None,
-            };
+        if note.head.origin != self.origin {
+            return Ok(AddCheckpointResponse::refusal(WitnessHttpStatus::NotFound));
         }
-        if parsed.verify_log_signature(&self.log_key).is_err() {
-            return AddCheckpointResponse {
-                status: WitnessHttpStatus::Forbidden,
-                cosignature: None,
-                stored_size: None,
-            };
+        if note.verify_log_signature(&self.log_key).is_err() {
+            return Ok(AddCheckpointResponse::refusal(WitnessHttpStatus::Forbidden));
         }
-        let stored = self.last_head.unwrap_or(StoredHead {
+        if request.old_size > note.head.size {
+            return Ok(AddCheckpointResponse::refusal(
+                WitnessHttpStatus::BadRequest,
+            ));
+        }
+        let expected = self.last_head()?;
+        let stored = expected.unwrap_or(StoredHead {
             size: 0,
             root: rtk_crypto::sha256(b""),
         });
         if request.old_size != stored.size {
-            return AddCheckpointResponse {
-                status: WitnessHttpStatus::Conflict,
-                cosignature: None,
-                stored_size: Some(stored.size),
-            };
+            return Ok(AddCheckpointResponse::conflict(stored.size));
         }
-        if parsed.head.size < request.old_size {
-            return AddCheckpointResponse {
-                status: WitnessHttpStatus::BadRequest,
-                cosignature: None,
-                stored_size: None,
-            };
+        if note.head.size == 0 && note.head.root != rtk_crypto::sha256(b"") {
+            return Ok(AddCheckpointResponse::refusal(
+                WitnessHttpStatus::UnprocessableEntity,
+            ));
+        }
+        if note.head.size == stored.size && note.head.root != stored.root {
+            return Ok(AddCheckpointResponse::conflict(stored.size));
         }
         let previous = LogHead {
             origin: self.origin.clone(),
             size: stored.size,
             root: stored.root,
         };
-        if parsed.head.size == stored.size && parsed.head.root != stored.root {
-            return AddCheckpointResponse {
-                status: WitnessHttpStatus::Conflict,
-                cosignature: None,
-                stored_size: Some(stored.size),
-            };
+        if verify_consistency(&previous, &note.head, &request.consistency_proof).is_err() {
+            return Ok(AddCheckpointResponse::refusal(
+                WitnessHttpStatus::UnprocessableEntity,
+            ));
         }
-        if verify_consistency(&previous, &parsed.head, &request.consistency_proof).is_err() {
-            return AddCheckpointResponse {
-                status: WitnessHttpStatus::UnprocessableEntity,
-                cosignature: None,
-                stored_size: None,
-            };
-        }
-        let new_head = StoredHead {
-            size: parsed.head.size,
-            root: parsed.head.root,
+        let signature = Cosignature::sign(self.record.name.clone(), &self.signer, note.text(), now)
+            .to_note_signature(&self.signer.public_key());
+        let cosigned = note.with_signature(signature.clone())?;
+        let new = StoredHead {
+            size: note.head.size,
+            root: note.head.root,
         };
-        if self
-            .storage
-            .save_witness_head(&self.record.name, &self.origin, new_head)
-            .is_err()
-        {
-            return AddCheckpointResponse {
-                status: WitnessHttpStatus::ServiceUnavailable,
-                cosignature: None,
+        match self.storage.save_witness_head(
+            &self.record.name,
+            &self.origin,
+            expected,
+            new,
+            cosigned.as_bytes(),
+        ) {
+            Ok(()) => Ok(AddCheckpointResponse {
+                status: WitnessHttpStatus::Ok,
+                cosignature: Some(signature),
                 stored_size: None,
-            };
-        }
-        self.last_head = Some(new_head);
-        let cosignature = Cosignature::sign(
-            self.record.name.clone(),
-            &self.signer,
-            parsed
-                .head
-                .checkpoint_text()
-                .as_deref()
-                .unwrap_or_default()
-                .as_bytes(),
-            now,
-        )
-        .to_note_signature(&self.signer.public_key());
-        AddCheckpointResponse {
-            status: WitnessHttpStatus::Ok,
-            cosignature: Some(cosignature),
-            stored_size: None,
+            }),
+            Err(KtError::StorageConflict) => Ok(AddCheckpointResponse::conflict(
+                self.last_head()?.map_or(0, |head| head.size),
+            )),
+            Err(error) => Err(error),
         }
     }
 }

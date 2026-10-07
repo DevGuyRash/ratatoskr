@@ -63,6 +63,9 @@ pub enum KtError {
     /// Durable state could not be read or written.
     #[error("storage failure")]
     Storage,
+    /// A durable compare-and-swap lost.
+    #[error("cas-conflict")]
+    StorageConflict,
 }
 
 impl HasOutcome for KtError {
@@ -86,6 +89,7 @@ impl HasOutcome for KtError {
             Self::RelayNotAllowed | Self::ObliviousFetchSuspended => Outcome::PolicyDenied,
             Self::RoleBindingRevoked => Outcome::PolicyDenied,
             Self::Storage => Outcome::Unknown,
+            Self::StorageConflict => Outcome::CasConflict,
         }
     }
 }

@@ -143,11 +143,6 @@ impl TransparencyPublicKey {
         key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(&signature))
             .is_ok()
     }
-
-    /// Verify a C2SP note using the adopted `signed_note` parser.
-    pub(crate) fn verify_note_text(&self, text: &[u8], signature: &[u8]) -> bool {
-        self.verify_message(text, signature)
-    }
 }
 
 /// An RFC 9381 ECVRF key pair for the exact-match index. It is intentionally separate from all

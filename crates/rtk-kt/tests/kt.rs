@@ -91,7 +91,7 @@ fn signed_checkpoint_and_witness_count_only_independent_timely_cosigs() {
     };
     let mut note = CheckpointNote::sign(head, &log_key).unwrap();
     let now = Timestamp::from_hours_for_test();
-    let text = note.head.checkpoint_text().unwrap();
+    let text = note.head().checkpoint_text().unwrap();
     let c1 = Cosignature::sign("w1", &w1_key, text.as_bytes(), now);
     let c2 = Cosignature::sign("w2", &w2_key, text.as_bytes(), now);
     note = note
@@ -147,15 +147,14 @@ fn witness_persists_and_refuses_rollback() {
     };
     let note = CheckpointNote::sign(head, &log_key).unwrap();
     let request = AddCheckpointRequest {
-        origin: "rtk.test/kt/1".to_owned(),
         old_size: 0,
         consistency_proof: Vec::new(),
-        checkpoint: note.bytes.clone(),
+        checkpoint: note.as_bytes().to_vec(),
     };
     let response = service.add_checkpoint(&request, Timestamp::from_millis(1_000));
     assert_eq!(response.status, WitnessHttpStatus::Ok);
     assert!(response.cosignature.is_some());
-    assert_eq!(service.last_head().unwrap().size, 1);
+    assert_eq!(service.last_head().unwrap().unwrap().size, 1);
     let rollback = service.add_checkpoint(&request, Timestamp::from_millis(2_000));
     assert_eq!(rollback.status, WitnessHttpStatus::Conflict);
     assert_eq!(witness_key.public_key().name(), "w1");
@@ -258,39 +257,14 @@ fn monitor_admission_and_sqlite_state_cover_restart_paths() {
 
     let mut store = SqliteStore::open(":memory:").unwrap();
     store.append_leaf("rtk.test/kt/1", 1, b"leaf").unwrap();
-    assert_eq!(
-        store.leaves("rtk.test/kt/1").unwrap(),
-        vec![b"leaf".to_vec()]
-    );
+    let mut leaves = Vec::new();
     store
-        .save_witness_head(
-            "w1",
-            "rtk.test/kt/1",
-            StoredHead {
-                size: 1,
-                root: [5; 32],
-            },
-        )
+        .visit_leaves("rtk.test/kt/1", &mut |leaf| {
+            leaves.push(leaf.to_vec());
+            Ok(())
+        })
         .unwrap();
-    assert_eq!(
-        store
-            .witness_head("w1", "rtk.test/kt/1")
-            .unwrap()
-            .unwrap()
-            .size,
-        1
-    );
-    assert!(matches!(
-        store.save_witness_head(
-            "w1",
-            "rtk.test/kt/1",
-            StoredHead {
-                size: 0,
-                root: [0; 32]
-            }
-        ),
-        Err(KtError::WitnessConsistency)
-    ));
+    assert_eq!(leaves, vec![b"leaf".to_vec()]);
 }
 
 #[test]
@@ -753,4 +727,230 @@ fn currency_proofs_survive_restart_and_bind_key_entry_and_latest_root() {
         log.lookup(LookupIdentifier::Handle("x".repeat(513)))
             .is_err()
     );
+}
+
+#[test]
+fn separate_witness_handles_must_read_the_durable_high_water_mark() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("witness.db");
+    let log_key = key("log", 61);
+    let make = || {
+        Witness::new(
+            witness("w", 62, "op", "host"),
+            key("w", 62),
+            log_key.public_key(),
+            "cas.test/kt",
+            SqliteStore::open(&path).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut a = make();
+    let mut b = make();
+    let request = |size, root| AddCheckpointRequest {
+        old_size: 0,
+        consistency_proof: vec![],
+        checkpoint: CheckpointNote::sign(
+            LogHead {
+                origin: "cas.test/kt".into(),
+                size,
+                root,
+            },
+            &log_key,
+        )
+        .unwrap()
+        .as_bytes()
+        .to_vec(),
+    };
+    assert_eq!(
+        b.add_checkpoint(&request(1, [1; 32]), Timestamp::UNIX_EPOCH)
+            .status,
+        WitnessHttpStatus::Ok
+    );
+    assert_eq!(
+        a.add_checkpoint(&request(2, [2; 32]), Timestamp::UNIX_EPOCH)
+            .status,
+        WitnessHttpStatus::Conflict
+    );
+    drop((a, b));
+    assert_eq!(make().last_head().unwrap().unwrap().size, 1);
+}
+
+#[test]
+fn checkpoint_size_is_canonical_unsigned_decimal() {
+    let head = LogHead {
+        origin: "parse.test/kt".into(),
+        size: 5,
+        root: [3; 32],
+    };
+    let text = head
+        .checkpoint_text()
+        .unwrap()
+        .replacen("\n5\n", "\n+5\n", 1);
+    assert!(LogHead::parse_checkpoint_text(text.as_bytes()).is_err());
+}
+
+#[test]
+fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
+    use ed25519_dalek::Signer as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.db");
+    let log_key = key("log", 70);
+    let mut service = Witness::new(
+        witness("w", 71, "op", "host"),
+        key("w", 71),
+        log_key.public_key(),
+        "wire.test/kt",
+        SqliteStore::open(&path).unwrap(),
+    )
+    .unwrap();
+    let head = LogHead {
+        origin: "wire.test/kt".into(),
+        size: 1,
+        root: [1; 32],
+    };
+    let note = CheckpointNote::sign(head.clone(), &log_key).unwrap();
+    let request = AddCheckpointRequest {
+        old_size: 0,
+        consistency_proof: vec![],
+        checkpoint: note.as_bytes().to_vec(),
+    };
+    assert_eq!(
+        AddCheckpointRequest::parse(&request.to_bytes().unwrap()).unwrap(),
+        request
+    );
+    let accepted = service.add_checkpoint(&request, Timestamp::from_millis(1000));
+    assert_eq!(accepted.status, WitnessHttpStatus::Ok);
+    assert!(
+        String::from_utf8(accepted.wire_body().unwrap().1)
+            .unwrap()
+            .starts_with("— w ")
+    );
+    let conflict = service.add_checkpoint(&request, Timestamp::from_millis(1000));
+    assert_eq!(
+        conflict.wire_body().unwrap(),
+        ("text/x.tlog.size", b"1\n".to_vec())
+    );
+    let mut invalid = request.clone();
+    invalid.old_size = 1;
+    invalid.checkpoint = CheckpointNote::sign(
+        LogHead {
+            size: 2,
+            root: [2; 32],
+            ..head.clone()
+        },
+        &log_key,
+    )
+    .unwrap()
+    .as_bytes()
+    .to_vec();
+    assert_eq!(
+        service
+            .add_checkpoint(&invalid, Timestamp::UNIX_EPOCH)
+            .status,
+        WitnessHttpStatus::UnprocessableEntity
+    );
+    invalid.checkpoint = CheckpointNote::sign(
+        LogHead {
+            root: [2; 32],
+            ..head.clone()
+        },
+        &log_key,
+    )
+    .unwrap()
+    .as_bytes()
+    .to_vec();
+    assert_eq!(
+        service
+            .add_checkpoint(&invalid, Timestamp::UNIX_EPOCH)
+            .status,
+        WitnessHttpStatus::Conflict
+    );
+    invalid.consistency_proof = vec![0; 64 * 32];
+    assert_eq!(
+        service
+            .add_checkpoint(&invalid, Timestamp::UNIX_EPOCH)
+            .status,
+        WitnessHttpStatus::BadRequest
+    );
+    drop(service);
+    let service = Witness::new(
+        witness("w", 71, "op", "host"),
+        key("w", 71),
+        log_key.public_key(),
+        "wire.test/kt",
+        SqliteStore::open(&path).unwrap(),
+    )
+    .unwrap();
+    let persisted = service.latest_cosigned().unwrap().unwrap();
+    assert_eq!(persisted.head(), &head);
+    let cosig = persisted
+        .signatures()
+        .iter()
+        .find_map(|sig| Cosignature::from_note_signature(sig).ok())
+        .unwrap();
+    assert!(cosig.verify(persisted.text(), &key("w", 71).public_key()));
+    // A second database handle cannot overwrite a head from an obsolete expected value.
+    let mut store = SqliteStore::open(&path).unwrap();
+    assert_eq!(
+        store.save_witness_head(
+            "w",
+            "wire.test/kt",
+            None,
+            StoredHead {
+                size: 1,
+                root: [1; 32]
+            },
+            persisted.as_bytes()
+        ),
+        Err(KtError::StorageConflict)
+    );
+    // Grammar-valid, log-signed, mathematically invalid empty root is a 422, not a 400.
+    let text = format!(
+        "empty.test/kt\n0\n{}\n",
+        data_encoding::BASE64.encode(&[1; 32])
+    );
+    let raw_key = ed25519_dalek::SigningKey::from_bytes(&[70; 32]);
+    let signature = signed_note::Signature::new(
+        "log".into(),
+        log_key.public_key().key_id(),
+        raw_key.sign(text.as_bytes()).to_bytes().to_vec(),
+    )
+    .unwrap();
+    let note = signed_note::Note::new(text.as_bytes(), &[signature]).unwrap();
+    let mut empty = Witness::new(
+        witness("w", 71, "op", "host"),
+        key("w", 71),
+        log_key.public_key(),
+        "empty.test/kt",
+        MemoryStore::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        empty
+            .add_checkpoint(
+                &AddCheckpointRequest {
+                    old_size: 0,
+                    consistency_proof: vec![],
+                    checkpoint: note.to_bytes()
+                },
+                Timestamp::UNIX_EPOCH
+            )
+            .status,
+        WitnessHttpStatus::UnprocessableEntity
+    );
+}
+
+proptest! {
+    #[test]
+    fn bounded_witness_and_cosignature_parsers_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..18000)) {
+        let _ = AddCheckpointRequest::parse(&bytes);
+        let _ = Cosignature::from_note_signature(&NoteSignature { name: "w".into(), key_id: 0, payload: bytes });
+    }
+    #[test]
+    fn merkle_verifiers_reject_hostile_sizes_without_panicking(old in any::<u64>(), new in any::<u64>(), index in any::<u64>(), proof in prop::collection::vec(any::<u8>(), 0..2200)) {
+        let old_head = LogHead { origin: "size.test/kt".into(), size: old, root: [1;32] };
+        let head = LogHead { origin: "size.test/kt".into(), size: new, root: [2;32] };
+        let _ = verify_inclusion(&head, index, b"leaf", &proof);
+        let _ = verify_consistency(&old_head, &head, &proof);
+    }
 }

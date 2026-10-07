@@ -125,7 +125,10 @@ impl LogHead {
         if lines.next() != Some("") || lines.next().is_some() {
             return Err(KtError::Malformed("checkpoint extension"));
         }
-        let size = if size_text == "0" || !size_text.starts_with('0') {
+        let size = if !size_text.is_empty()
+            && size_text.bytes().all(|byte| byte.is_ascii_digit())
+            && (size_text == "0" || !size_text.starts_with('0'))
+        {
             size_text
                 .parse::<u64>()
                 .map_err(|_| KtError::Malformed("checkpoint size"))?
@@ -146,7 +149,9 @@ impl LogHead {
             size,
             root,
         };
-        validate_head(&head)?;
+        if head.size > MAX_CHECKPOINT_SIZE {
+            return Err(KtError::Malformed("checkpoint size too large"));
+        }
         Ok(head)
     }
 }
@@ -206,17 +211,48 @@ impl NoteSignature {
 /// A parsed checkpoint note, retaining unknown signatures so a witness can append without
 /// destroying signatures from other roles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
 pub struct CheckpointNote {
     /// Unsigned checkpoint body.
-    pub head: LogHead,
+    pub(crate) head: LogHead,
     /// Raw note bytes, including the signature block.
     #[serde(with = "serde_bytes")]
-    pub bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     /// Parsed signature lines.
-    pub signatures: Vec<NoteSignature>,
+    pub(crate) signatures: Vec<NoteSignature>,
+}
+
+impl TryFrom<Vec<u8>> for CheckpointNote {
+    type Error = KtError;
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::from_note(bytes)
+    }
+}
+impl From<CheckpointNote> for Vec<u8> {
+    fn from(note: CheckpointNote) -> Self {
+        note.bytes
+    }
 }
 
 impl CheckpointNote {
+    pub fn head(&self) -> &LogHead {
+        &self.head
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn signatures(&self) -> &[NoteSignature] {
+        &self.signatures
+    }
+    pub fn text(&self) -> &[u8] {
+        // The first blank line was validated by the signed-note parser.
+        let end = self
+            .bytes
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .unwrap_or(0);
+        &self.bytes[..end + 1]
+    }
     /// Construct and sign a note with the log's Ed25519 key.
     pub fn sign(head: LogHead, signer: &TransparencySigningKey) -> Result<Self, KtError> {
         let text = head.checkpoint_text()?;
@@ -227,6 +263,9 @@ impl CheckpointNote {
 
     /// Parse a C2SP note and its checkpoint text.
     pub fn from_note(bytes: Vec<u8>) -> Result<Self, KtError> {
+        if bytes.len() > 16_384 {
+            return Err(KtError::Malformed("checkpoint note too large"));
+        }
         let note = signed_note::Note::from_bytes(&bytes)?;
         let head = LogHead::parse_checkpoint_text(note.text())?;
         let signatures = parse_note_signatures(&bytes)?;
@@ -255,14 +294,7 @@ impl CheckpointNote {
             signature.name == key.name()
                 && signature.key_id == key.key_id()
                 && signature.payload.len() == 64
-                && key.verify_note_text(
-                    self.head
-                        .checkpoint_text()
-                        .map(|text| text.into_bytes())
-                        .unwrap_or_default()
-                        .as_slice(),
-                    &signature.payload,
-                )
+                && key.verify_message(self.text(), &signature.payload)
         }) {
             Ok(())
         } else {
@@ -434,11 +466,11 @@ impl<S: LogStore> TransparencyLog<S> {
             latest: BTreeMap::new(),
             checkpoint: None,
         };
-        for bytes in log.storage.leaves(&log.origin)? {
+        log.storage.visit_leaves(&log.origin, &mut |bytes| {
             if bytes.len() > 1_048_576 {
                 return Err(KtError::Malformed("log leaf too large"));
             }
-            let record: LogLeaf = from_slice(&bytes)?;
+            let record: LogLeaf = from_slice(bytes)?;
             check_identifier(&record.identifier, &record.entry)?;
             let output = log.vrf.prove(&record.identifier.alpha()?)?.output;
             if record.vrf_output != output {
@@ -452,7 +484,8 @@ impl<S: LogStore> TransparencyLog<S> {
             let leaf = to_vec(&checkpoint)?;
             log.tree.push(leaf.clone());
             log.checkpoint = Some(leaf);
-        }
+            Ok(())
+        })?;
         Ok(log)
     }
 
