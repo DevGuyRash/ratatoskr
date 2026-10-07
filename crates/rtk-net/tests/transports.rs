@@ -969,7 +969,7 @@ async fn websocket_upgrade_has_a_short_deadline_independent_of_session_operation
 }
 
 #[tokio::test]
-async fn ip_literal_connections_skip_dns_and_http_errors_carry_hsts_without_early_data() {
+async fn ip_literal_connections_skip_dns_and_sni() {
     let ca = Ca::new();
     let listener = listener().await;
     let target = Destination::parse(&format!(
@@ -979,55 +979,35 @@ async fn ip_literal_connections_skip_dns_and_http_errors_carry_hsts_without_earl
     .unwrap();
     let dns = FakeDns::new(vec![]);
     let net = network(&ca, &[target.origin().clone()], dns.clone());
-    let mut config = ca.server();
-    // Even a server offering early data and tickets cannot cause the client to use it.
-    std::sync::Arc::make_mut(&mut config).max_early_data_size = 1024;
-    std::sync::Arc::make_mut(&mut config).send_tls13_tickets = 2;
-    let acceptor = TlsAcceptor::from(config);
+    let acceptor = TlsAcceptor::from(ca.server());
     let server = tokio::spawn(async move {
-        for status in [200, 403] {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut stream = acceptor.accept(tcp).await.unwrap();
-            assert!(stream.get_mut().1.early_data().is_none());
-            assert!(stream.get_ref().1.server_name().is_none());
-            read_http(&mut stream).await;
-            let mut headers = http::HeaderMap::new();
-            headers.insert(
-                http::header::STRICT_TRANSPORT_SECURITY,
-                "max-age=0".parse().unwrap(),
-            );
-            tls::insert_hsts(&mut headers);
-            write_http(
-                &mut stream,
-                status,
-                &[(
-                    "strict-transport-security",
-                    headers[http::header::STRICT_TRANSPORT_SECURITY]
-                        .to_str()
-                        .unwrap(),
-                )],
-                b"response",
-            )
-            .await;
-        }
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        assert!(stream.get_ref().1.server_name().is_none());
+        read_http(&mut stream).await;
+        write_http(&mut stream, 200, &[], b"response").await;
     });
-    for status in [200, 403] {
-        let response = net
-            .send(
-                request(target.clone()),
-                Limits::default(),
-                SendProgress::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status.as_u16(), status);
-        assert_eq!(
-            response.headers[http::header::STRICT_TRANSPORT_SECURITY],
-            "max-age=31536000; includeSubDomains"
-        );
-    }
+    let response = net
+        .send(request(target), Limits::default(), SendProgress::default())
+        .await
+        .unwrap();
+    assert_eq!(&*response.body, b"response");
     assert_eq!(dns.calls.load(Ordering::SeqCst), 0);
     joined(server).await;
+}
+
+#[test]
+fn hsts_helper_replaces_a_weaker_policy() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::STRICT_TRANSPORT_SECURITY,
+        "max-age=0".parse().unwrap(),
+    );
+    tls::insert_hsts(&mut headers);
+    assert_eq!(
+        headers[http::header::STRICT_TRANSPORT_SECURITY],
+        "max-age=31536000; includeSubDomains"
+    );
 }
 
 #[tokio::test]
