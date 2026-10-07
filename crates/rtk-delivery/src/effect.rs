@@ -299,11 +299,15 @@ impl EffectMachine {
     }
     /// PB1/PB2: validate and emit ONE append containing the attempt, disclosure intent and approvals.
     /// `expected` is recomputed from the sealed request using `rtk_crypto::args_commitment`.
-    pub fn prepare(
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare<A: Serialize + ?Sized, T: Serialize + ?Sized>(
         &mut self,
         event: AttemptEvent,
         binding: &SignerBinding,
-        expected: ArgsCommitment,
+        effect_key: &EffectKey,
+        op: &str,
+        args: &A,
+        target: &T,
         checks: &EffectChecks,
         now: Timestamp,
     ) -> Result<EvidenceEvent> {
@@ -322,6 +326,13 @@ impl EffectMachine {
             return Err(Outcome::HeaderMismatch.into());
         }
         checks.check(r.executor, r.claim_generation, now)?;
+        let expected = ArgsCommitment(rtk_crypto::args_commitment(
+            effect_key,
+            op,
+            args,
+            target,
+            &self.effect,
+        )?);
         if r.effect_id != self.effect
             || r.request_id != self.request
             || r.effect_class != self.contract.class
@@ -512,12 +523,14 @@ impl EffectMachine {
     /// Recover PB1–PB5 after an executor crash. Signed records are authoritative only when the
     /// driver obtained them from the complete independent journal. E3 never infers "not called".
     #[allow(clippy::too_many_arguments)]
-    pub fn recover(
+    pub fn recover<A: Serialize + ?Sized, T: Serialize + ?Sized>(
         &mut self,
         record: Signed<AttemptRecord>,
         outcome: Option<RecoveredOutcome>,
         binding: &SignerBinding,
-        expected: ArgsCommitment,
+        op: &str,
+        args: &A,
+        target: &T,
         evidence_complete: bool,
         effect_key: &EffectKey,
     ) -> Result<RecoveryAction> {
@@ -528,6 +541,13 @@ impl EffectMachine {
         if r.executor != binding.device {
             return Err(Outcome::HeaderMismatch.into());
         }
+        let expected = ArgsCommitment(rtk_crypto::args_commitment(
+            effect_key,
+            op,
+            args,
+            target,
+            &self.effect,
+        )?);
         if r.effect_id != self.effect
             || r.request_id != self.request
             || r.effect_class != self.contract.class

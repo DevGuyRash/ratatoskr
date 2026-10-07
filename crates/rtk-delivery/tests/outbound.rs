@@ -21,6 +21,7 @@ fn machine(
     stance: E3Stance,
 ) -> (OutboundMachine, rtk_crypto::SigningKey, EffectKey) {
     let key = signer(1);
+    let effect_key = EffectKey::from_bytes([1; 32]);
     let mut m = OutboundMachine::new(
         OutboundKind::EgressWebhook,
         effect(1),
@@ -34,13 +35,17 @@ fn machine(
         .prepare(
             attempt(&key, a(1), class, true, BTreeSet::new()),
             &binding(&key, d(1)),
+            &effect_key,
+            "op",
+            &[1u8],
+            &r(1),
             &checks(),
             t(1),
         )
         .unwrap();
     m.journal_result(e.dedup_key().unwrap(), JournalResult::DurableApplied)
         .unwrap();
-    (m, key, EffectKey::from_bytes([1; 32]))
+    (m, key, effect_key)
 }
 #[test]
 fn egress_authorization_checks_all_domains_and_defers_stale_inputs() {
@@ -255,6 +260,10 @@ fn bridge_g1_to_g6_and_notify_hold_content_until_ledger_commit() {
         m.prepare(
             attempt(&key, a(1), EffectClass::E3, false, BTreeSet::new()),
             &binding(&key, d(1)),
+            &EffectKey::from_bytes([1; 32]),
+            "op",
+            &[1u8],
+            &r(1),
             &checks(),
             t(1)
         )

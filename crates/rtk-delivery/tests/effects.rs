@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 use rtk_delivery::*;
-use rtk_proto::{ArgsCommitment, ReconciliationRecord, Signed};
+use rtk_proto::{ReconciliationRecord, Signed};
 use rtk_types::*;
 use std::collections::BTreeSet;
 #[test]
@@ -47,7 +47,10 @@ fn journal_first_requires_matching_durable_ack_and_no_repeated_call() {
         .prepare(
             attempt(&key, a(1), EffectClass::E3, true, BTreeSet::new()),
             &binding(&key, d(1)),
-            ArgsCommitment([1; 32]),
+            &ek,
+            "op",
+            &[1u8],
+            &r(1),
             &checks(),
             t(1),
         )
@@ -78,7 +81,10 @@ fn journal_first_requires_matching_durable_ack_and_no_repeated_call() {
             .prepare(
                 attempt(&key, a(2), EffectClass::E3, false, BTreeSet::new()),
                 &binding(&key, d(1)),
-                ArgsCommitment([1; 32]),
+                &ek,
+                "op",
+                &[1u8],
+                &r(1),
                 &checks(),
                 t(2)
             )
@@ -171,7 +177,9 @@ fn pb1_to_pb5_crash_matrix_never_reexecutes_ambiguous_e3() {
                 recorded,
                 outcome,
                 &binding(&key, d(1)),
-                ArgsCommitment([1; 32]),
+                "op",
+                &[1u8],
+                &r(1),
                 true,
                 &ek,
             )
@@ -203,7 +211,10 @@ fn e2_lookup_and_at_least_once_keep_key_and_report_duplicates() {
             .prepare(
                 attempt(&key, a(2), class, false, BTreeSet::new()),
                 &binding(&key, d(1)),
-                ArgsCommitment([1; 32]),
+                &ek,
+                "op",
+                &[1u8],
+                &r(1),
                 &checks(),
                 t(3),
             )
@@ -295,7 +306,9 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
                 record.clone(),
                 None,
                 &binding(&signer(2), d(1)),
-                ArgsCommitment([1; 32]),
+                "op",
+                &[1u8],
+                &r(1),
                 true,
                 &ek
             )
@@ -307,7 +320,9 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
                 record.clone(),
                 None,
                 &binding(&key, d(1)),
-                ArgsCommitment([2; 32]),
+                "op",
+                &[2u8],
+                &r(1),
                 true,
                 &ek
             )
@@ -324,7 +339,9 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
                     device: d(2),
                     key: key.verifying_key(),
                 },
-                ArgsCommitment([1; 32]),
+                "op",
+                &[1u8],
+                &r(1),
                 true,
                 &ek
             )
@@ -336,7 +353,9 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
             record,
             None,
             &binding(&key, d(1)),
-            ArgsCommitment([1; 32]),
+            "op",
+            &[1u8],
+            &r(1),
             false,
             &ek
         )
@@ -403,7 +422,9 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
             record.clone(),
             None,
             &binding(&original, d(1)),
-            ArgsCommitment([1; 32]),
+            "op",
+            &[1u8],
+            &r(1),
             true,
             &ek,
         )
@@ -433,7 +454,9 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
                     binding: binding(&replacement_key, d(2))
                 }),
                 &binding(&original, d(1)),
-                ArgsCommitment([1; 32]),
+                "op",
+                &[1u8],
+                &r(1),
                 true,
                 &ek
             )

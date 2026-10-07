@@ -240,10 +240,15 @@ impl OutboundMachine {
     }
     /// G5: the disclosure must be in the same append as the attempt. The driver has already frozen
     /// and signed the exact payload; a different commitment under the same event ID is refused.
-    pub fn prepare(
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare<A: serde::Serialize + ?Sized, T: serde::Serialize + ?Sized>(
         &mut self,
         event: AttemptEvent,
         binding: &SignerBinding,
+        effect_key: &EffectKey,
+        op: &str,
+        args: &A,
+        target: &T,
         checks: &EffectChecks,
         now: Timestamp,
     ) -> Result<EvidenceEvent> {
@@ -263,7 +268,7 @@ impl OutboundMachine {
         }
         let e = self
             .effect
-            .prepare(event, binding, commitment, checks, now)?;
+            .prepare(event, binding, effect_key, op, args, target, checks, now)?;
         self.payload_commitment = Some(commitment);
         Ok(e)
     }
@@ -375,18 +380,20 @@ impl OutboundMachine {
         self.effect.record_outcome(record, binding, checks, now)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn recover(
+    pub fn recover<A: serde::Serialize + ?Sized, T: serde::Serialize + ?Sized>(
         &mut self,
         record: Signed<rtk_proto::AttemptRecord>,
         outcome: Option<crate::RecoveredOutcome>,
         binding: &SignerBinding,
-        expected: ArgsCommitment,
+        op: &str,
+        args: &A,
+        target: &T,
         complete: bool,
         effect_key: &EffectKey,
     ) -> Result<crate::RecoveryAction> {
-        let action = self
-            .effect
-            .recover(record, outcome, binding, expected, complete, effect_key)?;
+        let action = self.effect.recover(
+            record, outcome, binding, op, args, target, complete, effect_key,
+        )?;
         self.state = match self.effect.state() {
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::FailedDefinite => OutboundState::Rejected,

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_delivery::*;
-use rtk_proto::{ApprovalDigest, ArgsCommitment, AttemptEvent, AttemptRecord, LedgerId, Signed};
+use rtk_proto::{ApprovalDigest, AttemptEvent, AttemptRecord, LedgerId, Signed};
 use rtk_types::*;
 use std::collections::BTreeSet;
 pub fn t(n: u64) -> Timestamp {
@@ -83,6 +83,8 @@ pub fn attempt(
     disclosure: bool,
     approvals: BTreeSet<ApprovalDigest>,
 ) -> AttemptEvent {
+    let effect_key = EffectKey::from_bytes([1; 32]);
+    let args = [1u8];
     let record = AttemptRecord {
         attempt_id: id,
         effect_id: effect(1),
@@ -92,7 +94,8 @@ pub fn attempt(
         executor: d(1),
         time: t(1),
         disclosure_ref: disclosure.then_some(ledger(1)),
-        args_commitment: ArgsCommitment([1; 32]),
+        args_commitment: derive_attempt_commitment(&effect_key, "op", &args, &r(1), &effect(1))
+            .unwrap(),
     };
     let intent = disclosure.then(|| {
         Signed::sign(
@@ -125,7 +128,10 @@ pub fn start_machine(
         .prepare(
             attempt(&key, a(1), class, false, BTreeSet::new()),
             &binding(&key, d(1)),
-            ArgsCommitment([1; 32]),
+            &effect_key,
+            "op",
+            &[1u8],
+            &r(1),
             &checks(),
             t(1),
         )
