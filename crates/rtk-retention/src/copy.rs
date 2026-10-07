@@ -150,22 +150,33 @@ impl RecipientCopy {
         facts: TriggerFacts,
         permit: Option<DispatchPermit>,
     ) -> Result<(), Error> {
-        self.evaluate(envelope, class, now, facts)?;
+        let valid_permit = permit.as_ref().is_some_and(|p| {
+            p.target == self.target
+                && p.principal == self.principal
+                && p.ordinal > 0
+                && read_limit(class).is_some_and(|limit| p.ordinal <= limit)
+                && facts.read_attempts <= p.ordinal
+        });
+        let mut before_dispatch = facts;
+        if valid_permit
+            && permit
+                .as_ref()
+                .is_some_and(|p| facts.read_attempts == p.ordinal)
+        {
+            // Recording the final attempt consumes its ordinal before the model call.
+            // Its one live permit may still dispatch; the next evaluate/ack/recovery burns
+            // it. All global/time/floor gates remain in force at this boundary.
+            before_dispatch.read_attempts -= 1;
+        }
+        self.evaluate(envelope, class, now, before_dispatch)?;
         if !self.may_deliver() {
             return Err(Error::Refused(Outcome::BurnedBeforeDelivery));
         }
         if !matches!(self.state, CopyState::Delivered | CopyState::Dispatched) {
             return Err(Error::Invalid("dispatch before delivery"));
         }
-        if class.is_per_principal() {
-            let permit = permit.ok_or(Error::Refused(Outcome::PolicyDenied))?;
-            let limit = read_limit(class).ok_or(Error::Invalid("missing read limit"))?;
-            if permit.target != self.target
-                || permit.principal != self.principal
-                || permit.ordinal > limit
-            {
-                return Err(Error::Refused(Outcome::PolicyDenied));
-            }
+        if class.is_per_principal() && !valid_permit {
+            return Err(Error::Refused(Outcome::PolicyDenied));
         }
         self.state = CopyState::Dispatched;
         Ok(())

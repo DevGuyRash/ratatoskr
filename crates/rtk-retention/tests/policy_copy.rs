@@ -656,3 +656,45 @@ fn effective_message_retention_distinguishes_default_ceiling_from_stricter_class
         Outcome::PolicyInputStale
     );
 }
+
+#[test]
+fn a_recorded_final_read_permit_can_dispatch_before_its_copy_is_burned() {
+    let e = envelope(0, Some(90));
+    let c = class([ViewOnce]);
+    let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
+    copy.deliver(&e, &c, time(0), TriggerFacts::default())
+        .unwrap();
+    let mut reads = ReadClaims::new(reference(1), principal(1), &c).unwrap();
+    reads.claim(device(1)).unwrap();
+    let permit = reads.record_attempt(device(1)).unwrap();
+    copy.dispatch(
+        &e,
+        &c,
+        time(0),
+        TriggerFacts {
+            read_attempts: reads.attempts(),
+            ..Default::default()
+        },
+        Some(permit),
+    )
+    .unwrap();
+    assert_eq!(copy.state(), CopyState::Dispatched);
+    assert_eq!(
+        reads.recover_unconfirmed(),
+        Some(Outcome::ViewConsumedUnconfirmed)
+    );
+    assert_eq!(
+        copy.evaluate(
+            &e,
+            &c,
+            time(0),
+            TriggerFacts {
+                read_attempts: reads.attempts(),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .state,
+        CopyState::Burned
+    );
+}
