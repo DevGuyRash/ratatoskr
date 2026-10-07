@@ -321,6 +321,9 @@ pub struct CallFixture {
 #[cfg(feature = "test-support")]
 impl CallFixture {
     pub fn new() -> Self {
+        Self::with_mode(rtk_calls::machine::SpeakingMode::Hidden)
+    }
+    pub fn with_mode(mode: rtk_calls::machine::SpeakingMode) -> Self {
         use rtk_calls::{BuildGate, machine::*};
         let world = World::new();
         let mut a = world.device(1);
@@ -344,16 +347,18 @@ impl CallFixture {
         };
         let mut call = Call::start(
             BuildGate::for_test(),
-            CallId([3; 16]),
-            space(),
             auth(a.certificate.device),
-            roster,
-            2,
-            Bandwidth {
-                downlink_bps: 160_000,
-                stream_bps: 80_000,
+            StartCall {
+                id: CallId([3; 16]),
+                space: space(),
+                roster,
+                epoch: 2,
+                bandwidth: Bandwidth {
+                    downlink_bps: 160_000,
+                    stream_bps: 80_000,
+                },
+                mode,
             },
-            SpeakingMode::Hidden,
         )
         .unwrap();
         for device in [&a, &b, &c] {
@@ -381,5 +386,29 @@ impl CallFixture {
             d.certificate.device,
         )
         .unwrap()
+    }
+
+    pub fn rotate(&mut self) {
+        let a = &mut self.devices[0];
+        let header = a.header(space());
+        let tx = a.store.transaction();
+        let p = Provider::new(&self.world.crypto, &mut a.rng, &tx);
+        let commit = self
+            .group
+            .self_update(&p, &a.signer, &header, &self.world.validation())
+            .unwrap();
+        self.group
+            .merge_pending(&p, &a.signer, &[], &self.world.validation(), |_| Ok(()))
+            .unwrap();
+        tx.commit();
+        for device in &mut self.devices[1..] {
+            device.process_commit(&self.world, self.group, &commit, &header, &[]);
+        }
+        self.call
+            .update_roster(
+                self.call.epoch() + 1,
+                self.devices.iter().map(|d| d.certificate.device).collect(),
+            )
+            .unwrap();
     }
 }

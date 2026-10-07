@@ -27,7 +27,10 @@ struct Harness {
 }
 impl Harness {
     fn new() -> Self {
-        let mut fixture = CallFixture::new();
+        Self::with_mode(SpeakingMode::Hidden)
+    }
+    fn with_mode(mode: SpeakingMode) -> Self {
+        let mut fixture = CallFixture::with_mode(mode);
         let sockets: Vec<_> = (0..4)
             .map(|_| {
                 let s = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -46,7 +49,7 @@ impl Harness {
                 BuildGate::for_test(),
                 fixture.keys(i),
                 3,
-                SpeakingMode::Hidden,
+                mode,
                 socket.local_addr().unwrap(),
                 local,
                 now,
@@ -54,7 +57,7 @@ impl Harness {
             .unwrap();
             queue.extend(out.datagrams);
             assert!(
-                validate_offer(&offer, 3, SpeakingMode::Hidden).is_ok(),
+                validate_offer(&offer, 3, mode).is_ok(),
                 "profile {:?}",
                 offer
                     .lines()
@@ -209,6 +212,25 @@ fn hidden_voice_silent_muted_have_identical_forwarder_traces() {
     let speaking = trace(Voice::Speaking);
     assert_eq!(speaking, trace(Voice::Silent));
     assert_eq!(speaking, trace(Voice::Muted));
+}
+
+#[test]
+fn visible_mode_exposes_activity_only_after_explicit_policy_selection() {
+    let mut silent = Harness::with_mode(SpeakingMode::Visible);
+    for _ in 0..1500 {
+        silent.step(Voice::Silent, false);
+    }
+    assert!(silent.relayed.is_empty());
+    let mut speaking = Harness::with_mode(SpeakingMode::Visible);
+    for _ in 0..1500 {
+        speaking.step(Voice::Speaking, false);
+    }
+    assert!(speaking.relayed.len() > 50);
+    assert!(
+        speaking.media[1]
+            .iter()
+            .all(|f| f.plaintext.as_slice() == [0x55; FRAME_BYTES])
+    );
 }
 
 proptest::proptest! {

@@ -16,16 +16,18 @@ fn authority(device: DeviceId) -> Authority {
 fn call(w: &World, group: Group, alice: &mut Device, members: &[DeviceId]) -> Call {
     let mut call = Call::start(
         BuildGate::for_test(),
-        CallId([3; 16]),
-        group.space(),
         authority(alice.certificate.device),
-        members.iter().copied().collect(),
-        alice.info(w, group).epoch,
-        Bandwidth {
-            downlink_bps: 160_000,
-            stream_bps: 80_000,
+        StartCall {
+            id: CallId([3; 16]),
+            space: group.space(),
+            roster: members.iter().copied().collect(),
+            epoch: alice.info(w, group).epoch,
+            bandwidth: Bandwidth {
+                downlink_bps: 160_000,
+                stream_bps: 80_000,
+            },
+            mode: SpeakingMode::default(),
         },
-        SpeakingMode::default(),
     )
     .unwrap();
     for device in members {
@@ -209,6 +211,15 @@ fn real_mls_exporter_rotation_removal_replay_and_handoff() {
     let old = ac.encrypt(&plaintext).unwrap();
     assert_eq!(old.len(), ENCRYPTED_FRAME_BYTES);
     assert_ne!(&old[..FRAME_BYTES], &plaintext);
+    // Even the correct public KID and roster do not let the SFU guess a base key.
+    let mut guessed = bk.encode_handoff().unwrap();
+    let base_start = guessed.len() - 32;
+    guessed[base_start..].fill(0);
+    let mut without_mls = MediaCrypto::new(EpochKeys::decode_handoff(&guessed).unwrap()).unwrap();
+    assert!(matches!(
+        without_mls.decrypt(&old),
+        Err(Error::DecryptFailed)
+    ));
     assert_eq!(&*bc.decrypt(&old).unwrap().1, &plaintext);
     assert!(matches!(bc.decrypt(&old), Err(Error::DecryptFailed)));
     assert_eq!(&*dc.decrypt(&old).unwrap().1, &plaintext);

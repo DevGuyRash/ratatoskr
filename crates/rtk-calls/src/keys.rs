@@ -50,11 +50,20 @@ impl KeyContext {
         Ok(())
     }
     fn kid(&self, index: usize) -> u64 {
+        // validate() bounds epoch to 40 bits. The high bit fixes the RFC header
+        // width across senders/epochs; see README's media contract for the layout.
         (1u64 << 56) | (self.epoch << 16) | index as u64
     }
 }
 
 /// A single epoch's root. Consumed by the media process after authenticated IPC.
+///
+/// ```compile_fail
+/// fn log_key(key: &rtk_calls::keys::EpochKeys) { println!("{key:?}"); }
+/// ```
+/// ```compile_fail
+/// fn serialize_key(key: &rtk_calls::keys::EpochKeys) { let _ = rtk_codec::to_vec(key); }
+/// ```
 pub struct EpochKeys {
     context: KeyContext,
     base: Zeroizing<[u8; 32]>,

@@ -169,6 +169,44 @@ async fn separate_processes_authenticated_key_handoff_and_forwarding() {
     .await
     .unwrap();
     assert!(forwarder.stats().await.forwarded >= 30);
+    let mut before = Vec::new();
+    for child in &mut media {
+        before.push(child.stats().await.received);
+    }
+    fixture.rotate();
+    for (i, child) in media.iter_mut().enumerate() {
+        assert!(matches!(
+            child.request(Command::InstallEpoch(fixture.keys(i))).await,
+            Response::Ack
+        ));
+        assert!(matches!(
+            child.request(Command::InstallEpoch(fixture.keys(i))).await,
+            Response::Refused {
+                outcome: rtk_types::Outcome::EpochStale,
+                ..
+            }
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut advanced = true;
+            for (i, child) in media.iter_mut().enumerate() {
+                let stats = child.stats().await;
+                advanced &= before[i].iter().all(|(id, n)| {
+                    stats
+                        .received
+                        .get(id)
+                        .is_some_and(|current| *current >= n + 5)
+                });
+            }
+            if advanced {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     for child in &mut media {
         child.stop().await;
     }

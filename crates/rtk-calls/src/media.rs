@@ -124,6 +124,7 @@ impl Session {
                         contents: packet.contents.to_vec(),
                     }),
                     Output::Event(Event::Connected) => self.connected = true,
+                    Output::Event(Event::Closed) => return Err(Error::Transport),
                     Output::Event(Event::MediaAdded(media)) => match media.direction {
                         Direction::RecvOnly => {
                             self.uplink = Some(media.mid);
@@ -313,11 +314,14 @@ impl Endpoint {
             let elapsed = u64::try_from(now.duration_since(at).as_millis())
                 .map_err(|_| Error::CounterExhausted)?;
             let slots = elapsed / FRAME_MILLIS + 1;
-            self.next_frame = at.checked_add(Duration::from_millis(
-                slots
-                    .checked_mul(FRAME_MILLIS)
-                    .ok_or(Error::CounterExhausted)?,
-            ));
+            self.next_frame = Some(
+                at.checked_add(Duration::from_millis(
+                    slots
+                        .checked_mul(FRAME_MILLIS)
+                        .ok_or(Error::CounterExhausted)?,
+                ))
+                .ok_or(Error::CounterExhausted)?,
+            );
             self.media_ticks = self
                 .media_ticks
                 .checked_add(slots)
@@ -580,6 +584,13 @@ impl Forwarder {
             ..Default::default()
         };
         let source = self.legs.get(&from).ok_or(Error::Inactive)?;
+        if source.session.connected
+            && (source.session.uplink.is_none() || source.session.downlinks.len() != self.cap - 1)
+        {
+            self.leave(from);
+            out.disconnected.push(from);
+            return Ok(out);
+        }
         let slot = source.slot;
         let uplink = source.session.uplink;
         for data in batch.media {
@@ -600,16 +611,23 @@ impl Forwarder {
                     continue;
                 }
                 let index = if slot > leg.slot { slot - 1 } else { slot };
-                let mid = *leg.session.downlinks.get(index).ok_or(Error::Transport)?;
-                guarded(|| {
+                let sent = guarded(|| {
+                    let mid = *leg.session.downlinks.get(index).ok_or(Error::Transport)?;
                     let writer = leg.session.rtc.writer(mid).ok_or(Error::Transport)?;
                     let pt = writer.match_params(data.params).ok_or(Error::Transport)?;
                     writer
                         .write(pt, data.network_time, data.time, data.data.clone())
                         .map_err(|_| Error::Transport)
-                })?;
-                out.datagrams.extend(leg.session.drain()?.packets);
+                })
+                .and_then(|()| leg.session.drain());
+                match sent {
+                    Ok(batch) => out.datagrams.extend(batch.packets),
+                    Err(_) => out.disconnected.push(*id),
+                }
             }
+        }
+        for id in &out.disconnected {
+            self.legs.remove(id);
         }
         Ok(out)
     }

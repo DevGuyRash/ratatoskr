@@ -97,17 +97,27 @@ pub struct Call {
     active: bool,
 }
 
+/// Authenticated space snapshot and media policy for a typed call.start operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StartCall {
+    pub id: CallId,
+    pub space: SpaceId,
+    pub roster: BTreeSet<DeviceId>,
+    pub epoch: u64,
+    pub bandwidth: Bandwidth,
+    pub mode: SpeakingMode,
+}
+
 impl Call {
-    pub fn start(
-        gate: BuildGate,
-        id: CallId,
-        space: SpaceId,
-        authority: Authority,
-        roster: BTreeSet<DeviceId>,
-        epoch: u64,
-        bandwidth: Bandwidth,
-        mode: SpeakingMode,
-    ) -> Result<Self, Error> {
+    pub fn start(gate: BuildGate, authority: Authority, request: StartCall) -> Result<Self, Error> {
+        let StartCall {
+            id,
+            space,
+            roster,
+            epoch,
+            bandwidth,
+            mode,
+        } = request;
         gate.check()?;
         if !authority.start || !roster.contains(&authority.device) {
             return Err(Error::PolicyDenied);
