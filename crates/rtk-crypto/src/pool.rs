@@ -154,13 +154,18 @@ struct Shared<T> {
 }
 
 impl<T> Shared<T> {
+    /// Store the result, then wake the waiter with the slot unlocked: a waker may poll the
+    /// future synchronously, and that poll takes the slot.
     fn complete(&self, result: Result<T, PoolError>) {
-        let mut slot = lock(&self.slot);
-        slot.result = Some(result);
-        if let Some(waker) = slot.waker.take() {
+        let waker = {
+            let mut slot = lock(&self.slot);
+            slot.result = Some(result);
+            slot.waker.take()
+        };
+        self.done.notify_all();
+        if let Some(waker) = waker {
             waker.wake();
         }
-        self.done.notify_all();
     }
 }
 

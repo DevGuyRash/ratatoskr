@@ -1,14 +1,18 @@
 //! The bounded compute pool (§15.1, ED-16; SEC-15.1-COMPUTE-POOL).
 
 use std::future::Future;
+use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
-use std::pin::pin;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
+use std::time::Duration;
 
-use rtk_crypto::{ComputePool, KeyClass, PoolError, SeededRng, SigningKey, StatementClass};
+use rtk_crypto::{
+    ComputePool, KeyClass, Pending, PoolError, SeededRng, SigningKey, StatementClass,
+};
 
 const STATEMENT: StatementClass = StatementClass::new("ratatoskr.test", KeyClass::Device);
 
@@ -47,6 +51,58 @@ fn jobs_return_results_to_blocking_and_async_callers() {
     assert_eq!(block_on(pending), Ok("done".to_owned()));
     let waited = pool.submit(|| 1 + 1).unwrap().wait();
     assert_eq!(waited, Ok(2));
+}
+
+#[test]
+fn a_waker_may_poll_the_future_from_inside_wake() {
+    // Some executors run a woken task inline, inside `wake`. That poll must not find the
+    // result slot still locked by the worker that is waking it.
+    struct Inline {
+        pending: Mutex<Option<Pending<u32>>>,
+        result: Mutex<mpsc::Sender<Result<u32, PoolError>>>,
+    }
+    impl Wake for Inline {
+        fn wake(self: Arc<Self>) {
+            let mut pending = self.pending.lock().unwrap();
+            let Some(future) = pending.as_mut() else {
+                return;
+            };
+            let mut context = Context::from_waker(Waker::noop());
+            if let Poll::Ready(result) = Pin::new(future).poll(&mut context) {
+                pending.take();
+                self.result.lock().unwrap().send(result).unwrap();
+            }
+        }
+    }
+
+    // On a deadlock the worker never returns; leak the pool rather than join it.
+    let pool = ManuallyDrop::new(pool(1, 1));
+    let (release, gate) = mpsc::channel::<()>();
+    let (result_tx, result) = mpsc::channel();
+    let inline = Arc::new(Inline {
+        pending: Mutex::new(Some(
+            pool.submit(move || {
+                gate.recv().unwrap();
+                42
+            })
+            .unwrap(),
+        )),
+        result: Mutex::new(result_tx),
+    });
+    // The first poll registers the inline waker; then the job is let go.
+    let waker = Waker::from(Arc::clone(&inline));
+    {
+        let mut pending = inline.pending.lock().unwrap();
+        let future = pending.as_mut().unwrap();
+        assert!(
+            Pin::new(future)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+    release.send(()).unwrap();
+    assert_eq!(result.recv_timeout(Duration::from_secs(10)), Ok(Ok(42)));
+    ManuallyDrop::into_inner(pool);
 }
 
 #[test]
