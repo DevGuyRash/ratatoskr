@@ -3,8 +3,8 @@
 //! HTTP interface (HTTPS with a [`TestCa`] certificate):
 //! - `POST /effect` with an `Idempotency-Key` header performs the effect and answers
 //!   `200 {"outcome":N}`, where `N` numbers the effects this system has performed.
-//! - `GET /outcome/<key>` looks the outcome up: `200 {"outcome":N}` when the system holds a
-//!   record for the key, `404` when it does not.
+//! - `GET /outcome/<key>`, with the key percent-encoded, looks the outcome up:
+//!   `200 {"outcome":N}` when the system holds a record for the key, `404` when it does not.
 //!
 //! A conforming system (E2) keeps each key durably for its stated retention window: a repeated
 //! request with a retained key replays the recorded outcome (with `Idempotent-Replayed: true`)
@@ -85,9 +85,19 @@ impl ExternalFake {
         format!("{}/effect", self.server.base_url())
     }
 
-    /// `https://127.0.0.1:<port>/outcome/<key>`.
+    /// `https://127.0.0.1:<port>/outcome/<key>`, with every byte of `key` other than
+    /// `A-Z a-z 0-9 - . _ ~` percent-encoded, so any key (standard base64 included) looks up
+    /// the same record as its `Idempotency-Key` header.
     pub fn outcome_url(&self, key: &str) -> String {
-        format!("{}/outcome/{key}", self.server.base_url())
+        let mut url = format!("{}/outcome/", self.server.base_url());
+        for byte in key.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                url.push(char::from(byte));
+            } else {
+                url.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        url
     }
 
     /// Counters for assertions.

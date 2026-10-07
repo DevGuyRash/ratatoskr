@@ -122,3 +122,22 @@ async fn non_conforming_system_acts_on_every_request_and_counts_duplicates() {
         }
     );
 }
+
+#[tokio::test]
+async fn outcome_lookups_find_keys_with_url_significant_characters() {
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, LONG).await;
+    let keys = ["a/b+c==", "50%off", "q?x#y&z", "two words", "%2F"];
+    for key in keys {
+        effect(&ca, &fake, Some(key)).await;
+    }
+
+    for (i, key) in keys.into_iter().enumerate() {
+        let found = common::get(&ca, &fake.outcome_url(key)).await;
+        assert_eq!(
+            (found.status, found.text()),
+            (200, format!("{{\"outcome\":{}}}", i + 1).as_str()),
+            "{key:?}"
+        );
+    }
+}
