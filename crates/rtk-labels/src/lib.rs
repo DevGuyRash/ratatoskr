@@ -22,23 +22,28 @@ pub mod labels;
 pub mod ledger;
 pub mod ux;
 
-pub use catalog::{
-    ACTORS, EXPOSURE_PATHS, HOST_VISIBLE_METADATA, SECRET_LIMITS, SECRET_RESIDUALS, TENSIONS,
-};
+pub use catalog::{ACTORS, EXPOSURE_PATHS, HOST_VISIBLE_METADATA, SECRET_LIMITS, SECRET_RESIDUALS};
 
+pub use combinations::validate as validate_combinations;
 pub use combinations::{CombinationReport, ConfigFacts, LabelReduction, Rule, RuleViolation};
-pub use combinations::{reject as reject_combination, validate as validate_combinations};
 pub use evidence::{
-    CapabilityEvidence, EVIDENCE_STATUSES, EvidenceManifest, EvidenceRequirement, VerifiedManifest,
+    CapabilityEvidence, EVIDENCE_STATUSES, EvidenceManifest, EvidenceRequirement,
+    GATED_CAPABILITIES, GatedCapability, InterpreterSwapGate, REVIEW_GATED, VerifiedManifest,
+    VettingRecord,
 };
 pub use guarantees::evaluate as evaluate_guarantee;
-pub use guarantees::{AssuranceLevel, Bounds, GuaranteeRecord, GuaranteeView};
+pub use guarantees::{
+    AssuranceLevel, Bounds, BridgeAssurance, ExternalKeyAssurance, GuaranteeRecord, GuaranteeView,
+    ReportingMode, authority_presentation, bridge_assurance, reporting_label,
+};
 pub use inventory::{CryptographicMembershipInventory, EgressDeclaration, PlaintextInventory};
-pub use labels::evaluate as compute_label;
 pub use labels::{LabelDecision, LabelHistory, LabelInputs, RenderedLabel};
 pub use ledger::plan_retention;
 pub use ledger::{DetailView, DisclosureLedger, JournalAppend, ShredPlan};
-pub use ux::{QuestionId, SecurityAnswer, TypedAnswer};
+pub use ux::{
+    ControllerSeparation, PreSendInput, ProbabilityBound, QuestionId, SecretAnswerInput,
+    SecurityAnswer, TypedAnswer,
+};
 
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};

@@ -44,28 +44,6 @@ pub enum QuestionId {
     Ux18,
 }
 impl QuestionId {
-    pub const fn all() -> [Self; 18] {
-        [
-            Self::Ux1,
-            Self::Ux2,
-            Self::Ux3,
-            Self::Ux4,
-            Self::Ux5,
-            Self::Ux6,
-            Self::Ux7,
-            Self::Ux8,
-            Self::Ux9,
-            Self::Ux10,
-            Self::Ux11,
-            Self::Ux12,
-            Self::Ux13,
-            Self::Ux14,
-            Self::Ux15,
-            Self::Ux16,
-            Self::Ux17,
-            Self::Ux18,
-        ]
-    }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ux1 => "UX-1",
@@ -97,10 +75,27 @@ impl std::fmt::Display for QuestionId {
 impl std::str::FromStr for QuestionId {
     type Err = &'static str;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::all()
-            .into_iter()
-            .find(|q| q.as_str() == s)
-            .ok_or("QuestionId")
+        match s {
+            "UX-1" => Ok(Self::Ux1),
+            "UX-2" => Ok(Self::Ux2),
+            "UX-3" => Ok(Self::Ux3),
+            "UX-4" => Ok(Self::Ux4),
+            "UX-5" => Ok(Self::Ux5),
+            "UX-6" => Ok(Self::Ux6),
+            "UX-7" => Ok(Self::Ux7),
+            "UX-8" => Ok(Self::Ux8),
+            "UX-9" => Ok(Self::Ux9),
+            "UX-10" => Ok(Self::Ux10),
+            "UX-11" => Ok(Self::Ux11),
+            "UX-12" => Ok(Self::Ux12),
+            "UX-13" => Ok(Self::Ux13),
+            "UX-14" => Ok(Self::Ux14),
+            "UX-15" => Ok(Self::Ux15),
+            "UX-16" => Ok(Self::Ux16),
+            "UX-17" => Ok(Self::Ux17),
+            "UX-18" => Ok(Self::Ux18),
+            _ => Err("QuestionId"),
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,10 +203,62 @@ pub struct SecretAnswer {
     pub destination_holds_value: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretAnswerInput {
+    pub mode: String,
+    pub use_class: String,
+    pub custodian_class: String,
+    pub attestation: String,
+    pub enforcement_paths: Vec<String>,
+    pub bits_spent: u32,
+    pub bits_remaining: Option<u32>,
+    pub lifetime_cap: u32,
+    pub wording: SecretUseWording,
+}
+impl SecretAnswer {
+    pub fn from_input(input: SecretAnswerInput) -> Self {
+        let destination_holds_value = matches!(
+            &input.wording,
+            SecretUseWording::TwinGatedBearerRead { .. }
+                | SecretUseWording::OtherBearer
+                | SecretUseWording::PassThrough
+                | SecretUseWording::BareBearer
+        );
+        let wording = input.wording.render();
+        Self {
+            mode: input.mode,
+            use_class: input.use_class,
+            custodian_class: input.custodian_class,
+            attestation: input.attestation,
+            enforcement_paths: input.enforcement_paths,
+            bits_spent: input.bits_spent,
+            bits_remaining: input.bits_remaining,
+            lifetime_cap: input.lifetime_cap,
+            wording,
+            destination_holds_value,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbabilityBound {
+    pub numerator: u64,
+    pub denominator: u64,
+}
+impl ProbabilityBound {
+    pub fn new(numerator: u64, denominator: u64) -> Option<Self> {
+        (denominator != 0 && numerator <= denominator).then_some(Self {
+            numerator,
+            denominator,
+        })
+    }
+    fn render(self) -> String {
+        format!("{}/{}", self.numerator, self.denominator)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecretUseWording {
     Veiled { q_l: u32 },
     KeyBound,
-    TwinGatedBearerRead { m: u32, p_f: String },
+    TwinGatedBearerRead { m: u32, p_f: ProbabilityBound },
     OtherBearer,
     PassThrough,
     KeyAdapter { objects: String, principal: String },
@@ -222,11 +269,26 @@ impl SecretUseWording {
         match self {
             Self::Veiled { q_l } => format!("never given to your agent; it can learn at most {q_l} bits about the live value through charged channels"),
             Self::KeyBound => "never given to your agent; the destination never holds the key".into(),
-            Self::TwinGatedBearerRead { m, p_f } => format!("never given to your agent; if the destination reflects it per request without singling out one of the two keys, your agent's chance of learning {m} bits before detection is at most 2^−{m} for a near-uniform projected field, and in general at most p_f = {p_f} for that field, shown on the handle. A destination holds the bearer value and can return a function of it, or disclose it, undetected."),
-            Self::OtherBearer => "never given to your agent; secret from it only if the destination does not reflect it (reviewed, not tested)".into(),
-            Self::PassThrough => "never given to your agent, but not secret from it if it tries".into(),
+            Self::TwinGatedBearerRead { m, p_f } => format!("never given to your agent; if the destination reflects it per request without singling out one of the two keys, your agent's chance of learning {m} bits before detection is at most 2^−{m} for a near-uniform projected field, and in general at most p_f = {} for that field, shown on the handle. A destination holds the bearer value and can return a function of it, or disclose it, undetected. The destination holds the value.", p_f.render()),
+            Self::OtherBearer => "never given to your agent; secret from it only if the destination does not reflect it (reviewed, not tested). The destination holds the value.".into(),
+            Self::PassThrough => "never given to your agent, but not secret from it if it tries. The destination holds the value.".into(),
             Self::KeyAdapter { objects, principal } => format!("your agent can cause the gate to sign {objects} as {principal} within budget"),
-            Self::BareBearer => "the destination holds independently exercisable authority until the issuer expires or revokes it".into(),
+            Self::BareBearer => "the destination holds the value and independently exercisable authority until the issuer expires or revokes it".into(),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControllerSeparation {
+    Cc1,
+    Cc2,
+    Cc3,
+}
+impl ControllerSeparation {
+    pub fn render(self) -> &'static str {
+        match self {
+            Self::Cc1 => "CC-1: a separate device confirms the decision.",
+            Self::Cc2 => "CC-2: a hardware authenticator confirms the decision.",
+            Self::Cc3 => "CC-3: the agent and controller share a trust boundary.",
         }
     }
 }
@@ -236,7 +298,7 @@ pub struct ConsentAnswer {
     pub disclosed_to_host: Vec<String>,
     pub role_growth: Vec<String>,
     pub bridge_opt_ins: Vec<String>,
-    pub controller_separation: String,
+    pub controller_separation: ControllerSeparation,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerAnswer {
@@ -301,7 +363,10 @@ pub enum TypedAnswer {
     Link(LinkAnswer),
     Secret(SecretAnswer),
     Consent(ConsentAnswer),
-    ConsentSelfLoosening { separation: String, allowed: bool },
+    ConsentSelfLoosening {
+        separation: ControllerSeparation,
+        allowed: bool,
+    },
     Controller(ControllerAnswer),
     Keys(KeyAnswer),
     Verification(VerificationAnswer),
@@ -313,8 +378,8 @@ pub enum TypedAnswer {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityAnswer {
-    pub question: QuestionId,
-    pub answer: TypedAnswer,
+    question: QuestionId,
+    answer: TypedAnswer,
 }
 impl SecurityAnswer {
     pub fn membership(event: MembershipEvent) -> Self {
@@ -352,38 +417,103 @@ impl SecurityAnswer {
             }),
         }
     }
-    pub fn all_questions() -> [QuestionId; 18] {
-        [
-            QuestionId::Ux1,
-            QuestionId::Ux2,
-            QuestionId::Ux3,
-            QuestionId::Ux4,
-            QuestionId::Ux5,
-            QuestionId::Ux6,
-            QuestionId::Ux7,
-            QuestionId::Ux8,
-            QuestionId::Ux9,
-            QuestionId::Ux10,
-            QuestionId::Ux11,
-            QuestionId::Ux12,
-            QuestionId::Ux13,
-            QuestionId::Ux14,
-            QuestionId::Ux15,
-            QuestionId::Ux16,
-            QuestionId::Ux17,
-            QuestionId::Ux18,
-        ]
+    pub fn question(&self) -> QuestionId {
+        self.question
+    }
+    pub fn answer(&self) -> &TypedAnswer {
+        &self.answer
+    }
+    pub fn conversation(answer: ConversationAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux4,
+            answer: TypedAnswer::Conversation(answer),
+        }
+    }
+    pub fn link(answer: LinkAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux7,
+            answer: TypedAnswer::Link(answer),
+        }
+    }
+    pub fn secret(answer: SecretAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux8,
+            answer: TypedAnswer::Secret(answer),
+        }
+    }
+    pub fn consent(answer: ConsentAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux9,
+            answer: TypedAnswer::Consent(answer),
+        }
+    }
+    pub fn consent_self_loosening(separation: ControllerSeparation, allowed: bool) -> Self {
+        Self {
+            question: QuestionId::Ux10,
+            answer: TypedAnswer::ConsentSelfLoosening {
+                separation,
+                allowed,
+            },
+        }
+    }
+    pub fn controller(mut answer: ControllerAnswer) -> Self {
+        if answer.controllers.len() == 1 {
+            answer.text = "Controller takeover: one key.".into();
+        }
+        Self {
+            question: QuestionId::Ux11,
+            answer: TypedAnswer::Controller(answer),
+        }
+    }
+    pub fn keys(answer: KeyAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux12,
+            answer: TypedAnswer::Keys(answer),
+        }
+    }
+    pub fn burn(answer: BurnAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux14,
+            answer: TypedAnswer::Burn(answer),
+        }
+    }
+    pub fn revocation(answer: RevocationAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux15,
+            answer: TypedAnswer::Revocation(answer),
+        }
+    }
+    pub fn loss(answer: LossAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux16,
+            answer: TypedAnswer::Loss(answer),
+        }
+    }
+    pub fn outcome_unknown(answer: UnknownAnswer) -> Self {
+        Self {
+            question: QuestionId::Ux17,
+            answer: TypedAnswer::OutcomeUnknown(answer),
+        }
     }
 }
 
-/// A compact input for generating the typed pre-send answer. `hold` with no confirmation is a
-/// ceremony, and bridge growth always asks whether this user's messages may cross.
-pub fn pre_send(changes: Vec<String>, hold: bool, confirmed: bool, bridge: bool) -> SecurityAnswer {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreSendInput {
+    pub changes: Vec<String>,
+    pub hold: bool,
+    pub confirmed: bool,
+    pub bridge: bool,
+}
+
+/// A typed pre-send result. `hold` with no confirmation is a ceremony, and bridge growth always
+/// asks whether this user's messages may cross.
+pub fn pre_send(input: PreSendInput) -> SecurityAnswer {
     SecurityAnswer::pre_send(PreSendAnswer {
-        changes,
-        paused: hold && !confirmed,
-        requires_ceremony: hold && !confirmed,
-        bridge_question: bridge
+        changes: input.changes,
+        paused: input.hold && !input.confirmed,
+        requires_ceremony: input.hold && !input.confirmed,
+        bridge_question: input
+            .bridge
             .then(|| "May your own messages cross this bridge? Silence means no.".into()),
     })
 }

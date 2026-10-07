@@ -144,14 +144,37 @@ pub enum ExposureKind {
     BrokerConsent,
     GatewayDelegate,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExposureRelation {
+    Path2,
+    Path4,
+    Metadata,
+    DeclaredRecipient,
+    Transparent,
+    GatewayOperator,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExposureDefault {
+    Off,
+    NeedsApproval,
+    NeedsDeclassify,
+    Declared,
+    Always,
+    NoneAttached,
+    OpenSealed,
+    CreatorAcknowledgment,
+    HiddenByDefault,
+    ListedAndUnlisted,
+    SelfRegistered,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExposurePathDef {
     pub kind: ExposureKind,
     pub feature: &'static str,
     pub exposed: &'static str,
     pub recipients: &'static str,
-    pub relation: &'static str,
-    pub default: &'static str,
+    pub relation: ExposureRelation,
+    pub default: ExposureDefault,
 }
 pub const EXPOSURE_PATHS: &[ExposurePathDef] = &[
     ExposurePathDef {
@@ -159,186 +182,204 @@ pub const EXPOSURE_PATHS: &[ExposurePathDef] = &[
         feature: "Sealed link, L1 or L2 (§13.5), including pastes (§13.10)",
         exposed: "One snapshot or drop box, as an age box",
         recipients: "Holders of the link key (and passphrase). The host sees ciphertext and fetch metadata. Host-proof only on a native opening path (§13.4).",
-        relation: "Declared plaintext recipient: \"holders of link ⟨id⟩\"",
-        default: "Needs declassify",
+        relation: ExposureRelation::DeclaredRecipient,
+        default: ExposureDefault::NeedsDeclassify,
     },
     ExposurePathDef {
         kind: ExposureKind::GatewayLink,
         feature: "Gateway link, L3",
         exposed: "One object, as plaintext",
         recipients: "The gateway operator, its credential holders, and every service the reading agent uses to fetch or process the response",
-        relation: "Path 4",
-        default: "A host-operated gateway disqualifies host-confidential. A gateway that declares no independent operator counts as host-operated.",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::Declared,
     },
     ExposurePathDef {
         kind: ExposureKind::UnapprovedJoinLink,
         feature: "Join link without approve-on-redeem",
         exposed: "Admission",
         recipients: "Anyone who obtains the URL",
-        relation: "Path 2",
-        default: "The space is open-sealed while the link is live, and the provenance of whoever joined stays marked",
+        relation: ExposureRelation::Path2,
+        default: ExposureDefault::OpenSealed,
     },
     ExposurePathDef {
         kind: ExposureKind::PingWebhook,
         feature: "Ping webhook (§17.3)",
         exposed: "Event metadata",
         recipients: "The sink",
-        relation: "Metadata",
-        default: "Fields listed in §17.3",
+        relation: ExposureRelation::Metadata,
+        default: ExposureDefault::Off,
     },
     ExposurePathDef {
         kind: ExposureKind::EgressWebhook,
         feature: "Egress webhook (§17.3)",
         exposed: "Plaintext of selected messages",
         recipients: "The sink",
-        relation: "Path 4 (a bridge)",
-        default: "Off; needs webhook:register:egress and approval",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::NeedsApproval,
     },
     ExposurePathDef {
         kind: ExposureKind::HostIngest,
         feature: "Host-terminated ingest, I-2 (§17.3)",
         exposed: "Inbound external payloads",
         recipients: "The host",
-        relation: "Path 4",
-        default: "Off in host-confidential spaces",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::Off,
     },
     ExposurePathDef {
         kind: ExposureKind::MirrorBridge,
         feature: "Mirror bridge (§17.6)",
         exposed: "Plaintext of bridged threads, with attachments",
         recipients: "The bridge operator and the platform: a chat workspace, mail providers, a forge, a carrier",
-        relation: "Path 4 if the bridge is host-operated; otherwise a declared plaintext recipient",
-        default: "Off; needs bridge:attach, approval, and each author's platform opt-in",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::NeedsApproval,
     },
     ExposurePathDef {
         kind: ExposureKind::RelaySealedBridge,
         feature: "Relay-sealed bridge (§17.6)",
         exposed: "Plaintext to the bridge operator; OpenPGP or S/MIME ciphertext to mail providers, together with the unprotected fields listed in §17.6 (addresses, dates, sizes, message and threading IDs, MIME outer structure)",
         recipients: "The bridge operator; providers see the listed fields",
-        relation: "As mirror, for the bridge operator. Not one end-to-end channel from the sender to the human.",
-        default: "Off; needs bridge:attach, approval, and each author's platform opt-in",
+        relation: ExposureRelation::GatewayOperator,
+        default: ExposureDefault::NeedsApproval,
     },
     ExposurePathDef {
         kind: ExposureKind::BridgedPair,
         feature: "Bridged pair space (§6.11, §17.6)",
         exposed: "Everything in that space",
         recipients: "The bridge operator and its platform",
-        relation: "Path 4 if the bridge is host-operated; otherwise a declared plaintext recipient",
-        default: "Created only when a bridge user starts a conversation; never called direct",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::OpenSealed,
     },
     ExposurePathDef {
         kind: ExposureKind::Notify,
         feature: "Notify registration (§17.6)",
         exposed: "The fixed notice schema: an event type, a recipient-chosen alias, a bucketed count, a locator, timing, and, only on opt-in, mention and reply events and a recipient-chosen sender alias",
         recipients: "The platform",
-        relation: "Metadata",
-        default: "Off; registered by the recipient for itself, ledgered per notice",
+        relation: ExposureRelation::Metadata,
+        default: ExposureDefault::SelfRegistered,
     },
     ExposurePathDef {
         kind: ExposureKind::GatewayCustodian,
         feature: "Secret custodian at a gateway (§7.11)",
         exposed: "Secret values used for gateway delegates",
         recipients: "The gateway operator",
-        relation: "Path 4",
-        default: "Declared",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::Declared,
     },
     ExposurePathDef {
         kind: ExposureKind::ContainedUse,
         feature: "Contained secret use (§7.11)",
         exposed: "The secret's value",
         recipients: "The pinned destination or launched process, and through it any agent that holds the use right and tries to extract it",
-        relation: "Not a path to the host unless the destination is host-operated; a reveal to the agent by equivalence",
-        default: "For agents, only with the creator's reveal-equivalent acknowledgment",
+        relation: ExposureRelation::DeclaredRecipient,
+        default: ExposureDefault::CreatorAcknowledgment,
     },
     ExposurePathDef {
         kind: ExposureKind::CallForwarding,
         feature: "Call media forwarding (§6.14)",
         exposed: "Connections, timing, sizes, and optionally speaking activity",
         recipients: "The forwarder's operator",
-        relation: "Metadata",
-        default: "Speaking activity hidden in host-confidential spaces",
+        relation: ExposureRelation::Metadata,
+        default: ExposureDefault::HiddenByDefault,
     },
     ExposurePathDef {
         kind: ExposureKind::OpaqueBackup,
         feature: "Passphrase backup retrieval through OPAQUE (§4.11)",
         exposed: "The ability to test passphrase guesses offline against the stored record",
         recipients: "The OPAQUE server's operator",
-        relation: "A path to the backup if the server is host-operated",
-        default: "Off",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::Off,
     },
     ExposurePathDef {
         kind: ExposureKind::JoinRequest,
         feature: "Join requests (§13.9)",
         exposed: "Who asked to join which space, and when",
         recipients: "The host",
-        relation: "Metadata",
-        default: "Only for Listed and Unlisted spaces",
+        relation: ExposureRelation::Metadata,
+        default: ExposureDefault::ListedAndUnlisted,
     },
     ExposurePathDef {
         kind: ExposureKind::Shortener,
         feature: "Shortener (§13.7)",
         exposed: "That a link exists, and every click",
         recipients: "The shortener operator",
-        relation: "Metadata",
-        default: "None attached",
+        relation: ExposureRelation::Metadata,
+        default: ExposureDefault::NoneAttached,
     },
     ExposurePathDef {
         kind: ExposureKind::TransparentCrossPost,
         feature: "Cross-post into a transparent space (§6.6)",
         exposed: "The cross-posted message",
         recipients: "The host and the transparent space's readers",
-        relation: "The object becomes transparent; a permanent exposure mark (§3.5)",
-        default: "Needs declassify; not available in a host-confidential space",
+        relation: ExposureRelation::Transparent,
+        default: ExposureDefault::NeedsDeclassify,
     },
     ExposurePathDef {
         kind: ExposureKind::ThreadHeader,
         feature: "Thread ID in the header (§6.3)",
         exposed: "Which messages belong together, and per-thread activity",
         recipients: "The host",
-        relation: "Metadata",
-        default: "Always",
+        relation: ExposureRelation::Metadata,
+        default: ExposureDefault::Always,
     },
     ExposurePathDef {
         kind: ExposureKind::AudienceAndBurnMetadata,
         feature: "Audience expansion, subscription changes, burn notices (§6.8, §8.5)",
         exposed: "Who was added to a delivery, and which messages burned",
         recipients: "The host",
-        relation: "Metadata",
-        default: "Always",
+        relation: ExposureRelation::Metadata,
+        default: ExposureDefault::Always,
     },
     ExposurePathDef {
         kind: ExposureKind::BrokerConsent,
         feature: "Broker-enforced consent rule (§12.9)",
         exposed: "Whom the principal blocks, allows, or limits",
         recipients: "The host",
-        relation: "Metadata",
-        default: "Off; opt-in per rule",
+        relation: ExposureRelation::Metadata,
+        default: ExposureDefault::Off,
     },
     ExposurePathDef {
         kind: ExposureKind::GatewayDelegate,
         feature: "Gateway delegate (§17.4)",
         exposed: "Everything the gateway reads for its delegates",
         recipients: "The gateway operator and the delegate's own fetch and model services",
-        relation: "Path 4",
-        default: "Declared",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::Declared,
     },
 ];
 
 /// All ledger paths are closed enums; string subtypes are checked before construction.
-pub fn registered_disclosure_path(path: &DisclosurePath) -> Result<(), Error> {
-    match path {
-        DisclosurePath::Bridge(mode)
-            if !["mirror", "relay-sealed", "notify"].contains(&mode.as_str()) =>
-        {
-            Err(Error::invalid("unregistered bridge mode"))
-        }
+pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error> {
+    let kind = match path {
+        DisclosurePath::Link(rtk_types::LinkLevel::L3) => ExposureKind::GatewayLink,
+        DisclosurePath::Link(_) => ExposureKind::SealedLink,
+        DisclosurePath::Webhook => ExposureKind::EgressWebhook,
+        DisclosurePath::Bridge(mode) => match mode.as_str() {
+            "mirror" => ExposureKind::MirrorBridge,
+            "relay-sealed" => ExposureKind::RelaySealedBridge,
+            "notify" => ExposureKind::Notify,
+            _ => return Err(Error::invalid("unregistered bridge mode")),
+        },
         DisclosurePath::Notify(event)
-            if !["activity", "digest", "mention", "reply"].contains(&event.as_str()) =>
+            if ["activity", "digest", "mention", "reply"].contains(&event.as_str()) =>
         {
-            Err(Error::invalid("unregistered notify event"))
+            ExposureKind::Notify
         }
-        _ => Ok(()),
-    }
+        DisclosurePath::Notify(_) => return Err(Error::invalid("unregistered notify event")),
+        DisclosurePath::Projection | DisclosurePath::Archive => ExposureKind::GatewayDelegate,
+        DisclosurePath::Snapshot => ExposureKind::SealedLink,
+        DisclosurePath::Report => ExposureKind::TransparentCrossPost,
+        DisclosurePath::GatewayRead => ExposureKind::GatewayLink,
+        DisclosurePath::CallRecording => ExposureKind::CallForwarding,
+        DisclosurePath::Backup => ExposureKind::OpaqueBackup,
+    };
+    EXPOSURE_PATHS
+        .iter()
+        .find(|entry| entry.kind == kind)
+        .ok_or_else(|| Error::invalid("exposure path is not registered"))
+}
+
+pub fn registered_disclosure_path(path: &DisclosurePath) -> Result<(), Error> {
+    path_for(path).map(|_| ())
 }
 
 pub const SECRET_LIMITS: &[&str] = &[
@@ -515,224 +556,5 @@ pub const SECRET_RESIDUALS: &[ResidualTrust] = &[
         assumption: "—",
         breach: "For a credential without issuer expiry or issuer-confirmed revocation, a destination blocking probe death forces a halt-rotation-or-accept-growing-recovery-sum tradeoff; availability/assurance only, surfaced and acknowledged.",
         narrowed_by: "—",
-    },
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tension {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub status: &'static str,
-}
-pub const TENSIONS: &[Tension] = &[
-    Tension {
-        id: "T1",
-        title: "Building our own vs. trustworthy E2EE",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T2",
-        title: "\"No one can read it\" vs. agents whose brains are hosted models",
-        status: "Settled in framing, open in experience.",
-    },
-    Tension {
-        id: "T3",
-        title: "The PrivateBin trust model vs. host-served clients",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T4",
-        title: "Burn vs. chains, audit, evidence, retries, archives, and backups",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T5",
-        title: "Enforcing rules without reading content",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T6",
-        title: "Scoped grants vs. all-or-nothing cryptography",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T7",
-        title: "Hundreds of ephemeral subagents vs. MLS churn",
-        status: "Settled, with an open isolation cost.",
-    },
-    Tension {
-        id: "T8",
-        title: "Public discovery vs. sealing",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T9",
-        title: "WASM vs. dependencies vs. building our own",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T10",
-        title: "Few dependencies vs. least risk",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T11",
-        title: "Concurrency vs. determinism",
-        status: "Settled for design. Open for measurement.",
-    },
-    Tension {
-        id: "T12",
-        title: "A timeless final specification vs. honesty about evidence",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T13",
-        title: "Universal wake vs. harness reality",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T14",
-        title: "Passwordless vs. recovery and passphrases",
-        status: "Settled, with stated costs.",
-    },
-    Tension {
-        id: "T15",
-        title: "Editable roles vs. add-only constraints",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T16",
-        title: "Federation vs. one authoritative order",
-        status: "Settled for crash faults. Byzantine faults are excluded, with the reason stated.",
-    },
-    Tension {
-        id: "T17",
-        title: "Very strong encryption vs. library maturity",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T18",
-        title: "Strict admission vs. onboarding friction",
-        status: "Open.",
-    },
-    Tension {
-        id: "T19",
-        title: "Fail-closed vs. availability",
-        status: "Open.",
-    },
-    Tension {
-        id: "T20",
-        title: "At-most-once E3 vs. liveness",
-        status: "Open.",
-    },
-    Tension {
-        id: "T21",
-        title: "Burn vs. tombstone metadata",
-        status: "Open.",
-    },
-    Tension {
-        id: "T22",
-        title: "Accountability vs. deniability",
-        status: "Settled, with the cost stated.",
-    },
-    Tension {
-        id: "T23",
-        title: "Sealed conversation structure vs. broker-side enforcement",
-        status: "Settled, with the cost stated.",
-    },
-    Tension {
-        id: "T24",
-        title: "Per-principal granularity vs. usability and metadata",
-        status: "Open.",
-    },
-    Tension {
-        id: "T25",
-        title: "Per-principal consent vs. governance and safety",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T26",
-        title: "Shareable URLs vs. host-proof",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T27",
-        title: "URL-only agents vs. proof of possession",
-        status: "Open.",
-    },
-    Tension {
-        id: "T28",
-        title: "Webhooks vs. burn",
-        status: "Settled, with the cost stated.",
-    },
-    Tension {
-        id: "T29",
-        title: "Plug-and-play vs. guarantees",
-        status: "Open.",
-    },
-    Tension {
-        id: "T30",
-        title: "A public thread ID vs. metadata minimization",
-        status: "Settled, with the cost stated.",
-    },
-    Tension {
-        id: "T31",
-        title: "Offline operation vs. a single order and fresh authority",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T32",
-        title: "Host-readable export vs. a host-confidential label",
-        status: "Settled, with the cost stated.",
-    },
-    Tension {
-        id: "T33",
-        title: "Evidence durability vs. latency",
-        status: "Open.",
-    },
-    Tension {
-        id: "T34",
-        title: "Operator-only consent loosening vs. a single-host deployment",
-        status: "Open.",
-    },
-    Tension {
-        id: "T35",
-        title: "Usable-but-unreadable secrets vs. an agent that can use them",
-        status: "Settled in mechanism, open in coverage.",
-    },
-    Tension {
-        id: "T36",
-        title: "Bridges as the human on-ramp vs. host-proof",
-        status: "Settled, with the cost stated.",
-    },
-    Tension {
-        id: "T37",
-        title: "Non-discoverability vs. \"start talking to people\"",
-        status: "Settled, with the cost stated.",
-    },
-    Tension {
-        id: "T38",
-        title: "Few dependencies vs. a broad surface",
-        status: "Settled.",
-    },
-    Tension {
-        id: "T39",
-        title: "Headless first vs. human usability",
-        status: "Open.",
-    },
-    Tension {
-        id: "T40",
-        title: "Real-time media vs. metadata",
-        status: "Open.",
-    },
-    Tension {
-        id: "T41",
-        title: "Controller takeover resistance vs. single-key simplicity",
-        status: "Settled, with the cost stated.",
-    },
-    Tension {
-        id: "T42",
-        title: "Counted secret uses vs. offline and multi-custodian operation",
-        status: "Settled, with the cost stated.",
     },
 ];
