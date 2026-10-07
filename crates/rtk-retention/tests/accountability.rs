@@ -106,6 +106,9 @@ fn audit_all_metadata_events_are_signed_chained_and_witness_checked() {
         );
         records.push(signed);
     }
+    log = AuditLog::from_head(
+        rtk_codec::from_slice(&rtk_codec::to_vec(&log.head()).unwrap()).unwrap(),
+    );
     let head = log.signed_head(&f.broker).unwrap();
     head.verify(&f.broker_public).unwrap();
     let witnessed = head.statement.head;

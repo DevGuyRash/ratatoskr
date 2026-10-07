@@ -92,7 +92,6 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     )
     .unwrap();
     let local_effects = BurnEffects::for_tombstone(&local, false).unwrap();
-    assert!(local_effects.remove_recipient_queue_entries && local_effects.remove_attachment_keys);
     assert!(!local_effects.remove_shared_ciphertext && !local_effects.remove_attachment_chunks);
     assert_eq!(
         consumer_quotes
@@ -188,7 +187,7 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     // Replay the durable authority entry before any catch-up delivery, then atomically
     // persist deletion/redaction/cursor effects and the confirmed head.
     let effects = feed.apply(&entry, Some(&global), true).unwrap().unwrap();
-    assert!(effects.rotate_archive_epoch && effects.force_mls_update);
+    assert!(effects.force_mls_update);
     assert_eq!(
         other_quotes
             .apply_burn(&global, principal(3))

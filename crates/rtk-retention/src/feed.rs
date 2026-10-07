@@ -32,23 +32,17 @@ pub enum GatedAction {
 }
 
 /// Exact deletion obligations to execute in the same transaction as the feed cursor.
+/// Every burn removes plaintext/message keys, recipient queues, attachment keys, local search
+/// and notification data, archive wrappings (rotating the archive epoch), managed excerpts,
+/// snapshot serving and outbound retries. These are unconditional obligations, not flags.
 /// Content outside these controlled stores is not recallable (see `limits`).
 #[derive(Clone, Debug)]
 pub struct BurnEffects {
     pub target: MessageRef,
     pub scope: BurnScope,
     pub recipient: Option<rtk_types::PrincipalId>,
-    pub remove_plaintext_and_message_keys: bool,
     pub remove_shared_ciphertext: bool,
-    pub remove_recipient_queue_entries: bool,
     pub remove_attachment_chunks: bool,
-    pub remove_attachment_keys: bool,
-    pub remove_search_entries_and_notification_flags: bool,
-    pub remove_archive_wrappings: bool,
-    pub rotate_archive_epoch: bool,
-    pub redact_managed_quotes: bool,
-    pub revoke_snapshot_serving: bool,
-    pub stop_egress_bridge_notify_retries: bool,
     pub force_mls_update: bool,
 }
 impl BurnEffects {
@@ -57,30 +51,24 @@ impl BurnEffects {
             target: t.target()?,
             scope: t.scope(),
             recipient: t.principal(),
-            remove_plaintext_and_message_keys: true,
             remove_shared_ciphertext: t.scope() == BurnScope::Global,
-            remove_recipient_queue_entries: true,
             remove_attachment_chunks: t.scope() == BurnScope::Global,
-            remove_attachment_keys: true,
-            remove_search_entries_and_notification_flags: true,
-            remove_archive_wrappings: true,
-            rotate_archive_epoch: true,
-            redact_managed_quotes: true,
-            revoke_snapshot_serving: true,
-            stop_egress_bridge_notify_retries: true,
             force_mls_update,
         })
     }
 }
 
 /// Pure endpoint projection. Its state, returned effects and redaction markers must be saved
-/// together. Reconstruct by replaying the durable authority stream before serving a restore.
-#[derive(Clone, Debug)]
+/// together in trusted local storage. Resume from that snapshot, then apply only entries after
+/// its cursor. A snapshot is local state, never remote evidence or an authorization token.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BurnFeed {
     space: SpaceId,
     head: JournalHead,
     confirmed: Option<BurnFeedHead>,
-    burned: BTreeMap<MessageRef, VerifiedTombstone>,
+    needs_sync: bool,
+    burned: BTreeMap<MessageRef, rtk_proto::BurnNotice>,
+    latest_burn: Option<Timestamp>,
 }
 impl BurnFeed {
     pub fn new(space: SpaceId) -> Self {
@@ -88,7 +76,9 @@ impl BurnFeed {
             space,
             head: JournalHead::genesis(Scope::Space(space)),
             confirmed: None,
+            needs_sync: true,
             burned: BTreeMap::new(),
+            latest_burn: None,
         }
     }
     pub fn space(&self) -> SpaceId {
@@ -97,7 +87,17 @@ impl BurnFeed {
     pub fn journal_head(&self) -> JournalHead {
         self.head
     }
-    pub fn tombstone(&self, target: &MessageRef) -> Option<&VerifiedTombstone> {
+    /// Decode only an atomic snapshot from the endpoint's trusted store. Clear the serving
+    /// confirmation on restore: catch-up requires a newly verified complete signed head.
+    pub fn resume(bytes: &[u8]) -> Result<Self, Error> {
+        let mut feed: Self = rtk_codec::from_slice_with_limits(bytes, feed_limits())?;
+        if feed.head.scope != Scope::Space(feed.space) {
+            return Err(Error::Invalid("saved feed scope mismatch"));
+        }
+        feed.needs_sync = true;
+        Ok(feed)
+    }
+    pub fn notice(&self, target: &MessageRef) -> Option<&rtk_proto::BurnNotice> {
         self.burned.get(target)
     }
 
@@ -124,7 +124,10 @@ impl BurnFeed {
                 "duplicate global burn event",
             )?;
             let effects = BurnEffects::for_tombstone(t, force_mls_update)?;
-            self.burned.insert(target, t.clone());
+            self.burned.insert(target, notice);
+            self.latest_burn = Some(self.latest_burn.map_or(t.record().statement.time, |old| {
+                old.max(t.record().statement.time)
+            }));
             Some(effects)
         } else {
             require(tombstone.is_none(), "tombstone without burn entry")?;
@@ -157,21 +160,22 @@ impl BurnFeed {
             )?;
         }
         require(
-            self.burned.iter().all(|(target, t)| {
-                target.seq <= head.through && t.record().statement.time <= head.at
-            }),
+            self.burned.keys().all(|target| target.seq <= head.through)
+                && self.latest_burn.is_none_or(|at| at <= head.at),
             "head behind known burn",
         )?;
         self.confirmed = Some(head.clone());
+        self.needs_sync = false;
         Ok(())
     }
 
     /// All catch-up burns must be applied and their effects committed before the caller
     /// releases any queued message, including messages whose own target was never held.
     pub fn catch_up_ready(&self) -> bool {
-        self.confirmed.as_ref().is_some_and(|h| {
-            h.journal.position == self.head.position && h.journal.hash == self.head.hash.0
-        })
+        !self.needs_sync
+            && self.confirmed.as_ref().is_some_and(|h| {
+                h.journal.position == self.head.position && h.journal.hash == self.head.hash.0
+            })
     }
 
     pub fn check_gate(

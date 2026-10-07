@@ -13,6 +13,7 @@ use rtk_types::{
     BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, Param, PrincipalId, RetentionClass,
     SecretHandleId, SpaceId, Timestamp,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -217,7 +218,7 @@ pub fn check_export(c: ExportChecks<'_>, now: Timestamp) -> Result<DerivativeDec
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactionMarker {
     pub reply: MessageRef,
     pub excerpt_digest: [u8; 32],
@@ -227,7 +228,7 @@ pub struct RedactionMarker {
 
 /// An index of managed references, never plaintext. Persist its markers so re-decryption of
 /// a reply cannot re-materialize an excerpt. Each endpoint keeps its own instance.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ManagedQuotes {
     quotes: BTreeMap<(MessageRef, [u8; 32]), MessageRef>,
     redactions: BTreeMap<(MessageRef, [u8; 32]), RedactionMarker>,
@@ -335,7 +336,7 @@ pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRenderin
     {
         return Ok(QuoteRendering::Hidden(Outcome::TargetMismatch));
     }
-    if c.feed.tombstone(&c.target).is_some()
+    if c.feed.notice(&c.target).is_some()
         || c.held.as_ref().is_some_and(|h| h.burned)
         || c.quote
             .is_some_and(|q| c.managed.marker(c.reply.source, q.excerpt_digest).is_some())

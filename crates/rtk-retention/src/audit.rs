@@ -109,6 +109,10 @@ impl AuditLog {
             head: JournalHead::genesis(scope),
         }
     }
+    /// Resume a previously verified, durably stored local head, never a remote claim.
+    pub fn from_head(head: JournalHead) -> Self {
+        Self { head }
+    }
     pub fn head(&self) -> JournalHead {
         self.head
     }

@@ -14,6 +14,7 @@ use rtk_types::{
     BurnTrigger, DeviceId, HeaderDigest, MessageRef, PrincipalId, RequestId, Seq, SpaceId,
     Timestamp,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Authenticated device roster at the event's historical position, supplied by identity.
@@ -423,7 +424,7 @@ fn verify_state_message<'a>(
 }
 
 /// One chain per sending device per space, with independently sequenced space positions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SenderChain {
     pub space: SpaceId,
     head: ChainHead,

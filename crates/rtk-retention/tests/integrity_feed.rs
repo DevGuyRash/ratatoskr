@@ -461,6 +461,7 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
         compact_tombstones(true, &proof, &chain, std::slice::from_ref(&old)).unwrap(),
         compact
     );
+    chain = rtk_codec::from_slice(&rtk_codec::to_vec(&chain).unwrap()).unwrap();
     let live_head = chain.head();
     chain.prune(&proof).unwrap();
     assert_eq!(chain.head(), live_head);
@@ -560,16 +561,8 @@ fn burn_feed_is_ordered_first_in_catchup_and_every_gate_checks_freshness() {
     ));
     let effects = feed.apply(&entry, Some(&t), true).unwrap().unwrap();
     assert!(
-        effects.remove_plaintext_and_message_keys
-            && effects.remove_shared_ciphertext
-            && effects.remove_recipient_queue_entries
+        effects.remove_shared_ciphertext
             && effects.remove_attachment_chunks
-            && effects.remove_attachment_keys
-            && effects.remove_search_entries_and_notification_flags
-            && effects.remove_archive_wrappings
-            && effects.redact_managed_quotes
-            && effects.stop_egress_bridge_notify_retries
-            && effects.revoke_snapshot_serving
             && effects.force_mls_update
     );
     assert!(!feed.catch_up_ready());
@@ -813,4 +806,65 @@ fn checkpoint_comparison_uses_the_covered_prefix_of_a_live_chain() {
             &f.devices,
         )
         .unwrap();
+}
+
+#[test]
+fn feed_resumes_after_its_cursor_and_preserves_the_confirmed_high_water_mark() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let (t, first) = burn_entry(&f);
+    let mut feed = BurnFeed::new(space());
+    feed.apply(&first, Some(&t), false).unwrap();
+    let first_head = Signed::sign(
+        BurnFeedHead {
+            space: space(),
+            journal: FeedHead {
+                position: 1,
+                hash: first.hash().0,
+            },
+            through: Seq(10),
+            at: day(1),
+        },
+        &f.broker,
+    )
+    .unwrap();
+    feed.finish_sync(&first_head, &f.broker_public, day(1))
+        .unwrap();
+    let mut resumed = BurnFeed::resume(&rtk_codec::to_vec(&feed).unwrap()).unwrap();
+    assert_eq!(resumed.journal_head(), feed.journal_head());
+    assert!(resumed.notice(&t.target().unwrap()).is_some());
+    assert!(!resumed.catch_up_ready());
+    let second = JournalEntry::after(
+        &resumed.journal_head(),
+        Generation(1),
+        DedupKey([2; 32]),
+        rtk_codec::to_vec(&AuthorityEvent::RoleDowngrade {
+            space: space(),
+            role: "member".into(),
+            version: 2,
+            document: vec![],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    resumed.apply(&second, None, false).unwrap();
+    let signed = |through| {
+        Signed::sign(
+            BurnFeedHead {
+                space: space(),
+                journal: FeedHead {
+                    position: 2,
+                    hash: second.hash().0,
+                },
+                through,
+                at: day(1),
+            },
+            &f.broker,
+        )
+        .unwrap()
+    };
+    assert_contradicted(resumed.finish_sync(&signed(Seq(9)), &f.broker_public, day(1)));
+    resumed
+        .finish_sync(&signed(Seq(11)), &f.broker_public, day(1))
+        .unwrap();
+    assert!(resumed.catch_up_ready());
 }
