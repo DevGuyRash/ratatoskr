@@ -480,14 +480,3 @@ pub fn verification(v: VerificationAnswer) -> SecurityAnswer {
         answer: TypedAnswer::Verification(v),
     }
 }
-pub fn unavailable_guarantee(reason: impl Into<String>) -> SecurityAnswer {
-    SecurityAnswer {
-        question: QuestionId::Ux18,
-        answer: TypedAnswer::Guarantee(GuaranteeAnswer {
-            available: false,
-            assurance: None,
-            reason: Some(reason.into()),
-            evidence: EvidenceStatus::ImplementedUnproven,
-        }),
-    }
-}
