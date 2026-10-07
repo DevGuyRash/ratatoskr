@@ -187,7 +187,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20).
 - **Alternatives considered:** `secrecy` (named in §22.6 A-20; it wraps `zeroize` with a `Debug`-redacting box — Ratatoskr's own secret types already refuse `Debug`/`Display`/`Serialize`, so the extra wrapper adds nothing yet); hand-written volatile writes (would need `unsafe`).
 - **Attack surface:** privileged position — touches every secret buffer; unsafe/native — 18 `unsafe` sites (volatile writes and fences, its purpose); reachable code — small; publishers — 5 crates beneath it (`zeroize_derive` proc macro); maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `derive`.
+- **Features:** `default-features = false`; `derive`. `rtk-ipc` adds `alloc` in its own manifest for `Zeroizing<String>` and `Zeroizing<Vec<u8>>` (the `Zeroize` impls for `String` and `Vec`), so the crate builds on its own, not only beside crates that already enable it.
 
 ### `subtle`
 

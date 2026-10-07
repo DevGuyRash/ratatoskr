@@ -14,7 +14,7 @@ rtk-types.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
