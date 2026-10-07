@@ -89,6 +89,56 @@ fn device_set_requires_an_enrolled_admitter_and_records_the_signer() {
 }
 
 #[test]
+fn recorded_device_certificate_remains_valid_after_its_admitter_is_removed() {
+    let mut rng = SeededRng::from_u64(65);
+    let (principal, first_id, _) = ids(230);
+    let first_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let mut set = DeviceSet::from_initial(
+        Signed::sign(
+            certificate(principal, first_id, &first_key, Admitter::Device(first_id)),
+            &first_key,
+        )
+        .unwrap(),
+        &first_key.verifying_key(),
+        None,
+    )
+    .unwrap();
+    let candidate_id = rtk_types::DeviceId::from_bytes([232; 16]);
+    let candidate_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let candidate = certificate(
+        principal,
+        candidate_id,
+        &candidate_key,
+        Admitter::Device(first_id),
+    );
+    let signed_candidate = Signed::sign(candidate, &first_key).unwrap();
+    set.admit_certificate(
+        signed_candidate.clone(),
+        &first_key.verifying_key(),
+        Timestamp::from_millis(2),
+    )
+    .unwrap();
+    let removal = DeviceSetRemoval {
+        principal,
+        device: first_id,
+        removed_at: Timestamp::from_millis(3),
+    };
+    set.remove(
+        Signed::sign(removal, &first_key).unwrap(),
+        &first_key.verifying_key(),
+    )
+    .unwrap();
+    assert!(
+        set.validate_certificate(
+            &signed_candidate,
+            &first_key.verifying_key(),
+            Timestamp::from_millis(4),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let mut rng = SeededRng::from_u64(2);
     let (principal, first_id, space) = ids(10);
@@ -703,6 +753,8 @@ fn root_rotation_requires_pinned_authority_and_monotone_generation() {
     root.apply_compromise(&compromise).unwrap();
     assert!(root.is_compromised());
     assert_eq!(root.compromised_since(), Some(Timestamp::from_millis(20)));
+    assert!(!root.statement_is_suspect(Timestamp::from_millis(19)));
+    assert!(root.statement_is_suspect(Timestamp::from_millis(20)));
 }
 
 #[test]
@@ -1507,6 +1559,28 @@ fn pre_send_hold_and_recovery_authority_are_explicit() {
         )
         .unwrap(),
         PreSendDecision::Send
+    );
+    let human_confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: CeremonyClass::HumanApproval,
+            decision: CeremonyDecision::Confirm,
+            rendered: rendered_digest(&proposal, "human approval").unwrap(),
+            channel: CeremonyChannel::SeparateDevice,
+            device,
+            confirmed_at: Timestamp::from_millis(2),
+        },
+        &device_key,
+    )
+    .unwrap();
+    assert!(
+        require_human_separation(
+            rtk_types::ControllerSeparation::Cc1,
+            Some(&human_confirmation),
+            Some(&device_set),
+            proposal.id,
+        )
+        .is_ok()
     );
     assert!(
         authorize_recovery(
