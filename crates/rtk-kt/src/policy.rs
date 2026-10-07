@@ -237,12 +237,13 @@ impl WitnessList {
         origin: &str,
         now: Timestamp,
         max_staleness: DurationMs,
+        host_operator: &crate::IndependenceStatement,
     ) -> Result<(), KtError> {
         if note.head().origin != origin {
             return Err(KtError::SignatureInvalid);
         }
         note.verify_log_signature(log_key)?;
-        let policy = WitnessPolicy::new(self.k, self.witnesses.clone())?;
+        let policy = WitnessPolicy::new(self.k, self.witnesses.clone(), host_operator.clone())?;
         evaluate_freshness(
             note,
             None,
@@ -280,6 +281,7 @@ pub fn accept_witness_list_rotation(
     now: Timestamp,
     max_staleness: DurationMs,
     pool: &crate::WitnessPool,
+    host_operator: &crate::IndependenceStatement,
 ) -> Result<(), KtError> {
     if current.version.checked_add(1) != Some(next.version)
         || next.previous_digest != Some(current.digest()?)
@@ -288,7 +290,7 @@ pub fn accept_witness_list_rotation(
     }
     next.validate_members(now, usize::from(next.k), pool)?;
     // The cosigners belong to n, even if every operator migrates out of n+1.
-    current.verify_head(note, log_key, origin, now, max_staleness)?;
+    current.verify_head(note, log_key, origin, now, max_staleness, host_operator)?;
     crate::verify_inclusion(note.head(), log_index, &next.digest()?, inclusion_proof)
         .map_err(|_| KtError::WitnessListInvalid)
 }

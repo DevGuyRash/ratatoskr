@@ -140,13 +140,19 @@ impl WitnessPool {
             })
             .collect()
     }
-    pub fn policy(&self, k: u8, now: Timestamp) -> Result<WitnessPolicy, KtError> {
+    pub fn policy(
+        &self,
+        k: u8,
+        now: Timestamp,
+        host_operator: IndependenceStatement,
+    ) -> Result<WitnessPolicy, KtError> {
         WitnessPolicy::new(
             k,
             self.eligible(now)
                 .iter()
                 .map(|member| member.witness.clone())
                 .collect(),
+            host_operator,
         )
     }
     pub(crate) fn contains(&self, record: &WitnessRecord, now: Timestamp) -> bool {

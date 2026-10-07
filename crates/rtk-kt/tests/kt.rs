@@ -45,6 +45,10 @@ fn witness(name: &str, seed: u8, operator: &str, hosting: &str) -> WitnessRecord
     .unwrap()
 }
 
+fn host_statement() -> IndependenceStatement {
+    witness("host", 97, "host", "hosth").independence
+}
+
 #[test]
 fn vrf_indexed_log_returns_proofs_and_consistency() {
     let principal = PrincipalId::from_bytes([7; 16]);
@@ -117,6 +121,7 @@ fn signed_checkpoint_and_witness_count_only_independent_timely_cosigs() {
             witness("w1", 2, "op-a", "host-a"),
             witness("w2", 3, "op-b", "host-b"),
         ],
+        host_statement(),
     )
     .unwrap();
     assert_eq!(
@@ -124,6 +129,14 @@ fn signed_checkpoint_and_witness_count_only_independent_timely_cosigs() {
         2
     );
     policy.witnesses[1].declared_operator = "op-a".to_owned();
+    policy.witnesses[1] = policy.witnesses[1]
+        .clone()
+        .sign_declaration(&SigningKey::generate(
+            &mut SeededRng::from_seed([3; 32]),
+            KeyClass::Witness,
+        ))
+        .unwrap();
+    policy.witnesses[1].verify_declaration().unwrap();
     assert_eq!(
         policy.count_independent(&note, now, DurationMs::from_hours(1)),
         1
@@ -793,8 +806,12 @@ fn witness_independence_collapses_transitive_sharing_in_every_order() {
             .unwrap();
     }
     for order in [[0, 1, 2], [1, 0, 2], [2, 0, 1]] {
-        let policy =
-            WitnessPolicy::new(2, order.into_iter().map(|i| records[i].clone()).collect()).unwrap();
+        let policy = WitnessPolicy::new(
+            2,
+            order.into_iter().map(|i| records[i].clone()).collect(),
+            host_statement(),
+        )
+        .unwrap();
         assert_eq!(
             policy.count_independent(&note, now, DurationMs::from_hours(1)),
             1
@@ -826,7 +843,7 @@ fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
             )
             .unwrap();
     }
-    let original = WitnessPolicy::new(2, records.clone()).unwrap();
+    let original = WitnessPolicy::new(2, records.clone(), host_statement()).unwrap();
     assert_eq!(
         original.count_independent(&note, now, DurationMs::from_hours(1)),
         2
@@ -846,7 +863,7 @@ fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
         for role in 0..4 {
             let mut policy = original.clone();
             match role {
-                0 => policy.host_operator = Some(host.clone()),
+                0 => policy.host_operator = host.clone(),
                 1 => policy.identity_authority_operator = Some(host.clone()),
                 2 => policy.host_release_signer = Some(host.clone()),
                 _ => policy.custodian_operator = Some(host.clone()),

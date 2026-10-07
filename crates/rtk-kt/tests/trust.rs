@@ -61,7 +61,12 @@ fn logged(leaf: Vec<u8>, origin: &str, at: Timestamp, signers: &[u8]) -> (Checkp
     (note, tree.prove_inclusion(0).as_bytes().to_vec())
 }
 fn witness_policy() -> WitnessPolicy {
-    WitnessPolicy::new(2, vec![record(1), record(2), record(3)]).unwrap()
+    WitnessPolicy::new(
+        2,
+        vec![record(1), record(2), record(3)],
+        record(90).independence,
+    )
+    .unwrap()
 }
 fn release_set() -> ReleaseSignerSet {
     ReleaseSignerSet::new(
@@ -306,6 +311,7 @@ fn witness_list_migration_requires_logged_old_cosignatures_and_keeps_old_heads_v
         now(),
         DurationMs::from_hours(1),
         &pool(),
+        &record(90).independence,
     )
     .unwrap();
     let (missing, _) = logged(
@@ -325,7 +331,8 @@ fn witness_list_migration_requires_logged_old_cosignatures_and_keeps_old_heads_v
             "release.test/log",
             now(),
             DurationMs::from_hours(1),
-            &pool()
+            &pool(),
+            &record(90).independence,
         )
         .is_err()
     );
@@ -341,7 +348,8 @@ fn witness_list_migration_requires_logged_old_cosignatures_and_keeps_old_heads_v
             "release.test/log",
             now(),
             DurationMs::from_hours(1),
-            &pool()
+            &pool(),
+            &record(90).independence,
         )
         .is_err()
     );
@@ -352,15 +360,29 @@ fn witness_list_migration_requires_logged_old_cosignatures_and_keeps_old_heads_v
             "release.test/log",
             now(),
             DurationMs::from_hours(1),
+            &record(90).independence,
         )
         .unwrap();
+    assert!(
+        genesis
+            .verify_head(
+                &note,
+                &log_key().public_key(),
+                "release.test/log",
+                now(),
+                DurationMs::from_hours(1),
+                &record(1).independence,
+            )
+            .is_err()
+    );
     assert!(
         next.verify_head(
             &note,
             &log_key().public_key(),
             "release.test/log",
             now(),
-            DurationMs::from_hours(1)
+            DurationMs::from_hours(1),
+            &record(90).independence,
         )
         .is_err()
     );
@@ -395,6 +417,44 @@ fn policy_cannot_bypass_the_witness_floor_at_use_time() {
             &log_key().public_key()
         ),
         Err(KtError::Bound(rtk_types::Param::KtWitnessK))
+    );
+}
+
+#[test]
+fn witness_policy_rejects_incomplete_host_facts_at_use_time() {
+    let (note, _) = logged(vec![1], "release.test/log", now(), &[1, 2, 3]);
+    let mut policy = witness_policy();
+    policy.host_operator = IndependenceStatement::default();
+    assert!(
+        WitnessPolicy::new(
+            policy.k,
+            policy.witnesses.clone(),
+            policy.host_operator.clone()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        evaluate_freshness(
+            &note,
+            None,
+            &[],
+            &policy,
+            now(),
+            DurationMs::from_hours(1),
+            "release.test/log",
+            &log_key().public_key(),
+        ),
+        Err(KtError::Malformed("host independence statement"))
+    );
+    let host_excluded = WitnessPolicy::new(
+        2,
+        vec![record(1), record(2), record(3)],
+        record(1).independence,
+    )
+    .unwrap();
+    assert_eq!(
+        host_excluded.count_independent(&note, now(), DurationMs::from_hours(1)),
+        2
     );
 }
 
@@ -1145,17 +1205,23 @@ fn pool_counts_only_signed_qualified_history_and_removes_actual_equivocation() {
         0
     );
     let (note, _) = logged(vec![1], "release.test/log", now(), &[1, 2]);
-    let policy = pool.policy(2, now()).unwrap();
+    let policy = pool.policy(2, now(), record(90).independence).unwrap();
     assert_eq!(
         policy.count_independent(&note, now(), DurationMs::from_hours(1)),
         2
+    );
+    assert_eq!(
+        pool.policy(2, now(), record(1).independence)
+            .unwrap()
+            .count_independent(&note, now(), DurationMs::from_hours(1)),
+        1
     );
     assert!(pool.remove_equivocator("w1", &note, &note).is_err());
     let (conflict, _) = logged(vec![2], "release.test/log", now(), &[1]);
     pool.remove_equivocator("w1", &note, &conflict).unwrap();
     assert_eq!(pool.eligible(now()).len(), 5);
     assert_eq!(
-        pool.policy(2, now())
+        pool.policy(2, now(), record(90).independence)
             .unwrap()
             .count_independent(&note, now(), DurationMs::from_hours(1)),
         1

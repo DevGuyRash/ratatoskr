@@ -179,32 +179,33 @@ pub struct WitnessPolicy {
     /// Pinned witness records.
     pub witnesses: Vec<WitnessRecord>,
     /// Host operator is never an independent witness.
-    pub host_operator: Option<IndependenceStatement>,
-    /// Identity-authority operator is never an independent witness.
+    pub host_operator: IndependenceStatement,
+    /// Identity-authority operator is never an independent witness; omit only when not applicable.
     pub identity_authority_operator: Option<IndependenceStatement>,
-    /// A host-controlled release signer is never an independent witness.
+    /// A host-controlled release signer is never independent; omit only when not applicable.
     pub host_release_signer: Option<IndependenceStatement>,
-    /// Custodian operator is excluded by A3.
+    /// Custodian operator is excluded by A3; omit only when not applicable.
     pub custodian_operator: Option<IndependenceStatement>,
 }
 
 impl WitnessPolicy {
-    /// Construct a policy and enforce the security lower bound `k >= 2`.
-    pub fn new(k: u8, witnesses: Vec<WitnessRecord>) -> Result<Self, KtError> {
-        rtk_types::Param::KtWitnessK
-            .check(rtk_types::defaults::Value::Count(u64::from(k)))
-            .map_err(|_| KtError::Bound(rtk_types::Param::KtWitnessK))?;
-        if usize::from(k) > witnesses.len() {
-            return Err(KtError::Bound(rtk_types::Param::KtWitnessK));
-        }
-        Ok(Self {
+    /// Construct a policy with complete host facts and enforce `k >= 2`. Before use, callers
+    /// must also supply the other excluded operators wherever those roles are applicable.
+    pub fn new(
+        k: u8,
+        witnesses: Vec<WitnessRecord>,
+        host_operator: IndependenceStatement,
+    ) -> Result<Self, KtError> {
+        let policy = Self {
             k,
             witnesses,
-            host_operator: None,
+            host_operator,
             identity_authority_operator: None,
             host_release_signer: None,
             custodian_operator: None,
-        })
+        };
+        policy.validate()?;
+        Ok(policy)
     }
 
     /// Count actual, valid, timely cosignatures from independent witnesses. Listed witnesses
@@ -248,7 +249,7 @@ impl WitnessPolicy {
             }
         }
         let excluded = [
-            self.host_operator.as_ref(),
+            Some(&self.host_operator),
             self.identity_authority_operator.as_ref(),
             self.host_release_signer.as_ref(),
             self.custodian_operator.as_ref(),
@@ -261,6 +262,9 @@ impl WitnessPolicy {
     }
 
     pub(crate) fn validate(&self) -> Result<(), KtError> {
+        if self.host_operator.facts().is_empty() {
+            return Err(KtError::Malformed("host independence statement"));
+        }
         rtk_types::Param::KtWitnessK
             .check(rtk_types::defaults::Value::Count(u64::from(self.k)))
             .map_err(|_| KtError::Bound(rtk_types::Param::KtWitnessK))?;
