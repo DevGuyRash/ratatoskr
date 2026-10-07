@@ -57,9 +57,15 @@ pub enum KeyStoreError {
     /// The stretching parameters were refused, or another cryptographic failure.
     #[error(transparent)]
     Crypto(#[from] CryptoError),
-    /// Reading or writing the file failed.
+    /// Reading or writing the file failed before anything was changed: the previous file, if
+    /// any, is as it was.
     #[error("key file I/O: {0}")]
     Io(#[from] std::io::Error),
+    /// The new file was already renamed into place (or created) when making it durable failed:
+    /// the directory could not be opened or synced. The change is visible and may or may not
+    /// survive a crash, so it is neither a success nor a definite failure (P8).
+    #[error("key file change is in place but not confirmed durable: {0}")]
+    Unconfirmed(#[source] std::io::Error),
 }
 
 impl HasOutcome for KeyStoreError {
@@ -72,8 +78,10 @@ impl HasOutcome for KeyStoreError {
     ///   construction (§23.4);
     /// - `malformed` for a key file, parameters file or machine key that does not parse, or a
     ///   format version this build does not read;
+    /// - `unknown` when the new file is already in place but could not be confirmed durable, so
+    ///   the change may have taken effect (P8: never `failed`, which means nothing did);
     /// - `failed` for the rest: a file that exists, is in use or would grow too large, an entry of
-    ///   the wrong kind, and I/O errors;
+    ///   the wrong kind, and I/O errors before the file was changed;
     /// - whatever the cryptographic error maps to, for a wrapped [`CryptoError`].
     fn outcome(&self) -> Outcome {
         match self {
@@ -90,12 +98,16 @@ impl HasOutcome for KeyStoreError {
             | KeyStoreError::InUse
             | KeyStoreError::TooLarge
             | KeyStoreError::Io(_) => Outcome::Failed,
+            KeyStoreError::Unconfirmed(_) => Outcome::Unknown,
             KeyStoreError::Crypto(error) => error.outcome(),
         }
     }
 }
 
 /// A device's private keys, by name, and its monotonic state counter.
+///
+/// A change that returns [`KeyStoreError::Unconfirmed`] has been made and is what the store now
+/// holds, but was not confirmed durable; the caller treats it as `unknown`, not as a failure.
 pub trait KeyStore: Send + Sync {
     /// The signing key stored under `name`, if any.
     fn signing_key(&self, name: &str) -> Result<Option<SigningKey>, KeyStoreError>;

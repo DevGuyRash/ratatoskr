@@ -2490,6 +2490,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rsa",
  "rtk-codec",
+ "rtk-env",
  "rtk-types",
  "serde",
  "sha2 0.11.0",

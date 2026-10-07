@@ -15,7 +15,10 @@
 //!
 //! Every write replaces the file atomically (write a fresh, exclusively created temporary file,
 //! `fsync`, rename, `fsync` the directory) and is refused, leaving the file as it was, if the
-//! result would exceed the 1 MiB the reader accepts. Reads are bounded the same way, before any
+//! result would exceed the 1 MiB the reader accepts. Once the rename has happened the change is
+//! in place: if syncing the directory then fails, the write reports
+//! [`KeyStoreError::Unconfirmed`] (`unknown`), never a definite failure, and the store holds the
+//! new state, as a reader of the file would see it. Reads are bounded the same way, before any
 //! parsing. One store owns a key file at a time: it holds an exclusive lock on `<file>.lock`
 //! for its lifetime, so a second store for the same file, in this process or another, is
 //! refused and cannot write back a stale counter. Salts, nonces and the machine key come from
@@ -296,8 +299,12 @@ impl FileKeyStore {
         let mut current = lock(&self.state);
         let mut next = current.clone();
         let result = change(&mut next)?;
-        self.persist(&next)?;
-        *current = next;
+        let persisted = self.persist(&next);
+        // An unconfirmed write has already replaced the file, so the store follows the file.
+        if matches!(persisted, Ok(()) | Err(KeyStoreError::Unconfirmed(_))) {
+            *current = next;
+        }
+        persisted?;
         Ok(result)
     }
 }
@@ -541,8 +548,16 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
     sync_parent(path)
 }
 
-/// `fsync` the directory holding `path`, so a creation or rename in it is durable.
+/// `fsync` the directory holding `path`, so a creation or rename in it is durable. It runs
+/// after that creation or rename, so a failure is [`KeyStoreError::Unconfirmed`]: the change has
+/// taken effect, only its durability is unknown. The failpoint `keyfile.sync_parent` injects
+/// that failure.
 fn sync_parent(path: &Path) -> Result<(), KeyStoreError> {
+    sync_directory(path).map_err(KeyStoreError::Unconfirmed)
+}
+
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    rtk_env::failpoint!("keyfile.sync_parent").map_err(std::io::Error::other)?;
     #[cfg(unix)]
     {
         let parent = match path.parent() {

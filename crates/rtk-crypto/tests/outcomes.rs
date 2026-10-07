@@ -184,6 +184,10 @@ fn every_variant_has_its_outcome() {
             KeyStoreError::Io(std::io::ErrorKind::NotFound.into()),
             Outcome::Failed,
         ),
+        (
+            KeyStoreError::Unconfirmed(std::io::ErrorKind::PermissionDenied.into()),
+            Outcome::Unknown,
+        ),
     ];
     for (error, outcome) in key_store {
         assert_eq!(error.outcome(), outcome, "{error:?}");
