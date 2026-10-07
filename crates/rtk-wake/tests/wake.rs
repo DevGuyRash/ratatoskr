@@ -134,6 +134,18 @@ fn none_and_non_target_messages_deliver_flags_and_deduplicate() {
             notification_level(WakeLevel::None, flags),
             NotificationLevel::Flag
         );
+        let mut unflagged = dispatch_input(&request, &rights);
+        unflagged.message_id = digest(2);
+        unflagged.flags = NotificationFlags::default();
+        let DispatchDecision::InboxOnly { flags } =
+            dispatch_wake(&mut endpoint, unflagged).unwrap()
+        else {
+            panic!("an unflagged no-wake delivery must only enter the inbox")
+        };
+        assert_eq!(
+            notification_level(WakeLevel::None, flags),
+            NotificationLevel::Delivered
+        );
     }
 }
 
@@ -166,7 +178,6 @@ fn validation_precedes_dedup_and_burn_discards_flags_while_hold_keeps_them() {
         dispatch_wake(&mut endpoint, input),
         Ok(DispatchDecision::Discarded {
             outcome: Outcome::BurnedBeforeDelivery,
-            flags: NotificationFlags::default()
         })
     );
     let mut input = dispatch_input(&request, &rights);
@@ -241,6 +252,13 @@ fn consent_and_hostile_grants_cannot_raise_rights_or_start_unverified_dispatch()
                         level: role_level,
                         flags
                     }
+                );
+                let DispatchDecision::Wake { level, flags } = result else {
+                    panic!("an authorized wake must carry its effective level")
+                };
+                assert_eq!(
+                    notification_level(level, flags),
+                    NotificationLevel::Wake(role_level)
                 );
             }
         }
@@ -536,12 +554,12 @@ fn a_burn_deletes_flags_and_frees_nonexpiring_dedup_capacity() {
     );
     let mut input = dispatch_input(&request, &role);
     input.now = time(60_001);
+    input.expires_at = time(u64::MAX);
     input.gate = DispatchGate::Burned;
     assert_eq!(
         dispatch_wake(&mut endpoint, input),
         Ok(DispatchDecision::Discarded {
             outcome: Outcome::BurnedBeforeDelivery,
-            flags: NotificationFlags::default()
         })
     );
     let mut second = dispatch_input(&request, &role);
@@ -554,12 +572,12 @@ fn a_burn_deletes_flags_and_frees_nonexpiring_dedup_capacity() {
     ));
     let mut burned_replay = dispatch_input(&request, &role);
     burned_replay.now = time(60_002);
+    burned_replay.expires_at = time(u64::MAX);
     burned_replay.gate = DispatchGate::Burned;
     assert_eq!(
         dispatch_wake(&mut endpoint, burned_replay),
         Ok(DispatchDecision::Discarded {
             outcome: Outcome::BurnedBeforeDelivery,
-            flags: NotificationFlags::default()
         })
     );
 }
@@ -618,7 +636,6 @@ fn dedup_capacity_recovers_only_after_verified_expiry_and_replays_stay_expired()
         dispatch_wake(&mut endpoint, expired),
         Ok(DispatchDecision::Discarded {
             outcome: Outcome::ExpiredUndelivered,
-            flags: NotificationFlags::default()
         })
     );
 }

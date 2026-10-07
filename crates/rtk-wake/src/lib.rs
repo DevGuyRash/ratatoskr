@@ -32,8 +32,6 @@ pub enum WakeError {
     InvalidHeader,
     /// A role or target right is missing.
     NoRight,
-    /// A recipient policy denied the wake entirely.
-    RecipientPolicy,
     /// A group mention was sent without `mention:all`.
     MentionRightRequired,
     /// A requested multicast has no `wake:multicast` right.
@@ -61,7 +59,6 @@ impl fmt::Display for WakeError {
         f.write_str(match self {
             Self::InvalidHeader => "invalid wake header",
             Self::NoRight => "wake right denied",
-            Self::RecipientPolicy => "wake denied by recipient policy",
             Self::MentionRightRequired => "mention:all right required",
             Self::MulticastRightRequired => "wake:multicast right required",
             Self::NoWillingExecutor => "no willing executor",
@@ -83,9 +80,6 @@ impl HasOutcome for WakeError {
         match self {
             Self::NoRight | Self::MulticastRightRequired => Outcome::WakeDenied {
                 reason: Some(WakeReason::NoRight),
-            },
-            Self::RecipientPolicy => Outcome::WakeDenied {
-                reason: Some(WakeReason::RecipientPolicy),
             },
             Self::Overloaded => Outcome::Overloaded,
             Self::NoWillingExecutor => Outcome::NoWillingExecutor,
@@ -541,11 +535,6 @@ impl WakeCoalescer {
             .get(&recipient)
             .and_then(|(_, covering)| (level <= *covering).then_some(*covering))
     }
-
-    /// Drops a recipient's window after the adapter consumes its briefing.
-    pub fn clear(&mut self, recipient: PrincipalId) {
-        self.entries.remove(&recipient);
-    }
 }
 
 /// Named broker grant inputs. Consent and quiet hours are evaluated separately for each target.
@@ -813,11 +802,8 @@ pub struct DispatchInput<'a> {
 /// The action an endpoint may take after validation and the wake minimum.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DispatchDecision {
-    /// A burned message is discarded and all of its flags deleted.
-    Discarded {
-        outcome: Outcome,
-        flags: NotificationFlags,
-    },
+    /// A burned or expired message is discarded and all of its flags deleted.
+    Discarded { outcome: Outcome },
     /// Held content stays in the inbox and never reaches the model.
     Held {
         /// Flags still visible locally.
@@ -884,7 +870,6 @@ pub fn dispatch_wake(
             state.seen.remove(&input.message_id);
             return Ok(DispatchDecision::Discarded {
                 outcome: Outcome::BurnedBeforeDelivery,
-                flags: NotificationFlags::default(),
             });
         }
         DispatchGate::Held => {
@@ -897,7 +882,6 @@ pub fn dispatch_wake(
     if input.now >= input.expires_at {
         return Ok(DispatchDecision::Discarded {
             outcome: Outcome::ExpiredUndelivered,
-            flags: NotificationFlags::default(),
         });
     }
     if state.seen.contains_key(&input.message_id) {
