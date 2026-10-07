@@ -11,8 +11,8 @@ fn three_members_aad_removal_exporters_and_epoch_stale() {
     let mut carol = w.device(3);
     let group = alice.create(&w, space(), GroupPolicy::default());
     invite(&w, group, &mut alice, &mut bob);
-    let (commit, header) = invite(&w, group, &mut bob, &mut carol);
-    let summary = alice.process_commit(&w, group, &commit, &header);
+    let (commit, header, consent) = invite(&w, group, &mut bob, &mut carol);
+    let summary = alice.process_commit(&w, group, &commit, &header, std::slice::from_ref(&consent));
     assert_eq!(summary.adds.len(), 1);
     assert_eq!(alice.info(&w, group).epoch, 2);
     assert_eq!(alice.info(&w, group).members.len(), 3);
@@ -52,15 +52,15 @@ fn three_members_aad_removal_exporters_and_epoch_stale() {
         .self_update(&p, &alice.signer, &header, &w.validation())
         .unwrap();
     group
-        .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+        .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
         .unwrap();
     tx.commit();
     assert!(
-        !bob.process_commit(&w, group, &commit, &header)
+        !bob.process_commit(&w, group, &commit, &header, &[])
             .updates
             .is_empty()
     );
-    carol.process_commit(&w, group, &commit, &header);
+    carol.process_commit(&w, group, &commit, &header, &[]);
     assert_ne!(
         old.as_bytes(),
         alice.export(&w, group, ExporterPurpose::SFrame).as_bytes()
@@ -91,12 +91,26 @@ fn three_members_aad_removal_exporters_and_epoch_stale() {
         )
         .unwrap();
     group
-        .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+        .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
         .unwrap();
     tx.commit();
-    assert!(bob.process_commit(&w, group, &commit, &header).self_removed);
-    carol.process_commit(&w, group, &commit, &header);
+    assert!(
+        bob.process_commit(&w, group, &commit, &header, &[])
+            .self_removed
+    );
+    carol.process_commit(&w, group, &commit, &header, &[]);
     assert!(!bob.info(&w, group).active);
+    let labels: Vec<String> = bob
+        .store
+        .keys()
+        .into_iter()
+        .filter_map(|key| {
+            serde_json::from_slice::<Vec<serde_json::Value>>(&key)
+                .ok()
+                .and_then(|parts| parts.get(2)?.as_str().map(str::to_owned))
+        })
+        .collect();
+    assert_eq!(labels, vec!["local-state"]);
     let (new_header, new_message) = alice.encrypt(&w, group, b"after remove");
     let p = Provider::new(&w.crypto, &mut bob.rng, &bob.store);
     assert!(matches!(
@@ -166,7 +180,7 @@ fn rollback_then_reload_restores_ratchets_and_pending_commit() {
             .self_update(&p, &alice.signer, &header, &w.validation())
             .unwrap();
         group
-            .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+            .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
             .unwrap();
     }
     assert_eq!(alice.info(&w, group).epoch, epoch);
@@ -176,7 +190,7 @@ fn rollback_then_reload_restores_ratchets_and_pending_commit() {
         .self_update(&p, &alice.signer, &header, &w.validation())
         .unwrap();
     group
-        .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+        .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
         .unwrap();
     tx.commit();
     {
@@ -189,14 +203,14 @@ fn rollback_then_reload_restores_ratchets_and_pending_commit() {
             panic!()
         };
         assert!(matches!(
-            group.merge(&p, *staged, &w.validation(), |_| Err(Error::Refused(
+            group.merge(&p, *staged, &[], &w.validation(), |_| Err(Error::Refused(
                 Outcome::NotAdmitted
             ))),
             Err(Error::Refused(Outcome::NotAdmitted))
         ));
     }
     assert_eq!(bob.info(&w, group).epoch, epoch);
-    bob.process_commit(&w, group, &commit, &header);
+    bob.process_commit(&w, group, &commit, &header, &[]);
     assert_eq!(
         alice.export(&w, group, ExporterPurpose::SFrame).as_bytes(),
         bob.export(&w, group, ExporterPurpose::SFrame).as_bytes()
@@ -235,10 +249,10 @@ fn adopted_key_store_retains_neither_consumed_message_keys_nor_past_epoch_secret
         .self_update(&p, &alice.signer, &header, &w.validation())
         .unwrap();
     group
-        .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+        .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
         .unwrap();
     tx.commit();
-    bob.process_commit(&w, group, &commit, &header);
+    bob.process_commit(&w, group, &commit, &header, &[]);
     let tx = bob.store.transaction();
     let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
     let mut raw = mls::MlsGroup::load(p.storage(), &mls::GroupId::from_slice(space().as_bytes()))

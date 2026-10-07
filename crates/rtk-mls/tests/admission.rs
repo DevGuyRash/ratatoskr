@@ -65,7 +65,13 @@ fn consent_is_bound_and_rechecked_before_any_welcome_processing() {
         )
         .unwrap();
     group
-        .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+        .merge_pending(
+            &p,
+            &alice.signer,
+            std::slice::from_ref(&messages.consent),
+            &w.validation(),
+            |_| Ok(()),
+        )
         .unwrap();
     tx.commit();
     let calls = Cell::new(0);
@@ -127,7 +133,13 @@ fn welcome_validation_failure_rolls_back_key_package_consumption() {
         )
         .unwrap();
     group
-        .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+        .merge_pending(
+            &p,
+            &alice.signer,
+            std::slice::from_ref(&messages.consent),
+            &w.validation(),
+            |_| Ok(()),
+        )
         .unwrap();
     tx.commit();
     let forged = |_: &rtk_proto::DeviceCertificate| Err(Error::Credential);
@@ -483,9 +495,13 @@ fn receiving_members_reverify_join_consent_at_merge() {
         )
         .unwrap();
     group
-        .merge_pending(&p, &alice.signer, &w.validation(), |summary| {
-            summary.verify_join_consents(std::slice::from_ref(&messages.consent), w.now)
-        })
+        .merge_pending(
+            &p,
+            &alice.signer,
+            std::slice::from_ref(&messages.consent),
+            &w.validation(),
+            |summary| summary.verify_join_consents(std::slice::from_ref(&messages.consent), w.now),
+        )
         .unwrap();
     tx.commit();
     for wrong in 0..3 {
@@ -509,9 +525,12 @@ fn receiving_members_reverify_join_consent_at_merge() {
                 messages.consent.statement.expiry,
             ),
         };
+        let merge_validation = Validation {
+            now,
+            ..w.validation()
+        };
         assert!(matches!(
-            group.merge(&p, *staged, &w.validation(), |summary| summary
-                .verify_join_consents(&proofs, now)),
+            group.merge(&p, *staged, &proofs, &merge_validation, |_| Ok(())),
             Err(Error::JoinConsent)
         ));
     }
@@ -525,9 +544,13 @@ fn receiving_members_reverify_join_consent_at_merge() {
         panic!()
     };
     group
-        .merge(&p, *staged, &w.validation(), |summary| {
-            summary.verify_join_consents(&[messages.consent], w.now)
-        })
+        .merge(
+            &p,
+            *staged,
+            std::slice::from_ref(&messages.consent),
+            &w.validation(),
+            |summary| summary.verify_join_consents(std::slice::from_ref(&messages.consent), w.now),
+        )
         .unwrap();
     tx.commit();
     assert_eq!(bob.info(&w, group).epoch, 2);

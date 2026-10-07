@@ -292,10 +292,9 @@ fn new_group_replacement_is_visible_preserves_ranges_and_retires_old_keys() {
         old.retire_replaced(&p, &link, &w.validation()).unwrap();
         tx.commit();
         let p = Provider::new(&w.crypto, &mut device.rng, &device.store);
-        assert!(matches!(
-            old.info(&p, &w.validation()),
-            Err(Error::GroupNotFound)
-        ));
+        let snapshot = old.info(&p, &w.validation()).unwrap();
+        assert!(!snapshot.active);
+        assert!(snapshot.members.is_empty());
     }
     let (header, ciphertext) = alice.encrypt(&w, new, b"new group");
     assert_eq!(

@@ -4,6 +4,7 @@ use crate::{
 };
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
+use openmls_traits::storage::StorageProvider as _;
 use rtk_proto::{DeviceCertificate, KeyPackageRef, SignedHeader};
 use rtk_types::{DeviceId, DurationMs, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -137,7 +138,7 @@ impl ExporterPurpose {
 #[derive(Serialize, Deserialize)]
 struct LocalState {
     blocked: bool,
-    retired: bool,
+    retired: Option<(u64, GroupPolicy)>,
 }
 
 impl Group {
@@ -169,7 +170,7 @@ impl Group {
         v: &Validation<'_>,
     ) -> Result<MlsGroup, Error> {
         let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
-        if !group.is_active() || state.is_some_and(|s| s.blocked || s.retired) {
+        if !group.is_active() || state.is_some_and(|s| s.blocked || s.retired.is_some()) {
             return Err(Error::Inactive);
         }
         self.validate_policy(&group, v)?;
@@ -227,7 +228,7 @@ impl Group {
             &space,
             &LocalState {
                 blocked: false,
-                retired: false,
+                retired: None,
             },
         )?;
         Ok(handle)
@@ -307,7 +308,7 @@ impl Group {
             &handle.space,
             &LocalState {
                 blocked: false,
-                retired: false,
+                retired: None,
             },
         )?;
         Ok(handle)
@@ -319,11 +320,11 @@ impl Group {
         v: &Validation<'_>,
     ) -> Result<GroupSnapshot, Error> {
         let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
-        if state.as_ref().is_some_and(|s| s.retired) {
+        if let Some((epoch, policy)) = state.as_ref().and_then(|s| s.retired.as_ref()) {
             return Ok(GroupSnapshot {
                 space: self.space,
-                epoch: 0,
-                policy: GroupPolicy::default(),
+                epoch: *epoch,
+                policy: policy.clone(),
                 members: Vec::new(),
                 active: false,
             });
@@ -342,7 +343,7 @@ impl Group {
             epoch: group.epoch().as_u64(),
             policy,
             members,
-            active: group.is_active() && !state.is_some_and(|s| s.blocked || s.retired),
+            active: group.is_active() && !state.is_some_and(|s| s.blocked || s.retired.is_some()),
         })
     }
     fn own(
@@ -514,6 +515,10 @@ impl Group {
         if protocol.group_id() != &self.id() {
             return Err(Error::AadMismatch);
         }
+        let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
+        if state.as_ref().is_some_and(|s| s.retired.is_some()) {
+            return Err(Error::Inactive);
+        }
         let loaded = self.load(p)?;
         if protocol.epoch() != loaded.epoch() {
             return Err(Error::EpochStale);
@@ -655,6 +660,7 @@ impl Group {
         &self,
         p: &Provider<'_, K>,
         staged: StagedCommit<'_>,
+        consents: &[rtk_proto::Signed<rtk_proto::JoinConsent>],
         v: &Validation<'_>,
         checks: impl FnOnce(&CommitSummary) -> Result<(), Error>,
     ) -> Result<(), Error> {
@@ -668,16 +674,23 @@ impl Group {
         }
         // Re-run certificate/policy checks with the caller's current inputs at the merge point.
         let summary = self.summarize(p, &group, &staged.inner, staged.summary.committer, v)?;
+        summary.verify_join_consents(consents, v.now)?;
+        let self_removed = summary.self_removed;
         checks(&summary)?;
         group
             .merge_staged_commit(p, staged.inner)
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        if self_removed {
+            self.retire(p)?;
+        }
+        Ok(())
     }
     /// Merge our sequenced commit, with the same Ratatoskr validation hook as a received one.
     pub fn merge_pending<K: MlsKv>(
         &self,
         p: &Provider<'_, K>,
         signer: &DeviceSigner,
+        consents: &[rtk_proto::Signed<rtk_proto::JoinConsent>],
         v: &Validation<'_>,
         checks: impl FnOnce(&CommitSummary) -> Result<(), Error>,
     ) -> Result<(), Error> {
@@ -685,8 +698,14 @@ impl Group {
         let staged = group.pending_commit().ok_or(Error::StaleCommit)?;
         let own = self.own(&group, signer, v)?;
         let summary = self.summarize(p, &group, staged, own, v)?;
+        summary.verify_join_consents(consents, v.now)?;
+        let self_removed = summary.self_removed;
         checks(&summary)?;
-        group.merge_pending_commit(p).map_err(Error::from)
+        group.merge_pending_commit(p).map_err(Error::from)?;
+        if self_removed {
+            self.retire(p)?;
+        }
+        Ok(())
     }
     pub fn discard_pending<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
         self.load(p)?
@@ -700,7 +719,7 @@ impl Group {
             &self.space,
             &LocalState {
                 blocked: true,
-                retired: false,
+                retired: None,
             },
         )?;
         Ok(())
@@ -708,13 +727,29 @@ impl Group {
     /// Retire after a visible replacement-group link is sequenced. Removes persisted MLS
     /// secrets; history remains the SDK's responsibility and keeps its original profile.
     pub fn retire<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
-        self.load(p)?.delete(p.storage())?;
+        let mut group = self.load(p)?;
+        // OpenMLS advances only public state on self-removal. Its delete() addresses
+        // the new epoch, while the removed endpoint still has the preceding HPKE keys.
+        if !group.is_active()
+            && let Some(previous) = group.epoch().as_u64().checked_sub(1)
+        {
+            p.storage().delete_encryption_epoch_key_pairs(
+                &self.id(),
+                &GroupEpoch::from(previous),
+                group.own_leaf_index().u32(),
+            )?;
+        }
+        let retired = Some((
+            group.epoch().as_u64(),
+            GroupPolicy::from_extensions(group.extensions())?,
+        ));
+        group.delete(p.storage())?;
         p.storage().write(
             "local-state",
             &self.space,
             &LocalState {
                 blocked: false,
-                retired: true,
+                retired,
             },
         )?;
         Ok(())

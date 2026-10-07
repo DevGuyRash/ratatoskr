@@ -66,6 +66,11 @@ impl MemoryKv {
             parent: self,
         }
     }
+
+    /// Raw storage keys for integration tests that verify secret deletion.
+    pub fn keys(&self) -> Vec<Vec<u8>> {
+        self.values.borrow().keys().cloned().collect()
+    }
 }
 impl MlsKv for MemoryKv {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {

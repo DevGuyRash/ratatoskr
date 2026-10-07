@@ -198,6 +198,7 @@ impl Device {
         group: Group,
         wire: &[u8],
         header: &SignedHeader,
+        consents: &[Signed<JoinConsent>],
     ) -> CommitSummary {
         let tx = self.store.transaction();
         let p = Provider::new(&w.crypto, &mut self.rng, &tx);
@@ -207,7 +208,7 @@ impl Device {
         };
         let summary = staged.summary().clone();
         group
-            .merge(&p, *staged, &w.validation(), |_| Ok(()))
+            .merge(&p, *staged, consents, &w.validation(), |_| Ok(()))
             .unwrap();
         tx.commit();
         summary
@@ -265,7 +266,7 @@ pub fn invite(
     group: Group,
     inviter: &mut Device,
     invitee: &mut Device,
-) -> (Vec<u8>, SignedHeader) {
+) -> (Vec<u8>, SignedHeader, Signed<JoinConsent>) {
     let kp = invitee.key_package(w);
     let consent = invitee.consent(w, &kp, group.space(), inviter.certificate.principal);
     let header = inviter.header(group.space());
@@ -284,7 +285,13 @@ pub fn invite(
         )
         .unwrap();
     group
-        .merge_pending(&p, &inviter.signer, &w.validation(), |_| Ok(()))
+        .merge_pending(
+            &p,
+            &inviter.signer,
+            std::slice::from_ref(&messages.consent),
+            &w.validation(),
+            |_| Ok(()),
+        )
         .unwrap();
     tx.commit();
     let tx = invitee.store.transaction();
@@ -299,5 +306,5 @@ pub fn invite(
     )
     .unwrap();
     tx.commit();
-    (messages.commit, header)
+    (messages.commit, header, messages.consent)
 }

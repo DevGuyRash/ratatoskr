@@ -85,7 +85,7 @@ fn every_partial_update_write_rolls_back_with_endpoint_transaction() {
             .self_update(&p, &alice.signer, &header, &w.validation())
             .unwrap();
         group
-            .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+            .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
             .unwrap();
         count = fault.writes.get();
     }
@@ -101,7 +101,9 @@ fn every_partial_update_write_rolls_back_with_endpoint_transaction() {
             let p = Provider::new(&w.crypto, &mut alice.rng, &fault);
             let result = group
                 .self_update(&p, &alice.signer, &header, &w.validation())
-                .and_then(|_| group.merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(())));
+                .and_then(|_| {
+                    group.merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
+                });
             assert!(result.is_err(), "write failure at {after} must abort");
         }
         assert_eq!(alice.info(&w, group).epoch, 1);
@@ -116,10 +118,10 @@ fn every_partial_update_write_rolls_back_with_endpoint_transaction() {
         .self_update(&p, &alice.signer, &header, &w.validation())
         .unwrap();
     group
-        .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+        .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
         .unwrap();
     tx.commit();
-    bob.process_commit(&w, group, &commit, &header);
+    bob.process_commit(&w, group, &commit, &header, &[]);
     assert_eq!(
         alice.export(&w, group, ExporterPurpose::SFrame).as_bytes(),
         bob.export(&w, group, ExporterPurpose::SFrame).as_bytes()
