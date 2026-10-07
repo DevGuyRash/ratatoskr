@@ -397,6 +397,21 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
         &original,
     )
     .unwrap();
+    let mut rejected = EffectMachine::new(
+        effect(1),
+        r(1),
+        contract(EffectClass::E2, E3Stance::AtMostOnce),
+    )
+    .unwrap();
+    assert!(
+        rejected
+            .restore_epochs(&[EpochResolution {
+                record: resolution.clone(),
+                binding: binding(&original, d(1)),
+                decision: ReconcilerDecision::NotAuthorized,
+            }])
+            .is_err()
+    );
     let mut restored = EffectMachine::new(
         effect(1),
         r(1),
@@ -414,6 +429,10 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
     let record = attempt(&original, a(2), EffectClass::E2, false, BTreeSet::new())
         .record()
         .clone();
+    assert_eq!(
+        derive_attempt_commitment(&ek, "op", &[1u8], &r(1), &effect(1)).unwrap(),
+        record.statement.args_commitment
+    );
     let action = restored
         .recover(
             record.clone(),
