@@ -1103,7 +1103,6 @@ version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
- "serde",
  "typenum",
  "version_check",
  "zeroize",
@@ -1824,7 +1823,6 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "rand 0.8.8",
- "serde",
  "subtle",
  "voprf",
  "zeroize",
@@ -2413,7 +2411,6 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.6.4",
- "sha2 0.10.9",
  "signature",
  "spki",
  "subtle",
@@ -3003,11 +3000,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b86f5297f0f04d08cabaa0f6bff7cb6aec4d9c3b49d87990d63da9d9156a8c3"
 dependencies = [
  "ed25519-dalek",
- "p256",
- "p384",
- "p521",
  "rand_core 0.6.4",
- "rsa",
  "sec1",
  "sha2 0.10.9",
  "signature",
@@ -3413,7 +3406,6 @@ dependencies = [
  "elliptic-curve",
  "generic-array",
  "rand_core 0.6.4",
- "serde",
  "sha2 0.10.9",
  "subtle",
  "zeroize",

@@ -13,7 +13,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 - **MPL-2.0 exception (§22.1 case by case).** `hpke-rs`, `hpke-rs-crypto` and `hpke-rs-rust-crypto` are MPL-2.0. They are the MLS provider's own HPKE (§22.6 row "HPKE: the MLS provider's HPKE — verify, may be MPL-2.0"), and Ratatoskr uses them instead of a second HPKE implementation (docs/ARCHITECTURE.md, `rtk-crypto`). MPL-2.0 is file-level copyleft: Ratatoskr does not modify those files, any modification would have to be published under MPL-2.0, and every artifact carries their license text and states where their source is available (decision B1). The exception is recorded per crate in `deny.toml`; no other MPL-2.0 crate is allowed.
 - **`pgp` without `bzip2`.** `pgp`'s default `bzip2` feature pulls `bzip2` 0.6 and through it `libbz2-rs-sys`, licensed `bzip2-1.0.6`, which is not in §22.1's allowed set. The entry sets `default-features = false`, so OpenPGP packets compressed with BZip2 are not supported.
-- **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `tracing`, `tracing-subscriber`, `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `argon2`, `zeroize`, `subtle`, `rand_chacha`, `biscuit-auth`, `ssh-key`, `opaque-ke`, `bytes`, `tokio-tungstenite`, `str0m`, `mdns-sd`, `rusqlite`, `deadpool-postgres`, `wasmi`, `clap`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `str0m`'s `examples`, `rustls`'s TLS 1.2 code compiled in through other dependents).
+- **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `tracing`, `tracing-subscriber`, `biscuit-auth`, `bytes`, `tokio-tungstenite`, `str0m`, `mdns-sd`, `rusqlite`, `deadpool-postgres`, `wasmi`, `clap`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `str0m`'s `examples`, `rustls`'s TLS 1.2 code compiled in through other dependents).
 - **Native code (§22.2 inventory INV-1).** aws-lc (`aws-lc-sys`, C and assembly) through `rustls`/`tokio-rustls` and every TLS-using entry; `ring` (C and assembly) wherever other dependents enable `rustls-webpki`'s `ring` features (the `rcgen` entry no longer does); SQLite's C core through `rusqlite`'s `bundled` feature. Build scripts and proc macros (INV-2) are named per section where the crate has them.
 - **Duplicates (ED-22).** `deny.toml` sets `multiple-versions = "deny"`, so `cargo deny check bans` (run by `cargo xtask ci`) fails when the workspace's tree holds two versions of one crate on a tier-1 target; duplicates only among dev-dependencies are not in any artifact and are not counted. A duplicate forced by the listed versions is recorded in `deny.toml`'s `[bans] skip` with its cause: today `base64` 0.22 (`tokio-postgres`) beside 0.23 (`rcgen`'s `pem`), and `winnow` 0.7 beside 1.0 inside `toml` 0.9 (`toml` 1.1 uses only 1.0). The probe of every entry found 63 more pairs that the crates combining them must converge or record when they land: most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`), where the entries pin the generation `openmls_rust_crypto` 0.6 uses; one is a second WebSocket stack, since `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry.
 
@@ -41,7 +41,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** a dev-dependency of `rtk-codec` only: its tests prove that a `#[serde(with = "serde_bytes")]` byte buffer and a plain `Vec<u8>` produce the same RCE bytes, so wire types may use either.
 - **Alternatives considered:** a hand-written byte-buffer newtype in the tests (would test the newtype, not the serde convention other crates will actually use).
 - **Attack surface:** privileged position — none (tests only, never linked into a shipped artifact); unsafe/native — 5 `unsafe` sites, no build script; reachable code — byte-string serialize/deserialize helpers; publishers — `serde` beneath it, dtolnay; maintenance — active; ownership — serde-rs project.
-- **Features:** defaults (`std`).
+- **Features:** `default-features = false`; `std` (the `Vec<u8>` implementations the tests use).
 
 ### `thiserror`
 
@@ -107,7 +107,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** HPKE (RFC 9180) from the MLS provider (§22.6 A-03), used by `rtk-crypto` for custodian envelopes and link-adjacent sealing so there is one HPKE implementation in the tree.
 - **Alternatives considered:** the `hpke` crate (MIT/Apache, used by `ohttp`, but a second HPKE implementation beside the MLS one); a first-party HPKE (rejected by P16).
 - **Attack surface:** privileged position — opens attacker-supplied encapsulations and holds private keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); `libcrux-sha3` beneath it; reachable code — KEM decapsulation and AEAD open; publishers — 121 crates beneath it in the unified graph; maintenance — active (Cryspen); ownership — Cryspen (libcrux repository).
-- **Features:** none declared (its defaults are empty); OpenMLS's provider enables `serialization`, `std` and `rustcrypto`.
+- **Features:** `default-features = false`; none (its defaults are empty). OpenMLS's provider enables `serialization`, `std` and `rustcrypto` when `rtk-mls` lands.
 
 ### `hpke-rs-crypto`
 
@@ -115,7 +115,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the crypto-provider trait of `hpke-rs`, needed to name the provider types that `rtk-crypto` wraps.
 - **Alternatives considered:** none; it comes with `hpke-rs`.
 - **Attack surface:** privileged position — none (traits and algorithm identifiers); unsafe/native — none; reachable code — small; publishers — 22 crates beneath it; maintenance — Cryspen; ownership — Cryspen.
-- **Features:** none.
+- **Features:** `default-features = false`; none.
 
 ### `hpke-rs-rust-crypto`
 
@@ -123,7 +123,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the RustCrypto backend of `hpke-rs`, the same one `openmls_rust_crypto` uses.
 - **Alternatives considered:** the libcrux backend (`hpke-rs-libcrux`), kept as an option when the hybrid post-quantum profile needs it.
 - **Attack surface:** privileged position — runs the HPKE primitives on attacker-supplied input; unsafe/native — none in its own source; reachable code — X25519/P-256 KEMs, AES-GCM and ChaCha20-Poly1305; publishers — 94 crates beneath it; maintenance — Cryspen; ownership — Cryspen.
-- **Features:** none declared; OpenMLS enables `std` and `experimental` (X-Wing).
+- **Features:** `default-features = false`; none. OpenMLS enables `std` and `experimental` (X-Wing) when `rtk-mls` lands.
 
 ### `ed25519-dalek`
 
@@ -131,7 +131,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** Ed25519 signatures with domain-separated statement classes (`rtk-crypto`), the same major version OpenMLS's provider uses.
 - **Alternatives considered:** `ring` (no batch verification, opaque key handling); `ed25519-zebra` (consensus-oriented validation rules).
 - **Attack surface:** privileged position — holds device and controller signing keys, verifies attacker-supplied signatures; unsafe/native — no `unsafe` sites in its own source; `curve25519-dalek` beneath uses SIMD backends; reachable code — verification of untrusted signatures (strict verification available); publishers — 36 crates beneath it; maintenance — active; ownership — dalek-cryptography organization.
-- **Features:** defaults (`fast`, `std`, `zeroize`) plus `rand_core`, `zeroize`.
+- **Features:** `default-features = false`; `rand_core`, `zeroize`. The default `fast` (precomputed tables) and `std` are unused.
 
 ### `x25519-dalek`
 
@@ -139,7 +139,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** X25519 key agreement in `rtk-crypto` (e.g., ephemeral exchanges outside HPKE), aligned with the MLS provider's version.
 - **Alternatives considered:** `ring`'s agreement API (ephemeral-only keys; Ratatoskr needs static secrets).
 - **Attack surface:** privileged position — holds static Diffie-Hellman secrets; unsafe/native — none in its own source; reachable code — scalar multiplication on attacker-chosen points; publishers — 26 crates beneath it; maintenance — active; ownership — dalek-cryptography organization.
-- **Features:** defaults (`alloc`, `precomputed-tables`, `zeroize`) plus `static_secrets`, `zeroize`.
+- **Features:** `default-features = false`; `static_secrets`, `zeroize`. The default `alloc` and `precomputed-tables` are unused.
 
 ### `chacha20poly1305`
 
@@ -147,7 +147,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the AEAD for sealed content and the STREAM construction for chunked attachments (`rtk-crypto`).
 - **Alternatives considered:** AES-GCM (hardware-dependent constant time; ChaCha20 is constant-time in software everywhere); `ring`'s AEAD (no STREAM helper).
 - **Attack surface:** privileged position — decrypts attacker-supplied ciphertext under held keys; unsafe/native — none in its own source; SIMD backends in `chacha20`; reachable code — tag verification before plaintext release; publishers — 27 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** defaults (`alloc`, `getrandom`) plus `stream`.
+- **Features:** `default-features = false`; `stream` (STREAM chunks). The default `alloc` and `getrandom` are unused: `rtk-crypto` draws nonces and keys from its injected RNG.
 
 ### `hkdf`
 
@@ -155,7 +155,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** HKDF-SHA-256 for key derivations (`rtk-crypto`), the version OpenMLS's provider uses.
 - **Alternatives considered:** a first-party HKDF over `hmac` (a few lines, but cryptography is adopted under P16).
 - **Attack surface:** privileged position — handles key material; unsafe/native — none; reachable code — small; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** none (its defaults are empty).
+- **Features:** `default-features = false`; none (its defaults are empty).
 
 ### `hmac`
 
@@ -163,7 +163,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** HMAC-SHA-256 for `ext_key` and `args_commitment` (§10.3) and franking commitments.
 - **Alternatives considered:** `ring::hmac` (would add a second crypto library for one primitive).
 - **Attack surface:** privileged position — keyed with `effect_key` and other secrets; unsafe/native — none; reachable code — small; publishers — 19 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** none (its defaults are empty).
+- **Features:** `default-features = false`; none (its defaults are empty).
 
 ### `sha2`
 
@@ -179,7 +179,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** Argon2id for passphrase wraps within the §3.9 bounds (default 256 MiB, 3 passes; at least 64 MiB and 3 passes) and the key-file KeyStore (SP-3).
 - **Alternatives considered:** `rust-argon2` (less maintained); scrypt/bcrypt (bcrypt is excluded by SP-3).
 - **Attack surface:** privileged position — derives keys from passphrases, with parameters read from wrapped key files that callers must bound to §3.9 before use; unsafe/native — 2 `unsafe` sites; reachable code — memory-hard loop sized by parameters; publishers — 25 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** defaults (`alloc`, `password-hash`, `rand`) plus `zeroize`.
+- **Features:** `default-features = false`; `zeroize`. `rtk-crypto` hashes with `hash_password_into_with_memory` in its own zeroized block buffer, so the default `alloc`, `password-hash` and `rand` are unused.
 
 ### `zeroize`
 
@@ -187,7 +187,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20).
 - **Alternatives considered:** `secrecy` (named in §22.6 A-20; it wraps `zeroize` with a `Debug`-redacting box — Ratatoskr's own secret types already refuse `Debug`/`Display`/`Serialize`, so the extra wrapper adds nothing yet); hand-written volatile writes (would need `unsafe`).
 - **Attack surface:** privileged position — touches every secret buffer; unsafe/native — 18 `unsafe` sites (volatile writes and fences, its purpose); reachable code — small; publishers — 5 crates beneath it (`zeroize_derive` proc macro); maintenance — active; ownership — RustCrypto organization.
-- **Features:** defaults (`alloc`) plus `derive`.
+- **Features:** `default-features = false`; `derive`.
 
 ### `subtle`
 
@@ -195,7 +195,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** constant-time comparisons of MACs, tokens and commitments.
 - **Alternatives considered:** `constant_time_eq` (narrower API); first-party comparison loops (easy to get optimized into early exits).
 - **Attack surface:** privileged position — compares secret-dependent values; unsafe/native — 2 `unsafe` sites (optimization barriers); reachable code — tiny; publishers — no crates beneath it; maintenance — stable, low churn; ownership — dalek-cryptography organization.
-- **Features:** defaults (`std`, `i128`).
+- **Features:** `default-features = false`; none (the defaults `std` and `i128` are unused).
 
 ### `rand_core`
 
@@ -203,7 +203,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the `CryptoRngCore` trait behind `rtk-crypto::Rng` (injected randomness, architecture §3.1 rule 5) and `OsRng` through `getrandom` at the edges; the version the MLS provider and dalek crates use.
 - **Alternatives considered:** `rand` (larger; only the core traits and the OS source are needed).
 - **Attack surface:** privileged position — the source of all key material at the edges; unsafe/native — 2 `unsafe` sites; `getrandom` calls the OS; reachable code — small; publishers — 3 crates beneath it; maintenance — active (0.6 is the previous generation, kept for OpenMLS compatibility); ownership — rust-random organization.
-- **Features:** `getrandom` (its defaults are empty).
+- **Features:** `default-features = false`; `getrandom` (the OS generator behind `OsRng`).
 
 ### `rand_chacha`
 
@@ -211,7 +211,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the seeded deterministic RNG for the rehearsal harness and replay (§15.4: randomness is injected and recorded).
 - **Alternatives considered:** a first-party ChaCha RNG (not worth re-implementing); `rand_pcg` (not cryptographic, and harness seeds also drive key generation).
 - **Attack surface:** privileged position — none in production (tests and harness); unsafe/native — 1 `unsafe` site; reachable code — small; publishers — 6 crates beneath it; maintenance — previous generation of rust-random, kept aligned with OpenMLS's provider; ownership — rust-random organization.
-- **Features:** defaults (`std`).
+- **Features:** `default-features = false`; none (the default `std` is unused).
 
 ### `biscuit-auth`
 
@@ -243,7 +243,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** SSH keys and `sshsig` signatures (§22.6 A-15) for external-key role bindings and the bound-use SSH adapter.
 - **Alternatives considered:** `osshkeys`/`thrussh-keys` (less maintained); shelling out to `ssh-keygen -Y verify` (a process boundary for every verification).
 - **Attack surface:** privileged position — parses keys and signatures supplied by users and platforms, may hold private keys; unsafe/native — none in its own source; reachable code — OpenSSH key and signature encodings; publishers — 82 crates beneath it (the `ecdsa` default pulls the NIST curves); maintenance — active; ownership — RustCrypto organization.
-- **Features:** defaults (`ecdsa`, `rand_core`, `std`) plus `ed25519`.
+- **Features:** `default-features = false`; `alloc`, `ed25519`, `ecdsa`. `ecdsa` only lets an ECDSA key line parse so that `rtk-crypto` refuses it as `UnsupportedAlgorithm` instead of `Malformed`; no ECDSA verification code is enabled (that needs `p256`, `p384` or `p521`). The default `rand_core` and `std` are unused.
 
 ### `opaque-ke`
 
@@ -251,7 +251,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** OPAQUE (§22.6 A-16) for the two §4.11 uses; `rtk-authority` feature `opaque` and `rtk-crypto`.
 - **Alternatives considered:** SRP (weaker, leaks verifier to precomputation); server-side password hashing (the server sees the password).
 - **Attack surface:** privileged position — runs a PAKE with unauthenticated clients and stores password files; unsafe/native — 2 `unsafe` sites; reachable code — message deserialization and VOPRF; publishers — 59 crates beneath it; maintenance — active, audited upstream; ownership — Meta (facebook/opaque-ke).
-- **Features:** defaults (`ristretto255-voprf`, `serde`).
+- **Features:** `default-features = false`; `ristretto255-voprf` (the Ristretto255 group and its VOPRF suite). The default `serde` is unused: records are serialized through `opaque-ke`'s own byte encoding.
 
 ### `rsa`
 

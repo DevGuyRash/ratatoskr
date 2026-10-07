@@ -61,7 +61,7 @@ rtk-e2e = { path = "crates/rtk-e2e" }
 # External crates. Versions verified to build together and to pass `cargo deny check licenses`.
 # Every entry is justified in docs/DEPENDENCIES.md.
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
-serde_bytes = "0.11"
+serde_bytes = { version = "0.11", default-features = false, features = ["std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = "0.1"
@@ -71,25 +71,25 @@ openmls = "0.9"
 openmls_rust_crypto = "0.6"
 openmls_basic_credential = "0.6"
 openmls_traits = "0.6"
-hpke-rs = "0.7"
-hpke-rs-crypto = "0.7"
-hpke-rs-rust-crypto = "0.7"
-ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
-chacha20poly1305 = { version = "0.10", features = ["stream"] }
-hkdf = "0.13"
-hmac = "0.13"
+hpke-rs = { version = "0.7", default-features = false }
+hpke-rs-crypto = { version = "0.7", default-features = false }
+hpke-rs-rust-crypto = { version = "0.7", default-features = false }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["stream"] }
+hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false }
 sha2 = { version = "0.11", default-features = false }
-argon2 = { version = "0.5", features = ["zeroize"] }
-zeroize = { version = "1", features = ["derive"] }
-subtle = "2"
-rand_core = { version = "0.6", features = ["getrandom"] }
-rand_chacha = "0.3"
+argon2 = { version = "0.5", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1", default-features = false, features = ["derive"] }
+subtle = { version = "2", default-features = false }
+rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
+rand_chacha = { version = "0.3", default-features = false }
 biscuit-auth = "6"
 age = "0.11"
 pgp = { version = "0.21", default-features = false }
-ssh-key = { version = "0.6", features = ["ed25519"] }
-opaque-ke = "3"
+ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519"] }
+opaque-ke = { version = "3", default-features = false, features = ["ristretto255-voprf"] }
 rsa = { version = "0.9", default-features = false }
 # Async, HTTP, WebSocket, TLS.
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
