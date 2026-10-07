@@ -4,7 +4,7 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 
 ## serde
 
-- **Used by:** `rtk-types`, `rtk-env`.
+- **Used by:** `rtk-types`, `rtk-env`, `rtk-wake`.
 - **Why:** the one serialization interface; RCE (`rtk-codec`) and JSON surfaces both plug into it, so every contract type is defined once.
 - **Considered:** hand-written per-format encoders (duplicated per type and per format, more parser code to fuzz).
 - **Attack surface:** derive-generated code; untrusted input reaches it only through a format crate, which owns the parsing. Contains no `unsafe` in the paths used here. Maintained by the serde-rs organization (dtolnay), very active.
