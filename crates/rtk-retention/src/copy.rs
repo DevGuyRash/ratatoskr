@@ -30,12 +30,14 @@ pub struct RecipientCopy {
     pending: Option<BurnCause>,
 }
 
+#[must_use = "commit the burn effects and sender outcome before performing the allowed action"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyDecision {
     pub state: CopyState,
     pub burn: BurnDecision,
     pub sender_outcome: Option<Outcome>,
     pub stop_retries: bool,
+    pub refusal: Option<Outcome>,
 }
 
 impl RecipientCopy {
@@ -81,6 +83,7 @@ impl RecipientCopy {
                 burn: BurnDecision::Keep,
                 sender_outcome: None,
                 stop_retries: true,
+                refusal: None,
             });
         }
         let burn = policy::evaluate(envelope, class, self.sequenced_at, now, facts, self.pending)?;
@@ -118,6 +121,7 @@ impl RecipientCopy {
             burn,
             sender_outcome,
             stop_retries: !self.may_deliver(),
+            refusal: None,
         })
     }
 
@@ -128,16 +132,18 @@ impl RecipientCopy {
         class: &HeaderBurnClass,
         now: Timestamp,
         facts: TriggerFacts,
-    ) -> Result<(), Error> {
-        self.evaluate(envelope, class, now, facts)?;
+    ) -> Result<CopyDecision, Error> {
+        let mut decision = self.evaluate(envelope, class, now, facts)?;
         if !self.may_deliver() {
-            return Err(Error::Refused(Outcome::BurnedBeforeDelivery));
+            decision.refusal = Some(Outcome::BurnedBeforeDelivery);
+            return Ok(decision);
         }
         if self.state == CopyState::Sequenced {
             self.state = CopyState::Delivered;
             self.delivered = true;
         }
-        Ok(())
+        decision.state = self.state;
+        Ok(decision)
     }
 
     /// Consume a message/principal-bound permit for per-principal classes. Persist the read
@@ -149,7 +155,7 @@ impl RecipientCopy {
         now: Timestamp,
         facts: TriggerFacts,
         permit: Option<DispatchPermit>,
-    ) -> Result<(), Error> {
+    ) -> Result<CopyDecision, Error> {
         let valid_permit = permit.as_ref().is_some_and(|p| {
             p.target == self.target
                 && p.principal == self.principal
@@ -168,9 +174,10 @@ impl RecipientCopy {
             // it. All global/time/floor gates remain in force at this boundary.
             before_dispatch.read_attempts -= 1;
         }
-        self.evaluate(envelope, class, now, before_dispatch)?;
+        let mut decision = self.evaluate(envelope, class, now, before_dispatch)?;
         if !self.may_deliver() {
-            return Err(Error::Refused(Outcome::BurnedBeforeDelivery));
+            decision.refusal = Some(Outcome::BurnedBeforeDelivery);
+            return Ok(decision);
         }
         if !matches!(self.state, CopyState::Delivered | CopyState::Dispatched) {
             return Err(Error::Invalid("dispatch before delivery"));
@@ -179,7 +186,8 @@ impl RecipientCopy {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
         self.state = CopyState::Dispatched;
-        Ok(())
+        decision.state = self.state;
+        Ok(decision)
     }
 
     pub fn acknowledge(&mut self) -> Result<(), Error> {

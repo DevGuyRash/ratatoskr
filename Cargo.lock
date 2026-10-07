@@ -2598,6 +2598,16 @@ dependencies = [
 [[package]]
 name = "rtk-retention"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-proto",
+ "rtk-types",
+ "serde",
+ "thiserror",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-sdk"

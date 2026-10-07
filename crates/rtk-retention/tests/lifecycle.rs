@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use rtk_proto::*;
 use rtk_retention::{audit::*, copy::*, derivatives::*, feed::*, integrity::*, policy::*};
-use rtk_types::{BurnTrigger::*, DurationMs, Generation, HasOutcome, Outcome, Seq, defaults};
+use rtk_types::{BurnTrigger::*, DurationMs, Generation, Outcome, Seq, defaults};
 
 #[test]
 fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
@@ -39,24 +39,32 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     other_quotes.track(reply.source, target, &quote).unwrap();
     let mut delivered = RecipientCopy::new(target, principal(2), time(0));
     let mut offline = RecipientCopy::new(target, principal(3), time(0));
-    delivered
-        .deliver(&f.envelope, &source.burn, time(0), TriggerFacts::default())
-        .unwrap();
+    assert!(
+        delivered
+            .deliver(&f.envelope, &source.burn, time(0), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     let mut reads = ReadClaims::new(target, principal(2), &source.burn).unwrap();
     reads.claim(device(2)).unwrap();
     let permit = reads.record_attempt(device(2)).unwrap();
     // The endpoint transaction records the attempt and its receipt before the dispatch.
     f.receipts
         .push(f.receipt(ReceiptKind::DispatchAttempted, time(2)));
-    delivered
-        .dispatch(
-            &f.envelope,
-            &source.burn,
-            time(2),
-            TriggerFacts::default(),
-            Some(permit),
-        )
-        .unwrap();
+    assert!(
+        delivered
+            .dispatch(
+                &f.envelope,
+                &source.burn,
+                time(2),
+                TriggerFacts::default(),
+                Some(permit),
+            )
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     assert_eq!(
         reads.recover_unconfirmed(),
         Some(Outcome::ViewConsumedUnconfirmed)
@@ -148,9 +156,13 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     );
 
     // The sequencer burns globally at the signed time, irrespective of delivery/ack.
-    offline
-        .evaluate(&f.envelope, &source.burn, day(1), TriggerFacts::default())
-        .unwrap();
+    assert!(
+        offline
+            .evaluate(&f.envelope, &source.burn, day(1), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     assert_eq!(offline.state(), CopyState::BurnedBeforeDelivery);
     let global = verify_tombstone(
         &f.tombstone(
@@ -202,9 +214,9 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     assert_eq!(
         offline
             .deliver(&f.envelope, &source.burn, day(1), TriggerFacts::default())
-            .unwrap_err()
-            .outcome(),
-        Outcome::BurnedBeforeDelivery
+            .unwrap()
+            .refusal,
+        Some(Outcome::BurnedBeforeDelivery)
     );
     assert_eq!(
         render(&feed, &other_quotes, day(1)),

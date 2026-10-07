@@ -4,6 +4,23 @@ use rtk_retention::{Error, copy::*, limits::*, policy::*};
 use rtk_types::{BurnClass, BurnTrigger::*, DurationMs, Generation, HasOutcome, Outcome, defaults};
 
 #[test]
+fn endpoint_clock_behind_sequencer_does_not_refuse_live_delivery() {
+    let mut copy = RecipientCopy::new(reference(1), principal(1), time(1000));
+    assert!(
+        copy.deliver(
+            &envelope(0, Some(1)),
+            &class([]),
+            time(999),
+            TriggerFacts::default(),
+        )
+        .unwrap()
+        .refusal
+        .is_none()
+    );
+    assert_eq!(copy.state(), CopyState::Delivered);
+}
+
+#[test]
 fn envelope_defaults_prohibited_infinite_ceiling_and_default_trigger() {
     let e = Envelope::new(DurationMs::ZERO, Ceiling::Default, true, Generation(1)).unwrap();
     assert_eq!(e.retention.ceiling(), Some(defaults::BURN_CEILING));
@@ -126,8 +143,12 @@ fn floor_conflicts_hide_until_floor_legal_hold_and_content_audit() {
     let mut c = class([ViewOnce]);
     c.hide_until_floor = true;
     let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
-    copy.deliver(&e, &c, time(0), TriggerFacts::default())
-        .unwrap();
+    assert!(
+        copy.deliver(&e, &c, time(0), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     let facts = TriggerFacts {
         read_attempts: 1,
         ..Default::default()
@@ -377,8 +398,12 @@ fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
     for delivered in [false, true] {
         let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
         if delivered {
-            copy.deliver(&e, &c, time(0), TriggerFacts::default())
-                .unwrap();
+            assert!(
+                copy.deliver(&e, &c, time(0), TriggerFacts::default())
+                    .unwrap()
+                    .refusal
+                    .is_none()
+            );
         }
         let result = copy
             .evaluate(&e, &c, day(1), TriggerFacts::default())
@@ -402,21 +427,25 @@ fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
         assert!(result.stop_retries);
         assert_eq!(
             copy.deliver(&e, &c, day(1), TriggerFacts::default())
-                .unwrap_err()
-                .outcome(),
-            Outcome::BurnedBeforeDelivery
+                .unwrap()
+                .refusal,
+            Some(Outcome::BurnedBeforeDelivery)
         );
         assert_eq!(
             copy.dispatch(&e, &c, day(1), TriggerFacts::default(), None)
-                .unwrap_err()
-                .outcome(),
-            Outcome::BurnedBeforeDelivery
+                .unwrap()
+                .refusal,
+            Some(Outcome::BurnedBeforeDelivery)
         );
     }
     let mut acknowledged = RecipientCopy::new(reference(1), principal(1), time(0));
-    acknowledged
-        .deliver(&e, &c, time(0), TriggerFacts::default())
-        .unwrap();
+    assert!(
+        acknowledged
+            .deliver(&e, &c, time(0), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     acknowledged.acknowledge().unwrap();
     assert_eq!(
         acknowledged
@@ -426,11 +455,12 @@ fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
         None
     );
     let mut offline = RecipientCopy::new(reference(1), principal(1), time(0));
-    assert!(
-        offline
-            .deliver(&e, &c, day(2), TriggerFacts::default())
-            .is_err()
-    );
+    let decision = offline
+        .deliver(&e, &c, day(2), TriggerFacts::default())
+        .unwrap();
+    assert_eq!(decision.refusal, Some(Outcome::BurnedBeforeDelivery));
+    assert_eq!(decision.sender_outcome, Some(Outcome::ExpiredUndelivered));
+    assert_eq!(decision.burn, BurnDecision::Delete(BurnCause::Ceiling));
     assert_eq!(offline.state(), CopyState::BurnedBeforeDelivery);
 }
 
@@ -492,11 +522,19 @@ fn erasure_requires_epoch_advance_and_all_five_local_key_categories() {
         let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
         assert!(copy.erase(keys, 1, 2).is_err());
         if delivered {
-            copy.deliver(&e, &c, time(0), TriggerFacts::default())
-                .unwrap();
+            assert!(
+                copy.deliver(&e, &c, time(0), TriggerFacts::default())
+                    .unwrap()
+                    .refusal
+                    .is_none()
+            );
         }
-        copy.evaluate(&e, &c, day(1), TriggerFacts::default())
-            .unwrap();
+        assert!(
+            copy.evaluate(&e, &c, day(1), TriggerFacts::default())
+                .unwrap()
+                .refusal
+                .is_none()
+        );
         assert!(copy.erase(keys, 1, 1).is_err());
         assert!(
             copy.erase(
@@ -546,8 +584,12 @@ fn view_once_cannot_dispatch_without_a_durable_read_permit() {
     let e = envelope(0, Some(90));
     let c = class([ViewOnce]);
     let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
-    copy.deliver(&e, &c, time(0), TriggerFacts::default())
-        .unwrap();
+    assert!(
+        copy.deliver(&e, &c, time(0), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     assert_eq!(
         copy.dispatch(&e, &c, time(0), TriggerFacts::default(), None)
             .unwrap_err()
@@ -561,8 +603,12 @@ fn dispatch_permits_bind_message_principal_and_count_at_the_public_boundary() {
     let e = envelope(0, Some(90));
     let c = class([ViewOnce]);
     let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
-    copy.deliver(&e, &c, time(0), TriggerFacts::default())
-        .unwrap();
+    assert!(
+        copy.deliver(&e, &c, time(0), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     for (message, recipient) in [(reference(2), principal(1)), (reference(1), principal(2))] {
         let mut wrong = ReadClaims::new(message, recipient, &c).unwrap();
         wrong.claim(device(1)).unwrap();
@@ -582,8 +628,12 @@ fn dispatch_permits_bind_message_principal_and_count_at_the_public_boundary() {
     let mut reads = ReadClaims::new(reference(1), principal(1), &c).unwrap();
     reads.claim(device(1)).unwrap();
     let permit = reads.record_attempt(device(1)).unwrap();
-    copy.dispatch(&e, &c, time(0), TriggerFacts::default(), Some(permit))
-        .unwrap();
+    assert!(
+        copy.dispatch(&e, &c, time(0), TriggerFacts::default(), Some(permit))
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     assert_eq!(copy.state(), CopyState::Dispatched);
     reads.acknowledge(device(1)).unwrap();
     copy.acknowledge().unwrap();
@@ -662,22 +712,30 @@ fn a_recorded_final_read_permit_can_dispatch_before_its_copy_is_burned() {
     let e = envelope(0, Some(90));
     let c = class([ViewOnce]);
     let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
-    copy.deliver(&e, &c, time(0), TriggerFacts::default())
-        .unwrap();
+    assert!(
+        copy.deliver(&e, &c, time(0), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
     let mut reads = ReadClaims::new(reference(1), principal(1), &c).unwrap();
     reads.claim(device(1)).unwrap();
     let permit = reads.record_attempt(device(1)).unwrap();
-    copy.dispatch(
-        &e,
-        &c,
-        time(0),
-        TriggerFacts {
-            read_attempts: reads.attempts(),
-            ..Default::default()
-        },
-        Some(permit),
-    )
-    .unwrap();
+    assert!(
+        copy.dispatch(
+            &e,
+            &c,
+            time(0),
+            TriggerFacts {
+                read_attempts: reads.attempts(),
+                ..Default::default()
+            },
+            Some(permit),
+        )
+        .unwrap()
+        .refusal
+        .is_none()
+    );
     assert_eq!(copy.state(), CopyState::Dispatched);
     assert_eq!(
         reads.recover_unconfirmed(),
@@ -697,4 +755,61 @@ fn a_recorded_final_read_permit_can_dispatch_before_its_copy_is_burned() {
         .state,
         CopyState::Burned
     );
+}
+
+#[test]
+fn delivery_and_dispatch_return_the_first_burn_and_sender_outcome() {
+    for dispatch in [false, true] {
+        for timed in [false, true] {
+            let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
+            let e = envelope(0, Some(if timed { 90 } else { 1 }));
+            let c = if timed {
+                class([AtTime { at: day(1) }])
+            } else {
+                class([])
+            };
+            if dispatch {
+                assert!(
+                    copy.deliver(&e, &c, time(0), TriggerFacts::default())
+                        .unwrap()
+                        .refusal
+                        .is_none()
+                );
+            }
+            let decision = if dispatch {
+                copy.dispatch(&e, &c, day(1), TriggerFacts::default(), None)
+            } else {
+                copy.deliver(&e, &c, day(1), TriggerFacts::default())
+            }
+            .unwrap();
+            assert_eq!(decision.refusal, Some(Outcome::BurnedBeforeDelivery));
+            assert_eq!(
+                decision.burn,
+                BurnDecision::Delete(if timed {
+                    BurnCause::Trigger(AtTime { at: day(1) })
+                } else {
+                    BurnCause::Ceiling
+                })
+            );
+            assert_eq!(
+                decision.sender_outcome,
+                if timed {
+                    None
+                } else {
+                    Some(if dispatch {
+                        Outcome::ExpiredUnacknowledged
+                    } else {
+                        Outcome::ExpiredUndelivered
+                    })
+                }
+            );
+            assert!(decision.stop_retries);
+            assert_eq!(
+                copy.evaluate(&e, &c, day(1), TriggerFacts::default())
+                    .unwrap()
+                    .burn,
+                BurnDecision::Keep
+            );
+        }
+    }
 }

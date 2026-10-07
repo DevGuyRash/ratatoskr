@@ -338,9 +338,6 @@ pub fn evaluate(
     pending: Option<BurnCause>,
 ) -> Result<BurnDecision, Error> {
     validate_triggers(&class.triggers)?;
-    if now < sequenced_at {
-        return Err(Error::Invalid("time before sequencing"));
-    }
     if envelope
         .ceiling_at(sequenced_at)?
         .is_some_and(|at| now >= at)

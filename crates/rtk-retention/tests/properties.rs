@@ -18,11 +18,11 @@ proptest! {
         let mut burned = false;
         for burn in actions {
             if burn {
-                copy.evaluate(&e, &class, Timestamp::UNIX_EPOCH, TriggerFacts { explicit_burn_authorized: true, ..Default::default() }).unwrap();
+                prop_assert!(copy.evaluate(&e, &class, Timestamp::UNIX_EPOCH, TriggerFacts { explicit_burn_authorized: true, ..Default::default() }).unwrap().stop_retries, "burn stops retries");
                 burned = true;
             } else {
                 let result = copy.deliver(&e, &class, Timestamp::UNIX_EPOCH, TriggerFacts::default());
-                prop_assert_eq!(result.is_err(), burned);
+                prop_assert_eq!(result.unwrap().refusal.is_some(), burned);
             }
         }
     }
