@@ -14,8 +14,9 @@
 //! and is not prevented (§4.4).
 //!
 //! Every write replaces the file atomically (write to a temporary file, `fsync`, rename, `fsync`
-//! the directory). One process owns a key file at a time. Salts, nonces and the machine key come
-//! from the operating system's generator: this is an I/O adapter, not decision code.
+//! the directory) and is refused, leaving the file as it was, if the result would exceed the
+//! 1 MiB the reader accepts. One process owns a key file at a time. Salts, nonces and the machine
+//! key come from the operating system's generator: this is an I/O adapter, not decision code.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -36,10 +37,12 @@ const FORMAT: u32 = 1;
 const AAD_TAG: &str = "ratatoskr.key-file";
 const BINDING_TAG: &[u8] = b"ratatoskr.machine-binding";
 const PARAMS_SUFFIX: &str = ".params";
+/// The key file and its parameters file are read, and written, only up to 1 MiB. The ciphertext
+/// is a byte sequence, so the element limit is the size limit.
 const SMALL_FILE: rtk_codec::Limits = rtk_codec::Limits {
     max_size: 1024 * 1024,
     max_depth: 8,
-    max_seq_len: 4096,
+    max_seq_len: 1024 * 1024,
 };
 
 /// This machine's identity, from which the key file's machine-binding record is derived.
@@ -238,7 +241,8 @@ impl FileKeyStore {
         self.params.argon2id
     }
 
-    /// Seal `state` and atomically replace the key file with it.
+    /// Seal `state` and atomically replace the key file with it, unless the result would be too
+    /// large to read back.
     fn persist(&self, state: &State) -> Result<(), KeyStoreError> {
         let payload = encode_entries(state)?;
         let mut nonce = [0u8; 12];
@@ -253,6 +257,9 @@ impl FileKeyStore {
             ciphertext,
         };
         let bytes = rtk_codec::to_vec(&file).map_err(CryptoError::from)?;
+        if bytes.len() > SMALL_FILE.max_size {
+            return Err(KeyStoreError::TooLarge);
+        }
         write_atomically(&self.path, &bytes)
     }
 

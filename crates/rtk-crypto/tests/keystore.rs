@@ -234,6 +234,35 @@ fn recorded_parameters_outside_the_bound_are_refused_before_stretching() {
 }
 
 #[test]
+fn the_size_limit_holds_for_writes_as_well_as_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("a passphrase for the size limit".into());
+    let here = machine("a");
+    let mut rng = SeededRng::from_u64(72);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let store =
+        FileKeyStore::create(&path, Unlock::Passphrase(&passphrase), AT_BOUND, &here).unwrap();
+
+    // Contents well past a few kilobytes are written and read back.
+    let long_name = "n".repeat(64 * 1024);
+    store.put_signing_key(&long_name, &key).unwrap();
+    drop(store);
+    let store = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).unwrap();
+    assert!(store.signing_key(&long_name).unwrap().is_some());
+
+    // A change that the reader could not take back is refused, and the file is left as it was.
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(
+        store.put_signing_key(&"n".repeat(1024 * 1024), &key),
+        Err(KeyStoreError::TooLarge)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    drop(store);
+    assert!(FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).is_ok());
+}
+
+#[test]
 fn a_restored_snapshot_shows_its_older_counter() {
     // Safe rejoin (§4.6) compares this counter with the broker's record; a restored file must
     // report the counter it was saved with, not anything later.

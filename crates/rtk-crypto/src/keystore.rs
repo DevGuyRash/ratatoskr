@@ -42,6 +42,9 @@ pub enum KeyStoreError {
     /// No machine identity is available on this platform.
     #[error("machine identity unavailable")]
     MachineIdUnavailable,
+    /// The change would make the key file larger than the 1 MiB it can be read back at.
+    #[error("key file would exceed its 1 MiB size limit")]
+    TooLarge,
     /// The stretching parameters were refused, or another cryptographic failure.
     #[error(transparent)]
     Crypto(#[from] CryptoError),
