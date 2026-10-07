@@ -335,6 +335,26 @@ impl Sequencer {
         }
     }
 
+    /// Evict deduplication and schedule rows past the security retention bound. Storage drivers
+    /// call this while holding the same sequencer lock as acceptance.
+    pub fn evict_expired(&mut self, now: Timestamp) -> usize {
+        let mut expired = std::collections::BTreeSet::new();
+        let mut sequences = std::collections::BTreeSet::new();
+        self.dedup.retain(|key, acceptance| {
+            let keep =
+                now.saturating_since(acceptance.accepted_at) < rtk_types::defaults::DEDUP_RETENTION;
+            if !keep {
+                expired.insert(*key);
+                sequences.insert(acceptance.seq);
+            }
+            keep
+        });
+        for seq in sequences {
+            self.schedule.remove(&seq);
+        }
+        expired.len()
+    }
+
     /// Look up a previously accepted scoped key.
     pub fn lookup(&self, key: &SendKey) -> Option<Acceptance> {
         self.dedup.get(key).copied()

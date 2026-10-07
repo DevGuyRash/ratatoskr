@@ -62,6 +62,8 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
         .unwrap(),
         SequencerDecision::Overloaded { .. }
     ));
+    assert!(seq.evict_expired(t(2).saturating_add(defaults::DEDUP_RETENTION)) > 0);
+    assert_eq!(seq.queue_depth(), 0);
     seq.advance_generation(Generation(2), d(2)).unwrap();
     assert_eq!(
         seq.accept_and_commit(t(3), send).unwrap_err().outcome(),
@@ -387,6 +389,11 @@ fn budget_reservations_price_limits_ambiguity_and_slices() {
         1,
     );
     assert!(advisory.advisory());
+    assert_eq!(advisory.self_reported_spend(), 0);
+    let mut advisory = advisory;
+    advisory.self_report(7).unwrap();
+    assert_eq!(advisory.self_reported_spend(), 7);
+    assert!(root.self_report(1).is_err());
 }
 
 proptest::proptest! {
