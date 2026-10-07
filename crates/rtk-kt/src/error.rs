@@ -41,6 +41,10 @@ pub enum KtError {
     /// A head is not fresh or does not have the required independent signatures.
     #[error("kt-stale")]
     Stale,
+    #[error("verification-stale")]
+    VerificationStale,
+    #[error("outcome-unknown: evidence-gap")]
+    EvidenceGap,
     /// A consistency or authenticated comparison found a contradiction.
     #[error("contradicted")]
     Contradicted,
@@ -100,7 +104,7 @@ impl HasOutcome for KtError {
             Self::Bound(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::Stale | Self::NoQuorum => Outcome::PolicyDenied,
+            Self::Stale | Self::NoQuorum | Self::VerificationStale => Outcome::PolicyDenied,
             Self::Contradicted | Self::WitnessConsistency => Outcome::PolicyDenied,
             Self::CeremonyRequired => Outcome::CeremonyRequired,
             Self::ReleaseSignatureInvalid | Self::GatewayKeyConfigInvalid => {
@@ -112,6 +116,9 @@ impl HasOutcome for KtError {
             Self::RelayNotAllowed | Self::ObliviousFetchSuspended => Outcome::PolicyDenied,
             Self::RoleBindingRevoked => Outcome::PolicyDenied,
             Self::Storage => Outcome::Unknown,
+            Self::EvidenceGap => Outcome::OutcomeUnknown {
+                reason: Some(rtk_types::UnknownReason::EvidenceGap),
+            },
             Self::StorageConflict => Outcome::CasConflict,
         }
     }

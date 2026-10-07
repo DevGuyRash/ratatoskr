@@ -1,105 +1,254 @@
-//! Verification-state transitions, contradiction evidence, send gating, and fork response.
+//! Authenticated comparisons and sticky verification state (§7.7).
+//!
+//! MLS commit/admission/lock validation is rtk-mls/rtk-identity's; burn authorization is
+//! rtk-retention's; reservations and custodian ordinals are rtk-secrets/rtk-custodian's. Raw
+//! digests from those domains are not accepted here as proof of attribution.
 
-use crate::error::KtError;
-use crate::log::LogHead;
-use rtk_types::{DurationMs, Timestamp};
+use crate::{CheckpointNote, KtError, TransparencyPublicKey, WitnessPolicy, evaluate_freshness};
+use rtk_crypto::VerifyingKey;
+use rtk_proto::{
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Checkpoint,
+    DeliveryAnnotation, DeviceCertificate, Proposal, Signed,
+};
+use rtk_types::{DurationMs, Generation, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// One authenticated set of values members compare.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComparisonArtifacts {
-    /// MLS epoch authenticator.
-    pub epoch_authenticator: [u8; 32],
-    /// Sender-chain checkpoint digest.
-    pub sender_chain_checkpoint: [u8; 32],
-    /// KT head observed directly from witnesses.
-    pub kt_head: LogHead,
+    pub checkpoint: Signed<Checkpoint>,
+    pub kt_checkpoint: CheckpointNote,
 }
-
-/// The four exact verification states from §7.7.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VerificationState {
-    /// Fresh agreement on all three authenticated artifacts.
-    Verified { at: Timestamp },
-    /// No comparison has happened yet.
+    Verified {
+        at: Timestamp,
+    },
     Unchecked,
-    /// Last successful comparison exceeded policy freshness.
-    Stale { last_verified: Option<Timestamp> },
-    /// Authenticated evidence conflicts.
+    Stale {
+        last_verified: Option<Timestamp>,
+    },
     Contradicted {
         evidence: Box<ContradictionEvidence>,
     },
 }
-
-/// Evidence retained for a contradiction and exported by explain surfaces.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContradictionEvidence {
-    /// Which authenticated artifact conflicted.
-    pub kind: ContradictionKind,
-    /// First view.
-    pub left: ComparisonArtifacts,
-    /// Conflicting view.
-    pub right: ComparisonArtifacts,
-    /// Sequence/KT position at which the conflict begins, when known.
-    pub fork_point: Option<u64>,
-    /// Attributed party when an authenticated signature identifies one.
-    pub attributed_party: Option<String>,
-}
-
-/// Contradiction classes named by the fork response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContradictionKind {
-    /// Broker/sequencer signed two histories.
     BrokerSequence,
-    /// Member signed conflicting commits.
-    MemberCommit,
-    /// One custodian reused an ordinal.
-    CustodianOrdinal,
-    /// KT consistency/root conflict.
+    EpochAuthenticator,
+    SenderCheckpoint,
     KtInconsistency,
-    /// Another authenticated mismatch.
-    Other,
 }
-
-/// Compare two member views. Matching all artifacts yields `verified`; any mismatch preserves both
-/// authenticated views as contradiction evidence.
-pub fn compare_views(
-    left: &ComparisonArtifacts,
-    right: &ComparisonArtifacts,
-    now: Timestamp,
-) -> VerificationState {
-    if left == right {
-        VerificationState::Verified { at: now }
-    } else {
-        let kind = if left.kt_head != right.kt_head {
-            ContradictionKind::KtInconsistency
-        } else if left.epoch_authenticator != right.epoch_authenticator {
-            ContradictionKind::MemberCommit
-        } else {
-            ContradictionKind::Other
-        };
-        VerificationState::Contradicted {
-            evidence: Box::new(ContradictionEvidence {
-                kind,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Attribution {
+    Broker {
+        key: VerifyingKey,
+    },
+    TransparencyLog {
+        origin: String,
+        key: TransparencyPublicKey,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+enum ConflictingArtifacts {
+    Broker {
+        left: Signed<DeliveryAnnotation>,
+        right: Signed<DeliveryAnnotation>,
+        key: VerifyingKey,
+    },
+    Members {
+        left: ComparisonArtifacts,
+        right: ComparisonArtifacts,
+        left_device: DeviceCertificate,
+        right_device: DeviceCertificate,
+    },
+    Log {
+        left: CheckpointNote,
+        right: CheckpointNote,
+        key: TransparencyPublicKey,
+    },
+}
+/// Constructed only after checking both signatures. Serialization preserves the actual artifacts,
+/// not just hashes or a guessed culprit; an epoch divergence alone has no broker attribution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContradictionEvidence {
+    kind: ContradictionKind,
+    artifacts: ConflictingArtifacts,
+}
+impl ContradictionEvidence {
+    pub fn kind(&self) -> ContradictionKind {
+        self.kind
+    }
+    pub fn attributed_party(&self) -> Option<Attribution> {
+        match &self.artifacts {
+            ConflictingArtifacts::Broker { key, .. } => Some(Attribution::Broker { key: *key }),
+            ConflictingArtifacts::Log { left, key, .. } => Some(Attribution::TransparencyLog {
+                origin: left.head().origin.clone(),
+                key: key.clone(),
+            }),
+            ConflictingArtifacts::Members { .. } => None,
+        }
+    }
+    pub fn fork_point(&self) -> Option<Seq> {
+        match &self.artifacts {
+            ConflictingArtifacts::Broker { left, .. } => Some(left.statement.seq),
+            _ => None,
+        }
+    }
+    pub fn digest(&self) -> Result<[u8; 32], KtError> {
+        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(self)?))
+    }
+    pub fn broker_sequences(
+        left: &Signed<DeliveryAnnotation>,
+        right: &Signed<DeliveryAnnotation>,
+        key: &VerifyingKey,
+    ) -> Result<Self, KtError> {
+        let a = left.verify(key)?;
+        let b = right.verify(key)?;
+        if a.space != b.space
+            || a.generation != b.generation
+            || a.seq != b.seq
+            || a.seq.0 == 0
+            || a.header_digest == b.header_digest
+        {
+            return Err(KtError::Malformed("not conflicting broker sequences"));
+        }
+        Ok(Self {
+            kind: ContradictionKind::BrokerSequence,
+            artifacts: ConflictingArtifacts::Broker {
                 left: left.clone(),
                 right: right.clone(),
-                fork_point: None,
-                attributed_party: None,
-            }),
-        }
+                key: *key,
+            },
+        })
     }
 }
 
-/// Apply the age transition to a previous state.
+pub(crate) fn verify_checkpoint<'a>(
+    checkpoint: &'a Signed<Checkpoint>,
+    device: &DeviceCertificate,
+) -> Result<&'a Checkpoint, KtError> {
+    let value = checkpoint.verify(&device.device_key)?;
+    if value.signer != device.device {
+        return Err(KtError::SignatureInvalid);
+    }
+    if value
+        .chain_heads
+        .iter()
+        .map(|head| head.sender)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != value.chain_heads.len()
+    {
+        return Err(KtError::Malformed("duplicate sender chain"));
+    }
+    Ok(value)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compare_views(
+    previous: &VerificationState,
+    left: &ComparisonArtifacts,
+    left_device: &DeviceCertificate,
+    right: &ComparisonArtifacts,
+    right_device: &DeviceCertificate,
+    policy: &WitnessPolicy,
+    log_key: &TransparencyPublicKey,
+    origin: &str,
+    now: Timestamp,
+    max_staleness: DurationMs,
+) -> Result<VerificationState, KtError> {
+    if matches!(previous, VerificationState::Contradicted { .. }) {
+        return Ok(previous.clone());
+    }
+    let a = verify_checkpoint(&left.checkpoint, left_device)?;
+    let b = verify_checkpoint(&right.checkpoint, right_device)?;
+    if a.space != b.space {
+        return Err(KtError::Malformed("comparison space"));
+    }
+    for note in [&left.kt_checkpoint, &right.kt_checkpoint] {
+        if note.head().origin != origin {
+            return Err(KtError::SignatureInvalid);
+        }
+        note.verify_log_signature(log_key)?;
+    }
+    let ah = left.kt_checkpoint.head();
+    let bh = right.kt_checkpoint.head();
+    if ah.size == bh.size && ah.root != bh.root {
+        return Ok(VerificationState::Contradicted {
+            evidence: Box::new(ContradictionEvidence {
+                kind: ContradictionKind::KtInconsistency,
+                artifacts: ConflictingArtifacts::Log {
+                    left: left.kt_checkpoint.clone(),
+                    right: right.kt_checkpoint.clone(),
+                    key: log_key.clone(),
+                },
+            }),
+        });
+    }
+    let chains = |checkpoint: &Checkpoint| {
+        checkpoint
+            .chain_heads
+            .iter()
+            .map(|head| (head.sender, (head.position, head.link)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let kind = if a.epoch == b.epoch && a.epoch_authenticator != b.epoch_authenticator {
+        Some(ContradictionKind::EpochAuthenticator)
+    } else if a.position == b.position && chains(a) != chains(b) {
+        Some(ContradictionKind::SenderCheckpoint)
+    } else {
+        None
+    };
+    if let Some(kind) = kind {
+        return Ok(VerificationState::Contradicted {
+            evidence: Box::new(ContradictionEvidence {
+                kind,
+                artifacts: ConflictingArtifacts::Members {
+                    left: left.clone(),
+                    right: right.clone(),
+                    left_device: left_device.clone(),
+                    right_device: right_device.clone(),
+                },
+            }),
+        });
+    }
+    let last_verified = match previous {
+        VerificationState::Verified { at } => Some(*at),
+        VerificationState::Stale { last_verified } => *last_verified,
+        _ => None,
+    };
+    if a.epoch != b.epoch || a.position != b.position || ah != bh {
+        return Ok(VerificationState::Stale { last_verified });
+    }
+    for note in [&left.kt_checkpoint, &right.kt_checkpoint] {
+        if evaluate_freshness(note, None, &[], policy, now, max_staleness, origin, log_key)?
+            .require_fresh(now)
+            .is_err()
+        {
+            return Ok(VerificationState::Stale { last_verified });
+        }
+    }
+    Ok(VerificationState::Verified { at: now })
+}
+
+/// A later successful comparison never clears authenticated contradiction evidence.
+pub fn record_contradiction(state: &mut VerificationState, evidence: ContradictionEvidence) {
+    if !matches!(state, VerificationState::Contradicted { .. }) {
+        *state = VerificationState::Contradicted {
+            evidence: Box::new(evidence),
+        };
+    }
+}
 pub fn refresh_state(
     state: &VerificationState,
     now: Timestamp,
     max_age: DurationMs,
 ) -> VerificationState {
     match state {
-        VerificationState::Verified { at } if now.saturating_since(*at) > max_age => {
+        VerificationState::Verified { at } if now < *at || now.saturating_since(*at) > max_age => {
             VerificationState::Stale {
                 last_verified: Some(*at),
             }
@@ -107,8 +256,6 @@ pub fn refresh_state(
         _ => state.clone(),
     }
 }
-
-/// Gate a send under a `verified-within T` space policy.
 pub fn gate_send(
     state: &VerificationState,
     now: Timestamp,
@@ -116,66 +263,78 @@ pub fn gate_send(
 ) -> Result<(), KtError> {
     match state {
         VerificationState::Contradicted { .. } => Err(KtError::Contradicted),
-        VerificationState::Unchecked if verified_within.is_some() => Err(KtError::Stale),
-        VerificationState::Stale { .. } if verified_within.is_some() => Err(KtError::Stale),
-        VerificationState::Verified { at }
-            if verified_within.is_some_and(|within| now.saturating_since(*at) > within) =>
+        VerificationState::Unchecked | VerificationState::Stale { .. }
+            if verified_within.is_some() =>
         {
-            Err(KtError::Stale)
+            Err(KtError::VerificationStale)
+        }
+        VerificationState::Verified { at }
+            if verified_within
+                .is_some_and(|within| now < *at || now.saturating_since(*at) > within) =>
+        {
+            Err(KtError::VerificationStale)
         }
         _ => Ok(()),
     }
 }
 
-/// The required response to a contradiction, after a ceremony acknowledgement.
+/// Execution (including agreement on the carry-forward checkpoint) is the rtk-sdk/rtk-delivery
+/// succession driver. This plan never attributes an MLS or KT divergence to a broker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForkResponse {
-    /// Broker attribution: succession and reinitialization from an agreed checkpoint.
-    BrokerSuccession { checkpoint: u64 },
-    /// Member attribution: reinitialize without the equivocating member.
-    MemberReinitialize { member: String, checkpoint: u64 },
-    /// Custodian ordinal reuse: revoke its key and rotate the source credential.
-    CustodianRevoke { custodian: String, checkpoint: u64 },
+    BrokerSuccession {
+        broker: VerifyingKey,
+        generation: Generation,
+        checkpoint: Seq,
+    },
 }
-
-/// Turn preserved evidence into the fixed fork response. A non-ceremony caller receives the
-/// exact ceremony-required refusal.
+impl ContradictionEvidence {
+    pub fn response(&self) -> Result<ForkResponse, KtError> {
+        match &self.artifacts {
+            ConflictingArtifacts::Broker { left, key, .. } => Ok(ForkResponse::BrokerSuccession {
+                broker: *key,
+                generation: left.statement.generation,
+                checkpoint: Seq(left
+                    .statement
+                    .seq
+                    .0
+                    .checked_sub(1)
+                    .ok_or(KtError::Contradicted)?),
+            }),
+            _ => Err(KtError::Contradicted),
+        }
+    }
+}
+/// Confirm the exact evidence and response through an authenticated, unexpired ceremony. The
+/// conforming-client/channel classification and normative rendering are rtk-sdk/rtkd-core's.
 pub fn respond_to_fork(
     evidence: &ContradictionEvidence,
-    ceremony_confirmed: bool,
-    member: Option<String>,
-    custodian: Option<String>,
+    proposal: &Proposal,
+    confirmation: Option<&Signed<CeremonyConfirmation>>,
+    owner: &DeviceCertificate,
+    rendered: &str,
+    now: Timestamp,
 ) -> Result<ForkResponse, KtError> {
-    if !ceremony_confirmed {
+    let confirmation = confirmation
+        .ok_or(KtError::CeremonyRequired)?
+        .verify(&owner.device_key)?;
+    let response = evidence.response()?;
+    if proposal.class != CeremonyClass::AcknowledgeContradiction
+        || proposal.principal != owner.principal
+        || proposal.created_at > now
+        || proposal.expiry <= now
+        || proposal.decision != rtk_codec::to_vec(&(evidence.digest()?, &response))?
+        || confirmation.proposal != proposal.id
+        || confirmation.class != proposal.class
+        || confirmation.decision != CeremonyDecision::Confirm
+        || confirmation.device != owner.device
+        || confirmation.channel == CeremonyChannel::SharedShell
+        || confirmation.confirmed_at < proposal.created_at
+        || confirmation.confirmed_at >= proposal.expiry
+        || confirmation.confirmed_at > now
+        || confirmation.rendered != rtk_proto::rendered_digest(proposal, rendered)?
+    {
         return Err(KtError::CeremonyRequired);
     }
-    let checkpoint = evidence.fork_point.unwrap_or(0);
-    match evidence.kind {
-        ContradictionKind::BrokerSequence | ContradictionKind::KtInconsistency => {
-            Ok(ForkResponse::BrokerSuccession { checkpoint })
-        }
-        ContradictionKind::MemberCommit => Ok(ForkResponse::MemberReinitialize {
-            member: member.ok_or(KtError::Malformed("fork member"))?,
-            checkpoint,
-        }),
-        ContradictionKind::CustodianOrdinal => Ok(ForkResponse::CustodianRevoke {
-            custodian: custodian.ok_or(KtError::Malformed("fork custodian"))?,
-            checkpoint,
-        }),
-        ContradictionKind::Other => Err(KtError::Contradicted),
-    }
-}
-
-/// A small evidence store that survives the state machine's transition and can be serialized.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContradictionStore {
-    /// Preserved records, append-only.
-    pub records: Vec<ContradictionEvidence>,
-}
-
-impl ContradictionStore {
-    /// Preserve one contradiction.
-    pub fn record(&mut self, evidence: ContradictionEvidence) {
-        self.records.push(evidence);
-    }
+    Ok(response)
 }

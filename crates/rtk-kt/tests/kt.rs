@@ -184,44 +184,6 @@ fn witness_persists_and_refuses_rollback() {
 }
 
 #[test]
-fn verification_fork_and_send_gate_require_ceremony() {
-    let head = LogHead {
-        origin: "rtk.test/kt/1".to_owned(),
-        size: 1,
-        root: [1; 32],
-    };
-    let left = ComparisonArtifacts {
-        epoch_authenticator: [1; 32],
-        sender_chain_checkpoint: [2; 32],
-        kt_head: head.clone(),
-    };
-    let mut right = left.clone();
-    right.epoch_authenticator = [3; 32];
-    let state = compare_views(&left, &right, Timestamp::from_millis(1));
-    let VerificationState::Contradicted { evidence } = state else {
-        panic!("expected contradiction")
-    };
-    assert!(matches!(
-        gate_send(
-            &VerificationState::Contradicted {
-                evidence: evidence.clone()
-            },
-            Timestamp::from_millis(1),
-            Some(DurationMs::from_hours(1))
-        ),
-        Err(KtError::Contradicted)
-    ));
-    assert!(matches!(
-        respond_to_fork(&evidence, false, None, None),
-        Err(KtError::CeremonyRequired)
-    ));
-    assert!(matches!(
-        respond_to_fork(&evidence, true, Some("member".to_owned()), None),
-        Ok(ForkResponse::MemberReinitialize { .. }) | Ok(ForkResponse::BrokerSuccession { .. })
-    ));
-}
-
-#[test]
 fn sqlite_log_store_streams_private_updates() {
     let mut store = SqliteStore::open(":memory:").unwrap();
     store.append_leaf("rtk.test/kt/1", 1, b"leaf").unwrap();
@@ -251,43 +213,6 @@ fn pool_curation_and_role_binding_are_position_ordered() {
     assert!(matches!(
         verify_role_binding(&binding, 12, now),
         Err(KtError::RoleBindingRevoked)
-    ));
-}
-
-#[test]
-fn epoch_and_journal_mirror_detect_authenticated_regression() {
-    assert!(compare_epoch_authenticators([1; 32], [1; 32]).is_ok());
-    assert!(matches!(
-        compare_epoch_authenticators([1; 32], [2; 32]),
-        Err(KtError::Contradicted)
-    ));
-    let scope = rtk_proto::Scope::Deployment;
-    let witnessed = WitnessedJournalHead {
-        journal_head: rtk_proto::JournalHead {
-            scope,
-            position: 5,
-            generation: rtk_types::Generation(1),
-            hash: rtk_proto::EntryHash([9; 32]),
-        },
-        kt_head: LogHead {
-            origin: "rtk.test/kt/1".to_owned(),
-            size: 1,
-            root: [1; 32],
-        },
-        kt_index: 0,
-        leaf: vec![0],
-        inclusion_proof: Vec::new(),
-        observed_at: Timestamp::UNIX_EPOCH,
-    };
-    let behind = rtk_proto::JournalHead {
-        scope,
-        position: 4,
-        generation: rtk_types::Generation(1),
-        hash: rtk_proto::EntryHash([8; 32]),
-    };
-    assert!(matches!(
-        check_journal_mirror(&witnessed, &behind),
-        Err(KtError::Contradicted)
     ));
 }
 

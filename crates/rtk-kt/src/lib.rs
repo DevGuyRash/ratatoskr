@@ -44,7 +44,8 @@ pub use log::{
 };
 pub use monitor::{
     MonitorAlert, WitnessedJournalHead, check_journal_mirror, compare_epoch_authenticators,
-    monitor_principal, require_custodian_inclusion_at_fresh_head, require_inclusion_at_fresh_head,
+    encode_journal_head, monitor_principal, require_custodian_inclusion_at_fresh_head,
+    require_inclusion_at_fresh_head,
 };
 pub use operator::{
     GatewayKeyConfig, GatewayKeyConfigCache, OperatorRole, OperatorStatement,
@@ -67,8 +68,9 @@ pub use release::{
 };
 pub use storage::{LogStore, MemoryStore, SqliteStore, StoredHead, WitnessStore};
 pub use verification::{
-    ComparisonArtifacts, ContradictionEvidence, ContradictionKind, ContradictionStore,
-    ForkResponse, VerificationState, compare_views, gate_send, refresh_state, respond_to_fork,
+    Attribution, ComparisonArtifacts, ContradictionEvidence, ContradictionKind, ForkResponse,
+    VerificationState, compare_views, gate_send, record_contradiction, refresh_state,
+    respond_to_fork,
 };
 pub use witness::{
     AddCheckpointRequest, AddCheckpointResponse, Cosignature, IndependenceStatement,

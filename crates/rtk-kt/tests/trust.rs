@@ -1195,3 +1195,300 @@ fn registered_log_keys_are_used_with_a_uniform_enforced_refusal_policy() {
         Err(KtError::WitnessRefused(WitnessRefusalClause::LogKeyChange))
     );
 }
+
+fn device(seed: u8) -> rtk_proto::DeviceCertificate {
+    let id = rtk_types::DeviceId::from_bytes([seed; 16]);
+    rtk_proto::DeviceCertificate {
+        device: id,
+        principal: rtk_types::PrincipalId::from_bytes([seed; 16]),
+        device_key: signer(seed, KeyClass::Device).verifying_key(),
+        client_class: rtk_types::ClientClass::Native,
+        key_custody: rtk_types::KeyCustody::PrincipalHeld,
+        admitted_by: rtk_proto::Admitter::Device(id),
+        issued_at: Timestamp::UNIX_EPOCH,
+    }
+}
+fn view(seed: u8, epoch: u64, position: u64, authenticator: u8) -> ComparisonArtifacts {
+    let (kt_checkpoint, _) = logged(vec![1], "release.test/log", now(), &[1, 2]);
+    ComparisonArtifacts {
+        checkpoint: rtk_proto::Signed::sign(
+            rtk_proto::Checkpoint {
+                space: rtk_types::SpaceId::from_bytes([1; 16]),
+                position: rtk_types::Seq(position),
+                chain_heads: vec![],
+                epoch,
+                epoch_authenticator: [authenticator; 32],
+                signer: device(seed).device,
+            },
+            &signer(seed, KeyClass::Device),
+        )
+        .unwrap(),
+        kt_checkpoint,
+    }
+}
+#[test]
+fn authenticated_comparisons_are_epoch_aligned_sticky_and_attributed_only_by_evidence() {
+    let left = view(10, 1, 5, 1);
+    let right = view(11, 1, 5, 1);
+    let compare = |state: &VerificationState, a: &ComparisonArtifacts, b: &ComparisonArtifacts| {
+        compare_views(
+            state,
+            a,
+            &device(10),
+            b,
+            &device(11),
+            &witness_policy(),
+            &log_key().public_key(),
+            "release.test/log",
+            now(),
+            DurationMs::from_hours(1),
+        )
+    };
+    let fresh = compare(&VerificationState::Unchecked, &left, &right).unwrap();
+    assert!(matches!(fresh, VerificationState::Verified { .. }));
+    assert!(gate_send(&fresh, now(), Some(DurationMs::from_mins(1))).is_ok());
+    let later = now().saturating_add(DurationMs::from_mins(2));
+    assert!(matches!(
+        refresh_state(&fresh, later, DurationMs::from_mins(1)),
+        VerificationState::Stale { .. }
+    ));
+    assert_eq!(
+        gate_send(&fresh, later, Some(DurationMs::from_mins(1))),
+        Err(KtError::VerificationStale)
+    );
+    assert!(gate_send(&VerificationState::Unchecked, now(), None).is_ok());
+    assert!(
+        gate_send(
+            &VerificationState::Unchecked,
+            now(),
+            Some(DurationMs::from_mins(1))
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        compare(&fresh, &left, &view(11, 2, 6, 2)).unwrap(),
+        VerificationState::Stale { .. }
+    ));
+    let conflict = view(11, 1, 5, 2);
+    assert_eq!(
+        compare_epoch_authenticators(
+            &left.checkpoint,
+            &device(10),
+            &conflict.checkpoint,
+            &device(11)
+        ),
+        Err(KtError::Contradicted)
+    );
+    assert_eq!(
+        compare_epoch_authenticators(
+            &left.checkpoint,
+            &device(10),
+            &view(11, 2, 6, 2).checkpoint,
+            &device(11)
+        ),
+        Err(KtError::Stale)
+    );
+    let contradicted = compare(&fresh, &left, &conflict).unwrap();
+    let VerificationState::Contradicted { evidence } = &contradicted else {
+        panic!("authenticated conflict")
+    };
+    assert_eq!(evidence.kind(), ContradictionKind::EpochAuthenticator);
+    assert_eq!(evidence.attributed_party(), None);
+    assert_eq!(evidence.response(), Err(KtError::Contradicted));
+    assert_eq!(compare(&contradicted, &left, &right).unwrap(), contradicted);
+    assert_eq!(
+        gate_send(&contradicted, now(), None),
+        Err(KtError::Contradicted)
+    );
+    let mut forged = conflict.clone();
+    forged.checkpoint.statement.epoch = 2;
+    assert!(compare(&fresh, &left, &forged).is_err());
+    let mut log_fork = right.clone();
+    (log_fork.kt_checkpoint, _) = logged(vec![2], "release.test/log", now(), &[1, 2]);
+    let state = compare(&fresh, &left, &log_fork).unwrap();
+    let VerificationState::Contradicted { evidence } = state else {
+        panic!("log fork")
+    };
+    assert_eq!(evidence.kind(), ContradictionKind::KtInconsistency);
+    assert!(matches!(
+        evidence.attributed_party(),
+        Some(Attribution::TransparencyLog { .. })
+    ));
+    assert_eq!(evidence.response(), Err(KtError::Contradicted));
+}
+
+#[test]
+fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
+    use rtk_proto::{
+        CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, DeliveryAnnotation,
+        Proposal, Signed,
+    };
+    use rtk_types::{Generation, HeaderDigest, ProposalId, Seq, SpaceId, WakeLevel};
+    let broker = signer(60, KeyClass::Broker);
+    let annotation = DeliveryAnnotation {
+        space: SpaceId::from_bytes([1; 16]),
+        seq: Seq(5),
+        generation: Generation(3),
+        delivered_at: now(),
+        wake_granted: WakeLevel::None,
+        header_digest: HeaderDigest::from_bytes([1; 32]),
+        epoch: 1,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    let left = Signed::sign(annotation.clone(), &broker).unwrap();
+    let mut other = annotation;
+    other.header_digest = HeaderDigest::from_bytes([2; 32]);
+    let right = Signed::sign(other.clone(), &broker).unwrap();
+    let evidence =
+        ContradictionEvidence::broker_sequences(&left, &right, &broker.verifying_key()).unwrap();
+    assert_eq!(evidence.fork_point(), Some(Seq(5)));
+    assert_eq!(
+        evidence.attributed_party(),
+        Some(Attribution::Broker {
+            key: broker.verifying_key()
+        })
+    );
+    other.generation = Generation(4);
+    let different_generation = Signed::sign(other, &broker).unwrap();
+    assert!(
+        ContradictionEvidence::broker_sequences(
+            &left,
+            &different_generation,
+            &broker.verifying_key()
+        )
+        .is_err()
+    );
+    let mut forged = right.clone();
+    forged.statement.seq = Seq(4);
+    assert!(
+        ContradictionEvidence::broker_sequences(&left, &forged, &broker.verifying_key()).is_err()
+    );
+    let owner = device(10);
+    let response = evidence.response().unwrap();
+    assert!(matches!(
+        response,
+        ForkResponse::BrokerSuccession {
+            checkpoint: Seq(4),
+            ..
+        }
+    ));
+    let proposal = Proposal {
+        id: ProposalId::from_bytes([1; 16]),
+        class: CeremonyClass::AcknowledgeContradiction,
+        principal: owner.principal,
+        decision: rtk_codec::to_vec(&(evidence.digest().unwrap(), &response)).unwrap(),
+        created_at: now(),
+        expiry: now().saturating_add(DurationMs::from_mins(5)),
+    };
+    let rendered =
+        "Acknowledge this broker sequence conflict and reinitialize only agreed pre-fork state.";
+    assert_eq!(
+        respond_to_fork(&evidence, &proposal, None, &owner, rendered, now()),
+        Err(KtError::CeremonyRequired)
+    );
+    let confirmation = CeremonyConfirmation {
+        proposal: proposal.id,
+        class: proposal.class,
+        decision: CeremonyDecision::Confirm,
+        rendered: rtk_proto::rendered_digest(&proposal, rendered).unwrap(),
+        channel: CeremonyChannel::SeparateDevice,
+        device: owner.device,
+        confirmed_at: now(),
+    };
+    let signed = Signed::sign(confirmation.clone(), &signer(10, KeyClass::Device)).unwrap();
+    assert_eq!(
+        respond_to_fork(&evidence, &proposal, Some(&signed), &owner, rendered, now()).unwrap(),
+        response
+    );
+    assert!(
+        respond_to_fork(
+            &evidence,
+            &proposal,
+            Some(&signed),
+            &owner,
+            "a different decision",
+            now()
+        )
+        .is_err()
+    );
+    let mut other = proposal.clone();
+    other.decision = vec![0];
+    assert!(respond_to_fork(&evidence, &other, Some(&signed), &owner, rendered, now()).is_err());
+    let mut denied = confirmation;
+    denied.decision = CeremonyDecision::Decline;
+    let denied = Signed::sign(denied, &signer(10, KeyClass::Device)).unwrap();
+    assert!(respond_to_fork(&evidence, &proposal, Some(&denied), &owner, rendered, now()).is_err());
+}
+
+#[test]
+fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
+    use rtk_proto::{EntryHash, JournalHead, Scope};
+    use rtk_types::{Generation, HasOutcome};
+    let head = JournalHead {
+        scope: Scope::Deployment,
+        position: 5,
+        generation: Generation(2),
+        hash: EntryHash([9; 32]),
+    };
+    let (checkpoint, proof) = logged(
+        encode_journal_head(&head).unwrap(),
+        "release.test/log",
+        now(),
+        &[1, 2],
+    );
+    let witnessed = WitnessedJournalHead {
+        journal_head: head,
+        checkpoint,
+        kt_index: 0,
+        inclusion_proof: proof,
+    };
+    // A peer mirror stores the full authenticated object, then startup verifies it after a real
+    // file close/reopen. The broker/store driver owns the transport and journal-chain replay.
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("peer-head.rce");
+    std::fs::write(&file, rtk_codec::to_vec(&witnessed).unwrap()).unwrap();
+    let read: WitnessedJournalHead = rtk_codec::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let check = |record: &WitnessedJournalHead, current: &JournalHead| {
+        check_journal_mirror(
+            record,
+            current,
+            &witness_policy(),
+            "release.test/log",
+            &log_key().public_key(),
+            now().saturating_add(DurationMs::from_days(30)),
+        )
+    };
+    check(&read, &head).unwrap();
+    for current in [
+        JournalHead {
+            position: 4,
+            ..head
+        },
+        JournalHead {
+            position: 6,
+            generation: Generation(1),
+            ..head
+        },
+        JournalHead {
+            hash: EntryHash([8; 32]),
+            ..head
+        },
+        JournalHead {
+            position: 4,
+            generation: Generation(3),
+            ..head
+        },
+    ] {
+        assert_eq!(
+            check(&read, &current).unwrap_err().outcome().to_string(),
+            "outcome-unknown: evidence-gap"
+        );
+    }
+    let mut substituted = read.clone();
+    substituted.journal_head.generation = Generation(1);
+    assert!(check(&substituted, &head).is_err());
+    let mut unsigned = read;
+    unsigned.checkpoint =
+        CheckpointNote::sign(unsigned.checkpoint.head().clone(), &log_key()).unwrap();
+    assert!(check(&unsigned, &head).is_err());
+}

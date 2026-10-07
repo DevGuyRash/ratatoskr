@@ -1,7 +1,7 @@
 //! Endpoint self-monitoring, admission proof gates, epoch comparison, and journal mirroring.
 
 use crate::error::KtError;
-use crate::log::{KtEntry, LogHead};
+use crate::log::KtEntry;
 use crate::policy::KtFreshness;
 use rtk_proto::JournalHead;
 use rtk_types::{PrincipalId, Timestamp};
@@ -104,45 +104,73 @@ pub fn require_custodian_inclusion_at_fresh_head(
     Ok(())
 }
 
-/// Compare MLS epoch authenticators through a direct member path.
-pub fn compare_epoch_authenticators(left: [u8; 32], right: [u8; 32]) -> Result<(), KtError> {
-    if left == right {
-        Ok(())
-    } else {
-        Err(KtError::Contradicted)
+/// Compare authenticated reports for the same MLS epoch; different epochs are stale, not a fork.
+pub fn compare_epoch_authenticators(
+    left: &rtk_proto::Signed<rtk_proto::Checkpoint>,
+    left_device: &rtk_proto::DeviceCertificate,
+    right: &rtk_proto::Signed<rtk_proto::Checkpoint>,
+    right_device: &rtk_proto::DeviceCertificate,
+) -> Result<(), KtError> {
+    let left = crate::verification::verify_checkpoint(left, left_device)?;
+    let right = crate::verification::verify_checkpoint(right, right_device)?;
+    if left.space != right.space || left.epoch != right.epoch {
+        return Err(KtError::Stale);
     }
+    if left.epoch_authenticator != right.epoch_authenticator {
+        return Err(KtError::Contradicted);
+    }
+    Ok(())
 }
 
-/// A witness-anchored journal head and its KT inclusion evidence.
+/// A journal head anchored by an authenticated witnessed log checkpoint. These historical
+/// cosignatures remain useful at restore after their admission-freshness window has elapsed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitnessedJournalHead {
-    /// The journal head that was witnessed.
     pub journal_head: JournalHead,
-    /// KT head carrying the journal-head leaf.
-    pub kt_head: LogHead,
-    /// KT leaf index.
+    pub checkpoint: crate::CheckpointNote,
     pub kt_index: u64,
-    /// Canonical journal-head leaf bytes.
-    #[serde(with = "serde_bytes")]
-    pub leaf: Vec<u8>,
-    /// Inclusion proof at `kt_head`.
     #[serde(with = "serde_bytes")]
     pub inclusion_proof: Vec<u8>,
-    /// Time observed by the driver.
-    pub observed_at: Timestamp,
+}
+pub fn encode_journal_head(head: &JournalHead) -> Result<Vec<u8>, KtError> {
+    Ok(rtk_codec::to_vec(&("ratatoskr.kt.journal-head", head))?)
 }
 
-/// Detect a journal that starts behind its last witnessed head.
+/// Authenticate the historical high-water mark, then compare both position and generation.
+/// Journal replay/chain verification and the peer transport are rtk-store/rtk-broker's.
 pub fn check_journal_mirror(
-    last_witnessed: &WitnessedJournalHead,
+    last: &WitnessedJournalHead,
     current: &JournalHead,
+    policy: &crate::WitnessPolicy,
+    origin: &str,
+    log_key: &crate::TransparencyPublicKey,
+    now: Timestamp,
 ) -> Result<(), KtError> {
-    if current.scope != last_witnessed.journal_head.scope
-        || current.position < last_witnessed.journal_head.position
-        || (current.position == last_witnessed.journal_head.position
-            && current.hash != last_witnessed.journal_head.hash)
+    policy.validate()?;
+    let note = &last.checkpoint;
+    if note.head().origin != origin
+        || note.verify_log_signature(log_key).is_err()
+        || policy.count_independent(note, now, rtk_types::DurationMs::from_millis(u64::MAX))
+            < usize::from(policy.k)
+        || crate::verify_inclusion(
+            note.head(),
+            last.kt_index,
+            &encode_journal_head(&last.journal_head)?,
+            &last.inclusion_proof,
+        )
+        .is_err()
     {
-        return Err(KtError::Contradicted);
+        return Err(KtError::EvidenceGap);
+    }
+    let previous = &last.journal_head;
+    if current.scope != previous.scope
+        || current.position < previous.position
+        || current.generation < previous.generation
+        || (current.position == previous.position
+            && (current.hash != previous.hash
+                || (current.position != 0 && current.generation != previous.generation)))
+    {
+        return Err(KtError::EvidenceGap);
     }
     Ok(())
 }
