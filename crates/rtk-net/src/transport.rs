@@ -262,7 +262,7 @@ pub struct Connection {
     pub(crate) origin: Origin,
     peer: SocketAddr,
     internal_exception: Option<Origin>,
-    read_remaining: Option<usize>,
+    pub(crate) read_remaining: Option<usize>,
     write_remaining: Option<usize>,
     request_parameter: Param,
     failed: Option<ErrorKind>,

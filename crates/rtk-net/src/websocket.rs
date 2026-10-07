@@ -30,9 +30,10 @@ impl Network {
             return Err(Error::new(ErrorKind::InvalidDestination));
         }
         let (_, connect) = limits.deadlines()?;
-        let stream = self
+        let mut stream = self
             .connect(destination.clone(), connect, connect, progress.clone())
             .await?;
+        stream.read_remaining = Some(MAX_HEADER_BYTES);
         let mut request = destination
             .url()
             .into_client_request()

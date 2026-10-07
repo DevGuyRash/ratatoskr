@@ -820,6 +820,51 @@ async fn websocket_oversize_message_returns_the_response_bound() {
 }
 
 #[tokio::test]
+async fn websocket_upgrade_headers_are_bounded_before_framing() {
+    let ca = Ca::new();
+    for header_bytes in [16 * 1024, 16 * 1024 + 1] {
+        let listener = listener().await;
+        let target = destination(&listener, "wss", "/");
+        let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+        let acceptor = TlsAcceptor::from(ca.server());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            let (request, _) = read_http(&mut stream).await;
+            let key = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then_some(value.trim())
+                })
+                .unwrap();
+            let accept =
+                tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let mut header = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\nx-padding: "
+            );
+            header.push_str(&"x".repeat(header_bytes - header.len() - 4));
+            header.push_str("\r\n\r\n");
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+        let result = net
+            .connect_websocket(target, Limits::default(), SendProgress::default())
+            .await;
+        if header_bytes == 16 * 1024 {
+            assert!(result.is_ok());
+        } else {
+            let error = result.err().unwrap();
+            assert_eq!(error.kind, ErrorKind::ResponseTooLarge);
+            assert!(error.first_byte_written);
+            assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+        }
+        joined(server).await;
+    }
+}
+
+#[tokio::test]
 async fn native_https_and_websocket_requests_use_the_connections_tls_exporter() {
     let ca = Ca::new();
     for websocket in [false, true] {
