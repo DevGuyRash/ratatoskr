@@ -132,6 +132,9 @@ nix = { version = "0.30", default-features = false, features = ["user", "socket"
 clap = { version = "4", features = ["derive", "env"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
+signed_note = { version = "=0.2.0", default-features = false }
+ct-merkle = { version = "0.3", default-features = false }
+vrf-rfc9381 = { version = "=0.0.7", default-features = false, features = ["edwards25519"] }
 qrcode = { version = "0.14", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", default-features = false }

@@ -12,12 +12,16 @@
 //!   the broker's annotation, the sender's header signature, and the binding of the header to the
 //!   MLS ciphertext (the AAD MLS authenticated), and decodes the sealed body.
 //! - Step 3 evidence, [`HeaderHonest`], is produced here by [`HeaderHonest::check`] from the
-//!   opened body and the registry's `op_class` for the request's operation.
+//!   opened body and the registry's classes ([`OperationClasses`]) for the request's operation.
 //! - Steps 2, 4 and 5 are decided by tier-1 crates; their evidence ([`AdmissionChecked`],
 //!   [`RequestChecked`], [`ConsentApplied`]) is attested by the pipeline after those decisions.
 //! - Step 6, [`GatesPassed`], carries the dispatched level, which never exceeds the requested or
 //!   the granted level; [`DispatchableMessage::new`] replaces a secret payload's envelopes with
 //!   its handle, so no envelope reaches injection.
+//! - Step 7, [`DispatchRecorded`], is the durable `dispatch-attempted` record a per-principal burn
+//!   trigger (`view-once`, `after-n-reads`) requires before anything is injected or rendered:
+//!   [`DispatchableMessage::new`] refuses such a message without it, so no payload is reachable
+//!   before the record.
 
 use rtk_crypto::VerifyingKey;
 use rtk_types::{EffectClass, HeaderDigest, Kind, OpClass, SecretHandle, WakeLevel};
@@ -138,15 +142,27 @@ impl AdmissionChecked {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeaderHonest(HeaderDigest);
 
+/// What the operation registry (`rtk-policy`) records about a request's operation: the classes
+/// its header must carry (OP-Q1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationClasses {
+    /// The coarse operation class.
+    pub op_class: OpClass,
+    /// The effect class; E2 and E3 operations carry an `effect_key`.
+    pub effect_class: EffectClass,
+}
+
 impl HeaderHonest {
     /// Check header honesty: the body's kind is the header's; the padded plaintext's size is
-    /// `size_bucket`; for a request, the registry's `op_class` for its operation
-    /// (`registry_op_class`, from `rtk-policy`) is the header's and an E2/E3 request carries an
-    /// `effect_key`; and, where a quote's target is held, the quote does not weaken the target's
-    /// class (`quote_weakens_target`, decided by `rtk-retention`).
+    /// `size_bucket`; for a request, the registry's classes for its operation (`registry`, from
+    /// `rtk-policy`; `None` when the operation is not registered) are exactly the header's
+    /// `op_class` and `effect_class`, and the sealed body carries an `effect_key` if and only if
+    /// the registry's effect class is E2 or E3 (no other message carries one); and, where a
+    /// quote's target is held, the quote does not weaken the target's class
+    /// (`quote_weakens_target`, decided by `rtk-retention`).
     pub fn check(
         opened: &Opened,
-        registry_op_class: Option<OpClass>,
+        registry: Option<OperationClasses>,
         quote_weakens_target: bool,
     ) -> Result<Self, ProtoError> {
         let header = &opened.header().statement;
@@ -158,13 +174,23 @@ impl HeaderHonest {
             return Err(ProtoError::HeaderMismatch("size bucket"));
         }
         if let Payload::Request(_) = body.payload {
-            if registry_op_class != Some(header.op_class) {
+            let registered = registry.ok_or(ProtoError::HeaderMismatch("op_class"))?;
+            if registered.op_class != header.op_class {
                 return Err(ProtoError::HeaderMismatch("op_class"));
             }
-            let external = matches!(header.effect_class, Some(EffectClass::E2 | EffectClass::E3));
-            if external && body.effect_key.is_none() {
-                return Err(ProtoError::HeaderMismatch("effect_key missing"));
+            if header.effect_class != Some(registered.effect_class) {
+                return Err(ProtoError::HeaderMismatch("effect_class"));
             }
+            let external = matches!(registered.effect_class, EffectClass::E2 | EffectClass::E3);
+            match (external, body.effect_key.is_some()) {
+                (true, false) => return Err(ProtoError::HeaderMismatch("effect_key missing")),
+                (false, true) => {
+                    return Err(ProtoError::HeaderMismatch("effect_key on an E1 operation"));
+                }
+                _ => {}
+            }
+        } else if body.effect_key.is_some() {
+            return Err(ProtoError::HeaderMismatch("effect_key outside a request"));
         }
         if quote_weakens_target {
             return Err(ProtoError::QuoteWeakensClass);
@@ -257,6 +283,12 @@ impl ValidatedMessage {
     pub fn body(&self) -> &SealedBody {
         &self.body
     }
+
+    /// Whether `dispatch-attempted` must be recorded durably before injection: the message
+    /// carries a per-principal burn trigger (`view-once`, `after-n-reads`, §8.4).
+    pub fn requires_dispatch_record(&self) -> bool {
+        self.header.statement.burn_class.is_per_principal()
+    }
 }
 
 /// Step 6 passed: the message is not burned, a per-principal trigger's view claim is held, and
@@ -288,6 +320,19 @@ impl GatesPassed {
     }
 }
 
+/// Step 7 passed: `dispatch-attempted` is durably recorded (§8.4, §6.4 step 7), so the one
+/// permitted dispatch attempt of a `view-once` or `after-n-reads` message is on record before the
+/// message reaches a model or a view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchRecorded(HeaderDigest);
+
+impl DispatchRecorded {
+    /// Attest that the `dispatch-attempted` record of `message` is durable.
+    pub fn attest(message: &ValidatedMessage) -> Self {
+        DispatchRecorded(message.digest)
+    }
+}
+
 /// The content a dispatchable message may inject.
 #[derive(Debug, Clone, Copy)]
 pub enum DispatchPayload<'a> {
@@ -307,17 +352,25 @@ pub struct DispatchableMessage {
 }
 
 impl DispatchableMessage {
-    /// Clear `message` for dispatch with the gates' evidence. A secret's envelopes and use policy
-    /// are dropped here and `handle` (from the custodian) stands in for them; refused when a
-    /// secret has no handle, the handle names another secret, or the evidence is for another
-    /// message.
+    /// Clear `message` for dispatch with the gates' evidence and, for a message with a
+    /// per-principal burn trigger ([`ValidatedMessage::requires_dispatch_record`]), the durable
+    /// `dispatch-attempted` record. A secret's envelopes and use policy are dropped here and
+    /// `handle` (from the custodian) stands in for them. Refused when such a message has no
+    /// record, a secret has no handle, the handle names another secret, or any evidence is for
+    /// another message.
     pub fn new(
         mut message: ValidatedMessage,
         gates: GatesPassed,
         handle: Option<SecretHandle>,
+        recorded: Option<DispatchRecorded>,
     ) -> Result<Self, ProtoError> {
-        if gates.digest != message.digest {
+        if gates.digest != message.digest
+            || recorded.is_some_and(|recorded| recorded.0 != message.digest)
+        {
             return Err(ProtoError::EvidenceMismatch);
+        }
+        if message.requires_dispatch_record() && recorded.is_none() {
+            return Err(ProtoError::Invalid("dispatch-attempted is not recorded"));
         }
         let secret_handle = match &mut message.body.payload {
             Payload::Secret(secret) => {
@@ -344,10 +397,10 @@ impl DispatchableMessage {
         self.level
     }
 
-    /// Whether `dispatch-attempted` must be recorded durably before injection: the message
-    /// carries a per-principal burn trigger (`view-once`, `after-n-reads`, §8.4).
+    /// Whether the message carries a per-principal burn trigger, so its `dispatch-attempted`
+    /// record was required (and is on record) before it became dispatchable.
     pub fn requires_dispatch_record(&self) -> bool {
-        self.message.header.statement.burn_class.is_per_principal()
+        self.message.requires_dispatch_record()
     }
 
     /// What may be injected.
