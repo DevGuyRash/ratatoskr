@@ -2,6 +2,26 @@
 //! All protocols normalize destinations, validate every A/AAAA answer, and connect
 //! only to a pinned address. Internal destinations require operator origin/IP grants.
 //! Retry/effect journals and per-registrant quotas belong to the calling service.
+//!
+//! Downstream entry points:
+//! - [`Destination::parse`], [`NetworkPolicy`] and [`InternalDestination`] for operator
+//!   policy. [`Network::validate`] is a preflight check; each send revalidates DNS.
+//! - [`Network::send`] and [`SendProgress`] for byte-oriented effect-bearing HTTP;
+//!   [`Network::fetch`] for reqwest GETs with a pinned resolver. Use [`Limits::webhook`]
+//!   for C1's absolute 20 s / connect+TLS 5 s clocks. Neither path follows redirects.
+//! - [`Network::connect_websocket`], [`Network::connect_smtp`] and
+//!   [`Network::connect_imap`] use the same validated TLS path. Mail protocol handling
+//!   and authentication live in the custodian. All operation budgets are finite.
+//! - [`tls::ClientTls`], [`tls::TlsIdentity`], [`tls::SpkiPins`], [`tls::server_config`]
+//!   and [`tls::insert_hsts`] for the recorded aws-lc-rs TLS 1.3 profile.
+//! - Optional `acme` and `oblivious` modules provide ACME account/order/renewal APIs
+//!   and RFC 9458 client/relay/gateway APIs. [`require_acme`] and [`require_ohttp`]
+//!   return the exact `capability-absent` refusal when their features are disabled.
+//!
+//! [`Error`] implements [`rtk_types::HasOutcome`] and never includes URLs, headers,
+//! bodies or credentials in diagnostics. Read its send progress and received HTTP
+//! status before deciding whether to retry; a 2xx says only that the sink acknowledged.
+//! See the crate README for assembly, persistence, and evidence obligations.
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "acme")]

@@ -1,18 +1,18 @@
 //! RFC 9458 encapsulation and a header-free relay, with §25 A4 client selection.
-//! The assembler supplies gateway statements only after `rtk-kt` has verified the
+//! The assembler supplies signed relay records and gateway statements after verifying
+//! their release/org trust and after `rtk-kt` has verified the
 //! operator signature, inclusion, witness quorum and head. This crate independently
 //! enforces freshness, advance publication, one key per day, and suspension.
 use crate::{
     Destination, HttpRequest, HttpResponse, Limits, Network, Origin, Protocol, SendProgress,
     error::{Error, ErrorKind, Result},
 };
-use ed25519_dalek::{Signature, VerifyingKey};
 use ohttp::{
     ClientRequest, ClientResponse, KeyConfig, Server, ServerResponse, SymmetricSuite,
     hpke::{Aead, Kdf, Kem},
 };
 use rtk_types::{DurationMs, OperatingParty, Timestamp, defaults};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use std::sync::{
@@ -23,7 +23,6 @@ use zeroize::Zeroizing;
 
 const MAX_ENCAPSULATED: usize = 1024 * 1024;
 const MAX_CONFIG: usize = 4096;
-pub const RELAY_LIST_SIGNATURE_DOMAIN: &[u8] = b"ratatoskr.ohttp-relay-list/1\0";
 pub const DIRECT_FETCH_DISCLOSURE: &str = "The host sees the fetch IP.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,8 +59,7 @@ impl RelayProtection {
     }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
 pub struct OperatorIdentity {
     pub operator: Option<OperatingParty>,
     pub infrastructure: Option<OperatingParty>,
@@ -74,63 +72,48 @@ impl OperatorIdentity {
             &target.operator,
             &target.infrastructure,
         ) {
-            (Some(a), Some(b), Some(c), Some(d)) => a != c && b != d,
+            (Some(a), Some(b), Some(c), Some(d)) => a != c && a != d && b != c && b != d,
             _ => false,
         }
     }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RelayEntry {
-    url: String,
-    identity: OperatorIdentity,
-    registered_gateways: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListPayload {
-    expires: Timestamp,
-    relays: Vec<RelayEntry>,
+/// Local projection of an authenticated relay record. This is not a wire record.
+pub struct RelayRecord {
+    pub destination: Destination,
+    pub identity: OperatorIdentity,
+    pub registered_gateways: Vec<Origin>,
 }
 
-/// A signed release/org list. Sign `RELAY_LIST_SIGNATURE_DOMAIN || json_bytes`.
-/// Bytes are opaque to signatures; no provisional Ratatoskr core wire codec is used.
-/// JSON fields: `expires` (Timestamp milliseconds), `relays` (url, identity, and
-/// registered_gateways as canonical origins). Pin the release/org key out of band.
-pub struct SignedRelayList {
-    payload: ListPayload,
+/// Relay records authenticated by the release-channel/org verifier in the assembler.
+/// Signature and canonical-wire verification belong to rtk-kt/rtk-crypto, not a
+/// second encoding in this crate. Never construct this from self-asserted network JSON.
+pub struct VerifiedRelayList {
+    expires: Timestamp,
+    relays: Vec<RelayRecord>,
     source: RelaySource,
 }
-impl SignedRelayList {
-    pub fn verify(
-        bytes: &[u8],
-        signature: &[u8; 64],
-        key: &VerifyingKey,
+impl VerifiedRelayList {
+    /// The caller must first authenticate the signed release/org statement, then
+    /// project its verified records here. Like WitnessedGatewayStatement, this is
+    /// a trusted assembly input; no flag can turn an unverified statement into one.
+    pub fn from_verified_statement(
         source: RelaySource,
+        expires: Timestamp,
+        relays: Vec<RelayRecord>,
     ) -> Result<Self> {
-        if bytes.len() > 64 * 1024 {
+        if relays.len() > 128
+            || relays.iter().any(|relay| {
+                relay.destination.protocol() != Protocol::Https
+                    || relay.registered_gateways.len() > 128
+            })
+        {
             return Err(Error::new(ErrorKind::RelayNotAllowed));
         }
-        let mut signed = RELAY_LIST_SIGNATURE_DOMAIN.to_vec();
-        signed.extend_from_slice(bytes);
-        key.verify_strict(&signed, &Signature::from_bytes(signature))
-            .map_err(|_| Error::new(ErrorKind::RelayNotAllowed))?;
-        let payload: ListPayload =
-            serde_json::from_slice(bytes).map_err(|_| Error::new(ErrorKind::RelayNotAllowed))?;
-        if payload.relays.len() > 128 {
-            return Err(Error::new(ErrorKind::RelayNotAllowed));
-        }
-        for relay in &payload.relays {
-            if Destination::parse(&relay.url)?.protocol() != Protocol::Https
-                || relay.registered_gateways.len() > 128
-            {
-                return Err(Error::new(ErrorKind::RelayNotAllowed));
-            }
-            for gateway in &relay.registered_gateways {
-                Origin::parse(gateway)?;
-            }
-        }
-        Ok(Self { payload, source })
+        Ok(Self {
+            expires,
+            relays,
+            source,
+        })
     }
     /// Fetcher choice only; callers never use a broker-supplied relay URL here.
     pub fn select(
@@ -140,30 +123,29 @@ impl SignedRelayList {
         host: &OperatorIdentity,
         now: Timestamp,
     ) -> Result<SelectedRelay> {
-        if now >= self.payload.expires {
+        if now >= self.expires {
             return Err(Error::new(ErrorKind::RelayNotAllowed));
         }
         let relay = self
-            .payload
             .relays
             .get(index)
             .ok_or_else(|| Error::new(ErrorKind::RelayNotAllowed))?;
         if !relay
             .registered_gateways
             .iter()
-            .any(|origin| origin == target.as_str())
+            .any(|origin| origin == target)
         {
             return Err(Error::new(ErrorKind::RelayNotAllowed));
         }
         Ok(SelectedRelay {
-            destination: Destination::parse(&relay.url)?,
+            destination: relay.destination.clone(),
             target: target.clone(),
             protection: if relay.identity.separate_from(host) {
                 RelayProtection::ObliviousConditional
             } else {
                 RelayProtection::DirectFetchEquivalent
             },
-            expires: self.payload.expires,
+            expires: self.expires,
             source: Some(self.source),
         })
     }
@@ -223,6 +205,14 @@ pub struct AcceptedGatewayConfig {
     fresh_until: Timestamp,
     usable: Arc<AtomicBool>,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayCheckpoint {
+    broker: String,
+    day: Option<u64>,
+    digest: Option<[u8; 32]>,
+    suspended: bool,
+}
 impl GatewayKeyState {
     pub fn new(broker: Origin) -> Self {
         Self {
@@ -232,6 +222,38 @@ impl GatewayKeyState {
             suspended: false,
             usable: Arc::new(AtomicBool::new(true)),
         }
+    }
+    /// Persist after every observation, including refusals. Endpoint storage must
+    /// commit this record before using an accepted config; otherwise a restart could
+    /// forget a same-day conflict. This is local state, not a core wire record.
+    pub fn checkpoint(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(&GatewayCheckpoint {
+            broker: self.broker.as_str().to_owned(),
+            day: self.day.map(|day| day.0),
+            digest: self.digest,
+            suspended: self.suspended,
+        })
+        .map_err(|_| Error::new(ErrorKind::InvalidOhttp))
+    }
+    pub fn restore(broker: Origin, checkpoint: &[u8]) -> Result<Self> {
+        if checkpoint.len() > 4096 {
+            return Err(Error::new(ErrorKind::InvalidOhttp));
+        }
+        let state: GatewayCheckpoint =
+            serde_json::from_slice(checkpoint).map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
+        if state.broker != broker.as_str()
+            || state.day.is_some_and(|day| day > u64::MAX / 86_400_000)
+            || state.day.is_none() && (state.digest.is_some() || state.suspended)
+        {
+            return Err(Error::new(ErrorKind::InvalidOhttp));
+        }
+        Ok(Self {
+            broker,
+            day: state.day.map(UtcDay),
+            digest: state.digest,
+            suspended: state.suspended,
+            usable: Arc::new(AtomicBool::new(!state.suspended)),
+        })
     }
     pub fn observe(
         &mut self,
@@ -395,6 +417,20 @@ impl EncapsulatedRequest {
 
 /// One daily OHTTP private key. Persist the zeroizing IKM in the encrypted key store;
 /// reconstruction with the same IKM yields the identical public configuration.
+///
+/// ```compile_fail
+/// fn log_keys(keys: &rtk_net::oblivious::GatewaySeed) { println!("{keys:?}"); }
+/// ```
+pub struct GatewaySeed(Zeroizing<[u8; 32]>);
+impl GatewaySeed {
+    pub fn from_storage(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self(bytes)
+    }
+    /// Supply only to the encrypted key store, never configuration/logging.
+    pub fn as_bytes_for_storage(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 pub struct Gateway {
     day: UtcDay,
     origin: Origin,
@@ -402,13 +438,13 @@ pub struct Gateway {
     encoded: Vec<u8>,
 }
 impl Gateway {
-    pub fn generate_seed(rng: &mut dyn rand_core::CryptoRngCore) -> Result<Zeroizing<[u8; 32]>> {
+    pub fn generate_seed(rng: &mut dyn rand_core::CryptoRngCore) -> Result<GatewaySeed> {
         let mut seed = Zeroizing::new([0; 32]);
         rng.try_fill_bytes(&mut *seed)
-            .map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
-        Ok(seed)
+            .map_err(|_| Error::new(ErrorKind::EntropyUnavailable))?;
+        Ok(GatewaySeed(seed))
     }
-    pub fn new(day: UtcDay, origin: Origin, seed: Zeroizing<[u8; 32]>) -> Result<Self> {
+    pub fn new(day: UtcDay, origin: Origin, seed: GatewaySeed) -> Result<Self> {
         // Constants only: ohttp panics on unsupported/empty suites or missing private keys.
         let config = KeyConfig::derive(
             (day.0 % 256) as u8,
@@ -417,7 +453,7 @@ impl Gateway {
                 SymmetricSuite::new(Kdf::HkdfSha256, Aead::ChaCha20Poly1305),
                 SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm),
             ],
-            &seed[..],
+            &seed.0[..],
         )
         .map_err(|_| Error::new(ErrorKind::InvalidOhttp))?;
         let encoded = config

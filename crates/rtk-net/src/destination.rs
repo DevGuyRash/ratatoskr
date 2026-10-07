@@ -184,6 +184,12 @@ impl Destination {
             host.clone()
         }))
         .map_err(|_| Error::new(ErrorKind::InvalidDestination))?;
+        if url.as_str().chars().count() > defaults::SINK_URL_MAX_LENGTH as usize {
+            return Err(Error::bound(
+                ErrorKind::InvalidDestination,
+                Param::SinkUrlMaxLength,
+            ));
+        }
         if matches!(protocol, Protocol::Smtps | Protocol::Imaps)
             && (url.query().is_some() || !matches!(url.path(), "" | "/"))
         {
@@ -317,6 +323,7 @@ impl ValidatedDestination {
 fn embedded_v4(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
     ip.to_ipv4_mapped().is_some()
+        || s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0
         || s[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() && !ip.is_unspecified()
         || s[0] == 0x64 && s[1] == 0xff9b
         || s[0] == 0x2002
@@ -337,6 +344,7 @@ pub fn is_public_address(address: IpAddr) -> bool {
                 && !(s[0] == 0x2001 && s[1] < 0x200)
                 && !(s[0] == 0x2001 && s[1] == 0xdb8)
                 && !(s[0] == 0x3fff && s[1] < 0x1000)
+                && s[..3] != [0x2620, 0x4f, 0x8000]
         }
     }
 }
@@ -346,7 +354,13 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || a == 100 && (64..=127).contains(&b)
         || a == 169 && b == 254
         || a == 172 && (16..=31).contains(&b)
-        || a == 192 && (b == 0 && matches!(c, 0 | 2) || b == 168 || b == 88 && c == 99)
+        || a == 192
+            && (b == 0 && matches!(c, 0 | 2)
+                || b == 168
+                || b == 88 && c == 99
+                || b == 31 && c == 196
+                || b == 52 && c == 193
+                || b == 175 && c == 48)
         || a == 198 && (matches!(b, 18 | 19) || b == 51 && c == 100)
         || a == 203 && b == 0 && c == 113
         || ip == Ipv4Addr::new(168, 63, 129, 16))

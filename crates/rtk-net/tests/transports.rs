@@ -453,3 +453,215 @@ proptest::proptest! {
     #[test]
     fn spki_parser_is_total(input in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2048)) { let _ = SpkiPin::from_certificate(&input); }
 }
+
+struct StalledDns;
+impl Dns for StalledDns {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<std::net::IpAddr>, Error>> + Send + 'a>,
+    > {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn c1_dns_connect_tls_share_exactly_five_seconds() {
+    let ca = Ca::new();
+    let net = Network::new(
+        NetworkPolicy::default(),
+        Arc::new(StalledDns),
+        ca.client(None),
+    );
+    let start = tokio::time::Instant::now();
+    let progress = SendProgress::default();
+    let error = net
+        .send(
+            request(Destination::parse("https://sink.test/").unwrap()),
+            Limits::webhook(),
+            progress.clone(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+    assert_eq!(error.kind, ErrorKind::Deadline);
+    assert!(error.is_pre_send());
+    assert!(!progress.first_byte_written());
+}
+
+#[tokio::test]
+async fn c1_response_progress_never_restarts_the_twenty_second_attempt_clock() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let acceptor = TlsAcceptor::from(ca.server());
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        read_http(&mut stream).await;
+        started_tx.send(()).unwrap();
+        headers_rx.await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nx")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        sent_tx.send(()).unwrap();
+        let _ = stop_rx.await;
+    });
+    let start = tokio::time::Instant::now();
+    let progress = SendProgress::default();
+    let mut client = Box::pin(net.send(request(target), Limits::webhook(), progress.clone()));
+    tokio::select! { _ = started_rx => {}, _ = &mut client => panic!("request ended before server received it") }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(12)).await;
+    headers_tx.send(()).unwrap();
+    tokio::select! { _ = sent_rx => {}, _ = &mut client => panic!("request ended before response headers") }
+    // Wait on the real I/O wakeup, not a fixed number of scheduler yields.
+    futures::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(client.as_mut(), cx).is_pending());
+        if progress.response_status().is_some() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    tokio::time::advance(std::time::Duration::from_secs(8)).await;
+    let error = client.await.err().unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_secs(20));
+    assert!(start.elapsed() < std::time::Duration::from_secs(21));
+    assert_eq!(error.response_status, Some(200));
+    assert!(error.first_byte_written);
+    assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+    tokio::time::resume();
+    stop_tx.send(()).unwrap();
+    joined(server).await;
+}
+
+#[tokio::test]
+async fn mutual_tls_accepts_operator_ca_client_identity() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/");
+    let server_config = tls::server_config(
+        &ca.identity,
+        Some(TrustRoots::Private(vec![ca.root.clone()])),
+        ca.clock.clone(),
+    )
+    .unwrap();
+    let client_tls = ClientTls::new(
+        TrustRoots::Private(vec![ca.root.clone()]),
+        None,
+        Some(&ca.identity),
+        ca.clock.clone(),
+    )
+    .unwrap();
+    let net = Network::new(
+        policy(&[target.origin().clone()]),
+        FakeDns::loopback(),
+        client_tls,
+    );
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = TlsAcceptor::from(server_config).accept(tcp).await.unwrap();
+        assert!(stream.get_ref().1.peer_certificates().is_some());
+        read_http(&mut stream).await;
+        write_http(&mut stream, 200, &[], b"authenticated").await;
+    });
+    assert_eq!(
+        &*net
+            .send(request(target), Limits::default(), SendProgress::default())
+            .await
+            .unwrap()
+            .body,
+        b"authenticated"
+    );
+    joined(server).await;
+}
+
+#[tokio::test]
+async fn websocket_redirects_are_refused_after_the_upgrade_request() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "wss", "/socket");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let acceptor = TlsAcceptor::from(ca.server());
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        read_http(&mut stream).await;
+        write_http(
+            &mut stream,
+            302,
+            &[("location", "wss://169.254.169.254/socket")],
+            b"",
+        )
+        .await;
+    });
+    let error = net
+        .connect_websocket(target, Limits::default(), SendProgress::default())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Redirect);
+    assert!(error.first_byte_written);
+    joined(server).await;
+}
+
+#[tokio::test]
+async fn mail_stream_caps_allow_exact_eof_and_poison_overflow() {
+    let ca = Ca::new();
+    for response_len in [4, 5] {
+        let listener = listener().await;
+        let target = destination(&listener, "imaps", "/");
+        let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+        let acceptor = TlsAcceptor::from(ca.server());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(&vec![b'x'; response_len]).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let progress = SendProgress::default();
+        let mut connection = net
+            .connect_imap(
+                target,
+                Limits {
+                    request_bytes: 4,
+                    response_bytes: 4,
+                    ..Limits::default()
+                },
+                progress.clone(),
+            )
+            .await
+            .unwrap();
+        connection.write_all(b"PING").await.unwrap();
+        connection.flush().await.unwrap();
+        let mut response = Vec::new();
+        let result = connection.read_to_end(&mut response).await;
+        assert_eq!(response, b"xxxx");
+        assert!(progress.first_byte_written());
+        if response_len == 4 {
+            assert!(result.is_ok());
+        } else {
+            assert!(result.is_err());
+            assert_eq!(connection.error().kind, ErrorKind::ResponseTooLarge);
+            assert!(
+                connection
+                    .begin_operation(Limits::default(), SendProgress::default())
+                    .is_err()
+            );
+        }
+        joined(server).await;
+    }
+}

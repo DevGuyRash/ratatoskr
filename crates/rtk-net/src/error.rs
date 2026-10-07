@@ -27,7 +27,7 @@ pub enum ErrorKind {
     GatewaySuspended,
     DirectFetchDisclosureRequired,
     Acme,
-    RenewalFailed,
+    EntropyUnavailable,
 }
 
 /// An error together with the send boundary, for the caller's effect machine.
@@ -96,7 +96,7 @@ impl HasOutcome for Error {
             ErrorKind::InvalidRequest
             | ErrorKind::InvalidTlsConfiguration
             | ErrorKind::InvalidOhttp => Outcome::Malformed,
-            ErrorKind::Acme | ErrorKind::RenewalFailed => Outcome::Failed,
+            ErrorKind::Acme | ErrorKind::EntropyUnavailable => Outcome::Failed,
             _ => Outcome::PolicyDenied,
         }
     }

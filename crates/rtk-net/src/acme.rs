@@ -53,20 +53,47 @@ impl instant_acme::HttpClient for AcmeTransport {
 fn acme_transport_error(error: Error) -> instant_acme::Error {
     instant_acme::Error::Other(Box::new(error))
 }
-fn acme_error(_: instant_acme::Error) -> Error {
-    Error::new(ErrorKind::Acme)
+fn acme_error(error: instant_acme::Error) -> Error {
+    if let instant_acme::Error::Other(error) = error
+        && let Ok(error) = error.downcast::<Error>()
+    {
+        return *error;
+    }
+    // Malformed CA protocol replies can follow successful account/order mutation.
+    // The adopted protocol cannot prove the absence of a call for other errors.
+    let mut error = Error::new(ErrorKind::Acme);
+    error.possibly_sent = true;
+    error
 }
 
 /// ACME account keys never implement Debug/Display/Serialize in this API.
 /// Save the returned zeroizing credential bytes in the assembly's encrypted key store.
 pub struct AcmeAccount(Account);
+/// Serialized account keys, held only for encrypted key-store import/export.
+///
+/// ```compile_fail
+/// fn log_keys(keys: &rtk_net::acme::AcmeCredentials) { println!("{keys:?}"); }
+/// ```
+pub struct AcmeCredentials(Zeroizing<Vec<u8>>);
+impl AcmeCredentials {
+    pub fn from_storage(bytes: Zeroizing<Vec<u8>>) -> Result<Self> {
+        if bytes.len() > 64 * 1024 {
+            return Err(Error::new(ErrorKind::Acme));
+        }
+        Ok(Self(bytes))
+    }
+    /// Supply only to the encrypted key store, never configuration/logging.
+    pub fn as_bytes_for_storage(&self) -> &[u8] {
+        &self.0
+    }
+}
 impl AcmeAccount {
     pub async fn create(
         network: Network,
         directory: Destination,
         contacts: &[&str],
         accept_terms: bool,
-    ) -> Result<(Self, Zeroizing<Vec<u8>>)> {
+    ) -> Result<(Self, AcmeCredentials)> {
         let (account, credentials) = Account::builder_with_http(Box::new(AcmeTransport(network)))
             .create(
                 &NewAccount {
@@ -82,14 +109,12 @@ impl AcmeAccount {
         let saved = Zeroizing::new(
             serde_json::to_vec(&credentials).map_err(|_| Error::new(ErrorKind::Acme))?,
         );
-        Ok((Self(account), saved))
+        Ok((Self(account), AcmeCredentials(saved)))
     }
-    pub async fn restore(network: Network, credentials: &[u8]) -> Result<Self> {
-        if credentials.len() > 64 * 1024 {
-            return Err(Error::new(ErrorKind::Acme));
-        }
+    pub async fn restore(network: Network, credentials: &AcmeCredentials) -> Result<Self> {
         let credentials: AccountCredentials =
-            serde_json::from_slice(credentials).map_err(|_| Error::new(ErrorKind::Acme))?;
+            serde_json::from_slice(credentials.as_bytes_for_storage())
+                .map_err(|_| Error::new(ErrorKind::Acme))?;
         Account::builder_with_http(Box::new(AcmeTransport(network)))
             .from_credentials(credentials)
             .await
@@ -101,7 +126,11 @@ impl AcmeAccount {
             return Err(Error::new(ErrorKind::Acme));
         }
         for name in domains {
-            Destination::parse(&format!("https://{name}/"))?;
+            let destination = Destination::parse(&format!("https://{name}/"))?;
+            if destination.host() != name || destination.host().parse::<std::net::IpAddr>().is_ok()
+            {
+                return Err(Error::new(ErrorKind::InvalidDestination));
+            }
         }
         let identifiers: Vec<_> = domains.iter().cloned().map(Identifier::Dns).collect();
         self.0

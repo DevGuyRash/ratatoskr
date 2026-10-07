@@ -198,13 +198,6 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 - **Attack surface:** hostile binary HTTP lengths, fields and control data; same maintained project as ohttp. Outer size is capped before parsing; only unauthenticated HTTPS GETs without headers/body/trailers reach the gateway API.
 - **Features:** defaults off, no textual HTTP parser or streaming feature.
 
-## ed25519-dalek
-
-- **Used by:** `rtk-net`, optional `ohttp` feature, for release/org relay-list signature verification.
-- **Why:** adopted Ed25519 primitive, reused at the existing workspace version while rtk-crypto is unavailable on this branch. Strict verification covers a domain tag and the exact byte payload; trust anchors are supplied out of band.
-- **Attack surface:** untrusted signatures and keys; dalek maintainers, active, with constant-time primitive implementation. Alternative: introducing another signature implementation.
-- **Features:** existing workspace `rand_core`, `zeroize`; this crate uses no production signing API.
-
 ## rand_core
 
 - **Used by:** `rtk-net`'s optional OHTTP gateway-seed generation API.
@@ -217,7 +210,7 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 - **Used by:** `rtk-net` integration tests for an actual private CA, matching leaf keys and CSR creation.
 - **Why:** rtk-testkit is a stub on this branch and outside the assignment; the fixture lives in the owned crate. Production has no test bypass or invalid-certificate switch.
 - **Attack surface:** test-only certificate generator, rustls organization, active. Alternative: fixed checked-in secret test keys or skipped TLS checks.
-- **Features:** inherited workspace features. instant-acme also uses rcgen internally under its aws-lc-rs feature.
+- **Features:** inherited workspace features plus dev-only `x509-parser` for verifying and signing the ACME test CSR. instant-acme also uses rcgen internally under its aws-lc-rs feature.
 
 ## rand_chacha (dev)
 
@@ -226,4 +219,6 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 - **Attack surface:** test-only; rust-random organization, maintained. Alternative: hand-written fake entropy would not satisfy the actual CryptoRngCore API.
 - **Features:** inherited workspace features.
 
-The existing `sha2`, `serde`, `serde_json`, `thiserror`, and `proptest` entries also cover rtk-net. SHA-256 computes SPKI/configuration hashes; serde JSON decodes signed relay metadata and persists ACME credentials; thiserror exposes bounded typed errors; proptest exercises untrusted destination, certificate and OHTTP parsers. Their versions and features are reused unchanged.
+The existing `sha2`, `serde`, `serde_json`, `thiserror`, and `proptest` entries also cover rtk-net. SHA-256 computes SPKI/configuration hashes; serde JSON persists local gateway-key checkpoints and ACME credentials; thiserror exposes bounded typed errors; proptest exercises untrusted destination, certificate and OHTTP parsers. Their versions and features are reused unchanged.
+
+The existing `data-encoding` entry also covers the rtk-net ACME test fixture, which decodes RFC 8555 base64url CSR payloads without adding another base64 implementation.

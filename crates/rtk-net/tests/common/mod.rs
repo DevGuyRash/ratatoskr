@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 pub const NOW: Timestamp = Timestamp::from_millis(1_791_000_000_000);
 
 pub struct Ca {
+    pub issuer: Arc<CertifiedIssuer<'static, KeyPair>>,
     pub root: rustls::pki_types::CertificateDer<'static>,
     pub identity: TlsIdentity,
     pub clock: Arc<ManualClock>,
@@ -33,7 +34,8 @@ impl Ca {
     pub fn new() -> Self {
         let mut params = CertificateParams::new(vec!["test root".to_owned()]).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let ca =
+            Arc::new(CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap());
         let mut params = CertificateParams::new(vec![
             "sink.test".to_owned(),
             "relay.test".to_owned(),
@@ -52,6 +54,7 @@ impl Ca {
             )
             .unwrap(),
             clock: Arc::new(ManualClock::new(NOW)),
+            issuer: ca,
         }
     }
     pub fn client(&self, pins: Option<SpkiPins>) -> ClientTls {

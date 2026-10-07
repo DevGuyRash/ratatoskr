@@ -1,7 +1,6 @@
 #![cfg(feature = "ohttp")]
 mod common;
 use common::*;
-use ed25519_dalek::{Signer, SigningKey};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use rtk_net::{oblivious::*, *};
 use rtk_types::{DurationMs, HasOutcome, Timestamp};
@@ -12,7 +11,12 @@ fn origin() -> Origin {
     Origin::parse("https://sink.test").unwrap()
 }
 fn gateway(seed: u8, now: Timestamp) -> Gateway {
-    Gateway::new(UtcDay::at(now), origin(), Zeroizing::new([seed; 32])).unwrap()
+    Gateway::new(
+        UtcDay::at(now),
+        origin(),
+        GatewaySeed::from_storage(Zeroizing::new([seed; 32])),
+    )
+    .unwrap()
 }
 fn statement(gateway: &Gateway, now: Timestamp) -> WitnessedGatewayStatement {
     WitnessedGatewayStatement {
@@ -35,25 +39,25 @@ fn configured(gateway: &Gateway, now: Timestamp) -> AcceptedGatewayConfig {
         .observe(statement(gateway, now), now, DurationMs::from_hours(1))
         .unwrap()
 }
-fn signed_list(bytes: &[u8]) -> SignedRelayList {
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let mut message = RELAY_LIST_SIGNATURE_DOMAIN.to_vec();
-    message.extend_from_slice(bytes);
-    SignedRelayList::verify(
-        bytes,
-        &key.sign(&message).to_bytes(),
-        &key.verifying_key(),
-        RelaySource::ReleaseChannel,
-    )
-    .unwrap()
-}
-fn list_bytes(
+fn verified_list(
     relay: &str,
     gateway: &str,
     operator: Option<&str>,
     infrastructure: Option<&str>,
-) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({"expires":NOW.saturating_add(DurationMs::from_days(1)),"relays":[{"url":relay,"identity":{"operator":operator,"infrastructure":infrastructure},"registered_gateways":[gateway]}]})).unwrap()
+) -> VerifiedRelayList {
+    VerifiedRelayList::from_verified_statement(
+        RelaySource::ReleaseChannel,
+        NOW.saturating_add(DurationMs::from_days(1)),
+        vec![RelayRecord {
+            destination: Destination::parse(relay).unwrap(),
+            identity: OperatorIdentity {
+                operator: operator.map(|name| name.parse().unwrap()),
+                infrastructure: infrastructure.map(|name| name.parse().unwrap()),
+            },
+            registered_gateways: vec![Origin::parse(gateway).unwrap()],
+        }],
+    )
+    .unwrap()
 }
 fn host_identity() -> OperatorIdentity {
     OperatorIdentity {
@@ -107,7 +111,12 @@ fn a4_keys_advance_publication_freshness_conflict_revocation_and_midnight() {
             .is_err()
     );
     let tomorrow = NOW.saturating_add(DurationMs::from_days(1));
-    let next = Gateway::new(UtcDay::at(tomorrow), origin(), Zeroizing::new([2; 32])).unwrap();
+    let next = Gateway::new(
+        UtcDay::at(tomorrow),
+        origin(),
+        GatewaySeed::from_storage(Zeroizing::new([2; 32])),
+    )
+    .unwrap();
     assert!(
         state
             .observe(
@@ -158,7 +167,12 @@ fn a4_keys_advance_publication_freshness_conflict_revocation_and_midnight() {
     let accepted = state
         .observe(statement(&gateway, NOW), NOW, DurationMs::from_hours(1))
         .unwrap();
-    let other = Gateway::new(UtcDay::at(NOW), origin(), Zeroizing::new([3; 32])).unwrap();
+    let other = Gateway::new(
+        UtcDay::at(NOW),
+        origin(),
+        GatewaySeed::from_storage(Zeroizing::new([3; 32])),
+    )
+    .unwrap();
     assert_eq!(
         state
             .observe(statement(&other, NOW), NOW, DurationMs::from_hours(1))
@@ -179,24 +193,20 @@ fn a4_keys_advance_publication_freshness_conflict_revocation_and_midnight() {
 }
 
 #[test]
-fn relay_must_be_signed_registered_selected_by_fetcher_and_honestly_labeled() {
-    let bytes = list_bytes(
+fn verified_relay_list_requires_registration_fetcher_selection_and_honest_labels() {
+    let list = verified_list(
         "https://relay.test/fetch",
         origin().as_str(),
         Some("relay operator"),
         Some("relay infrastructure"),
     );
-    let key = SigningKey::from_bytes(&[7; 32]);
-    assert!(
-        SignedRelayList::verify(
-            &bytes,
-            &[0; 64],
-            &key.verifying_key(),
-            RelaySource::ReleaseChannel
-        )
-        .is_err()
-    );
-    let list = signed_list(&bytes);
+    let empty = VerifiedRelayList::from_verified_statement(
+        RelaySource::Organization,
+        NOW.saturating_add(DurationMs::from_days(1)),
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(empty.select(0, &origin(), &host_identity(), NOW).is_err());
     let selected = list.select(0, &origin(), &host_identity(), NOW).unwrap();
     assert_eq!(selected.protection(), RelayProtection::ObliviousConditional);
     assert!(list.select(1, &origin(), &host_identity(), NOW).is_err());
@@ -223,12 +233,12 @@ fn relay_must_be_signed_registered_selected_by_fetcher_and_honestly_labeled() {
         (Some("relay operator"), Some("host infrastructure")),
         (None, None),
     ] {
-        let list = signed_list(&list_bytes(
+        let list = verified_list(
             "https://relay.test/fetch",
             origin().as_str(),
             operator,
             infrastructure,
-        ));
+        );
         assert_eq!(
             list.select(0, &origin(), &host_identity(), NOW)
                 .unwrap()
@@ -286,7 +296,12 @@ fn ohttp_round_trip_tampering_wrong_key_and_only_unauthenticated_gets() {
     let last = request.body.len() - 1;
     request.body[last] ^= 1;
     assert!(gateway.decapsulate(&request.body, NOW).is_err());
-    let wrong = Gateway::new(UtcDay::at(NOW), origin(), Zeroizing::new([4; 32])).unwrap();
+    let wrong = Gateway::new(
+        UtcDay::at(NOW),
+        origin(),
+        GatewaySeed::from_storage(Zeroizing::new([4; 32])),
+    )
+    .unwrap();
     let request =
         EncapsulatedRequest::create(&config, &target, UnauthenticatedRead::KeyTransparency, NOW)
             .unwrap();
@@ -316,7 +331,12 @@ fn ohttp_round_trip_tampering_wrong_key_and_only_unauthenticated_gets() {
         assert!(gateway.decapsulate(&encrypted, NOW).is_err());
     }
     let mut rng = ChaCha20Rng::from_seed([0; 32]);
-    assert_ne!(*Gateway::generate_seed(&mut rng).unwrap(), [0; 32]);
+    assert_ne!(
+        *Gateway::generate_seed(&mut rng)
+            .unwrap()
+            .as_bytes_for_storage(),
+        [0; 32]
+    );
 }
 
 #[tokio::test]
@@ -328,7 +348,7 @@ async fn real_tls_relay_and_gateway_forward_ciphertext_without_client_identity()
     let gateway = Gateway::new(
         UtcDay::at(NOW),
         target_origin.clone(),
-        Zeroizing::new([1; 32]),
+        GatewaySeed::from_storage(Zeroizing::new([1; 32])),
     )
     .unwrap();
     let mut key_state = GatewayKeyState::new(target_origin.clone());
@@ -343,12 +363,12 @@ async fn real_tls_relay_and_gateway_forward_ciphertext_without_client_identity()
     let relay_url = destination(&relay_listener, "https", "/forward");
     let client_net = network(&ca, &[relay_url.origin().clone()], FakeDns::loopback());
     let relay_net = network(&ca, &[gateway_url.origin().clone()], FakeDns::loopback());
-    let list = signed_list(&list_bytes(
+    let list = verified_list(
         relay_url.url(),
         target_origin.as_str(),
         Some("relay operator"),
         Some("relay infrastructure"),
-    ));
+    );
     let selected = list
         .select(0, &target_origin, &host_identity(), NOW)
         .unwrap();
@@ -429,4 +449,152 @@ proptest::proptest! {
         let mut state = GatewayKeyState::new(origin()); let mut record = statement(&gateway,NOW); record.configurations[0].1 = input;
         if let Err(error) = state.observe(record,NOW,DurationMs::from_hours(1)) { let _ = error.outcome(); }
     }
+}
+
+#[test]
+fn a4_checkpoint_preserves_suspension_and_detects_conflict_after_restart() {
+    let gateway = gateway(1, NOW);
+    let mut state = GatewayKeyState::new(origin());
+    state
+        .observe(statement(&gateway, NOW), NOW, DurationMs::from_hours(1))
+        .unwrap();
+    let checkpoint = state.checkpoint().unwrap();
+    let mut restored = GatewayKeyState::restore(origin(), &checkpoint).unwrap();
+    let different = Gateway::new(
+        UtcDay::at(NOW),
+        origin(),
+        GatewaySeed::from_storage(Zeroizing::new([2; 32])),
+    )
+    .unwrap();
+    assert_eq!(
+        restored
+            .observe(statement(&different, NOW), NOW, DurationMs::from_hours(1))
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::GatewaySuspended
+    );
+    let mut restored_again =
+        GatewayKeyState::restore(origin(), &restored.checkpoint().unwrap()).unwrap();
+    assert_eq!(
+        restored_again
+            .observe(statement(&gateway, NOW), NOW, DurationMs::from_hours(1))
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::GatewaySuspended
+    );
+    assert!(
+        GatewayKeyState::restore(Origin::parse("https://other.test").unwrap(), &checkpoint)
+            .is_err()
+    );
+    assert!(GatewayKeyState::restore(origin(), b"{broken").is_err());
+}
+
+#[tokio::test]
+async fn user_set_relays_require_disclosure_and_direct_fetch_never_falls_back_silently() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/link");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let gateway = Gateway::new(
+        UtcDay::at(NOW),
+        target.origin().clone(),
+        GatewaySeed::from_storage(Zeroizing::new([1; 32])),
+    )
+    .unwrap();
+    let mut state = GatewayKeyState::new(target.origin().clone());
+    let mut record = statement(&gateway, NOW);
+    record.broker = target.origin().clone();
+    let config = state
+        .observe(record, NOW, DurationMs::from_hours(1))
+        .unwrap();
+    let relay = SelectedRelay::user_set(
+        Destination::parse("https://relay.test/").unwrap(),
+        target.origin().clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        net.oblivious_fetch(ObliviousFetch {
+            relay: &relay,
+            config: &config,
+            destination: &target,
+            purpose: UnauthenticatedRead::LinkBox,
+            now: NOW,
+            limits: Limits::default(),
+            disclosure: None
+        })
+        .await
+        .err()
+        .unwrap()
+        .kind,
+        ErrorKind::DirectFetchDisclosureRequired
+    );
+    assert_eq!(
+        net.direct_fetch(target.clone(), Limits::default(), None)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::DirectFetchDisclosureRequired
+    );
+    let wrong = DirectFetchNotice::new(origin()).displayed();
+    assert!(
+        net.direct_fetch(target.clone(), Limits::default(), Some(&wrong))
+            .await
+            .is_err()
+    );
+    let notice = DirectFetchNotice::new(target.origin().clone());
+    assert_eq!(notice.text(), DIRECT_FETCH_DISCLOSURE);
+    let permit = notice.displayed();
+    let acceptor = TlsAcceptor::from(ca.server());
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        let (_, body) = read_http(&mut stream).await;
+        assert!(body.is_empty());
+        write_http(&mut stream, 200, &[], b"direct result").await;
+    });
+    assert_eq!(
+        &*net
+            .direct_fetch(target, Limits::default(), Some(&permit))
+            .await
+            .unwrap()
+            .body,
+        b"direct result"
+    );
+    joined(server).await;
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+    #[test]
+    fn checkpoint_parser_is_total(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
+        let _ = GatewayKeyState::restore(origin(), &bytes);
+    }
+}
+
+#[test]
+fn failed_injected_entropy_is_a_typed_failure_without_a_gateway_key() {
+    struct FailedEntropy;
+    impl rand_core::CryptoRng for FailedEntropy {}
+    impl rand_core::RngCore for FailedEntropy {
+        fn next_u32(&mut self) -> u32 {
+            0
+        }
+        fn next_u64(&mut self) -> u64 {
+            0
+        }
+        fn fill_bytes(&mut self, bytes: &mut [u8]) {
+            bytes.fill(0);
+        }
+        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), rand_core::Error> {
+            Err(std::num::NonZeroU32::new(rand_core::Error::CUSTOM_START)
+                .unwrap()
+                .into())
+        }
+    }
+    let error = Gateway::generate_seed(&mut FailedEntropy).err().unwrap();
+    assert_eq!(error.kind, ErrorKind::EntropyUnavailable);
+    assert_eq!(error.outcome().to_string(), "failed");
 }

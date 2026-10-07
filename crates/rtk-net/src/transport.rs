@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -26,14 +26,29 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 /// One attempt's application-write progress. Keep a clone when cancelling a request:
 /// dropping a future does not undo an effect. Never reuse it for another attempt.
 #[derive(Clone, Default, Debug)]
-pub struct SendProgress(Arc<AtomicBool>);
+pub struct SendProgress(Arc<ProgressState>);
+#[derive(Default, Debug)]
+struct ProgressState {
+    written: AtomicBool,
+    response_status: AtomicU16,
+}
 impl SendProgress {
     pub fn first_byte_written(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.written.load(Ordering::Acquire)
+    }
+    /// A received HTTP status survives cancellation while reading the body.
+    pub fn response_status(&self) -> Option<u16> {
+        match self.0.response_status.load(Ordering::Acquire) {
+            0 => None,
+            status => Some(status),
+        }
+    }
+    pub(crate) fn received(&self, status: u16) {
+        self.0.response_status.store(status, Ordering::Release);
     }
     fn written(&self, count: usize) {
         if count != 0 {
-            self.0.store(true, Ordering::Release);
+            self.0.written.store(true, Ordering::Release);
         }
     }
 }
@@ -292,7 +307,16 @@ impl AsyncRead for Connection {
             return Poll::Ready(Ok(()));
         }
         if this.read_remaining == Some(0) {
-            return Poll::Ready(Err(this.fail(ErrorKind::ResponseTooLarge)));
+            // A body exactly at the cap may end here. Probe one byte to distinguish
+            // EOF from overflow without returning or retaining any excess content.
+            let mut byte = [0];
+            let mut probe = ReadBuf::new(&mut byte);
+            return match Pin::new(&mut this.stream).poll_read(cx, &mut probe) {
+                Poll::Ready(Ok(())) if probe.filled().is_empty() => Poll::Ready(Ok(())),
+                Poll::Ready(Ok(())) => Poll::Ready(Err(this.fail(ErrorKind::ResponseTooLarge))),
+                Poll::Ready(Err(_)) => Poll::Ready(Err(this.fail(ErrorKind::Transport))),
+                Poll::Pending => Poll::Pending,
+            };
         }
         let max = this
             .read_remaining
@@ -347,7 +371,10 @@ impl AsyncWrite for Connection {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.check(cx)?;
-        Pin::new(&mut this.stream).poll_shutdown(cx)
+        match Pin::new(&mut this.stream).poll_shutdown(cx) {
+            Poll::Ready(Err(_)) => Poll::Ready(Err(this.fail(ErrorKind::Transport))),
+            other => other,
+        }
     }
 }
 

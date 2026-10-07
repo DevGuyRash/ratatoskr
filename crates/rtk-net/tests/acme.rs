@@ -4,7 +4,9 @@ use common::*;
 use instant_acme::{ChallengeType, OrderStatus};
 use rtk_net::{acme::*, *};
 use rtk_types::{HasOutcome, Outcome, Timestamp};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
 
 #[test]
 fn renewal_at_one_third_alerts_keeps_current_certificate_and_stops_at_expiry() {
@@ -35,9 +37,11 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
     let net = network(&ca, &[directory.origin().clone()], FakeDns::loopback());
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let acceptor = TlsAcceptor::from(ca.server());
+    let issuer = ca.issuer.clone();
     let server = tokio::spawn(async move {
         let mut phase = "pending";
         let mut signed_requests = 0;
+        let mut issued_pem = String::new();
         loop {
             let accepted = tokio::select! { _ = &mut stop_rx => break, accepted = listener.accept() => accepted.unwrap() };
             let mut stream = acceptor.accept(accepted.0).await.unwrap();
@@ -74,6 +78,19 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                         location = Some(format!("{origin}/order"));
                     }
                     if path == "/finalize" {
+                        let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let payload = data_encoding::BASE64URL_NOPAD
+                            .decode(jws["payload"].as_str().unwrap().as_bytes())
+                            .unwrap();
+                        let payload: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                        let csr = data_encoding::BASE64URL_NOPAD
+                            .decode(payload["csr"].as_str().unwrap().as_bytes())
+                            .unwrap();
+                        let mut csr =
+                            rcgen::CertificateSigningRequestParams::from_der(&csr.into()).unwrap();
+                        csr.params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+                        csr.params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+                        issued_pem = csr.signed_by(&issuer).unwrap().pem();
                         phase = "valid";
                     }
                     serde_json::json!({"status":phase,"authorizations":[format!("{origin}/authz")],"finalize":format!("{origin}/finalize"),"certificate":format!("{origin}/certificate")})
@@ -83,7 +100,7 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                         &mut stream,
                         200,
                         &[("replay-nonce", "nonce")],
-                        b"test certificate chain",
+                        issued_pem.as_bytes(),
                     )
                     .await;
                     continue;
@@ -131,10 +148,14 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
     let params = rcgen::CertificateParams::new(vec!["sink.test".to_owned()]).unwrap();
     let csr = params.serialize_request(&key).unwrap();
     order.finalize_csr(csr.der()).await.unwrap();
-    assert_eq!(
-        order.certificate_pem().await.unwrap().unwrap(),
-        "test certificate chain"
-    );
+    let issued = order.certificate_pem().await.unwrap().unwrap();
+    let issued = CertificateDer::pem_slice_iter(issued.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let identity =
+        tls::TlsIdentity::from_pkcs8(issued, Zeroizing::new(key.serialize_der())).unwrap();
+    let mut lifecycle = CertificateLifecycle::new(&ca.identity, ca.clock.clone()).unwrap();
+    lifecycle.install(&identity).unwrap();
     let restored = AcmeAccount::restore(net, &credentials).await.unwrap();
     let mut resumed = restored
         .resume_order(Destination::parse(order.url()).unwrap())
@@ -143,6 +164,22 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
     assert_eq!(resumed.status().await.unwrap(), OrderStatus::Valid);
     stop_tx.send(()).unwrap();
     joined(server).await;
+    // The issued certificate, including its CSR-generated key, serves a real TLS request.
+    let listener = common::listener().await;
+    let target = destination(&listener, "https", "/renewed");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let acceptor = TlsAcceptor::from(lifecycle.current().unwrap());
+    let renewed = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        read_http(&mut stream).await;
+        write_http(&mut stream, 200, &[], b"renewed certificate").await;
+    });
+    assert_eq!(
+        &*net.fetch(target, Limits::default()).await.unwrap().body,
+        b"renewed certificate"
+    );
+    joined(renewed).await;
 }
 
 #[tokio::test]
@@ -162,7 +199,7 @@ async fn malicious_acme_directory_cannot_dial_internal_urls() {
         .await
         .err()
         .unwrap();
-    assert_eq!(error.kind, ErrorKind::Acme);
+    assert_eq!(error.kind, ErrorKind::AddressDenied);
     joined(server).await;
 }
 

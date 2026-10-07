@@ -8,7 +8,6 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use std::sync::atomic::{AtomicU16, Ordering};
 use tokio::time::timeout_at;
 use zeroize::Zeroizing;
 
@@ -135,14 +134,13 @@ impl Network {
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
         );
-        let observed_status = AtomicU16::new(0);
         let operation = async {
             let response = sender
                 .send_request(outgoing)
                 .await
-                .map_err(|_| Error::new(ErrorKind::Transport))?;
+                .map_err(|error| transport_error(&error))?;
             let (parts, mut incoming) = response.into_parts();
-            observed_status.store(parts.status.as_u16(), Ordering::Release);
+            progress.received(parts.status.as_u16());
             let body_result = async {
                 if parts.status.is_redirection() {
                     return Err(Error::new(ErrorKind::Redirect));
@@ -158,7 +156,7 @@ impl Network {
                 }
                 let mut body = Zeroizing::new(Vec::new());
                 while let Some(frame) = incoming.frame().await {
-                    let frame = frame.map_err(|_| Error::new(ErrorKind::Transport))?;
+                    let frame = frame.map_err(|error| transport_error(&error))?;
                     if let Ok(chunk) = frame.into_data() {
                         if chunk.len() > limits.response_bytes.saturating_sub(body.len()) {
                             return Err(Error::new(ErrorKind::ResponseTooLarge));
@@ -194,10 +192,7 @@ impl Network {
             .await
             .unwrap_or_else(|_| Err(Error::new(ErrorKind::Deadline)))
             .map_err(|mut err| {
-                let status = observed_status.load(Ordering::Acquire);
-                if status != 0 {
-                    err.response_status = Some(status);
-                }
+                err.response_status = progress.response_status();
                 err.with_progress(progress.first_byte_written())
             })
     }
@@ -289,4 +284,22 @@ impl Network {
             err
         })?
     }
+}
+
+fn transport_error(error: &(dyn std::error::Error + 'static)) -> Error {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<Error>() {
+            return error.clone();
+        }
+        if let Some(error) = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(|error| error.get_ref())
+            .and_then(|error| error.downcast_ref::<Error>())
+        {
+            return error.clone();
+        }
+        current = error.source();
+    }
+    Error::new(ErrorKind::Transport)
 }

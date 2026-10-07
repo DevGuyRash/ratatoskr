@@ -17,6 +17,7 @@ fn noncanonical_destinations_and_credentials_are_refused() {
         "https://127.0.0.01",
         "https://[::ffff:127.0.0.1]",
         "https://[::ffff:7f00:1]",
+        "https://[::ffff:0:7f00:1]",
         "https://[64:ff9b::7f00:1]",
         "https://[2002:7f00:1::]",
         "https://%65xample.com",
@@ -62,6 +63,9 @@ fn all_special_use_ranges_and_mixed_answers_are_denied() {
         "192.0.0.9",
         "192.0.2.3",
         "192.88.99.1",
+        "192.31.196.1",
+        "192.52.193.1",
+        "192.175.48.1",
         "192.168.2.4",
         "198.18.0.1",
         "198.51.100.5",
@@ -79,6 +83,7 @@ fn all_special_use_ranges_and_mixed_answers_are_denied() {
         "2001::1",
         "2002:0808:0808::",
         "3fff::1",
+        "2620:4f:8000::1",
     ] {
         let address = ip.parse().unwrap();
         assert!(!is_public_address(address), "{ip}");
@@ -184,4 +189,17 @@ proptest! {
     fn any_rfc1918_address_is_denied(b in any::<u8>(), c in any::<u8>(), d in any::<u8>()) {
         prop_assert!(!is_public_address(std::net::Ipv4Addr::new(10,b,c,d).into()));
     }
+}
+
+#[test]
+fn sink_limit_also_applies_after_unicode_path_encoding() {
+    let input = format!("https://example.com/{}", "🔒".repeat(200));
+    assert!(input.chars().count() < 2048);
+    assert_eq!(
+        Destination::parse(&input)
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "bound-violated:sink-url-max-length"
+    );
 }

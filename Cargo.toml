@@ -20,9 +20,9 @@ todo = "warn"
 
 [workspace.dependencies]
 # Internal crates (tier order: docs/ARCHITECTURE.md §2).
-rtk-types = { path = "crates/rtk-types" }
+rtk-types = { path = "crates/rtk-types", version = "0.1.0" }
 rtk-codec = { path = "crates/rtk-codec" }
-rtk-env = { path = "crates/rtk-env" }
+rtk-env = { path = "crates/rtk-env", version = "0.1.0" }
 rtk-crypto = { path = "crates/rtk-crypto" }
 rtk-proto = { path = "crates/rtk-proto" }
 rtk-identity = { path = "crates/rtk-identity" }
