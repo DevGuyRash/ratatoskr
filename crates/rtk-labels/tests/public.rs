@@ -510,6 +510,88 @@ fn unsafe_cert() -> rtk_proto::DeviceCertificate {
     }
 }
 
+fn disclosure_event(
+    key: &SigningKey,
+    number: u8,
+    space: SpaceId,
+    path: DisclosurePath,
+    host_operated: bool,
+) -> AttemptEvent {
+    let now = Timestamp::from_millis(1_000);
+    let device = DeviceId::from_bytes([number; 16]);
+    let attempt = AttemptId::from_bytes([number; 16]);
+    let ledger = rtk_proto::LedgerId::from_bytes([number; 16]);
+    let attempt_record = AttemptRecord {
+        attempt_id: attempt,
+        effect_id: EffectId::from_bytes([number; 32]),
+        request_id: RequestId::from_bytes([number; 16]),
+        claim_generation: Generation(1),
+        effect_class: EffectClass::E3,
+        executor: device,
+        time: now,
+        disclosure_ref: Some(ledger),
+        args_commitment: rtk_proto::ArgsCommitment([0; 32]),
+    };
+    let intent = DisclosureIntent {
+        ledger_id: ledger,
+        attempt_id: attempt,
+        space,
+        object: DisclosedObject::Space,
+        path,
+        recipient_class: RecipientClass::NamedSink,
+        host_operated,
+        actor: device,
+        time: now,
+        expiry: None,
+    };
+    AttemptEvent::new(
+        Signed::sign(attempt_record, key).unwrap(),
+        Some(Signed::sign(intent, key).unwrap()),
+        BTreeSet::new(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn undeclared_gateway_and_mirror_paths_fail_closed_in_host_confidential_spaces() {
+    let mut rng = SeededRng::from_u64(120);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([121; 16]);
+    let now = Timestamp::from_millis(1_000);
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &base_input(),
+            now,
+        )
+        .unwrap();
+    let ledger = DisclosureLedger::new(space);
+    for (number, path) in [
+        (122, DisclosurePath::Link(rtk_types::LinkLevel::L3)),
+        (123, DisclosurePath::Bridge("mirror".into())),
+    ] {
+        assert_eq!(
+            ledger
+                .authorize_intent(
+                    disclosure_event(&key, number, space, path, false),
+                    &key.verifying_key(),
+                    &history,
+                    Generation(1),
+                    now,
+                    None,
+                )
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+    }
+}
+
 #[test]
 fn combination_predicates_use_snapshot_facts_and_delegate_unknown_rules() {
     assert_eq!(combinations::PROHIBITED.len(), 83);
