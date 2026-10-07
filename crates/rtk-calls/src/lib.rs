@@ -14,6 +14,7 @@
 mod error;
 pub mod keys;
 pub mod machine;
+pub mod media;
 
 pub use error::Error;
 

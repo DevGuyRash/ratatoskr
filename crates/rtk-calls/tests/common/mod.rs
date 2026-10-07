@@ -311,3 +311,75 @@ pub fn invite(
     tx.commit();
     (messages.commit, header, messages.consent)
 }
+
+pub struct CallFixture {
+    pub world: World,
+    pub devices: [Device; 3],
+    pub group: Group,
+    pub call: rtk_calls::machine::Call,
+}
+#[cfg(feature = "test-support")]
+impl CallFixture {
+    pub fn new() -> Self {
+        use rtk_calls::{BuildGate, machine::*};
+        let world = World::new();
+        let mut a = world.device(1);
+        let mut b = world.device(2);
+        let mut c = world.device(3);
+        let group = a.create(&world, space(), GroupPolicy::default());
+        invite(&world, group, &mut a, &mut b);
+        let (commit, header, consent) = invite(&world, group, &mut b, &mut c);
+        a.process_commit(&world, group, &commit, &header, &[consent]);
+        let roster = [
+            a.certificate.device,
+            b.certificate.device,
+            c.certificate.device,
+        ]
+        .into();
+        let auth = |device| Authority {
+            device,
+            start: true,
+            join: true,
+            administer: false,
+        };
+        let mut call = Call::start(
+            BuildGate::for_test(),
+            CallId([3; 16]),
+            space(),
+            auth(a.certificate.device),
+            roster,
+            2,
+            Bandwidth {
+                downlink_bps: 160_000,
+                stream_bps: 80_000,
+            },
+            SpeakingMode::Hidden,
+        )
+        .unwrap();
+        for device in [&a, &b, &c] {
+            call.join(
+                BuildGate::for_test(),
+                auth(device.certificate.device),
+                SendProfile::HIDDEN_AUDIO,
+            )
+            .unwrap();
+        }
+        Self {
+            world,
+            devices: [a, b, c],
+            group,
+            call,
+        }
+    }
+    pub fn keys(&mut self, index: usize) -> rtk_calls::keys::EpochKeys {
+        let d = &mut self.devices[index];
+        rtk_calls::keys::EpochKeys::derive(
+            &self.call,
+            &self.group,
+            &Provider::new(&self.world.crypto, &mut d.rng, &d.store),
+            &self.world.validation(),
+            d.certificate.device,
+        )
+        .unwrap()
+    }
+}
