@@ -464,7 +464,15 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the sans-I/O WebRTC media stack for calls (§22.6 A-19, decision B4): ICE, DTLS-SRTP, RTP/RTCP, in `rtk-calls`.
 - **Alternatives considered:** `webrtc-rs` (async-coupled, larger); libwebrtc bindings (huge native surface).
 - **Attack surface:** privileged position — parses STUN, DTLS and RTP from the network; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`), aws-lc beneath for DTLS crypto; reachable code — every media-plane parser; publishers — 111 crates beneath it; maintenance — active; ownership — Martin Algesten.
-- **Features:** defaults (`aws-lc-rs`, `examples`); `examples` is only for its examples and should be dropped when `rtk-calls` narrows the entry.
+- **Features:** `default-features = false`; `aws-lc-rs` only. `rtk-calls` uses the ICE-lite SFU pattern with Opus pass-through, fingerprint verification and voice-independent RTP headers. No example server, RED, video codec or SCTP channel is negotiated.
+
+### `sframe`
+
+- **Version · license:** 2.0.0 · `MIT OR Apache-2.0`
+- **Why:** adopted RFC 9605 frame encryption and end-to-end replay protection in `rtk-calls`; keys come only from `rtk-mls`'s Ratatoskr SFrame exporter.
+- **Alternatives considered:** implementing SFrame locally (unnecessary cryptographic protocol code); per-hop SRTP alone (does not hide media from the forwarder).
+- **Attack surface:** parses bounded encrypted media at endpoints, never at the forwarder; uses RustCrypto AEAD/HKDF and zeroizing key storage. Its RFC vectors and API were exercised in `docs/notes/calls-media.md`; this is not an independent §22.4 record. The composition remains unreviewed.
+- **Features:** `default-features = false`; `rust-crypto` only; the default `ring` backend and optional OpenMLS integration are off. MLS state stays in the daemon.
 
 ### `mdns-sd`
 
