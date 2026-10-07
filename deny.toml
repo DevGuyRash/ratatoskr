@@ -47,15 +47,42 @@ exceptions = [
 # recorded below with its cause; converge it instead where an entry can.
 multiple-versions = "deny"
 wildcards = "deny"
+# Workspace members depend on each other by path; they are private (`publish = false`), so a path
+# dependency without a version is not a wildcard.
+allow-wildcard-paths = true
 skip = [
     { crate = "base64@0.22.1", reason = "tokio-postgres's postgres-protocol 0.6 uses base64 0.22; rcgen's PEM output (pem 4) uses 0.23" },
     { crate = "winnow@0.7.15", reason = "toml 0.9 parses with winnow 0.7 and its own toml_parser 1.1 uses winnow 1.0; toml 1.1 uses only winnow 1.0" },
+    # rtk-crypto joins two RustCrypto generations that the adopted crates fix. The older one: opaque-ke 3,
+    # pgp 0.21, and the curve crates under ssh-key 0.6, ed25519-dalek 2 and x25519-dalek 2 (digest 0.10,
+    # rand_core 0.6). The newer one: hkdf 0.13, hmac 0.13 and sha2 0.11 (digest 0.11), hpke-rs-crypto and
+    # hpke-rs-rust-crypto 0.7 (the MLS provider's HPKE, on rand 0.10), and postgres-protocol's md-5 0.11.
+    # The older version of each pair is skipped, so a third version still fails.
+    { crate = "digest@0.10.7", reason = "digest 0.10 under opaque-ke 3, pgp 0.21 and the curve crates; hkdf 0.13, hmac 0.13 and sha2 0.11 use digest 0.11" },
+    { crate = "block-buffer@0.10.4", reason = "follows digest 0.10 beside digest 0.11" },
+    { crate = "crypto-common@0.1.7", reason = "follows digest 0.10 beside digest 0.11" },
+    { crate = "const-oid@0.9.6", reason = "follows digest 0.10 beside digest 0.11 (der 0.7 and rsa 0.9 use const-oid 0.9)" },
+    { crate = "cpufeatures@0.2.17", reason = "argon2 0.5, chacha20 0.9, curve25519-dalek 4 and sha2 0.10 use cpufeatures 0.2; chacha20 0.10 and sha2 0.11 use 0.3" },
+    { crate = "hkdf@0.12.4", reason = "pgp 0.21 uses hkdf 0.12; the root entry is 0.13" },
+    { crate = "hmac@0.12.1", reason = "pgp 0.21 and opaque-ke 3 use hmac 0.12; the root entry is 0.13" },
+    { crate = "sha2@0.10.9", reason = "pgp 0.21, opaque-ke 3, ed25519-dalek 2 and ssh-key 0.6 use sha2 0.10; the root entry is 0.11" },
+    { crate = "md-5@0.10.6", reason = "pgp 0.21 uses md-5 0.10; tokio-postgres's postgres-protocol 0.6 uses 0.11" },
+    { crate = "serdect@0.2.0", reason = "elliptic-curve 0.13 and sec1 0.7 (under ssh-key's ecdsa, opaque-ke and pgp) use serdect 0.2; pgp's cx448 uses 0.3" },
+    { crate = "rand@0.8.8", reason = "opaque-ke 3 and pgp 0.21 use rand 0.8; hpke-rs-rust-crypto 0.7 and postgres-protocol use rand 0.10" },
+    { crate = "rand_core@0.6.4", reason = "rtk-crypto's generator interface is rand_core 0.6 as ed25519-dalek 2, x25519-dalek 2 and opaque-ke 3 fix it; hpke-rs-rust-crypto 0.7 uses 0.10" },
+    { crate = "rand_chacha@0.3.1", reason = "follows rand 0.8 and rand_core 0.6 beside rand 0.10" },
+    { crate = "getrandom@0.2.17", reason = "rand_core 0.6 uses getrandom 0.2; rand 0.10 uses getrandom 0.4" },
+    { crate = "chacha20@0.9.1", reason = "chacha20poly1305 0.10 uses chacha20 0.9; rand 0.10 uses chacha20 0.10" },
+    { crate = "syn@2.0.119", reason = "build-time proc macros only: zeroize_derive, curve25519-dalek-derive and zerocopy-derive use syn 2; serde_derive and thiserror-impl use syn 3" },
 ]
 # GPL-family, AGPL, SSPL, BSL and use-restricting licenses never enter the tree
 # (they are not in the allow list, so cargo-deny rejects them).
 
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "Marvin timing leak in rsa 0.9's private-key operations, with no patched release. rsa comes in through pgp (OpenPGP controller keys, §4.11) and rtk-crypto names it to read a key's modulus size; Ratatoskr only verifies signatures with public keys and never decrypts or signs with an RSA key. Recorded in the rsa entry of docs/DEPENDENCIES.md." },
+]
 
 [sources]
 unknown-registry = "deny"
