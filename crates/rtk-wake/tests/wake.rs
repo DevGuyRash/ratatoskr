@@ -328,6 +328,28 @@ fn wake_tiers_are_static_data_and_polling_file_drop_do_not_wake() {
 }
 
 #[test]
+fn w4_storm_stays_bounded_and_excess_is_overloaded() {
+    let mut hygiene = WakeHygiene::new(
+        DurationMs::from_secs(1),
+        WakeBudget::new(500, DurationMs::from_secs(1)),
+        WakeBudget::new(500, DurationMs::from_secs(1)),
+        8,
+        16,
+    );
+    for _ in 0..8 {
+        assert_eq!(hygiene.activate(), Ok(ActivationDecision::Launch));
+    }
+    assert_eq!(hygiene.activate(), Err(WakeError::Overloaded));
+    let members: Vec<_> = (0..500).map(|n| principal((n % 250) as u8)).collect();
+    let mut multicast = rights(WakeLevel::Normal);
+    multicast.multicast = true;
+    assert_eq!(
+        resolve_role_wake(&members, None, true, &multicast, hygiene.fanout_cap),
+        Err(WakeError::Overloaded)
+    );
+}
+
+#[test]
 fn mention_flags_and_notification_levels_do_not_spend_wake_budget() {
     let target = principal(2);
     let mut limiter = MentionRateLimiter::new(WakeBudget::new(1, DurationMs::from_secs(60)));
