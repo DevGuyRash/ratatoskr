@@ -13,14 +13,18 @@ pub enum Error {
     Credential,
     #[error("membership lock violated; mark the space contradicted")]
     MembershipLock,
-    #[error("authenticated group policy violated; mark the space contradicted")]
+    #[error("authenticated group policy violated")]
     PolicyChanged,
     #[error("join consent is absent, invalid, expired, or for another invitation")]
     JoinConsent,
+    #[error("KeyPackage is outside its validity interval")]
+    KeyPackageLifetime,
     #[error("header-mismatch")]
     AadMismatch,
     #[error("epoch-stale")]
     EpochStale,
+    #[error("local MLS epoch is behind; fetch missing commits before retrying")]
+    CatchUpRequired,
     #[error("external commits and external proposals are prohibited")]
     ExternalCommit,
     #[error("group is absent")]
@@ -29,7 +33,7 @@ pub enum Error {
     GroupExists,
     #[error("group is inactive, retired, or contradicted")]
     Inactive,
-    #[error("staged commit no longer belongs to this transaction or epoch")]
+    #[error("staged commit no longer belongs to this group state")]
     StaleCommit,
     #[error("MLS authentication or decryption failed")]
     Authentication,
@@ -53,7 +57,8 @@ impl HasOutcome for Error {
             Self::Credential => Outcome::SignatureInvalid,
             Self::AadMismatch => Outcome::HeaderMismatch,
             Self::EpochStale | Self::StaleCommit => Outcome::EpochStale,
-            Self::JoinConsent => Outcome::NotAdmitted,
+            Self::JoinConsent | Self::KeyPackageLifetime => Outcome::NotAdmitted,
+            Self::CatchUpRequired => Outcome::PolicyInputStale,
             Self::MembershipLock | Self::PolicyChanged | Self::ExternalCommit | Self::Inactive => {
                 Outcome::PolicyDenied
             }
@@ -100,7 +105,7 @@ impl From<openmls::prelude::WelcomeError<crate::KvError>> for Error {
         match error {
             E::StorageError(error) => Self::Storage(error),
             E::LibraryError(_) => Self::Protocol("process Welcome"),
-            E::CiphersuiteMismatch => Self::UnsupportedProfile(crate::Profile::Standard),
+            E::CiphersuiteMismatch => Self::PolicyChanged,
             _ => Self::Authentication,
         }
     }

@@ -31,6 +31,7 @@ pub struct CommitSummary {
     pub adds: Vec<AddedMember>,
     pub removes: Vec<DeviceCertificate>,
     pub updates: Vec<DeviceCertificate>,
+    pub previous_policy: GroupPolicy,
     pub policy: GroupPolicy,
     pub self_removed: bool,
 }
@@ -254,7 +255,7 @@ impl Group {
             return Err(Error::Malformed);
         };
         if welcome.ciphersuite() != cs {
-            return Err(Error::UnsupportedProfile(crate::Profile::Standard));
+            return Err(Error::PolicyChanged);
         }
         if !welcome
             .secrets()
@@ -516,8 +517,11 @@ impl Group {
             return Err(Error::Inactive);
         }
         let loaded = self.load(p)?;
-        if protocol.epoch() != loaded.epoch() {
+        if protocol.epoch() < loaded.epoch() {
             return Err(Error::EpochStale);
+        }
+        if protocol.epoch() > loaded.epoch() {
+            return Err(Error::CatchUpRequired);
         }
         let mut group = self.check_operational(p, loaded, v)?;
         let base_authenticator = group.epoch_authenticator().as_slice().to_vec();
@@ -660,6 +664,7 @@ impl Group {
             adds,
             removes,
             updates,
+            previous_policy: old,
             policy: next,
             self_removed: staged.self_removed(),
         })

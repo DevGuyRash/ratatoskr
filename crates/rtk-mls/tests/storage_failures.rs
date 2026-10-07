@@ -127,3 +127,35 @@ fn every_partial_update_write_rolls_back_with_endpoint_transaction() {
         bob.export(&w, group, ExporterPurpose::SFrame).as_bytes()
     );
 }
+
+#[test]
+fn malformed_and_wrong_group_frames_are_rejected_even_without_storage() {
+    struct Unavailable;
+    impl MlsKv for Unavailable {
+        fn get(&self, _: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            Err(KvError::Unavailable)
+        }
+        fn put(&self, _: &[u8], _: &[u8]) -> Result<(), KvError> {
+            Err(KvError::Unavailable)
+        }
+        fn delete(&self, _: &[u8]) -> Result<(), KvError> {
+            Err(KvError::Unavailable)
+        }
+    }
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    let (header, wire) = alice.encrypt(&w, group, b"other group");
+    let p = Provider::new(&w.crypto, &mut bob.rng, Unavailable);
+    assert!(matches!(
+        group.process(&p, &[0, 1, 2], &header, &w.validation()),
+        Err(Error::Malformed)
+    ));
+    let other = Group::from_space(rtk_types::SpaceId::from_bytes([7; 16]));
+    assert!(matches!(
+        other.process(&p, &wire, &header, &w.validation()),
+        Err(Error::AadMismatch)
+    ));
+}

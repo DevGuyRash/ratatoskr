@@ -318,7 +318,7 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
     let p = Provider::new(&w.crypto, &mut bob.rng, &bob.store);
     assert!(matches!(
         KeyPackage::decode(&encoded, &p, &later),
-        Err(Error::JoinConsent)
+        Err(Error::KeyPackageLifetime)
     ));
     let consent = Signed {
         statement: JoinConsent {

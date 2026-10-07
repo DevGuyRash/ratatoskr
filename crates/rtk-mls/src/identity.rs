@@ -112,7 +112,7 @@ impl Validation<'_> {
         if let openmls::treesync::LeafNodeSource::KeyPackage(lifetime) = leaf.leaf_node_source() {
             let seconds = self.now.as_millis() / 1000;
             if seconds < lifetime.not_before() || seconds >= lifetime.not_after() {
-                return Err(Error::JoinConsent);
+                return Err(Error::KeyPackageLifetime);
             }
         }
         self.credential(leaf.credential(), leaf.signature_key().as_slice())
@@ -178,7 +178,7 @@ impl KeyPackage {
         validation: &Validation<'_>,
     ) -> Result<Self, Error> {
         if kp.ciphersuite() != validation.profiles.require(Profile::Standard)? {
-            return Err(Error::UnsupportedProfile(crate::Profile::Standard));
+            return Err(Error::PolicyChanged);
         }
         validation.leaf(kp.leaf_node(), &BTreeSet::new())?;
         let reference = kp

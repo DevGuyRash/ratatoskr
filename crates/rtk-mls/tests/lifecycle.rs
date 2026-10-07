@@ -253,6 +253,20 @@ fn adopted_key_store_retains_neither_consumed_message_keys_nor_past_epoch_secret
         .unwrap();
     tx.commit();
     bob.process_commit(&w, group, &commit, &header, &[]);
+    let mut epoch_key_records = 0;
+    for key in bob.store.keys() {
+        let address: serde_json::Value = serde_json::from_slice(&key).unwrap();
+        if address[2] == "epoch-keys" {
+            epoch_key_records += 1;
+            assert_eq!(address[3][1].as_u64(), Some(2));
+        }
+        if address[2] == "message" {
+            let bytes = zeroize::Zeroizing::new(bob.store.get(&key).unwrap().unwrap());
+            let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(stored["past_epoch_trees"].as_array().unwrap().is_empty());
+        }
+    }
+    assert_eq!(epoch_key_records, 1);
     let tx = bob.store.transaction();
     let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
     let mut raw = mls::MlsGroup::load(p.storage(), &mls::GroupId::from_slice(space().as_bytes()))
