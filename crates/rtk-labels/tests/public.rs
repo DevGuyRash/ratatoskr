@@ -449,7 +449,7 @@ fn inventories_keep_roster_and_plaintext_declarations_separate() {
     let views = inventory::plaintext_inventory(
         SpaceId::from_bytes([2; 16]),
         &roster,
-        &[seq.clone()],
+        std::slice::from_ref(&seq),
         &BTreeMap::from([(
             (
                 roster[0].certificate.principal,
