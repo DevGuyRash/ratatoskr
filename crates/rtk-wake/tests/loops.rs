@@ -11,22 +11,48 @@ fn t(n: u64) -> Timestamp {
 #[test]
 fn ordinary_request_and_reply_do_not_quarantine_participants() {
     let mut cycles = WakeCycleDetector::default();
+    for (now, from, to) in [(0, 1, 2), (15_000, 2, 1), (30_000, 1, 2), (45_000, 2, 1)] {
+        assert_eq!(
+            cycles.record_edge(t(now), p(from), p(to)),
+            Ok(CycleDecision::Allowed)
+        );
+    }
+    assert!(!cycles.is_quarantined(p(1)));
+    assert!(!cycles.is_quarantined(p(2)));
+}
+
+#[test]
+fn self_wakes_do_not_quarantine_or_consume_graph_capacity() {
+    let mut cycles = WakeCycleDetector::new(DurationMs::from_secs(60), 1, 2);
+    for now in 0..20 {
+        assert_eq!(
+            cycles.record_edge(t(now), p(1), p(1)),
+            Ok(CycleDecision::Allowed)
+        );
+    }
+    assert!(!cycles.is_quarantined(p(1)));
     assert_eq!(
-        cycles.record_edge(t(1), p(1), p(2)).unwrap(),
-        CycleDecision::Allowed
+        cycles.record_edge(t(20), p(2), p(3)),
+        Ok(CycleDecision::Allowed)
     );
-    assert_eq!(
-        cycles.record_edge(t(2), p(2), p(1)).unwrap(),
-        CycleDecision::Allowed
-    );
-    assert_eq!(
-        cycles.record_edge(t(3), p(1), p(2)).unwrap(),
-        CycleDecision::Allowed
-    );
-    assert_eq!(
-        cycles.record_edge(t(4), p(2), p(1)).unwrap(),
-        CycleDecision::Quarantine(BTreeSet::from([p(1), p(2)]))
-    );
+}
+
+#[test]
+fn sustained_slow_cycles_reach_the_default_threshold() {
+    let mut cycles = WakeCycleDetector::default();
+    let repeats = rtk_types::defaults::MAX_AUTO_REPLY_DEPTH;
+    for hop in 0..2 * repeats {
+        let (from, to) = if hop % 2 == 0 { (1, 2) } else { (2, 1) };
+        let expected = if hop + 1 == 2 * repeats {
+            CycleDecision::Quarantine(BTreeSet::from([p(1), p(2)]))
+        } else {
+            CycleDecision::Allowed
+        };
+        assert_eq!(
+            cycles.record_edge(t(hop * 35_000), p(from), p(to)),
+            Ok(expected)
+        );
+    }
     assert!(!cycles.is_quarantined(p(3)));
 }
 
@@ -41,7 +67,7 @@ fn expired_quorum_cannot_be_resurrected() {
 
 #[test]
 fn cycle_window_expires_and_released_participants_start_clean() {
-    let mut cycles = WakeCycleDetector::new(DurationMs::from_millis(10), 8);
+    let mut cycles = WakeCycleDetector::new(DurationMs::from_millis(10), 8, 2);
     for (now, from, to) in [(0, 1, 2), (1, 2, 1), (10, 1, 2), (11, 2, 1)] {
         assert_eq!(
             cycles.record_edge(t(now), p(from), p(to)),
@@ -71,7 +97,7 @@ fn cycle_window_expires_and_released_participants_start_clean() {
 
 #[test]
 fn graph_cap_fails_closed_and_expired_edges_free_capacity() {
-    let mut cycles = WakeCycleDetector::new(DurationMs::from_millis(10), 2);
+    let mut cycles = WakeCycleDetector::new(DurationMs::from_millis(10), 2, 2);
     assert_eq!(
         cycles.record_edge(t(0), p(1), p(2)),
         Ok(CycleDecision::Allowed)
@@ -92,7 +118,7 @@ fn graph_cap_fails_closed_and_expired_edges_free_capacity() {
 
 #[test]
 fn wide_dag_and_long_chain_do_not_enumerate_paths_or_recurse() {
-    let mut cycles = WakeCycleDetector::new(DurationMs::from_secs(60), 8192);
+    let mut cycles = WakeCycleDetector::new(DurationMs::from_secs(60), 8192, 2);
     // The old recursion explored 2^28 failed paths for this acyclic graph.
     for layer in 0..28 {
         for left in 0..2 {
@@ -113,7 +139,7 @@ fn wide_dag_and_long_chain_do_not_enumerate_paths_or_recurse() {
         );
     }
     // A deep path is safe without consuming call-stack space.
-    let mut chain = WakeCycleDetector::new(DurationMs::from_secs(60), 4096);
+    let mut chain = WakeCycleDetector::new(DurationMs::from_secs(60), 4096, 2);
     for node in 0..2048 {
         for _ in 0..2 {
             assert_eq!(

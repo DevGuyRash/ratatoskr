@@ -4,7 +4,11 @@ use rtk_types::{
 };
 use rtk_wake::*;
 use std::collections::BTreeSet;
-static NO_CYCLES: WakeCycleDetector = WakeCycleDetector::new(DurationMs::from_secs(60), 4096);
+static NO_CYCLES: WakeCycleDetector = WakeCycleDetector::new(
+    DurationMs::from_secs(120),
+    4096,
+    rtk_types::defaults::MAX_AUTO_REPLY_DEPTH,
+);
 
 fn principal(n: u128) -> PrincipalId {
     PrincipalId::from_bytes(n.to_le_bytes())
@@ -405,7 +409,7 @@ fn pings_fetch_without_activating_and_slots_are_released() {
 #[test]
 fn loop_quarantine_is_enforced_by_broker_and_endpoint_without_holding_other_members() {
     let mut cycles = WakeCycleDetector::default();
-    for _ in 0..2 {
+    for _ in 0..rtk_types::defaults::MAX_AUTO_REPLY_DEPTH {
         cycles
             .record_edge(time(1), principal(1), principal(2))
             .unwrap();

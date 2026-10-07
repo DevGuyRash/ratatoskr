@@ -1091,20 +1091,23 @@ pub fn validate_hop_count(
     }
 }
 
-/// Windowed cycle detection over authenticated wakes, scoped to one space. Drivers record each
-/// non-duplicate granted wake once. A cycle must traverse every edge twice inside the window;
-/// an ordinary request and reply is allowed. State exhaustion fails closed with `overloaded`.
+/// Cycle detection over authenticated wakes, scoped to one space. Drivers record each non-duplicate granted wake once. Self-wakes are ignored; a cycle must repeat every edge at least `min_traversals` times without an inactivity gap of `window` on that edge. State exhaustion fails closed with `overloaded`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeCycleDetector {
-    edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u32)>>,
+    edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
     quarantined: BTreeSet<PrincipalId>,
     window: DurationMs,
     max_edges: usize,
+    min_traversals: u64,
 }
 
 impl Default for WakeCycleDetector {
     fn default() -> Self {
-        Self::new(DurationMs::from_secs(60), 4096)
+        Self::new(
+            DurationMs::from_secs(120),
+            4096,
+            rtk_types::defaults::MAX_AUTO_REPLY_DEPTH,
+        )
     }
 }
 
@@ -1115,12 +1118,14 @@ pub enum CycleDecision {
 }
 
 impl WakeCycleDetector {
-    pub const fn new(window: DurationMs, max_edges: usize) -> Self {
+    /// Sets the per-edge inactivity window, graph capacity and repetition threshold. Defaults allow two minutes between traversals and require `MAX_AUTO_REPLY_DEPTH` traversals of every cycle edge. A zero window or threshold refuses observations with `overloaded`.
+    pub const fn new(window: DurationMs, max_edges: usize, min_traversals: u64) -> Self {
         Self {
             edges: BTreeMap::new(),
             quarantined: BTreeSet::new(),
             window,
             max_edges,
+            min_traversals,
         }
     }
 
@@ -1130,11 +1135,14 @@ impl WakeCycleDetector {
         sender: PrincipalId,
         recipient: PrincipalId,
     ) -> Result<CycleDecision, WakeError> {
+        if sender == recipient {
+            return Ok(CycleDecision::Allowed);
+        }
         self.edges.retain(|_, outgoing| {
-            outgoing.retain(|_, (started, _)| now.saturating_since(*started) < self.window);
+            outgoing.retain(|_, (last_seen, _)| now.saturating_since(*last_seen) < self.window);
             !outgoing.is_empty()
         });
-        if self.window == DurationMs::ZERO {
+        if self.window == DurationMs::ZERO || self.min_traversals == 0 {
             return Err(WakeError::Overloaded);
         }
         let present = self
@@ -1144,17 +1152,19 @@ impl WakeCycleDetector {
         if !present && self.edges.values().map(BTreeMap::len).sum::<usize>() >= self.max_edges {
             return Err(WakeError::Overloaded);
         }
-        let (_, count) = self
+        let (last_seen, count) = self
             .edges
             .entry(sender)
             .or_default()
             .entry(recipient)
             .or_insert((now, 0));
+        *last_seen = (*last_seen).max(now);
         *count = count.saturating_add(1);
-        if *count < 2 {
+        if *count < self.min_traversals {
             return Ok(CycleDecision::Allowed);
         }
-        let Some(participants) = find_path(&self.edges, recipient, sender) else {
+        let Some(participants) = find_path(&self.edges, recipient, sender, self.min_traversals)
+        else {
             return Ok(CycleDecision::Allowed);
         };
         if self.quarantined.union(&participants).count() > self.max_edges.saturating_mul(2) {
@@ -1182,9 +1192,10 @@ impl WakeCycleDetector {
 
 // Each vertex is visited once, with no recursion or enumeration of alternative paths.
 fn find_path(
-    edges: &BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u32)>>,
+    edges: &BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
     from: PrincipalId,
     target: PrincipalId,
+    min_traversals: u64,
 ) -> Option<BTreeSet<PrincipalId>> {
     let mut queue = VecDeque::from([from]);
     let mut parent = BTreeMap::from([(from, from)]);
@@ -1200,7 +1211,7 @@ fn find_path(
         }
         if let Some(outgoing) = edges.get(&current) {
             for (next, (_, traversals)) in outgoing {
-                if *traversals >= 2
+                if *traversals >= min_traversals
                     && let Entry::Vacant(entry) = parent.entry(*next)
                 {
                     entry.insert(current);
