@@ -10,13 +10,14 @@ publish.workspace = true
 
 [dependencies]
 rtk-types.workspace = true
-rtk-crypto.workspace = true
+rtk-crypto = { workspace = true, features = ["sshsig", "openpgp"] }
 rtk-proto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 precis-profiles.workspace = true
 unicode-security.workspace = true
+ed25519-dalek.workspace = true
 
 [lints]
 workspace = true
