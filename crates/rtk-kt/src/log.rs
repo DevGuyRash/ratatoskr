@@ -657,6 +657,8 @@ impl<S: LogStore> TransparencyLog<S> {
 }
 
 /// Verify that the entry is current at the supplied head, not merely issued before it.
+/// Handle results must name this principal in a live binding; authenticated retirement returns
+/// `handle-retired`, while admission and monitoring additionally require the principal lookup.
 pub fn verify_lookup(
     response: &LookupResponse,
     vrf_public: VrfPublicKey,
@@ -680,6 +682,25 @@ pub fn verify_lookup(
     )? != checkpoint.root
     {
         return Err(KtError::SignatureInvalid);
+    }
+    if let LookupIdentifier::Handle(handle) = &response.identifier {
+        let binding = response
+            .entry
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                KtAttribute::Handle(binding)
+                    if &binding.handle == handle
+                        && binding.principal == response.entry.principal =>
+                {
+                    Some(binding)
+                }
+                _ => None,
+            })
+            .ok_or(KtError::SignatureInvalid)?;
+        if binding.status != crate::HandleStatus::Active {
+            return Err(KtError::HandleRetired);
+        }
     }
     Ok(&response.entry)
 }

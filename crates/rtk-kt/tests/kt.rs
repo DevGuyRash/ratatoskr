@@ -320,6 +320,61 @@ fn current_head_rejects_a_superseded_lookup() {
 }
 
 #[test]
+fn handle_lookup_requires_an_authenticated_matching_live_binding() {
+    use rtk_types::HasOutcome;
+    let principal = PrincipalId::from_bytes([21; 16]);
+    let identifier = LookupIdentifier::Handle("alice@example.test".into());
+    let binding = HandleBinding {
+        handle: "alice@example.test".into(),
+        principal,
+        status: HandleStatus::Active,
+        kt_position: 1,
+        forward_until: None,
+    };
+    let mut wrong_handle = binding.clone();
+    wrong_handle.handle = "bob@example.test".into();
+    let mut wrong_principal = binding.clone();
+    wrong_principal.principal = PrincipalId::from_bytes([22; 16]);
+    let mut retired = binding.clone();
+    retired.status = HandleStatus::Retired;
+    let vrf = VrfKey::from_secret(&[13; 32]);
+    let public = vrf.public_key();
+    let mut log = TransparencyLog::open("handles.test/kt", vrf, MemoryStore::new()).unwrap();
+    for (binding, expected) in [
+        (None, Some("signature-invalid")),
+        (Some(wrong_handle), Some("signature-invalid")),
+        (Some(wrong_principal), Some("signature-invalid")),
+        (Some(retired), Some("handle-retired")),
+        (Some(binding), None),
+    ] {
+        let mut value = entry(principal);
+        value.attributes = binding.into_iter().map(KtAttribute::Handle).collect();
+        log.append(identifier.clone(), value.clone(), Timestamp::UNIX_EPOCH)
+            .unwrap();
+        let LookupResult::Found(mut response) = log.lookup(identifier.clone()).unwrap() else {
+            panic!("entry")
+        };
+        if let Some(expected) = expected {
+            assert_eq!(
+                verify_lookup(&response, public)
+                    .unwrap_err()
+                    .outcome()
+                    .to_string(),
+                expected
+            );
+        } else {
+            assert_eq!(verify_lookup(&response, public).unwrap(), &value);
+        }
+        // Even a retired handle needs a valid proof before it can produce a trusted refusal.
+        response.map_proof[0][0] ^= 1;
+        assert_eq!(
+            verify_lookup(&response, public),
+            Err(KtError::SignatureInvalid)
+        );
+    }
+}
+
+#[test]
 fn currency_proofs_survive_restart_and_bind_key_entry_and_latest_root() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("log.db");

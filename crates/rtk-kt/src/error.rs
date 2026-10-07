@@ -32,6 +32,9 @@ pub enum KtError {
     /// A signature or proof did not verify.
     #[error("signature or proof invalid")]
     SignatureInvalid,
+    /// The authenticated exact-match handle binding has been permanently retired (F4-5).
+    #[error("handle-retired")]
+    HandleRetired,
     /// The configured security bound is outside its allowed range.
     #[error("bound-violated:{0}")]
     Bound(Param),
@@ -94,6 +97,7 @@ impl HasOutcome for KtError {
             Self::WitnessRefused(_) => Outcome::PolicyDenied,
             Self::Malformed(_) => Outcome::Malformed,
             Self::SignatureInvalid => Outcome::SignatureInvalid,
+            Self::HandleRetired => Outcome::HandleRetired,
             Self::Bound(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },

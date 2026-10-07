@@ -584,6 +584,14 @@ fn admission_sealing_and_self_monitor_use_the_exact_current_certificates() {
         peer: PrincipalId::from_bytes([3; 16]),
         digest: [3; 32],
     });
+    let handle = "alice@example.test".to_owned();
+    observed.attributes.push(KtAttribute::Handle(HandleBinding {
+        handle: handle.clone(),
+        principal,
+        status: HandleStatus::Active,
+        kt_position: 1,
+        forward_until: None,
+    }));
     let vrf = VrfKey::from_secret(&[5; 32]);
     let public = vrf.public_key();
     let mut log = TransparencyLog::open("admission.test/kt", vrf, MemoryStore::new()).unwrap();
@@ -593,6 +601,15 @@ fn admission_sealing_and_self_monitor_use_the_exact_current_certificates() {
         now(),
     )
     .unwrap();
+    log.append(
+        LookupIdentifier::Handle(handle.clone()),
+        observed.clone(),
+        now(),
+    )
+    .unwrap();
+    let LookupResult::Found(alias) = log.lookup(LookupIdentifier::Handle(handle)).unwrap() else {
+        panic!("handle entry")
+    };
     let LookupResult::Found(response) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
     else {
         panic!("entry")
@@ -630,6 +647,16 @@ fn admission_sealing_and_self_monitor_use_the_exact_current_certificates() {
         &log_key().public_key(),
     )
     .unwrap();
+    assert!(verify_lookup(&alias, public).is_ok());
+    assert!(
+        require_inclusion_at_fresh_head(&fresh, &alias, public, &observed.devices[0], now())
+            .is_err()
+    );
+    assert!(
+        require_custodian_inclusion_at_fresh_head(&fresh, &alias, public, &custodian, now())
+            .is_err()
+    );
+    assert!(monitor_principal(&expected, &alias, public, &fresh, now()).is_err());
     require_inclusion_at_fresh_head(&fresh, &response, public, &observed.devices[0], now())
         .unwrap();
     assert!(require_inclusion_at_fresh_head(&fresh, &response, public, &device, now()).is_err());

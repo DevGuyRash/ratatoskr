@@ -66,7 +66,11 @@ fn current_entry<'a>(
     if accepted.head() != &response.head {
         return Err(KtError::Stale);
     }
-    crate::verify_lookup(response, vrf)
+    let entry = crate::verify_lookup(response, vrf)?;
+    if response.identifier != crate::LookupIdentifier::Principal(entry.principal) {
+        return Err(KtError::SignatureInvalid);
+    }
+    Ok(entry)
 }
 
 /// Admission requires the exact certificate in the current authenticated state. Certificate-chain
