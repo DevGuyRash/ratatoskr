@@ -13,9 +13,9 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 - **MPL-2.0 exception (§22.1 case by case).** `hpke-rs`, `hpke-rs-crypto` and `hpke-rs-rust-crypto` are MPL-2.0. They are the MLS provider's own HPKE (§22.6 row "HPKE: the MLS provider's HPKE — verify, may be MPL-2.0"), and Ratatoskr uses them instead of a second HPKE implementation (docs/ARCHITECTURE.md, `rtk-crypto`). MPL-2.0 is file-level copyleft: Ratatoskr does not modify those files, any modification would have to be published under MPL-2.0, and every artifact carries their license text and states where their source is available (decision B1). The exception is recorded per crate in `deny.toml`; no other MPL-2.0 crate is allowed.
 - **`pgp` without `bzip2`.** `pgp`'s default `bzip2` feature pulls `bzip2` 0.6 and through it `libbz2-rs-sys`, licensed `bzip2-1.0.6`, which is not in §22.1's allowed set. The entry sets `default-features = false`, so OpenPGP packets compressed with BZip2 are not supported.
-- **Default features (ED-20).** §22.8 requires default features off. These entries still take their crate's non-empty default set: `serde`, `serde_json`, `thiserror`, `tracing`, `tracing-subscriber`, `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `sha2`, `argon2`, `zeroize`, `subtle`, `rand_chacha`, `biscuit-auth`, `ssh-key`, `opaque-ke`, `futures`, `bytes`, `axum`, `tokio-tungstenite`, `rcgen`, `str0m`, `mdns-sd`, `rusqlite`, `tokio-postgres`, `deadpool-postgres`, `wasmi`, `clap`, `toml`, `data-encoding`, `proptest`, `tempfile`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section; the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `str0m`'s `examples`, `rcgen`'s `ring`, `rustls`'s TLS 1.2 code compiled in through other dependents).
-- **Native code (§22.2 inventory INV-1).** aws-lc (`aws-lc-sys`, C and assembly) through `rustls`/`tokio-rustls` and every TLS-using entry; `ring` (C and assembly) through `rcgen`'s default and `rustls-webpki` features enabled by other dependents; SQLite's C core through `rusqlite`'s `bundled` feature. Build scripts and proc macros (INV-2) are named per section where the crate has them.
-- **Duplicates.** `cargo deny check bans` warns (it does not fail; `multiple-versions = "warn"`) on 63 crates present in two versions across the full set of entries. Most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`); the entries pin the generation that `openmls_rust_crypto` 0.6 uses. One is a second WebSocket stack: `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry. Converging is an integration task for the crates that first combine them, not a policy failure.
+- **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `thiserror`, `tracing`, `tracing-subscriber`, `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `sha2`, `argon2`, `zeroize`, `subtle`, `rand_chacha`, `biscuit-auth`, `ssh-key`, `opaque-ke`, `bytes`, `tokio-tungstenite`, `str0m`, `mdns-sd`, `rusqlite`, `deadpool-postgres`, `wasmi`, `clap`, `data-encoding`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `str0m`'s `examples`, `rustls`'s TLS 1.2 code compiled in through other dependents).
+- **Native code (§22.2 inventory INV-1).** aws-lc (`aws-lc-sys`, C and assembly) through `rustls`/`tokio-rustls` and every TLS-using entry; `ring` (C and assembly) wherever other dependents enable `rustls-webpki`'s `ring` features (the `rcgen` entry no longer does); SQLite's C core through `rusqlite`'s `bundled` feature. Build scripts and proc macros (INV-2) are named per section where the crate has them.
+- **Duplicates.** ED-22 requires `cargo-deny` to ban duplicate versions, but `deny.toml` sets `multiple-versions = "warn"`, so `cargo deny check bans` only warns, on 63 crates present in two versions across the full set of entries. Most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`); the entries pin the generation that `openmls_rust_crypto` 0.6 uses. One is a second WebSocket stack: `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry. This is an open gap against ED-22, not an accepted state: setting `multiple-versions = "deny"` needs these converged, or each remaining duplicate recorded as an exception in `deny.toml`, as the crates that combine them land.
 
 ## Serialization, errors, logging
 
@@ -25,7 +25,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the RCE canonical encoding is a serde `Serializer`/`Deserializer` (`rtk-codec`, §4.2 of the architecture), and DTOs, configuration and `cargo metadata` parsing derive through it.
 - **Alternatives considered:** hand-written encoders per type (rejected: every wire and journal type would need two hand-kept codecs); `bincode`/`postcard` (rejected: their formats are not the canonical sorted-map RCE the protocol signs).
 - **Attack surface:** privileged position — it drives the parsing of untrusted bytes, but the format logic that bounds sizes lives in first-party `rtk-codec` and `serde_json`; unsafe/native — 2 `unsafe` sites, a build script, and the `serde_derive` proc macro (INV-2); reachable code — the derive-generated visitors for every wire type; publishers — 6 crates beneath it, one maintainer group (dtolnay); maintenance — very active, ubiquitous; ownership — serde-rs project.
-- **Features:** defaults (`std`) plus `derive`.
+- **Features:** `default-features = false`; `derive`, `std`.
 
 ### `serde_json`
 
@@ -33,7 +33,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `xtask` reads `cargo metadata`.
 - **Alternatives considered:** `simd-json` (more `unsafe`, no need for its speed); a first-party JSON parser (rejected by P16: a complex format).
 - **Attack surface:** privileged position — parses untrusted JSON on the gateway, local API and MCP surfaces; unsafe/native — 14 `unsafe` sites and a build script; reachable code — the whole parser, fuzzed upstream; recursion is limited by default (keep `unbounded_depth` off); publishers — 4 crates beneath it, dtolnay; maintenance — very active; ownership — serde-rs project.
-- **Features:** defaults (`std`).
+- **Features:** `default-features = false`; `std`.
 
 ### `thiserror`
 
@@ -253,7 +253,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
 - **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
 - **Attack surface:** privileged position — owns sockets, files, child processes and signals; unsafe/native — 1,035 `unsafe` sites (I/O drivers, schedulers, `mio`, `libc`); reachable code — the network and process I/O paths; publishers — 13 crates beneath it; maintenance — very active, security policy and fast releases; ownership — tokio-rs organization.
-- **Features:** `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process` (its defaults are empty).
+- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`.
 
 ### `tokio-util`
 
@@ -269,7 +269,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** stream and future combinators (`StreamExt`, `unfold`, `select_all`) used with tokio and axum bodies.
 - **Alternatives considered:** `futures-util` alone (a narrower import; worth switching to when narrowing defaults).
 - **Attack surface:** privileged position — none; unsafe/native — no `unsafe` sites in the facade, some in `futures-util` beneath; reachable code — combinators; publishers — 15 crates beneath it; maintenance — maintained by the Rust project; ownership — rust-lang.
-- **Features:** defaults (`std`, `async-await`, `executor`).
+- **Features:** `default-features = false`; none (`rtk-testkit` uses only `stream::unfold`). The default `std`, `async-await` and `executor` are unused.
 
 ### `bytes`
 
@@ -285,7 +285,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** HTTP routing for the local API (over a Unix socket), the broker's HTTPS bindings, SSE, WebSocket upgrade, the gateway, and the test fakes.
 - **Alternatives considered:** bare `hyper` services (fine for the fakes' two routes, verbose for the API surface); `actix-web` (its own runtime); `warp` (filter types that are hard to keep readable).
 - **Attack surface:** privileged position — routes and extracts untrusted requests; unsafe/native — no `unsafe` sites in its own source; reachable code — routing, extractors (JSON, form, query), WebSocket upgrade; body limits must be set per route; publishers — 82 crates beneath it; maintenance — very active; ownership — tokio-rs organization.
-- **Features:** defaults (`form`, `http1`, `json`, `matched-path`, `original-uri`, `query`, `tokio`, `tower-log`, `tracing`) plus `ws`.
+- **Features:** `default-features = false`; `ws` (which enables `tokio`). The default `form`, `http1`, `json`, `matched-path`, `original-uri`, `query`, `tower-log` and `tracing` are unused: `rtk-testkit` serves through `hyper` directly, and a member that needs an extractor adds its feature.
 
 ### `hyper`
 
@@ -293,7 +293,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** HTTP/1.1 (and HTTP/2 where enabled) for servers and the pinned-address outbound client in `rtk-net` (§22.6 A-07).
 - **Alternatives considered:** a first-party HTTP parser (rejected by P16).
 - **Attack surface:** privileged position — parses HTTP from the internet; unsafe/native — 63 `unsafe` sites; `httparse` beneath; reachable code — request/response parsing and body framing; publishers — 24 crates beneath it; maintenance — very active, with a security policy; ownership — hyperium (Sean McArthur).
-- **Features:** none in the entry (its defaults are empty); members add `server`, `client`, `http1` as needed.
+- **Features:** `default-features = false` (its defaults are empty); members add `server`, `client`, `http1` as needed.
 
 ### `hyper-util`
 
@@ -301,7 +301,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the tokio I/O adapter (`TokioIo`) and tower glue (`TowerToHyperService`) to serve axum over a custom TLS accept loop (`rtk-testkit`, the broker).
 - **Alternatives considered:** copying the small adapters (they track hyper's traits closely).
 - **Attack surface:** privileged position — sits on the same untrusted connections as hyper; unsafe/native — 17 `unsafe` sites; reachable code — adapters, and the legacy client when enabled; publishers — 41 crates beneath it; maintenance — active; ownership — hyperium.
-- **Features:** none in the entry (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed.
+- **Features:** `default-features = false` (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed.
 
 ### `tower`
 
@@ -340,8 +340,8 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Version · license:** 0.14.10 · `MIT OR Apache-2.0`
 - **Why:** X.509 generation for the test CA (`rtk-testkit`), the custodian egress proxy's local CA, and private-CA deployments.
 - **Alternatives considered:** OpenSSL CLI at test time (an external program and files); `x509-cert` builder (lower level).
-- **Attack surface:** privileged position — creates CA keys (in production, the custodian's local CA); unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); its default `ring` backend adds `ring` (C and assembly) to the tree beside aws-lc; reachable code — DER encoding of locally chosen parameters only; publishers — 59 crates beneath it; maintenance — active; ownership — rustls project.
-- **Features:** defaults (`crypto`, `pem`, `ring`). Narrowing to `default-features = false, features = ["aws_lc_rs", "pem"]` would drop `ring`.
+- **Attack surface:** privileged position — creates CA keys (in production, the custodian's local CA); unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); its `aws_lc_rs` backend reuses the aws-lc already in the tree (the default `ring` backend is off); reachable code — DER encoding of locally chosen parameters only; publishers — 59 crates beneath it; maintenance — active; ownership — rustls project.
+- **Features:** `default-features = false`; `aws_lc_rs` (the provider `rustls` already uses; implies `crypto`) and `pem`. The default `ring` is dropped, so `ring` is not in the tree.
 
 ### `reqwest`
 
@@ -399,7 +399,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the PostgreSQL client (§22.6 A-09) for `rtk-store-pg` and `rtk-testkit`'s temporary clusters.
 - **Alternatives considered:** `sqlx` (compile-time query checking needs a database at build time; more layers); `diesel-async` (an ORM where the §19 fencing statements are hand-written SQL anyway).
 - **Attack surface:** privileged position — speaks to the database with the broker's credentials; server responses are trusted infrastructure, but a hostile server or MITM is possible without TLS; unsafe/native — none in its own source; reachable code — the PostgreSQL wire protocol; publishers — 70 crates beneath it; maintenance — maintained, slower cadence; ownership — Steven Fackler (rust-postgres).
-- **Features:** defaults (`runtime`).
+- **Features:** `default-features = false`; `runtime` (connecting over Tokio TCP).
 
 ### `deadpool-postgres`
 
@@ -459,7 +459,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the TOML configuration of `rtkd` (`rtkd-core`) and reading manifests in `xtask`.
 - **Alternatives considered:** `toml_edit` (preserves formatting, not needed); JSON or YAML configuration (TOML is the Rust ecosystem's norm and has no implicit typing traps).
 - **Attack surface:** privileged position — parses operator-written configuration (never secrets, architecture §3.1 rule 10); unsafe/native — none (`#![forbid(unsafe_code)]`); reachable code — the parser; publishers — 10 crates beneath it; maintenance — active; ownership — toml-rs (Ed Page).
-- **Features:** defaults (`std`, `serde`, `parse`, `display`).
+- **Features:** `default-features = false`; `std`, `parse`, `serde` (parsing manifests into `toml::Table`). The default `display` (serializing) is unused.
 
 ### `data-encoding`
 
@@ -482,8 +482,8 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Version · license:** 1.11.0 · `MIT OR Apache-2.0`
 - **Why:** property tests for every parser of untrusted input (architecture §3.1 rule 8, ED-12); dev-dependency only.
 - **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (complements it for fuzzing; not a replacement for in-suite properties).
-- **Attack surface:** privileged position — none (tests only, never in a shipped binary); unsafe/native — 7 `unsafe` sites; `rusty-fork` for forked test cases; reachable code — test-time only; publishers — 27 crates beneath it; maintenance — active; ownership — proptest-rs organization.
-- **Features:** defaults (`std`, `fork`, `timeout`, `bit-set`).
+- **Attack surface:** privileged position — none (tests only, never in a shipped binary); unsafe/native — 7 `unsafe` sites; reachable code — test-time only; publishers — 27 crates beneath it; maintenance — active; ownership — proptest-rs organization.
+- **Features:** `default-features = false`; `std` (strategies from regular expressions). The default `fork`, `timeout` and `bit-set` are unused.
 
 ### `tempfile`
 
@@ -491,4 +491,4 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`) and atomic write-then-rename of local files.
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
-- **Features:** defaults (`getrandom`).
+- **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).

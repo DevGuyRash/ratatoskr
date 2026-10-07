@@ -60,8 +60,8 @@ rtk-e2e = { path = "crates/rtk-e2e" }
 
 # External crates. Versions verified to build together and to pass `cargo deny check licenses`.
 # Every entry is justified in docs/DEPENDENCIES.md.
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
@@ -90,18 +90,18 @@ pgp = { version = "0.21", default-features = false }
 ssh-key = { version = "0.6", features = ["ed25519"] }
 opaque-ke = "3"
 # Async, HTTP, WebSocket, TLS.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-futures = "0.3"
+futures = { version = "0.3", default-features = false }
 bytes = "1"
-axum = { version = "0.8", features = ["ws"] }
-hyper = "1"
-hyper-util = "0.1"
+axum = { version = "0.8", default-features = false, features = ["ws"] }
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
 tower = "0.5"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "builder", "aws-lc-rs", "rustls-native-certs"] }
 ohttp = { version = "0.8", default-features = false, features = ["rust-hpke", "server", "client"] }
@@ -109,7 +109,7 @@ str0m = "0.24"
 mdns-sd = "0.13"
 # Storage.
 rusqlite = { version = "0.40", features = ["bundled"] }
-tokio-postgres = "0.7"
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 deadpool-postgres = "0.14"
 # WASM.
 wasmi = "2"
@@ -118,11 +118,11 @@ landlock = "0.4"
 seccompiler = "0.5"
 nix = { version = "0.30", features = ["user", "sched", "socket", "process", "signal", "fs", "mount", "hostname"] }
 clap = { version = "4", features = ["derive", "env"] }
-toml = "0.9"
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 data-encoding = "2"
 qrcode = { version = "0.14", default-features = false }
-proptest = "1"
-tempfile = "3"
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = { version = "3", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"
