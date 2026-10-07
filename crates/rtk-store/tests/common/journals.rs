@@ -1,0 +1,307 @@
+#[path = "../../../rtk-proto/tests/common/mod.rs"]
+mod fixtures;
+use rtk_proto::*;
+use rtk_store::*;
+use rtk_types::{EffectClass, Generation, HasOutcome, Outcome, Timestamp};
+use std::sync::Arc;
+
+fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
+    Box::pin(async move { tx.put(entry.dedup_key(), entry.body().to_vec()).await })
+}
+fn validate<T: ApplyTxn>(tx: &mut T) -> ApplyFuture<'_> {
+    Box::pin(async move {
+        let _ = tx.get(DedupKey([255; 32])).await?;
+        Ok(())
+    })
+}
+
+pub async fn protocol<P: JournalApplier, J: JournalStore>(
+    primary: &P,
+    restored: &P,
+    authority: &J,
+    evidence: &J,
+) {
+    let keys = fixtures::keys();
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([77; 32]));
+    let events = fixtures::authority_events(&keys);
+    assert_eq!(
+        events
+            .iter()
+            .map(|(_, e)| format!("{:?}", e.category()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        12
+    );
+    for (_, event) in &events {
+        if let Scope::Space(space) = event.scope() {
+            primary
+                .advance_generation(space, lease.generation, lease.holder)
+                .await
+                .unwrap();
+        }
+        authority
+            .advance_generation(event.scope(), lease.generation, lease.holder)
+            .await
+            .unwrap();
+        commit_authority_event(primary, authority, lease, event, validate, &apply)
+            .await
+            .unwrap();
+        assert_eq!(
+            primary
+                .state(
+                    JournalKind::Authority,
+                    event.scope(),
+                    event.dedup_key().unwrap()
+                )
+                .await
+                .unwrap(),
+            Some(event.to_body().unwrap())
+        );
+    }
+    // The restored primary is an older, empty backup. Enumerating scopes discovers principal,
+    // org and space scopes created after it, not just those present in the backup.
+    for scope in authority.scopes().await.unwrap() {
+        replay_journal(restored, authority, JournalKind::Authority, scope, &apply)
+            .await
+            .unwrap();
+    }
+    for (_, event) in &events {
+        assert_eq!(
+            restored
+                .state(
+                    JournalKind::Authority,
+                    event.scope(),
+                    event.dedup_key().unwrap()
+                )
+                .await
+                .unwrap(),
+            Some(event.to_body().unwrap())
+        );
+    }
+
+    let scope = Scope::Deployment;
+    authority
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    for (n, point) in [
+        (101, "journal.before_append"),
+        (102, "journal.after_append"),
+        (103, "journal.after_domain_write"),
+        (104, "journal.after_apply"),
+    ] {
+        let before = primary
+            .applied_head(JournalKind::Authority, scope)
+            .await
+            .unwrap();
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        let result = commit_journal_first(
+            primary,
+            authority,
+            JournalKind::Authority,
+            lease,
+            (scope, DedupKey([n; 32]), vec![n]),
+            validate,
+            &apply,
+        )
+        .await;
+        rtk_env::failpoints::remove(point);
+        assert!(result.is_err());
+        let committed = authority.head(scope).await.unwrap();
+        assert_eq!(
+            committed.position,
+            before.position + u64::from(point != "journal.before_append")
+        );
+        let state = primary
+            .state(JournalKind::Authority, scope, DedupKey([n; 32]))
+            .await
+            .unwrap();
+        assert_eq!(state.is_some(), point == "journal.after_apply");
+        replay_journal(primary, authority, JournalKind::Authority, scope, &apply)
+            .await
+            .unwrap();
+        let result = commit_journal_first(
+            primary,
+            authority,
+            JournalKind::Authority,
+            lease,
+            (scope, DedupKey([n; 32]), vec![n]),
+            validate,
+            &apply,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            matches!(result, AppendOutcome::Deduplicated(_)),
+            point != "journal.before_append"
+        );
+        assert_eq!(
+            primary
+                .state(JournalKind::Authority, scope, DedupKey([n; 32]))
+                .await
+                .unwrap(),
+            Some(vec![n])
+        );
+    }
+
+    let space = fixtures::space();
+    let scope = Scope::Space(space);
+    primary
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    evidence
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let record = fixtures::attempt_record();
+    let claim = SeqClaim {
+        request: record.request_id,
+        generation: record.claim_generation,
+        executor: record.executor,
+        executor_key: keys.device.verifying_key(),
+        effect_class: record.effect_class,
+        claimable_at: fixtures::T0,
+        closed_at: None,
+    };
+    let mut tx = primary.sequenced(space, lease).await.unwrap();
+    tx.put_claim(claim.clone()).await.unwrap();
+    tx.commit().await.unwrap();
+    let compute = Arc::new(
+        rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap()).unwrap(),
+    );
+    let events = fixtures::evidence_events(&keys);
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    tx.put(
+        device_key_id(fixtures::other_device()),
+        keys.other_device.verifying_key().to_bytes().to_vec(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    for (_, event) in &events {
+        commit_evidence_event(
+            primary,
+            evidence,
+            space,
+            lease,
+            event,
+            compute.clone(),
+            validate,
+            &apply,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        evidence.head(scope).await.unwrap().position,
+        events.len() as u64,
+        "a disclosure is one append"
+    );
+    replay_journal(restored, evidence, JournalKind::Evidence, scope, &apply)
+        .await
+        .unwrap();
+    for (_, event) in &events {
+        assert_eq!(
+            restored
+                .state(JournalKind::Evidence, scope, event.dedup_key().unwrap())
+                .await
+                .unwrap(),
+            Some(event.to_body().unwrap())
+        );
+    }
+    // A signature by an unrecorded key and a stale claim generation are both refused.
+    let forged = EvidenceEvent::Attempt(Box::new(
+        AttemptEvent::new(
+            Signed::sign(record.clone(), &keys.other_device).unwrap(),
+            None,
+            Default::default(),
+        )
+        .unwrap(),
+    ));
+    assert!(matches!(
+        commit_evidence_event(
+            primary,
+            evidence,
+            space,
+            lease,
+            &forged,
+            compute.clone(),
+            validate,
+            &apply
+        )
+        .await,
+        Err(StoreError::Invalid(_))
+    ));
+    let mut stale = record;
+    stale.claim_generation = Generation(0);
+    let stale = EvidenceEvent::Attempt(Box::new(
+        AttemptEvent::new(
+            Signed::sign(stale, &keys.device).unwrap(),
+            None,
+            Default::default(),
+        )
+        .unwrap(),
+    ));
+    assert!(matches!(
+        commit_evidence_event(
+            primary,
+            evidence,
+            space,
+            lease,
+            &stale,
+            compute.clone(),
+            validate,
+            &apply
+        )
+        .await,
+        Err(StoreError::Fenced)
+    ));
+    let mut closed = claim.clone();
+    closed.closed_at = Some(fixtures::at(99));
+    let mut transaction = primary.sequenced(space, lease).await.unwrap();
+    transaction.put_claim(closed).await.unwrap();
+    transaction.commit().await.unwrap();
+    assert!(matches!(
+        commit_evidence_event(
+            primary,
+            evidence,
+            space,
+            lease,
+            &events[0].1,
+            compute.clone(),
+            validate,
+            &apply
+        )
+        .await,
+        Err(StoreError::Fenced)
+    ));
+    // AT-RST-2/6: losing the entire journal marks a real primary claim and blocks another E3 call.
+    let gaps = mark_evidence_gaps(primary, evidence, space, Timestamp::from_millis(0), None)
+        .await
+        .unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].request_id, claim.request);
+    let error = commit_evidence_event(
+        primary,
+        evidence,
+        space,
+        lease,
+        &events[0].1,
+        compute,
+        validate,
+        &apply,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.outcome(),
+        Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap)
+        }
+    );
+    assert_ne!(claim.effect_class, EffectClass::E1);
+}

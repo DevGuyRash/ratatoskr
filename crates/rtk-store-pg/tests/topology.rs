@@ -122,4 +122,38 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
         .await
         .unwrap()
         .unwrap();
+    journal
+        .advance_generation(
+            rtk_store::Scope::Space(space),
+            lease.generation,
+            lease.holder,
+        )
+        .await
+        .unwrap();
+    other.stop("primary").await;
+    let error = rtk_store::commit_journal_first(
+        &primary,
+        &journal,
+        rtk_store::JournalKind::Authority,
+        lease,
+        (rtk_store::Scope::Space(space), DedupKey([32; 32]), vec![32]),
+        |_| Box::pin(async { Ok(()) }),
+        &apply,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::JournalUnavailable);
+    primary.ensure_e1_available().await.unwrap();
+    let mut txn = primary.sequenced(space, lease).await.unwrap();
+    txn.append_ciphertext(DedupKey([33; 32]), vec![33])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+}
+
+fn apply<'a, T: rtk_store::ApplyTxn>(
+    tx: &'a mut T,
+    entry: &'a rtk_store::JournalEntry,
+) -> rtk_store::ApplyFuture<'a> {
+    Box::pin(async move { tx.put(entry.dedup_key(), entry.body().to_vec()).await })
 }

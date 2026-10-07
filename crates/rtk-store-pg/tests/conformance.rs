@@ -27,6 +27,7 @@ async fn postgres_primary_and_journal_share_the_fence_and_cas_contract() {
     let journal = PostgresJournalStore::from_pool(tls.pool(config, 4), &primary)
         .await
         .unwrap();
+    cas::conformance(journal.clone()).await;
     let s = space(21);
     let lease = SequencerLease::new(Generation(1), broker(21));
     primary.ensure_space(s).await.unwrap();
@@ -53,7 +54,7 @@ async fn postgres_primary_and_journal_share_the_fence_and_cas_contract() {
         .append_cas(
             scope,
             1,
-            lease.generation,
+            lease,
             EntryHash::GENESIS,
             DedupKey([2; 32]),
             b"event".to_vec(),
@@ -66,7 +67,7 @@ async fn postgres_primary_and_journal_share_the_fence_and_cas_contract() {
             .append_cas(
                 scope,
                 2,
-                Generation(0),
+                rtk_store::SequencerLease::new(Generation(0), broker(21)),
                 EntryHash::GENESIS,
                 DedupKey([3; 32]),
                 b"late".to_vec()
@@ -92,3 +93,6 @@ async fn shared_primary_conformance() {
         .unwrap();
     common::primary(store).await;
 }
+
+#[path = "../../rtk-store/tests/common/cas.rs"]
+mod cas;

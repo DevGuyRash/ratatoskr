@@ -3077,17 +3077,25 @@ version = "0.1.0"
 name = "rtk-store"
 version = "0.1.0"
 dependencies = [
+ "proptest",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
  "reqwest",
  "rtk-codec",
+ "rtk-crypto",
  "rtk-env",
  "rtk-proto",
+ "rtk-testkit",
  "rtk-types",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_bytes",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -3095,7 +3103,10 @@ name = "rtk-store-pg"
 version = "0.1.0"
 dependencies = [
  "deadpool-postgres",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
  "rtk-codec",
+ "rtk-crypto",
  "rtk-env",
  "rtk-proto",
  "rtk-store",
@@ -3106,6 +3117,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

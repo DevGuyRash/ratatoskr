@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use deadpool_postgres::{Manager, Pool, Runtime};
 use rtk_testkit::{PgCluster, TestCa};
 use std::future::Future;
@@ -116,4 +117,31 @@ impl TlsPools {
         .build()
         .unwrap()
     }
+}
+
+impl TlsPools {
+    pub fn root(&self) -> Vec<u8> {
+        self.ca.cert_der().to_vec()
+    }
+}
+pub fn pool_from_root(mut config: Config, root: Vec<u8>) -> Pool {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(root))
+        .unwrap();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config
+        .ssl_mode(tokio_postgres::config::SslMode::Require)
+        .options("-c lock_timeout=250ms");
+    Pool::builder(Manager::new(config, Connector(Arc::new(tls))))
+        .max_size(4)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap()
 }
