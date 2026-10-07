@@ -276,6 +276,10 @@ fn quorum_hop_and_cycle_decisions_are_deterministic() {
     };
     assert_eq!(participants, BTreeSet::from([a, b, c]));
     assert!(!cycles.is_quarantined(principal(9)));
+    let mut bridge = BridgeEchoGuard::default();
+    bridge.remember("event-1");
+    assert!(bridge.is_self_echo("event-1"));
+    assert!(!bridge.is_self_echo("event-2"));
 }
 
 #[test]
@@ -341,6 +345,61 @@ fn mention_flags_and_notification_levels_do_not_spend_wake_budget() {
     assert_eq!(resolution.status, MentionStatus::Valid);
     assert_eq!(resolution.flag_targets, vec![target]);
     assert!(resolution.wake_targets.is_empty());
+    let muted = MentionRequest {
+        recipient_policy_allows: false,
+        ..request.clone()
+    };
+    let muted_resolution =
+        resolve_mention(Timestamp::from_millis(2), &muted, &mut limiter, 10).unwrap();
+    assert_eq!(
+        muted_resolution.status,
+        MentionStatus::NotNotifiedRecipientPolicy
+    );
+    let role_request = MentionRequest {
+        target: MentionTarget::Role {
+            role: "reviewers".into(),
+            membership_epoch: Generation(57),
+            members: vec![target, principal(3)],
+        },
+        subscribed: true,
+        recipient_policy_allows: true,
+        mention_all_right: false,
+        multicast_right: false,
+        wake_requested: WakeLevel::Normal,
+        claimant: Some(principal(3)),
+    };
+    let role = resolve_mention(Timestamp::from_millis(3), &role_request, &mut limiter, 10).unwrap();
+    assert_eq!(role.wake_targets, vec![principal(3)]);
+    assert_eq!(role.role_membership_epoch, Some(Generation(57)));
+    let mut mention_limiter =
+        MentionRateLimiter::new(WakeBudget::new(1, DurationMs::from_secs(60)));
+    let group_request = MentionRequest {
+        target: MentionTarget::Group(vec![target]),
+        subscribed: true,
+        recipient_policy_allows: true,
+        mention_all_right: true,
+        multicast_right: true,
+        wake_requested: WakeLevel::None,
+        claimant: None,
+    };
+    assert!(
+        resolve_mention(
+            Timestamp::from_millis(1),
+            &group_request,
+            &mut mention_limiter,
+            10
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        resolve_mention(
+            Timestamp::from_millis(2),
+            &group_request,
+            &mut mention_limiter,
+            10
+        ),
+        Err(WakeError::RateLimited)
+    );
     let flag = notification_effect(NotificationLevel::Flag(FlagKind::Mentioned));
     assert!(!flag.broker_involved);
     assert!(!flag.wake_budget_spent);
