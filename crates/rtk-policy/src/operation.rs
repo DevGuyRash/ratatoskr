@@ -1,6 +1,6 @@
 use crate::authority::Right;
 use crate::error::PolicyError;
-use rtk_types::{E3Stance, EffectClass, OpClass};
+use rtk_types::{DurationMs, E3Stance, EffectClass, OpClass};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +23,11 @@ pub struct OperationDescriptor {
     pub approval_required: bool,
     /// Whether the approval must be completed through a human ceremony.
     pub ceremony_required: bool,
+    /// Whether recipient consent is bypassed for a governance/safety control.
+    pub consent_exempt: bool,
+    /// E2 external retention window used by reconciliation.
+    #[serde(default)]
+    pub external_retention_window: Option<DurationMs>,
 }
 
 impl OperationDescriptor {
@@ -57,16 +62,9 @@ impl OperationDescriptor {
             e3_stance,
             approval_required,
             ceremony_required,
+            consent_exempt: false,
+            external_retention_window: None,
         })
-    }
-
-    /// Whether this operation begins one of the one-hour-sensitive effects.
-    pub fn sensitive_lifetime(&self) -> bool {
-        self.effect_class != EffectClass::E1
-            || self
-                .required_rights
-                .iter()
-                .any(Right::requires_sensitive_token_lifetime)
     }
 }
 
@@ -76,35 +74,24 @@ impl OperationDescriptor {
 pub struct ArgsSchema {
     /// Stable schema ID.
     pub id: String,
-    /// Maximum canonical argument size.
-    pub max_bytes: usize,
-    /// Optional required leading marker used by small core schemas.
-    #[serde(with = "serde_bytes")]
-    pub prefix: Vec<u8>,
 }
 
 impl ArgsSchema {
     /// A schema accepting any bounded canonical argument bytes.
     pub fn any(id: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            max_bytes: 64 * 1024,
-            prefix: Vec::new(),
-        }
-    }
-
-    /// Validate an argument byte string.
-    pub fn validate(&self, args: &[u8]) -> bool {
-        args.len() <= self.max_bytes && args.starts_with(&self.prefix)
+        Self { id: id.into() }
     }
 }
+
+/// Maximum canonical argument encoding accepted before the owning API decodes typed arguments.
+pub const MAX_OPERATION_ARGS: usize = 64 * 1024;
 
 /// The operation registry. Core operations are present by default; an undeclared external op is
 /// resolved to E3 at-most-once, which is the safe default required by §10.2.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRegistry {
     descriptors: BTreeMap<String, OperationDescriptor>,
-    schemas: BTreeMap<String, ArgsSchema>,
+    schemas: BTreeSet<String>,
 }
 
 impl OperationRegistry {
@@ -113,7 +100,7 @@ impl OperationRegistry {
         let mut registry = Self::default();
         for descriptor in core_descriptors() {
             let schema = ArgsSchema::any(descriptor.args_schema_id.clone());
-            registry.schemas.insert(schema.id.clone(), schema);
+            registry.schemas.insert(schema.id.clone());
             registry
                 .descriptors
                 .insert(descriptor.op_name.clone(), descriptor);
@@ -128,13 +115,13 @@ impl OperationRegistry {
         descriptor: OperationDescriptor,
         schema: ArgsSchema,
     ) -> Result<(), PolicyError> {
-        if !descriptor.op_name.contains('.') && self.descriptors.contains_key(&descriptor.op_name) {
+        if self.descriptors.contains_key(&descriptor.op_name) || !descriptor.op_name.contains('.') {
             return Err(PolicyError::PolicyDenied);
         }
         if schema.id != descriptor.args_schema_id || schema.id.is_empty() {
             return Err(PolicyError::InvalidOperation);
         }
-        self.schemas.insert(schema.id.clone(), schema);
+        self.schemas.insert(schema.id.clone());
         self.descriptors
             .insert(descriptor.op_name.clone(), descriptor);
         Ok(())
@@ -148,12 +135,14 @@ impl OperationRegistry {
             .unwrap_or_else(|| OperationDescriptor {
                 op_name: op.to_owned(),
                 args_schema_id: "external.any".to_owned(),
-                required_rights: [Right::from(op)].into_iter().collect(),
+                required_rights: [Right::literal(op)].into_iter().collect(),
                 op_class: OpClass::Act,
                 effect_class: EffectClass::E3,
                 e3_stance: E3Stance::AtMostOnce,
                 approval_required: false,
                 ceremony_required: false,
+                consent_exempt: false,
+                external_retention_window: None,
             })
     }
 
@@ -163,9 +152,8 @@ impl OperationRegistry {
         descriptor: &OperationDescriptor,
         args: &[u8],
     ) -> Result<(), PolicyError> {
-        let schema = self.schemas.get(&descriptor.args_schema_id);
-        if schema.map(|schema| schema.validate(args)).unwrap_or(false)
-            || descriptor.args_schema_id == "external.any" && args.len() <= 64 * 1024
+        if self.schemas.contains(&descriptor.args_schema_id) && args.len() <= MAX_OPERATION_ARGS
+            || descriptor.args_schema_id == "external.any" && args.len() <= MAX_OPERATION_ARGS
         {
             Ok(())
         } else {
@@ -185,7 +173,7 @@ impl OperationRegistry {
 }
 
 fn rights(values: &[&str]) -> BTreeSet<Right> {
-    values.iter().map(|v| Right::from(*v)).collect()
+    values.iter().map(|v| Right::literal(v)).collect()
 }
 
 fn descriptor(
@@ -205,6 +193,8 @@ fn descriptor(
         e3_stance: E3Stance::AtMostOnce,
         approval_required: approval,
         ceremony_required: ceremony,
+        consent_exempt: matches!(op, "andon" | "cancel" | "revoke" | "remove"),
+        external_retention_window: (effect == EffectClass::E2).then_some(DurationMs::from_days(30)),
     }
 }
 
@@ -212,14 +202,6 @@ fn core_descriptors() -> Vec<OperationDescriptor> {
     let mut out = vec![
         descriptor(
             "send",
-            &["send"],
-            OpClass::Act,
-            EffectClass::E1,
-            false,
-            false,
-        ),
-        descriptor(
-            "message.send",
             &["send"],
             OpClass::Act,
             EffectClass::E1,
@@ -372,7 +354,7 @@ fn core_descriptors() -> Vec<OperationDescriptor> {
         ),
         descriptor(
             "derivative-relax",
-            &["derivative:relax"],
+            &["consent:loosen"],
             OpClass::Control,
             EffectClass::E1,
             true,
@@ -420,7 +402,7 @@ fn core_descriptors() -> Vec<OperationDescriptor> {
         ),
         descriptor(
             "approval.sign",
-            &["approve"],
+            &["approval:sign"],
             OpClass::Control,
             EffectClass::E1,
             false,
@@ -428,7 +410,7 @@ fn core_descriptors() -> Vec<OperationDescriptor> {
         ),
         descriptor(
             "approval.verify_and_consume",
-            &["execute"],
+            &["approval:verify"],
             OpClass::Act,
             EffectClass::E1,
             false,
@@ -436,7 +418,7 @@ fn core_descriptors() -> Vec<OperationDescriptor> {
         ),
         descriptor(
             "reaction.send",
-            &["send"],
+            &["read"],
             OpClass::Inform,
             EffectClass::E1,
             false,
@@ -444,7 +426,7 @@ fn core_descriptors() -> Vec<OperationDescriptor> {
         ),
         descriptor(
             "progress.send",
-            &["send"],
+            &["read"],
             OpClass::Inform,
             EffectClass::E1,
             false,
@@ -469,14 +451,6 @@ fn core_descriptors() -> Vec<OperationDescriptor> {
         descriptor(
             "cancel",
             &["space:admin"],
-            OpClass::Control,
-            EffectClass::E1,
-            false,
-            false,
-        ),
-        descriptor(
-            "interrupt",
-            &["interrupt"],
             OpClass::Control,
             EffectClass::E1,
             false,
@@ -596,7 +570,7 @@ fn core_descriptors() -> Vec<OperationDescriptor> {
         ),
         descriptor(
             "announce.react",
-            &["send"],
+            &["read"],
             OpClass::Inform,
             EffectClass::E1,
             false,

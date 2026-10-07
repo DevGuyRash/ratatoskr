@@ -2,7 +2,9 @@ use crate::authority::Right;
 use crate::enforcement::template_floor_right;
 use crate::error::PolicyError;
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
-use rtk_types::{Confidentiality, ControllerSeparation, Discoverability, EnforcementClass};
+use rtk_types::{
+    Confidentiality, ControllerSeparation, Discoverability, EnforcementClass, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -46,7 +48,7 @@ impl SpaceTemplate {
 
     /// Built-in template policy before caller edits.
     pub fn policy(self) -> TemplatePolicy {
-        match self {
+        let mut policy = match self {
             Self::Direct | Self::Solo => TemplatePolicy {
                 discoverability: Discoverability::Private,
                 confidentiality: Confidentiality::Sealed,
@@ -62,6 +64,7 @@ impl SpaceTemplate {
                 andon_pre_wired: false,
                 min_label: "sealed".to_owned(),
                 floor: TemplateFloor::default(),
+                ..Default::default()
             },
             Self::Team => TemplatePolicy {
                 discoverability: Discoverability::Private,
@@ -78,6 +81,7 @@ impl SpaceTemplate {
                 andon_pre_wired: false,
                 min_label: "host-confidential".to_owned(),
                 floor: TemplateFloor::default(),
+                ..Default::default()
             },
             Self::Swarm => TemplatePolicy {
                 discoverability: Discoverability::Private,
@@ -94,6 +98,7 @@ impl SpaceTemplate {
                 andon_pre_wired: false,
                 min_label: "sealed".to_owned(),
                 floor: TemplateFloor::default(),
+                ..Default::default()
             },
             Self::Incident => TemplatePolicy {
                 discoverability: Discoverability::Private,
@@ -110,6 +115,7 @@ impl SpaceTemplate {
                 andon_pre_wired: true,
                 min_label: "host-confidential".to_owned(),
                 floor: TemplateFloor::default(),
+                ..Default::default()
             },
             Self::Community => TemplatePolicy {
                 discoverability: Discoverability::Listed,
@@ -126,6 +132,7 @@ impl SpaceTemplate {
                 andon_pre_wired: false,
                 min_label: "sealed".to_owned(),
                 floor: TemplateFloor::default(),
+                ..Default::default()
             },
             Self::Forum => TemplatePolicy {
                 discoverability: Discoverability::Listed,
@@ -142,6 +149,7 @@ impl SpaceTemplate {
                 andon_pre_wired: false,
                 min_label: "transparent".to_owned(),
                 floor: TemplateFloor::default(),
+                ..Default::default()
             },
             Self::Announce => TemplatePolicy {
                 discoverability: Discoverability::Private,
@@ -158,6 +166,7 @@ impl SpaceTemplate {
                 andon_pre_wired: false,
                 min_label: "sealed".to_owned(),
                 floor: TemplateFloor::default(),
+                ..Default::default()
             },
             Self::Paste => TemplatePolicy {
                 discoverability: Discoverability::Unlisted,
@@ -174,8 +183,34 @@ impl SpaceTemplate {
                 andon_pre_wired: false,
                 min_label: "sealed".to_owned(),
                 floor: TemplateFloor::default(),
+                ..Default::default()
             },
+        };
+        match self {
+            Self::Swarm => {
+                policy.swarm_budget = Some(1);
+                policy.respond_only_when_addressed = true;
+                policy.contained_secret_named_only = true;
+            }
+            Self::Incident => {
+                policy.incident_retention_floor_days = Some(30);
+            }
+            Self::Community => {
+                policy.community_reporting = true;
+                policy.probationary_member_limit = Some(100);
+            }
+            Self::Forum => {
+                policy.forum_search = true;
+                policy.forum_feeds = true;
+                policy.forum_reaction_ranking = true;
+                policy.moderation = true;
+            }
+            Self::Announce => {
+                policy.respond_only_when_addressed = true;
+            }
+            Self::Direct | Self::Solo | Self::Team | Self::Paste => {}
         }
+        policy
     }
 }
 
@@ -196,6 +231,58 @@ pub struct TemplatePolicy {
     pub andon_pre_wired: bool,
     pub min_label: String,
     pub floor: TemplateFloor,
+    /// Optional policy details shown by previews for specialized templates.
+    #[serde(default)]
+    pub swarm_budget: Option<u32>,
+    #[serde(default)]
+    pub respond_only_when_addressed: bool,
+    #[serde(default)]
+    pub contained_secret_named_only: bool,
+    #[serde(default)]
+    pub incident_retention_floor_days: Option<u32>,
+    #[serde(default)]
+    pub community_reporting: bool,
+    #[serde(default)]
+    pub probationary_member_limit: Option<u32>,
+    #[serde(default)]
+    pub forum_search: bool,
+    #[serde(default)]
+    pub forum_feeds: bool,
+    #[serde(default)]
+    pub forum_reaction_ranking: bool,
+    #[serde(default)]
+    pub moderation: bool,
+}
+
+impl Default for TemplatePolicy {
+    fn default() -> Self {
+        Self {
+            discoverability: Discoverability::Private,
+            confidentiality: Confidentiality::Sealed,
+            join_mode: rtk_proto::JoinMode::InviteOnly,
+            history_none: false,
+            expansion_hold: false,
+            agents_only: false,
+            anycast: false,
+            approvals_on_e3: false,
+            min_s2_enforcement: None,
+            publishers_only: false,
+            incident_auditor: false,
+            andon_pre_wired: false,
+            min_label: "sealed".to_owned(),
+            floor: TemplateFloor::default(),
+            swarm_budget: None,
+            respond_only_when_addressed: false,
+            contained_secret_named_only: false,
+            incident_retention_floor_days: None,
+            community_reporting: false,
+            probationary_member_limit: None,
+            forum_search: false,
+            forum_feeds: false,
+            forum_reaction_ranking: false,
+            moderation: false,
+        }
+    }
 }
 
 /// F1's controller/separation floor for built-in multi-party templates.
@@ -212,24 +299,7 @@ pub struct TemplateFloor {
 impl Default for TemplateFloor {
     fn default() -> Self {
         Self {
-            rights: [
-                "invite",
-                "admit",
-                "declassify",
-                "spend",
-                "secret:share",
-                "bridge:attach",
-                "webhook:register",
-                "link:create:L1",
-                "link:create:L2",
-                "link:create:L3",
-                "role:create",
-                "role:edit",
-                "space:admin",
-            ]
-            .into_iter()
-            .map(Right::from)
-            .collect(),
+            rights: normative_floor_rights(),
             min_controller_keys: 2,
             max_separation: ControllerSeparation::Cc2,
         }
@@ -248,6 +318,9 @@ pub struct ControllerProfile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateDocument {
     pub template: SpaceTemplate,
+    /// Stable identity for an organization-owned template.
+    #[serde(default)]
+    pub custom_id: Option<String>,
     pub policy: TemplatePolicy,
     pub publisher: TemplatePublisher,
     #[serde(with = "serde_bytes")]
@@ -266,6 +339,7 @@ impl TemplateDocument {
     pub fn builtin(template: SpaceTemplate) -> Self {
         Self {
             template,
+            custom_id: None,
             policy: template.policy(),
             publisher: TemplatePublisher::Release,
             signature: Vec::new(),
@@ -306,15 +380,40 @@ impl TemplateDocument {
 
     /// Validate the floor and policy shape before loading.
     pub fn validate(&self) -> Result<(), PolicyError> {
-        if self.signature.len() != 64 || self.policy.min_label.trim().is_empty() {
+        if self.signature.len() != 64
+            || self.policy.min_label.trim().is_empty()
+            || !matches!(
+                self.policy.min_label.as_str(),
+                "sealed" | "host-confidential" | "open-sealed" | "transparent"
+            )
+            || matches!(self.publisher, TemplatePublisher::Org(_))
+                && !self
+                    .custom_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+        {
             return Err(PolicyError::InvalidTemplate);
         }
         if self.policy.floor.min_controller_keys < 2
             || self.policy.floor.max_separation > ControllerSeparation::Cc2
+            || !normative_floor_rights().iter().all(|required| {
+                self.policy
+                    .floor
+                    .rights
+                    .iter()
+                    .any(|granted| granted.covers(required))
+            })
         {
             return Err(PolicyError::InvalidTemplate);
         }
         Ok(())
+    }
+
+    /// Verify and validate a document as one atomic load operation.
+    pub fn load(&self, key: &VerifyingKey, _now: Timestamp) -> Result<Self, PolicyError> {
+        self.verify(key)?;
+        self.validate()?;
+        Ok(self.clone())
     }
 
     /// Check whether a member may hold the selected rights in this template.
@@ -324,13 +423,7 @@ impl TemplateDocument {
         controller: ControllerProfile,
     ) -> Result<(), PolicyError> {
         self.validate()?;
-        if self
-            .policy
-            .floor
-            .rights
-            .intersection(rights)
-            .next()
-            .is_some()
+        if rights.iter().any(template_floor_right)
             && (controller.key_count < self.policy.floor.min_controller_keys
                 || controller.separation > self.policy.floor.max_separation)
         {
@@ -365,19 +458,32 @@ pub fn validate_template_floor(
 ) -> Result<(), PolicyError> {
     let document = TemplateDocument::builtin(template);
     // Keep the rule registry in one place while allowing an org to raise the floor.
-    let floor_rights: BTreeSet<_> = rights
-        .iter()
-        .filter(|right| template_floor_right(right))
-        .cloned()
-        .collect();
-    if floor_rights
-        .intersection(&document.policy.floor.rights)
-        .next()
-        .is_some()
+    if rights.iter().any(template_floor_right)
         && (controller.key_count < document.policy.floor.min_controller_keys
             || controller.separation > document.policy.floor.max_separation)
     {
         return Err(PolicyError::SeparationRequired);
     }
     Ok(())
+}
+
+fn normative_floor_rights() -> BTreeSet<Right> {
+    [
+        "invite",
+        "admit",
+        "declassify",
+        "spend:*",
+        "secret:share",
+        "bridge:attach",
+        "webhook:register:*",
+        "link:create:L1",
+        "link:create:L2",
+        "link:create:L3",
+        "role:create",
+        "role:edit",
+        "space:admin",
+    ]
+    .into_iter()
+    .map(Right::literal)
+    .collect()
 }

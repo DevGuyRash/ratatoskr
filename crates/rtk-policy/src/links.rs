@@ -64,6 +64,8 @@ pub struct LinkRequest {
     pub reader: ReachClass,
     /// Target space confidentiality.
     pub target_confidentiality: Confidentiality,
+    /// Whether the target has the stronger host-confidential label.
+    pub target_host_confidential: bool,
     /// Whether the target is direct, solo, or bridged-pair locked.
     pub target_locked: bool,
     /// Join links into host-confidential spaces need approve-on-redeem.
@@ -100,6 +102,12 @@ pub struct LinkRequest {
     pub gateway: Option<GatewayDeclaration>,
     /// A GET-only reader cannot use once mode.
     pub get_only_reader: bool,
+    /// Whether the L2 passphrase was checked by the identity layer.
+    pub passphrase_checked_by_server: bool,
+    /// Whether a broker would receive plaintext for this link.
+    pub plaintext_by_broker: bool,
+    /// Whether the serving request is bound to the preferred holder key.
+    pub holder_bound: bool,
 }
 
 impl Default for LinkRequest {
@@ -117,7 +125,7 @@ impl Default for LinkRequest {
             contains_view_once: false,
             contains_secret: false,
             earliest_trigger: None,
-            author_allows: true,
+            author_allows: false,
             ceiling_rights: BTreeSet::new(),
             passphrase_outside_identity: false,
             passphrase_only: false,
@@ -128,6 +136,10 @@ impl Default for LinkRequest {
             consuming_get: false,
             gateway: None,
             get_only_reader: false,
+            target_host_confidential: false,
+            passphrase_checked_by_server: false,
+            plaintext_by_broker: false,
+            holder_bound: false,
         }
     }
 }
@@ -183,7 +195,7 @@ pub fn link_rights_ceiling() -> BTreeSet<Right> {
         "template:apply",
     ]
     .into_iter()
-    .map(Right::from)
+    .map(Right::literal)
     .collect()
 }
 
@@ -193,10 +205,11 @@ pub fn link_grants_allowed(rights: &BTreeSet<Right>) -> bool {
     rights.iter().all(|right| {
         !ceiling.contains(right)
             && !right.as_str().starts_with("spend:")
-            && !right.as_str().starts_with("link:create")
-            && !right.as_str().starts_with("webhook:")
+            && !right.as_str().starts_with("link:create:")
+            && !right.as_str().starts_with("webhook:register:")
             && !right.as_str().starts_with("wake:")
             && !right.as_str().starts_with("role:")
+            && !right.as_str().starts_with("call:")
     })
 }
 
@@ -209,19 +222,25 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
         if expiry < request.now {
             return Err(PolicyError::PolicyDenied);
         }
-        let max = match request.level {
-            LinkLevel::L0 => rtk_types::defaults::LINK_L0_LIFETIME,
-            LinkLevel::L1 => rtk_types::defaults::LINK_L1_LIFETIME,
-            LinkLevel::L2 => rtk_types::defaults::LINK_L2_LIFETIME,
-            LinkLevel::L3 => rtk_types::defaults::LINK_L3_LIFETIME,
+        let parameter = match request.level {
+            LinkLevel::L0 => rtk_types::Param::LinkL0Lifetime,
+            LinkLevel::L1 => rtk_types::Param::LinkL1Lifetime,
+            LinkLevel::L2 => rtk_types::Param::LinkL2Lifetime,
+            LinkLevel::L3 => rtk_types::Param::LinkL3Lifetime,
         };
-        if expiry.saturating_since(request.now) > max {
-            return Err(PolicyError::BoundViolated(match request.level {
-                LinkLevel::L0 => rtk_types::Param::LinkL0Lifetime,
-                LinkLevel::L1 => rtk_types::Param::LinkL1Lifetime,
-                LinkLevel::L2 => rtk_types::Param::LinkL2Lifetime,
-                LinkLevel::L3 => rtk_types::Param::LinkL3Lifetime,
-            }));
+        if parameter
+            .check(rtk_types::defaults::Value::Duration(
+                expiry.saturating_since(request.now),
+            ))
+            .is_err()
+        {
+            return Err(PolicyError::BoundViolated(parameter));
+        }
+        if request
+            .earliest_trigger
+            .is_some_and(|trigger| expiry > trigger)
+        {
+            return Err(PolicyError::PolicyDenied);
         }
     }
     if !request.ceiling_rights.is_empty() && !link_grants_allowed(&request.ceiling_rights) {
@@ -277,7 +296,36 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
             LinkForbiddenReason::ConsumingGet,
         ));
     }
+    if request.level == LinkLevel::L2 && !request.passphrase_checked_by_server {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::PassphraseOutsideIdentityLayer,
+        ));
+    }
+    if request.level == LinkLevel::L3 && request.plaintext_by_broker {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::NotProvided,
+            label: None,
+        });
+    }
+    if request.level == LinkLevel::L3 && request.holder_bound {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::PreferredHolderBound,
+            label: Some("transparent".to_owned()),
+        });
+    }
     if request.retrieval == RetrievalMode::Once && request.get_only_reader {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::NotAvailable,
+            label: None,
+        });
+    }
+
+    let verb_allowed = match request.level {
+        LinkLevel::L0 => matches!(request.verb, LinkVerb::View),
+        LinkLevel::L1 | LinkLevel::L2 => true,
+        LinkLevel::L3 => matches!(request.verb, LinkVerb::View | LinkVerb::Post),
+    };
+    if !verb_allowed {
         return Ok(LinkDecision {
             verdict: LinkVerdict::NotAvailable,
             label: None,
@@ -290,7 +338,7 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
                 LinkForbiddenReason::JoinLockedSpace,
             ));
         }
-        if request.target_confidentiality == Confidentiality::Sealed && !request.approve_on_redeem {
+        if request.target_host_confidential && !request.approve_on_redeem {
             return Err(PolicyError::LinkForbidden(
                 LinkForbiddenReason::JoinHostConfidentialWithoutApproval,
             ));
@@ -332,7 +380,7 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
                 });
             };
             if !gateway.independent() {
-                if request.target_confidentiality == Confidentiality::Sealed {
+                if request.target_host_confidential {
                     return Err(PolicyError::LinkForbidden(
                         LinkForbiddenReason::HostOperatedGateway,
                     ));
@@ -356,7 +404,7 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
 
 /// The guest role granted by a join link: named-thread send only, no wake or ceiling rights.
 pub fn guest_rights() -> BTreeSet<Right> {
-    [Right::from("send")].into_iter().collect()
+    [Right::literal("send")].into_iter().collect()
 }
 
 /// A link's immutable scope is fixed at creation and cannot grow later.
@@ -374,6 +422,8 @@ pub enum JoinLabel {
     HostConfidential,
     /// Admission can be satisfied by the host/admission agent.
     OpenSealed,
+    /// Broker-readable target; host confidentiality does not apply.
+    Transparent,
 }
 
 /// Join-policy inputs and output.
@@ -411,7 +461,9 @@ pub fn evaluate_join_policy(
         (rtk_proto::JoinMode::AutoAdmit, true) => JoinDecision::AutoAdmit,
         (_, false) => JoinDecision::InviteRequired,
     };
-    let label = if policy.confidentiality == Confidentiality::Sealed
+    let label = if policy.confidentiality == Confidentiality::Transparent {
+        JoinLabel::Transparent
+    } else if policy.confidentiality == Confidentiality::Sealed
         && policy.host_independent_admission
         && policy.mode != rtk_proto::JoinMode::AutoAdmit
     {
@@ -420,4 +472,9 @@ pub fn evaluate_join_policy(
         JoinLabel::OpenSealed
     };
     (decision, label)
+}
+
+/// Listed spaces default to request-to-join; callers must opt into another mode explicitly.
+pub const fn listed_space_join_mode() -> rtk_proto::JoinMode {
+    rtk_proto::JoinMode::RequestToJoin
 }

@@ -18,6 +18,37 @@ pub struct EnforcementMapRow {
     pub label: &'static str,
 }
 
+/// Structured assurance class extracted from a normative map row; qualifiers remain explanatory
+/// text and cannot change the class used for comparisons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Assurance {
+    Enforced,
+    EnforcedConditional,
+    Verified,
+    AdvisoryNoBound,
+    Unavailable,
+}
+
+impl EnforcementMapRow {
+    /// The comparable assurance class for this row.
+    pub fn assurance(&self) -> Assurance {
+        if self.label.starts_with("advisory") {
+            Assurance::AdvisoryNoBound
+        } else if self.label.starts_with("enforced-conditional")
+            || self.label.starts_with("enforced at")
+            || self.label.starts_with("by ")
+        {
+            Assurance::EnforcedConditional
+        } else if self.label.starts_with("verified") {
+            Assurance::Verified
+        } else if self.label.starts_with("unavailable") {
+            Assurance::Unavailable
+        } else {
+            Assurance::Enforced
+        }
+    }
+}
+
 const MAP: [EnforcementMapRow; 35] = [
     EnforcementMapRow {
         number: 1,
@@ -337,10 +368,14 @@ pub fn template_floor_right(right: &Right) -> bool {
     right.as_str() == "invite"
         || right.as_str() == "admit"
         || right.as_str() == "declassify"
-        || right.as_str().starts_with("spend")
+        || right.as_str() == "spend"
+        || right.as_str().starts_with("spend:")
         || right.as_str() == "secret:share"
         || right.as_str() == "bridge:attach"
-        || right.as_str().starts_with("webhook:register")
+        || right.as_str() == "project"
+        || right.as_str() == "burn"
+        || right.as_str() == "secret:create"
+        || right.as_str().starts_with("webhook:register:")
         || right.as_str().starts_with("link:create:") && right.as_str() != "link:create:L0"
         || right.as_str() == "role:create"
         || right.as_str() == "role:edit"
