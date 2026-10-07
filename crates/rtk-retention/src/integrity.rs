@@ -33,8 +33,8 @@ pub struct RequestClosure {
     pub transitions: Vec<HeaderDigest>,
     pub acceptance_or_lapse: Option<HeaderDigest>,
     pub window_end: Option<Timestamp>,
-    pub closed_at: Timestamp,
-    pub dispute_closed: bool,
+    pub operational_closed_at: Timestamp,
+    pub dispute_closed_at: Option<Timestamp>,
 }
 
 /// A core signed message and its binding sequencer annotation.
@@ -148,6 +148,16 @@ fn verify_tombstone_inner(
             .all(|tr| c.effective_burn.triggers.triggers().contains(tr)),
         "policy loosened signed trigger",
     )?;
+    let receipt_index: BTreeMap<_, _> = c
+        .receipts
+        .iter()
+        .map(|r| Ok((receipt_digest(r)?, r)))
+        .collect::<Result<_, Error>>()?;
+    let state_index: BTreeMap<_, _> = c
+        .state_messages
+        .iter()
+        .map(|m| Ok((m.header.digest()?, *m)))
+        .collect::<Result<_, Error>>()?;
     let target = a.message_ref();
     let triggers = c.effective_burn.triggers.triggers();
     let mut scope = BurnScope::Global;
@@ -180,6 +190,7 @@ fn verify_tombstone_inner(
                 target,
                 a.delivered_at,
                 t.time,
+                &receipt_index,
                 c,
             )?;
             let issuers: BTreeSet<_> = receipts.iter().map(|(id, _)| *id).collect();
@@ -205,6 +216,7 @@ fn verify_tombstone_inner(
                 target,
                 a.delivered_at,
                 t.time,
+                &receipt_index,
                 c,
             )?;
             require(receipts.len() == limit as usize, "read count")?;
@@ -260,10 +272,18 @@ fn verify_tombstone_inner(
             let close = c
                 .request_closure
                 .ok_or(Error::Unverifiable("missing request decision"))?;
+            let dispute = acceptance_or_lapse.is_some() || window_end.is_some();
+            let closed_at = if dispute {
+                close
+                    .dispute_closed_at
+                    .ok_or(Error::Contradicted("dispute not closed"))?
+            } else {
+                close.operational_closed_at
+            };
             require(
                 close.request == h.request_id
-                    && close.closed_at <= t.time
-                    && close.closed_at >= a.delivered_at
+                    && closed_at <= t.time
+                    && closed_at >= a.delivered_at
                     && !transitions.is_empty()
                     && *transitions == close.transitions,
                 "request transition binding",
@@ -272,10 +292,10 @@ fn verify_tombstone_inner(
             let mut operational = false;
             for digest in transitions {
                 require(unique.insert(*digest), "duplicate transition")?;
-                let m = verify_state_message(*digest, h.space, c)?;
+                let m = verify_state_message(*digest, h.space, &state_index, c)?;
                 require(
                     m.header.statement.request_id == h.request_id
-                        && m.annotation.statement.delivered_at <= close.closed_at,
+                        && m.annotation.statement.delivered_at <= closed_at,
                     "transition belongs to another request or future",
                 )?;
                 operational |= matches!(
@@ -284,7 +304,7 @@ fn verify_tombstone_inner(
                 );
             }
             require(operational, "missing operational close")?;
-            if close.dispute_closed {
+            if dispute {
                 require(
                     triggers.contains(&BurnTrigger::OnDisputeClose)
                         && *acceptance_or_lapse == close.acceptance_or_lapse
@@ -294,13 +314,14 @@ fn verify_tombstone_inner(
                 let record = verify_state_message(
                     acceptance_or_lapse.ok_or(Error::Contradicted("missing acceptance/lapse"))?,
                     h.space,
+                    &state_index,
                     c,
                 )?;
                 let end = window_end.ok_or(Error::Contradicted("missing dispute window"))?;
                 require(
                     record.header.statement.request_id == h.request_id
                         && record.annotation.statement.delivered_at <= end
-                        && end <= close.closed_at,
+                        && end <= closed_at,
                     "dispute window not closed",
                 )?;
             } else {
@@ -321,7 +342,7 @@ fn verify_tombstone_inner(
                     && *close_statement == *digest.as_bytes(),
                 "space close binding",
             )?;
-            let m = verify_state_message(digest, h.space, c)?;
+            let m = verify_state_message(digest, h.space, &state_index, c)?;
             require(
                 m.annotation.statement.delivered_at >= a.delivered_at
                     && m.annotation.statement.delivered_at <= t.time,
@@ -342,6 +363,7 @@ fn resolve_receipts(
     target: MessageRef,
     start: Timestamp,
     end: Timestamp,
+    index: &BTreeMap<[u8; 32], &Signed<Receipt>>,
     c: &BurnVerification<'_>,
 ) -> Result<Vec<(DeviceId, PrincipalId)>, Error> {
     require(!refs.is_empty(), "missing receipts")?;
@@ -349,10 +371,8 @@ fn resolve_receipts(
     let mut result = Vec::new();
     for digest in refs {
         require(used.insert(*digest), "replayed receipt")?;
-        let receipt = c
-            .receipts
-            .iter()
-            .find(|r| receipt_digest(r).ok() == Some(*digest))
+        let receipt = index
+            .get(digest)
             .ok_or(Error::Unverifiable("receipt unavailable"))?;
         let Issuer::Device(device) = receipt.statement.issuer() else {
             return Err(Error::Contradicted(
@@ -383,12 +403,11 @@ fn resolve_receipts(
 fn verify_state_message<'a>(
     digest: HeaderDigest,
     space: SpaceId,
-    c: &'a BurnVerification<'a>,
+    index: &BTreeMap<HeaderDigest, SequencedHeader<'a>>,
+    c: &BurnVerification<'a>,
 ) -> Result<SequencedHeader<'a>, Error> {
-    let m = c
-        .state_messages
-        .iter()
-        .find(|m| m.header.digest().ok() == Some(digest))
+    let m = index
+        .get(&digest)
         .ok_or(Error::Unverifiable("state message missing"))?;
     let d = c
         .devices

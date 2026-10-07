@@ -185,8 +185,8 @@ fn all_seven_tombstone_authorizations_reject_forgery() {
         transitions: vec![close_digest],
         acceptance_or_lapse: None,
         window_end: None,
-        closed_at: day(1),
-        dispute_closed: false,
+        operational_closed_at: day(1),
+        dispute_closed_at: None,
     };
     let mut context = f.context();
     context.state_messages = &states;
@@ -214,10 +214,17 @@ fn all_seven_tombstone_authorizations_reject_forgery() {
         ),
         &context,
     ));
-    close.dispute_closed = true;
+    let operational_tombstone = f.tombstone(
+        BurnAuthorization::RequestClose {
+            transitions: vec![close_digest],
+            acceptance_or_lapse: None,
+            window_end: None,
+        },
+        day(1),
+    );
+    close.dispute_closed_at = Some(day(32));
     close.acceptance_or_lapse = Some(accept_digest);
     close.window_end = Some(day(32));
-    close.closed_at = day(32);
     let mut context = f.context();
     context.state_messages = &states;
     context.request_closure = Some(&close);
@@ -227,6 +234,7 @@ fn all_seven_tombstone_authorizations_reject_forgery() {
         window_end: Some(day(32)),
     };
     verify_tombstone(&f.tombstone(auth.clone(), day(32)), &context).unwrap();
+    verify_tombstone(&operational_tombstone, &context).unwrap();
     assert_contradicted(verify_tombstone(&f.tombstone(auth, day(31)), &context));
     assert_contradicted(verify_tombstone(
         &f.tombstone(
