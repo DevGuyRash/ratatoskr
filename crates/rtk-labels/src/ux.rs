@@ -43,61 +43,6 @@ pub enum QuestionId {
     #[serde(rename = "UX-18")]
     Ux18,
 }
-impl QuestionId {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ux1 => "UX-1",
-            Self::Ux2 => "UX-2",
-            Self::Ux3 => "UX-3",
-            Self::Ux4 => "UX-4",
-            Self::Ux5 => "UX-5",
-            Self::Ux6 => "UX-6",
-            Self::Ux7 => "UX-7",
-            Self::Ux8 => "UX-8",
-            Self::Ux9 => "UX-9",
-            Self::Ux10 => "UX-10",
-            Self::Ux11 => "UX-11",
-            Self::Ux12 => "UX-12",
-            Self::Ux13 => "UX-13",
-            Self::Ux14 => "UX-14",
-            Self::Ux15 => "UX-15",
-            Self::Ux16 => "UX-16",
-            Self::Ux17 => "UX-17",
-            Self::Ux18 => "UX-18",
-        }
-    }
-}
-impl std::fmt::Display for QuestionId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-impl std::str::FromStr for QuestionId {
-    type Err = &'static str;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "UX-1" => Ok(Self::Ux1),
-            "UX-2" => Ok(Self::Ux2),
-            "UX-3" => Ok(Self::Ux3),
-            "UX-4" => Ok(Self::Ux4),
-            "UX-5" => Ok(Self::Ux5),
-            "UX-6" => Ok(Self::Ux6),
-            "UX-7" => Ok(Self::Ux7),
-            "UX-8" => Ok(Self::Ux8),
-            "UX-9" => Ok(Self::Ux9),
-            "UX-10" => Ok(Self::Ux10),
-            "UX-11" => Ok(Self::Ux11),
-            "UX-12" => Ok(Self::Ux12),
-            "UX-13" => Ok(Self::Ux13),
-            "UX-14" => Ok(Self::Ux14),
-            "UX-15" => Ok(Self::Ux15),
-            "UX-16" => Ok(Self::Ux16),
-            "UX-17" => Ok(Self::Ux17),
-            "UX-18" => Ok(Self::Ux18),
-            _ => Err("QuestionId"),
-        }
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MembershipEvent {
     NewPrincipal,
