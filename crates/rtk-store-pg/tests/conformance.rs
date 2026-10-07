@@ -74,3 +74,19 @@ async fn postgres_primary_and_journal_share_the_fence_and_cas_contract() {
         Err(rtk_store::StoreError::Fenced)
     ));
 }
+
+#[path = "../../rtk-store/tests/common/mod.rs"]
+mod common;
+
+#[tokio::test]
+async fn shared_primary_conformance() {
+    let cluster = match PgCluster::start().await {
+        Ok(c) => c,
+        Err(skip) => return skip.report(),
+    };
+    let db = cluster.create_database().await;
+    let store = PostgresPrimaryStore::from_config(cluster.config(&db), Durability::AsyncOnly, 4)
+        .await
+        .unwrap();
+    common::primary(store).await;
+}

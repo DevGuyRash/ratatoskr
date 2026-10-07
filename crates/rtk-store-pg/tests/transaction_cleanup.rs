@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use rtk_proto::{BrokerId, DedupKey};
-use rtk_store::{PrimaryStore, SeqReceipt, SequencedTxn, SequencerLease};
+use rtk_store::{PrimaryStore, SequencedTxn, SequencerLease, StateTable};
 use rtk_store_pg::{Durability, PostgresPrimaryStore};
 use rtk_testkit::PgCluster;
 use rtk_types::{Generation, Seq, SpaceId};
@@ -40,9 +40,12 @@ async fn abandoned_and_failed_transactions_release_locks_and_never_commit_later(
     txn.append_ciphertext(DedupKey([1; 32]), b"must roll back".to_vec())
         .await
         .unwrap();
-    rtk_env::failpoints::set("sequenced.after_apply", rtk_env::failpoints::Action::Error);
+    rtk_env::failpoints::set(
+        "sequenced.before_commit",
+        rtk_env::failpoints::Action::Error,
+    );
     let failed = txn.commit().await;
-    rtk_env::failpoints::remove("sequenced.after_apply");
+    rtk_env::failpoints::remove("sequenced.before_commit");
     assert!(failed.is_err());
     store
         .advance_generation(space, Generation(2), BrokerId::from_bytes([2; 32]))
@@ -67,12 +70,11 @@ async fn abandoned_and_failed_transactions_release_locks_and_never_commit_later(
     txn.append_ciphertext(DedupKey([2; 32]), b"also roll back".to_vec())
         .await
         .unwrap();
-    txn.put_receipt(SeqReceipt {
-        key: vec![1],
-        value: vec![],
-    })
-    .await
-    .unwrap();
+    assert!(
+        txn.put(StateTable::Receipts, DedupKey([1; 32]), vec![])
+            .await
+            .is_err()
+    );
     assert!(txn.commit().await.is_err());
     assert!(
         store

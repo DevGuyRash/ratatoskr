@@ -8,7 +8,6 @@
 //! reads a clock as part of a decision.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 
@@ -24,12 +23,13 @@ mod journal_sqlite;
 mod object_journal;
 mod primary_sqlite;
 mod restore;
+mod sqlite;
 
 pub use endpoint::EndpointStore;
 pub use journal_sqlite::SqliteJournalStore;
 #[cfg(feature = "object-journal")]
 pub use object_journal::{ObjectJournalConfig, ObjectJournalStore};
-pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn, WriterConfig, WriterStats};
+pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn};
 pub use restore::{
     EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreReport, decide_restore,
     evidence_gap_requests, inspect_journal, replay_journal,
@@ -208,32 +208,50 @@ pub trait SequencedTxn: Sized + Send {
         recipient: DeviceId,
         cursor: Seq,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Stores an opaque receipt record.
-    fn put_receipt(&mut self, receipt: SeqReceipt) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Stores an opaque claim/lease record.
+    /// Reads a cursor under the sequencer lock.
+    fn get_cursor(
+        &mut self,
+        recipient: DeviceId,
+    ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
+    /// Reads the recipient's queued pointers under the lock.
+    fn queue(&mut self, recipient: DeviceId) -> impl Future<Output = StoreResult<Vec<Seq>>> + Send;
+    /// Reads the current claim under the sequencer lock.
+    fn get_claim(
+        &mut self,
+        request: rtk_types::RequestId,
+    ) -> impl Future<Output = StoreResult<Option<SeqClaim>>> + Send;
+    /// Updates a claim only when its generation does not regress.
     fn put_claim(&mut self, claim: SeqClaim) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Stores an opaque ledger slice.
-    fn put_ledger_slice(
+    /// Reads opaque domain state under the lock before deciding a mutation.
+    fn get(
         &mut self,
-        slice: SeqLedgerSlice,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Stores an opaque register value.
-    fn put_register(
+        table: StateTable,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    /// Writes domain state in this transaction.
+    fn put(
         &mut self,
-        register: SeqRegister,
+        table: StateTable,
+        key: DedupKey,
+        value: Vec<u8>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Stores a deduplication result for an E1 state transition.
+    /// Reads the result previously stored under a deduplication key.
+    fn get_dedup(
+        &mut self,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    /// Stores the first result and returns it; a retry never replaces that result.
     fn put_dedup(
         &mut self,
         key: DedupKey,
         value: Vec<u8>,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<u8>>> + Send;
     /// Commits all queued operations under the generation/holder fence.
     fn commit(self) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send;
 }
 
 /// One ciphertext in the sequenced space log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequencedItem {
     /// The space.
     pub space: SpaceId,
@@ -244,12 +262,11 @@ pub struct SequencedItem {
     /// The scoped idempotency key.
     pub dedup_key: DedupKey,
     /// Exactly one ciphertext stored per space.
-    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
 /// A generic per-recipient pointer into the space log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuePointer {
     /// Recipient device.
     pub recipient: DeviceId,
@@ -257,147 +274,31 @@ pub struct QueuePointer {
     pub seq: Seq,
 }
 
-/// A claim/lease state blob keyed by its protocol key.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A stored claim with a monotone generation. The delivery machine owns the encoded state.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeqClaim {
-    /// Stable claim key (for example a request ID encoding).
-    #[serde(with = "serde_bytes")]
-    pub key: Vec<u8>,
-    /// Claim generation and opaque state.
+    /// Request this claim controls.
+    pub request: rtk_types::RequestId,
+    /// Claim generation.
     pub generation: Generation,
-    #[serde(with = "serde_bytes")]
+    /// Encoded delivery-machine claim state.
     pub value: Vec<u8>,
 }
 
-/// A ledger slice state blob.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeqLedgerSlice {
-    /// Stable ledger key.
-    #[serde(with = "serde_bytes")]
-    pub key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub value: Vec<u8>,
+/// The three opaque domain tables sequenced with claims, cursors and ciphertexts.
+#[derive(Clone, Copy, Debug)]
+pub enum StateTable {
+    Receipts,
+    LedgerSlices,
+    Registers,
 }
-
-/// A register value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeqRegister {
-    /// Register key.
-    #[serde(with = "serde_bytes")]
-    pub key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub value: Vec<u8>,
-}
-
-/// A receipt value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeqReceipt {
-    /// Receipt key.
-    #[serde(with = "serde_bytes")]
-    pub key: Vec<u8>,
-    /// Receipt body.
-    #[serde(with = "serde_bytes")]
-    pub value: Vec<u8>,
-}
-
-/// A small weighted-fair scheduler used by SQLite shard writers. It has no clock or thread of its
-/// own; a writer calls `next` whenever it is ready for work.
-#[derive(Clone, Debug)]
-pub struct WeightedFairQueue<T> {
-    queues: BTreeMap<T, FairQueue<T>>,
-    cursor: Vec<T>,
-    index: usize,
-}
-
-#[derive(Clone, Debug)]
-struct FairQueue<T> {
-    pending: usize,
-    _marker: std::marker::PhantomData<T>,
-}
-
-impl<T: Ord + Clone> WeightedFairQueue<T> {
-    /// Creates an empty scheduler.
-    pub fn new() -> Self {
-        Self {
-            queues: BTreeMap::new(),
-            cursor: Vec::new(),
-            index: 0,
-        }
-    }
-
-    /// Registers a space's weight. Zero is normalized to one.
-    pub fn set_weight(&mut self, key: T, weight: usize) {
-        let weight = weight.max(1);
-        let is_new = !self.queues.contains_key(&key);
-        self.queues.insert(
-            key.clone(),
-            FairQueue {
-                pending: 0,
-                _marker: std::marker::PhantomData,
-            },
-        );
-        if is_new {
-            self.cursor.extend(std::iter::repeat_n(key, weight));
-        }
-    }
-
-    /// Marks one item pending for `key`.
-    pub fn push(&mut self, key: &T) {
-        if let Some(queue) = self.queues.get_mut(key) {
-            queue.pending = queue.pending.saturating_add(1);
-        }
-    }
-
-    /// Returns the next non-empty key in weighted round-robin order.
-    pub fn pop_next(&mut self) -> Option<T> {
-        if self.cursor.is_empty() {
-            return None;
-        }
-        for _ in 0..self.cursor.len() {
-            let key = self.cursor[self.index % self.cursor.len()].clone();
-            self.index = (self.index + 1) % self.cursor.len();
-            if let Some(queue) = self.queues.get_mut(&key)
-                && queue.pending > 0
-            {
-                queue.pending -= 1;
-                return Some(key);
-            }
-        }
-        None
-    }
-
-    /// Number of queued items across all keys.
-    pub fn pending(&self) -> usize {
-        self.queues.values().map(|q| q.pending).sum()
-    }
-
-    /// Whether a key is registered as a separate queue.
-    pub fn contains(&self, key: &T) -> bool {
-        self.queues.contains_key(key)
-    }
-}
-
-impl<T: Ord + Clone> Default for WeightedFairQueue<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// A bounded writer configuration. SQLite remains the durable serialization point; queue limits
-/// make overload observable rather than allowing unbounded memory growth.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriterSettings {
-    /// Maximum queued batches.
-    pub queue_capacity: usize,
-    /// Maximum operations in one group commit.
-    pub batch_size: usize,
-}
-
-impl Default for WriterSettings {
-    fn default() -> Self {
-        Self {
-            queue_capacity: 1024,
-            batch_size: 64,
+impl StateTable {
+    /// Fixed SQL identifier; callers cannot supply arbitrary SQL identifiers.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Receipts => "receipts",
+            Self::LedgerSlices => "ledger_slices",
+            Self::Registers => "registers",
         }
     }
 }

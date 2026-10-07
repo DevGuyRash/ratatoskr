@@ -1,10 +1,8 @@
 //! SQLite journal backend with a durable hash chain and generation fence.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 use rtk_types::Generation;
@@ -13,42 +11,35 @@ use crate::{
     AppendOutcome, Qualification, StoreError, StoreResult, encode_scope, i64_u64, u64_i64,
 };
 
-const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::sqlite::Database;
 
 /// A local SQLite journal. It never qualifies as an independent C3 store.
 #[derive(Clone)]
 pub struct SqliteJournalStore {
-    pub(crate) connection: Arc<Mutex<Connection>>,
+    database: Database,
 }
 
 impl SqliteJournalStore {
-    /// Opens a local-only SQLite journal at `path`.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
-        Self::from_connection(Connection::open(path).map_err(sqlite_error)?)
-    }
-
-    /// Opens an in-memory local-only journal.
-    pub fn in_memory() -> StoreResult<Self> {
-        Self::from_connection(Connection::open_in_memory().map_err(sqlite_error)?)
-    }
-
-    fn from_connection(connection: Connection) -> StoreResult<Self> {
-        configure(&connection, DEFAULT_BUSY_TIMEOUT)?;
-        migrate(&connection)?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            database: Database::open(Some(path.as_ref()), migrate)?,
+        })
+    }
+    pub fn in_memory() -> StoreResult<Self> {
+        Ok(Self {
+            database: Database::open(None, migrate)?,
         })
     }
 }
 
 impl crate::JournalStore for SqliteJournalStore {
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
-        let key = encode_scope(scope)?;
-        let guard = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Backend("storage mutex poisoned".to_owned()))?;
-        load_head(&guard, scope, &key)
+        self.database
+            .read(move |guard| {
+                let key = encode_scope(scope)?;
+                load_head(guard, scope, &key)
+            })
+            .await
     }
 
     async fn read_from(
@@ -57,43 +48,43 @@ impl crate::JournalStore for SqliteJournalStore {
         position: u64,
         max: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
-        if max == 0 {
-            return Ok(Vec::new());
-        }
-        let key = encode_scope(scope)?;
-        let position = u64_i64(position, "journal position")?;
-        let limit = i64::try_from(max).unwrap_or(i64::MAX);
-        let guard = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Backend("storage mutex poisoned".to_owned()))?;
-        let mut statement = guard
-            .prepare(
-                "SELECT position, generation, prev_hash, dedup_key, body, hash
+        self.database
+            .read(move |guard| {
+                if max == 0 {
+                    return Ok(Vec::new());
+                }
+                let key = encode_scope(scope)?;
+                let position = u64_i64(position, "journal position")?;
+                let limit = i64::try_from(max).unwrap_or(i64::MAX);
+                let mut statement = guard
+                    .prepare(
+                        "SELECT position, generation, prev_hash, dedup_key, body, hash
                  FROM journal_entries WHERE scope = ?1 AND position >= ?2
                  ORDER BY position LIMIT ?3",
-            )
-            .map_err(sqlite_error)?;
-        let rows = statement
-            .query_map(params![key, position, limit], |row| {
-                let position: i64 = row.get(0)?;
-                let generation: i64 = row.get(1)?;
-                let prev_hash: Vec<u8> = row.get(2)?;
-                let dedup_key: Vec<u8> = row.get(3)?;
-                let body: Vec<u8> = row.get(4)?;
-                let hash: Vec<u8> = row.get(5)?;
-                Ok((position, generation, prev_hash, dedup_key, body, hash))
+                    )
+                    .map_err(sqlite_error)?;
+                let rows = statement
+                    .query_map(params![key, position, limit], |row| {
+                        let position: i64 = row.get(0)?;
+                        let generation: i64 = row.get(1)?;
+                        let prev_hash: Vec<u8> = row.get(2)?;
+                        let dedup_key: Vec<u8> = row.get(3)?;
+                        let body: Vec<u8> = row.get(4)?;
+                        let hash: Vec<u8> = row.get(5)?;
+                        Ok((position, generation, prev_hash, dedup_key, body, hash))
+                    })
+                    .map_err(sqlite_error)?;
+                let mut entries = Vec::new();
+                for row in rows {
+                    let (position, generation, prev_hash, dedup_key, body, hash) =
+                        row.map_err(sqlite_error)?;
+                    entries.push(decode_entry(
+                        scope, position, generation, &prev_hash, &dedup_key, body, &hash,
+                    )?);
+                }
+                Ok(entries)
             })
-            .map_err(sqlite_error)?;
-        let mut entries = Vec::new();
-        for row in rows {
-            let (position, generation, prev_hash, dedup_key, body, hash) =
-                row.map_err(sqlite_error)?;
-            entries.push(decode_entry(
-                scope, position, generation, &prev_hash, &dedup_key, body, &hash,
-            )?);
-        }
-        Ok(entries)
+            .await
     }
 
     async fn advance_generation(
@@ -102,50 +93,46 @@ impl crate::JournalStore for SqliteJournalStore {
         generation: Generation,
         holder: BrokerId,
     ) -> StoreResult<()> {
-        let key = encode_scope(scope)?;
-        let mut guard = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Backend("storage mutex poisoned".to_owned()))?;
-        let tx = guard
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        let current = load_head_tx(&tx, scope, &key)?;
-        let current_holder = load_holder_tx(&tx, &key)?;
-        if generation.0 < current.generation.0
-            || (generation.0 == current.generation.0
-                && current_holder
-                    .as_ref()
-                    .is_some_and(|old| old != holder.as_bytes()))
-        {
-            return Err(StoreError::Fenced);
-        }
-        if generation.0 == current.generation.0
-            && current_holder
-                .as_ref()
-                .is_some_and(|old| old == holder.as_bytes())
-        {
-            tx.commit().map_err(sqlite_error)?;
-            return Ok(());
-        }
-        let generation_i = u64_i64(generation.0, "generation")?;
-        let position_i = u64_i64(current.position, "journal position")?;
-        let hash = current.hash.0.to_vec();
-        tx.execute(
-            "INSERT INTO journal_heads(scope, position, generation, hash, holder)
+        self.database
+            .write(scope, move |tx| {
+                let key = encode_scope(scope)?;
+                let current = load_head(tx, scope, &key)?;
+                let current_holder = load_holder_tx(tx, &key)?;
+                if generation.0 < current.generation.0
+                    || (generation.0 == current.generation.0
+                        && current_holder
+                            .as_ref()
+                            .is_some_and(|old| old != holder.as_bytes()))
+                {
+                    return Err(StoreError::Fenced);
+                }
+                if generation.0 == current.generation.0
+                    && current_holder
+                        .as_ref()
+                        .is_some_and(|old| old == holder.as_bytes())
+                {
+                    return Ok(());
+                }
+                let generation_i = u64_i64(generation.0, "generation")?;
+                let position_i = u64_i64(current.position, "journal position")?;
+                let hash = current.hash.0.to_vec();
+                tx.execute(
+                    "INSERT INTO journal_heads(scope, position, generation, hash, holder)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(scope) DO UPDATE SET position=excluded.position,
                generation=excluded.generation, hash=excluded.hash, holder=excluded.holder",
-            params![
-                key,
-                position_i,
-                generation_i,
-                hash,
-                holder.as_bytes().to_vec()
-            ],
-        )
-        .map_err(sqlite_error)?;
-        tx.commit().map_err(sqlite_error)
+                    params![
+                        key,
+                        position_i,
+                        generation_i,
+                        hash,
+                        holder.as_bytes().to_vec()
+                    ],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
     }
 
     async fn append_cas(
@@ -157,14 +144,8 @@ impl crate::JournalStore for SqliteJournalStore {
         dedup_key: DedupKey,
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
+        self.database.write(scope, move |tx| {
         let key = encode_scope(scope)?;
-        let mut guard = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Backend("storage mutex poisoned".to_owned()))?;
-        let tx = guard
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
 
         let dedup = tx
             .query_row(
@@ -187,11 +168,10 @@ impl crate::JournalStore for SqliteJournalStore {
             let entry = decode_entry(
                 scope, position, generation, &prev_hash, &dedup_key, body, &hash,
             )?;
-            tx.commit().map_err(sqlite_error)?;
             return Ok(AppendOutcome::Deduplicated(entry));
         }
 
-        let current = load_head_tx(&tx, scope, &key)?;
+        let current = load_head(tx, scope, &key)?;
         let expected = current
             .position
             .checked_add(1)
@@ -229,23 +209,14 @@ impl crate::JournalStore for SqliteJournalStore {
             ],
         )
         .map_err(sqlite_error)?;
-        tx.commit().map_err(sqlite_error)?;
         Ok(AppendOutcome::Committed(entry.head()))
+
+        }).await
     }
 
     fn qualification(&self) -> Qualification {
         Qualification::LocalOnly
     }
-}
-
-fn configure(connection: &Connection, timeout: Duration) -> StoreResult<()> {
-    connection
-        .pragma_update(None, "journal_mode", "WAL")
-        .map_err(sqlite_error)?;
-    connection
-        .pragma_update(None, "synchronous", "FULL")
-        .map_err(sqlite_error)?;
-    connection.busy_timeout(timeout).map_err(sqlite_error)
 }
 
 fn migrate(connection: &Connection) -> StoreResult<()> {
@@ -292,28 +263,7 @@ fn load_head(connection: &Connection, scope: Scope, key: &[u8]) -> StoreResult<J
     row_to_head(scope, row)
 }
 
-fn load_head_tx(
-    tx: &rusqlite::Transaction<'_>,
-    scope: Scope,
-    key: &[u8],
-) -> StoreResult<JournalHead> {
-    let row = tx
-        .query_row(
-            "SELECT position, generation, hash FROM journal_heads WHERE scope=?1",
-            params![key],
-            |row| {
-                let position: i64 = row.get(0)?;
-                let generation: i64 = row.get(1)?;
-                let hash: Vec<u8> = row.get(2)?;
-                Ok((position, generation, hash))
-            },
-        )
-        .optional()
-        .map_err(sqlite_error)?;
-    row_to_head(scope, row)
-}
-
-fn load_holder_tx(tx: &rusqlite::Transaction<'_>, key: &[u8]) -> StoreResult<Option<Vec<u8>>> {
+fn load_holder_tx(tx: &Connection, key: &[u8]) -> StoreResult<Option<Vec<u8>>> {
     tx.query_row(
         "SELECT holder FROM journal_heads WHERE scope=?1",
         params![key],
@@ -376,6 +326,6 @@ fn decode_entry(
     Ok(entry)
 }
 
-fn sqlite_error(error: rusqlite::Error) -> StoreError {
-    StoreError::Backend(error.to_string())
+fn sqlite_error(_: rusqlite::Error) -> StoreError {
+    StoreError::Unavailable
 }

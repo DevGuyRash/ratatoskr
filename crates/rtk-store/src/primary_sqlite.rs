@@ -1,228 +1,60 @@
-//! SQLite primary store: one fenced writer per database and WAL readers.
+//! SQLite primary: fenced transactions on the shard writer; concurrent WAL cursor reads.
 
+use crate::sqlite::{Database, Session, error as sqlite_error};
+use crate::{
+    JournalApplier, PrimaryStore, QueuePointer, SeqClaim, SequencedItem, SequencedTxn,
+    SequencerLease, StateTable, StoreError, StoreResult, encode_scope, i64_u64, u64_i64,
+};
+use rtk_proto::{BrokerId, DedupKey, JournalEntry, Scope};
+use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-
-use rtk_proto::{BrokerId, DedupKey, JournalEntry, Scope};
-use rtk_types::{DeviceId, Generation, Seq, SpaceId};
-
-use crate::{
-    JournalApplier, PrimaryStore, QueuePointer, SeqClaim, SeqLedgerSlice, SeqReceipt, SeqRegister,
-    SequencedItem, SequencedTxn, SequencerLease, StoreError, StoreResult, WriterSettings, i64_u64,
-    u64_i64,
-};
-
-/// SQLite writer configuration. The database itself remains the serialization point; these
-/// bounded settings describe batching and fair scheduling for a broker integration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WriterConfig {
-    /// Queue and group-commit settings.
-    pub settings: WriterSettings,
-    /// SQLite busy timeout.
-    pub busy_timeout: Duration,
-}
-
-impl Default for WriterConfig {
-    fn default() -> Self {
-        Self {
-            settings: WriterSettings::default(),
-            busy_timeout: Duration::from_secs(5),
-        }
-    }
-}
-
-/// Basic writer counters, useful for scale evidence without exposing SQL internals.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WriterStats {
-    /// Number of durable group commits.
-    pub commits: u64,
-    /// Number of operations committed in those groups.
-    pub operations: u64,
-}
-
-/// A SQLite primary store. `BEGIN IMMEDIATE` is used for each sequenced transaction and the
-/// generation plus holder are checked inside that transaction.
+/// One shard. Clone shares its bounded writer and WAL reader pool.
 #[derive(Clone)]
 pub struct SqlitePrimaryStore {
-    connection: Arc<Mutex<Connection>>,
-    config: WriterConfig,
-    stats: Arc<Mutex<WriterStats>>,
+    database: Database,
+    weights: Arc<Mutex<BTreeMap<SpaceId, u16>>>,
 }
-
-impl std::fmt::Debug for SqlitePrimaryStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqlitePrimaryStore")
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
-}
-
 impl SqlitePrimaryStore {
-    /// Opens a primary database at `path` and applies the schema.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
-        Self::open_with_config(path, WriterConfig::default())
+        Self::new(Some(path.as_ref()))
     }
-
-    /// Opens an in-memory primary database.
     pub fn in_memory() -> StoreResult<Self> {
-        let connection = Connection::open_in_memory().map_err(sqlite_error)?;
-        configure(&connection, WriterConfig::default().busy_timeout)?;
-        migrate(&connection)?;
+        Self::new(None)
+    }
+    fn new(path: Option<&Path>) -> StoreResult<Self> {
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
-            config: WriterConfig::default(),
-            stats: Arc::new(Mutex::new(WriterStats::default())),
+            database: Database::open(path, migrate)?,
+            weights: Arc::default(),
         })
     }
-
-    /// Opens a primary with explicit batching and busy-timeout settings.
-    pub fn open_with_config(path: impl AsRef<Path>, config: WriterConfig) -> StoreResult<Self> {
-        let connection = Connection::open(path).map_err(sqlite_error)?;
-        configure(&connection, config.busy_timeout)?;
-        migrate(&connection)?;
-        Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
-            config,
-            stats: Arc::new(Mutex::new(WriterStats::default())),
-        })
-    }
-
-    /// Creates or updates the fenced sequencer row for a space. A new row starts at generation
-    /// zero with a zero holder; callers normally call this before acquiring the first lease.
-    pub fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
-        let guard = self.lock_connection()?;
-        guard
-            .execute(
-                "INSERT INTO sequencer(space_id, generation, holder_id, next_seq)
-                 VALUES (?1, 0, ?2, 1) ON CONFLICT(space_id) DO NOTHING",
-                params![
-                    space.as_bytes().to_vec(),
-                    BrokerId::from_bytes([0; 32]).as_bytes().to_vec()
-                ],
-            )
-            .map_err(sqlite_error)?;
+    /// Sets a space's relative service weight. Idle queues are removed after draining.
+    pub fn set_weight(&self, space: SpaceId, weight: std::num::NonZeroU16) -> StoreResult<()> {
+        let mut weights = self.weights.lock().map_err(|_| StoreError::Unavailable)?;
+        if weight.get() == 1 {
+            weights.remove(&space);
+        } else {
+            weights.insert(space, weight.get());
+        }
         Ok(())
     }
-
-    /// Advances the sequencer fence using the same monotone rule as PostgreSQL.
-    pub fn advance_generation(
-        &self,
-        space: SpaceId,
-        generation: Generation,
-        holder: BrokerId,
-    ) -> StoreResult<()> {
-        let mut guard = self.lock_connection()?;
-        let tx = guard
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        if let Some((current_generation, current_holder)) = tx
-            .query_row(
-                "SELECT generation, holder_id FROM sequencer WHERE space_id=?1",
-                params![space.as_bytes().to_vec()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()
-            .map_err(sqlite_error)?
-        {
-            let current_generation = Generation(i64_u64(current_generation, "generation")?);
-            if generation < current_generation
-                || (generation == current_generation
-                    && current_holder.as_slice() != holder.as_bytes())
-            {
-                return Err(StoreError::Fenced);
-            }
-            if generation == current_generation {
-                tx.commit().map_err(sqlite_error)?;
-                return Ok(());
-            }
-        }
-        tx.execute(
-            "INSERT INTO sequencer(space_id, generation, holder_id, next_seq)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(space_id) DO UPDATE SET generation=excluded.generation,
-                holder_id=excluded.holder_id
-             WHERE sequencer.generation < excluded.generation",
-            params![
-                space.as_bytes().to_vec(),
-                u64_i64(generation.0, "generation")?,
-                holder.as_bytes().to_vec(),
-            ],
-        )
-        .map_err(sqlite_error)?;
-        tx.commit().map_err(sqlite_error)
-    }
-
-    /// Reads committed ciphertexts by space cursor.
-    pub fn read_space_from(
-        &self,
-        space: SpaceId,
-        from: Seq,
-        max: usize,
-    ) -> StoreResult<Vec<SequencedItem>> {
-        let guard = self.lock_connection()?;
-        let mut stmt = guard
-            .prepare(
-                "SELECT seq, generation, dedup_key, ciphertext FROM space_log
-                 WHERE space_id=?1 AND seq>=?2 ORDER BY seq LIMIT ?3",
-            )
-            .map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![
-                    space.as_bytes().to_vec(),
-                    u64_i64(from.0, "sequence")?,
-                    i64::try_from(max)
-                        .map_err(|_| StoreError::Invalid("read limit too large".to_owned()))?
-                ],
-                |row| {
-                    let seq: i64 = row.get(0)?;
-                    let generation: i64 = row.get(1)?;
-                    let dedup: Vec<u8> = row.get(2)?;
-                    let ciphertext: Vec<u8> = row.get(3)?;
-                    Ok((seq, generation, dedup, ciphertext))
-                },
-            )
-            .map_err(sqlite_error)?;
-        let mut result = Vec::new();
-        for row in rows {
-            let (seq, generation, dedup, ciphertext) = row.map_err(sqlite_error)?;
-            let dedup_key: [u8; 32] = dedup
-                .try_into()
-                .map_err(|_| StoreError::Invalid("dedup key length".to_owned()))?;
-            result.push(SequencedItem {
-                space,
-                seq: Seq(i64_u64(seq, "sequence")?),
-                generation: Generation(i64_u64(generation, "generation")?),
-                dedup_key: DedupKey(dedup_key),
-                ciphertext,
-            });
-        }
-        Ok(result)
-    }
-
-    /// Returns a copy of writer counters.
-    pub fn stats(&self) -> StoreResult<WriterStats> {
-        self.stats
-            .lock()
-            .map(|stats| *stats)
-            .map_err(|_| StoreError::Backend("storage mutex poisoned".to_owned()))
-    }
-
-    pub(crate) fn lock_connection(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
-        self.connection
-            .lock()
-            .map_err(|_| StoreError::Backend("storage mutex poisoned".to_owned()))
-    }
 }
-
 impl PrimaryStore for SqlitePrimaryStore {
     type Txn = SqliteSequencedTxn;
-
     async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
-        SqlitePrimaryStore::ensure_space(self, space)
+        self.database
+            .write(Scope::Space(space), move |db| {
+                db.execute(
+                    "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
+                    params![space.as_bytes(), [0u8; 32]],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
     }
     async fn advance_generation(
         &self,
@@ -230,7 +62,15 @@ impl PrimaryStore for SqlitePrimaryStore {
         generation: Generation,
         holder: BrokerId,
     ) -> StoreResult<()> {
-        SqlitePrimaryStore::advance_generation(self, space, generation, holder)
+        self.database.write(Scope::Space(space), move |db| {
+            let current: Option<(i64, Vec<u8>)> = db.query_row("SELECT generation,holder_id FROM sequencer WHERE space_id=?1", [space.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(sqlite_error)?;
+            if let Some((old, owner)) = current {
+                let old = Generation(i64_u64(old, "generation")?);
+                if generation < old || (generation == old && owner != holder.as_bytes()) { return Err(StoreError::Fenced); }
+            }
+            db.execute("INSERT INTO sequencer VALUES (?1,?2,?3,1) ON CONFLICT(space_id) DO UPDATE SET generation=excluded.generation,holder_id=excluded.holder_id WHERE sequencer.generation < excluded.generation", params![space.as_bytes(), u64_i64(generation.0,"generation")?, holder.as_bytes()]).map_err(sqlite_error)?;
+            Ok(())
+        }).await
     }
     async fn read_space_from(
         &self,
@@ -238,348 +78,255 @@ impl PrimaryStore for SqlitePrimaryStore {
         from: Seq,
         max: usize,
     ) -> StoreResult<Vec<SequencedItem>> {
-        SqlitePrimaryStore::read_space_from(self, space, from, max)
+        self.database.read(move |db| {
+            let mut query = db.prepare("SELECT seq,generation,dedup_key,ciphertext FROM space_log WHERE space_id=?1 AND seq>=?2 ORDER BY seq LIMIT ?3").map_err(sqlite_error)?;
+            let rows = query.query_map(params![space.as_bytes(), u64_i64(from.0,"sequence")?, i64::try_from(max).unwrap_or(i64::MAX)], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(sqlite_error)?;
+            rows.map(|r| { let (seq,generation,key,ciphertext)=r.map_err(sqlite_error)?; Ok(SequencedItem { space, seq:Seq(i64_u64(seq,"sequence")?),generation:Generation(i64_u64(generation,"generation")?),dedup_key:DedupKey(key.try_into().map_err(|_| StoreError::Invalid("dedup key length".into()))?),ciphertext }) }).collect()
+        }).await
     }
-
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
-        let mut guard = self.lock_connection()?;
-        let tx = guard
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        let row = tx
-            .query_row(
-                "SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=?1",
-                params![space.as_bytes().to_vec()],
-                |row| {
-                    let generation: i64 = row.get(0)?;
-                    let holder: Vec<u8> = row.get(1)?;
-                    let next_seq: i64 = row.get(2)?;
-                    Ok((generation, holder, next_seq))
-                },
-            )
-            .optional()
-            .map_err(sqlite_error)?
-            .ok_or(StoreError::Fenced)?;
-        let holder: [u8; 32] = row
-            .1
-            .try_into()
-            .map_err(|_| StoreError::Invalid("sequencer holder length".to_owned()))?;
-        if Generation(i64_u64(row.0, "generation")?) != lease.generation
-            || holder != *lease.holder.as_bytes()
-        {
-            return Err(StoreError::Fenced);
-        }
-        tx.commit().map_err(sqlite_error)?;
+        let weight = *self
+            .weights
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?
+            .get(&space)
+            .unwrap_or(&1);
+        let session = self
+            .database
+            .session(Scope::Space(space), weight, move |db| {
+                check_fence(db, space, lease)
+            })
+            .await?;
         Ok(SqliteSequencedTxn {
-            connection: Arc::clone(&self.connection),
+            session,
             space,
             lease,
-            next_seq: Seq(i64_u64(row.2, "next sequence")?),
-            pending: Vec::new(),
-            stats: Arc::clone(&self.stats),
+            items: Vec::new(),
         })
     }
 }
 
-/// A transaction holding the SQLite write lock from construction through commit.
+/// Owns the shard writer's actual transaction until commit or drop.
 pub struct SqliteSequencedTxn {
-    connection: Arc<Mutex<Connection>>,
+    session: Session,
     space: SpaceId,
     lease: SequencerLease,
-    next_seq: Seq,
-    pending: Vec<PendingOp>,
-    stats: Arc<Mutex<WriterStats>>,
+    items: Vec<SequencedItem>,
 }
-
-#[derive(Debug)]
-enum PendingOp {
-    Ciphertext {
-        dedup_key: DedupKey,
-        ciphertext: Vec<u8>,
-    },
-    Queue(QueuePointer),
-    Cursor {
-        recipient: DeviceId,
-        cursor: Seq,
-    },
-    Receipt(SeqReceipt),
-    Claim(SeqClaim),
-    Ledger(SeqLedgerSlice),
-    Register(SeqRegister),
-    Dedup {
-        key: DedupKey,
-        value: Vec<u8>,
-    },
-}
-
-impl std::fmt::Debug for SqliteSequencedTxn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqliteSequencedTxn")
-            .field("space", &self.space)
-            .field("lease", &self.lease)
-            .field("next_seq", &self.next_seq)
-            .field("pending", &self.pending.len())
-            .finish()
-    }
-}
-
 impl SequencedTxn for SqliteSequencedTxn {
     async fn append_ciphertext(
         &mut self,
-        dedup_key: DedupKey,
+        key: DedupKey,
         ciphertext: Vec<u8>,
     ) -> StoreResult<SequencedItem> {
-        let guard = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Backend("storage mutex poisoned".to_owned()))?;
-        if let Some((seq, generation, ciphertext)) = guard
-            .query_row(
-                "SELECT seq, generation, ciphertext FROM space_log WHERE space_id=?1 AND dedup_key=?2",
-                params![self.space.as_bytes().to_vec(), dedup_key.0.to_vec()],
-                |row| {
-                    let seq: i64 = row.get(0)?;
-                    let generation: i64 = row.get(1)?;
-                    let ciphertext: Vec<u8> = row.get(2)?;
-                    Ok((seq, generation, ciphertext))
-                },
-            )
-            .optional()
-            .map_err(sqlite_error)?
-        {
-            return Ok(SequencedItem {
-                space: self.space,
-                seq: Seq(i64_u64(seq, "sequence")?),
-                generation: Generation(i64_u64(generation, "generation")?),
-                dedup_key,
-                ciphertext,
-            });
-        }
-        let item = SequencedItem {
-            space: self.space,
-            seq: self.next_seq,
-            generation: self.lease.generation,
-            dedup_key,
-            ciphertext: ciphertext.clone(),
-        };
-        self.next_seq = Seq(self
-            .next_seq
-            .0
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Invalid("sequence overflow".to_owned()))?);
-        self.pending.push(PendingOp::Ciphertext {
-            dedup_key,
-            ciphertext,
-        });
+        let space = self.space;
+        let generation = self.lease.generation;
+        let item = self.session.call(move |db| {
+            let prior: Option<(i64,i64,Vec<u8>)> = db.query_row("SELECT seq,generation,ciphertext FROM space_log WHERE space_id=?1 AND dedup_key=?2",params![space.as_bytes(),key.0], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sqlite_error)?;
+            if let Some((seq,generation,ciphertext))=prior { return Ok(SequencedItem { space, seq:Seq(i64_u64(seq,"sequence")?),generation:Generation(i64_u64(generation,"generation")?),dedup_key:key,ciphertext }); }
+            let seq:i64=db.query_row("SELECT next_seq FROM sequencer WHERE space_id=?1",[space.as_bytes()],|r|r.get(0)).map_err(sqlite_error)?;
+            let next=seq.checked_add(1).ok_or_else(||StoreError::Invalid("sequence overflow".into()))?;
+            db.execute("INSERT INTO space_log VALUES (?1,?2,?3,?4,?5)",params![space.as_bytes(),seq,u64_i64(generation.0,"generation")?,key.0,ciphertext]).map_err(sqlite_error)?;
+            db.execute("UPDATE sequencer SET next_seq=?2 WHERE space_id=?1",params![space.as_bytes(),next]).map_err(sqlite_error)?;
+            Ok(SequencedItem { space,seq:Seq(i64_u64(seq,"sequence")?),generation,dedup_key:key,ciphertext })
+        }).await?;
+        self.items.push(item.clone());
         Ok(item)
     }
-
     async fn queue_pointer(&mut self, pointer: QueuePointer) -> StoreResult<()> {
-        self.pending.push(PendingOp::Queue(pointer));
-        Ok(())
+        let s = self.space;
+        self.session
+            .call(move |db| {
+                let exists: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM space_log WHERE space_id=?1 AND seq=?2)",
+                        params![s.as_bytes(), u64_i64(pointer.seq.0, "sequence")?],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_error)?;
+                if !exists {
+                    return Err(StoreError::Invalid(
+                        "queue pointer has no ciphertext".into(),
+                    ));
+                }
+                db.execute(
+                    "INSERT INTO queue_pointers VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
+                    params![
+                        s.as_bytes(),
+                        pointer.recipient.as_bytes(),
+                        u64_i64(pointer.seq.0, "sequence")?
+                    ],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
     }
-
     async fn set_cursor(&mut self, recipient: DeviceId, cursor: Seq) -> StoreResult<()> {
-        self.pending.push(PendingOp::Cursor { recipient, cursor });
-        Ok(())
+        let s = self.space;
+        self.session.call(move |db| { db.execute("INSERT INTO cursors VALUES (?1,?2,?3) ON CONFLICT(space_id,recipient) DO UPDATE SET cursor=MAX(cursors.cursor,excluded.cursor)",params![s.as_bytes(),recipient.as_bytes(),u64_i64(cursor.0,"cursor")?]).map_err(sqlite_error)?; Ok(()) }).await
     }
-
-    async fn put_receipt(&mut self, receipt: SeqReceipt) -> StoreResult<()> {
-        self.pending.push(PendingOp::Receipt(receipt));
-        Ok(())
+    async fn get_cursor(&mut self, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        let s = self.space;
+        self.session
+            .call(move |db| {
+                let v: Option<i64> = db
+                    .query_row(
+                        "SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2",
+                        params![s.as_bytes(), recipient.as_bytes()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                v.map(|v| i64_u64(v, "cursor").map(Seq)).transpose()
+            })
+            .await
     }
-
+    async fn queue(&mut self, recipient: DeviceId) -> StoreResult<Vec<Seq>> {
+        let s = self.space;
+        self.session.call(move |db| { let mut q=db.prepare("SELECT seq FROM queue_pointers WHERE space_id=?1 AND recipient=?2 ORDER BY seq").map_err(sqlite_error)?; let rows=q.query_map(params![s.as_bytes(),recipient.as_bytes()],|r|r.get::<_,i64>(0)).map_err(sqlite_error)?; rows.map(|r|i64_u64(r.map_err(sqlite_error)?,"sequence").map(Seq)).collect() }).await
+    }
+    async fn get_claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
+        let s = self.space;
+        self.session
+            .call(move |db| {
+                let v: Option<(i64, Vec<u8>)> = db
+                    .query_row(
+                        "SELECT generation,value FROM claims WHERE space_id=?1 AND key=?2",
+                        params![s.as_bytes(), request.as_bytes()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                v.map(|(g, value)| {
+                    Ok(SeqClaim {
+                        request,
+                        generation: Generation(i64_u64(g, "claim generation")?),
+                        value,
+                    })
+                })
+                .transpose()
+            })
+            .await
+    }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
-        self.pending.push(PendingOp::Claim(claim));
-        Ok(())
+        let s = self.space;
+        self.session.call(move |db| { let n=db.execute("INSERT INTO claims VALUES (?1,?2,?3,?4) ON CONFLICT(space_id,key) DO UPDATE SET generation=excluded.generation,value=excluded.value WHERE claims.generation <= excluded.generation",params![s.as_bytes(),claim.request.as_bytes(),u64_i64(claim.generation.0,"claim generation")?,claim.value]).map_err(sqlite_error)?; if n==0 { Err(StoreError::Fenced) } else { Ok(()) } }).await
     }
-
-    async fn put_ledger_slice(&mut self, slice: SeqLedgerSlice) -> StoreResult<()> {
-        self.pending.push(PendingOp::Ledger(slice));
-        Ok(())
+    async fn get(&mut self, table: StateTable, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        let s = self.space;
+        self.session
+            .call(move |db| {
+                db.query_row(
+                    &format!(
+                        "SELECT value FROM {} WHERE space_id=?1 AND key=?2",
+                        table.name()
+                    ),
+                    params![s.as_bytes(), key.0],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)
+            })
+            .await
     }
-
-    async fn put_register(&mut self, register: SeqRegister) -> StoreResult<()> {
-        self.pending.push(PendingOp::Register(register));
-        Ok(())
+    async fn put(&mut self, table: StateTable, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
+        let s = self.space;
+        self.session.call(move |db| { db.execute(&format!("INSERT INTO {} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()),params![s.as_bytes(),key.0,value]).map_err(sqlite_error)?; Ok(()) }).await
     }
-
-    async fn put_dedup(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
-        self.pending.push(PendingOp::Dedup { key, value });
-        Ok(())
+    async fn get_dedup(&mut self, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        let s = self.space;
+        self.session
+            .call(move |db| {
+                db.query_row(
+                    "SELECT value FROM sequenced_dedup WHERE space_id=?1 AND dedup_key=?2",
+                    params![s.as_bytes(), key.0],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)
+            })
+            .await
     }
-
-    async fn commit(self) -> StoreResult<Vec<SequencedItem>> {
-        let mut guard = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Backend("storage mutex poisoned".to_owned()))?;
-        let tx = guard
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        rtk_env::failpoint!("sequenced.before_apply").map_err(|_| StoreError::Unavailable)?;
-        // Re-read the fence immediately before applying. Succession waits on this transaction's
-        // write lock, so this check and commit are atomic with respect to succession.
-        let (generation, holder, stored_next): (i64, Vec<u8>, i64) = tx
-            .query_row(
-                "SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=?1",
-                params![self.space.as_bytes().to_vec()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(sqlite_error)?;
-        if Generation(i64_u64(generation, "generation")?) != self.lease.generation
-            || holder.as_slice() != self.lease.holder.as_bytes()
-        {
-            return Err(StoreError::Fenced);
-        }
-        let mut items = Vec::new();
-        let mut current_next = i64_u64(stored_next, "next sequence")?;
-        for op in self.pending {
-            match op {
-                PendingOp::Ciphertext {
-                    dedup_key,
-                    ciphertext,
-                } => {
-                    let existing = tx
-                        .query_row(
-                            "SELECT seq, generation, ciphertext FROM space_log WHERE space_id=?1 AND dedup_key=?2",
-                            params![self.space.as_bytes().to_vec(), dedup_key.0.to_vec()],
-                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?)),
-                        )
-                        .optional()
-                        .map_err(sqlite_error)?;
-                    if let Some((existing_seq, existing_generation, existing_ciphertext)) = existing
-                    {
-                        items.push(SequencedItem {
-                            space: self.space,
-                            seq: Seq(i64_u64(existing_seq, "sequence")?),
-                            generation: Generation(i64_u64(existing_generation, "generation")?),
-                            dedup_key,
-                            ciphertext: existing_ciphertext,
-                        });
-                        continue;
-                    }
-                    let actual_seq = Seq(current_next);
-                    current_next = current_next
-                        .checked_add(1)
-                        .ok_or_else(|| StoreError::Invalid("sequence overflow".to_owned()))?;
-                    tx.execute(
-                        "INSERT INTO space_log(space_id, seq, generation, dedup_key, ciphertext)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            self.space.as_bytes().to_vec(),
-                            u64_i64(actual_seq.0, "sequence")?,
-                            u64_i64(self.lease.generation.0, "generation")?,
-                            dedup_key.0.to_vec(),
-                            ciphertext
-                        ],
-                    )
-                    .map_err(sqlite_error)?;
-                    items.push(SequencedItem {
-                        space: self.space,
-                        seq: actual_seq,
-                        generation: self.lease.generation,
-                        dedup_key,
-                        ciphertext,
-                    });
-                }
-                PendingOp::Queue(pointer) => {
-                    tx.execute("INSERT OR REPLACE INTO queue_pointers(space_id, recipient, seq) VALUES (?1, ?2, ?3)", params![self.space.as_bytes().to_vec(), pointer.recipient.as_bytes().to_vec(), u64_i64(pointer.seq.0, "sequence")?]).map_err(sqlite_error)?;
-                }
-                PendingOp::Cursor { recipient, cursor } => {
-                    tx.execute("INSERT INTO cursors(space_id, recipient, cursor) VALUES (?1, ?2, ?3) ON CONFLICT(space_id, recipient) DO UPDATE SET cursor=excluded.cursor", params![self.space.as_bytes().to_vec(), recipient.as_bytes().to_vec(), u64_i64(cursor.0, "cursor")?]).map_err(sqlite_error)?;
-                }
-                PendingOp::Receipt(receipt) => {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO receipts(space_id, key, value) VALUES (?1, ?2, ?3)",
-                        params![self.space.as_bytes().to_vec(), receipt.key, receipt.value],
-                    )
-                    .map_err(sqlite_error)?;
-                }
-                PendingOp::Claim(claim) => {
-                    tx.execute("INSERT OR REPLACE INTO claims(space_id, key, generation, value) VALUES (?1, ?2, ?3, ?4)", params![self.space.as_bytes().to_vec(), claim.key, u64_i64(claim.generation.0, "generation")?, claim.value]).map_err(sqlite_error)?;
-                }
-                PendingOp::Ledger(slice) => {
-                    tx.execute("INSERT OR REPLACE INTO ledger_slices(space_id, key, value) VALUES (?1, ?2, ?3)", params![self.space.as_bytes().to_vec(), slice.key, slice.value]).map_err(sqlite_error)?;
-                }
-                PendingOp::Register(register) => {
-                    tx.execute("INSERT OR REPLACE INTO registers(space_id, key, value) VALUES (?1, ?2, ?3)", params![self.space.as_bytes().to_vec(), register.key, register.value]).map_err(sqlite_error)?;
-                }
-                PendingOp::Dedup { key, value } => {
-                    tx.execute("INSERT OR REPLACE INTO sequenced_dedup(space_id, dedup_key, value) VALUES (?1, ?2, ?3)", params![self.space.as_bytes().to_vec(), key.0.to_vec(), value]).map_err(sqlite_error)?;
-                }
-            }
-        }
-        tx.execute(
-            "UPDATE sequencer SET next_seq=?2 WHERE space_id=?1",
-            params![
-                self.space.as_bytes().to_vec(),
-                u64_i64(current_next, "next sequence")?
-            ],
-        )
-        .map_err(sqlite_error)?;
-        rtk_env::failpoint!("sequenced.after_apply").map_err(|_| StoreError::Unavailable)?;
-        tx.commit().map_err(sqlite_error)?;
-        if let Ok(mut stats) = self.stats.lock() {
-            stats.commits = stats.commits.saturating_add(1);
-            stats.operations = stats.operations.saturating_add(items.len() as u64);
-        }
-        Ok(items)
+    async fn put_dedup(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<Vec<u8>> {
+        let s = self.space;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "INSERT INTO sequenced_dedup VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
+                    params![s.as_bytes(), key.0, value],
+                )
+                .map_err(sqlite_error)?;
+                db.query_row(
+                    "SELECT value FROM sequenced_dedup WHERE space_id=?1 AND dedup_key=?2",
+                    params![s.as_bytes(), key.0],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_error)
+            })
+            .await
+    }
+    async fn commit(mut self) -> StoreResult<Vec<SequencedItem>> {
+        let s = self.space;
+        let lease = self.lease;
+        self.session
+            .call(move |db| {
+                rtk_env::failpoint!("sequenced.before_commit")
+                    .map_err(|_| StoreError::Unavailable)?;
+                check_fence(db, s, lease)
+            })
+            .await?;
+        self.session.commit().await?;
+        rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::Unavailable)?;
+        Ok(self.items)
     }
 }
-
+fn check_fence(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreResult<()> {
+    let row: Option<(i64, Vec<u8>)> = db
+        .query_row(
+            "SELECT generation,holder_id FROM sequencer WHERE space_id=?1",
+            [space.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    match row {
+        Some((g, h))
+            if Generation(i64_u64(g, "generation")?) == lease.generation
+                && h == lease.holder.as_bytes() =>
+        {
+            Ok(())
+        }
+        _ => Err(StoreError::Fenced),
+    }
+}
 impl JournalApplier for SqlitePrimaryStore {
     async fn applied_through(&self, scope: Scope) -> StoreResult<u64> {
-        let guard = self.lock_connection()?;
-        let key = rtk_codec::to_vec(&scope).map_err(|e| StoreError::Invalid(e.to_string()))?;
-        guard
-            .query_row(
-                "SELECT applied_through FROM applied_journal WHERE scope=?1",
-                params![key],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map(|value| value.map_or(0, |v| i64_u64(v, "applied-through").unwrap_or(0)))
-            .map_err(sqlite_error)
+        self.database.read(move |db| applied(db, scope)).await
     }
-
     async fn apply_journal_entry(&self, entry: &JournalEntry) -> StoreResult<()> {
-        let scope_key =
-            rtk_codec::to_vec(&entry.scope()).map_err(|e| StoreError::Invalid(e.to_string()))?;
-        let mut guard = self.lock_connection()?;
-        let tx = guard
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        let applied: Option<i64> = tx
-            .query_row(
-                "SELECT applied_through FROM applied_journal WHERE scope=?1",
-                params![scope_key.clone()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_error)?;
-        let applied = applied.map_or(0, |v| i64_u64(v, "applied-through").unwrap_or(0));
-        if entry.position() <= applied {
-            tx.commit().map_err(sqlite_error)?;
-            return Ok(());
-        }
-        if entry.position() != applied.saturating_add(1) {
-            return Err(StoreError::Invalid("journal apply gap".to_owned()));
-        }
-        rtk_env::failpoint!("journal.apply").map_err(|_| StoreError::Unavailable)?;
-        tx.execute("INSERT INTO applied_journal(scope, applied_through) VALUES (?1, ?2) ON CONFLICT(scope) DO UPDATE SET applied_through=excluded.applied_through", params![scope_key, u64_i64(entry.position(), "position")?]).map_err(sqlite_error)?;
-        tx.commit().map_err(sqlite_error)
+        let entry = entry.clone();
+        self.database.write(entry.scope(),move |db| {
+            let current=applied(db,entry.scope())?;
+            if entry.position()<=current { return Ok(()); }
+            if Some(entry.position())!=current.checked_add(1) { return Err(StoreError::Invalid("journal apply gap".into())); }
+            rtk_env::failpoint!("journal.apply").map_err(|_|StoreError::Unavailable)?;
+            db.execute("INSERT INTO applied_journal VALUES (?1,?2) ON CONFLICT(scope) DO UPDATE SET applied_through=excluded.applied_through",params![encode_scope(entry.scope())?,u64_i64(entry.position(),"position")?]).map_err(sqlite_error)?; Ok(())
+        }).await
     }
 }
-
-fn configure(connection: &Connection, timeout: Duration) -> StoreResult<()> {
-    connection
-        .pragma_update(None, "journal_mode", "WAL")
+fn applied(db: &Connection, scope: Scope) -> StoreResult<u64> {
+    let v: Option<i64> = db
+        .query_row(
+            "SELECT applied_through FROM applied_journal WHERE scope=?1",
+            [encode_scope(scope)?],
+            |r| r.get(0),
+        )
+        .optional()
         .map_err(sqlite_error)?;
-    connection
-        .pragma_update(None, "synchronous", "FULL")
-        .map_err(sqlite_error)?;
-    connection.busy_timeout(timeout).map_err(sqlite_error)
+    v.map(|v| i64_u64(v, "applied-through"))
+        .transpose()
+        .map(|v| v.unwrap_or(0))
 }
 
 fn migrate(connection: &Connection) -> StoreResult<()> {
@@ -595,8 +342,4 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
          CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BLOB NOT NULL, dedup_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,dedup_key));
          CREATE TABLE IF NOT EXISTS applied_journal(scope BLOB PRIMARY KEY, applied_through INTEGER NOT NULL);",
     ).map_err(sqlite_error)
-}
-
-fn sqlite_error(error: rusqlite::Error) -> StoreError {
-    StoreError::Backend(error.to_string())
 }

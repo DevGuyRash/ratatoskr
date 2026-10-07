@@ -9,10 +9,9 @@ use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 use rtk_store::{
     AppendOutcome, JournalApplier, JournalStore, PrimaryStore, Qualification, QueuePointer,
-    SeqClaim, SeqLedgerSlice, SeqReceipt, SeqRegister, SequencedItem, SequencedTxn, SequencerLease,
-    StoreError, StoreResult,
+    SeqClaim, SequencedItem, SequencedTxn, SequencerLease, StateTable, StoreError, StoreResult,
 };
-use rtk_types::{DeviceId, Generation, Seq, SpaceId};
+use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{Config, NoTls, Row};
 
@@ -230,7 +229,7 @@ impl PostgresPrimaryStore {
                 "INSERT INTO sequencer(space_id,generation,holder_id,next_seq) VALUES ($1,$2,$3,1)
                  ON CONFLICT(space_id) DO UPDATE SET generation=excluded.generation, holder_id=excluded.holder_id
                  WHERE sequencer.generation < excluded.generation",
-                &[&space_bytes(space), &(generation.0 as i64), &holder.as_bytes().as_slice()],
+                &[&space_bytes(space), &u64_i64(generation.0, "storage integer")?, &holder.as_bytes().as_slice()],
             )
             .await
             .map_err(pg_error)?;
@@ -246,7 +245,7 @@ impl PostgresPrimaryStore {
         max: usize,
     ) -> StoreResult<Vec<SequencedItem>> {
         let client = self.pool.get().await.map_err(pg_error)?;
-        let rows = client.query("SELECT seq, generation, dedup_key, ciphertext FROM space_log WHERE space_id=$1 AND seq >= $2 ORDER BY seq LIMIT $3", &[&space.as_bytes().as_slice(), &(from.0 as i64), &(max as i64)]).await.map_err(pg_error)?;
+        let rows = client.query("SELECT seq, generation, dedup_key, ciphertext FROM space_log WHERE space_id=$1 AND seq >= $2 ORDER BY seq LIMIT $3", &[&space.as_bytes().as_slice(), &u64_i64(from.0, "storage integer")?, &i64::try_from(max).unwrap_or(i64::MAX)]).await.map_err(pg_error)?;
         rows.into_iter()
             .map(|row| row_to_item(space, row))
             .collect()
@@ -304,7 +303,7 @@ impl PrimaryStore for PostgresPrimaryStore {
             let _ = client.batch_execute("ROLLBACK").await;
             return Err(StoreError::Fenced);
         };
-        let (generation, holder, next_seq) = read_fence(&row)?;
+        let (generation, holder, _) = read_fence(&row)?;
         if generation != lease.generation || holder != *lease.holder.as_bytes() {
             let _ = client.batch_execute("ROLLBACK").await;
             return Err(StoreError::Fenced);
@@ -313,199 +312,209 @@ impl PrimaryStore for PostgresPrimaryStore {
             client: Some(client),
             space,
             lease,
-            next_seq: Seq(next_seq),
-            pending: Vec::new(),
+            items: Vec::new(),
         })
     }
 }
 
-/// A PostgreSQL transaction holding a pooled client and an open `READ COMMITTED` transaction.
+/// A live transaction; reads and writes occur after the fence lock and before COMMIT.
 pub struct PgSequencedTxn {
     client: Option<TransactionClient>,
     space: SpaceId,
     lease: SequencerLease,
-    next_seq: Seq,
-    pending: Vec<PendingOp>,
+    items: Vec<SequencedItem>,
 }
-
-impl std::fmt::Debug for PgSequencedTxn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PgSequencedTxn")
-            .field("space", &self.space)
-            .field("lease", &self.lease)
-            .field("next_seq", &self.next_seq)
-            .field("pending", &self.pending.len())
-            .finish()
+impl PgSequencedTxn {
+    fn client(&self) -> StoreResult<&TransactionClient> {
+        self.client.as_ref().ok_or(StoreError::Unavailable)
+    }
+    fn checked<T>(&mut self, result: StoreResult<T>) -> StoreResult<T> {
+        if result.is_err() {
+            self.client.take();
+        }
+        result
     }
 }
-
-enum PendingOp {
-    Ciphertext {
-        dedup_key: DedupKey,
-        ciphertext: Vec<u8>,
-    },
-    Queue(QueuePointer),
-    Cursor {
-        recipient: DeviceId,
-        cursor: Seq,
-    },
-    Receipt(SeqReceipt),
-    Claim(SeqClaim),
-    Ledger(SeqLedgerSlice),
-    Register(SeqRegister),
-    Dedup {
-        key: DedupKey,
-        value: Vec<u8>,
-    },
-}
-
 impl SequencedTxn for PgSequencedTxn {
     async fn append_ciphertext(
         &mut self,
-        dedup_key: DedupKey,
+        key: DedupKey,
         ciphertext: Vec<u8>,
     ) -> StoreResult<SequencedItem> {
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| StoreError::Invalid("transaction closed".to_owned()))?;
-        if let Some(row) = client.query_opt("SELECT seq, generation, ciphertext FROM space_log WHERE space_id=$1 AND dedup_key=$2", &[&space_bytes(self.space), &dedup_key.0.as_slice()]).await.map_err(pg_error)? {
-            return Ok(SequencedItem { space: self.space, seq: Seq(i64_u64(row.get::<_, i64>(0), "sequence")?), generation: Generation(i64_u64(row.get::<_, i64>(1), "generation")?), dedup_key, ciphertext: row.get(2) });
-        }
-        let item = SequencedItem {
-            space: self.space,
-            seq: self.next_seq,
-            generation: self.lease.generation,
-            dedup_key,
-            ciphertext: ciphertext.clone(),
-        };
-        self.next_seq = Seq(self
-            .next_seq
-            .0
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Invalid("sequence overflow".to_owned()))?);
-        self.pending.push(PendingOp::Ciphertext {
-            dedup_key,
-            ciphertext,
-        });
+        let result = async {
+            let client=self.client()?;
+            if let Some(row)=client.query_opt("SELECT seq,generation,dedup_key,ciphertext FROM space_log WHERE space_id=$1 AND dedup_key=$2", &[&space_bytes(self.space), &key.0.as_slice()]).await.map_err(pg_error)? { return row_to_item(self.space,row); }
+            let row=client.query_one("SELECT next_seq FROM sequencer WHERE space_id=$1", &[&space_bytes(self.space)]).await.map_err(pg_error)?;
+            let seq:i64=row.get(0);
+            let next=seq.checked_add(1).ok_or_else(||StoreError::Invalid("sequence overflow".into()))?;
+            client.execute("INSERT INTO space_log VALUES ($1,$2,$3,$4,$5)", &[&space_bytes(self.space),&seq,&u64_i64(self.lease.generation.0,"generation")?,&key.0.as_slice(),&ciphertext]).await.map_err(pg_error)?;
+            client.execute("UPDATE sequencer SET next_seq=$2 WHERE space_id=$1", &[&space_bytes(self.space),&next]).await.map_err(pg_error)?;
+            Ok(SequencedItem { space:self.space,seq:Seq(i64_u64(seq,"sequence")?),generation:self.lease.generation,dedup_key:key,ciphertext })
+        }.await;
+        let item = self.checked(result)?;
+        self.items.push(item.clone());
         Ok(item)
     }
-    async fn queue_pointer(&mut self, value: QueuePointer) -> StoreResult<()> {
-        self.pending.push(PendingOp::Queue(value));
-        Ok(())
+    async fn queue_pointer(&mut self, pointer: QueuePointer) -> StoreResult<()> {
+        let result = async {
+            let client = self.client()?;
+            let exists: bool = client
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM space_log WHERE space_id=$1 AND seq=$2)",
+                    &[
+                        &space_bytes(self.space),
+                        &u64_i64(pointer.seq.0, "sequence")?,
+                    ],
+                )
+                .await
+                .map_err(pg_error)?
+                .get(0);
+            if !exists {
+                return Err(StoreError::Invalid(
+                    "queue pointer has no ciphertext".into(),
+                ));
+            }
+            client
+                .execute(
+                    "INSERT INTO queue_pointers VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                    &[
+                        &space_bytes(self.space),
+                        &pointer.recipient.as_bytes().as_slice(),
+                        &u64_i64(pointer.seq.0, "sequence")?,
+                    ],
+                )
+                .await
+                .map_err(pg_error)?;
+            Ok(())
+        }
+        .await;
+        self.checked(result)
     }
     async fn set_cursor(&mut self, recipient: DeviceId, cursor: Seq) -> StoreResult<()> {
-        self.pending.push(PendingOp::Cursor { recipient, cursor });
-        Ok(())
+        let result=async { self.client()?.execute("INSERT INTO cursors VALUES ($1,$2,$3) ON CONFLICT(space_id,recipient) DO UPDATE SET cursor=GREATEST(cursors.cursor,excluded.cursor)", &[&space_bytes(self.space),&recipient.as_bytes().as_slice(),&u64_i64(cursor.0,"cursor")?]).await.map_err(pg_error)?; Ok(()) }.await;
+        self.checked(result)
     }
-    async fn put_receipt(&mut self, value: SeqReceipt) -> StoreResult<()> {
-        self.pending.push(PendingOp::Receipt(value));
-        Ok(())
+    async fn get_cursor(&mut self, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        let result = async {
+            let row = self
+                .client()?
+                .query_opt(
+                    "SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2",
+                    &[&space_bytes(self.space), &recipient.as_bytes().as_slice()],
+                )
+                .await
+                .map_err(pg_error)?;
+            row.map(|r| i64_u64(r.get(0), "cursor").map(Seq))
+                .transpose()
+        }
+        .await;
+        self.checked(result)
     }
-    async fn put_claim(&mut self, value: SeqClaim) -> StoreResult<()> {
-        self.pending.push(PendingOp::Claim(value));
-        Ok(())
+    async fn queue(&mut self, recipient: DeviceId) -> StoreResult<Vec<Seq>> {
+        let result=async { self.client()?.query("SELECT seq FROM queue_pointers WHERE space_id=$1 AND recipient=$2 ORDER BY seq", &[&space_bytes(self.space),&recipient.as_bytes().as_slice()]).await.map_err(pg_error)?.into_iter().map(|r|i64_u64(r.get(0),"sequence").map(Seq)).collect() }.await;
+        self.checked(result)
     }
-    async fn put_ledger_slice(&mut self, value: SeqLedgerSlice) -> StoreResult<()> {
-        self.pending.push(PendingOp::Ledger(value));
-        Ok(())
+    async fn get_claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
+        let result = async {
+            self.client()?
+                .query_opt(
+                    "SELECT generation,value FROM claims WHERE space_id=$1 AND key=$2",
+                    &[&space_bytes(self.space), &request.as_bytes().as_slice()],
+                )
+                .await
+                .map_err(pg_error)?
+                .map(|r| {
+                    Ok(SeqClaim {
+                        request,
+                        generation: Generation(i64_u64(r.get(0), "claim generation")?),
+                        value: r.get(1),
+                    })
+                })
+                .transpose()
+        }
+        .await;
+        self.checked(result)
     }
-    async fn put_register(&mut self, value: SeqRegister) -> StoreResult<()> {
-        self.pending.push(PendingOp::Register(value));
-        Ok(())
+    async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
+        let result=async { let n=self.client()?.execute("INSERT INTO claims VALUES ($1,$2,$3,$4) ON CONFLICT(space_id,key) DO UPDATE SET generation=excluded.generation,value=excluded.value WHERE claims.generation <= excluded.generation", &[&space_bytes(self.space),&claim.request.as_bytes().as_slice(),&u64_i64(claim.generation.0,"claim generation")?,&claim.value]).await.map_err(pg_error)?; if n==0 { Err(StoreError::Fenced) } else { Ok(()) } }.await;
+        self.checked(result)
     }
-    async fn put_dedup(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
-        self.pending.push(PendingOp::Dedup { key, value });
-        Ok(())
+    async fn get(&mut self, table: StateTable, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        let result = async {
+            Ok(self
+                .client()?
+                .query_opt(
+                    &format!(
+                        "SELECT value FROM {} WHERE space_id=$1 AND key=$2",
+                        table.name()
+                    ),
+                    &[&space_bytes(self.space), &key.0.as_slice()],
+                )
+                .await
+                .map_err(pg_error)?
+                .map(|r| r.get(0)))
+        }
+        .await;
+        self.checked(result)
+    }
+    async fn put(&mut self, table: StateTable, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
+        let result=async { self.client()?.execute(&format!("INSERT INTO {} VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()), &[&space_bytes(self.space),&key.0.as_slice(),&value]).await.map_err(pg_error)?; Ok(()) }.await;
+        self.checked(result)
+    }
+    async fn get_dedup(&mut self, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        let result = async {
+            Ok(self
+                .client()?
+                .query_opt(
+                    "SELECT value FROM sequenced_dedup WHERE space_id=$1 AND dedup_key=$2",
+                    &[&space_bytes(self.space), &key.0.as_slice()],
+                )
+                .await
+                .map_err(pg_error)?
+                .map(|r| r.get(0)))
+        }
+        .await;
+        self.checked(result)
+    }
+    async fn put_dedup(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<Vec<u8>> {
+        let result = async {
+            let client = self.client()?;
+            client
+                .execute(
+                    "INSERT INTO sequenced_dedup VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                    &[&space_bytes(self.space), &key.0.as_slice(), &value],
+                )
+                .await
+                .map_err(pg_error)?;
+            Ok(client
+                .query_one(
+                    "SELECT value FROM sequenced_dedup WHERE space_id=$1 AND dedup_key=$2",
+                    &[&space_bytes(self.space), &key.0.as_slice()],
+                )
+                .await
+                .map_err(pg_error)?
+                .get(0))
+        }
+        .await;
+        self.checked(result)
     }
     async fn commit(mut self) -> StoreResult<Vec<SequencedItem>> {
-        let client = self
-            .client
-            .take()
-            .ok_or_else(|| StoreError::Invalid("transaction closed".to_owned()))?;
-        rtk_env::failpoint!("sequenced.before_apply").map_err(|_| StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        rtk_env::failpoint!("sequenced.before_commit").map_err(|_| StoreError::Unavailable)?;
         let row = client
             .query_one(
-                "SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE",
+                "SELECT generation,holder_id,next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE",
                 &[&space_bytes(self.space)],
             )
             .await
             .map_err(pg_error)?;
-        let (generation, holder, mut current_next) = read_fence(&row)?;
+        let (generation, holder, _) = read_fence(&row)?;
         if generation != self.lease.generation || holder != *self.lease.holder.as_bytes() {
-            let _ = client.batch_execute("ROLLBACK").await;
             return Err(StoreError::Fenced);
         }
-        let mut items = Vec::new();
-        for op in self.pending {
-            match op {
-                PendingOp::Ciphertext {
-                    dedup_key,
-                    ciphertext,
-                } => {
-                    if let Some(existing) = client
-                        .query_opt(
-                            "SELECT seq, generation, ciphertext FROM space_log WHERE space_id=$1 AND dedup_key=$2",
-                            &[&space_bytes(self.space), &dedup_key.0.as_slice()],
-                        )
-                        .await
-                        .map_err(pg_error)?
-                    {
-                        items.push(SequencedItem {
-                            space: self.space,
-                            seq: Seq(i64_u64(existing.get::<_, i64>(0), "sequence")?),
-                            generation: Generation(i64_u64(existing.get::<_, i64>(1), "generation")?),
-                            dedup_key,
-                            ciphertext: existing.get(2),
-                        });
-                        continue;
-                    }
-                    let seq = Seq(current_next);
-                    current_next = current_next
-                        .checked_add(1)
-                        .ok_or_else(|| StoreError::Invalid("sequence overflow".to_owned()))?;
-                    client.execute("INSERT INTO space_log(space_id,seq,generation,dedup_key,ciphertext) VALUES ($1,$2,$3,$4,$5)", &[&space_bytes(self.space), &(seq.0 as i64), &(self.lease.generation.0 as i64), &dedup_key.0.as_slice(), &ciphertext]).await.map_err(pg_error)?;
-                    items.push(SequencedItem {
-                        space: self.space,
-                        seq,
-                        generation: self.lease.generation,
-                        dedup_key,
-                        ciphertext,
-                    });
-                }
-                PendingOp::Queue(value) => {
-                    client.execute("INSERT INTO queue_pointers(space_id,recipient,seq) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", &[&space_bytes(self.space), &value.recipient.as_bytes().as_slice(), &(value.seq.0 as i64)]).await.map_err(pg_error)?;
-                }
-                PendingOp::Cursor { recipient, cursor } => {
-                    client.execute("INSERT INTO cursors(space_id,recipient,cursor) VALUES ($1,$2,$3) ON CONFLICT(space_id,recipient) DO UPDATE SET cursor=excluded.cursor", &[&space_bytes(self.space), &recipient.as_bytes().as_slice(), &(cursor.0 as i64)]).await.map_err(pg_error)?;
-                }
-                PendingOp::Receipt(value) => {
-                    client.execute("INSERT INTO receipts(space_id,key,value) VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value", &[&space_bytes(self.space), &value.key, &value.value]).await.map_err(pg_error)?;
-                }
-                PendingOp::Claim(value) => {
-                    client.execute("INSERT INTO claims(space_id,key,generation,value) VALUES ($1,$2,$3,$4) ON CONFLICT(space_id,key) DO UPDATE SET generation=excluded.generation,value=excluded.value", &[&space_bytes(self.space), &value.key, &(value.generation.0 as i64), &value.value]).await.map_err(pg_error)?;
-                }
-                PendingOp::Ledger(value) => {
-                    client.execute("INSERT INTO ledger_slices(space_id,key,value) VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value", &[&space_bytes(self.space), &value.key, &value.value]).await.map_err(pg_error)?;
-                }
-                PendingOp::Register(value) => {
-                    client.execute("INSERT INTO registers(space_id,key,value) VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value", &[&space_bytes(self.space), &value.key, &value.value]).await.map_err(pg_error)?;
-                }
-                PendingOp::Dedup { key, value } => {
-                    client.execute("INSERT INTO sequenced_dedup(space_id,dedup_key,value) VALUES ($1,$2,$3) ON CONFLICT(space_id,dedup_key) DO UPDATE SET value=excluded.value", &[&space_bytes(self.space), &key.0.as_slice(), &value]).await.map_err(pg_error)?;
-                }
-            }
-        }
-        client
-            .execute(
-                "UPDATE sequencer SET next_seq=$2 WHERE space_id=$1",
-                &[&space_bytes(self.space), &(current_next as i64)],
-            )
-            .await
-            .map_err(pg_error)?;
-        rtk_env::failpoint!("sequenced.after_apply").map_err(|_| StoreError::Unavailable)?;
         client.commit().await?;
-        Ok(items)
+        rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::Unavailable)?;
+        Ok(self.items)
     }
 }
 
@@ -576,7 +585,7 @@ impl PostgresJournalStore {
         scope: Scope,
     ) -> StoreResult<(JournalHead, Option<Vec<u8>>, Option<BrokerId>)> {
         let client = self.client().await?;
-        let key = scope_bytes(scope);
+        let key = scope_bytes(scope)?;
         let row = client
             .query_opt(
                 "SELECT position,generation,hash,holder_id FROM journal_heads WHERE scope=$1",
@@ -616,7 +625,7 @@ impl JournalStore for PostgresJournalStore {
     ) -> StoreResult<Vec<JournalEntry>> {
         let client = self.client().await?;
         let limit = i64::try_from(max).unwrap_or(i64::MAX);
-        let rows = client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 ORDER BY position LIMIT $3", &[&scope_bytes(scope), &(position as i64), &limit]).await.map_err(pg_error)?;
+        let rows = client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(pg_error)?;
         rows.into_iter()
             .map(|row| row_to_entry(scope, row))
             .collect()
@@ -628,7 +637,7 @@ impl JournalStore for PostgresJournalStore {
         holder: BrokerId,
     ) -> StoreResult<()> {
         let client = TransactionClient::begin(self.client().await?).await?;
-        let key = scope_bytes(scope);
+        let key = scope_bytes(scope)?;
         let row = client
             .query_opt(
                 "SELECT position,generation,hash,holder_id FROM journal_heads WHERE scope=$1 FOR UPDATE",
@@ -637,7 +646,7 @@ impl JournalStore for PostgresJournalStore {
             .await
             .map_err(pg_error)?;
         let Some(row) = row else {
-            client.execute("INSERT INTO journal_heads(scope,position,generation,hash,holder_id) VALUES ($1,0,$2,$3,$4) ON CONFLICT DO NOTHING", &[&key,&(generation.0 as i64),&EntryHash::GENESIS.0.as_slice(),&holder.as_bytes().as_slice()]).await.map_err(pg_error)?;
+            client.execute("INSERT INTO journal_heads(scope,position,generation,hash,holder_id) VALUES ($1,0,$2,$3,$4) ON CONFLICT DO NOTHING", &[&key,&u64_i64(generation.0, "storage integer")?,&EntryHash::GENESIS.0.as_slice(),&holder.as_bytes().as_slice()]).await.map_err(pg_error)?;
             client.commit().await?;
             return Ok(());
         };
@@ -657,7 +666,7 @@ impl JournalStore for PostgresJournalStore {
             client.commit().await?;
             return Ok(());
         }
-        client.execute("UPDATE journal_heads SET generation=$2,holder_id=$3 WHERE scope=$1 AND generation < $2", &[&key,&(generation.0 as i64),&holder.as_bytes().as_slice()]).await.map_err(pg_error)?;
+        client.execute("UPDATE journal_heads SET generation=$2,holder_id=$3 WHERE scope=$1 AND generation < $2", &[&key,&u64_i64(generation.0, "storage integer")?,&holder.as_bytes().as_slice()]).await.map_err(pg_error)?;
         client.commit().await
     }
     async fn append_cas(
@@ -670,7 +679,7 @@ impl JournalStore for PostgresJournalStore {
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
         let client = TransactionClient::begin(self.client().await?).await?;
-        let key = scope_bytes(scope);
+        let key = scope_bytes(scope)?;
         if let Some(row) = client.query_opt("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND dedup_key=$2", &[&key,&dedup_key.0.as_slice()]).await.map_err(pg_error)? { let entry=row_to_entry(scope,row)?; client.commit().await?; return Ok(AppendOutcome::Deduplicated(entry)); }
         let row = client
             .query_opt(
@@ -702,8 +711,8 @@ impl JournalStore for PostgresJournalStore {
         let entry = JournalEntry::new(scope, position, generation, prev_hash, dedup_key, body)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         rtk_env::failpoint!("journal.append").map_err(|_| StoreError::Unavailable)?;
-        client.execute("INSERT INTO journal_entries(scope,position,generation,prev_hash,dedup_key,body,hash) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&key,&(position as i64),&(generation.0 as i64),&entry.prev_hash().0.as_slice(),&entry.dedup_key().0.as_slice(),&entry.body(),&entry.hash().0.as_slice()]).await.map_err(pg_error)?;
-        client.execute("INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4) ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash", &[&key,&(position as i64),&(generation.0 as i64),&entry.hash().0.as_slice()]).await.map_err(pg_error)?;
+        client.execute("INSERT INTO journal_entries(scope,position,generation,prev_hash,dedup_key,body,hash) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.prev_hash().0.as_slice(),&entry.dedup_key().0.as_slice(),&entry.body(),&entry.hash().0.as_slice()]).await.map_err(pg_error)?;
+        client.execute("INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4) ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.hash().0.as_slice()]).await.map_err(pg_error)?;
         client.commit().await?;
         Ok(AppendOutcome::Committed(entry.head()))
     }
@@ -724,7 +733,7 @@ impl JournalApplier for PostgresPrimaryStore {
         let row = client
             .query_opt(
                 "SELECT applied_through FROM applied_journal WHERE scope=$1",
-                &[&scope_bytes(scope)],
+                &[&scope_bytes(scope)?],
             )
             .await
             .map_err(pg_error)?;
@@ -734,7 +743,7 @@ impl JournalApplier for PostgresPrimaryStore {
     }
     async fn apply_journal_entry(&self, entry: &JournalEntry) -> StoreResult<()> {
         let client = TransactionClient::begin(self.client().await?).await?;
-        let key = scope_bytes(entry.scope());
+        let key = scope_bytes(entry.scope())?;
         let current = client
             .query_opt(
                 "SELECT applied_through FROM applied_journal WHERE scope=$1 FOR UPDATE",
@@ -754,7 +763,7 @@ impl JournalApplier for PostgresPrimaryStore {
             return Err(StoreError::Invalid("journal apply gap".to_owned()));
         }
         rtk_env::failpoint!("journal.apply").map_err(|_| StoreError::Unavailable)?;
-        client.execute("INSERT INTO applied_journal(scope,applied_through) VALUES ($1,$2) ON CONFLICT(scope) DO UPDATE SET applied_through=excluded.applied_through", &[&key,&(entry.position() as i64)]).await.map_err(pg_error)?;
+        client.execute("INSERT INTO applied_journal(scope,applied_through) VALUES ($1,$2) ON CONFLICT(scope) DO UPDATE SET applied_through=excluded.applied_through", &[&key,&u64_i64(entry.position(), "storage integer")?]).await.map_err(pg_error)?;
         client.commit().await
     }
 }
@@ -762,8 +771,8 @@ impl JournalApplier for PostgresPrimaryStore {
 fn space_bytes(space: SpaceId) -> Vec<u8> {
     space.as_bytes().to_vec()
 }
-fn scope_bytes(scope: Scope) -> Vec<u8> {
-    rtk_codec::to_vec(&scope).unwrap_or_default()
+fn scope_bytes(scope: Scope) -> StoreResult<Vec<u8>> {
+    rtk_codec::to_vec(&scope).map_err(|e| StoreError::Invalid(e.to_string()))
 }
 fn read_fence(row: &Row) -> StoreResult<(Generation, [u8; 32], u64)> {
     let generation = Generation(i64_u64(row.get::<_, i64>(0), "generation")?);
@@ -820,4 +829,9 @@ fn pg_error(error: impl std::fmt::Display) -> StoreError {
 
 fn i64_u64(value: i64, field: &'static str) -> StoreResult<u64> {
     u64::try_from(value).map_err(|_| StoreError::Invalid(format!("negative {field}")))
+}
+
+fn u64_i64(value: u64, field: &str) -> StoreResult<i64> {
+    i64::try_from(value)
+        .map_err(|_| StoreError::Invalid(format!("{field} exceeds PostgreSQL range")))
 }

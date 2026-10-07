@@ -1,10 +1,10 @@
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalHead, Scope};
 use rtk_store::{
     AppendOutcome, EvidenceGap, IndependentKind, JournalApplier, JournalHealth, JournalStore,
-    PrimaryStore, Qualification, RestoreDecision, SequencedTxn, SequencerLease, SqliteJournalStore,
-    SqlitePrimaryStore, StoreError, WeightedFairQueue, decide_restore,
+    Qualification, RestoreDecision, SequencerLease, SqliteJournalStore, SqlitePrimaryStore,
+    StoreError, decide_restore,
 };
-use rtk_types::{Generation, RequestId, Seq, SpaceId};
+use rtk_types::{Generation, RequestId, SpaceId};
 
 fn space(n: u8) -> SpaceId {
     SpaceId::from_bytes([n; 16])
@@ -82,59 +82,11 @@ async fn sqlite_journal_cas_dedup_and_fence() {
 }
 
 #[tokio::test]
-async fn sqlite_primary_fences_stale_holder_and_deduplicates_space_log() {
-    let primary = SqlitePrimaryStore::in_memory().unwrap();
-    let s = space(2);
-    let old = SequencerLease::new(Generation(1), broker(1));
-    let new = SequencerLease::new(Generation(2), broker(2));
-    primary
-        .advance_generation(s, old.generation, old.holder)
-        .unwrap();
-    let mut txn = primary.sequenced(s, old).await.unwrap();
-    let item = txn
-        .append_ciphertext(dedup(4), b"cipher".to_vec())
-        .await
-        .unwrap();
-    assert_eq!(item.seq, Seq(1));
-    primary
-        .advance_generation(s, new.generation, new.holder)
-        .unwrap();
-    assert!(matches!(txn.commit().await, Err(StoreError::Fenced)));
-    let mut txn = primary.sequenced(s, new).await.unwrap();
-    let item = txn
-        .append_ciphertext(dedup(4), b"cipher".to_vec())
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
-    assert_eq!(item.seq, Seq(1));
-    assert_eq!(primary.read_space_from(s, Seq(1), 8).unwrap().len(), 1);
+async fn sqlite_primary_conformance() {
+    common::primary(rtk_store::SqlitePrimaryStore::in_memory().unwrap()).await;
 }
 
-#[tokio::test]
-async fn duplicated_sequencers_same_generation_serialize_at_commit() {
-    let primary = SqlitePrimaryStore::in_memory().unwrap();
-    let s = space(8);
-    let lease = SequencerLease::new(Generation(1), broker(8));
-    primary
-        .advance_generation(s, lease.generation, lease.holder)
-        .unwrap();
-    let mut first = primary.sequenced(s, lease).await.unwrap();
-    let mut second = primary.sequenced(s, lease).await.unwrap();
-    first
-        .append_ciphertext(dedup(8), b"a".to_vec())
-        .await
-        .unwrap();
-    second
-        .append_ciphertext(dedup(9), b"b".to_vec())
-        .await
-        .unwrap();
-    first.commit().await.unwrap();
-    second.commit().await.unwrap();
-    let items = primary.read_space_from(s, Seq(1), 8).unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0].seq, Seq(1));
-    assert_eq!(items[1].seq, Seq(2));
-}
+mod common;
 
 #[tokio::test]
 async fn journal_first_append_before_apply_is_repaired_on_restart() {
@@ -196,17 +148,4 @@ fn restore_is_fail_closed_for_local_only_or_incomplete_evidence() {
         gaps,
     );
     assert!(matches!(local, RestoreDecision::FailClosed { .. }));
-}
-
-#[test]
-fn weighted_fair_queue_keeps_quiet_space_visible() {
-    let mut queue = WeightedFairQueue::new();
-    queue.set_weight(1_u8, 1);
-    queue.set_weight(2_u8, 1);
-    for _ in 0..8 {
-        queue.push(&1);
-    }
-    queue.push(&2);
-    assert_eq!(queue.pop_next(), Some(1));
-    assert_eq!(queue.pop_next(), Some(2));
 }
