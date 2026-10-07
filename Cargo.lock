@@ -3975,7 +3975,7 @@ dependencies = [
  "sframe",
  "str0m",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "zeroize",
 ]
@@ -4489,7 +4489,7 @@ dependencies = [
  "rand 0.9.5",
  "rustc-hash",
  "slab",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4648,7 +4648,7 @@ dependencies = [
  "hkdf 0.13.0",
  "log",
  "sha2 0.11.0",
- "thiserror",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
