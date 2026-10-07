@@ -427,7 +427,7 @@ impl AddCheckpointRequest {
         self.check_size()?;
         CheckpointNote::from_note(self.checkpoint.clone())?;
         let mut bytes = format!("old {}\n", self.old_size).into_bytes();
-        for hash in self.consistency_proof.chunks_exact(32) {
+        for hash in self.consistency_proof.as_chunks::<32>().0 {
             bytes.extend(data_encoding::BASE64.encode(hash).as_bytes());
             bytes.push(b'\n');
         }

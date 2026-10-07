@@ -140,21 +140,20 @@ pub fn select_relay(
     let Some(config) = gateway.current(now) else {
         return Ok(direct());
     };
-    if let Some(endpoint) = requested {
-        if !candidates
+    if let Some(endpoint) = requested
+        && !candidates
             .iter()
             .any(|candidate| candidate.endpoint == endpoint)
-        {
-            return if matches!(choice, RelayChoice::UserSet(_)) && !endpoint.trim().is_empty() {
-                Ok(RelaySelection {
-                    relay: Some(endpoint.to_owned()),
-                    label: RelayLabel::UserSet,
-                    disclosure: Some(FetchDisclosure::HostSeesIp),
-                })
-            } else {
-                Err(KtError::RelayNotAllowed)
-            };
-        }
+    {
+        return if matches!(choice, RelayChoice::UserSet(_)) && !endpoint.trim().is_empty() {
+            Ok(RelaySelection {
+                relay: Some(endpoint.to_owned()),
+                label: RelayLabel::UserSet,
+                disclosure: Some(FetchDisclosure::HostSeesIp),
+            })
+        } else {
+            Err(KtError::RelayNotAllowed)
+        };
     }
     for candidate in candidates {
         if requested.is_some_and(|endpoint| candidate.endpoint != endpoint) {

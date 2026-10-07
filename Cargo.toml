@@ -75,7 +75,6 @@ hpke-rs = { version = "0.7", default-features = false }
 hpke-rs-crypto = { version = "0.7", default-features = false }
 hpke-rs-rust-crypto = { version = "0.7", default-features = false }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["rand_core", "zeroize"] }
-signature = { version = "2", default-features = false }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["stream"] }
 hkdf = { version = "0.13", default-features = false }
@@ -126,7 +125,6 @@ data-encoding = { version = "2", default-features = false, features = ["alloc"] 
 signed_note = { version = "=0.2.0", default-features = false }
 ct-merkle = { version = "0.3", default-features = false }
 vrf-rfc9381 = { version = "=0.0.7", default-features = false, features = ["edwards25519"] }
-unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
 qrcode = { version = "0.14", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", default-features = false }

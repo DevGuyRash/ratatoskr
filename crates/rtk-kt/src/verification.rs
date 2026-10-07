@@ -61,8 +61,8 @@ enum ConflictingArtifacts {
     Members {
         left: ComparisonArtifacts,
         right: ComparisonArtifacts,
-        left_device: DeviceCertificate,
-        right_device: DeviceCertificate,
+        left_device: Box<DeviceCertificate>,
+        right_device: Box<DeviceCertificate>,
     },
     Log {
         left: CheckpointNote,
@@ -209,8 +209,8 @@ pub fn compare_views(
                 artifacts: ConflictingArtifacts::Members {
                     left: left.clone(),
                     right: right.clone(),
-                    left_device: left_device.clone(),
-                    right_device: right_device.clone(),
+                    left_device: Box::new(left_device.clone()),
+                    right_device: Box::new(right_device.clone()),
                 },
             }),
         });

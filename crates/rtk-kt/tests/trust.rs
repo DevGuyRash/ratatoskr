@@ -1492,3 +1492,39 @@ fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
         CheckpointNote::sign(unsigned.checkpoint.head().clone(), &log_key()).unwrap();
     assert!(check(&unsigned, &head).is_err());
 }
+
+#[test]
+fn rfc9381_b3_vectors_and_canonical_malleability_guard_hold() {
+    let vectors = [
+        (
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "",
+            "8657106690b5526245a92b003bb079ccd1a92130477671f6fc01ad16f26f723f26f8a57ccaed74ee1b190bed1f479d9727d2d0f9b005a6e456a35d4fb0daab1268a1b0db10836d9826a528ca76567805",
+            "90cf1df3b703cce59e2a35b925d411164068269d7b2d29f3301c03dd757876ff66b71dda49d2de59d03450451af026798e8f81cd2e333de5cdf4f3e140fdd8ae",
+        ),
+        (
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+            "72",
+            "f3141cd382dc42909d19ec5110469e4feae18300e94f304590abdced48aed5933bf0864a62558b3ed7f2fea45c92a465301b3bbf5e3e54ddf2d935be3b67926da3ef39226bbc355bdc9850112c8f4b02",
+            "eb4440665d3891d668e7e0fcaf587f1b4bd7fbfe99d0eb2211ccec90496310eb5e33821bc613efb94db5e5b54c70a848a0bef4553a41befc57663b56373a5031",
+        ),
+    ];
+    for (secret, alpha, pi, beta) in vectors {
+        let secret = data_encoding::HEXLOWER.decode(secret.as_bytes()).unwrap();
+        let mut seed = [0; 32];
+        seed.copy_from_slice(&secret);
+        let key = VrfKey::from_secret(&seed);
+        let alpha = data_encoding::HEXLOWER.decode(alpha.as_bytes()).unwrap();
+        let proof = VrfProof {
+            pi: data_encoding::HEXLOWER.decode(pi.as_bytes()).unwrap(),
+            output: data_encoding::HEXLOWER.decode(beta.as_bytes()).unwrap(),
+        };
+        assert_eq!(
+            key.public_key().verify(&alpha, &proof).unwrap(),
+            proof.output
+        );
+        let mut malleated = proof.clone();
+        malleated.pi[32] ^= 1;
+        assert!(key.public_key().verify(&alpha, &malleated).is_err());
+    }
+}

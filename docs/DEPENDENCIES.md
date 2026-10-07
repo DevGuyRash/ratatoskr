@@ -516,6 +516,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Attack surface:** parses attacker-supplied signed notes and verifies Ed25519 signatures; no native code; upstream is small and frozen, so the format is pinned and covered by integration tests.
 - **Features:** `default-features = false`.
 - **License:** BSD-3-Clause.
+- **Duplicate versions:** thiserror 1 and base64 0.21 are forced by this frozen C2SP implementation; `deny.toml` records those exact paths.
 
 ### `ct-merkle`
 

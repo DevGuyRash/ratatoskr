@@ -640,7 +640,7 @@ fn witness_independence_collapses_transitive_sharing_in_every_order() {
         &log_key,
     )
     .unwrap();
-    let mut records = vec![
+    let mut records = [
         witness("x", 91, "x", "a"),
         witness("y", 92, "y", "a"),
         witness("z", 93, "z", "c"),

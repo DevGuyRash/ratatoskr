@@ -51,6 +51,14 @@ wildcards = "deny"
 # dependency without a version is not a wildcard.
 allow-wildcard-paths = true
 skip = [
+    { crate = "base64@0.21.7", reason = "signed_note 0.2.0 is frozen on base64 0.21; the workspace uses 0.23/0.22 elsewhere" },
+    { crate = "curve25519-dalek@5.0.0", reason = "vrf-rfc9381 0.0.7 is pinned to curve25519-dalek 5; rtk-crypto and adopted OpenPGP/MLS crates use 4" },
+    { crate = "fallible-iterator@0.3.0", reason = "rusqlite 0.40 uses fallible-iterator 0.3 while tokio-postgres's postgres-protocol uses 0.2" },
+    { crate = "ff@0.14.0", reason = "vrf-rfc9381's curve25519-dalek 5 uses group/ff 0.14 while OpenPGP's elliptic-curve 0.13 uses 0.13" },
+    { crate = "group@0.14.0", reason = "vrf-rfc9381's curve25519-dalek 5 uses group 0.14 while OpenPGP's elliptic-curve 0.13 uses 0.13" },
+    { crate = "signature@3.0.0", reason = "vrf-rfc9381 0.0.7 is pinned to signature 3 while signed_note and adopted RustCrypto crates use signature 2" },
+    { crate = "thiserror@1.0.69", reason = "signed_note 0.2.0 is frozen on thiserror 1 while the workspace is on thiserror 2" },
+    { crate = "thiserror-impl@1.0.69", reason = "proc-macro companion of signed_note's frozen thiserror 1 dependency" },
     { crate = "base64@0.22.1", reason = "tokio-postgres's postgres-protocol 0.6 uses base64 0.22; rcgen's PEM output (pem 4) uses 0.23" },
     { crate = "winnow@0.7.15", reason = "toml 0.9 parses with winnow 0.7 and its own toml_parser 1.1 uses winnow 1.0; toml 1.1 uses only winnow 1.0" },
     # rtk-crypto joins two RustCrypto generations that the adopted crates fix. The older one: opaque-ke 3,

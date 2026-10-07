@@ -32,13 +32,12 @@ pub enum LookupIdentifier {
 impl LookupIdentifier {
     /// Canonical bytes fed to the VRF, including a type byte to prevent cross-kind collisions.
     pub fn alpha(&self) -> Result<Vec<u8>, KtError> {
-        if let Self::Handle(handle) = self {
-            if handle.len() > 512
+        if let Self::Handle(handle) = self
+            && (handle.len() > 512
                 || handle.chars().any(|c| c.is_whitespace() || c.is_control())
-                || !matches!(handle.split_once('@'), Some((name, org)) if !name.is_empty() && !org.is_empty() && !org.contains('@'))
-            {
-                return Err(KtError::Malformed("normalized handle"));
-            }
+                || !matches!(handle.split_once('@'), Some((name, org)) if !name.is_empty() && !org.is_empty() && !org.contains('@')))
+        {
+            return Err(KtError::Malformed("normalized handle"));
         }
         Ok(match self {
             Self::Principal(id) => [&[0x01u8][..], id.as_bytes()].concat(),
