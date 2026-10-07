@@ -191,8 +191,13 @@ impl WitnessList {
             self.previous_digest,
         ))?))
     }
-    fn validate_members(&self, now: Timestamp, minimum: usize) -> Result<(), KtError> {
-        if self.k < 2 || self.witnesses.iter().any(|w| !w.eligible_for_listing(now)) {
+    fn validate_members(
+        &self,
+        now: Timestamp,
+        minimum: usize,
+        pool: &crate::WitnessPool,
+    ) -> Result<(), KtError> {
+        if self.k < 2 || self.witnesses.iter().any(|w| !pool.contains(w, now)) {
             return Err(KtError::WitnessListInvalid);
         }
         let statements = self
@@ -215,13 +220,14 @@ impl WitnessList {
     pub fn validate_genesis(
         &self,
         now: Timestamp,
-        release_set: &crate::release::ReleaseSignerSet,
+        pool: &crate::WitnessPool,
     ) -> Result<(), KtError> {
         if self.version != 0 || self.previous_digest.is_some() {
             return Err(KtError::WitnessListInvalid);
         }
-        self.validate_members(now, 3)?;
-        release_set.verify(WITNESS_LIST, &self.digest()?, &self.signatures)
+        self.validate_members(now, 3, pool)?;
+        pool.release_signers
+            .verify(WITNESS_LIST, &self.digest()?, &self.signatures)
     }
     /// Retaining a previous list permits verification of the heads it signed after removal.
     pub fn verify_head(
@@ -273,13 +279,14 @@ pub fn accept_witness_list_rotation(
     origin: &str,
     now: Timestamp,
     max_staleness: DurationMs,
+    pool: &crate::WitnessPool,
 ) -> Result<(), KtError> {
     if current.version.checked_add(1) != Some(next.version)
         || next.previous_digest != Some(current.digest()?)
     {
         return Err(KtError::WitnessListInvalid);
     }
-    next.validate_members(now, usize::from(next.k))?;
+    next.validate_members(now, usize::from(next.k), pool)?;
     // The cosigners belong to n, even if every operator migrates out of n+1.
     current.verify_head(note, log_key, origin, now, max_staleness)?;
     crate::verify_inclusion(note.head(), log_index, &next.digest()?, inclusion_proof)

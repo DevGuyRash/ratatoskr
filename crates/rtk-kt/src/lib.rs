@@ -32,7 +32,7 @@ mod witness;
 pub use crypto::{
     NoteRole, TransparencyPublicKey, TransparencySigningKey, VrfKey, VrfProof, VrfPublicKey,
 };
-pub use error::KtError;
+pub use error::{KtError, WitnessRefusalClause};
 pub use handles::{
     ExternalKeyRoleBinding, HandleBinding, HandleStatus, RoleBindingState, classify_role_binding,
     verify_role_binding,
@@ -55,7 +55,7 @@ pub use policy::{
     FreshHead, KT_EVIDENCE_STATUS, KtFreshness, StaleReason, WitnessList,
     accept_witness_list_rotation, evaluate_freshness, sign_witness_list,
 };
-pub use pool::{CuratedPoolMember, PoolRegistration, WitnessPool};
+pub use pool::{CuratedPoolMember, WitnessPool, sign_pool_curation};
 pub use relay::{
     FetchDisclosure, RelayChoice, RelayLabel, RelayRecord, RelayRegistration, RelaySelection,
     RelaySource, select_relay, sign_relay_list,
@@ -71,6 +71,7 @@ pub use verification::{
     ForkResponse, VerificationState, compare_views, gate_send, refresh_state, respond_to_fork,
 };
 pub use witness::{
-    AddCheckpointRequest, AddCheckpointResponse, Cosignature, IndependenceStatement, Witness,
-    WitnessHttpStatus, WitnessPolicy, WitnessRecord, count_independent, validate_staleness_bound,
+    AddCheckpointRequest, AddCheckpointResponse, Cosignature, IndependenceStatement,
+    UniformWitnessPolicy, Witness, WitnessHttpStatus, WitnessPolicy, WitnessRecord,
+    count_independent, validate_staleness_bound,
 };

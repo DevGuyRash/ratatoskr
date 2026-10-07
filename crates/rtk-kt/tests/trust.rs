@@ -14,6 +14,7 @@ fn witness_key(seed: u8) -> TransparencySigningKey {
     TransparencySigningKey::from_seed(format!("w{seed}"), NoteRole::Witness, &[seed; 32]).unwrap()
 }
 fn record(seed: u8) -> WitnessRecord {
+    let declaration_key = signer(seed, KeyClass::Witness);
     WitnessRecord {
         name: format!("w{seed}"),
         public_key: witness_key(seed).public_key(),
@@ -27,9 +28,11 @@ fn record(seed: u8) -> WitnessRecord {
             state_backend: format!("state{seed}"),
             infrastructure: vec![format!("infra{seed}")],
         },
-        co_signing_since: Some(Timestamp::UNIX_EPOCH),
-        durable_state: true,
+        declaration_key: declaration_key.verifying_key(),
+        declaration_signature: None,
     }
+    .sign_declaration(&declaration_key)
+    .unwrap()
 }
 fn now() -> Timestamp {
     Timestamp::from_millis(DurationMs::from_days(31).as_millis())
@@ -270,16 +273,16 @@ fn witness_list_migration_requires_logged_old_cosignatures_and_keeps_old_heads_v
         sign_witness_list(&signer(80, KeyClass::ReleaseSigner), &genesis).unwrap(),
         sign_witness_list(&signer(81, KeyClass::ReleaseSigner), &genesis).unwrap(),
     ];
-    genesis.validate_genesis(now(), &release_set()).unwrap();
+    genesis.validate_genesis(now(), &pool()).unwrap();
     let mut bad = genesis.clone();
     bad.signatures.clear();
-    assert!(bad.validate_genesis(now(), &release_set()).is_err());
+    assert!(bad.validate_genesis(now(), &pool()).is_err());
     bad = genesis.clone();
     bad.k = 4;
-    assert!(bad.validate_genesis(now(), &release_set()).is_err());
+    assert!(bad.validate_genesis(now(), &pool()).is_err());
     bad = genesis.clone();
     bad.witnesses[1].independence = bad.witnesses[0].independence.clone();
-    assert!(bad.validate_genesis(now(), &release_set()).is_err());
+    assert!(bad.validate_genesis(now(), &pool()).is_err());
     let next = WitnessList::new(
         1,
         2,
@@ -302,6 +305,7 @@ fn witness_list_migration_requires_logged_old_cosignatures_and_keeps_old_heads_v
         "release.test/log",
         now(),
         DurationMs::from_hours(1),
+        &pool(),
     )
     .unwrap();
     let (missing, _) = logged(
@@ -320,7 +324,8 @@ fn witness_list_migration_requires_logged_old_cosignatures_and_keeps_old_heads_v
             &log_key().public_key(),
             "release.test/log",
             now(),
-            DurationMs::from_hours(1)
+            DurationMs::from_hours(1),
+            &pool()
         )
         .is_err()
     );
@@ -335,7 +340,8 @@ fn witness_list_migration_requires_logged_old_cosignatures_and_keeps_old_heads_v
             &log_key().public_key(),
             "release.test/log",
             now(),
-            DurationMs::from_hours(1)
+            DurationMs::from_hours(1),
+            &pool()
         )
         .is_err()
     );
@@ -580,6 +586,7 @@ fn admission_sealing_and_self_monitor_use_the_exact_current_certificates() {
             log_key().public_key(),
             log.origin(),
             MemoryStore::new(),
+            UniformWitnessPolicy::default(),
         )
         .unwrap();
         let result = witness.add_checkpoint(
@@ -646,6 +653,7 @@ fn operator_statement(configs: Vec<GatewayKeyConfig>) -> SignedOperatorStatement
         OperatorStatement {
             operator: "operator".into(),
             jurisdiction: "US".into(),
+            independence: record(20).independence,
             client_ip_retention: "none".into(),
             session_log_retention: "7d".into(),
             audit_log_retention: "90d".into(),
@@ -1036,5 +1044,154 @@ fn relays_require_signed_lists_registration_and_a_usable_gateway() {
             .unwrap()
             .relay,
         None
+    );
+}
+
+fn curated(seed: u8) -> CuratedPoolMember {
+    let witness = record(seed);
+    let mut operator = operator_statement(vec![]).statement;
+    operator.operator.clone_from(&witness.declared_operator);
+    operator.independence.clone_from(&witness.independence);
+    operator.roles = [OperatorRole::KtWitness].into_iter().collect();
+    let key = signer(seed + 120, KeyClass::Broker);
+    let (first, _) = logged(vec![77], "release.test/log", Timestamp::UNIX_EPOCH, &[seed]);
+    let (last, _) = logged(
+        vec![77],
+        "release.test/log",
+        Timestamp::from_millis(DurationMs::from_days(30).as_millis()),
+        &[seed],
+    );
+    let mut member = CuratedPoolMember {
+        witness,
+        operator_statement: sign_operator_statement(operator, &key).unwrap(),
+        operator_key: key.verifying_key(),
+        identity_review_record: format!("identity-review-{seed}"),
+        durable_state_review_record: format!("sqlite-rollback-review-{seed}"),
+        release_history: [first, last],
+        consistency_proof: vec![],
+        signatures: vec![],
+    };
+    member.signatures = vec![
+        sign_pool_curation(&signer(80, KeyClass::ReleaseSigner), &member).unwrap(),
+        sign_pool_curation(&signer(81, KeyClass::ReleaseSigner), &member).unwrap(),
+    ];
+    member
+}
+fn pool() -> WitnessPool {
+    WitnessPool::new(
+        (1..=6).map(curated).collect(),
+        release_set(),
+        "release.test/log",
+        log_key().public_key(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn pool_counts_only_signed_qualified_history_and_removes_actual_equivocation() {
+    let mut pool = pool();
+    assert_eq!(pool.eligible(now()).len(), 6);
+    assert_eq!(
+        pool.eligible(Timestamp::from_millis(
+            DurationMs::from_days(29).as_millis()
+        ))
+        .len(),
+        0
+    );
+    let (note, _) = logged(vec![1], "release.test/log", now(), &[1, 2]);
+    let policy = pool.policy(2, now()).unwrap();
+    assert_eq!(
+        policy.count_independent(&note, now(), DurationMs::from_hours(1)),
+        2
+    );
+    assert!(pool.remove_equivocator("w1", &note, &note).is_err());
+    let (conflict, _) = logged(vec![2], "release.test/log", now(), &[1]);
+    pool.remove_equivocator("w1", &note, &conflict).unwrap();
+    assert_eq!(pool.eligible(now()).len(), 5);
+    assert_eq!(
+        pool.policy(2, now())
+            .unwrap()
+            .count_independent(&note, now(), DurationMs::from_hours(1)),
+        1
+    );
+    let mut member = curated(1);
+    member.identity_review_record.clear();
+    let broken = WitnessPool::new(
+        vec![member],
+        release_set(),
+        "release.test/log",
+        log_key().public_key(),
+    )
+    .unwrap();
+    assert!(broken.eligible(now()).is_empty());
+    let mut member = curated(1);
+    member.witness.independence.hosting_account = "forged".into();
+    member.signatures = vec![
+        sign_pool_curation(&signer(80, KeyClass::ReleaseSigner), &member).unwrap(),
+        sign_pool_curation(&signer(81, KeyClass::ReleaseSigner), &member).unwrap(),
+    ];
+    let broken = WitnessPool::new(
+        vec![member],
+        release_set(),
+        "release.test/log",
+        log_key().public_key(),
+    )
+    .unwrap();
+    assert!(broken.eligible(now()).is_empty());
+}
+
+#[test]
+fn registered_log_keys_are_used_with_a_uniform_enforced_refusal_policy() {
+    let limits = UniformWitnessPolicy {
+        registrations_per_day: 2,
+        checkpoints_per_log_per_minute: 1,
+    };
+    let mut service = Witness::new(
+        record(1),
+        witness_key(1),
+        log_key().public_key(),
+        "release.test/log",
+        MemoryStore::new(),
+        limits,
+    )
+    .unwrap();
+    assert_eq!(service.published_policy(), limits);
+    let deployment =
+        TransparencySigningKey::from_seed("deployment", NoteRole::Log, &[9; 32]).unwrap();
+    for origin in ["one.test/log", "two.test/log"] {
+        let note = CheckpointNote::sign(LogHead::empty(origin).unwrap(), &deployment).unwrap();
+        let request = AddCheckpointRequest {
+            old_size: 0,
+            consistency_proof: vec![],
+            checkpoint: note.as_bytes().to_vec(),
+        };
+        assert_eq!(
+            service.add_checkpoint(&request, now()).status,
+            WitnessHttpStatus::NotFound
+        );
+        service
+            .register_deployment(origin, deployment.public_key(), now())
+            .unwrap();
+        assert_eq!(
+            service.add_checkpoint(&request, now()).status,
+            WitnessHttpStatus::Ok
+        );
+        let refusal = service.add_checkpoint(&request, now());
+        assert_eq!(refusal.status, WitnessHttpStatus::TooManyRequests);
+        assert_eq!(
+            refusal.wire_body().unwrap().1,
+            b"witness-refused:checkpoint-rate-limit\n"
+        );
+        assert!(service.latest_cosigned(origin).unwrap().is_some());
+    }
+    assert_eq!(
+        service.register_deployment("three.test/log", deployment.public_key(), now()),
+        Err(KtError::WitnessRefused(
+            WitnessRefusalClause::RegistrationRateLimit
+        ))
+    );
+    assert_eq!(
+        service.register_deployment("one.test/log", log_key().public_key(), now()),
+        Err(KtError::WitnessRefused(WitnessRefusalClause::LogKeyChange))
     );
 }

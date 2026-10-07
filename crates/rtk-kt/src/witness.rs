@@ -6,7 +6,7 @@ use crate::log::{CheckpointNote, LogHead, NoteSignature, verify_consistency};
 use crate::storage::{StoredHead, WitnessStore};
 use rtk_types::{DurationMs, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const COSIGNATURE_PREFIX: &str = "cosignature/v1";
 
@@ -118,21 +118,58 @@ pub struct WitnessRecord {
     pub cosigning_endpoint: String,
     /// A3 independence facts.
     pub independence: IndependenceStatement,
-    /// UTC date on which the operator began co-signing release heads.
-    pub co_signing_since: Option<Timestamp>,
-    /// Whether the curation statement says durable rollback-protected state exists.
-    pub durable_state: bool,
+    /// Key that signs the operator's declaration; pinned with the witness record.
+    pub declaration_key: rtk_crypto::VerifyingKey,
+    pub declaration_signature: Option<rtk_crypto::Signature>,
 }
-
 impl WitnessRecord {
-    /// A record is eligible for the curated public pool after 30 days and all curation terms.
-    pub fn eligible_for_listing(&self, now: Timestamp) -> bool {
-        self.durable_state
-            && self
-                .co_signing_since
-                .is_some_and(|since| now.saturating_since(since) >= DurationMs::from_days(30))
+    fn declaration(
+        &self,
+    ) -> (
+        &str,
+        &TransparencyPublicKey,
+        &str,
+        &str,
+        &str,
+        &IndependenceStatement,
+    ) {
+        (
+            &self.name,
+            &self.public_key,
+            &self.declared_operator,
+            &self.declared_infrastructure,
+            &self.cosigning_endpoint,
+            &self.independence,
+        )
+    }
+    pub fn sign_declaration(mut self, key: &rtk_crypto::SigningKey) -> Result<Self, KtError> {
+        self.declaration_key = key.verifying_key();
+        self.declaration_signature = Some(key.sign(WITNESS_DECLARATION, &self.declaration())?);
+        Ok(self)
+    }
+    pub fn verify_declaration(&self) -> Result<(), KtError> {
+        if self.name != self.public_key.name()
+            || self.independence.facts().is_empty()
+            || self.declared_operator.trim().is_empty()
+            || self.declared_infrastructure.trim().is_empty()
+            || self.cosigning_endpoint.trim().is_empty()
+        {
+            return Err(KtError::SignatureInvalid);
+        }
+        self.declaration_key.verify(
+            WITNESS_DECLARATION,
+            &self.declaration(),
+            self.declaration_signature
+                .as_ref()
+                .ok_or(KtError::SignatureInvalid)?,
+        )?;
+        Ok(())
     }
 }
+const WITNESS_DECLARATION: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
+    "ratatoskr.kt.witness-declaration",
+    rtk_crypto::KeyClass::Witness,
+);
 
 /// The configured witness policy for one log or space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +219,9 @@ impl WitnessPolicy {
         let mut parties = Vec::new();
         let mut counted_keys = BTreeSet::new();
         for record in &self.witnesses {
+            if record.verify_declaration().is_err() {
+                continue;
+            }
             let mut facts = record.independence.facts();
             if facts.is_empty()
                 || record.declared_operator.trim().is_empty()
@@ -415,6 +455,7 @@ pub enum WitnessHttpStatus {
     Conflict = 409,
     UnprocessableEntity = 422,
     ServiceUnavailable = 503,
+    TooManyRequests = 429,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +463,7 @@ pub struct AddCheckpointResponse {
     pub status: WitnessHttpStatus,
     pub cosignature: Option<NoteSignature>,
     pub stored_size: Option<u64>,
+    pub refusal_clause: Option<crate::WitnessRefusalClause>,
 }
 impl AddCheckpointResponse {
     fn refusal(status: WitnessHttpStatus) -> Self {
@@ -429,6 +471,7 @@ impl AddCheckpointResponse {
             status,
             cosignature: None,
             stored_size: None,
+            refusal_clause: None,
         }
     }
     fn conflict(size: u64) -> Self {
@@ -436,6 +479,7 @@ impl AddCheckpointResponse {
             status: WitnessHttpStatus::Conflict,
             cosignature: None,
             stored_size: Some(size),
+            refusal_clause: None,
         }
     }
     /// Content type and body for the C2SP HTTP binding owned by rtkd-core.
@@ -459,7 +503,30 @@ impl AddCheckpointResponse {
                     .into_bytes(),
                 ))
             }
+            WitnessHttpStatus::TooManyRequests => Ok((
+                "text/plain; charset=utf-8",
+                format!(
+                    "witness-refused:{}\n",
+                    self.refusal_clause.ok_or(KtError::Storage)?
+                )
+                .into_bytes(),
+            )),
             _ => Ok(("text/plain; charset=utf-8", Vec::new())),
+        }
+    }
+}
+
+/// The published limits apply identically to every registered origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UniformWitnessPolicy {
+    pub registrations_per_day: u32,
+    pub checkpoints_per_log_per_minute: u32,
+}
+impl Default for UniformWitnessPolicy {
+    fn default() -> Self {
+        Self {
+            registrations_per_day: 1000,
+            checkpoints_per_log_per_minute: 1000,
         }
     }
 }
@@ -468,9 +535,11 @@ impl AddCheckpointResponse {
 pub struct Witness<S: WitnessStore> {
     record: WitnessRecord,
     signer: TransparencySigningKey,
-    log_key: TransparencyPublicKey,
-    origin: String,
+    log_keys: BTreeMap<String, TransparencyPublicKey>,
     storage: S,
+    policy: UniformWitnessPolicy,
+    registrations: (u64, u32),
+    requests: BTreeMap<String, (u64, u32)>,
 }
 impl<S: WitnessStore> Witness<S> {
     pub fn new(
@@ -479,28 +548,68 @@ impl<S: WitnessStore> Witness<S> {
         log_key: TransparencyPublicKey,
         origin: impl Into<String>,
         storage: S,
+        policy: UniformWitnessPolicy,
     ) -> Result<Self, KtError> {
+        record.verify_declaration()?;
         if signer.public_key() != record.public_key || signer.name() != record.name {
             return Err(KtError::SignatureInvalid);
         }
+        let origin = origin.into();
+        LogHead::empty(&origin)?;
         Ok(Self {
             record,
             signer,
-            log_key,
-            origin: origin.into(),
+            log_keys: BTreeMap::from([(origin, log_key)]),
             storage,
+            policy,
+            registrations: (0, 0),
+            requests: BTreeMap::new(),
         })
+    }
+    pub fn published_policy(&self) -> UniformWitnessPolicy {
+        self.policy
+    }
+    /// Accepted keys immediately drive add-checkpoint verification for that origin. The service
+    /// driver persists its registration configuration and republishes this uniform policy.
+    pub fn register_deployment(
+        &mut self,
+        origin: &str,
+        log_key: TransparencyPublicKey,
+        now: Timestamp,
+    ) -> Result<(), KtError> {
+        LogHead::empty(origin)?;
+        if let Some(existing) = self.log_keys.get(origin) {
+            return if existing == &log_key {
+                Ok(())
+            } else {
+                Err(KtError::WitnessRefused(
+                    crate::WitnessRefusalClause::LogKeyChange,
+                ))
+            };
+        }
+        let day = now.as_millis() / 86_400_000;
+        if self.registrations.0 != day {
+            self.registrations = (day, 0);
+        }
+        if self.registrations.1 >= self.policy.registrations_per_day {
+            return Err(KtError::WitnessRefused(
+                crate::WitnessRefusalClause::RegistrationRateLimit,
+            ));
+        }
+        self.registrations.1 += 1;
+        self.log_keys.insert(origin.into(), log_key);
+        Ok(())
     }
     pub fn record(&self) -> &WitnessRecord {
         &self.record
     }
-    pub fn last_head(&self) -> Result<Option<StoredHead>, KtError> {
-        self.storage.witness_head(&self.record.name, &self.origin)
+    pub fn last_head(&self, origin: &str) -> Result<Option<StoredHead>, KtError> {
+        self.storage.witness_head(&self.record.name, origin)
     }
     /// The persisted note includes this witness's actual cosignature, including after restart.
-    pub fn latest_cosigned(&self) -> Result<Option<CheckpointNote>, KtError> {
+    pub fn latest_cosigned(&self, origin: &str) -> Result<Option<CheckpointNote>, KtError> {
         self.storage
-            .witness_checkpoint(&self.record.name, &self.origin)?
+            .witness_checkpoint(&self.record.name, origin)?
             .map(CheckpointNote::from_note)
             .transpose()
     }
@@ -532,18 +641,33 @@ impl<S: WitnessStore> Witness<S> {
                 ));
             }
         };
-        if note.head.origin != self.origin {
+        let origin = note.head.origin.as_str();
+        let Some(log_key) = self.log_keys.get(origin) else {
             return Ok(AddCheckpointResponse::refusal(WitnessHttpStatus::NotFound));
-        }
-        if note.verify_log_signature(&self.log_key).is_err() {
+        };
+        if note.verify_log_signature(log_key).is_err() {
             return Ok(AddCheckpointResponse::refusal(WitnessHttpStatus::Forbidden));
         }
+        let window = now.as_millis() / 60_000;
+        let request_count = self.requests.entry(origin.into()).or_insert((window, 0));
+        if request_count.0 != window {
+            *request_count = (window, 0);
+        }
+        if request_count.1 >= self.policy.checkpoints_per_log_per_minute {
+            return Ok(AddCheckpointResponse {
+                status: WitnessHttpStatus::TooManyRequests,
+                cosignature: None,
+                stored_size: None,
+                refusal_clause: Some(crate::WitnessRefusalClause::CheckpointRateLimit),
+            });
+        }
+        request_count.1 += 1;
         if request.old_size > note.head.size {
             return Ok(AddCheckpointResponse::refusal(
                 WitnessHttpStatus::BadRequest,
             ));
         }
-        let expected = self.last_head()?;
+        let expected = self.last_head(origin)?;
         let stored = expected.unwrap_or(StoredHead {
             size: 0,
             root: rtk_crypto::sha256(b""),
@@ -560,7 +684,7 @@ impl<S: WitnessStore> Witness<S> {
             return Ok(AddCheckpointResponse::conflict(stored.size));
         }
         let previous = LogHead {
-            origin: self.origin.clone(),
+            origin: origin.to_owned(),
             size: stored.size,
             root: stored.root,
         };
@@ -578,7 +702,7 @@ impl<S: WitnessStore> Witness<S> {
         };
         match self.storage.save_witness_head(
             &self.record.name,
-            &self.origin,
+            origin,
             expected,
             new,
             cosigned.as_bytes(),
@@ -587,9 +711,10 @@ impl<S: WitnessStore> Witness<S> {
                 status: WitnessHttpStatus::Ok,
                 cosignature: Some(signature),
                 stored_size: None,
+                refusal_clause: None,
             }),
             Err(KtError::StorageConflict) => Ok(AddCheckpointResponse::conflict(
-                self.last_head()?.map_or(0, |head| head.size),
+                self.last_head(origin)?.map_or(0, |head| head.size),
             )),
             Err(error) => Err(error),
         }

@@ -24,6 +24,7 @@ pub struct GatewayKeyConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum OperatorRole {
     ReleaseSigner,
+    ReleaseLogOperator,
     EnrollmentService,
     KtWitness,
     Proxy,
@@ -39,6 +40,7 @@ pub enum OperatorRole {
 pub struct OperatorStatement {
     pub operator: String,
     pub jurisdiction: String,
+    pub independence: crate::IndependenceStatement,
     pub client_ip_retention: String,
     pub session_log_retention: String,
     pub audit_log_retention: String,

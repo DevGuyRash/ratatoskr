@@ -45,7 +45,7 @@ impl ReleaseSignerSet {
         set.validate()?;
         Ok(set)
     }
-    fn validate(&self) -> Result<(), KtError> {
+    pub(crate) fn validate(&self) -> Result<(), KtError> {
         let distinct = self
             .keys
             .iter()

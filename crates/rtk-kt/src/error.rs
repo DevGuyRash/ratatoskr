@@ -2,10 +2,30 @@
 
 use rtk_types::{HasOutcome, Outcome, Param};
 
+/// Published uniform service-policy clauses (A2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WitnessRefusalClause {
+    RegistrationRateLimit,
+    CheckpointRateLimit,
+    LogKeyChange,
+}
+impl std::fmt::Display for WitnessRefusalClause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RegistrationRateLimit => "registration-rate-limit",
+            Self::CheckpointRateLimit => "checkpoint-rate-limit",
+            Self::LogKeyChange => "log-key-change",
+        })
+    }
+}
+
 /// A refusal or storage failure in `rtk-kt`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum KtError {
+    #[error("witness-refused:{0}")]
+    WitnessRefused(WitnessRefusalClause),
     /// Input did not satisfy a bounded wire or protocol grammar.
     #[error("malformed {0}")]
     Malformed(&'static str),
@@ -73,6 +93,7 @@ pub enum KtError {
 impl HasOutcome for KtError {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::WitnessRefused(_) => Outcome::PolicyDenied,
             Self::Malformed(_) => Outcome::Malformed,
             Self::SignatureInvalid => Outcome::SignatureInvalid,
             Self::NotFound => Outcome::NotFound,

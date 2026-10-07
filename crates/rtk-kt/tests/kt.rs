@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use rtk_crypto::SeededRng;
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_kt::*;
 use rtk_types::{DurationMs, PrincipalId, Timestamp};
 
@@ -23,6 +23,8 @@ fn entry(principal: PrincipalId) -> KtEntry {
 }
 
 fn witness(name: &str, seed: u8, operator: &str, hosting: &str) -> WitnessRecord {
+    let declaration_key =
+        SigningKey::generate(&mut SeededRng::from_seed([seed; 32]), KeyClass::Witness);
     WitnessRecord {
         name: name.to_owned(),
         public_key: key(name, seed).public_key(),
@@ -36,9 +38,11 @@ fn witness(name: &str, seed: u8, operator: &str, hosting: &str) -> WitnessRecord
             state_backend: format!("state-{operator}"),
             infrastructure: vec![hosting.to_owned()],
         },
-        co_signing_since: Some(Timestamp::UNIX_EPOCH),
-        durable_state: true,
+        declaration_key: declaration_key.verifying_key(),
+        declaration_signature: None,
     }
+    .sign_declaration(&declaration_key)
+    .unwrap()
 }
 
 #[test]
@@ -156,6 +160,7 @@ fn witness_persists_and_refuses_rollback() {
         log_key.public_key(),
         "rtk.test/kt/1",
         store,
+        UniformWitnessPolicy::default(),
     )
     .unwrap();
     let head = LogHead {
@@ -172,7 +177,7 @@ fn witness_persists_and_refuses_rollback() {
     let response = service.add_checkpoint(&request, Timestamp::from_millis(1_000));
     assert_eq!(response.status, WitnessHttpStatus::Ok);
     assert!(response.cosignature.is_some());
-    assert_eq!(service.last_head().unwrap().unwrap().size, 1);
+    assert_eq!(service.last_head("rtk.test/kt/1").unwrap().unwrap().size, 1);
     let rollback = service.add_checkpoint(&request, Timestamp::from_millis(2_000));
     assert_eq!(rollback.status, WitnessHttpStatus::Conflict);
     assert_eq!(witness_key.public_key().name(), "w1");
@@ -233,17 +238,6 @@ fn sqlite_log_store_streams_private_updates() {
 #[test]
 fn pool_curation_and_role_binding_are_position_ordered() {
     let now = Timestamp::from_millis(DurationMs::from_days(31).as_millis());
-    let member = CuratedPoolMember {
-        witness: witness("pool", 8, "pool-op", "pool-host"),
-        identity_verified: true,
-        availability_commitment: true,
-        signed_what_it_sees: true,
-        release_role_separate: true,
-    };
-    let pool = WitnessPool::new(vec![member]);
-    assert_eq!(pool.eligible(now).len(), 1);
-    assert!(pool.register("pool", "deployment", now).is_ok());
-
     let binding = ExternalKeyRoleBinding {
         key_fingerprint: vec![1, 2],
         role: "approver".to_owned(),
@@ -490,6 +484,7 @@ fn separate_witness_handles_must_read_the_durable_high_water_mark() {
             log_key.public_key(),
             "cas.test/kt",
             SqliteStore::open(&path).unwrap(),
+            UniformWitnessPolicy::default(),
         )
         .unwrap()
     };
@@ -521,7 +516,7 @@ fn separate_witness_handles_must_read_the_durable_high_water_mark() {
         WitnessHttpStatus::Conflict
     );
     drop((a, b));
-    assert_eq!(make().last_head().unwrap().unwrap().size, 1);
+    assert_eq!(make().last_head("cas.test/kt").unwrap().unwrap().size, 1);
 }
 
 #[test]
@@ -550,6 +545,7 @@ fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
         log_key.public_key(),
         "wire.test/kt",
         SqliteStore::open(&path).unwrap(),
+        UniformWitnessPolicy::default(),
     )
     .unwrap();
     let head = LogHead {
@@ -628,9 +624,10 @@ fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
         log_key.public_key(),
         "wire.test/kt",
         SqliteStore::open(&path).unwrap(),
+        UniformWitnessPolicy::default(),
     )
     .unwrap();
-    let persisted = service.latest_cosigned().unwrap().unwrap();
+    let persisted = service.latest_cosigned("wire.test/kt").unwrap().unwrap();
     assert_eq!(persisted.head(), &head);
     let cosig = persisted
         .signatures()
@@ -672,6 +669,7 @@ fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
         log_key.public_key(),
         "empty.test/kt",
         MemoryStore::new(),
+        UniformWitnessPolicy::default(),
     )
     .unwrap();
     assert_eq!(
@@ -738,6 +736,15 @@ fn witness_independence_collapses_transitive_sharing_in_every_order() {
                     .unwrap()
                     .to_note_signature(&signer.public_key()),
             )
+            .unwrap();
+    }
+    for (index, seed) in [(1, 92), (2, 93)] {
+        records[index] = records[index]
+            .clone()
+            .sign_declaration(&SigningKey::generate(
+                &mut SeededRng::from_seed([seed; 32]),
+                KeyClass::Witness,
+            ))
             .unwrap();
     }
     for order in [[0, 1, 2], [1, 0, 2], [2, 0, 1]] {
