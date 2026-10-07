@@ -38,10 +38,10 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `serde_bytes`
 
 - **Version · license:** 0.11.19 · `MIT OR Apache-2.0`
-- **Why:** a dev-dependency of `rtk-codec` only: its tests prove that a `#[serde(with = "serde_bytes")]` byte buffer and a plain `Vec<u8>` produce the same RCE bytes, so wire types may use either.
-- **Alternatives considered:** a hand-written byte-buffer newtype in the tests (would test the newtype, not the serde convention other crates will actually use).
-- **Attack surface:** privileged position — none (tests only, never linked into a shipped artifact); unsafe/native — 5 `unsafe` sites, no build script; reachable code — byte-string serialize/deserialize helpers; publishers — `serde` beneath it, dtolnay; maintenance — active; ownership — serde-rs project.
-- **Features:** `default-features = false`; `std` (the `Vec<u8>` implementations the tests use).
+- **Why:** `rtk-proto`'s wire types mark their byte blobs (ciphertexts, tokens, frame bodies, bundle items) `#[serde(with = "serde_bytes")]`, so RCE reads each as one length-prefixed byte string instead of visiting it byte by byte, and the decoder's element-count limit bounds real sequences (a bundle's item list) rather than blob lengths; `rtk-codec`'s tests prove the encoding is the same as a plain `Vec<u8>`.
+- **Alternatives considered:** a hand-written byte-buffer newtype with its own `Serialize`/`Deserialize` in `rtk-proto` (the same few lines `serde_bytes` already provides, kept by the serde project).
+- **Attack surface:** privileged position — it deserializes byte strings out of untrusted frames, but the length checks and size limits are first-party `rtk-codec`'s; unsafe/native — 5 `unsafe` sites, no build script; reachable code — byte-string serialize/deserialize helpers; publishers — `serde` beneath it, dtolnay; maintenance — active; ownership — serde-rs project.
+- **Features:** `default-features = false`; `std` (the `Vec<u8>` and `ByteBuf` implementations).
 
 ### `thiserror`
 
@@ -282,10 +282,10 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `futures`
 
 - **Version · license:** 0.3.34 · `MIT OR Apache-2.0`
-- **Why:** stream and future combinators (`StreamExt`, `unfold`, `select_all`) used with tokio and axum bodies.
-- **Alternatives considered:** `futures-util` alone (a narrower import; worth switching to when narrowing defaults).
-- **Attack surface:** privileged position — none; unsafe/native — no `unsafe` sites in the facade, some in `futures-util` beneath; reachable code — combinators; publishers — 15 crates beneath it; maintenance — maintained by the Rust project; ownership — rust-lang.
-- **Features:** `default-features = false`; none (`rtk-testkit` uses only `stream::unfold`). The default `std`, `async-await` and `executor` are unused.
+- **Why:** stream and future combinators (`StreamExt`, `unfold`, `select_all`) used with tokio and axum bodies; the runtime-agnostic bounded channel (`channel::mpsc`) behind `rtk-proto`'s in-memory `FrameTransport`, which tier 0 cannot take from tokio.
+- **Alternatives considered:** `futures-util` alone (a narrower import; worth switching to when narrowing defaults); a hand-written waker-based queue in `rtk-proto` (a first-party async primitive to maintain instead of an adopted one); tokio's `mpsc` (would put the async runtime into a tier-0 contract crate).
+- **Attack surface:** privileged position — none; unsafe/native — no `unsafe` sites in the facade, some in `futures-util` and `futures-channel` beneath; reachable code — combinators and the bounded channel; publishers — 15 crates beneath it; maintenance — maintained by the Rust project; ownership — rust-lang.
+- **Features:** `default-features = false`; `std` in `rtk-proto` (for `channel::mpsc`; it also enables `futures-util`'s `io` and `channel` modules), `std` and `executor` in `rtk-proto`'s dev-dependencies (`block_on` in its tests); none in `rtk-testkit` (only `stream::unfold`). The default `async-await` is unused.
 
 ### `bytes`
 
