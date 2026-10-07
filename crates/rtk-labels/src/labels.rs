@@ -88,16 +88,14 @@ pub struct LabelDecision {
 impl LabelDecision {
     /// The assurance label is withheld when a security bound it depends on is outside §3.9.
     pub fn presentable_label(&self) -> Option<ConfidentialityLabel> {
-        if self.label == ConfidentialityLabel::HostConfidential
-            && !self.unavailable_bounds.is_empty()
-        {
+        if !self.unavailable_bounds.is_empty() {
             None
         } else {
             Some(self.label)
         }
     }
     pub fn render(&self) -> String {
-        if !self.unavailable_bounds.is_empty() && self.label == ConfidentialityLabel::Sealed {
+        if !self.unavailable_bounds.is_empty() {
             return format!(
                 "Host-confidential unavailable: {}.",
                 self.unavailable_bounds
