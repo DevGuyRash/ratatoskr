@@ -47,7 +47,8 @@
 //!   [`MemoryTransport`].
 //! - **Custodian protocol:** [`UseRequest`] (E2/E3 uses carry `attempt_id` and `ext_key`),
 //!   [`IngestRequest`], [`RelayRequest`], [`ReserveRequest`] and their results.
-//! - **Bundles:** [`Bundle`], [`FreshnessStamp`], [`BundleItem`], [`split_export`], [`QrPart`],
+//! - **Bundles:** [`UnverifiedBundle`] (a decoded file; verify the exporter's signature to get a
+//!   [`Bundle`]), [`FreshnessStamp`], [`BundleItem`], [`split_export`], [`QrPart`],
 //!   [`QrReassembly`].
 //! - **Ceremonies and cards:** [`Proposal`], [`CeremonyConfirmation`], [`rendered_digest`];
 //!   [`Card`].
@@ -96,7 +97,7 @@ pub use body::{
 pub use bundle::{
     Bundle, BundleItem, BundleManifest, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead,
     MAX_BUNDLE_ITEMS, MAX_BUNDLE_LEN, MAX_QR_PART_LEN, MAX_QR_PARTS, Mark, QrPart, QrReassembly,
-    qr_parts, split_export,
+    UnverifiedBundle, qr_parts, split_export,
 };
 pub use burn::{
     BurnAuthorization, BurnNotice, BurnRequest, BurnTriggerClass, ChainHead, Checkpoint,

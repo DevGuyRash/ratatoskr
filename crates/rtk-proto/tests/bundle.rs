@@ -7,8 +7,8 @@ mod common;
 use common::*;
 use rtk_proto::*;
 use rtk_types::defaults::BUNDLE_REASSEMBLY_TIMEOUT;
-use rtk_types::{DurationMs, Generation, HasOutcome};
-use serde::Serialize;
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome};
+use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
 #[test]
@@ -16,25 +16,19 @@ fn a_bundle_round_trips_and_its_stamp_is_signed_by_the_exporter() {
     let keys = keys();
     let bundle = bundle(&keys);
     let file = bundle.encode().unwrap();
-    let back = Bundle::decode(&file).unwrap();
+    let unverified = UnverifiedBundle::decode(&file).unwrap();
+    assert_eq!(unverified.exporter(), device());
+    assert_eq!(unverified.space(), space());
+    let back = unverified.verify(&keys.device.verifying_key()).unwrap();
     assert_eq!(back, bundle);
     assert_eq!(back.items().len(), 4);
-    let manifest = back
-        .manifest()
-        .verify(&keys.device.verifying_key())
-        .unwrap();
-    assert_eq!(manifest.stamp, stamp());
-
-    // A courier who raises the stamp breaks the exporter's signature.
-    let mut forged = back.manifest().clone();
-    forged.statement.stamp.revocation_feed_head.position += 100;
-    assert!(forged.verify(&keys.device.verifying_key()).is_err());
+    assert_eq!(back.manifest().stamp, stamp());
 }
 
 #[test]
 fn a_bundle_over_256_mib_is_refused_unread() {
     let oversized = vec![0u8; MAX_BUNDLE_LEN + 1];
-    let error = Bundle::decode(&oversized).unwrap_err();
+    let error = UnverifiedBundle::decode(&oversized).unwrap_err();
     assert_eq!(
         error.outcome().to_string(),
         "bound-violated:bundle-max-size"
@@ -47,7 +41,7 @@ fn a_bundle_over_100000_items_is_refused_before_any_item_is_read() {
     let mut file = vec![0x02];
     rtk_codec::write_bytes(&mut file, b"items");
     rtk_codec::write_uvarint(&mut file, MAX_BUNDLE_ITEMS as u64 + 1);
-    let error = Bundle::decode(&file).unwrap_err();
+    let error = UnverifiedBundle::decode(&file).unwrap_err();
     assert_eq!(
         error.outcome().to_string(),
         "bound-violated:bundle-max-items"
@@ -75,29 +69,56 @@ fn a_bundle_over_100000_items_is_refused_before_any_item_is_read() {
     );
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Wire {
     manifest: Signed<BundleManifest>,
     items: Vec<ByteBuf>,
 }
 
+/// `file` with its manifest edited by `edit` and left unsigned again: what a courier who rewrites
+/// the stamp produces.
+fn with_edited_manifest(file: &[u8], edit: impl FnOnce(&mut BundleManifest)) -> Vec<u8> {
+    let mut wire: Wire = rtk_codec::from_slice(file).unwrap();
+    edit(&mut wire.manifest.statement);
+    rtk_codec::to_vec(&wire).unwrap()
+}
+
+#[test]
+fn a_bundle_is_not_trusted_until_the_exporters_signature_verifies() {
+    let keys = keys();
+    let file = bundle(&keys).encode().unwrap();
+
+    // A courier who raises the stamp parses, but never verifies.
+    let forged = with_edited_manifest(&file, |manifest| {
+        manifest.stamp.revocation_feed_head.position += 100;
+    });
+    let unverified = UnverifiedBundle::decode(&forged).unwrap();
+    assert_eq!(
+        unverified
+            .verify(&keys.device.verifying_key())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+
+    // A genuine bundle checked under a key that is not its exporter's, or of another class.
+    for key in [
+        keys.other_device.verifying_key(),
+        keys.broker.verifying_key(),
+    ] {
+        let unverified = UnverifiedBundle::decode(&file).unwrap();
+        assert!(unverified.verify(&key).is_err());
+    }
+}
+
 #[test]
 fn items_must_match_the_signed_manifest() {
     let keys = keys();
-    let bundle = bundle(&keys);
-    let mut items: Vec<ByteBuf> = bundle
-        .items()
-        .iter()
-        .map(|item| ByteBuf::from(rtk_codec::to_vec(item).unwrap()))
-        .collect();
-    items.pop();
-    let file = rtk_codec::to_vec(&Wire {
-        manifest: bundle.manifest().clone(),
-        items,
-    })
-    .unwrap();
+    let mut wire: Wire = rtk_codec::from_slice(&bundle(&keys).encode().unwrap()).unwrap();
+    wire.items.pop();
+    let file = rtk_codec::to_vec(&wire).unwrap();
     assert_eq!(
-        Bundle::decode(&file).unwrap_err(),
+        UnverifiedBundle::decode(&file).unwrap_err(),
         ProtoError::Invalid("bundle items do not match the manifest")
     );
 }
@@ -240,7 +261,11 @@ fn a_large_export_splits_into_numbered_bundles_within_the_limits() {
             "bundle {number} is {} bytes",
             file.len()
         );
-        rejoined.extend(Bundle::decode(&file).unwrap().items().to_vec());
+        let verified = UnverifiedBundle::decode(&file)
+            .unwrap()
+            .verify(&keys.device.verifying_key())
+            .unwrap();
+        rejoined.extend(verified.items().to_vec());
     }
     assert_eq!(rejoined, items);
 
@@ -272,7 +297,11 @@ fn a_qr_sequence_reassembles_in_any_order() {
     }
     let bytes = result.expect("complete");
     assert_eq!(bytes, file);
-    assert_eq!(Bundle::decode(&bytes).unwrap(), bundle(&keys));
+    let verified = UnverifiedBundle::decode(&bytes)
+        .unwrap()
+        .verify(&keys.device.verifying_key())
+        .unwrap();
+    assert_eq!(verified, bundle(&keys));
 }
 
 #[test]
