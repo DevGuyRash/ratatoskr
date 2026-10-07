@@ -286,7 +286,7 @@ impl BrokerConsentFilter {
         }
         let mut operation = OperationRequest::new(action_operation(action)?, Vec::new());
         operation.wake_requested = wake;
-        Ok(verify_capability(
+        match verify_capability(
             &self.token,
             self.root,
             now,
@@ -295,8 +295,11 @@ impl BrokerConsentFilter {
             self.holder,
             revoked,
             revocation_as_of,
-        )
-        .is_ok())
+        ) {
+            Ok(_) => Ok(true),
+            Err(PolicyError::PolicyDenied) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -347,6 +350,13 @@ pub fn evaluate_consent(
         if rule.action() != action
             || !scope_matches(rule.scope(), world)
             || !subject_matches(rule.subject(), world)
+        {
+            continue;
+        }
+        if principal_kind == PrincipalKind::Agent
+            && rule.decision() == ConsentDecision::Allow
+            && matches!(action, ConsentAction::Contact | ConsentAction::Admission)
+            && !default_consent(action, principal_kind, world, policy).is_allow()
         {
             continue;
         }
