@@ -1,0 +1,630 @@
+//! Checkable burn authorization, sender chains and covering checkpoints (§8.6, §9.1).
+use crate::{
+    Error,
+    error::require,
+    policy::{BurnScope, Envelope, trigger_deadline},
+};
+use rtk_crypto::VerifyingKey;
+use rtk_proto::{
+    BurnAuthorization, BurnNotice, ChainHead, ChainLink, Checkpoint, CompactTombstone, Issuer,
+    Receipt, ReceiptKind, ReceiptSubject, Signed, SignedAnnotation, SignedHeader, StateChange,
+    Tombstone, tagged_digest,
+};
+use rtk_types::{
+    BurnTrigger, DeviceId, HeaderDigest, MessageRef, PrincipalId, RequestId, Seq, SpaceId,
+    Timestamp,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Authenticated device roster at the event's historical position, supplied by identity.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceAuthority {
+    pub principal: PrincipalId,
+    pub key: VerifyingKey,
+}
+pub type DeviceRoster = BTreeMap<DeviceId, DeviceAuthority>;
+
+/// Lifecycle decision supplied by the request driver, not deserializable client evidence.
+/// That driver owns acceptance/lapse, authorization, disputes and resolution. This verifier
+/// additionally checks every referenced signed header and its sequencer timestamp.
+#[derive(Clone, Debug)]
+pub struct RequestClosure {
+    pub request: RequestId,
+    pub transitions: Vec<HeaderDigest>,
+    pub acceptance_or_lapse: Option<HeaderDigest>,
+    pub window_end: Option<Timestamp>,
+    pub closed_at: Timestamp,
+    pub dispute_closed: bool,
+}
+
+/// A core signed message and its binding sequencer annotation.
+#[derive(Clone, Copy)]
+pub struct SequencedHeader<'a> {
+    pub header: &'a SignedHeader,
+    pub annotation: &'a SignedAnnotation,
+}
+
+/// The driver resolves historical policy, rights and lifecycle before constructing this
+/// context. Never populate it from the tombstone's own claims. No tier-1 domain is called here.
+pub struct BurnVerification<'a> {
+    pub broker_key: &'a VerifyingKey,
+    pub devices: &'a DeviceRoster,
+    pub annotation: &'a SignedAnnotation,
+    pub envelope: &'a Envelope,
+    pub effective_burn: &'a rtk_proto::HeaderBurnClass,
+    pub recipient_endpoints: &'a BTreeSet<DeviceId>,
+    pub receipts: &'a [Signed<Receipt>],
+    pub authorized_burners: &'a BTreeSet<PrincipalId>,
+    pub own_copy_principal: Option<PrincipalId>,
+    pub secret_expiry: Option<Timestamp>,
+    pub request_closure: Option<&'a RequestClosure>,
+    pub state_messages: &'a [SequencedHeader<'a>],
+    /// Digest of the space-close message authorized by the space-policy driver.
+    pub authorized_space_close: Option<HeaderDigest>,
+}
+
+/// Only successful verification constructs this token. Feed and quote APIs accept it rather
+/// than an unverified tombstone. Keeping it never keeps content or an opening key.
+#[derive(Clone, Debug)]
+pub struct VerifiedTombstone {
+    tombstone: Signed<Tombstone>,
+    scope: BurnScope,
+    principal: Option<PrincipalId>,
+}
+impl VerifiedTombstone {
+    pub fn record(&self) -> &Signed<Tombstone> {
+        &self.tombstone
+    }
+    pub fn scope(&self) -> BurnScope {
+        self.scope
+    }
+    pub fn principal(&self) -> Option<PrincipalId> {
+        self.principal
+    }
+    pub fn target(&self) -> Result<MessageRef, Error> {
+        let t = &self.tombstone.statement;
+        Ok(MessageRef {
+            space: t.signed_header.statement.space,
+            seq: t.seq,
+            header_digest: t.signed_header.digest()?,
+        })
+    }
+    pub fn notice(&self) -> Result<BurnNotice, Error> {
+        require(
+            self.scope == BurnScope::Global,
+            "recipient-local burn in global feed",
+        )?;
+        Ok(self.tombstone.statement.notice()?)
+    }
+}
+
+pub fn receipt_digest(receipt: &Signed<Receipt>) -> Result<[u8; 32], Error> {
+    Ok(tagged_digest("ratatoskr.receipt-digest", receipt)?)
+}
+
+pub fn verify_tombstone(
+    tombstone: &Signed<Tombstone>,
+    context: &BurnVerification<'_>,
+) -> Result<VerifiedTombstone, Error> {
+    verify_tombstone_inner(tombstone, context)
+        .map_err(|_| Error::Contradicted("invalid tombstone authorization"))
+}
+
+fn verify_tombstone_inner(
+    tombstone: &Signed<Tombstone>,
+    c: &BurnVerification<'_>,
+) -> Result<VerifiedTombstone, Error> {
+    let t = tombstone.verify(c.broker_key)?;
+    let h = &t.signed_header.statement;
+    let sender = c
+        .devices
+        .get(&h.sender_device)
+        .ok_or(Error::Contradicted("unknown sender"))?;
+    t.signed_header.verify(&sender.key)?;
+    h.validate()?;
+    let a = c.annotation.verify(c.broker_key)?;
+    require(
+        a.seq == t.seq
+            && a.space == h.space
+            && a.header_digest == t.signed_header.digest()?
+            && t.seq.0 > 0,
+        "annotation binding",
+    )?;
+    require(
+        t.time >= a.delivered_at && t.time >= c.envelope.floor_at(a.delivered_at)?,
+        "burn before floor",
+    )?;
+    require(
+        h.burn_class
+            .triggers
+            .triggers()
+            .iter()
+            .all(|tr| c.effective_burn.triggers.triggers().contains(tr)),
+        "policy loosened signed trigger",
+    )?;
+    let target = a.message_ref();
+    let triggers = c.effective_burn.triggers.triggers();
+    let mut scope = BurnScope::Global;
+    let mut principal = None;
+    match &t.burn_authorization {
+        BurnAuthorization::TimeBased {
+            sequenced_at,
+            fired_at,
+        } => {
+            require(
+                *sequenced_at == a.delivered_at
+                    && *fired_at >= *sequenced_at
+                    && *fired_at <= t.time,
+                "invalid trigger times",
+            )?;
+            let mut due = c.secret_expiry.is_some_and(|at| at <= *fired_at);
+            for trigger in triggers {
+                due |= trigger_deadline(*trigger, *sequenced_at)?.is_some_and(|at| at <= *fired_at);
+            }
+            require(due, "time trigger not due")?;
+        }
+        BurnAuthorization::AcknowledgmentBased { acknowledgments } => {
+            require(
+                triggers.contains(&BurnTrigger::AfterAck) && !c.recipient_endpoints.is_empty(),
+                "ack trigger absent",
+            )?;
+            let receipts = resolve_receipts(
+                acknowledgments,
+                ReceiptKind::AcknowledgedByAgent,
+                target,
+                a.delivered_at,
+                t.time,
+                c,
+            )?;
+            let issuers: BTreeSet<_> = receipts.iter().map(|(id, _)| *id).collect();
+            require(
+                issuers == *c.recipient_endpoints && receipts.len() == issuers.len(),
+                "missing or duplicate acknowledgments",
+            )?;
+        }
+        BurnAuthorization::PerPrincipal { view_claims } => {
+            let limit = triggers
+                .iter()
+                .filter_map(|t| match t {
+                    BurnTrigger::ViewOnce => Some(1),
+                    BurnTrigger::AfterNReads { n } => Some(*n),
+                    _ => None,
+                })
+                .min()
+                .ok_or(Error::Contradicted("no read trigger"))?;
+            require(limit > 0, "zero read limit")?;
+            let receipts = resolve_receipts(
+                view_claims,
+                ReceiptKind::DispatchAttempted,
+                target,
+                a.delivered_at,
+                t.time,
+                c,
+            )?;
+            require(receipts.len() == limit as usize, "read count")?;
+            let principals: BTreeSet<_> = receipts.iter().map(|(_, p)| *p).collect();
+            require(principals.len() == 1, "views span principals")?;
+            principal = principals.first().copied();
+            scope = BurnScope::RecipientLocal;
+        }
+        BurnAuthorization::Explicit(request) => {
+            let d = c
+                .devices
+                .get(&request.statement.requester)
+                .ok_or(Error::Contradicted("unknown burner"))?;
+            let request = request.verify(&d.key)?;
+            require(
+                request.target == target
+                    && request.requested_at >= a.delivered_at
+                    && request.requested_at <= t.time,
+                "burn request binding",
+            )?;
+            if c.own_copy_principal == Some(d.principal) {
+                require(
+                    c.recipient_endpoints.iter().any(|id| {
+                        c.devices
+                            .get(id)
+                            .is_some_and(|device| device.principal == d.principal)
+                    }),
+                    "own-copy nonrecipient",
+                )?;
+                scope = BurnScope::RecipientLocal;
+                principal = Some(d.principal);
+            } else {
+                require(
+                    c.authorized_burners.contains(&d.principal),
+                    "burn right missing",
+                )?;
+            }
+        }
+        BurnAuthorization::Ceiling { policy_generation } => {
+            require(
+                *policy_generation == c.envelope.generation
+                    && c.envelope
+                        .ceiling_at(a.delivered_at)?
+                        .is_some_and(|end| t.time >= end),
+                "ceiling not in force or not due",
+            )?;
+        }
+        BurnAuthorization::RequestClose {
+            transitions,
+            acceptance_or_lapse,
+            window_end,
+        } => {
+            let close = c
+                .request_closure
+                .ok_or(Error::Contradicted("missing request decision"))?;
+            require(
+                close.request == h.request_id
+                    && close.closed_at <= t.time
+                    && close.closed_at >= a.delivered_at
+                    && !transitions.is_empty()
+                    && *transitions == close.transitions,
+                "request transition binding",
+            )?;
+            let mut unique = BTreeSet::new();
+            let mut operational = false;
+            for digest in transitions {
+                require(unique.insert(*digest), "duplicate transition")?;
+                let m = verify_state_message(*digest, h.space, c)?;
+                require(
+                    m.header.statement.request_id == h.request_id
+                        && m.annotation.statement.delivered_at <= close.closed_at,
+                    "transition belongs to another request or future",
+                )?;
+                operational |= matches!(
+                    m.header.statement.claimed_state_change,
+                    Some(StateChange::Complete | StateChange::Cancel | StateChange::DeadLetter)
+                );
+            }
+            require(operational, "missing operational close")?;
+            if close.dispute_closed {
+                require(
+                    triggers.contains(&BurnTrigger::OnDisputeClose)
+                        && *acceptance_or_lapse == close.acceptance_or_lapse
+                        && *window_end == close.window_end,
+                    "dispute proof mismatch",
+                )?;
+                let record = verify_state_message(
+                    acceptance_or_lapse.ok_or(Error::Contradicted("missing acceptance/lapse"))?,
+                    h.space,
+                    c,
+                )?;
+                let end = window_end.ok_or(Error::Contradicted("missing dispute window"))?;
+                require(
+                    record.header.statement.request_id == h.request_id
+                        && record.annotation.statement.delivered_at <= end
+                        && end <= close.closed_at,
+                    "dispute window not closed",
+                )?;
+            } else {
+                require(
+                    triggers.contains(&BurnTrigger::OnOperationalClose)
+                        && acceptance_or_lapse.is_none()
+                        && window_end.is_none(),
+                    "operational proof mismatch",
+                )?;
+            }
+        }
+        BurnAuthorization::SpaceClose { close_statement } => {
+            let digest = c
+                .authorized_space_close
+                .ok_or(Error::Contradicted("space close unauthorized"))?;
+            require(
+                triggers.contains(&BurnTrigger::OnSpaceClose)
+                    && *close_statement == *digest.as_bytes(),
+                "space close binding",
+            )?;
+            let m = verify_state_message(digest, h.space, c)?;
+            require(
+                m.annotation.statement.delivered_at >= a.delivered_at
+                    && m.annotation.statement.delivered_at <= t.time,
+                "space close time",
+            )?;
+        }
+    }
+    Ok(VerifiedTombstone {
+        tombstone: tombstone.clone(),
+        scope,
+        principal,
+    })
+}
+
+fn resolve_receipts(
+    refs: &[[u8; 32]],
+    kind: ReceiptKind,
+    target: MessageRef,
+    start: Timestamp,
+    end: Timestamp,
+    c: &BurnVerification<'_>,
+) -> Result<Vec<(DeviceId, PrincipalId)>, Error> {
+    require(!refs.is_empty(), "missing receipts")?;
+    let mut used = BTreeSet::new();
+    let mut result = Vec::new();
+    for digest in refs {
+        require(used.insert(*digest), "replayed receipt")?;
+        let receipt = c
+            .receipts
+            .iter()
+            .find(|r| receipt_digest(r).ok() == Some(*digest))
+            .ok_or(Error::Contradicted("receipt unavailable"))?;
+        let Issuer::Device(device) = receipt.statement.issuer() else {
+            return Err(Error::Contradicted(
+                "broker cannot attest recipient observation",
+            ));
+        };
+        require(
+            c.recipient_endpoints.contains(&device),
+            "nonrecipient receipt",
+        )?;
+        let authority = c
+            .devices
+            .get(&device)
+            .ok_or(Error::Contradicted("unknown receipt device"))?;
+        let r = receipt.verify(&authority.key)?;
+        require(
+            r.kind() == kind
+                && r.subject() == &ReceiptSubject::Message(target)
+                && r.observed_at() >= start
+                && r.observed_at() <= end,
+            "receipt binding",
+        )?;
+        result.push((device, authority.principal));
+    }
+    Ok(result)
+}
+
+fn verify_state_message<'a>(
+    digest: HeaderDigest,
+    space: SpaceId,
+    c: &'a BurnVerification<'a>,
+) -> Result<SequencedHeader<'a>, Error> {
+    let m = c
+        .state_messages
+        .iter()
+        .find(|m| m.header.digest().ok() == Some(digest))
+        .ok_or(Error::Contradicted("state message missing"))?;
+    let d = c
+        .devices
+        .get(&m.header.statement.sender_device)
+        .ok_or(Error::Contradicted("state signer unknown"))?;
+    m.header.verify(&d.key)?;
+    let a = m.annotation.verify(c.broker_key)?;
+    require(
+        m.header.statement.space == space && a.space == space && a.header_digest == digest,
+        "state annotation mismatch",
+    )?;
+    Ok(*m)
+}
+
+/// One chain per sending device per space, with independently sequenced space positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SenderChain {
+    pub space: SpaceId,
+    head: ChainHead,
+    last_seq: Seq,
+}
+impl SenderChain {
+    pub fn new(space: SpaceId, sender: DeviceId) -> Self {
+        Self {
+            space,
+            head: ChainHead {
+                sender,
+                position: 0,
+                link: ChainLink::GENESIS,
+            },
+            last_seq: Seq(0),
+        }
+    }
+    pub fn head(&self) -> ChainHead {
+        self.head
+    }
+    pub fn append(
+        &mut self,
+        seq: Seq,
+        header: &SignedHeader,
+        key: &VerifyingKey,
+    ) -> Result<(), Error> {
+        header
+            .verify(key)
+            .map_err(|_| Error::Contradicted("sender signature"))?;
+        require(
+            header.statement.space == self.space
+                && header.statement.sender_device == self.head.sender
+                && seq > self.last_seq
+                && header.statement.prev_link == self.head.link,
+            "sender chain gap or mismatch",
+        )?;
+        let n = self
+            .head
+            .position
+            .checked_add(1)
+            .ok_or(Error::Invalid("chain overflow"))?;
+        self.head = ChainHead {
+            sender: self.head.sender,
+            position: n,
+            link: self.head.link.next(n, header)?,
+        };
+        self.last_seq = seq;
+        Ok(())
+    }
+    pub fn append_tombstone(
+        &mut self,
+        t: &VerifiedTombstone,
+        key: &VerifyingKey,
+    ) -> Result<(), Error> {
+        self.append(
+            t.record().statement.seq,
+            &t.record().statement.signed_header,
+            key,
+        )
+    }
+    pub fn compare_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), Error> {
+        require(
+            checkpoint.space == self.space
+                && checkpoint.position >= self.last_seq
+                && checkpoint.chain_heads.contains(&self.head),
+            "checkpoint reveals missing or conflicting chain head",
+        )
+    }
+    /// Resume beyond a compacted range ONLY from its all-member covering checkpoint.
+    pub fn resume(proof: &CoveringCheckpoint, sender: DeviceId) -> Result<Self, Error> {
+        let head = proof
+            .checkpoint
+            .chain_heads
+            .iter()
+            .find(|h| h.sender == sender)
+            .copied()
+            .ok_or(Error::Contradicted("sender missing from checkpoint"))?;
+        Ok(Self {
+            space: proof.checkpoint.space,
+            head,
+            last_seq: proof.checkpoint.position,
+        })
+    }
+}
+
+pub fn verify_checkpoint<'a>(
+    signed: &'a Signed<Checkpoint>,
+    devices: &DeviceRoster,
+    expected_space: SpaceId,
+    expected_epoch: u64,
+    epoch_authenticator: [u8; 32],
+) -> Result<&'a Checkpoint, Error> {
+    let c = &signed.statement;
+    let d = devices
+        .get(&c.signer)
+        .ok_or(Error::Contradicted("checkpoint signer unknown"))?;
+    signed
+        .verify(&d.key)
+        .map_err(|_| Error::Contradicted("checkpoint signature"))?;
+    require(
+        c.space == expected_space
+            && c.epoch == expected_epoch
+            && c.epoch_authenticator == epoch_authenticator,
+        "checkpoint epoch disagreement",
+    )?;
+    require(
+        c.chain_heads.windows(2).all(|p| p[0].sender < p[1].sender)
+            && c.chain_heads.iter().all(|h| h.position > 0),
+        "noncanonical chain heads",
+    )?;
+    Ok(c)
+}
+
+pub fn compare_checkpoints(a: &Checkpoint, b: &Checkpoint) -> Result<(), Error> {
+    require(a.space == b.space, "checkpoint space mismatch")?;
+    if a.epoch == b.epoch {
+        require(a.epoch_authenticator == b.epoch_authenticator, "epoch fork")?;
+    }
+    if a.position == b.position {
+        require(
+            a.chain_heads == b.chain_heads && a.epoch == b.epoch,
+            "checkpoint fork",
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct CoveringCheckpoint {
+    checkpoint: Checkpoint,
+}
+impl CoveringCheckpoint {
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.checkpoint
+    }
+}
+
+/// Every current member principal, represented by one authenticated device, signs the same
+/// coverage. Empty membership never vacuously authorizes compaction.
+pub fn covering_checkpoint(
+    checkpoints: &[Signed<Checkpoint>],
+    members: &BTreeSet<PrincipalId>,
+    devices: &DeviceRoster,
+    space: SpaceId,
+    epoch: u64,
+    authenticator: [u8; 32],
+) -> Result<CoveringCheckpoint, Error> {
+    if members.is_empty() || checkpoints.is_empty() {
+        return Err(Error::CompactionPending);
+    }
+    let mut signed_by = BTreeSet::new();
+    let mut first = None;
+    for signed in checkpoints {
+        let c = verify_checkpoint(signed, devices, space, epoch, authenticator)?;
+        let d = devices.get(&c.signer).ok_or(Error::CompactionPending)?;
+        require(members.contains(&d.principal), "nonmember checkpoint")?;
+        signed_by.insert(d.principal);
+        if let Some(f) = first {
+            compare_checkpoints(f, c)?;
+            require(f.position == c.position, "different compaction coverage")?;
+        } else {
+            first = Some(c);
+        }
+    }
+    if signed_by != *members {
+        return Err(Error::CompactionPending);
+    }
+    Ok(CoveringCheckpoint {
+        checkpoint: first.ok_or(Error::CompactionPending)?.clone(),
+    })
+}
+
+/// Compact a fully verified sender range that ends at the covering checkpoint. The caller
+/// stores the proof beside the compact records and resumes at the checkpoint, not by treating
+/// unauthenticated `{seq, link}` pairs as independently verified headers.
+pub fn compact_tombstones(
+    enabled: bool,
+    proof: &CoveringCheckpoint,
+    chain: &SenderChain,
+    tombstones: &[(VerifiedTombstone, ChainHead)],
+) -> Result<Vec<CompactTombstone>, Error> {
+    if !enabled {
+        return Err(Error::Refused(rtk_types::Outcome::PolicyDenied));
+    }
+    chain.compare_checkpoint(&proof.checkpoint)?;
+    let mut last = Seq(0);
+    let mut compact = Vec::new();
+    for (t, head) in tombstones {
+        let record = &t.record().statement;
+        require(
+            record.seq > last
+                && record.seq <= proof.checkpoint.position
+                && record.signed_header.statement.space == proof.checkpoint.space
+                && head.sender == chain.head.sender
+                && record.signed_header.statement.sender_device == head.sender
+                && head.position <= chain.head.position
+                && head.position > 0,
+            "compaction coverage mismatch",
+        )?;
+        require(
+            record
+                .signed_header
+                .statement
+                .prev_link
+                .next(head.position, &record.signed_header)?
+                == head.link,
+            "compact link mismatch",
+        )?;
+        compact.push(CompactTombstone {
+            seq: record.seq,
+            link: head.link,
+        });
+        last = record.seq;
+    }
+    Ok(compact)
+}
+
+/// Scheduling is a decision only; the driver performs the exchanges on all named paths.
+pub fn checkpoint_required(
+    now: Timestamp,
+    last_exchange: Option<Timestamp>,
+    cadence: rtk_types::DurationMs,
+    requested: bool,
+    policy_high_risk: bool,
+) -> bool {
+    requested
+        || policy_high_risk
+        || last_exchange.is_none_or(|last| now.checked_since(last).is_none_or(|age| age >= cadence))
+}

@@ -1,0 +1,314 @@
+mod common;
+use common::*;
+use rtk_crypto::{BrokerFrankingKey, FrankingKey, FrankingTag, SeededRng, commit};
+use rtk_proto::*;
+use rtk_retention::{Error, audit::*, receipts::*, report::*};
+use rtk_types::{EvidenceStatus, Generation, HasOutcome, Outcome, Seq};
+use zeroize::Zeroizing;
+
+#[test]
+fn fifteen_receipts_are_issuer_labeled_and_never_imply_later_observations() {
+    let f = Fixture::new([]);
+    let roles = [
+        IssuerRole::Broker,
+        IssuerRole::Endpoint,
+        IssuerRole::TierCWrapper,
+        IssuerRole::Agent,
+        IssuerRole::Executor,
+        IssuerRole::Reconciler,
+        IssuerRole::BridgeEndpoint,
+        IssuerRole::Custodian,
+    ];
+    for kind in ReceiptKind::ALL {
+        for role in roles {
+            let (issuer, key) = if role == IssuerRole::Broker {
+                (
+                    Issuer::Broker(BrokerId::from_key(&f.broker_public)),
+                    &f.broker,
+                )
+            } else {
+                (Issuer::Device(device(1)), &f.sender)
+            };
+            let result = issue(
+                role,
+                kind,
+                ReceiptSubject::Message(reference(1)),
+                issuer,
+                time(1),
+                key,
+            );
+            // Independent expected role table from §9.2 (not may_issue's result).
+            let allowed = match kind {
+                ReceiptKind::AcceptedByBroker | ReceiptKind::LinkRedeemed => {
+                    role == IssuerRole::Broker
+                }
+                ReceiptKind::DeliveredToEndpoint
+                | ReceiptKind::Validated
+                | ReceiptKind::DispatchAttempted
+                | ReceiptKind::InjectedIntoContext
+                | ReceiptKind::NoticeSent => role == IssuerRole::Endpoint,
+                ReceiptKind::WrittenToPty => role == IssuerRole::TierCWrapper,
+                ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon => {
+                    role == IssuerRole::Agent
+                }
+                ReceiptKind::OutcomeUnknown => {
+                    matches!(role, IssuerRole::Executor | IssuerRole::Reconciler)
+                }
+                ReceiptKind::Burned => true,
+                ReceiptKind::WebhookDelivered => {
+                    matches!(role, IssuerRole::Broker | IssuerRole::Endpoint)
+                }
+                ReceiptKind::BridgePosted => role == IssuerRole::BridgeEndpoint,
+                ReceiptKind::SecretUsed => role == IssuerRole::Custodian,
+            };
+            if allowed {
+                let r = result.unwrap();
+                verify(&r, role, issuer, &key.verifying_key()).unwrap();
+                assert_eq!(r.statement.kind(), kind);
+            } else {
+                assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+            }
+        }
+        assert!(!meaning(kind).is_empty());
+    }
+    assert!(meaning(ReceiptKind::WrittenToPty).contains("not injection"));
+    assert!(meaning(ReceiptKind::WebhookDelivered).contains("nothing follows"));
+    assert!(meaning(ReceiptKind::LinkRedeemed).contains("does not claim decryption"));
+    assert!(ReceiptKind::Burned.is_claim());
+    assert!(!ReceiptKind::DeliveredToEndpoint.is_claim());
+}
+
+#[test]
+fn audit_all_metadata_events_are_signed_chained_and_witness_checked() {
+    let f = Fixture::new([]);
+    let mut log = AuditLog::new(Scope::Space(space()));
+    let mut records = Vec::new();
+    for (i, kind) in AuditKind::ALL.into_iter().enumerate() {
+        let signed = log
+            .prepare(
+                AuditEvent {
+                    kind,
+                    subject: AuditSubject::Message(reference(1)),
+                    actor: Some(device(1)),
+                    at: time(i as u64),
+                },
+                Generation(1),
+                &f.broker,
+            )
+            .unwrap();
+        assert_eq!(log.apply(&signed, &f.broker_public).unwrap().kind, kind);
+        let bytes = rtk_codec::to_vec(&signed).unwrap();
+        assert_eq!(decode_record(&bytes).unwrap(), signed);
+        assert!(
+            !bytes
+                .windows(b"PLAINTEXT_CANARY".len())
+                .any(|s| s == b"PLAINTEXT_CANARY")
+        );
+        records.push(signed);
+    }
+    let head = log.signed_head(&f.broker).unwrap();
+    head.verify(&f.broker_public).unwrap();
+    let witnessed = head.statement.head;
+    let mut replay = AuditLog::new(Scope::Space(space()));
+    for record in &records {
+        replay.apply(record, &f.broker_public).unwrap();
+    }
+    replay.check_witnessed_head(&witnessed).unwrap();
+    assert!(matches!(
+        replay.apply(&records[0], &f.broker_public),
+        Err(Error::Contradicted(_))
+    ));
+    let mut rewrite = AuditLog::new(Scope::Space(space()));
+    for (i, record) in records.iter().enumerate() {
+        let old: AuditEvent = rtk_codec::from_slice(record.statement.entry.body()).unwrap();
+        let changed = AuditEvent {
+            at: time(i as u64 + 1),
+            ..old
+        };
+        let record = rewrite.prepare(changed, Generation(1), &f.broker).unwrap();
+        rewrite.apply(&record, &f.broker_public).unwrap();
+    }
+    assert!(matches!(
+        rewrite.check_witnessed_head(&witnessed),
+        Err(Error::Contradicted(_))
+    ));
+    let mut corrupt = records[0].clone();
+    corrupt.statement.broker = BrokerId::from_key(&f.sender.verifying_key());
+    assert!(
+        AuditLog::new(Scope::Space(space()))
+            .apply(&corrupt, &f.broker_public)
+            .is_err()
+    );
+}
+
+fn report_fixture(f: &Fixture, text: &str, seed: u64, key: &BrokerFrankingKey) -> FrankedReport {
+    let body = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: text.into(),
+            supersedes: None,
+        }),
+        FrankingKey::generate(&mut SeededRng::from_u64(seed)),
+    );
+    let mut h = header([]);
+    h.content_commitment = commit(
+        &body.franking_key,
+        &h.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
+    let h = Signed::sign(h, &f.sender).unwrap();
+    let record = frank_at_broker(&h, &f.sender.verifying_key(), 1, Seq(1), time(0), key).unwrap();
+    let mut a = annotation(&h, Seq(1), time(0), &f.broker).statement;
+    a.franking_tag = record.tag;
+    FrankedReport::from_body(&body, h, Signed::sign(a, &f.broker).unwrap()).unwrap()
+}
+
+#[test]
+fn reports_verify_opening_signature_tag_context_and_independent_adjacent_messages() {
+    let f = Fixture::new([]);
+    let key = BrokerFrankingKey::from_bytes([9; 32]);
+    let report = report_fixture(&f, "yes", 1, &key);
+    let same_content = report_fixture(&f, "yes", 2, &key);
+    assert_ne!(
+        report.header().statement.content_commitment,
+        same_content.header().statement.content_commitment
+    );
+    for adjacent in [&report, &same_content] {
+        let verified =
+            verify_report(adjacent, &f.sender.verifying_key(), &f.broker_public, &key).unwrap();
+        assert_eq!(verified.sender, device(1));
+        assert_eq!(verified.evidence, EvidenceStatus::Unreviewed);
+        let encoded = adjacent.encode().unwrap();
+        let decoded = FrankedReport::decode(&encoded).unwrap();
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        verify_report(&decoded, &f.sender.verifying_key(), &f.broker_public, &key).unwrap();
+    }
+    let forged = FrankedReport::from_parts(
+        Zeroizing::new(b"different content".to_vec()),
+        FrankingKey::from_bytes(*report.opening().expose_secret()),
+        report.header().clone(),
+        report.annotation().clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_report(&forged, &f.sender.verifying_key(), &f.broker_public, &key)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let wrong_key = FrankedReport::from_parts(
+        Zeroizing::new(report.plaintext().to_vec()),
+        FrankingKey::from_bytes([0; 32]),
+        report.header().clone(),
+        report.annotation().clone(),
+    )
+    .unwrap();
+    assert!(
+        verify_report(
+            &wrong_key,
+            &f.sender.verifying_key(),
+            &f.broker_public,
+            &key
+        )
+        .is_err()
+    );
+    for field in 0..4 {
+        let mut a = report.annotation().statement.clone();
+        match field {
+            0 => a.seq = Seq(2),
+            1 => a.epoch += 1,
+            2 => a.space = rtk_types::SpaceId::from_bytes([9; 16]),
+            _ => a.franking_tag = FrankingTag([0; 32]),
+        }
+        let altered = FrankedReport::from_parts(
+            Zeroizing::new(report.plaintext().to_vec()),
+            FrankingKey::from_bytes(*report.opening().expose_secret()),
+            report.header().clone(),
+            Signed::sign(a, &f.broker).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            verify_report(&altered, &f.sender.verifying_key(), &f.broker_public, &key).is_err()
+        );
+    }
+    assert!(
+        verify_report(
+            &report,
+            &f.recipient.verifying_key(),
+            &f.broker_public,
+            &key
+        )
+        .is_err()
+    );
+    assert!(
+        verify_report(
+            &report,
+            &f.sender.verifying_key(),
+            &f.sender.verifying_key(),
+            &key
+        )
+        .is_err()
+    );
+    assert!(REPORTING_LABEL.contains("unreviewed"));
+    assert!(REPORTING_LIMITS.contains("cannot reverse"));
+}
+
+#[test]
+fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
+    let mut r = Reportability::new(reference(1));
+    assert_eq!(
+        r.preserve(false, true, true).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        r.preserve(true, true, false).unwrap_err().outcome(),
+        Outcome::JournalUnavailable
+    );
+    assert!(matches!(
+        r.preserve(true, false, true),
+        Err(Error::ReportingDisabled)
+    ));
+    let preservation = r.preserve(true, true, true).unwrap();
+    assert!(preservation.declassification && preservation.ledger_required);
+    r.burn();
+    assert!(r.authorize(true, true, false, false, true).is_ok());
+    assert_eq!(
+        r.preserve(true, true, true).unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    assert_eq!(
+        r.authorize(true, false, false, false, true)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        r.authorize(true, true, true, true, true)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        r.authorize(true, true, false, false, false)
+            .unwrap_err()
+            .outcome(),
+        Outcome::JournalUnavailable
+    );
+    assert!(
+        r.authorize(true, true, true, false, true)
+            .unwrap()
+            .host_exposure_mark
+    );
+    let mut unpreserved = Reportability::new(reference(1));
+    unpreserved.burn();
+    assert_eq!(
+        unpreserved
+            .authorize(true, true, false, false, true)
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    assert!(matches!(
+        r.authorize(false, true, false, false, true),
+        Err(Error::ReportingDisabled)
+    ));
+}

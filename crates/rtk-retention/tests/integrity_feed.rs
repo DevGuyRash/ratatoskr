@@ -1,0 +1,563 @@
+mod common;
+use common::*;
+use rtk_proto::*;
+use rtk_retention::{Error, feed::*, integrity::*, policy::BurnScope};
+use rtk_types::{BurnTrigger::*, DurationMs, Generation, HasOutcome, Outcome, Seq, defaults};
+use std::collections::BTreeSet;
+
+#[test]
+fn all_seven_tombstone_authorizations_reject_forgery() {
+    // 1. Time-based: bind both sequencer times and reject premature firing.
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let valid = f.tombstone(
+        BurnAuthorization::TimeBased {
+            sequenced_at: time(0),
+            fired_at: day(1),
+        },
+        day(1),
+    );
+    verify_tombstone(&valid, &f.context()).unwrap();
+    assert_contradicted(verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: time(1),
+            },
+            day(1),
+        ),
+        &f.context(),
+    ));
+    let mut forged = valid.clone();
+    forged.statement.seq = Seq(2);
+    assert_contradicted(verify_tombstone(&forged, &f.context()));
+
+    // 2. Acknowledgments: every endpoint, signed, unique, subject-bound.
+    let mut f = Fixture::new([AfterAck]);
+    f.receipts
+        .push(f.receipt(ReceiptKind::AcknowledgedByAgent, day(1)));
+    let digest = receipt_digest(&f.receipts[0]).unwrap();
+    verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::AcknowledgmentBased {
+                acknowledgments: vec![digest],
+            },
+            day(1),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    for refs in [vec![], vec![[99; 32]], vec![digest, digest]] {
+        assert_contradicted(verify_tombstone(
+            &f.tombstone(
+                BurnAuthorization::AcknowledgmentBased {
+                    acknowledgments: refs,
+                },
+                day(1),
+            ),
+            &f.context(),
+        ));
+    }
+    f.endpoints.insert(device(3));
+    assert_contradicted(verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::AcknowledgmentBased {
+                acknowledgments: vec![digest],
+            },
+            day(1),
+        ),
+        &f.context(),
+    ));
+
+    // 3. Per principal: count attempts, not acknowledgments; never a global notice.
+    let mut f = Fixture::new([AfterNReads { n: 2 }]);
+    f.receipts = vec![
+        f.receipt(ReceiptKind::DispatchAttempted, time(1)),
+        f.receipt(ReceiptKind::DispatchAttempted, time(2)),
+    ];
+    let refs: Vec<_> = f
+        .receipts
+        .iter()
+        .map(|r| receipt_digest(r).unwrap())
+        .collect();
+    let verified = verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::PerPrincipal {
+                view_claims: refs.clone(),
+            },
+            time(2),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    assert_eq!(verified.scope(), BurnScope::RecipientLocal);
+    assert_eq!(verified.principal(), Some(principal(2)));
+    assert!(verified.notice().is_err());
+    assert_contradicted(verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::PerPrincipal {
+                view_claims: vec![refs[0]],
+            },
+            time(2),
+        ),
+        &f.context(),
+    ));
+    let ack = f.receipt(ReceiptKind::AcknowledgedByAgent, time(2));
+    f.receipts.push(ack);
+    assert_contradicted(verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::PerPrincipal {
+                view_claims: vec![refs[0], receipt_digest(&f.receipts[2]).unwrap()],
+            },
+            time(2),
+        ),
+        &f.context(),
+    ));
+
+    // 4. Explicit: signature AND historical effective burn right are required.
+    let mut f = Fixture::new([]);
+    let request = Signed::sign(
+        BurnRequest {
+            target: f.annotation.statement.message_ref(),
+            requester: device(1),
+            requested_at: day(1),
+        },
+        &f.sender,
+    )
+    .unwrap();
+    let explicit = f.tombstone(BurnAuthorization::Explicit(request), day(1));
+    verify_tombstone(&explicit, &f.context()).unwrap();
+    f.burners.clear();
+    assert_contradicted(verify_tombstone(&explicit, &f.context()));
+
+    // 5. Ceiling: the current policy generation, not the header's historic generation.
+    let f = Fixture::new([]);
+    verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::Ceiling {
+                policy_generation: Generation(1),
+            },
+            day(90),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    for (generation, at) in [(Generation(2), day(90)), (Generation(1), day(89))] {
+        assert_contradicted(verify_tombstone(
+            &f.tombstone(
+                BurnAuthorization::Ceiling {
+                    policy_generation: generation,
+                },
+                at,
+            ),
+            &f.context(),
+        ));
+    }
+
+    // 6. Request-close: signed, bound transitions plus the driver's authorized lifecycle.
+    let f = Fixture::new([OnOperationalClose, OnDisputeClose]);
+    let mut close_header = header([]);
+    close_header.claimed_state_change = Some(StateChange::Cancel);
+    let close_header = Signed::sign(close_header, &f.sender).unwrap();
+    let close_annotation = annotation(&close_header, Seq(2), day(1), &f.broker);
+    let mut accept_header = header([]);
+    accept_header.claimed_state_change = Some(StateChange::Accept);
+    let accept_header = Signed::sign(accept_header, &f.sender).unwrap();
+    let accept_annotation = annotation(&accept_header, Seq(3), day(2), &f.broker);
+    let states = [
+        SequencedHeader {
+            header: &close_header,
+            annotation: &close_annotation,
+        },
+        SequencedHeader {
+            header: &accept_header,
+            annotation: &accept_annotation,
+        },
+    ];
+    let close_digest = close_header.digest().unwrap();
+    let accept_digest = accept_header.digest().unwrap();
+    let mut close = RequestClosure {
+        request: f.header.statement.request_id,
+        transitions: vec![close_digest],
+        acceptance_or_lapse: None,
+        window_end: None,
+        closed_at: day(1),
+        dispute_closed: false,
+    };
+    let mut context = f.context();
+    context.state_messages = &states;
+    context.request_closure = Some(&close);
+    verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::RequestClose {
+                transitions: vec![close_digest],
+                acceptance_or_lapse: None,
+                window_end: None,
+            },
+            day(1),
+        ),
+        &context,
+    )
+    .unwrap();
+    assert_contradicted(verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::RequestClose {
+                transitions: vec![],
+                acceptance_or_lapse: None,
+                window_end: None,
+            },
+            day(1),
+        ),
+        &context,
+    ));
+    close.dispute_closed = true;
+    close.acceptance_or_lapse = Some(accept_digest);
+    close.window_end = Some(day(32));
+    close.closed_at = day(32);
+    let mut context = f.context();
+    context.state_messages = &states;
+    context.request_closure = Some(&close);
+    let auth = BurnAuthorization::RequestClose {
+        transitions: vec![close_digest],
+        acceptance_or_lapse: Some(accept_digest),
+        window_end: Some(day(32)),
+    };
+    verify_tombstone(&f.tombstone(auth.clone(), day(32)), &context).unwrap();
+    assert_contradicted(verify_tombstone(&f.tombstone(auth, day(31)), &context));
+    assert_contradicted(verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::RequestClose {
+                transitions: vec![close_digest],
+                acceptance_or_lapse: Some(accept_digest),
+                window_end: None,
+            },
+            day(32),
+        ),
+        &context,
+    ));
+
+    // 7. Space-close: authorized statement, signed and sequenced, for this space.
+    let f = Fixture::new([OnSpaceClose]);
+    let mut close_header = header([]);
+    close_header.kind = rtk_types::Kind::Control;
+    let close_header = Signed::sign(close_header, &f.sender).unwrap();
+    let close_annotation = annotation(&close_header, Seq(2), day(1), &f.broker);
+    let states = [SequencedHeader {
+        header: &close_header,
+        annotation: &close_annotation,
+    }];
+    let close_digest = close_header.digest().unwrap();
+    let mut context = f.context();
+    context.state_messages = &states;
+    context.authorized_space_close = Some(close_digest);
+    verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::SpaceClose {
+                close_statement: *close_digest.as_bytes(),
+            },
+            day(1),
+        ),
+        &context,
+    )
+    .unwrap();
+    assert_contradicted(verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::SpaceClose {
+                close_statement: [3; 32],
+            },
+            day(1),
+        ),
+        &context,
+    ));
+    context.authorized_space_close = None;
+    assert_contradicted(verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::SpaceClose {
+                close_statement: *close_digest.as_bytes(),
+            },
+            day(1),
+        ),
+        &context,
+    ));
+}
+fn assert_contradicted<T>(result: Result<T, Error>) {
+    assert!(matches!(result, Err(Error::Contradicted(_))));
+}
+
+#[test]
+fn floor_and_secret_expiry_verified_with_sequencer_time() {
+    let mut f = Fixture::new([]);
+    f.envelope = envelope(7, Some(90));
+    let mut c = f.context();
+    c.secret_expiry = Some(day(1));
+    let auth = BurnAuthorization::TimeBased {
+        sequenced_at: time(0),
+        fired_at: day(1),
+    };
+    assert_contradicted(verify_tombstone(&f.tombstone(auth.clone(), day(1)), &c));
+    verify_tombstone(&f.tombstone(auth, day(7)), &c).unwrap();
+}
+
+#[test]
+fn sender_chain_detects_dropped_middle_and_withheld_final_across_burns() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let mut chain = SenderChain::new(space(), device(1));
+    let mut headers = Vec::new();
+    for seq in 1..=4 {
+        let mut h = header([AtTime { at: day(1) }]);
+        h.prev_link = chain.head().link;
+        let h = Signed::sign(h, &f.sender).unwrap();
+        chain
+            .append(Seq(seq), &h, &f.sender.verifying_key())
+            .unwrap();
+        headers.push(h);
+    }
+    let mut verifier = SenderChain::new(space(), device(1));
+    verifier
+        .append(Seq(1), &headers[0], &f.sender.verifying_key())
+        .unwrap();
+    assert_contradicted(verifier.append(Seq(3), &headers[2], &f.sender.verifying_key()));
+    let checkpoint = Checkpoint {
+        space: space(),
+        position: Seq(4),
+        chain_heads: vec![chain.head()],
+        epoch: 1,
+        epoch_authenticator: [1; 32],
+        signer: device(1),
+    };
+    assert_contradicted(verifier.compare_checkpoint(&checkpoint));
+    for (i, h) in headers.iter().enumerate().skip(1) {
+        let annotation = annotation(h, Seq(i as u64 + 1), time(0), &f.broker);
+        let mut c = f.context();
+        c.annotation = &annotation;
+        c.effective_burn = &h.statement.burn_class;
+        let t = Signed::sign(
+            Tombstone {
+                seq: annotation.statement.seq,
+                signed_header: h.clone(),
+                burn_authorization: BurnAuthorization::TimeBased {
+                    sequenced_at: time(0),
+                    fired_at: day(1),
+                },
+                time: day(1),
+            },
+            &f.broker,
+        )
+        .unwrap();
+        verifier
+            .append_tombstone(
+                &verify_tombstone(&t, &c).unwrap(),
+                &f.sender.verifying_key(),
+            )
+            .unwrap();
+    }
+    verifier.compare_checkpoint(&checkpoint).unwrap();
+    assert_eq!(verifier.head(), chain.head());
+}
+
+#[test]
+fn checkpoints_require_all_members_and_compaction_resumes_chain() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let t = verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: day(1),
+            },
+            day(1),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    let mut chain = SenderChain::new(space(), device(1));
+    chain
+        .append_tombstone(&t, &f.sender.verifying_key())
+        .unwrap();
+    let checkpoint = Checkpoint {
+        space: space(),
+        position: Seq(1),
+        chain_heads: vec![chain.head()],
+        epoch: 1,
+        epoch_authenticator: [4; 32],
+        signer: device(1),
+    };
+    let first = Signed::sign(checkpoint.clone(), &f.sender).unwrap();
+    let second = Signed::sign(
+        Checkpoint {
+            signer: device(2),
+            ..checkpoint.clone()
+        },
+        &f.recipient,
+    )
+    .unwrap();
+    let members = BTreeSet::from([principal(1), principal(2)]);
+    assert!(matches!(
+        covering_checkpoint(
+            std::slice::from_ref(&first),
+            &members,
+            &f.devices,
+            space(),
+            1,
+            [4; 32]
+        ),
+        Err(Error::CompactionPending)
+    ));
+    let proof =
+        covering_checkpoint(&[first, second], &members, &f.devices, space(), 1, [4; 32]).unwrap();
+    let compact = compact_tombstones(true, &proof, &chain, &[(t, chain.head())]).unwrap();
+    assert_eq!(
+        compact,
+        vec![CompactTombstone {
+            seq: Seq(1),
+            link: chain.head().link
+        }]
+    );
+    let mut resumed = SenderChain::resume(&proof, device(1)).unwrap();
+    let mut next = header([]);
+    next.prev_link = chain.head().link;
+    let next = Signed::sign(next, &f.sender).unwrap();
+    resumed
+        .append(Seq(2), &next, &f.sender.verifying_key())
+        .unwrap();
+    chain
+        .append(Seq(2), &next, &f.sender.verifying_key())
+        .unwrap();
+    assert_eq!(chain.head(), resumed.head());
+    let mut fork = checkpoint.clone();
+    fork.epoch_authenticator = [5; 32];
+    assert_contradicted(compare_checkpoints(&checkpoint, &fork));
+    let mut fork = checkpoint.clone();
+    fork.chain_heads[0].link = ChainLink([0; 32]);
+    assert_contradicted(compare_checkpoints(&checkpoint, &fork));
+    assert!(checkpoint_required(
+        time(10),
+        Some(time(9)),
+        DurationMs::from_millis(10),
+        false,
+        true
+    ));
+    assert!(checkpoint_required(
+        time(10),
+        Some(time(0)),
+        DurationMs::from_millis(10),
+        false,
+        false
+    ));
+}
+
+fn burn_entry(f: &Fixture) -> (VerifiedTombstone, JournalEntry) {
+    let t = verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: day(1),
+            },
+            day(1),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    let event = AuthorityEvent::Burn(t.notice().unwrap());
+    let entry = JournalEntry::after(
+        &JournalHead::genesis(Scope::Space(space())),
+        Generation(1),
+        DedupKey([1; 32]),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    (t, entry)
+}
+
+#[test]
+fn burn_feed_is_ordered_first_in_catchup_and_every_gate_checks_freshness() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let (t, entry) = burn_entry(&f);
+    let mut feed = BurnFeed::new(space());
+    assert!(!feed.catch_up_ready());
+    let signed_head = Signed::sign(
+        BurnFeedHead {
+            space: space(),
+            journal: FeedHead {
+                position: 1,
+                hash: entry.hash().0,
+            },
+            through: Seq(10),
+            at: day(1),
+        },
+        &f.broker,
+    )
+    .unwrap();
+    assert_contradicted(feed.finish_sync(&signed_head, &f.broker_public, day(1)));
+    assert_contradicted(feed.apply(&entry, None, false));
+    let effects = feed.apply(&entry, Some(&t), true).unwrap().unwrap();
+    assert!(
+        effects.remove_plaintext_and_message_keys
+            && effects.remove_ciphertext_and_queue_entries
+            && effects.remove_attachment_chunks_and_keys
+            && effects.remove_search_entries_and_notification_flags
+            && effects.remove_archive_wrappings
+            && effects.redact_managed_quotes
+            && effects.stop_egress_bridge_notify_retries
+            && effects.revoke_snapshot_serving
+            && effects.force_mls_update
+    );
+    assert!(!feed.catch_up_ready());
+    feed.finish_sync(&signed_head, &f.broker_public, day(1))
+        .unwrap();
+    assert!(feed.catch_up_ready());
+    for action in [
+        GatedAction::Quote { reply: Seq(10) },
+        GatedAction::Egress,
+        GatedAction::BridgePost,
+        GatedAction::Notify,
+        GatedAction::GatewayDerivative,
+    ] {
+        feed.check_default_gate(
+            action,
+            day(1).saturating_add(defaults::BURN_SYNC_MAX_STALENESS),
+        )
+        .unwrap();
+        assert!(
+            feed.check_default_gate(action, day(1).saturating_add(DurationMs::from_mins(16)))
+                .is_err()
+        );
+        assert_eq!(
+            feed.check_gate(action, day(1), DurationMs::from_hours(25))
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "bound-violated:burn-sync-max-staleness"
+        );
+    }
+    assert_eq!(
+        feed.check_default_gate(GatedAction::Quote { reply: Seq(11) }, day(1))
+            .unwrap_err()
+            .outcome(),
+        Outcome::QuoteHiddenSyncRequired
+    );
+    assert_contradicted(feed.apply(&entry, Some(&t), false));
+}
+
+#[test]
+fn nonburn_authority_positions_explain_sparse_burns_but_missing_entries_do_not() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let (t, entry) = burn_entry(&f);
+    let event = AuthorityEvent::PolicyGeneration {
+        space: space(),
+        generation: Generation(2),
+        policy: vec![1],
+    };
+    let second = JournalEntry::after(
+        &entry.head(),
+        Generation(1),
+        DedupKey([2; 32]),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    let mut feed = BurnFeed::new(space());
+    assert_contradicted(feed.apply(&second, None, false));
+    feed.apply(&entry, Some(&t), false).unwrap();
+    assert!(feed.apply(&second, None, false).unwrap().is_none());
+    assert_eq!(feed.journal_head().position, 2);
+    let decoded = decode_entry(&rtk_codec::to_vec(&second).unwrap()).unwrap();
+    assert_eq!(decoded, second);
+}

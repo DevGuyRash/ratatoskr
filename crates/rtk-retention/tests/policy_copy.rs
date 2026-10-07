@@ -1,0 +1,541 @@
+mod common;
+use common::*;
+use rtk_retention::{Error, copy::*, limits::*, policy::*};
+use rtk_types::{BurnClass, BurnTrigger::*, DurationMs, Generation, HasOutcome, Outcome, defaults};
+
+#[test]
+fn envelope_defaults_prohibited_infinite_ceiling_and_default_trigger() {
+    let e = Envelope::new(DurationMs::ZERO, Ceiling::Default, true, Generation(1)).unwrap();
+    assert_eq!(e.retention.ceiling(), Some(defaults::BURN_CEILING));
+    assert_eq!(
+        Envelope::new(DurationMs::ZERO, Ceiling::Default, false, Generation(1))
+            .unwrap()
+            .retention
+            .ceiling(),
+        None
+    );
+    assert!(
+        Envelope::new(
+            DurationMs::from_days(30),
+            Ceiling::Finite(DurationMs::from_days(7)),
+            true,
+            Generation(1)
+        )
+        .is_err()
+    );
+    for trigger in [AfterAck, OnOperationalClose, OnDisputeClose] {
+        assert_eq!(
+            envelope(0, None)
+                .validate_allowed(&BurnClass::new([trigger]))
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "prohibited-combination:PC-11"
+        );
+    }
+    assert!(
+        e.validate_default(
+            &class([AfterDuration {
+                after: DurationMs::from_days(91)
+            }]),
+            time(0)
+        )
+        .is_err()
+    );
+    assert!(check_send(&e, &class([AfterNReads { n: 0 }]), time(0)).is_err());
+}
+
+#[test]
+fn five_policy_levels_and_later_tightening_preserve_restrictions() {
+    let space = class([AfterDuration {
+        after: DurationMs::from_days(20),
+    }]);
+    let thread = class([AfterDuration {
+        after: DurationMs::from_days(10),
+    }]);
+    let message = class([AfterDuration {
+        after: DurationMs::from_days(7),
+    }]);
+    let copy = class([ViewOnce]);
+    let attachment = class([AfterDuration {
+        after: DurationMs::from_days(2),
+    }]);
+    let resolved = resolve_policy(&space, Some(&thread), &message, &copy, &attachment);
+    assert!(
+        !resolved
+            .message
+            .triggers
+            .triggers()
+            .contains(&space.triggers.triggers()[0])
+    );
+    assert!(resolved.recipient_copy.is_per_principal());
+    assert!(
+        resolved
+            .attachment
+            .triggers
+            .triggers()
+            .contains(&AfterDuration {
+                after: DurationMs::from_days(2)
+            })
+    );
+    let tightened = tighten(&message, &attachment);
+    let loosened = tighten(&tightened, &space);
+    assert_eq!(
+        evaluate(
+            &envelope(0, Some(90)),
+            &loosened,
+            time(0),
+            day(2),
+            TriggerFacts::default(),
+            None
+        )
+        .unwrap(),
+        BurnDecision::Delete(BurnCause::Trigger(AfterDuration {
+            after: DurationMs::from_days(2)
+        }))
+    );
+}
+
+#[test]
+fn floor_conflicts_hide_until_floor_legal_hold_and_content_audit() {
+    let e = envelope(7, Some(30));
+    for trigger in [
+        ViewOnce,
+        AfterNReads { n: 2 },
+        AfterAck,
+        OnOperationalClose,
+        OnDisputeClose,
+        OnSpaceClose,
+    ] {
+        let mut c = class([trigger]);
+        assert_eq!(
+            check_send(&e, &c, time(0)).unwrap_err().outcome(),
+            Outcome::BurnConflictsRetentionFloor
+        );
+        c.hide_until_floor = true;
+        check_send(&e, &c, time(0)).unwrap();
+    }
+    let mut time_class = class([AfterDuration {
+        after: DurationMs::from_days(1),
+    }]);
+    time_class.hide_until_floor = true;
+    assert_eq!(
+        check_send(&e, &time_class, time(0)).unwrap_err().outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    let mut c = class([ViewOnce]);
+    c.hide_until_floor = true;
+    let mut copy = RecipientCopy::new(time(0));
+    copy.deliver(&e, &c, time(0), TriggerFacts::default())
+        .unwrap();
+    let facts = TriggerFacts {
+        read_attempts: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        copy.evaluate(&e, &c, day(1), facts).unwrap().state,
+        CopyState::Hidden
+    );
+    let held = e.legal_hold(DurationMs::from_days(60)).unwrap();
+    assert_eq!(held.generation, Generation(2));
+    assert_eq!(held.retention.ceiling(), Some(DurationMs::from_days(60)));
+    assert_eq!(
+        copy.evaluate(&held, &c, day(7), TriggerFacts::default())
+            .unwrap()
+            .state,
+        CopyState::Hidden
+    );
+    assert_eq!(
+        copy.evaluate(&held, &c, day(60), TriggerFacts::default())
+            .unwrap()
+            .state,
+        CopyState::Burned
+    );
+    assert_eq!(
+        copy.evaluate(
+            &held.legal_hold(DurationMs::from_days(70)).unwrap(),
+            &c,
+            day(61),
+            TriggerFacts::default()
+        )
+        .unwrap()
+        .state,
+        CopyState::Burned
+    );
+    let disclosure = RetentionDisclosure {
+        envelope: held,
+        auditor: Some(principal(1)),
+        compact_tombstones: false,
+        force_mls_update_after_burn: true,
+        reporting_enabled: true,
+    };
+    disclosure.validate_content_audit().unwrap();
+    assert_eq!(disclosure.auditor, Some(principal(1)));
+}
+
+#[test]
+fn every_trigger_scope_and_ceiling_precedence() {
+    let e = envelope(0, Some(90));
+    let cases = [
+        (
+            ViewOnce,
+            TriggerFacts {
+                read_attempts: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            AfterNReads { n: 3 },
+            TriggerFacts {
+                read_attempts: 3,
+                ..Default::default()
+            },
+        ),
+        (AtTime { at: day(1) }, TriggerFacts::default()),
+        (
+            AfterDuration {
+                after: DurationMs::from_days(1),
+            },
+            TriggerFacts::default(),
+        ),
+        (
+            AfterAck,
+            TriggerFacts {
+                all_endpoints_acknowledged: true,
+                ..Default::default()
+            },
+        ),
+        (
+            OnOperationalClose,
+            TriggerFacts {
+                operationally_closed: true,
+                ..Default::default()
+            },
+        ),
+        (
+            OnDisputeClose,
+            TriggerFacts {
+                dispute_closed: true,
+                ..Default::default()
+            },
+        ),
+        (
+            OnSpaceClose,
+            TriggerFacts {
+                space_closed: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    for (trigger, facts) in cases {
+        let c = class([trigger]);
+        assert_eq!(
+            evaluate(&e, &c, time(0), day(1), facts, None).unwrap(),
+            BurnDecision::Delete(BurnCause::Trigger(trigger))
+        );
+        assert_eq!(
+            BurnCause::Trigger(trigger).scope(),
+            if trigger.is_per_principal() {
+                BurnScope::RecipientLocal
+            } else {
+                BurnScope::Global
+            }
+        );
+        assert_eq!(
+            evaluate(&e, &c, time(0), day(90), facts, None).unwrap(),
+            BurnDecision::Delete(BurnCause::Ceiling)
+        );
+    }
+    let no_triggers = class([]);
+    for (facts, cause) in [
+        (
+            TriggerFacts {
+                secret_expiry: Some(day(1)),
+                ..Default::default()
+            },
+            BurnCause::SecretExpiry,
+        ),
+        (
+            TriggerFacts {
+                explicit_burn_authorized: true,
+                ..Default::default()
+            },
+            BurnCause::Explicit,
+        ),
+        (
+            TriggerFacts {
+                own_copy_burn: true,
+                ..Default::default()
+            },
+            BurnCause::OwnCopy,
+        ),
+    ] {
+        assert_eq!(
+            evaluate(&e, &no_triggers, time(0), day(1), facts, None).unwrap(),
+            BurnDecision::Delete(cause)
+        );
+    }
+    assert_eq!(BurnCause::OwnCopy.scope(), BurnScope::RecipientLocal);
+    assert_eq!(
+        evaluate(
+            &envelope(7, Some(90)),
+            &no_triggers,
+            time(0),
+            day(1),
+            TriggerFacts {
+                explicit_burn_authorized: true,
+                ..Default::default()
+            },
+            None
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+}
+
+#[test]
+fn acceptance_deadline_46_days_and_cancelled_evidence_window() {
+    let e = envelope(0, Some(90));
+    let c = class([OnDisputeClose]);
+    AcceptanceContract::c1(day(46))
+        .check(&e, &c, time(0), None)
+        .unwrap();
+    assert_eq!(
+        AcceptanceContract::c1(day(47))
+            .check(&e, &c, time(0), None)
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsAcceptanceContract
+    );
+    for trigger in [
+        ViewOnce,
+        AfterAck,
+        OnOperationalClose,
+        OnSpaceClose,
+        AtTime { at: day(89) },
+    ] {
+        assert_eq!(
+            AcceptanceContract::c1(day(46))
+                .check(&e, &class([trigger]), time(0), None)
+                .unwrap_err()
+                .outcome(),
+            Outcome::BurnConflictsAcceptanceContract
+        );
+    }
+    assert!(
+        AcceptanceContract::c1(day(46))
+            .check(&e, &c, time(0), Some(day(89)))
+            .is_err()
+    );
+    assert_eq!(
+        dispute_window_end(
+            day(2),
+            None,
+            defaults::ACCEPTANCE_DEADLINE,
+            defaults::DISPUTE_WINDOW
+        )
+        .unwrap(),
+        day(46)
+    );
+    assert_eq!(
+        dispute_window_end(
+            day(2),
+            Some(day(3)),
+            defaults::ACCEPTANCE_DEADLINE,
+            defaults::DISPUTE_WINDOW
+        )
+        .unwrap(),
+        day(33)
+    );
+    let cancelled = TriggerFacts {
+        operationally_closed: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate(&e, &c, time(0), day(2), cancelled, None).unwrap(),
+        BurnDecision::Keep
+    );
+    assert!(matches!(
+        evaluate(
+            &e,
+            &class([OnOperationalClose]),
+            time(0),
+            day(2),
+            cancelled,
+            None
+        )
+        .unwrap(),
+        BurnDecision::Delete(_)
+    ));
+}
+
+#[test]
+fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
+    let e = envelope(0, Some(1));
+    let c = class([AfterAck]);
+    for delivered in [false, true] {
+        let mut copy = RecipientCopy::new(time(0));
+        if delivered {
+            copy.deliver(&e, &c, time(0), TriggerFacts::default())
+                .unwrap();
+        }
+        let result = copy
+            .evaluate(&e, &c, day(1), TriggerFacts::default())
+            .unwrap();
+        assert_eq!(
+            result.state,
+            if delivered {
+                CopyState::Burned
+            } else {
+                CopyState::BurnedBeforeDelivery
+            }
+        );
+        assert_eq!(
+            result.sender_outcome,
+            Some(if delivered {
+                Outcome::ExpiredUnacknowledged
+            } else {
+                Outcome::ExpiredUndelivered
+            })
+        );
+        assert!(result.stop_retries);
+        assert_eq!(
+            copy.deliver(&e, &c, day(1), TriggerFacts::default())
+                .unwrap_err()
+                .outcome(),
+            Outcome::BurnedBeforeDelivery
+        );
+        assert_eq!(
+            copy.dispatch(&e, &c, day(1), TriggerFacts::default())
+                .unwrap_err()
+                .outcome(),
+            Outcome::BurnedBeforeDelivery
+        );
+    }
+    let mut acknowledged = RecipientCopy::new(time(0));
+    acknowledged
+        .deliver(&e, &c, time(0), TriggerFacts::default())
+        .unwrap();
+    acknowledged.acknowledge().unwrap();
+    assert_eq!(
+        acknowledged
+            .evaluate(&e, &c, day(1), TriggerFacts::default())
+            .unwrap()
+            .sender_outcome,
+        None
+    );
+    let mut offline = RecipientCopy::new(time(0));
+    assert!(
+        offline
+            .deliver(&e, &c, day(2), TriggerFacts::default())
+            .is_err()
+    );
+    assert_eq!(offline.state(), CopyState::BurnedBeforeDelivery);
+}
+
+#[test]
+fn view_once_multiple_devices_and_crash_consumes_attempt() {
+    let mut reads = ReadClaims::new(principal(1), 1).unwrap();
+    reads.claim(device(1)).unwrap();
+    assert!(reads.claim(device(2)).is_err());
+    assert!(reads.record_attempt(device(2)).is_err());
+    let permit = reads.record_attempt(device(1)).unwrap();
+    assert_eq!(permit.ordinal, 1);
+    // Save the actual public state, simulate restart after durable attempt before the call.
+    let bytes = rtk_codec::to_vec(&reads).unwrap();
+    let mut recovered: ReadClaims = rtk_codec::from_slice(&bytes).unwrap();
+    assert_eq!(
+        recovered.recover_unconfirmed(),
+        Some(Outcome::ViewConsumedUnconfirmed)
+    );
+    assert!(recovered.claim(device(1)).is_err());
+    assert!(recovered.claim(device(2)).is_err());
+    assert!(recovered.record_attempt(device(1)).is_err());
+    assert!(recovered.consumed());
+}
+
+#[test]
+fn after_n_reads_counts_attempts_and_does_not_replay_crashed_ordinal() {
+    let mut reads = ReadClaims::new(principal(1), 3).unwrap();
+    reads.claim(device(1)).unwrap();
+    reads.abandon_unattempted(device(1)).unwrap();
+    for ordinal in 1..=3 {
+        reads.claim(device(2)).unwrap();
+        assert_eq!(reads.record_attempt(device(2)).unwrap().ordinal, ordinal);
+        assert!(reads.record_attempt(device(2)).is_err());
+        if ordinal == 2 {
+            assert_eq!(
+                reads.recover_unconfirmed(),
+                Some(Outcome::ViewConsumedUnconfirmed)
+            );
+        } else {
+            assert_eq!(reads.acknowledge(device(2)).unwrap(), ordinal == 3);
+        }
+    }
+    assert!(reads.claim(device(1)).is_err());
+}
+
+#[test]
+fn erasure_requires_epoch_advance_and_all_five_local_key_categories() {
+    let e = envelope(0, Some(1));
+    let c = class([]);
+    let keys = KeyCopies {
+        message_key_destroyed: true,
+        past_epoch_secrets_destroyed: true,
+        archive_wrapping_keys_destroyed: true,
+        backup_keys_destroyed: true,
+        custodian_keys_destroyed: true,
+    };
+    for delivered in [false, true] {
+        let mut copy = RecipientCopy::new(time(0));
+        assert!(copy.erase(keys, 1, 2).is_err());
+        if delivered {
+            copy.deliver(&e, &c, time(0), TriggerFacts::default())
+                .unwrap();
+        }
+        copy.evaluate(&e, &c, day(1), TriggerFacts::default())
+            .unwrap();
+        assert!(copy.erase(keys, 1, 1).is_err());
+        assert!(
+            copy.erase(
+                KeyCopies {
+                    backup_keys_destroyed: false,
+                    ..keys
+                },
+                1,
+                2
+            )
+            .is_err()
+        );
+        copy.erase(keys, 1, 2).unwrap();
+        assert_eq!(
+            copy.state(),
+            if delivered {
+                CopyState::Erased
+            } else {
+                CopyState::BurnedBeforeDeliveryErased
+            }
+        );
+    }
+}
+
+#[test]
+fn labels_limits_and_checked_overflow_are_honest() {
+    assert_eq!(
+        BurnProvision::ALL.map(BurnProvision::label),
+        [
+            "enforced within compliant software; advisory against hostile parties",
+            "advisory",
+            "enforced-conditional"
+        ]
+    );
+    assert_eq!(BURN_LIMITS.len(), 12);
+    assert!(WITHHOLDING_LIMIT.contains("indistinguishable"));
+    assert!(CHAIN_LIMIT.contains("does not show deletion"));
+    let now = time(u64::MAX);
+    assert!(matches!(
+        check_send(&envelope(0, Some(1)), &class([]), now),
+        Err(Error::Invalid(_))
+    ));
+}

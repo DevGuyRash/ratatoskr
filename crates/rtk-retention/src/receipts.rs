@@ -1,0 +1,111 @@
+//! §9.2 role checks extend the core broker/device check without duplicating wire records.
+use crate::Error;
+use rtk_crypto::{SigningKey, VerifyingKey};
+use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Signed};
+use rtk_types::{Outcome, Timestamp};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssuerRole {
+    Broker,
+    Endpoint,
+    TierCWrapper,
+    Agent,
+    Executor,
+    Reconciler,
+    BridgeEndpoint,
+    Custodian,
+}
+impl IssuerRole {
+    pub fn may_issue(self, kind: ReceiptKind) -> bool {
+        use IssuerRole::*;
+        match kind {
+            ReceiptKind::AcceptedByBroker | ReceiptKind::LinkRedeemed => self == Broker,
+            ReceiptKind::DeliveredToEndpoint
+            | ReceiptKind::Validated
+            | ReceiptKind::DispatchAttempted
+            | ReceiptKind::InjectedIntoContext
+            | ReceiptKind::NoticeSent => self == Endpoint,
+            ReceiptKind::WrittenToPty => self == TierCWrapper,
+            ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon => self == Agent,
+            ReceiptKind::OutcomeUnknown => matches!(self, Executor | Reconciler),
+            ReceiptKind::Burned => true,
+            ReceiptKind::WebhookDelivered => matches!(self, Broker | Endpoint),
+            ReceiptKind::BridgePosted => self == BridgeEndpoint,
+            ReceiptKind::SecretUsed => self == Custodian,
+        }
+    }
+}
+
+pub fn issue(
+    role: IssuerRole,
+    kind: ReceiptKind,
+    subject: ReceiptSubject,
+    issuer: Issuer,
+    now: Timestamp,
+    key: &SigningKey,
+) -> Result<Signed<Receipt>, Error> {
+    check_role(role, kind, issuer)?;
+    if let Issuer::Broker(id) = issuer
+        && id != rtk_proto::BrokerId::from_key(&key.verifying_key())
+    {
+        return Err(Error::Refused(Outcome::PolicyDenied));
+    }
+    Ok(Signed::sign(
+        Receipt::new(kind, subject, issuer, now)?,
+        key,
+    )?)
+}
+pub fn verify(
+    receipt: &Signed<Receipt>,
+    role: IssuerRole,
+    expected_issuer: Issuer,
+    key: &VerifyingKey,
+) -> Result<(), Error> {
+    let receipt = receipt.verify(key)?;
+    if receipt.issuer() != expected_issuer {
+        return Err(Error::Refused(Outcome::PolicyDenied));
+    }
+    check_role(role, receipt.kind(), receipt.issuer())
+}
+fn check_role(role: IssuerRole, kind: ReceiptKind, issuer: Issuer) -> Result<(), Error> {
+    if !role.may_issue(kind) || (role == IssuerRole::Broker) != matches!(issuer, Issuer::Broker(_))
+    {
+        return Err(Error::Refused(Outcome::PolicyDenied));
+    }
+    Ok(())
+}
+
+/// Labels describe only the particular observation; callers must not synthesize later receipts.
+pub fn meaning(kind: ReceiptKind) -> &'static str {
+    match kind {
+        ReceiptKind::AcceptedByBroker => "The broker accepted the message.",
+        ReceiptKind::DeliveredToEndpoint => "The recipient's endpoint received it.",
+        ReceiptKind::Validated => "It passed the validation pipeline.",
+        ReceiptKind::DispatchAttempted => "The endpoint attempted dispatch.",
+        ReceiptKind::InjectedIntoContext => {
+            "The endpoint claims it was injected into the agent's context."
+        }
+        ReceiptKind::WrittenToPty => "It was written to the agent's PTY. This is not injection.",
+        ReceiptKind::AcknowledgedByAgent => "The agent acknowledged it.",
+        ReceiptKind::ActedUpon => "The agent claims it acted on it.",
+        ReceiptKind::OutcomeUnknown => "The effect's outcome cannot be determined.",
+        ReceiptKind::Burned => {
+            "The issuer claims it deleted its copy; this is not proof of deletion."
+        }
+        ReceiptKind::WebhookDelivered => {
+            "The sink returned 2xx; nothing follows about what it did with the request."
+        }
+        ReceiptKind::BridgePosted => {
+            "The platform accepted the post; nothing follows about who read it or retention."
+        }
+        ReceiptKind::NoticeSent => {
+            "The platform accepted a notify notice; nothing follows about who saw it."
+        }
+        ReceiptKind::SecretUsed => {
+            "The custodian claims a use at the stated destination; nothing follows about what the destination did with the value."
+        }
+        ReceiptKind::LinkRedeemed => {
+            "The broker saw a redemption request from the stated IP class and time; this does not claim decryption."
+        }
+    }
+}

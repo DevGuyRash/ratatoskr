@@ -1,0 +1,29 @@
+use proptest::prelude::*;
+use rtk_retention::{audit, feed, report::FrankedReport};
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
+    #[test]
+    fn untrusted_parsers_never_panic_and_accept_only_canonical_encodings(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
+        if let Ok(value) = feed::decode_entry(&bytes) { prop_assert_eq!(rtk_codec::to_vec(&value).unwrap(), bytes.clone()); }
+        if let Ok(value) = audit::decode_record(&bytes) { prop_assert_eq!(rtk_codec::to_vec(&value).unwrap(), bytes.clone()); }
+        if let Ok(value) = FrankedReport::decode(&bytes) { let encoded = value.encode().unwrap(); prop_assert_eq!(encoded.as_slice(), bytes.as_slice()); }
+    }
+    #[test]
+    fn sequencer_never_delivers_after_a_burn(actions in prop::collection::vec(any::<bool>(), 0..100)) {
+        use rtk_retention::{copy::RecipientCopy, policy::{Ceiling, Envelope, TriggerFacts}};
+        use rtk_types::{DurationMs, Generation, Timestamp};
+        let e = Envelope::new(DurationMs::ZERO, Ceiling::Finite(DurationMs::from_days(1)), true, Generation(1)).unwrap();
+        let class = rtk_proto::HeaderBurnClass::default();
+        let mut copy = RecipientCopy::new(Timestamp::UNIX_EPOCH);
+        let mut burned = false;
+        for burn in actions {
+            if burn {
+                copy.evaluate(&e, &class, Timestamp::UNIX_EPOCH, TriggerFacts { explicit_burn_authorized: true, ..Default::default() }).unwrap();
+                burned = true;
+            } else {
+                let result = copy.deliver(&e, &class, Timestamp::UNIX_EPOCH, TriggerFacts::default());
+                prop_assert_eq!(result.is_err(), burned);
+            }
+        }
+    }
+}

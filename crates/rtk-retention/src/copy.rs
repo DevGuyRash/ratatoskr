@@ -1,0 +1,290 @@
+//! Per-recipient state and principal-wide read claims. Persist mutations before their effects.
+use crate::{
+    Error,
+    policy::{self, BurnCause, BurnDecision, Envelope, TriggerFacts},
+};
+use rtk_proto::HeaderBurnClass;
+use rtk_types::{DeviceId, Outcome, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyState {
+    Sequenced,
+    Delivered,
+    Hidden,
+    Dispatched,
+    Burned,
+    BurnedBeforeDelivery,
+    Erased,
+    BurnedBeforeDeliveryErased,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipientCopy {
+    state: CopyState,
+    sequenced_at: Timestamp,
+    delivered: bool,
+    acknowledged: bool,
+    pending: Option<BurnCause>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyDecision {
+    pub state: CopyState,
+    pub burn: BurnDecision,
+    pub sender_outcome: Option<Outcome>,
+    pub stop_retries: bool,
+}
+
+impl RecipientCopy {
+    pub fn new(sequenced_at: Timestamp) -> Self {
+        Self {
+            state: CopyState::Sequenced,
+            sequenced_at,
+            delivered: false,
+            acknowledged: false,
+            pending: None,
+        }
+    }
+    pub fn state(&self) -> CopyState {
+        self.state
+    }
+    pub fn is_deleted(&self) -> bool {
+        matches!(
+            self.state,
+            CopyState::Burned
+                | CopyState::BurnedBeforeDelivery
+                | CopyState::Erased
+                | CopyState::BurnedBeforeDeliveryErased
+        )
+    }
+    pub fn may_deliver(&self) -> bool {
+        !self.is_deleted() && self.pending.is_none()
+    }
+
+    /// Invoke under the same sequencer lock as `deliver`; persist the returned deletion
+    /// effects before acknowledging a burn. Replaying a terminal burn is idempotent.
+    pub fn evaluate(
+        &mut self,
+        envelope: &Envelope,
+        class: &HeaderBurnClass,
+        now: Timestamp,
+        facts: TriggerFacts,
+    ) -> Result<CopyDecision, Error> {
+        if self.is_deleted() {
+            return Ok(CopyDecision {
+                state: self.state,
+                burn: BurnDecision::Keep,
+                sender_outcome: None,
+                stop_retries: true,
+            });
+        }
+        let burn = policy::evaluate(envelope, class, self.sequenced_at, now, facts, self.pending)?;
+        let mut sender_outcome = None;
+        match burn {
+            BurnDecision::Keep => {}
+            BurnDecision::Hide { cause, .. } => {
+                self.pending = Some(cause);
+                // The PRD has no Sequenced -> Hidden transition. Keep the queue record,
+                // withhold delivery, and delete it as BurnedBeforeDelivery at the floor.
+                if self.delivered {
+                    self.state = CopyState::Hidden;
+                }
+            }
+            BurnDecision::Delete(cause) => {
+                self.pending = Some(cause);
+                if cause == BurnCause::Ceiling {
+                    sender_outcome = if !self.delivered {
+                        Some(Outcome::ExpiredUndelivered)
+                    } else if !self.acknowledged {
+                        Some(Outcome::ExpiredUnacknowledged)
+                    } else {
+                        None
+                    };
+                }
+                self.state = if self.delivered {
+                    CopyState::Burned
+                } else {
+                    CopyState::BurnedBeforeDelivery
+                };
+            }
+        }
+        Ok(CopyDecision {
+            state: self.state,
+            burn,
+            sender_outcome,
+            stop_retries: !self.may_deliver(),
+        })
+    }
+
+    /// Always evaluates burn first, including on delivery retries and offline bundle import.
+    pub fn deliver(
+        &mut self,
+        envelope: &Envelope,
+        class: &HeaderBurnClass,
+        now: Timestamp,
+        facts: TriggerFacts,
+    ) -> Result<(), Error> {
+        self.evaluate(envelope, class, now, facts)?;
+        if !self.may_deliver() {
+            return Err(Error::Refused(Outcome::BurnedBeforeDelivery));
+        }
+        if self.state == CopyState::Sequenced {
+            self.state = CopyState::Delivered;
+            self.delivered = true;
+        }
+        Ok(())
+    }
+
+    /// The driver also needs the read claim, when applicable, and all non-retention gates.
+    pub fn dispatch(
+        &mut self,
+        envelope: &Envelope,
+        class: &HeaderBurnClass,
+        now: Timestamp,
+        facts: TriggerFacts,
+    ) -> Result<(), Error> {
+        self.evaluate(envelope, class, now, facts)?;
+        if !self.may_deliver() {
+            return Err(Error::Refused(Outcome::BurnedBeforeDelivery));
+        }
+        if !matches!(self.state, CopyState::Delivered | CopyState::Dispatched) {
+            return Err(Error::Invalid("dispatch before delivery"));
+        }
+        self.state = CopyState::Dispatched;
+        Ok(())
+    }
+
+    pub fn acknowledge(&mut self) -> Result<(), Error> {
+        if !self.delivered || self.is_deleted() {
+            return Err(Error::Invalid("acknowledgment without live delivery"));
+        }
+        self.acknowledged = true;
+        Ok(())
+    }
+
+    /// Only describes this controlled copy. The caller must include every locally held
+    /// message/epoch/archive/backup/custodian key, not just the MLS message key.
+    pub fn erase(
+        &mut self,
+        keys: KeyCopies,
+        message_epoch: u64,
+        current_epoch: u64,
+    ) -> Result<(), Error> {
+        if current_epoch <= message_epoch || !keys.all_destroyed() {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
+        self.state = match self.state {
+            CopyState::Burned => CopyState::Erased,
+            CopyState::BurnedBeforeDelivery => CopyState::BurnedBeforeDeliveryErased,
+            CopyState::Erased | CopyState::BurnedBeforeDeliveryErased => self.state,
+            _ => return Err(Error::Invalid("erasure before burn")),
+        };
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyCopies {
+    pub message_key_destroyed: bool,
+    pub past_epoch_secrets_destroyed: bool,
+    pub archive_wrapping_keys_destroyed: bool,
+    pub backup_keys_destroyed: bool,
+    pub custodian_keys_destroyed: bool,
+}
+impl KeyCopies {
+    pub fn all_destroyed(self) -> bool {
+        self.message_key_destroyed
+            && self.past_epoch_secrets_destroyed
+            && self.archive_wrapping_keys_destroyed
+            && self.backup_keys_destroyed
+            && self.custodian_keys_destroyed
+    }
+}
+
+/// One row per (message, principal), shared by all of that principal's devices. The broker
+/// serializes transitions. There is no lease expiry that can resurrect an attempted read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadClaims {
+    principal: PrincipalId,
+    limit: u32,
+    attempts: u32,
+    owner: Option<DeviceId>,
+    recorded: bool,
+}
+
+/// Produced once by `record_attempt`. Persist that mutation AND the dispatch-attempted
+/// receipt before consuming this permit at the model/render boundary. Never reconstruct a
+/// permit after restart: use `recover_unconfirmed` instead.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DispatchPermit {
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub ordinal: u32,
+}
+
+impl ReadClaims {
+    pub fn new(principal: PrincipalId, limit: u32) -> Result<Self, Error> {
+        if limit == 0 {
+            return Err(Error::Invalid("zero read limit"));
+        }
+        Ok(Self {
+            principal,
+            limit,
+            attempts: 0,
+            owner: None,
+            recorded: false,
+        })
+    }
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+    pub fn consumed(&self) -> bool {
+        self.attempts >= self.limit && !self.recorded
+    }
+    pub fn claim(&mut self, device: DeviceId) -> Result<(), Error> {
+        if self.attempts >= self.limit {
+            return Err(Error::Refused(Outcome::ViewConsumedUnconfirmed));
+        }
+        if self.owner.is_some() {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        self.owner = Some(device);
+        Ok(())
+    }
+    pub fn abandon_unattempted(&mut self, device: DeviceId) -> Result<(), Error> {
+        if self.owner != Some(device) || self.recorded {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        self.owner = None;
+        Ok(())
+    }
+    pub fn record_attempt(&mut self, device: DeviceId) -> Result<DispatchPermit, Error> {
+        if self.owner != Some(device) || self.recorded || self.attempts >= self.limit {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        self.attempts += 1;
+        self.recorded = true;
+        Ok(DispatchPermit {
+            principal: self.principal,
+            device,
+            ordinal: self.attempts,
+        })
+    }
+    pub fn acknowledge(&mut self, device: DeviceId) -> Result<bool, Error> {
+        if self.owner != Some(device) || !self.recorded {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        self.owner = None;
+        self.recorded = false;
+        Ok(self.attempts >= self.limit)
+    }
+    pub fn recover_unconfirmed(&mut self) -> Option<Outcome> {
+        if !self.recorded {
+            return None;
+        }
+        self.owner = None;
+        self.recorded = false;
+        Some(Outcome::ViewConsumedUnconfirmed)
+    }
+}
