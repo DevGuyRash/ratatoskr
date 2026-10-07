@@ -4,7 +4,7 @@ use proptest::prelude::*;
 use rtk_mls::*;
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
     #[test]
     fn arbitrary_mls_policy_keypackage_and_welcome_input_never_panics(bytes in proptest::collection::vec(any::<u8>(),0..2048)) {
         let _=Envelope::decode(&bytes);
@@ -28,7 +28,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
     #[test]
     fn authenticated_keypackages_with_arbitrary_credential_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
         use openmls::prelude as mls;
