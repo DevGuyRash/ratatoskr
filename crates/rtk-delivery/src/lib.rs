@@ -28,7 +28,7 @@ mod sequencer;
 
 pub use approval::{
     ApprovalBook, ApprovalCandidate, ApprovalContext, ApprovalPlan, ProgressBook, ReactionBook,
-    ReactionSemantics, progress, reaction_has_authority, reaction_semantics, scope_allows,
+    ReactionSemantics, progress, reaction_has_authority, reaction_semantics,
 };
 pub use budget::{
     BudgetId, BudgetLedger, BudgetMode, CostInput, CredentialControl, DefensibleCost, PriceTable,

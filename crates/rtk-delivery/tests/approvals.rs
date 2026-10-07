@@ -1,7 +1,9 @@
 mod common;
 use common::*;
 use rtk_delivery::*;
-use rtk_proto::{Approval, ApprovalDecision, ApprovalScope, Reaction, ReactionToken, Signed};
+use rtk_proto::{
+    Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, Reaction, ReactionToken, Signed,
+};
 use rtk_types::*;
 use std::collections::BTreeSet;
 fn context() -> ApprovalContext {
@@ -20,6 +22,9 @@ fn context() -> ApprovalContext {
     }
 }
 fn candidate(principal: PrincipalId) -> ApprovalCandidate {
+    candidate_for(principal, context().scope)
+}
+fn candidate_for(principal: PrincipalId, scope: ApprovalScope) -> ApprovalCandidate {
     let key = signer(principal.as_bytes()[0] as u64);
     let c = context();
     let a = Approval {
@@ -28,7 +33,7 @@ fn candidate(principal: PrincipalId) -> ApprovalCandidate {
         op_id: c.op.clone(),
         op_digest: rtk_proto::operation_digest(&c.op, &c.args).unwrap(),
         args_digest: rtk_proto::args_digest(&c.args).unwrap(),
-        scope_digest: c.scope.digest().unwrap(),
+        scope_digest: scope.digest().unwrap(),
         request_id: c.request,
         request_generation: c.request_generation,
         approver_principal: principal,
@@ -72,13 +77,18 @@ fn immutable_binding_signatures_named_distinct_principals_and_freshness() {
     let mut bad = b.clone();
     bad.bridge_asserted = true;
     assert!(book.evaluate(&c, &[a.clone(), bad], t(2)).is_err());
+    let mut one = c.clone();
+    one.threshold = 1;
+    let mut stray = b.clone();
+    stray.bridge_asserted = true;
+    assert!(book.evaluate(&one, &[a.clone(), stray], t(2)).is_ok());
     let mut bad = b.clone();
     bad.standing_fresh = false;
     assert_eq!(
         book.evaluate(&c, &[a.clone(), bad], t(2))
             .unwrap_err()
             .outcome(),
-        Outcome::PolicyInputStale
+        Outcome::PolicyDenied
     );
     let mut bad = b.clone();
     bad.approval.statement.args_digest = [0; 32];
@@ -86,7 +96,7 @@ fn immutable_binding_signatures_named_distinct_principals_and_freshness() {
         book.evaluate(&c, &[a.clone(), bad], t(2))
             .unwrap_err()
             .outcome(),
-        Outcome::SignatureInvalid
+        Outcome::PolicyDenied
     );
     assert!(book.evaluate(&c, &[a, b], t(100)).is_err());
 }
@@ -147,9 +157,39 @@ fn human_approval_uses_ceremony_and_standing_scope_uses_reach_count() {
         reach_bound: 2,
         expiry: t(100),
     };
-    assert!(scope_allows(&scope, t(2), m(1000), true, 0));
-    assert!(!scope_allows(&scope, t(2), m(1), true, 2));
-    assert!(!scope_allows(&scope, t(100), m(1), true, 0));
+    let book = ApprovalBook::default();
+    let digest = ApprovalDigest([9; 32]);
+    assert!(book.scope_allows(digest, &scope, t(2), m(1000), true));
+    assert!(!book.scope_allows(digest, &scope, t(2), m(1), false));
+    assert!(!book.scope_allows(digest, &scope, t(100), m(1), true));
+}
+
+#[test]
+fn standing_approval_is_consumed_by_reach_without_becoming_single_use() {
+    let scope = ApprovalScope::Standing {
+        selector: "future".into(),
+        reach_bound: 2,
+        expiry: t(100),
+    };
+    let mut c = context();
+    c.named_approvers = BTreeSet::from([p(1)]);
+    c.threshold = 1;
+    c.scope = scope.clone();
+    let candidate = candidate_for(p(1), scope);
+    let mut book = ApprovalBook::default();
+    let key = signer(1);
+    for id in [a(1), a(2)] {
+        let plan = book
+            .evaluate(&c, std::slice::from_ref(&candidate), t(2))
+            .unwrap();
+        let event = attempt(&key, id, EffectClass::E3, false, plan.digests().clone());
+        book.consume_attempt(plan, &event, JournalResult::DurableApplied)
+            .unwrap();
+    }
+    assert!(
+        book.evaluate(&c, std::slice::from_ref(&candidate), t(2))
+            .is_err()
+    );
 }
 #[test]
 fn reactions_coalesce_inherit_classes_and_never_grant_authority_or_wake() {

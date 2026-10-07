@@ -103,19 +103,18 @@ pub fn verify_succession(
     }
     let mut principals = BTreeSet::new();
     for vote in votes {
-        let signer = policy
-            .devices
-            .get(&vote.device)
-            .ok_or(Outcome::PolicyDenied)?;
+        let Some(signer) = policy.devices.get(&vote.device) else {
+            continue;
+        };
         if !eligible.contains(&signer.principal)
             || signer.verified_anchor != statement.anchor
             || vote.statement.statement != *statement
         {
-            return Err(Outcome::PolicyDenied.into());
+            continue;
         }
-        vote.statement
-            .verify(&signer.key)
-            .map_err(|e| DeliveryError::from(e.outcome()))?;
+        if vote.statement.verify(&signer.key).is_err() {
+            continue;
+        }
         principals.insert(signer.principal);
     }
     if principals.len() < k {

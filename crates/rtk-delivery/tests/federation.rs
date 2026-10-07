@@ -47,6 +47,12 @@ fn setup() -> (SuccessionStatement, Vec<SuccessionVote>, SuccessionPolicy) {
 fn succession_verifies_signatures_quorum_broker_generation_and_common_anchor() {
     let (statement, votes, policy) = setup();
     verify_succession(&statement, &votes, &policy).unwrap();
+    let mut noisy = votes.clone();
+    noisy.push(SuccessionVote {
+        device: d(99),
+        statement: votes[0].statement.clone(),
+    });
+    verify_succession(&statement, &noisy, &policy).unwrap();
     assert!(verify_succession(&statement, &votes[..1], &policy).is_err());
     let mut view = SequencerView::new(s(1), Generation(1), BrokerId([1; 32]));
     view.succeed(&statement, &votes, &policy).unwrap();
@@ -66,7 +72,11 @@ fn succession_verifies_signatures_quorum_broker_generation_and_common_anchor() {
             3 => policy.devices.get_mut(&d(1)).unwrap().verified_anchor.hash = [0; 32],
             _ => policy.devices.get_mut(&d(1)).unwrap().key = signer(99).verifying_key(),
         };
-        assert!(verify_succession(&statement, &votes, &policy).is_err());
+        if i >= 3 {
+            verify_succession(&statement, &votes, &policy).unwrap();
+        } else {
+            assert!(verify_succession(&statement, &votes, &policy).is_err());
+        }
     }
 }
 #[test]

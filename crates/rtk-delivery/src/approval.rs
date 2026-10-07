@@ -1,12 +1,12 @@
 //! Signed approvals, reactions and progress (§6.9). Approval plans are evaluated under the
 //! sequencer transaction; consumption is applied at that transaction's durable commit point.
-use crate::{DeliveryError, JournalResult, Result};
+use crate::{JournalResult, Result};
 use rtk_crypto::VerifyingKey;
 use rtk_proto::{Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, AttemptEvent, Signed};
 use rtk_types::{
     BurnClass, BurnTrigger, Confidentiality, ControllerSeparation, DeviceId, Discoverability,
-    Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
-    Timestamp, WakeLevel,
+    Generation, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
+    WakeLevel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
@@ -39,8 +39,9 @@ pub struct ApprovalCandidate {
 #[derive(Clone, Debug)]
 pub struct ApprovalPlan {
     digests: BTreeSet<ApprovalDigest>,
-    revision: u64,
+    revisions: BTreeMap<ApprovalDigest, u64>,
     request: RequestId,
+    scope: ApprovalScope,
 }
 impl ApprovalPlan {
     pub fn digests(&self) -> &BTreeSet<ApprovalDigest> {
@@ -51,7 +52,8 @@ impl ApprovalPlan {
 pub struct ApprovalBook {
     consumed: BTreeSet<ApprovalDigest>,
     revoked: BTreeSet<ApprovalDigest>,
-    revision: u64,
+    revisions: BTreeMap<ApprovalDigest, u64>,
+    standing_used: BTreeMap<ApprovalDigest, u64>,
 }
 impl ApprovalBook {
     /// Revocation after consumption cannot undo a committed operation.
@@ -59,9 +61,15 @@ impl ApprovalBook {
         if self.consumed.contains(&digest) {
             return Err(Outcome::PolicyDenied.into());
         }
-        let next = self.revision.checked_add(1).ok_or(Outcome::PolicyDenied)?;
+        let next = self
+            .revisions
+            .get(&digest)
+            .copied()
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or(Outcome::PolicyDenied)?;
         self.revoked.insert(digest);
-        self.revision = next;
+        self.revisions.insert(digest, next);
         Ok(())
     }
     /// Preflight evaluates this same function; it never consumes an approval.
@@ -80,19 +88,25 @@ impl ApprovalBook {
         let scope = c.scope.digest()?;
         let mut principals = BTreeSet::new();
         let mut digests = BTreeSet::new();
+        if let ApprovalScope::Standing {
+            expiry,
+            reach_bound,
+            ..
+        } = &c.scope
+            && (now >= *expiry || *reach_bound == 0)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
         for candidate in candidates {
-            let a = candidate
-                .approval
-                .verify(&candidate.key)
-                .map_err(|e| DeliveryError::from(e.outcome()))?;
-            if !candidate.standing_fresh {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            if candidate.bridge_asserted
+            let Ok(a) = candidate.approval.verify(&candidate.key) else {
+                continue;
+            };
+            if !candidate.standing_fresh
+                || candidate.bridge_asserted
                 || candidate.principal != a.approver_principal
                 || !c.named_approvers.contains(&candidate.principal)
             {
-                return Err(Outcome::PolicyDenied.into());
+                continue;
             }
             if c.human_required {
                 if !candidate.human || candidate.separation == ControllerSeparation::Cc3 {
@@ -114,46 +128,71 @@ impl ApprovalBook {
                 || now < a.not_before
                 || now >= a.expiry
             {
-                return Err(Outcome::PolicyDenied.into());
+                continue;
             }
-            if let ApprovalScope::Standing {
-                expiry,
-                reach_bound,
-                ..
-            } = c.scope
-                && (now >= expiry || reach_bound == 0)
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let digest = candidate.approval.digest()?;
+            let Ok(digest) = candidate.approval.digest() else {
+                continue;
+            };
             if self.consumed.contains(&digest) || self.revoked.contains(&digest) {
-                return Err(Outcome::PolicyDenied.into());
+                continue;
             }
-            if principals.insert(candidate.principal) {
-                digests.insert(digest);
+            if let ApprovalScope::Standing { reach_bound, .. } = &c.scope
+                && self.standing_used.get(&digest).copied().unwrap_or_default() >= *reach_bound
+            {
+                continue;
             }
+            principals.insert(candidate.principal);
+            // Every verified device digest is consumed, even when two devices represent one
+            // principal. Distinct principals still determine the threshold.
+            digests.insert(digest);
         }
         if principals.len() < c.threshold {
             return Err(Outcome::PolicyDenied.into());
         }
+        let revisions = digests
+            .iter()
+            .map(|digest| {
+                (
+                    *digest,
+                    self.revisions.get(digest).copied().unwrap_or_default(),
+                )
+            })
+            .collect();
         Ok(ApprovalPlan {
             digests,
-            revision: self.revision,
+            revisions,
             request: c.request,
+            scope: c.scope.clone(),
         })
     }
     fn consume(&mut self, plan: ApprovalPlan) -> Result<()> {
-        if plan.revision != self.revision
-            || plan
-                .digests
-                .iter()
-                .any(|d| self.consumed.contains(d) || self.revoked.contains(d))
-        {
+        if plan.revisions.iter().any(|(digest, revision)| {
+            self.revisions.get(digest).copied().unwrap_or_default() != *revision
+                || self.revoked.contains(digest)
+                || (matches!(plan.scope, ApprovalScope::Resolved(_))
+                    && self.consumed.contains(digest))
+        }) {
             return Err(Outcome::PolicyDenied.into());
         }
-        let revision = self.revision.checked_add(1).ok_or(Outcome::PolicyDenied)?;
-        self.consumed.extend(plan.digests);
-        self.revision = revision;
+        for digest in &plan.digests {
+            let next = self
+                .revisions
+                .get(digest)
+                .copied()
+                .unwrap_or_default()
+                .checked_add(1)
+                .ok_or(Outcome::PolicyDenied)?;
+            self.revisions.insert(*digest, next);
+        }
+        match plan.scope {
+            ApprovalScope::Resolved(_) => self.consumed.extend(plan.digests),
+            ApprovalScope::Standing { .. } => {
+                for digest in plan.digests {
+                    let used = self.standing_used.entry(digest).or_default();
+                    *used = used.checked_add(1).ok_or(Outcome::PolicyDenied)?;
+                }
+            }
+        }
         Ok(())
     }
     /// The driver performs the E1 operation and these consumptions inside one fenced transaction.
@@ -186,22 +225,28 @@ impl ApprovalBook {
     pub fn consumed(&self, digest: ApprovalDigest) -> bool {
         self.consumed.contains(&digest)
     }
-}
-/// Standing reach is a count of matched deliveries, never an absolute message sequence number.
-pub fn scope_allows(
-    scope: &ApprovalScope,
-    now: Timestamp,
-    target: MessageRef,
-    selector_matches: bool,
-    deliveries_already_used: u64,
-) -> bool {
-    match scope {
-        ApprovalScope::Resolved(items) => items.contains(&(target.seq, target.header_digest)),
-        ApprovalScope::Standing {
-            reach_bound,
-            expiry,
-            ..
-        } => now < *expiry && selector_matches && deliveries_already_used < *reach_bound,
+
+    /// Standing reach is read from the persisted approval book, never from a caller counter.
+    pub fn scope_allows(
+        &self,
+        digest: ApprovalDigest,
+        scope: &ApprovalScope,
+        now: Timestamp,
+        target: MessageRef,
+        selector_matches: bool,
+    ) -> bool {
+        match scope {
+            ApprovalScope::Resolved(items) => items.contains(&(target.seq, target.header_digest)),
+            ApprovalScope::Standing {
+                reach_bound,
+                expiry,
+                ..
+            } => {
+                now < *expiry
+                    && selector_matches
+                    && self.standing_used.get(&digest).copied().unwrap_or_default() < *reach_bound
+            }
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
