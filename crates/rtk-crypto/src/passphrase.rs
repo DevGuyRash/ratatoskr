@@ -2,7 +2,8 @@
 //!
 //! Argon2id (RFC 9106) stretches a passphrase or a machine-bound key into a wrap key. Its cost is
 //! a §3.9 security bound: at least 64 MiB and 3 passes (default 256 MiB, 3 passes). Parameters
-//! below the bound are refused with `bound-violated:argon2id-cost`. A wrapped object's recorded
+//! below the bound are refused with `bound-violated:argon2id-memory` or
+//! `bound-violated:argon2id-passes`. A wrapped object's recorded
 //! parameters are unauthenticated until it is opened, so costs above a ceiling of four times the
 //! default memory and a few passes are refused before stretching, and the working memory is
 //! reserved fallibly: a hostile wrapped object gets a typed refusal, never an abort. The working
@@ -12,15 +13,11 @@
 //! passphrase a person chose cannot be measured, so every chosen passphrase gets the §4.11
 //! warning.
 
+use rtk_types::Param;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{AeadKey, AeadNonce, CryptoError, Rng};
-
-/// The §3.9 parameter name used in `bound-violated:<parameter>` for the Argon2id cost.
-pub const ARGON2ID_COST: &str = "argon2id-cost";
-/// The §3.9 parameter name used in `bound-violated:<parameter>` for generated-passphrase entropy.
-pub const PASSPHRASE_ENTROPY: &str = "passphrase-entropy";
 
 /// Default entropy of a generated passphrase, in bits (§3.9).
 pub const DEFAULT_PASSPHRASE_BITS: u32 = 96;
@@ -64,9 +61,14 @@ impl Argon2Params {
 
     /// Check the parameters against the §3.9 bound and the sanity ceilings.
     pub fn check(&self) -> Result<(), CryptoError> {
-        if self.memory_kib < Self::MIN_MEMORY_KIB || self.passes < Self::MIN_PASSES {
+        if self.memory_kib < Self::MIN_MEMORY_KIB {
             return Err(CryptoError::BoundViolated {
-                parameter: ARGON2ID_COST,
+                parameter: Param::Argon2idMemory,
+            });
+        }
+        if self.passes < Self::MIN_PASSES {
+            return Err(CryptoError::BoundViolated {
+                parameter: Param::Argon2idPasses,
             });
         }
         if self.memory_kib > Self::MAX_MEMORY_KIB
@@ -141,7 +143,7 @@ impl Passphrase {
     pub fn generate(rng: &mut dyn Rng, bits: u32) -> Result<Self, CryptoError> {
         if bits < MIN_PASSPHRASE_BITS {
             return Err(CryptoError::BoundViolated {
-                parameter: PASSPHRASE_ENTROPY,
+                parameter: Param::PassphraseEntropy,
             });
         }
         let symbols = bits.div_ceil(5);

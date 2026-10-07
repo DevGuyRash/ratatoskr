@@ -1,5 +1,7 @@
 //! Errors of the primitive wrappers.
 
+use rtk_types::{HasOutcome, Outcome, Param};
+
 use crate::sign::KeyClass;
 
 /// Why a cryptographic operation was refused or failed.
@@ -29,11 +31,11 @@ pub enum CryptoError {
     /// An input of the wrong length (a chunk, a key, a requested output size).
     #[error("invalid length")]
     InvalidLength,
-    /// A security parameter outside its §3.9 bound; the string is the PRD outcome.
+    /// A security parameter outside its §3.9 bound, shown as `bound-violated:<parameter>`.
     #[error("bound-violated:{parameter}")]
     BoundViolated {
-        /// Name of the bounded parameter.
-        parameter: &'static str,
+        /// The registered parameter that is out of bound.
+        parameter: Param,
     },
     /// Stretching parameters above the ceiling, refused before any work is done, or whose
     /// working memory could not be reserved.
@@ -54,4 +56,38 @@ pub enum CryptoError {
     /// An external key whose algorithm or size is not on the allowed list (§4.11).
     #[error("key algorithm or size not allowed")]
     UnsupportedAlgorithm,
+}
+
+impl HasOutcome for CryptoError {
+    /// The outcome a caller reports:
+    ///
+    /// - `signature-invalid` when a signature, MAC, commitment opening or franking tag does not
+    ///   verify, and `decrypt-failed` when authenticated decryption fails, with no more detail
+    ///   in either case;
+    /// - `bound-violated:<parameter>` for a security parameter outside its bound;
+    /// - `policy-denied` for a refusal by a security rule: a key class asked to sign another
+    ///   class's statement, or an external key off the allowed list;
+    /// - `malformed` for key bytes, lengths and messages that do not validate;
+    /// - `failed` when nothing took effect for a reason that names no more specific outcome
+    ///   (work factor refused, stream numbering exhausted, HPKE provider failure);
+    /// - whatever the RCE error maps to, for an encoding error.
+    fn outcome(&self) -> Outcome {
+        match self {
+            CryptoError::VerificationFailed => Outcome::SignatureInvalid,
+            CryptoError::DecryptionFailed => Outcome::DecryptFailed,
+            CryptoError::BoundViolated { parameter } => Outcome::BoundViolated {
+                parameter: *parameter,
+            },
+            CryptoError::KeyClassMismatch { .. } | CryptoError::UnsupportedAlgorithm => {
+                Outcome::PolicyDenied
+            }
+            CryptoError::InvalidKey | CryptoError::InvalidLength | CryptoError::Malformed => {
+                Outcome::Malformed
+            }
+            CryptoError::ExcessiveWorkFactor | CryptoError::StreamExhausted | CryptoError::Hpke => {
+                Outcome::Failed
+            }
+            CryptoError::Encoding(error) => error.outcome(),
+        }
+    }
 }

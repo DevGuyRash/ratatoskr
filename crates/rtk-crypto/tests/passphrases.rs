@@ -4,6 +4,7 @@ use rtk_crypto::{
     Argon2Params, CryptoError, DEFAULT_PASSPHRASE_BITS, Passphrase, PassphraseWrapped, SeededRng,
     WEAK_PASSPHRASE_WARNING, unwrap_with_passphrase, wrap_with_passphrase,
 };
+use rtk_types::{HasOutcome, Param};
 
 /// Exactly at the §3.9 bound: accepted (AT-42).
 const AT_BOUND: Argon2Params = Argon2Params {
@@ -27,9 +28,13 @@ fn argon2id_cost_is_checked_against_the_bound() {
         passes: 2,
         ..AT_BOUND
     };
-    for params in [below_memory, below_passes] {
+    for (params, outcome) in [
+        (below_memory, "bound-violated:argon2id-memory"),
+        (below_passes, "bound-violated:argon2id-passes"),
+    ] {
         let error = params.check().unwrap_err();
-        assert_eq!(error.to_string(), "bound-violated:argon2id-cost");
+        assert_eq!(error.to_string(), outcome);
+        assert_eq!(error.outcome().to_string(), outcome);
     }
     // A recorded cost is unauthenticated until the object opens, so it is capped at 1 GiB and 8
     // passes: a forged object cannot demand gigabytes or minutes of work.
@@ -103,7 +108,7 @@ fn weakened_or_excessive_recorded_parameters_are_refused_before_stretching() {
     assert_eq!(
         wrap_with_passphrase(&mut rng, &passphrase, weak, b"", b"v").unwrap_err(),
         CryptoError::BoundViolated {
-            parameter: "argon2id-cost"
+            parameter: Param::Argon2idMemory
         }
     );
     // A forged object recording weak or absurd parameters is refused at unwrap time, at once.
@@ -149,7 +154,7 @@ fn generated_passphrases_meet_the_entropy_bound() {
     assert_eq!(
         Passphrase::generate(&mut rng, 79).err(),
         Some(CryptoError::BoundViolated {
-            parameter: "passphrase-entropy"
+            parameter: Param::PassphraseEntropy
         })
     );
     let other = Passphrase::generate(&mut rng, DEFAULT_PASSPHRASE_BITS).unwrap();

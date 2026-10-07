@@ -8,6 +8,7 @@ use rtk_crypto::{
     Argon2Params, FileKeyStore, KeyClass, KeyStore, KeyStoreError, MachineId, MachineKey,
     MemoryKeyStore, Passphrase, SeededRng, SigningKey, Unlock, X25519Secret,
 };
+use rtk_types::HasOutcome;
 use serde::{Deserialize, Serialize};
 
 /// The cheapest parameters the §3.9 bound allows, to keep tests quick.
@@ -230,7 +231,11 @@ fn recorded_parameters_outside_the_bound_are_refused_before_stretching() {
     let error = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &machine("a"))
         .err()
         .unwrap();
-    assert_eq!(error.to_string(), "bound-violated:argon2id-cost");
+    assert_eq!(error.to_string(), "bound-violated:argon2id-memory");
+    assert_eq!(
+        error.outcome().to_string(),
+        "bound-violated:argon2id-memory"
+    );
 }
 
 #[test]

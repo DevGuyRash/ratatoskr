@@ -22,6 +22,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 
+use rtk_types::{HasOutcome, Outcome};
+
 /// Why a job did not produce its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -38,6 +40,16 @@ pub enum PoolError {
     /// The worker threads could not be started.
     #[error("compute pool threads could not be spawned")]
     Spawn,
+}
+
+impl HasOutcome for PoolError {
+    /// `overloaded` when the queue is full; `failed` for every other way a job gets no result.
+    fn outcome(&self) -> Outcome {
+        match self {
+            PoolError::Saturated => Outcome::Overloaded,
+            PoolError::ShutDown | PoolError::JobPanicked | PoolError::Spawn => Outcome::Failed,
+        }
+    }
 }
 
 type Job = Box<dyn FnOnce() + Send + 'static>;

@@ -42,9 +42,9 @@
 //!   (`OpaqueServerSetup`, `OpaqueRecord`, `OpaqueClientRegistration`, `OpaqueClientLogin`,
 //!   `OpaqueServerLogin`). External signers sign the same [`signed_bytes`] a native key signs.
 //!
-//! Errors are typed: [`CryptoError`], [`KeyStoreError`], [`PoolError`]. Their mapping to
-//! `rtk_types::Outcome` belongs to the crates that report outcomes; for example
-//! [`CryptoError::BoundViolated`] displays as the PRD's `bound-violated:<parameter>`.
+//! Errors are typed: [`CryptoError`], [`KeyStoreError`], [`PoolError`]. Each implements
+//! `rtk_types::HasOutcome`; for example [`CryptoError::BoundViolated`] carries a registered
+//! `rtk_types::Param` and reports the PRD's `bound-violated:<parameter>`.
 #![forbid(unsafe_code)]
 
 mod aead;
@@ -87,9 +87,8 @@ pub use opaque::{
 #[cfg(feature = "openpgp")]
 pub use openpgp::{OpenPgpCert, verify_openpgp_detached};
 pub use passphrase::{
-    ARGON2ID_COST, Argon2Params, DEFAULT_PASSPHRASE_BITS, MIN_PASSPHRASE_BITS, PASSPHRASE_ENTROPY,
-    Passphrase, PassphraseWrapped, WEAK_PASSPHRASE_WARNING, unwrap_with_passphrase,
-    wrap_with_passphrase,
+    Argon2Params, DEFAULT_PASSPHRASE_BITS, MIN_PASSPHRASE_BITS, Passphrase, PassphraseWrapped,
+    WEAK_PASSPHRASE_WARNING, unwrap_with_passphrase, wrap_with_passphrase,
 };
 pub use pool::{ComputePool, Pending, PoolError};
 pub use rand_core;

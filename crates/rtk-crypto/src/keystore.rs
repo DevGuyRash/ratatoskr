@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use rtk_types::{HasOutcome, Outcome};
+
 use crate::{CryptoError, SigningKey, X25519Secret};
 
 /// Why a key store operation failed.
@@ -58,6 +60,39 @@ pub enum KeyStoreError {
     /// Reading or writing the file failed.
     #[error("key file I/O: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl HasOutcome for KeyStoreError {
+    /// The outcome a caller reports:
+    ///
+    /// - `policy-denied` when a security rule refuses the file: another machine's binding, or
+    ///   permissions open to other users;
+    /// - `decrypt-failed` when the key file does not unlock, with no more detail;
+    /// - `capability-absent` where this platform has no machine identity or no private key-file
+    ///   construction (§23.4);
+    /// - `malformed` for a key file, parameters file or machine key that does not parse, or a
+    ///   format version this build does not read;
+    /// - `failed` for the rest: a file that exists, is in use or would grow too large, an entry of
+    ///   the wrong kind, and I/O errors;
+    /// - whatever the cryptographic error maps to, for a wrapped [`CryptoError`].
+    fn outcome(&self) -> Outcome {
+        match self {
+            KeyStoreError::MachineBindingMismatch | KeyStoreError::InsecurePermissions { .. } => {
+                Outcome::PolicyDenied
+            }
+            KeyStoreError::UnlockFailed => Outcome::DecryptFailed,
+            KeyStoreError::MachineIdUnavailable | KeyStoreError::PlatformUnsupported => {
+                Outcome::CapabilityAbsent
+            }
+            KeyStoreError::Malformed | KeyStoreError::UnsupportedFormat(_) => Outcome::Malformed,
+            KeyStoreError::AlreadyExists
+            | KeyStoreError::WrongKeyKind(_)
+            | KeyStoreError::InUse
+            | KeyStoreError::TooLarge
+            | KeyStoreError::Io(_) => Outcome::Failed,
+            KeyStoreError::Crypto(error) => error.outcome(),
+        }
+    }
 }
 
 /// A device's private keys, by name, and its monotonic state counter.
