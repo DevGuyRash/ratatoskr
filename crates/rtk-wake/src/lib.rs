@@ -28,7 +28,7 @@ use std::fmt;
 /// diagnostics unbounded or disclose message content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WakeError {
-    /// A signed header has no targets for a non-`none` wake, or has a target outside audience.
+    /// Invalid wake header shape, target audience, or interrupt dispatch deadline.
     InvalidHeader,
     /// A role or target right is missing.
     NoRight,
@@ -799,7 +799,7 @@ pub struct DispatchInput<'a> {
     pub flags: NotificationFlags,
     /// Current decision time, injected by the endpoint driver.
     pub now: Timestamp,
-    /// Deadline selected by the adapter for an interrupt.
+    /// Deadline selected by the adapter; must be strictly after `now` when dispatching an interrupt.
     pub interrupt_deadline: Timestamp,
     /// Immutable expiry derived from the verified message lifetime by the retention driver.
     /// Use the maximum timestamp for messages without a time ceiling. Never use a broker's
@@ -849,7 +849,9 @@ pub struct EndpointWakeState {
 }
 
 impl EndpointWakeState {
-    /// Creates endpoint state with the supplied ping budget.
+    /// Creates endpoint state with the supplied ping budget. Size `capacity` for the endpoint's lifetime message volume, including inbox-only deliveries and messages without an expiry; exhaustion refuses new IDs with `overloaded` rather than evicting live replay protection.
+    ///
+    /// The driver must persist the dedup table atomically with inbox/dispatch updates and submit verified burns through [`DispatchGate::Burned`] to remove their entries. Replays of burned messages must keep that gate. Apart from burns, entries are removed only after their immutable, verified expiry.
     pub fn new(ping_budget: WakeBudget, capacity: usize) -> Self {
         Self {
             seen: BTreeMap::new(),
@@ -915,6 +917,9 @@ pub fn dispatch_wake(
         input.target,
         input.message_seq,
     );
+    if level == WakeLevel::Interrupt && input.interrupt_deadline <= input.now {
+        return Err(WakeError::InvalidHeader);
+    }
     if state.seen.len() >= state.capacity {
         return Err(WakeError::Overloaded);
     }

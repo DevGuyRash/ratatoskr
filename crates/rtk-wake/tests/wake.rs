@@ -253,6 +253,9 @@ fn interrupt_has_separate_authority_and_carries_its_deadline() {
         let mut endpoint = EndpointWakeState::new(budget(1), 1024);
         let mut input = dispatch_input(&request, &role);
         input.consent_ceiling = consent;
+        if consent == WakeLevel::Normal {
+            input.interrupt_deadline = input.now;
+        }
         let flags = input.flags;
         let expected = if consent == WakeLevel::Interrupt {
             DispatchDecision::Interrupt {
@@ -266,6 +269,40 @@ fn interrupt_has_separate_authority_and_carries_its_deadline() {
             }
         };
         assert_eq!(dispatch_wake(&mut endpoint, input), Ok(expected));
+    }
+}
+
+#[test]
+fn expired_interrupt_deadlines_do_not_dispatch_or_consume_dedup_capacity() {
+    let request = WakeRequest::new(WakeLevel::Interrupt, [principal(2)]).unwrap();
+    let role = rights(WakeLevel::Interrupt);
+    for deadline in [time(5), time(100)] {
+        let mut endpoint = EndpointWakeState::new(budget(1), 1);
+        let mut input = dispatch_input(&request, &role);
+        input.now = time(100);
+        input.interrupt_deadline = deadline;
+        assert_eq!(
+            dispatch_wake(&mut endpoint, input),
+            Err(WakeError::InvalidHeader)
+        );
+        let mut retry = dispatch_input(&request, &role);
+        retry.now = time(100);
+        retry.interrupt_deadline = time(101);
+        let flags = retry.flags;
+        assert_eq!(
+            dispatch_wake(&mut endpoint, retry),
+            Ok(DispatchDecision::Interrupt {
+                deadline: time(101),
+                flags,
+            })
+        );
+        let mut replay = dispatch_input(&request, &role);
+        replay.now = time(102);
+        replay.interrupt_deadline = time(101);
+        assert_eq!(
+            dispatch_wake(&mut endpoint, replay),
+            Ok(DispatchDecision::Duplicate)
+        );
     }
 }
 
@@ -449,18 +486,52 @@ fn loop_quarantine_is_enforced_by_broker_and_endpoint_without_holding_other_memb
 }
 
 #[test]
-fn a_burn_after_delivery_deletes_flags_even_when_the_message_was_seen() {
+fn a_burn_deletes_flags_and_frees_nonexpiring_dedup_capacity() {
     let request = WakeRequest::none();
     let role = WakeRights::none();
-    let mut endpoint = EndpointWakeState::new(budget(1), 1024);
+    let mut endpoint = EndpointWakeState::new(budget(1), 1);
+    let mut first = dispatch_input(&request, &role);
+    first.expires_at = time(u64::MAX);
     assert!(matches!(
-        dispatch_wake(&mut endpoint, dispatch_input(&request, &role)),
+        dispatch_wake(&mut endpoint, first),
         Ok(DispatchDecision::InboxOnly { .. })
     ));
+    let mut second = dispatch_input(&request, &role);
+    second.message_id = digest(2);
+    assert_eq!(
+        dispatch_wake(&mut endpoint, second),
+        Err(WakeError::Overloaded)
+    );
+    let mut replay = dispatch_input(&request, &role);
+    replay.now = time(60_001);
+    replay.expires_at = time(u64::MAX);
+    assert_eq!(
+        dispatch_wake(&mut endpoint, replay),
+        Ok(DispatchDecision::Duplicate)
+    );
     let mut input = dispatch_input(&request, &role);
+    input.now = time(60_001);
     input.gate = DispatchGate::Burned;
     assert_eq!(
         dispatch_wake(&mut endpoint, input),
+        Ok(DispatchDecision::Discarded {
+            outcome: Outcome::BurnedBeforeDelivery,
+            flags: NotificationFlags::default()
+        })
+    );
+    let mut second = dispatch_input(&request, &role);
+    second.message_id = digest(2);
+    second.now = time(60_001);
+    second.expires_at = time(u64::MAX);
+    assert!(matches!(
+        dispatch_wake(&mut endpoint, second),
+        Ok(DispatchDecision::InboxOnly { .. })
+    ));
+    let mut burned_replay = dispatch_input(&request, &role);
+    burned_replay.now = time(60_002);
+    burned_replay.gate = DispatchGate::Burned;
+    assert_eq!(
+        dispatch_wake(&mut endpoint, burned_replay),
         Ok(DispatchDecision::Discarded {
             outcome: Outcome::BurnedBeforeDelivery,
             flags: NotificationFlags::default()
