@@ -210,6 +210,8 @@ impl BrokerConsentFilter {
         let mut rights = BTreeSet::new();
         let mut constraints = BTreeSet::new();
         for (action, rules) in selected {
+            // This coarse token has no sender fact. Named allow-lists stay endpoint-only until a
+            // broker request carries the same subject facts through the shared engine.
             if !rules.iter().all(|rule| {
                 matches!(
                     rule.subject(),
