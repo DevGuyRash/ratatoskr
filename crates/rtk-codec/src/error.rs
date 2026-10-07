@@ -2,6 +2,8 @@
 
 use std::fmt::Display;
 
+use rtk_types::{HasOutcome, Outcome};
+
 /// Why a value could not be encoded, or why bytes were refused as RCE.
 ///
 /// Every refusal of untrusted input is one of these variants; decoding never panics.
@@ -87,6 +89,36 @@ pub enum Error {
     /// A message raised by a `Serialize` or `Deserialize` implementation.
     #[error("rce: {0}")]
     Custom(String),
+}
+
+impl HasOutcome for Error {
+    /// `malformed` for every refusal of input or value. [`Error::Unsupported`] is `failed`: the
+    /// type being coded asks for a serde feature RCE lacks, whatever the bytes are.
+    fn outcome(&self) -> Outcome {
+        match self {
+            Error::Unsupported(_) => Outcome::Failed,
+            Error::UnexpectedEnd
+            | Error::TrailingBytes(_)
+            | Error::NonMinimalVarint
+            | Error::VarintOverflow
+            | Error::InvalidBool(_)
+            | Error::InvalidOptionTag(_)
+            | Error::InvalidUtf8
+            | Error::InvalidChar(_)
+            | Error::NaN
+            | Error::UnsortedKeys
+            | Error::DuplicateKey
+            | Error::UnknownField(_)
+            | Error::FieldCount { .. }
+            | Error::UnknownVariant(_)
+            | Error::NonCanonical
+            | Error::LengthMismatch
+            | Error::TooLarge { .. }
+            | Error::TooDeep(_)
+            | Error::SequenceTooLong { .. }
+            | Error::Custom(_) => Outcome::Malformed,
+        }
+    }
 }
 
 impl serde::ser::Error for Error {

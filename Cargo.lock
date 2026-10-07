@@ -2450,6 +2450,7 @@ name = "rtk-codec"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rtk-types",
  "serde",
  "serde_bytes",
  "thiserror",
