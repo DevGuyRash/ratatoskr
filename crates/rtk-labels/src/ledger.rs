@@ -555,10 +555,12 @@ impl DisclosureLedger {
             } => self.entries.values().any(|entry| {
                 entry.attempt.effect_id == *effect_id && entry.attempt.attempt_id == *attempt_id
             }),
-            ReceiptSubject::Link { .. } => self
-                .entries
-                .values()
-                .any(|entry| matches!(entry.intent.path, DisclosurePath::Link(_))),
+            ReceiptSubject::Link { .. } => {
+                return Err(Error::new(
+                    Outcome::PolicyDenied,
+                    "link receipt correlation is unavailable until ledger intents carry link IDs",
+                ));
+            }
             _ => false,
         };
         if !exists {

@@ -23,13 +23,13 @@ use rtk_labels::{
     },
 };
 use rtk_proto::{
-    AttemptEvent, AttemptRecord, DisclosedObject, DisclosureIntent, DisclosurePath,
-    DisclosureState, OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationRecord,
-    Resolution, Signed,
+    AttemptEvent, AttemptRecord, BrokerId, DisclosedObject, DisclosureIntent, DisclosurePath,
+    DisclosureState, Issuer, OutcomeRecord, OutcomeStatus, Receipt, ReceiptKind, ReceiptSubject,
+    RecipientClass, ReconciliationRecord, Resolution, Signed,
 };
 use rtk_types::{
     AttemptId, ConfidentialityLabel, DeviceId, EffectClass, EffectId, EvidenceStatus, Generation,
-    HasOutcome, Param, RequestId, Seq, SpaceId, Timestamp,
+    HasOutcome, LinkId, Param, RequestId, Seq, SpaceId, Timestamp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1051,6 +1051,27 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
             .retention(Timestamp::from_millis(1_000), None)
             .exposure_end,
         Some(Timestamp::from_millis(500))
+    );
+    let broker_key = SigningKey::generate(&mut rng, KeyClass::Broker);
+    let receipt = Receipt::new(
+        ReceiptKind::LinkRedeemed,
+        ReceiptSubject::Link {
+            link: LinkId::from_bytes([47; 16]),
+            ip_class: "coarse".into(),
+        },
+        Issuer::Broker(BrokerId::from_bytes([48; 32])),
+        Timestamp::from_millis(1_000),
+    )
+    .unwrap();
+    assert_eq!(
+        ledger
+            .observe(
+                Signed::sign(receipt, &broker_key).unwrap(),
+                &broker_key.verifying_key(),
+            )
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::PolicyDenied
     );
 }
 
