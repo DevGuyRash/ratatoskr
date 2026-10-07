@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey, StatementClass};
 use rtk_labels::{
     Epoch,
     combinations::{self, ConfigFacts},
@@ -35,6 +35,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn id16(n: u8) -> [u8; 16] {
     [n; 16]
+}
+
+fn sign_manifest(manifest: &mut EvidenceManifest, key: &SigningKey) {
+    let mut unsigned = manifest.clone();
+    unsigned.signature = None;
+    manifest.signature = Some(
+        key.sign(
+            StatementClass::new("ratatoskr.evidence-manifest", KeyClass::ReleaseSigner),
+            &unsigned,
+        )
+        .unwrap(),
+    );
 }
 fn base_input() -> LabelInputs {
     LabelInputs {
@@ -572,7 +584,7 @@ fn evidence_requires_real_status_set_and_bound_unavailable_wins() {
     manifest.add_capability(e);
     let mut evidence_rng = SeededRng::from_u64(12);
     let release_key = SigningKey::generate(&mut evidence_rng, KeyClass::ReleaseSigner);
-    manifest.sign(&release_key).unwrap();
+    sign_manifest(&mut manifest, &release_key);
     let verified = manifest
         .verify(&release_key.verifying_key(), &[9; 32], "sqlite")
         .unwrap();
@@ -591,9 +603,27 @@ fn evidence_requires_real_status_set_and_bound_unavailable_wins() {
 #[test]
 fn evidence_claims_require_signature_and_running_build_context() {
     let mut manifest = EvidenceManifest::new([4; 32], "sqlite");
+    assert!(
+        manifest
+            .outside_security_relevant_set
+            .iter()
+            .any(|id| id.as_str() == "template.team")
+    );
+    assert!(
+        manifest
+            .parameter_partitions
+            .values()
+            .all(|classes| !classes.is_empty())
+    );
+    assert!(
+        manifest
+            .pairs
+            .iter()
+            .all(|pair| !pair.first_class.is_empty() && !pair.second_class.is_empty())
+    );
     let mut rng = SeededRng::from_u64(44);
     let release_key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
-    manifest.sign(&release_key).unwrap();
+    sign_manifest(&mut manifest, &release_key);
     let capability = manifest.capabilities.keys().next().cloned().unwrap();
     assert!(
         manifest
@@ -613,12 +643,12 @@ fn evidence_claims_require_signature_and_running_build_context() {
             .verify(&release_key.verifying_key(), &[4; 32], "sqlite")
             .is_err()
     );
-    assert!(manifest.claim(&capability, "enforced").is_err());
 }
 
 #[test]
 fn guarantee_evidence_uses_registered_capabilities() {
     let mut manifest = EvidenceManifest::new([6; 32], "sqlite");
+    let claim_capability = manifest.capabilities.keys().next().cloned().unwrap();
     let ids: Vec<_> = manifest.capabilities.keys().cloned().collect();
     for id in ids {
         manifest.set_status(&id, EvidenceStatus::Rehearsed).unwrap();
@@ -629,7 +659,7 @@ fn guarantee_evidence_uses_registered_capabilities() {
     }
     let mut rng = SeededRng::from_u64(46);
     let release_key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
-    manifest.sign(&release_key).unwrap();
+    sign_manifest(&mut manifest, &release_key);
     let verified = manifest
         .verify(&release_key.verifying_key(), &[6; 32], "sqlite")
         .unwrap();
@@ -641,6 +671,8 @@ fn guarantee_evidence_uses_registered_capabilities() {
     )
     .unwrap();
     assert_eq!(view.assurance, Some(guarantees::AssuranceLevel::Enforced));
+    let claim = verified.claim(&claim_capability, "enforced").unwrap();
+    assert_eq!(claim.capability, claim_capability);
     assert!(
         guarantees::evaluate("authenticity", &Bounds::ok(), &BTreeSet::new(), None)
             .unwrap()
@@ -709,6 +741,7 @@ fn evidence_gates_interpreter_replacement_and_vetting() {
         owner_accepted_obligations: false,
     };
     assert!(gate.authorize().is_err());
+    assert_eq!(gate.properties().len(), 4);
     let record = rtk_labels::VettingRecord {
         component: "wasmi".into(),
         release: "1".into(),
@@ -720,6 +753,8 @@ fn evidence_gates_interpreter_replacement_and_vetting() {
     };
     rtk_labels::VettingRecord::require("wasmi", Some(&record)).unwrap();
     assert!(rtk_labels::VettingRecord::require("wasmtime", Some(&record)).is_err());
+    assert!(rtk_labels::require_capability("call.sframe").is_err());
+    assert!(rtk_labels::require_capability("unlisted-capability").is_ok());
     let mut manifest = EvidenceManifest::new([8; 32], "sqlite");
     let id = "reach.r0".parse().unwrap();
     manifest.replace_security_provider(std::slice::from_ref(&id));
@@ -745,7 +780,15 @@ fn assurance_gates_cover_x0_external_keys_bridges_and_reporting() {
         external_revocation_verified: true,
         people_statements_advisory: true,
     };
-    assert!(key.all_currently_hold());
+    assert!(!key.all_currently_hold());
+    assert_eq!(
+        key.properties()
+            .iter()
+            .find(|property| property.name == "hardware provenance")
+            .unwrap()
+            .assurance,
+        rtk_labels::AssuranceLevel::NotProvided
+    );
     let bridge = rtk_labels::bridge_assurance(rtk_proto::BridgeMode::Mirror, true, "Slack");
     assert!(bridge.host_operated && bridge.statement.contains("plaintext"));
     assert_eq!(
@@ -1229,5 +1272,4 @@ fn security_answer_constructors_bind_questions_and_normative_text() {
 fn normative_catalogs_and_status_registries_are_complete() {
     assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 21);
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
-    assert_eq!(rtk_labels::evidence::EVIDENCE_STATUSES.len(), 8);
 }

@@ -27,14 +27,15 @@ pub use catalog::{ACTORS, EXPOSURE_PATHS, HOST_VISIBLE_METADATA, SECRET_LIMITS, 
 pub use combinations::validate as validate_combinations;
 pub use combinations::{CombinationReport, ConfigFacts, LabelReduction, Rule, RuleViolation};
 pub use evidence::{
-    CapabilityEvidence, EVIDENCE_STATUSES, EvidenceManifest, EvidenceRequirement,
-    GATED_CAPABILITIES, GatedCapability, InterpreterSwapGate, REVIEW_GATED, VerifiedManifest,
-    VettingRecord,
+    CapabilityEvidence, EvidenceManifest, EvidenceRequirement, GATED_CAPABILITIES, GatedCapability,
+    InterpreterGateProperty, InterpreterSwapGate, REVIEW_GATED, VerifiedManifest, VettingRecord,
+    require_capability,
 };
 pub use guarantees::evaluate as evaluate_guarantee;
 pub use guarantees::{
-    AssuranceLevel, Bounds, BridgeAssurance, ConditionId, ExternalKeyAssurance, GuaranteeRecord,
-    GuaranteeView, ReportingMode, authority_presentation, bridge_assurance, reporting_label,
+    AssuranceLevel, AssuranceProperty, Bounds, BridgeAssurance, ConditionId, ExternalKeyAssurance,
+    GuaranteeRecord, GuaranteeView, ReportingMode, authority_presentation, bridge_assurance,
+    reporting_label,
 };
 pub use inventory::{CryptographicMembershipInventory, EgressDeclaration, PlaintextInventory};
 pub use labels::{LabelDecision, LabelHistory, LabelInputs, RenderedLabel};

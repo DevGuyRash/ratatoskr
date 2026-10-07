@@ -1,13 +1,9 @@
 //! Per-capability, per-build evidence status and claim gating (§23.1–23.5).
 use crate::Error;
-use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
+use rtk_crypto::{KeyClass, Signature, StatementClass, VerifyingKey};
 use rtk_types::{CapabilityId, EvidenceStatus, HasOutcome, Outcome, Param, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// The fixed eight statuses from §23.2, kept as a registry so a manifest cannot silently omit
-/// one from its schema.
-pub const EVIDENCE_STATUSES: &[EvidenceStatus] = EvidenceStatus::ALL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvidenceRequirement {
@@ -104,6 +100,8 @@ impl CapabilityEvidence {
 pub struct PairCoverage {
     pub first: CapabilityId,
     pub second: CapabilityId,
+    pub first_class: String,
+    pub second_class: String,
     pub covered: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +115,7 @@ pub struct EvidenceManifest {
     pub configuration: String,
     pub capabilities: BTreeMap<CapabilityId, CapabilityEvidence>,
     pub security_relevant_set: BTreeSet<CapabilityId>,
+    pub outside_security_relevant_set: BTreeSet<CapabilityId>,
     pub parameter_partitions: BTreeMap<CapabilityId, Vec<String>>,
     pub pairs: Vec<PairCoverage>,
     pub groups: Vec<GroupCoverage>,
@@ -173,33 +172,48 @@ pub struct InterpreterSwapGate {
     pub independent_review_recorded: bool,
     pub owner_accepted_obligations: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpreterGateProperty {
+    pub name: String,
+    pub assurance: crate::guarantees::AssuranceLevel,
+    pub holds: bool,
+}
 impl InterpreterSwapGate {
     pub fn authorize(&self) -> Result<(), Error> {
-        if !self.spec_suite_passed {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "interpreter gate missing spec-suite record",
-            ));
-        }
-        if !self.differential_fuzzing_completed {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "interpreter gate missing differential-fuzzing record",
-            ));
-        }
-        if !self.independent_review_recorded {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "interpreter gate missing independent-review record",
-            ));
-        }
-        if !self.owner_accepted_obligations {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "interpreter gate missing named-owner record",
-            ));
+        for property in self.properties() {
+            if !property.holds {
+                return Err(Error::new(
+                    Outcome::PolicyDenied,
+                    format!("interpreter gate missing {} record", property.name),
+                ));
+            }
         }
         Ok(())
+    }
+
+    pub fn properties(&self) -> Vec<InterpreterGateProperty> {
+        vec![
+            InterpreterGateProperty {
+                name: "spec-suite".into(),
+                assurance: crate::guarantees::AssuranceLevel::Enforced,
+                holds: self.spec_suite_passed,
+            },
+            InterpreterGateProperty {
+                name: "differential-fuzzing".into(),
+                assurance: crate::guarantees::AssuranceLevel::Enforced,
+                holds: self.differential_fuzzing_completed,
+            },
+            InterpreterGateProperty {
+                name: "independent-review".into(),
+                assurance: crate::guarantees::AssuranceLevel::Enforced,
+                holds: self.independent_review_recorded,
+            },
+            InterpreterGateProperty {
+                name: "named-owner".into(),
+                assurance: crate::guarantees::AssuranceLevel::Enforced,
+                holds: self.owner_accepted_obligations,
+            },
+        ]
     }
 }
 
@@ -258,7 +272,82 @@ pub const GATED_CAPABILITIES: &[GatedCapability] = &[
         id: "reach.r2",
         reason: "unproven in this build",
     },
+    GatedCapability {
+        id: "call.sframe",
+        reason: "unproven in this build",
+    },
+    GatedCapability {
+        id: "long-term-confidential",
+        reason: "capability-absent",
+    },
 ];
+
+pub fn require_capability(id: &str) -> Result<(), Error> {
+    if let Some(gated) = GATED_CAPABILITIES.iter().find(|entry| entry.id == id) {
+        Err(Error::new(Outcome::CapabilityAbsent, gated.reason))
+    } else {
+        Ok(())
+    }
+}
+
+const OPTIONAL_SECURITY_RELEVANT: &[&str] = &[
+    "secret.s1",
+    "secret.s2.bound",
+    "secret.s2.contained",
+    "secret.budget.partitioned",
+    "secret.budget.sequenced",
+    "link.l0",
+    "link.l1",
+    "link.l2",
+    "link.l3",
+    "bridge.notify.fixed",
+    "bridge.email.relay-sealed.hp",
+    "webhook.ping",
+    "reach.r0",
+    "reach.r1",
+    "reach.r2",
+    "consent.manifest",
+    "consent.bridge-opt-in",
+    "ceremony.cli",
+    "call.sframe",
+    "store.postgres.fenced",
+];
+
+fn is_security_relevant(id: &CapabilityId) -> bool {
+    let Some(definition) = rtk_types::capabilities::lookup(id.as_str()) else {
+        return false;
+    };
+    if definition.is_withdrawn() {
+        return false;
+    }
+    matches!(
+        definition.kind(),
+        rtk_types::capabilities::CapabilityKind::MandatorySecurity
+            | rtk_types::capabilities::CapabilityKind::SpaceRequired
+    ) || OPTIONAL_SECURITY_RELEVANT.contains(&id.as_str())
+}
+
+fn parameter_classes(id: &CapabilityId) -> Vec<String> {
+    let classes: &[&str] = match id.as_str() {
+        "core.admission-validation" => &["native", "host-trusting"],
+        "secret.s2.bound" | "secret.s2.contained" => &["SC-1", "SC-2", "SC-3"],
+        "secret.budget.partitioned" => &["partitioned"],
+        "secret.budget.sequenced" => &["sequenced"],
+        "consent.manifest" | "consent.bridge-opt-in" => &["fresh", "stale"],
+        "bridge.notify.fixed" => &["notify"],
+        "bridge.email.relay-sealed.hp" => &["relay-sealed"],
+        "store.postgres.fenced" => &["postgres"],
+        "link.l0" => &["L0"],
+        "link.l1" => &["L1"],
+        "link.l2" => &["L2"],
+        "link.l3" => &["L3"],
+        "reach.r0" => &["R0"],
+        "reach.r1" => &["R1"],
+        "reach.r2" => &["R2"],
+        _ => &["default"],
+    };
+    classes.iter().map(|class| (*class).into()).collect()
+}
 
 /// A manifest after its signature, build hash, and configuration have been checked. Claims can
 /// only be made through this type; a deserialized or hand-edited manifest is never sufficient.
@@ -321,22 +410,40 @@ impl EvidenceManifest {
             capabilities.insert(id, evidence);
         }
         let security_relevant_set: BTreeSet<CapabilityId> = rtk_types::capabilities::all()
+            .map(|def| def.capability_id())
+            .filter(is_security_relevant)
+            .collect();
+        let all_capabilities: BTreeSet<CapabilityId> = rtk_types::capabilities::all()
             .filter(|def| !def.is_withdrawn())
             .map(|def| def.capability_id())
+            .collect();
+        let outside_security_relevant_set = all_capabilities
+            .difference(&security_relevant_set)
+            .cloned()
             .collect();
         let bound_parameters = rtk_types::defaults::all()
             .filter(|spec| spec.kind == rtk_types::defaults::BoundKind::Security)
             .map(|spec| spec.param)
             .collect();
-        let security_relevant: BTreeSet<_> = security_relevant_set.iter().cloned().collect();
+        let parameter_partitions: BTreeMap<CapabilityId, Vec<String>> = security_relevant_set
+            .iter()
+            .map(|id| (id.clone(), parameter_classes(id)))
+            .collect();
         let mut pairs = Vec::new();
-        for (index, first) in security_relevant.iter().enumerate() {
-            for second in security_relevant.iter().skip(index + 1) {
-                pairs.push(PairCoverage {
-                    first: first.clone(),
-                    second: second.clone(),
-                    covered: false,
-                });
+        let ids: Vec<_> = security_relevant_set.iter().cloned().collect();
+        for (index, first) in ids.iter().enumerate() {
+            for second in ids.iter().skip(index + 1) {
+                for first_class in &parameter_partitions[first] {
+                    for second_class in &parameter_partitions[second] {
+                        pairs.push(PairCoverage {
+                            first: first.clone(),
+                            second: second.clone(),
+                            first_class: first_class.clone(),
+                            second_class: second_class.clone(),
+                            covered: false,
+                        });
+                    }
+                }
             }
         }
         let groups = NAMED_GROUPS
@@ -351,7 +458,8 @@ impl EvidenceManifest {
             configuration,
             capabilities,
             security_relevant_set,
-            parameter_partitions: BTreeMap::new(),
+            outside_security_relevant_set,
+            parameter_partitions,
             pairs,
             groups,
             bound_parameters,
@@ -393,23 +501,6 @@ impl EvidenceManifest {
                 }
             }
         }
-    }
-    /// Sign the canonical manifest body with the release/build authority.
-    pub fn sign(&mut self, key: &SigningKey) -> Result<(), Error> {
-        if key.class() != KeyClass::ReleaseSigner {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "evidence manifest requires a release-signer key",
-            ));
-        }
-        self.signature = Some(
-            key.sign(
-                StatementClass::new("ratatoskr.evidence-manifest", KeyClass::ReleaseSigner),
-                &self.signing_view(),
-            )
-            .map_err(|e| Error::new(e.outcome(), "evidence manifest signature"))?,
-        );
-        Ok(())
     }
     pub fn verify_signature(&self, key: &VerifyingKey) -> Result<(), Error> {
         let signature = self.signature.as_ref().ok_or_else(|| {
@@ -456,28 +547,64 @@ impl EvidenceManifest {
                 return Err(Error::invalid("evidence manifest omits a security bound"));
             }
         }
-        let expected_security: BTreeSet<_> = rtk_types::capabilities::all()
+        let all_capabilities: BTreeSet<_> = rtk_types::capabilities::all()
             .filter(|def| !def.is_withdrawn())
             .map(|def| def.capability_id())
+            .collect();
+        let expected_security: BTreeSet<_> = all_capabilities
+            .iter()
+            .filter(|id| is_security_relevant(id))
+            .cloned()
             .collect();
         if self.security_relevant_set != expected_security {
             return Err(Error::invalid(
                 "evidence manifest security-relevant set is incomplete",
             ));
         }
+        let expected_outside: BTreeSet<_> = all_capabilities
+            .difference(&expected_security)
+            .cloned()
+            .collect();
+        if self.outside_security_relevant_set != expected_outside {
+            return Err(Error::invalid(
+                "evidence manifest outside-security-relevant set is incomplete",
+            ));
+        }
+        if self.parameter_partitions.len() != expected_security.len()
+            || expected_security.iter().any(|id| {
+                self.parameter_partitions
+                    .get(id)
+                    .is_none_or(|classes| classes.is_empty())
+            })
+        {
+            return Err(Error::invalid(
+                "evidence manifest parameter partitions are incomplete",
+            ));
+        }
         let mut expected_pairs = Vec::new();
         let ids: Vec<_> = expected_security.iter().cloned().collect();
         for (index, first) in ids.iter().enumerate() {
             for second in ids.iter().skip(index + 1) {
-                expected_pairs.push((first.clone(), second.clone()));
+                for first_class in &self.parameter_partitions[first] {
+                    for second_class in &self.parameter_partitions[second] {
+                        expected_pairs.push((
+                            first.clone(),
+                            second.clone(),
+                            first_class.clone(),
+                            second_class.clone(),
+                        ));
+                    }
+                }
             }
         }
         if self.pairs.len() != expected_pairs.len()
             || expected_pairs.iter().any(|pair| {
-                !self
-                    .pairs
-                    .iter()
-                    .any(|coverage| coverage.first == pair.0 && coverage.second == pair.1)
+                !self.pairs.iter().any(|coverage| {
+                    coverage.first == pair.0
+                        && coverage.second == pair.1
+                        && coverage.first_class == pair.2
+                        && coverage.second_class == pair.3
+                })
             })
         {
             return Err(Error::invalid(
@@ -525,14 +652,6 @@ impl EvidenceManifest {
         }
         self.verify_signature(release_key)?;
         Ok(VerifiedManifest(self.clone()))
-    }
-
-    /// A raw manifest cannot authorize a claim. Use `verify` first.
-    pub fn claim(&self, _id: &CapabilityId, _promised: &str) -> Result<Claim, Error> {
-        Err(Error::new(
-            Outcome::SignatureInvalid,
-            "evidence manifest must be verified against the release key and build context",
-        ))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
