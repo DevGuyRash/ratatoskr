@@ -9,6 +9,21 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-crypto.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+# Bounded in-memory `FrameTransport` (`futures::channel::mpsc`), runtime-agnostic.
+futures = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+futures = { workspace = true, features = ["std", "executor"] }
+proptest.workspace = true
+# Reads the header's field names in the exact-field-set test.
+serde_json.workspace = true
 
 [lints]
 workspace = true

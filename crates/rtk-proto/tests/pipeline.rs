@@ -1,0 +1,375 @@
+//! The receive pipeline's typestate (§6.4): nothing becomes dispatchable without evidence of
+//! every step, evidence is bound to one message, and a secret reaches dispatch only as a handle.
+
+mod common;
+
+use common::*;
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_proto::*;
+use rtk_types::{
+    BurnClass, BurnTrigger, EffectClass, HasOutcome, Kind, OpClass, Outcome, SecretHandle,
+    SecretHandleId, SecretKind, WakeLevel,
+};
+
+/// Run step 1 for a sent message with the fixture keys.
+fn open(keys: &Keys, sent: &Sent) -> Result<Opened, ProtoError> {
+    UnvalidatedMessage::from(sent.deliver.clone()).open(
+        &keys.broker.verifying_key(),
+        &keys.device.verifying_key(),
+        &sent.aad,
+        &sent.plaintext,
+    )
+}
+
+/// Steps 2–5 for a message that is not a request.
+fn validate(opened: Opened) -> ValidatedMessage {
+    let admission = AdmissionChecked::attest(&opened);
+    let honesty = HeaderHonest::check(&opened, None, false).unwrap();
+    let request = RequestChecked::not_a_request(&opened).unwrap();
+    let consent = ConsentApplied::attest(&opened);
+    ValidatedMessage::new(opened, admission, honesty, request, consent).unwrap()
+}
+
+#[test]
+fn a_valid_message_passes_every_step_in_order() {
+    let keys = keys();
+    let sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &full_body(),
+        &[1024],
+    );
+    let opened = open(&keys, &sent).unwrap();
+    assert_eq!(opened.digest(), sent.deliver.header.digest().unwrap());
+    let validated = validate(opened);
+    let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+    let dispatchable = DispatchableMessage::new(validated, gates, None).unwrap();
+    assert_eq!(dispatchable.level(), WakeLevel::Normal);
+    assert!(!dispatchable.requires_dispatch_record());
+    match dispatchable.payload() {
+        DispatchPayload::Content(Payload::Text(text)) => {
+            assert_eq!(text.text, "see the plan, @planner")
+        }
+        other => panic!("unexpected payload {other:?}"),
+    }
+    assert_eq!(dispatchable.message().body().reply_to, Some(message_ref()));
+}
+
+#[test]
+fn a_forged_or_misplaced_annotation_is_rejected() {
+    let keys = keys();
+    let sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &text_body("x"),
+        &[],
+    );
+
+    // Signed by a broker key that is not the sequencer's.
+    let impostor = SigningKey::generate(&mut SeededRng::from_u64(99), KeyClass::Broker);
+    let mut forged = sent.deliver.clone();
+    forged.annotation = Signed::sign(forged.annotation.statement.clone(), &impostor).unwrap();
+    let error = UnvalidatedMessage::from(forged)
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::SignatureInvalid);
+
+    // A genuine annotation of another message.
+    let other = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &text_body("y"),
+        &[],
+    );
+    let mut moved = sent.deliver.clone();
+    moved.annotation = other.deliver.annotation.clone();
+    let error = UnvalidatedMessage::from(moved)
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ProtoError::Invalid("annotation names another message")
+    );
+
+    // A raised wake grant re-signed by the right broker still dispatches at most the request.
+    let mut raised = sent.deliver.clone();
+    raised.annotation.statement.wake_granted = WakeLevel::Interrupt;
+    raised.annotation = Signed::sign(raised.annotation.statement, &keys.broker).unwrap();
+    let opened = UnvalidatedMessage::from(raised)
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+        .unwrap();
+    let validated = validate(opened);
+    let gates = GatesPassed::attest(&validated, WakeLevel::Interrupt);
+    assert_eq!(gates.level(), WakeLevel::Normal);
+}
+
+#[test]
+fn an_altered_header_or_a_foreign_aad_never_opens() {
+    let keys = keys();
+    let sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &text_body("x"),
+        &[],
+    );
+
+    let mut altered = sent.deliver.clone();
+    altered.header.statement.hop_count = 0;
+    altered.header.statement.wake_requested = WakeLevel::Urgent;
+    let error = UnvalidatedMessage::from(altered)
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::SignatureInvalid);
+
+    let other = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &text_body("y"),
+        &[],
+    );
+    let error = UnvalidatedMessage::from(sent.deliver.clone())
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &other.aad,
+            &sent.plaintext,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ProtoError::Invalid("header is not bound to the ciphertext")
+    );
+
+    // A sender key other than the header's device.
+    let error = UnvalidatedMessage::from(sent.deliver.clone())
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.other_device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::SignatureInvalid);
+}
+
+#[test]
+fn header_honesty_checks_kind_size_op_class_and_effect_key() {
+    let keys = keys();
+
+    // Header says text, body is a request (T-HON-2).
+    let sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &request_body(),
+        &[],
+    );
+    let opened = open(&keys, &sent).unwrap();
+    assert_eq!(
+        HeaderHonest::check(&opened, Some(OpClass::Inform), false).unwrap_err(),
+        ProtoError::HeaderMismatch("kind")
+    );
+
+    // Registry op_class is act, header says inform (T-HON-1).
+    let sent = send(
+        &keys,
+        header(Kind::Request, OpClass::Inform),
+        &request_body(),
+        &[],
+    );
+    let opened = open(&keys, &sent).unwrap();
+    let error = HeaderHonest::check(&opened, Some(OpClass::Act), false).unwrap_err();
+    assert_eq!(error.outcome(), Outcome::HeaderMismatch);
+
+    // An E3 request without its effect_key.
+    let mut body = request_body();
+    body.effect_key = None;
+    let sent = send(&keys, header(Kind::Request, OpClass::Act), &body, &[]);
+    let opened = open(&keys, &sent).unwrap();
+    assert_eq!(
+        HeaderHonest::check(&opened, Some(OpClass::Act), false).unwrap_err(),
+        ProtoError::HeaderMismatch("effect_key missing")
+    );
+    // E1 requests need none.
+    let mut e1 = header(Kind::Request, OpClass::Act);
+    e1.effect_class = Some(EffectClass::E1);
+    let sent = send(&keys, e1, &body, &[]);
+    let opened = open(&keys, &sent).unwrap();
+    assert!(HeaderHonest::check(&opened, Some(OpClass::Act), false).is_ok());
+
+    // A size bucket that is not the padded size.
+    let mut sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &text_body("x"),
+        &[1024],
+    );
+    let (_, small) = text_body("x").to_plaintext(&[]).unwrap();
+    sent.plaintext = small;
+    let opened = open(&keys, &sent).unwrap();
+    assert_eq!(
+        HeaderHonest::check(&opened, None, false).unwrap_err(),
+        ProtoError::HeaderMismatch("size bucket")
+    );
+
+    // A quote that weakens its target's class (T-HON-3).
+    let sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &full_body(),
+        &[],
+    );
+    let opened = open(&keys, &sent).unwrap();
+    assert_eq!(
+        HeaderHonest::check(&opened, None, true)
+            .unwrap_err()
+            .outcome(),
+        Outcome::QuoteWeakensClass
+    );
+}
+
+#[test]
+fn step_four_cannot_be_skipped_for_a_request() {
+    let keys = keys();
+    let sent = send(
+        &keys,
+        header(Kind::Request, OpClass::Act),
+        &request_body(),
+        &[],
+    );
+    let opened = open(&keys, &sent).unwrap();
+    assert!(RequestChecked::not_a_request(&opened).is_err());
+    let admission = AdmissionChecked::attest(&opened);
+    let honesty = HeaderHonest::check(&opened, Some(OpClass::Act), false).unwrap();
+    let request = RequestChecked::attest(&opened);
+    let consent = ConsentApplied::attest(&opened);
+    let validated = ValidatedMessage::new(opened, admission, honesty, request, consent).unwrap();
+    assert!(validated.body().effect_key.is_some());
+}
+
+#[test]
+fn evidence_about_one_message_cannot_validate_another() {
+    let keys = keys();
+    let first = open(
+        &keys,
+        &send(
+            &keys,
+            header(Kind::Text, OpClass::Inform),
+            &text_body("a"),
+            &[],
+        ),
+    )
+    .unwrap();
+    let second = open(
+        &keys,
+        &send(
+            &keys,
+            header(Kind::Text, OpClass::Inform),
+            &text_body("b"),
+            &[],
+        ),
+    )
+    .unwrap();
+    let admission = AdmissionChecked::attest(&first);
+    let honesty = HeaderHonest::check(&second, None, false).unwrap();
+    let request = RequestChecked::not_a_request(&second).unwrap();
+    let consent = ConsentApplied::attest(&second);
+    assert_eq!(
+        ValidatedMessage::new(second, admission, honesty, request, consent).unwrap_err(),
+        ProtoError::EvidenceMismatch
+    );
+
+    let validated_first = validate(first);
+    let validated_other = validate(
+        open(
+            &keys,
+            &send(
+                &keys,
+                header(Kind::Text, OpClass::Inform),
+                &text_body("c"),
+                &[],
+            ),
+        )
+        .unwrap(),
+    );
+    let gates = GatesPassed::attest(&validated_first, WakeLevel::Normal);
+    assert_eq!(
+        DispatchableMessage::new(validated_other, gates, None).unwrap_err(),
+        ProtoError::EvidenceMismatch
+    );
+}
+
+#[test]
+fn a_secret_is_dispatched_only_as_its_handle() {
+    let keys = keys();
+    let body = rtk_proto::SealedBody::new(Payload::Secret(secret_payload()), franking_key());
+    let sent = send(&keys, header(Kind::Secret, OpClass::Inform), &body, &[]);
+    let make = || validate(open(&keys, &sent).unwrap());
+
+    let validated = make();
+    let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+    assert!(DispatchableMessage::new(validated, gates, None).is_err());
+
+    let validated = make();
+    let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+    let stranger = SecretHandle::new(
+        SecretHandleId::from_bytes([200; 16]),
+        "other".to_owned(),
+        SecretKind::Opaque,
+        Vec::new(),
+        None,
+        T0,
+        Vec::new(),
+    );
+    assert!(DispatchableMessage::new(validated, gates, Some(stranger)).is_err());
+
+    let validated = make();
+    let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+    let dispatchable = DispatchableMessage::new(validated, gates, Some(secret_handle())).unwrap();
+    match dispatchable.payload() {
+        DispatchPayload::Secret(handle) => assert_eq!(handle.id(), handle_id()),
+        other => panic!("a secret dispatched as {other:?}"),
+    }
+    match &dispatchable.message().body().payload {
+        Payload::Secret(secret) => {
+            assert!(secret.envelopes.is_empty());
+            assert!(secret.policy.is_empty());
+        }
+        other => panic!("unexpected payload {other:?}"),
+    }
+}
+
+#[test]
+fn per_principal_triggers_need_a_durable_dispatch_record() {
+    let keys = keys();
+    let mut header = header(Kind::Text, OpClass::Inform);
+    header.burn_class = HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    };
+    let sent = send(&keys, header, &text_body("once"), &[]);
+    let validated = validate(open(&keys, &sent).unwrap());
+    let gates = GatesPassed::attest(&validated, WakeLevel::None);
+    let dispatchable = DispatchableMessage::new(validated, gates, None).unwrap();
+    assert!(dispatchable.requires_dispatch_record());
+    assert_eq!(dispatchable.level(), WakeLevel::None, "an inbox entry only");
+}

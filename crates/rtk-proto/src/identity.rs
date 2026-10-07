@@ -1,0 +1,254 @@
+//! Identity statements (§4.1–§4.3): device certificates, custodian-key certificates, principal
+//! credentials with controller sets, and join-consent. Validation (admission checks (a)–(f),
+//! chains, thresholds, KT inclusion) is `rtk-identity`'s; this module fixes the signed shapes and
+//! which key class signs each.
+
+use rtk_crypto::{StatementClass, VerifyingKey, X25519Public};
+use rtk_types::{
+    ClientClass, CustodianClass, DeviceId, KeyCustody, OrgId, PrincipalId, SpaceId, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::ProtoError;
+use crate::ids::ControllerKeyId;
+use crate::sign::{Statement, classes, tagged_digest};
+
+/// Who admitted a device (§4.1); selects the key class that signs the certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Admitter {
+    /// A device already in the principal's set.
+    Device(DeviceId),
+    /// The principal's recovery signer.
+    RecoverySigner(PrincipalId),
+    /// The org's enrollment service, for org-managed agents (disclosed on the card).
+    OrgEnrollment(OrgId),
+}
+
+/// A device certificate (§4.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCertificate {
+    /// The device.
+    pub device: DeviceId,
+    /// The principal it belongs to.
+    pub principal: PrincipalId,
+    /// The device's Ed25519 key; also its MLS leaf signature key.
+    pub device_key: VerifyingKey,
+    /// `native` or `host-trusting`; a browser session is never certified `native`.
+    pub client_class: ClientClass,
+    /// `principal-held` or `operated-by ⟨party⟩`.
+    pub key_custody: KeyCustody,
+    /// Who admitted it.
+    pub admitted_by: Admitter,
+    /// When it was issued.
+    pub issued_at: Timestamp,
+}
+
+impl Statement for DeviceCertificate {
+    fn statement_class(&self) -> StatementClass {
+        match self.admitted_by {
+            Admitter::Device(_) => classes::DEVICE_CERTIFICATE,
+            Admitter::RecoverySigner(_) => classes::DEVICE_CERTIFICATE_RECOVERY,
+            Admitter::OrgEnrollment(_) => classes::DEVICE_CERTIFICATE_ORG,
+        }
+    }
+}
+
+/// A custodian key certified by its device (§4.1, §7.11), published in KT with its class.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodianKeyCertificate {
+    /// The certifying device.
+    pub device: DeviceId,
+    /// The custodian's HPKE (X25519) public key; secret envelopes are sealed to it.
+    pub custodian_key: X25519Public,
+    /// The custodian's separation class.
+    pub custodian_class: CustodianClass,
+    /// When it was certified.
+    pub issued_at: Timestamp,
+}
+
+impl Statement for CustodianKeyCertificate {
+    fn statement_class(&self) -> StatementClass {
+        classes::CUSTODIAN_KEY
+    }
+}
+
+/// A principal's kind (§4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrincipalKind {
+    /// A human.
+    Human,
+    /// An agent.
+    Agent,
+    /// A service.
+    Service,
+    /// An extension host.
+    ExtensionHost,
+}
+
+/// Key material that can play the controller or recovery-signer role (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyMaterial {
+    /// A native Ed25519 key.
+    Ed25519(VerifyingKey),
+    /// An SSH public key in OpenSSH format; signs with `sshsig`, namespace
+    /// `ratatoskr-controller`.
+    Ssh(String),
+    /// An OpenPGP signing key or subkey by fingerprint, with its primary key's fingerprint.
+    OpenPgp {
+        /// The signing key's fingerprint.
+        #[serde(with = "serde_bytes")]
+        fingerprint: Vec<u8>,
+        /// The primary key's fingerprint.
+        #[serde(with = "serde_bytes")]
+        primary: Vec<u8>,
+    },
+    /// A passkey: the statement digest is the WebAuthn challenge.
+    Passkey {
+        /// The credential ID.
+        #[serde(with = "serde_bytes")]
+        credential_id: Vec<u8>,
+        /// The COSE public key.
+        #[serde(with = "serde_bytes")]
+        cose_key: Vec<u8>,
+    },
+}
+
+impl KeyMaterial {
+    /// The key's identifier within a controller set.
+    pub fn id(&self) -> Result<ControllerKeyId, ProtoError> {
+        Ok(ControllerKeyId(tagged_digest(
+            "ratatoskr.controller-key",
+            self,
+        )?))
+    }
+}
+
+/// A principal's controller set (§12.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawControllerSet")]
+pub struct ControllerSet {
+    version: u64,
+    keys: Vec<KeyMaterial>,
+    use_threshold: u8,
+    change_threshold: u8,
+}
+
+impl ControllerSet {
+    /// A controller set. Refused when a threshold is zero or exceeds the key count.
+    pub fn new(
+        version: u64,
+        keys: Vec<KeyMaterial>,
+        use_threshold: u8,
+        change_threshold: u8,
+    ) -> Result<Self, ProtoError> {
+        let n = keys.len();
+        let fits = |threshold: u8| threshold >= 1 && usize::from(threshold) <= n;
+        if !fits(use_threshold) || !fits(change_threshold) {
+            return Err(ProtoError::Invalid("controller set: threshold"));
+        }
+        Ok(ControllerSet {
+            version,
+            keys,
+            use_threshold,
+            change_threshold,
+        })
+    }
+
+    /// The set's version; `controller:change` names the base version it changes.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The keys.
+    pub fn keys(&self) -> &[KeyMaterial] {
+        &self.keys
+    }
+
+    /// Signatures needed to use the controller (default 1).
+    pub fn use_threshold(&self) -> u8 {
+        self.use_threshold
+    }
+
+    /// Signatures needed to change the set without an objection window.
+    pub fn change_threshold(&self) -> u8 {
+        self.change_threshold
+    }
+
+    /// A one-key set, which the principal's card labels seizable (§12.9).
+    pub fn is_single_key(&self) -> bool {
+        self.keys.len() == 1
+    }
+}
+
+#[derive(Deserialize)]
+struct RawControllerSet {
+    version: u64,
+    keys: Vec<KeyMaterial>,
+    use_threshold: u8,
+    change_threshold: u8,
+}
+
+impl TryFrom<RawControllerSet> for ControllerSet {
+    type Error = ProtoError;
+
+    fn try_from(raw: RawControllerSet) -> Result<Self, Self::Error> {
+        ControllerSet::new(
+            raw.version,
+            raw.keys,
+            raw.use_threshold,
+            raw.change_threshold,
+        )
+    }
+}
+
+/// A principal credential (§4.1), issued by the identity authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalCredential {
+    /// The principal.
+    pub principal_id: PrincipalId,
+    /// Its kind.
+    pub kind: PrincipalKind,
+    /// Its org.
+    pub org: OrgId,
+    /// Its handle, `name@org.example`, if it has one (§13.9).
+    pub handle: Option<String>,
+    /// The controller set: for agents and services; for a human, the controller keys of its
+    /// user-verified devices plus the recovery signer.
+    pub controller_set: Option<ControllerSet>,
+    /// When it was issued.
+    pub issued_at: Timestamp,
+    /// When it expires.
+    pub expiry: Timestamp,
+}
+
+impl Statement for PrincipalCredential {
+    fn statement_class(&self) -> StatementClass {
+        classes::PRINCIPAL_CREDENTIAL
+    }
+}
+
+/// A KeyPackage reference: the KeyPackage's hash reference (32 bytes for the adopted suites).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KeyPackageRef(pub [u8; 32]);
+
+/// Join-consent (§4.3): signed by the invitee's endpoint before any commit or Welcome exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinConsent {
+    /// The space.
+    pub space: SpaceId,
+    /// The invitee's KeyPackage.
+    pub key_package_ref: KeyPackageRef,
+    /// The inviting principal.
+    pub inviter_principal: PrincipalId,
+    /// When the consent lapses.
+    pub expiry: Timestamp,
+}
+
+impl Statement for JoinConsent {
+    fn statement_class(&self) -> StatementClass {
+        classes::JOIN_CONSENT
+    }
+}

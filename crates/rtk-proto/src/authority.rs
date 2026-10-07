@@ -1,0 +1,313 @@
+//! Authority-journal events (§19): exactly the twelve categories, each committed journal-first
+//! (an event is committed exactly when its append to the independent authority journal is
+//! durable) and applied to the primary store from the journal.
+//!
+//! Each event carries what restore needs to rebuild the state it changes: a high-water mark
+//! alone would only record that something happened. Where the state is a document another crate
+//! defines (a role, a broker-enforced policy, a consent filter), the event carries that crate's
+//! encoding.
+
+use rtk_crypto::X25519Public;
+use rtk_types::{
+    DeviceId, Discoverability, Generation, LinkId, OrgId, PrincipalId, RegistrationId,
+    SecretHandleId, SpaceId, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::ProtoError;
+use crate::burn::BurnNotice;
+use crate::consent::SignedControllerStatement;
+use crate::ids::{BrokerId, ControllerKeyId, RevocationId};
+use crate::journal::{DedupKey, Scope};
+use crate::sign::tagged_digest;
+
+/// The twelve authority-journal categories of §19, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AuthorityCategory {
+    /// 1. Revocations, including secret and external-key binding revocations.
+    Revocation,
+    /// 2. Role downgrades.
+    RoleDowngrade,
+    /// 3. Controller-set changes and their vetoes.
+    ControllerSet,
+    /// 4. Burns and the burn feed.
+    Burn,
+    /// 5. Device removals and custodian-key revocations.
+    DeviceRemoval,
+    /// 6. Policy generations and consent generations.
+    Generation,
+    /// 7. Visibility changes (listing and unlisting).
+    Visibility,
+    /// 8. Sequencer generations.
+    SequencerGeneration,
+    /// 9. KT heads.
+    KtHead,
+    /// 10. Link revocations and expiries.
+    LinkEnd,
+    /// 11. Webhook registration removals, bridge detachments, notify registration removals.
+    RegistrationRemoval,
+    /// 12. Broker-enforced consent filter changes.
+    ConsentFilter,
+}
+
+/// What a revocation revokes (§4.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RevocationTarget {
+    /// A device.
+    Device {
+        /// Its principal.
+        principal: PrincipalId,
+        /// The device.
+        device: DeviceId,
+    },
+    /// A principal.
+    Principal(PrincipalId),
+    /// A secret.
+    Secret {
+        /// The space it was created in.
+        space: SpaceId,
+        /// The secret.
+        handle: SecretHandleId,
+    },
+    /// An external-key role binding.
+    ExternalBinding {
+        /// The principal.
+        principal: PrincipalId,
+        /// The bound key.
+        key: ControllerKeyId,
+    },
+}
+
+/// How a link ended (§13.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinkEnd {
+    /// Revoked.
+    Revoked,
+    /// Expired.
+    Expired,
+}
+
+/// Which registration was removed (§17.3, §17.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegistrationKind {
+    /// A webhook registration.
+    Webhook,
+    /// A bridge attachment.
+    Bridge,
+    /// A notify registration.
+    Notify,
+}
+
+/// Whose visibility changed (§13.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VisibilityTarget {
+    /// A space.
+    Space(SpaceId),
+    /// A principal.
+    Principal(PrincipalId),
+}
+
+/// An authority event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthorityEvent {
+    /// A revocation.
+    Revocation {
+        /// The revocation's ID.
+        id: RevocationId,
+        /// What it revokes.
+        target: RevocationTarget,
+        /// The declared compromise time, when one is stated.
+        compromised_since: Option<Timestamp>,
+        /// When it was requested.
+        at: Timestamp,
+    },
+    /// A role downgrade: the new role version.
+    RoleDowngrade {
+        /// The space.
+        space: SpaceId,
+        /// The role.
+        role: String,
+        /// The new version.
+        version: u64,
+        /// The signed role document, as `rtk-policy` encodes it.
+        #[serde(with = "serde_bytes")]
+        document: Vec<u8>,
+    },
+    /// A controller-set change for a principal.
+    ControllerSetChange(SignedControllerStatement),
+    /// A veto of a pending controller-set change.
+    ControllerVeto(SignedControllerStatement),
+    /// A burn: the burn-feed entry.
+    Burn(BurnNotice),
+    /// A device removal.
+    DeviceRemoval {
+        /// The principal.
+        principal: PrincipalId,
+        /// The device.
+        device: DeviceId,
+    },
+    /// A custodian-key revocation.
+    CustodianKeyRevocation {
+        /// The principal.
+        principal: PrincipalId,
+        /// The device the key belonged to.
+        device: DeviceId,
+        /// The revoked key.
+        custodian_key: X25519Public,
+    },
+    /// A new policy generation for a space, with the broker-enforced policy.
+    PolicyGeneration {
+        /// The space.
+        space: SpaceId,
+        /// The generation.
+        generation: Generation,
+        /// The broker-enforced policy, as `rtk-policy` encodes it.
+        #[serde(with = "serde_bytes")]
+        policy: Vec<u8>,
+    },
+    /// A new consent generation `cg` of a principal's projection in a space.
+    ConsentGeneration {
+        /// The space.
+        space: SpaceId,
+        /// The principal.
+        principal: PrincipalId,
+        /// The consent generation.
+        generation: u64,
+    },
+    /// A listing or unlisting.
+    VisibilityChange {
+        /// Whose visibility.
+        target: VisibilityTarget,
+        /// The new visibility.
+        visibility: Discoverability,
+    },
+    /// A new sequencer generation for a space.
+    SequencerGeneration {
+        /// The space.
+        space: SpaceId,
+        /// The generation.
+        generation: Generation,
+        /// The broker holding it.
+        broker: BrokerId,
+        /// The digest of the succession statement, for a federation succession.
+        succession: Option<[u8; 32]>,
+    },
+    /// A KT head.
+    KtHead {
+        /// The org whose log it is.
+        org: OrgId,
+        /// The tree size.
+        tree_size: u64,
+        /// The root hash.
+        root_hash: [u8; 32],
+    },
+    /// A link revocation or expiry.
+    LinkEnded {
+        /// The space the link reaches.
+        space: SpaceId,
+        /// The link.
+        link: LinkId,
+        /// How it ended.
+        end: LinkEnd,
+    },
+    /// A webhook, bridge, or notify registration removal.
+    RegistrationRemoved {
+        /// The space.
+        space: SpaceId,
+        /// The registration.
+        registration: RegistrationId,
+        /// Its kind.
+        kind: RegistrationKind,
+    },
+    /// A broker-enforced consent filter change.
+    ConsentFilterChange {
+        /// The principal.
+        principal: PrincipalId,
+        /// The filter's version.
+        version: u64,
+        /// The attenuated filter token, as `rtk-policy` encodes it.
+        #[serde(with = "serde_bytes")]
+        filter: Vec<u8>,
+    },
+}
+
+impl AuthorityEvent {
+    /// The §19 category.
+    pub fn category(&self) -> AuthorityCategory {
+        match self {
+            AuthorityEvent::Revocation { .. } => AuthorityCategory::Revocation,
+            AuthorityEvent::RoleDowngrade { .. } => AuthorityCategory::RoleDowngrade,
+            AuthorityEvent::ControllerSetChange(_) | AuthorityEvent::ControllerVeto(_) => {
+                AuthorityCategory::ControllerSet
+            }
+            AuthorityEvent::Burn(_) => AuthorityCategory::Burn,
+            AuthorityEvent::DeviceRemoval { .. }
+            | AuthorityEvent::CustodianKeyRevocation { .. } => AuthorityCategory::DeviceRemoval,
+            AuthorityEvent::PolicyGeneration { .. } | AuthorityEvent::ConsentGeneration { .. } => {
+                AuthorityCategory::Generation
+            }
+            AuthorityEvent::VisibilityChange { .. } => AuthorityCategory::Visibility,
+            AuthorityEvent::SequencerGeneration { .. } => AuthorityCategory::SequencerGeneration,
+            AuthorityEvent::KtHead { .. } => AuthorityCategory::KtHead,
+            AuthorityEvent::LinkEnded { .. } => AuthorityCategory::LinkEnd,
+            AuthorityEvent::RegistrationRemoved { .. } => AuthorityCategory::RegistrationRemoval,
+            AuthorityEvent::ConsentFilterChange { .. } => AuthorityCategory::ConsentFilter,
+        }
+    }
+
+    /// The journal scope whose sequencer owns the event.
+    pub fn scope(&self) -> Scope {
+        match self {
+            AuthorityEvent::Revocation { target, .. } => match target {
+                RevocationTarget::Device { principal, .. }
+                | RevocationTarget::ExternalBinding { principal, .. } => {
+                    Scope::Principal(*principal)
+                }
+                RevocationTarget::Principal(principal) => Scope::Principal(*principal),
+                RevocationTarget::Secret { space, .. } => Scope::Space(*space),
+            },
+            AuthorityEvent::ControllerSetChange(statement)
+            | AuthorityEvent::ControllerVeto(statement) => {
+                Scope::Principal(statement.statement.principal)
+            }
+            AuthorityEvent::DeviceRemoval { principal, .. }
+            | AuthorityEvent::CustodianKeyRevocation { principal, .. }
+            | AuthorityEvent::ConsentFilterChange { principal, .. } => Scope::Principal(*principal),
+            AuthorityEvent::RoleDowngrade { space, .. }
+            | AuthorityEvent::PolicyGeneration { space, .. }
+            | AuthorityEvent::ConsentGeneration { space, .. }
+            | AuthorityEvent::SequencerGeneration { space, .. }
+            | AuthorityEvent::LinkEnded { space, .. }
+            | AuthorityEvent::RegistrationRemoved { space, .. } => Scope::Space(*space),
+            AuthorityEvent::Burn(notice) => Scope::Space(notice.space),
+            AuthorityEvent::VisibilityChange { target, .. } => match target {
+                VisibilityTarget::Space(space) => Scope::Space(*space),
+                VisibilityTarget::Principal(principal) => Scope::Principal(*principal),
+            },
+            AuthorityEvent::KtHead { org, .. } => Scope::Org(*org),
+        }
+    }
+
+    /// The journal deduplication key: a retried event yields the same key (§19).
+    pub fn dedup_key(&self) -> Result<DedupKey, ProtoError> {
+        Ok(DedupKey(tagged_digest(
+            "ratatoskr.journal.authority",
+            self,
+        )?))
+    }
+
+    /// The journal entry body: the event's RCE encoding.
+    pub fn to_body(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(rtk_codec::to_vec(self)?)
+    }
+
+    /// Decode a journal entry body.
+    pub fn from_body(body: &[u8]) -> Result<Self, ProtoError> {
+        Ok(rtk_codec::from_slice(body)?)
+    }
+}

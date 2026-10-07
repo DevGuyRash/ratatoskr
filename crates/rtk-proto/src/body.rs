@@ -1,0 +1,705 @@
+//! The sealed body (§6.3): exactly the ten fields that travel only inside MLS ciphertext.
+//! Replies, quotes, mentions, locators, register names, and secret envelopes live here and
+//! never in the public header, so the broker learns none of that structure.
+//!
+//! The body holds key material (the franking key `k_f`, the `effect_key`, attachment keys) in
+//! `rtk_crypto`'s zeroizing types. It therefore has no `Clone`, a `Debug` that shows neither
+//! content nor keys, and no `Serialize`: its one encoding is [`SealedBody::to_plaintext`], the
+//! padded plaintext handed to MLS, returned in a zeroizing buffer.
+
+use std::fmt;
+
+use rtk_crypto::{
+    AttachmentKey, EffectKey, FrankingKey, HpkeEnvelope, SealedAttachment, X25519Public,
+};
+use rtk_types::{
+    DeviceId, ExtensionKind, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId, RequestId,
+    SecretHandle, SecretHandleId, Seq, SpaceId, ThreadId, Timestamp,
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
+
+use crate::ProtoError;
+use crate::approval::{Approval, ApprovalScope};
+use crate::burn::Checkpoint;
+use crate::consent::DerivativePolicy;
+use crate::effect::AttemptRecord;
+use crate::header::SizeBucket;
+use crate::receipt::Receipt;
+use crate::sign::Signed;
+
+/// The sealed body.
+pub struct SealedBody {
+    /// Text content; the typed operation for a `request`; the register write for `state`; the
+    /// secret envelope and use policy for `secret`.
+    pub payload: Payload,
+    /// One reference to an earlier message in the same space (§6.7).
+    pub reply_to: Option<MessageRef>,
+    /// An excerpt of the replied-to message with its digest (§6.7).
+    pub quote: Option<Quote>,
+    /// The sender's claim of the reply chain's length (§6.7).
+    pub reply_depth: u32,
+    /// Principal or role references with text ranges (§6.8).
+    pub mentions: Vec<Mention>,
+    /// Locators carried as structured references (§6.12).
+    pub refs: Vec<Locator>,
+    /// Attachment keys and ciphertext hashes (§7.9).
+    pub attachments: Vec<Attachment>,
+    /// The franking opening key `k_f` (§9.4).
+    pub franking_key: FrankingKey,
+    /// The author's per-message derivative restriction (§12.9).
+    pub derivative_policy: DerivativePolicy,
+    /// For a request with an E2 or E3 operation: the random 256-bit `effect_key` (§10.3).
+    pub effect_key: Option<EffectKey>,
+}
+
+impl SealedBody {
+    /// A body carrying `payload` and nothing else, with a fresh franking key the caller drew.
+    pub fn new(payload: Payload, franking_key: FrankingKey) -> Self {
+        SealedBody {
+            payload,
+            reply_to: None,
+            quote: None,
+            reply_depth: 0,
+            mentions: Vec::new(),
+            refs: Vec::new(),
+            attachments: Vec::new(),
+            franking_key,
+            derivative_policy: DerivativePolicy::default(),
+            effect_key: None,
+        }
+    }
+
+    /// The canonical RCE encoding of the body, unpadded, in a zeroizing buffer. The franking
+    /// commitment covers these bytes (§9.4).
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, ProtoError> {
+        Ok(Zeroizing::new(rtk_codec::to_vec(&WireBodyRef::of(self))?))
+    }
+
+    /// The padded plaintext MLS encrypts and its bucket: the body's length-prefixed encoding,
+    /// zero-filled up to the smallest configured bucket (§5 size-padding buckets). With no
+    /// buckets the bucket is the exact length. Refused when the body exceeds every bucket.
+    pub fn to_plaintext(
+        &self,
+        buckets: &[u32],
+    ) -> Result<(SizeBucket, Zeroizing<Vec<u8>>), ProtoError> {
+        let encoded = self.encode()?;
+        let mut framed = Zeroizing::new(Vec::with_capacity(encoded.len() + 10));
+        rtk_codec::write_bytes(&mut framed, &encoded);
+        let bucket = SizeBucket::choose(framed.len(), buckets).ok_or(ProtoError::Invalid(
+            "sealed body: larger than every size bucket",
+        ))?;
+        let padded_len =
+            usize::try_from(bucket.0).map_err(|_| ProtoError::Invalid("sealed body: bucket"))?;
+        framed.resize(padded_len, 0);
+        Ok((bucket, framed))
+    }
+
+    /// Decode a padded plaintext: the length-prefixed body followed only by zero bytes.
+    pub fn from_plaintext(plaintext: &[u8]) -> Result<Self, ProtoError> {
+        let mut rest = plaintext;
+        let encoded = rtk_codec::read_bytes(&mut rest)?;
+        if rest.iter().any(|byte| *byte != 0) {
+            return Err(ProtoError::Invalid("sealed body: non-zero padding"));
+        }
+        let wire: WireBody = rtk_codec::from_slice(encoded)?;
+        Ok(wire.into_body())
+    }
+}
+
+impl fmt::Debug for SealedBody {
+    /// Shows the payload's kind and the shape of the references, never content or keys.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedBody")
+            .field("kind", &self.payload.kind())
+            .field("reply_to", &self.reply_to.is_some())
+            .field("quote", &self.quote.is_some())
+            .field("reply_depth", &self.reply_depth)
+            .field("mentions", &self.mentions.len())
+            .field("refs", &self.refs.len())
+            .field("attachments", &self.attachments.len())
+            .field("effect_key", &self.effect_key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The typed content of a message, one variant per core kind (§6.1) plus extension kinds.
+/// Kinds whose content another crate defines carry that crate's RCE encoding as bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Payload {
+    /// Prose, injected as untrusted data.
+    Text(TextPayload),
+    /// A typed operation (§6.4).
+    Request(RequestPayload),
+    /// The result of a request.
+    Result(ResultPayload),
+    /// Progress on a claimed request (§6.9).
+    Progress(ProgressPayload),
+    /// A NOTAM-style notice (§14.7).
+    Notice(NoticePayload),
+    /// A structured defect report (§11.8).
+    DefectReport(DefectReport),
+    /// A two-phase cooperative interrupt (§14.6).
+    Interrupt(InterruptPayload),
+    /// Control: cancel, andon, attempt copies, outcome details, and domain control messages.
+    Control(ControlPayload),
+    /// A chain checkpoint (§9.1).
+    Checkpoint(Signed<Checkpoint>),
+    /// A receipt (§9.2).
+    Receipt(Signed<Receipt>),
+    /// A report to a moderator (§9.4), as `rtk-retention` encodes it.
+    Report(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// A reaction: no authority, no wake (§6.9).
+    Reaction(Reaction),
+    /// A request for approval: the typed operation and scope the approver renders (§6.9).
+    ApprovalRequest(ApprovalRequestPayload),
+    /// An approval (§6.9).
+    Approval(Signed<Approval>),
+    /// An introduction (§13.3), as its owner encodes it.
+    Introduction(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// A join request sealed to the admission key (§13.9), as its owner encodes it.
+    JoinRequest(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// A sealed secret (§7.11).
+    Secret(SecretPayload),
+    /// A register write (§6.13).
+    State(RegisterWrite),
+    /// Untrusted input from outside the group (§13.5, §17.3, §17.6).
+    External(ExternalPayload),
+    /// An extension-defined kind and its body.
+    Extension {
+        /// The namespaced kind.
+        kind: ExtensionKind,
+        /// Its body.
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
+}
+
+impl Payload {
+    /// The message kind this payload is; header honesty requires the header to say the same.
+    pub fn kind(&self) -> Kind {
+        match self {
+            Payload::Text(_) => Kind::Text,
+            Payload::Request(_) => Kind::Request,
+            Payload::Result(_) => Kind::Result,
+            Payload::Progress(_) => Kind::Progress,
+            Payload::Notice(_) => Kind::Notice,
+            Payload::DefectReport(_) => Kind::DefectReport,
+            Payload::Interrupt(_) => Kind::Interrupt,
+            Payload::Control(_) => Kind::Control,
+            Payload::Checkpoint(_) => Kind::Checkpoint,
+            Payload::Receipt(_) => Kind::Receipt,
+            Payload::Report(_) => Kind::Report,
+            Payload::Reaction(_) => Kind::Reaction,
+            Payload::ApprovalRequest(_) => Kind::ApprovalRequest,
+            Payload::Approval(_) => Kind::Approval,
+            Payload::Introduction(_) => Kind::Introduction,
+            Payload::JoinRequest(_) => Kind::JoinRequest,
+            Payload::Secret(_) => Kind::Secret,
+            Payload::State(_) => Kind::State,
+            Payload::External(_) => Kind::External,
+            Payload::Extension { kind, .. } => Kind::Extension(kind.clone()),
+        }
+    }
+}
+
+/// `text`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextPayload {
+    /// The text.
+    pub text: String,
+    /// The earlier text message by the same principal this one supersedes (an edit, §6.5).
+    pub supersedes: Option<MessageRef>,
+}
+
+/// `request{op, args, capability_ref, parent_request}` (§6.4): the operation and its arguments
+/// are sealed here; `capability_ref` and `parent_request` are in the header. Every request has a
+/// deadline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestPayload {
+    /// The registry operation (core or namespaced extension).
+    pub op: String,
+    /// The arguments, RCE-encoded per the operation's schema.
+    #[serde(with = "serde_bytes")]
+    pub args: Vec<u8>,
+    /// The deadline; when it passes the outcome is `timed-out (state unknown)`.
+    pub deadline: Timestamp,
+}
+
+/// How a request ended, as its result reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResultStatus {
+    /// Completed.
+    Completed,
+    /// A structured failure with its typed outcome.
+    Failed(Outcome),
+}
+
+/// `result`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultPayload {
+    /// The request.
+    pub request: RequestId,
+    /// How it ended.
+    pub status: ResultStatus,
+    /// The output, RCE-encoded per the operation.
+    #[serde(with = "serde_bytes")]
+    pub output: Vec<u8>,
+}
+
+/// `progress` (§6.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressPayload {
+    /// The claimed request.
+    pub request: RequestId,
+    /// What was done.
+    pub note: String,
+}
+
+/// `notice` (§14.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticePayload {
+    /// The notice.
+    pub text: String,
+    /// Where it applies.
+    pub scope: String,
+    /// When it expires.
+    pub expiry: Timestamp,
+    /// The notice it supersedes.
+    pub supersedes: Option<MessageRef>,
+}
+
+/// A defect report's severity (§11.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Severity {
+    /// Low.
+    Low,
+    /// Medium.
+    Medium,
+    /// High.
+    High,
+    /// Critical.
+    Critical,
+}
+
+/// `defect-report` (§11.8): routed to the owner role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefectReport {
+    /// What is defective.
+    pub target: String,
+    /// Steps to reproduce.
+    pub steps: Vec<String>,
+    /// What was observed.
+    pub observed: String,
+    /// What was expected.
+    pub expected: String,
+    /// How bad it is.
+    pub severity: Severity,
+    /// The recurring-error fingerprint that triggered it.
+    pub fingerprint: String,
+}
+
+/// `interrupt` (§14.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptPayload {
+    /// The request being interrupted, if any.
+    pub request: Option<RequestId>,
+    /// Why.
+    pub reason: String,
+    /// By when the agent reaches a safe point or reports it could not.
+    pub deadline: Timestamp,
+}
+
+/// What an andon applies to (§14.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AndonScope {
+    /// The whole space.
+    Space,
+    /// One thread.
+    Thread(ThreadId),
+    /// One principal.
+    Principal(PrincipalId),
+}
+
+/// The two andon controls (§14.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AndonControl {
+    /// Stop new work from starting.
+    PauseDispatch,
+    /// Interrupt work already running.
+    StopExecution,
+}
+
+/// `control` (§6.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlPayload {
+    /// Cancel a request (§14.4).
+    Cancel {
+        /// The request.
+        request: RequestId,
+    },
+    /// Raise or clear an andon (§14.5).
+    Andon {
+        /// Where.
+        scope: AndonScope,
+        /// Which control.
+        control: AndonControl,
+        /// Raised (`true`) or cleared.
+        raised: bool,
+    },
+    /// The sealed `attempt` copy in the executor's sender chain (§10.3).
+    Attempt(Signed<AttemptRecord>),
+    /// Sealed outcome details: response, error body, external reference (§10.3).
+    OutcomeDetails {
+        /// The attempt.
+        attempt_id: rtk_types::AttemptId,
+        /// The details, RCE-encoded per the operation.
+        #[serde(with = "serde_bytes")]
+        details: Vec<u8>,
+    },
+    /// A control message another crate defines (locator keys, consent projections, admission
+    /// keys, use-ledger entries), named and RCE-encoded by its owner.
+    Domain {
+        /// The owner's name for it.
+        name: String,
+        /// Its body.
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
+}
+
+/// The fixed reaction token set (§6.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReactionToken {
+    /// Agree.
+    Agree,
+    /// Disagree.
+    Disagree,
+    /// Seen.
+    Seen,
+    /// Done.
+    Done,
+    /// Question.
+    Question,
+    /// Thanks.
+    Thanks,
+}
+
+/// `reaction`: `{target, token}` (§6.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    /// The message reacted to.
+    pub target: MessageRef,
+    /// The token.
+    pub token: ReactionToken,
+}
+
+/// `approval-request` (§6.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequestPayload {
+    /// The registry operation.
+    pub op: String,
+    /// Its typed arguments.
+    #[serde(with = "serde_bytes")]
+    pub args: Vec<u8>,
+    /// The resolved or standing scope.
+    pub scope: ApprovalScope,
+    /// The request to approve.
+    pub request_id: RequestId,
+    /// Its generation.
+    pub request_generation: rtk_types::Generation,
+}
+
+/// One envelope of a secret, sealed to one recipient custodian key (§7.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretEnvelope {
+    /// The recipient device.
+    pub device: DeviceId,
+    /// The custodian key it is sealed to.
+    pub custodian_key: X25519Public,
+    /// The HPKE envelope of the value.
+    pub envelope: HpkeEnvelope,
+}
+
+/// `secret` (§7.11): the handle with its display fields, the envelopes, and the creator-signed
+/// use policy. Members and models see only the handle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretPayload {
+    /// The handle and its display fields.
+    pub handle: SecretHandle,
+    /// The value, sealed to each named recipient's custodian key.
+    pub envelopes: Vec<SecretEnvelope>,
+    /// The creator-signed use policy (a capability token).
+    #[serde(with = "serde_bytes")]
+    pub policy: Vec<u8>,
+}
+
+/// `state`: a register write `{register, value, if_seq?}` (§6.13). The register's name is
+/// sealed; the header shows only `kind: state`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterWrite {
+    /// The register.
+    pub register: String,
+    /// The value.
+    #[serde(with = "serde_bytes")]
+    pub value: Vec<u8>,
+    /// A conditional write: valid only if the register's current write is at this sequence.
+    pub if_seq: Option<Seq>,
+}
+
+/// `external`: untrusted input sealed by an ingest member (§17.3, §17.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalPayload {
+    /// The source.
+    pub source: String,
+    /// The provider's event ID (deduplication).
+    pub event_id: String,
+    /// The content.
+    #[serde(with = "serde_bytes")]
+    pub content: Vec<u8>,
+    /// When the ingest member received it.
+    pub received_at: Timestamp,
+}
+
+/// What a quote carries in place of an excerpt (§6.7): a secret envelope is never quoted, only
+/// its handle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Excerpt {
+    /// Text of the replied-to message.
+    Text(String),
+    /// The handle of a quoted secret.
+    SecretHandle(SecretHandleId),
+}
+
+/// `quote`: an excerpt of the replied-to message and the excerpt's digest (§6.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quote {
+    /// The excerpt.
+    pub excerpt: Excerpt,
+    /// The excerpt's digest; redaction markers are keyed by it.
+    pub excerpt_digest: [u8; 32],
+}
+
+/// Who a mention names (§6.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MentionTarget {
+    /// A principal.
+    Principal(PrincipalId),
+    /// A role, valid against its membership at the recorded epoch.
+    Role {
+        /// The role.
+        role: String,
+        /// The role-membership epoch.
+        membership_epoch: u64,
+    },
+}
+
+/// A mention entry: the target and the text range it covers (byte offsets) (§6.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mention {
+    /// The target.
+    pub target: MentionTarget,
+    /// First byte of the covered text.
+    pub start: u32,
+    /// One past the last byte.
+    pub end: u32,
+}
+
+/// A locator's key identifier (§6.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LocatorKeyId(pub [u8; 16]);
+
+/// What a locator points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocatorKind {
+    /// A message.
+    Message,
+    /// A thread.
+    Thread,
+    /// A request.
+    Request,
+    /// The space.
+    Space,
+}
+
+/// The plaintext a locator seals: `{space, kind, seq, header_digest}` (§6.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocatorTarget {
+    /// The space.
+    pub space: SpaceId,
+    /// The target type.
+    pub kind: LocatorKind,
+    /// The sequence number.
+    pub seq: Seq,
+    /// The target's header digest.
+    pub header_digest: HeaderDigest,
+}
+
+/// A locator: `AEAD(locator_key, RCE(LocatorTarget))` with the key ID as associated data. It
+/// carries no content and no authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Locator {
+    /// The locator key that sealed it.
+    pub key_id: LocatorKeyId,
+    /// Nonce and ciphertext.
+    #[serde(with = "serde_bytes")]
+    pub sealed: Vec<u8>,
+}
+
+/// An attachment (§7.9): its key and ciphertext hash, and the sealed metadata to show it.
+pub struct Attachment {
+    /// The per-attachment key and the SHA-256 of its ciphertext chunks.
+    pub sealed: SealedAttachment,
+    /// Plaintext size in bytes.
+    pub size: u64,
+    /// File name.
+    pub name: String,
+    /// Media type.
+    pub media_type: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plaintext encoding. Key material is written as 32 raw bytes and read back into the zeroizing
+// key types; the borrowed view encodes without copying keys out of them.
+
+struct KeyRef<'a>(&'a [u8; 32]);
+
+impl Serialize for KeyRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+struct KeyBytes(Zeroizing<[u8; 32]>);
+
+impl KeyBytes {
+    fn take(&self) -> [u8; 32] {
+        *self.0
+    }
+}
+
+impl Serialize for KeyBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(KeyBytes(Zeroizing::new(<[u8; 32]>::deserialize(
+            deserializer,
+        )?)))
+    }
+}
+
+#[derive(Serialize)]
+struct WireAttachmentRef<'a> {
+    key: KeyRef<'a>,
+    ciphertext_hash: &'a [u8; 32],
+    size: u64,
+    name: &'a str,
+    media_type: &'a str,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireAttachment {
+    key: KeyBytes,
+    ciphertext_hash: [u8; 32],
+    size: u64,
+    name: String,
+    media_type: String,
+}
+
+#[derive(Serialize)]
+struct WireBodyRef<'a> {
+    payload: &'a Payload,
+    reply_to: &'a Option<MessageRef>,
+    quote: &'a Option<Quote>,
+    reply_depth: u32,
+    mentions: &'a [Mention],
+    refs: &'a [Locator],
+    attachments: Vec<WireAttachmentRef<'a>>,
+    franking_key: KeyRef<'a>,
+    derivative_policy: &'a DerivativePolicy,
+    effect_key: Option<KeyRef<'a>>,
+}
+
+impl<'a> WireBodyRef<'a> {
+    fn of(body: &'a SealedBody) -> Self {
+        WireBodyRef {
+            payload: &body.payload,
+            reply_to: &body.reply_to,
+            quote: &body.quote,
+            reply_depth: body.reply_depth,
+            mentions: &body.mentions,
+            refs: &body.refs,
+            attachments: body
+                .attachments
+                .iter()
+                .map(|a| WireAttachmentRef {
+                    key: KeyRef(a.sealed.key.expose_secret()),
+                    ciphertext_hash: &a.sealed.ciphertext_hash,
+                    size: a.size,
+                    name: &a.name,
+                    media_type: &a.media_type,
+                })
+                .collect(),
+            franking_key: KeyRef(body.franking_key.expose_secret()),
+            derivative_policy: &body.derivative_policy,
+            effect_key: body.effect_key.as_ref().map(|k| KeyRef(k.expose_secret())),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireBody {
+    payload: Payload,
+    reply_to: Option<MessageRef>,
+    quote: Option<Quote>,
+    reply_depth: u32,
+    mentions: Vec<Mention>,
+    refs: Vec<Locator>,
+    attachments: Vec<WireAttachment>,
+    franking_key: KeyBytes,
+    derivative_policy: DerivativePolicy,
+    effect_key: Option<KeyBytes>,
+}
+
+impl WireBody {
+    fn into_body(self) -> SealedBody {
+        SealedBody {
+            payload: self.payload,
+            reply_to: self.reply_to,
+            quote: self.quote,
+            reply_depth: self.reply_depth,
+            mentions: self.mentions,
+            refs: self.refs,
+            attachments: self
+                .attachments
+                .into_iter()
+                .map(|a| Attachment {
+                    sealed: SealedAttachment {
+                        key: AttachmentKey::from_bytes(a.key.take()),
+                        ciphertext_hash: a.ciphertext_hash,
+                    },
+                    size: a.size,
+                    name: a.name,
+                    media_type: a.media_type,
+                })
+                .collect(),
+            franking_key: FrankingKey::from_bytes(self.franking_key.take()),
+            derivative_policy: self.derivative_policy,
+            effect_key: self.effect_key.map(|k| EffectKey::from_bytes(k.take())),
+        }
+    }
+}

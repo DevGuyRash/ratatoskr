@@ -1,4 +1,155 @@
-//! Contracts: wire structures, records, frames, typestate messages.
+//! Contracts: every core wire structure of Ratatoskr's one wire protocol, the records the
+//! journals hold, the frames, and the message typestate.
 //!
-//! PRD: §5, §6.3, §6.4, §10.3, §19, §23.4.
+//! PRD sections implemented: §3.3 (the host-visible metadata contract: the header carries only
+//! what the broker enforces or routes on), §4.1–§4.3 (device certificates, principal credentials,
+//! controller sets, join-consent), §4.9 (session authentication by session-key proof of
+//! possession), §5 (frames, size-padding buckets, cursor resume, scoped send idempotency), §5.1
+//! (bundles: freshness stamp, limits, QR reassembly), §6.3 (public header, sealed body, delivery
+//! annotations), §6.4 (the validation pipeline's typestate), §6.7–§6.9 and §6.12–§6.13 (sealed
+//! replies, quotes, mentions, locators, register writes, approvals, reactions, progress), §7.10
+//! (disclosure intents), §7.11 (secret payloads and the custodian protocol), §8.5–§8.6 (burn
+//! notices, tombstones), §9.1–§9.2 (checkpoints, issuer-labeled receipts), §10.3 (attempt and
+//! outcome records), §12.9 (consent manifests, controller statements, derivative policies), §13.1
+//! (cards), §19 (journal entries, authority and evidence events), §20.1 (ceremony proposals and
+//! confirmations), §23.4 (capability offers, selections, negotiation).
+//!
+//! Every structure is encoded in RCE (`rtk_codec`), and every signature covers
+//! `RCE(domain_tag) ‖ RCE(value)` under an `rtk_crypto::StatementClass` that names the one key
+//! class allowed to sign it ([`sign::classes`]).
+//!
+//! # Public API
+//!
+//! - **Signing:** [`Statement`], [`Signed`], [`tagged_digest`], [`sign::classes`].
+//! - **Messages:** [`PublicHeader`] (exactly the 24 §6.3 fields; no reply, mention, locator,
+//!   register-name, or secret field) and [`SignedHeader`]; [`SealedBody`] (the ten sealed fields,
+//!   encoded only as zeroizing padded plaintext) with [`Payload`] and the sealed reference types;
+//!   [`DeliveryAnnotation`] (broker-signed, separate from the header).
+//! - **Typestate (§6.4):** [`UnvalidatedMessage`] → ([`Opened`], [`AdmissionChecked`],
+//!   [`HeaderHonest`], [`RequestChecked`], [`ConsentApplied`]) → [`ValidatedMessage`] →
+//!   ([`GatesPassed`]) → [`DispatchableMessage`].
+//! - **Records:** [`Receipt`] (15 kinds, issuer-checked), [`BurnNotice`], [`Tombstone`],
+//!   [`BurnAuthorization`], [`Checkpoint`], [`Approval`], [`AttemptRecord`], [`OutcomeRecord`],
+//!   [`ReconciliationRecord`], [`DisclosureIntent`], [`EvidenceEvent`] (an attempt and its
+//!   disclosure intent as one append), [`AuthorityEvent`] (the twelve §19 categories).
+//! - **Journals:** [`Scope`], [`JournalEntry`], [`JournalHead`], [`verify_chain`].
+//! - **Identity and consent:** [`DeviceCertificate`], [`CustodianKeyCertificate`],
+//!   [`PrincipalCredential`], [`ControllerSet`], [`JoinConsent`], [`ConsentManifest`],
+//!   [`ConsentRule`], [`DerivativePolicy`], [`ControllerStatement`],
+//!   [`SignedControllerStatement`].
+//! - **Negotiation and sessions:** [`CapabilityOffer`], [`CapabilitySelection`], [`negotiate`],
+//!   [`check_requirements`]; [`ClientHello`], [`BrokerChallenge`], [`SessionProof`],
+//!   [`SessionProve`], [`SessionReady`], [`SessionResume`], [`FrameBatch`],
+//!   [`HttpRequestProof`].
+//! - **Frames:** [`Frame`], [`FrameBody`], the core bodies ([`SendMessage`], [`SendAccepted`],
+//!   [`Deliver`], [`Receipts`], [`Denial`], [`CursorRead`], [`CursorEnd`], [`AttemptAppend`],
+//!   [`AttemptAck`], [`Refused`], [`Overloaded`]), the [`FrameTransport`] trait and the bounded
+//!   [`MemoryTransport`].
+//! - **Custodian protocol:** [`UseRequest`] (E2/E3 uses carry `attempt_id` and `ext_key`),
+//!   [`IngestRequest`], [`RelayRequest`], [`ReserveRequest`] and their results.
+//! - **Bundles:** [`Bundle`], [`FreshnessStamp`], [`BundleItem`], [`split_export`], [`QrPart`],
+//!   [`QrReassembly`].
+//! - **Ceremonies and cards:** [`Proposal`], [`CeremonyConfirmation`], [`rendered_digest`];
+//!   [`Card`].
+//!
+//! Errors are [`ProtoError`] and [`TransportError`], both `rtk_types::HasOutcome`.
 #![forbid(unsafe_code)]
+
+mod annotation;
+mod approval;
+mod authority;
+mod body;
+mod bundle;
+mod burn;
+mod card;
+mod ceremony;
+mod consent;
+mod custodian;
+mod effect;
+mod error;
+mod frame;
+mod header;
+mod identity;
+mod ids;
+mod journal;
+mod message;
+mod negotiation;
+mod receipt;
+mod session;
+pub mod sign;
+
+pub use annotation::{DeliveryAnnotation, SignedAnnotation};
+pub use approval::{
+    Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, args_digest, operation_digest,
+};
+pub use authority::{
+    AuthorityCategory, AuthorityEvent, LinkEnd, RegistrationKind, RevocationTarget,
+    VisibilityTarget,
+};
+pub use body::{
+    AndonControl, AndonScope, ApprovalRequestPayload, Attachment, ControlPayload, DefectReport,
+    Excerpt, ExternalPayload, InterruptPayload, Locator, LocatorKeyId, LocatorKind, LocatorTarget,
+    Mention, MentionTarget, NoticePayload, Payload, ProgressPayload, Quote, Reaction,
+    ReactionToken, RegisterWrite, RequestPayload, ResultPayload, ResultStatus, SealedBody,
+    SecretEnvelope, SecretPayload, Severity, TextPayload,
+};
+pub use bundle::{
+    Bundle, BundleItem, BundleManifest, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead,
+    MAX_BUNDLE_ITEMS, MAX_BUNDLE_LEN, MAX_QR_PART_LEN, MAX_QR_PARTS, Mark, QrPart, QrReassembly,
+    qr_parts, split_export,
+};
+pub use burn::{
+    BurnAuthorization, BurnNotice, BurnRequest, BurnTriggerClass, ChainHead, Checkpoint,
+    CompactTombstone, Tombstone,
+};
+pub use card::{
+    BridgeMode, Card, CardAvailability, CardBridge, CardSubject, EgressSummary, JoinMode,
+};
+pub use ceremony::{
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Proposal,
+    RenderedDigest, rendered_digest,
+};
+pub use consent::{
+    AskAnswer, BindingRole, BridgeTarget, ConsentAction, ConsentDecision, ConsentManifest,
+    ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange, ControllerSignature,
+    ControllerStatement, ControllerStatementBody, DerivativePolicy, DerivativeValue,
+    DeviceNarrowing, RoleBinding, SignedControllerStatement,
+};
+pub use custodian::{
+    CustodianRecipient, ExternalClass, IngestOrigin, IngestRequest, IngestResult, RelayRequest,
+    RelayResult, RelayTarget, ReserveRequest, ReserveResult, UseEffect, UseRequest, UseResult,
+};
+pub use effect::{
+    ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
+    DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey, OutcomeRecord,
+    OutcomeStatus, RecipientClass, ReconciliationRecord, Resolution,
+};
+pub use error::ProtoError;
+pub use frame::{
+    AttemptAck, AttemptAppend, CursorEnd, CursorRead, Deliver, Denial, Frame, FrameBody,
+    FrameTransport, MAX_FRAME_LEN, MemoryTransport, Overloaded, Receipts, Refused, SendAccepted,
+    SendMessage, TransportError, caps, ops,
+};
+pub use header::{
+    AncestryDigest, Audience, BudgetClaim, CapabilityRef, ChainLink, HeaderBurnClass,
+    IdempotencyKey, PublicHeader, SignedHeader, SizeBucket, StateChange,
+};
+pub use identity::{
+    Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, JoinConsent, KeyMaterial,
+    KeyPackageRef, PrincipalCredential, PrincipalKind,
+};
+pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
+pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
+pub use message::{
+    AdmissionChecked, ConsentApplied, DispatchPayload, DispatchableMessage, GatesPassed,
+    HeaderHonest, Opened, RequestChecked, UnvalidatedMessage, ValidatedMessage,
+};
+pub use negotiation::{
+    CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,
+};
+pub use receipt::{Issuer, Receipt, ReceiptIssuer, ReceiptKind, ReceiptSubject};
+pub use session::{
+    BrokerChallenge, ClientHello, Cursor, FrameBatch, HttpRequestProof, SessionClose, SessionProof,
+    SessionProve, SessionReady, SessionResume, transcript,
+};
+pub use sign::{Signed, Statement, tagged_digest};

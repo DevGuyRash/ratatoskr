@@ -1,0 +1,397 @@
+//! The sender-signed public header (§6.3): exactly the 24 fields the broker enforces or needs
+//! to route, and nothing else. There is no reply, mention, locator, register-name, or secret
+//! field, so none can be filled in by mistake; those live in the sealed body.
+//!
+//! The header travels as MLS authenticated data: the sender signs it with its device key
+//! ([`SignedHeader`]), and the RCE encoding of the signed header is the AAD of the MLS message,
+//! so the broker can check and route on it without keys, and any change to it fails decryption.
+
+use std::collections::BTreeSet;
+
+use rtk_crypto::ContentCommitment;
+use rtk_types::{
+    BurnClass, DeviceId, EffectClass, Generation, HeaderDigest, Kind, OpClass, PrincipalId,
+    RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::ProtoError;
+use crate::sign::{Signed, Statement, classes, tagged_digest};
+
+/// A header with its sender device's signature.
+pub type SignedHeader = Signed<PublicHeader>;
+
+/// The public header. Field order and names are the PRD's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawHeader")]
+pub struct PublicHeader {
+    /// The space the message belongs to.
+    pub space: SpaceId,
+    /// The opaque random thread ID; the broker applies per-thread retention, burn, and
+    /// subscription with it. The thread's title is sealed.
+    pub thread: ThreadId,
+    /// The device that sent it.
+    pub sender_device: DeviceId,
+    /// The message kind (§6.1).
+    pub kind: Kind,
+    /// The coarse operation class.
+    pub op_class: OpClass,
+    /// Request identity.
+    pub request_id: RequestId,
+    /// The parent request; none for a root request.
+    pub parent_request: Option<RequestId>,
+    /// The request's lineage digest ([`AncestryDigest::root`], [`AncestryDigest::child`]).
+    pub ancestry_digest: AncestryDigest,
+    /// Hop count: zero for a root request, the parent's plus one otherwise.
+    pub hop_count: u32,
+    /// The claim or request-state transition the message claims, if any.
+    pub claimed_state_change: Option<StateChange>,
+    /// The claim's fencing generation.
+    pub claim_generation: Generation,
+    /// The padded size of the sealed body plaintext.
+    pub size_bucket: SizeBucket,
+    /// Who receives it.
+    pub audience: Audience,
+    /// The wake level the sender asks for (§11.1).
+    pub wake_requested: WakeLevel,
+    /// Principals to wake: a subset of `audience`, empty when `wake_requested` is `none`.
+    pub wake_targets: BTreeSet<PrincipalId>,
+    /// The budget the message claims.
+    pub budget_claim: Option<BudgetClaim>,
+    /// The burn triggers, fixed at send time (§8.4).
+    pub burn_class: HeaderBurnClass,
+    /// The retention floor and ceiling in force (§8.3).
+    pub retention_class: RetentionClass,
+    /// The effect class of the operation a request carries (§10.2); none for other kinds.
+    pub effect_class: Option<EffectClass>,
+    /// The send idempotency key, scoped per sender device, space, and request (§10.1).
+    pub idempotency_key: IdempotencyKey,
+    /// The franking commitment to the body (§9.4).
+    pub content_commitment: ContentCommitment,
+    /// The space policy generation in force.
+    pub policy_generation: Generation,
+    /// The capability token authorizing the message (§4.10).
+    pub capability_ref: Option<CapabilityRef>,
+    /// The previous link in the sender's chain (§8.6).
+    pub prev_link: ChainLink,
+}
+
+impl PublicHeader {
+    /// Check the header's own invariants (§6.3, §6.4): `wake_targets` is empty when
+    /// `wake_requested` is `none` and lies within an explicit audience; a root request has hop
+    /// count zero and a child at least one; a request names its effect class.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.wake_requested == WakeLevel::None && !self.wake_targets.is_empty() {
+            return Err(ProtoError::Invalid("header: wake targets without a wake"));
+        }
+        if let Audience::Principals(audience) = &self.audience
+            && !self.wake_targets.is_subset(audience)
+        {
+            return Err(ProtoError::Invalid(
+                "header: wake targets outside the audience",
+            ));
+        }
+        match (self.parent_request, self.hop_count) {
+            (None, 0) => {}
+            (None, _) => return Err(ProtoError::Invalid("header: root request with hops")),
+            (Some(_), 0) => return Err(ProtoError::Invalid("header: child request at hop 0")),
+            (Some(_), _) => {}
+        }
+        if self.kind == Kind::Request && self.effect_class.is_none() {
+            return Err(ProtoError::Invalid(
+                "header: request without an effect class",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The canonical header bytes the franking commitment covers: every field except
+    /// `content_commitment` itself (§9.4), so the commitment is not circular.
+    pub fn commitment_input(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(rtk_codec::to_vec(&HeaderForCommitment::of(self))?)
+    }
+}
+
+impl Statement for PublicHeader {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        classes::HEADER
+    }
+}
+
+impl Signed<PublicHeader> {
+    /// The digest that message references, receipts, annotations, and tombstones name.
+    pub fn digest(&self) -> Result<HeaderDigest, ProtoError> {
+        Ok(HeaderDigest::from_bytes(tagged_digest(
+            "ratatoskr.header-digest",
+            self,
+        )?))
+    }
+
+    /// The bytes the MLS message authenticates as its AAD.
+    pub fn aad(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(rtk_codec::to_vec(self)?)
+    }
+}
+
+/// The `burn_class` field: the triggers, and whether the sender chose `hide-until-floor`
+/// (§8.3), which the broker must see to delete at the floor.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderBurnClass {
+    /// The triggers, sorted.
+    pub triggers: BurnClass,
+    /// The sender's explicit `hide-until-floor` choice.
+    pub hide_until_floor: bool,
+}
+
+impl HeaderBurnClass {
+    /// Whether any trigger is per-principal (`view-once`, `after-n-reads`): dispatch must be
+    /// claimed and recorded durably before injection (§8.4).
+    pub fn is_per_principal(&self) -> bool {
+        self.triggers
+            .triggers()
+            .iter()
+            .any(|trigger| trigger.is_per_principal())
+    }
+}
+
+/// The `audience` field.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Audience {
+    /// The default: the thread's subscribers.
+    #[default]
+    ThreadSubscribers,
+    /// An explicit subset of principals.
+    Principals(BTreeSet<PrincipalId>),
+}
+
+/// A claim or request-state transition a message claims (§6.5, §6.6, §14.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StateChange {
+    /// Claim a role-addressed request under a lease.
+    Claim,
+    /// Renew the claim's lease (progress).
+    Renew,
+    /// Decline a claimed request, returning it to the pool.
+    Decline,
+    /// Operationally close: completed.
+    Complete,
+    /// Operationally close: cancelled.
+    Cancel,
+    /// Operationally close: dead-lettered.
+    DeadLetter,
+    /// Accept a closed request with evidence.
+    Accept,
+    /// Dispute a closed, accepted, or lapsed request.
+    Dispute,
+    /// Resolve a dispute.
+    ResolveDispute,
+}
+
+/// The `size_bucket` field: the padded length, in bytes, of the sealed body plaintext.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct SizeBucket(pub u32);
+
+impl SizeBucket {
+    /// The bucket a plaintext of `len` bytes is padded to: the smallest configured bucket at
+    /// least `len`, or exactly `len` when the space configures no buckets. `None` when `len`
+    /// exceeds every configured bucket (§5: spaces choose size-padding buckets).
+    pub fn choose(len: usize, buckets: &[u32]) -> Option<SizeBucket> {
+        let len = u32::try_from(len).ok()?;
+        if buckets.is_empty() {
+            return Some(SizeBucket(len));
+        }
+        buckets
+            .iter()
+            .copied()
+            .filter(|bucket| *bucket >= len)
+            .min()
+            .map(SizeBucket)
+    }
+}
+
+/// The `budget_claim` field: the ledger a message spends against and the amount (§14.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetClaim {
+    /// The ledger, as the `spend:<ledger>` right names it.
+    pub ledger: String,
+    /// The claimed amount in the ledger's unit.
+    pub amount: u64,
+}
+
+/// The `capability_ref` field: the serialized capability token (Biscuit, §4.10).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityRef(#[serde(with = "serde_bytes")] pub Vec<u8>);
+
+/// The send idempotency key (§10.1). Deduplicates the send only, never the effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IdempotencyKey(pub [u8; 16]);
+
+/// The `ancestry_digest` field: the lineage of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AncestryDigest(pub [u8; 32]);
+
+impl AncestryDigest {
+    /// The lineage of a root request.
+    pub fn root(space: &SpaceId, request: &RequestId) -> Self {
+        let mut input = Vec::with_capacity(64);
+        rtk_codec::write_bytes(&mut input, b"ratatoskr.ancestry.root");
+        rtk_codec::write_bytes(&mut input, space.as_bytes());
+        rtk_codec::write_bytes(&mut input, request.as_bytes());
+        AncestryDigest(rtk_crypto::sha256(&input))
+    }
+
+    /// The lineage of a child of the request whose lineage is `parent`.
+    pub fn child(parent: &AncestryDigest, request: &RequestId) -> Self {
+        let mut input = Vec::with_capacity(80);
+        rtk_codec::write_bytes(&mut input, b"ratatoskr.ancestry.child");
+        rtk_codec::write_bytes(&mut input, &parent.0);
+        rtk_codec::write_bytes(&mut input, request.as_bytes());
+        AncestryDigest(rtk_crypto::sha256(&input))
+    }
+}
+
+/// A link of a sender's hash chain (§8.6): `L_n = H(L_{n−1} ‖ n ‖ signed_header_n)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChainLink(pub [u8; 32]);
+
+impl ChainLink {
+    /// `L_0`, before the sender's first message in the space.
+    pub const GENESIS: ChainLink = ChainLink([0; 32]);
+
+    /// `L_n` from `L_{n−1}` (`self`), the message's position `n` in the chain, and its signed
+    /// header. The chain commits to signed headers only, never to plaintext.
+    pub fn next(&self, n: u64, header: &SignedHeader) -> Result<ChainLink, ProtoError> {
+        let mut input = Vec::new();
+        rtk_codec::write_bytes(&mut input, b"ratatoskr.chain");
+        rtk_codec::write_bytes(&mut input, &self.0);
+        rtk_codec::write_uvarint(&mut input, n);
+        input.extend_from_slice(&rtk_codec::to_vec(header)?);
+        Ok(ChainLink(rtk_crypto::sha256(&input)))
+    }
+}
+
+/// The header without `content_commitment`, borrowed for encoding.
+#[derive(Serialize)]
+struct HeaderForCommitment<'a> {
+    space: &'a SpaceId,
+    thread: &'a ThreadId,
+    sender_device: &'a DeviceId,
+    kind: &'a Kind,
+    op_class: &'a OpClass,
+    request_id: &'a RequestId,
+    parent_request: &'a Option<RequestId>,
+    ancestry_digest: &'a AncestryDigest,
+    hop_count: u32,
+    claimed_state_change: &'a Option<StateChange>,
+    claim_generation: &'a Generation,
+    size_bucket: &'a SizeBucket,
+    audience: &'a Audience,
+    wake_requested: &'a WakeLevel,
+    wake_targets: &'a BTreeSet<PrincipalId>,
+    budget_claim: &'a Option<BudgetClaim>,
+    burn_class: &'a HeaderBurnClass,
+    retention_class: &'a RetentionClass,
+    effect_class: &'a Option<EffectClass>,
+    idempotency_key: &'a IdempotencyKey,
+    policy_generation: &'a Generation,
+    capability_ref: &'a Option<CapabilityRef>,
+    prev_link: &'a ChainLink,
+}
+
+impl<'a> HeaderForCommitment<'a> {
+    fn of(h: &'a PublicHeader) -> Self {
+        HeaderForCommitment {
+            space: &h.space,
+            thread: &h.thread,
+            sender_device: &h.sender_device,
+            kind: &h.kind,
+            op_class: &h.op_class,
+            request_id: &h.request_id,
+            parent_request: &h.parent_request,
+            ancestry_digest: &h.ancestry_digest,
+            hop_count: h.hop_count,
+            claimed_state_change: &h.claimed_state_change,
+            claim_generation: &h.claim_generation,
+            size_bucket: &h.size_bucket,
+            audience: &h.audience,
+            wake_requested: &h.wake_requested,
+            wake_targets: &h.wake_targets,
+            budget_claim: &h.budget_claim,
+            burn_class: &h.burn_class,
+            retention_class: &h.retention_class,
+            effect_class: &h.effect_class,
+            idempotency_key: &h.idempotency_key,
+            policy_generation: &h.policy_generation,
+            capability_ref: &h.capability_ref,
+            prev_link: &h.prev_link,
+        }
+    }
+}
+
+/// The decoded form before [`PublicHeader::validate`] runs.
+#[derive(Deserialize)]
+struct RawHeader {
+    space: SpaceId,
+    thread: ThreadId,
+    sender_device: DeviceId,
+    kind: Kind,
+    op_class: OpClass,
+    request_id: RequestId,
+    parent_request: Option<RequestId>,
+    ancestry_digest: AncestryDigest,
+    hop_count: u32,
+    claimed_state_change: Option<StateChange>,
+    claim_generation: Generation,
+    size_bucket: SizeBucket,
+    audience: Audience,
+    wake_requested: WakeLevel,
+    wake_targets: BTreeSet<PrincipalId>,
+    budget_claim: Option<BudgetClaim>,
+    burn_class: HeaderBurnClass,
+    retention_class: RetentionClass,
+    effect_class: Option<EffectClass>,
+    idempotency_key: IdempotencyKey,
+    content_commitment: ContentCommitment,
+    policy_generation: Generation,
+    capability_ref: Option<CapabilityRef>,
+    prev_link: ChainLink,
+}
+
+impl TryFrom<RawHeader> for PublicHeader {
+    type Error = ProtoError;
+
+    fn try_from(raw: RawHeader) -> Result<Self, Self::Error> {
+        let header = PublicHeader {
+            space: raw.space,
+            thread: raw.thread,
+            sender_device: raw.sender_device,
+            kind: raw.kind,
+            op_class: raw.op_class,
+            request_id: raw.request_id,
+            parent_request: raw.parent_request,
+            ancestry_digest: raw.ancestry_digest,
+            hop_count: raw.hop_count,
+            claimed_state_change: raw.claimed_state_change,
+            claim_generation: raw.claim_generation,
+            size_bucket: raw.size_bucket,
+            audience: raw.audience,
+            wake_requested: raw.wake_requested,
+            wake_targets: raw.wake_targets,
+            budget_claim: raw.budget_claim,
+            burn_class: raw.burn_class,
+            retention_class: raw.retention_class,
+            effect_class: raw.effect_class,
+            idempotency_key: raw.idempotency_key,
+            content_commitment: raw.content_commitment,
+            policy_generation: raw.policy_generation,
+            capability_ref: raw.capability_ref,
+            prev_link: raw.prev_link,
+        };
+        header.validate()?;
+        Ok(header)
+    }
+}
