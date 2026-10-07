@@ -803,15 +803,23 @@ pub fn default_org_managed_set(
 /// Returns the typed F1 result for a human-required approval by one key.
 pub fn require_human_separation(
     class: ControllerSeparation,
-    confirmation: Option<(&Signed<CeremonyConfirmation>, &VerifyingKey)>,
+    confirmation: Option<&Signed<CeremonyConfirmation>>,
+    device_set: Option<&DeviceSet>,
     proposal: ProposalId,
 ) -> Result<(), IdentityError> {
-    let Some((signed, key)) = confirmation else {
+    let Some(signed) = confirmation else {
         return Err(IdentityError::CeremonyRequired { proposal });
     };
-    let confirmed = signed
-        .verify(key)
-        .map_err(|_| IdentityError::SignatureInvalid)?;
+    let Some(device_set) = device_set else {
+        return Err(IdentityError::SignatureInvalid);
+    };
+    if !device_set
+        .active_device_keys()
+        .any(|key| signed.verify(&key).is_ok())
+    {
+        return Err(IdentityError::SignatureInvalid);
+    }
+    let confirmed = &signed.statement;
     if confirmed.proposal != proposal
         || confirmed.class != CeremonyClass::HumanApproval
         || confirmed.decision != CeremonyDecision::Confirm

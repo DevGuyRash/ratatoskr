@@ -195,7 +195,7 @@ impl<'a> HandleNamespace<'a> {
     pub fn retire(&mut self, raw: &str) -> Result<(), IdentityError> {
         let handle = self.parse_own(raw)?;
         let Some(record) = self.records.get_mut(&handle.as_str()) else {
-            return Err(IdentityError::HandleRetired);
+            return Err(IdentityError::NotAdmitted);
         };
         let principal = match &record.status {
             HandleStatus::Issued(principal) => *principal,

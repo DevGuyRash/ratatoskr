@@ -323,16 +323,24 @@ pub fn pre_send_check(
 pub fn confirm_expansion(
     decision: PreSendDecision,
     proposal: rtk_types::ProposalId,
-    confirmation: Option<(&Signed<CeremonyConfirmation>, &VerifyingKey)>,
+    confirmation: Option<&Signed<CeremonyConfirmation>>,
+    device_set: Option<&DeviceSet>,
 ) -> Result<PreSendDecision, IdentityError> {
     match decision {
         PreSendDecision::Paused => {
-            let Some((signed, key)) = confirmation else {
+            let Some(signed) = confirmation else {
                 return Err(IdentityError::CeremonyRequired { proposal });
             };
-            let confirmed = signed
-                .verify(key)
-                .map_err(|_| IdentityError::SignatureInvalid)?;
+            let Some(device_set) = device_set else {
+                return Err(IdentityError::SignatureInvalid);
+            };
+            if !device_set
+                .active_device_keys()
+                .any(|key| signed.verify(&key).is_ok())
+            {
+                return Err(IdentityError::SignatureInvalid);
+            }
+            let confirmed = &signed.statement;
             if confirmed.proposal != proposal
                 || confirmed.class != CeremonyClass::DestinationGrowth
                 || confirmed.decision != CeremonyDecision::Confirm
