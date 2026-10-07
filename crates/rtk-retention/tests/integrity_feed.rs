@@ -96,7 +96,10 @@ fn all_seven_tombstone_authorizations_reject_forgery() {
     .unwrap();
     assert_eq!(verified.scope(), BurnScope::RecipientLocal);
     assert_eq!(verified.principal(), Some(principal(2)));
-    assert!(verified.notice().is_err());
+    assert!(matches!(
+        verified.notice(),
+        Err(Error::Refused(Outcome::PolicyDenied))
+    ));
     assert_contradicted(verify_tombstone(
         &f.tombstone(
             BurnAuthorization::PerPrincipal {
@@ -432,6 +435,12 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
             seq: Seq(1),
             link: chain.head().link
         }]
+    );
+    assert_eq!(
+        SenderChain::resume(&proof, device(99))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
     );
     let mut resumed = SenderChain::resume(&proof, device(1)).unwrap();
     let mut next = header([]);
@@ -822,7 +831,9 @@ fn feed_resumes_after_its_cursor_and_preserves_the_confirmed_high_water_mark() {
     .unwrap();
     feed.finish_sync(&first_head, &f.broker_public, day(1))
         .unwrap();
-    let mut resumed = BurnFeed::resume(&rtk_codec::to_vec(&feed).unwrap()).unwrap();
+    let mut resumed =
+        BurnFeed::resume(rtk_codec::from_slice(&rtk_codec::to_vec(&feed).unwrap()).unwrap())
+            .unwrap();
     assert_eq!(resumed.journal_head(), feed.journal_head());
     assert!(resumed.notice(&t.target().unwrap()).is_some());
     assert!(!resumed.catch_up_ready());
@@ -968,4 +979,25 @@ fn sender_chain_binds_broker_sequence_and_treats_exact_replay_as_idempotent() {
         )
         .unwrap();
     assert_eq!(chain.head(), head);
+}
+
+#[test]
+fn nonburn_authority_events_must_belong_to_the_feed_scope() {
+    let mut feed = BurnFeed::new(space());
+    let before = feed.journal_head();
+    let event = AuthorityEvent::RoleDowngrade {
+        space: rtk_types::SpaceId::from_bytes([99; 16]),
+        role: "member".into(),
+        version: 1,
+        document: vec![],
+    };
+    let entry = JournalEntry::after(
+        &before,
+        Generation(1),
+        DedupKey([1; 32]),
+        rtk_codec::to_vec(&event).unwrap(),
+    )
+    .unwrap();
+    assert!(feed.apply(&entry, None, false).is_err());
+    assert_eq!(feed.journal_head(), before);
 }

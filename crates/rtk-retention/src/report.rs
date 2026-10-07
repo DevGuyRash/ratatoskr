@@ -272,11 +272,11 @@ impl Reportability {
         }
         let event: crate::audit::AuditEvent =
             rtk_codec::from_slice_with_limits(record.entry.body(), crate::DECODE_LIMITS)?;
-        if event
-            .actor
-            .and_then(|actor| devices.get(&actor))
-            .is_none_or(|actor| actor.principal != self.principal)
-        {
+        let actor = event.actor.ok_or(Error::Refused(Outcome::PolicyDenied))?;
+        let authority = devices
+            .get(&actor)
+            .ok_or(Error::Unverifiable("preservation actor unavailable"))?;
+        if authority.principal != self.principal {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
         if event.kind != crate::audit::AuditKind::Declassified

@@ -87,10 +87,10 @@ impl BurnFeed {
     pub fn journal_head(&self) -> JournalHead {
         self.head
     }
-    /// Decode only an atomic snapshot from the endpoint's trusted store. Clear the serving
-    /// confirmation on restore: catch-up requires a newly verified complete signed head.
-    pub fn resume(bytes: &[u8]) -> Result<Self, Error> {
-        let mut feed: Self = rtk_codec::from_slice_with_limits(bytes, crate::DECODE_LIMITS)?;
+    /// Resume an atomic snapshot loaded from the endpoint's trusted store. The driver decodes
+    /// it using storage limits: a complete history is not limited to one network frame.
+    /// Catch-up still requires a newly verified complete signed head.
+    pub fn resume(mut feed: Self) -> Result<Self, Error> {
         if feed.head.scope != Scope::Space(feed.space) {
             return Err(Error::Invalid("saved feed scope mismatch"));
         }
@@ -113,6 +113,9 @@ impl BurnFeed {
             .map_err(|_| Error::Contradicted("authority feed gap or fork"))?;
         let event: AuthorityEvent =
             rtk_codec::from_slice_with_limits(entry.body(), crate::DECODE_LIMITS)?;
+        if event.scope() != self.head.scope {
+            return Err(Error::Invalid("authority event belongs to another scope"));
+        }
         let effects = if let AuthorityEvent::Burn(notice) = event {
             let t = tombstone.ok_or(Error::Unverifiable("burn authorization missing"))?;
             require(

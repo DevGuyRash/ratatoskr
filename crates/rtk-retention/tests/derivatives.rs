@@ -440,7 +440,9 @@ fn global_quote_cascade_covers_never_held_targets_and_blocks_rematerialization()
         let markers = managed.apply_burn(&t, recipient).unwrap();
         assert_eq!(markers.len(), 1);
         // Restart from the atomically stored cursor and markers, without old rosters/receipts.
-        let feed = BurnFeed::resume(&rtk_codec::to_vec(&feed).unwrap()).unwrap();
+        let feed =
+            BurnFeed::resume(rtk_codec::from_slice(&rtk_codec::to_vec(&feed).unwrap()).unwrap())
+                .unwrap();
         let mut managed: ManagedQuotes =
             rtk_codec::from_slice(&rtk_codec::to_vec(&managed).unwrap()).unwrap();
         assert!(!feed.catch_up_ready());

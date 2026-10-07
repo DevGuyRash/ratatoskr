@@ -346,6 +346,20 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
             .outcome(),
         Outcome::TargetMismatch
     );
+    let mut missing_actor = f.devices.clone();
+    missing_actor.remove(&device(2));
+    assert_eq!(
+        r.preserve(
+            Ok(()),
+            &policy,
+            Some(&record),
+            &f.broker_public,
+            &missing_actor
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyInputStale
+    );
     let other_actor = log
         .prepare(
             AuditEvent {

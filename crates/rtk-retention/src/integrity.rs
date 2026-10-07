@@ -101,10 +101,9 @@ impl VerifiedTombstone {
         })
     }
     pub fn notice(&self) -> Result<BurnNotice, Error> {
-        require(
-            self.scope == BurnScope::Global,
-            "recipient-local burn in global feed",
-        )?;
+        if self.scope != BurnScope::Global {
+            return Err(Error::Refused(rtk_types::Outcome::PolicyDenied));
+        }
         Ok(self.tombstone.statement.notice()?)
     }
 }
@@ -654,7 +653,7 @@ impl SenderChain {
             .iter()
             .find(|h| h.sender == sender)
             .copied()
-            .ok_or(Error::Contradicted("sender missing from checkpoint"))?;
+            .ok_or(Error::Unverifiable("sender missing from checkpoint"))?;
         Ok(Self {
             space: proof.checkpoint.space,
             head,
