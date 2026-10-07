@@ -131,7 +131,11 @@ impl OperationRegistry {
             .unwrap_or_else(|| OperationDescriptor {
                 op_name: op.to_owned(),
                 args_schema_id: "external.any".to_owned(),
-                required_rights: [Right::literal(op)].into_iter().collect(),
+                required_rights: [
+                    Right::new(op).unwrap_or_else(|_| Right::literal("invalid-operation"))
+                ]
+                .into_iter()
+                .collect(),
                 op_class: OpClass::Act,
                 effect_class: EffectClass::E3,
                 e3_stance: E3Stance::AtMostOnce,
@@ -160,16 +164,18 @@ impl OperationRegistry {
     /// Unknown namespaced operations are E3 by default, so their operation right is sensitive too.
     pub(crate) fn right_requires_sensitive_lifetime(right: &Right) -> bool {
         let value = right.as_str();
+        let known_effect = core_descriptors().iter().find_map(|descriptor| {
+            descriptor
+                .required_rights
+                .iter()
+                .find(|required| right.covers(required) || required.covers(right))
+                .map(|_| descriptor.effect_class)
+        });
         value == "webhook:register"
             || value.starts_with("webhook:register:")
-            || core_descriptors().iter().any(|descriptor| {
-                descriptor.effect_class != EffectClass::E1
-                    && descriptor
-                        .required_rights
-                        .iter()
-                        .any(|required| right.covers(required) || required.covers(right))
-            })
-            || (!value.is_empty() && value.contains('.'))
+            || known_effect.is_some_and(|effect| effect != EffectClass::E1)
+            || known_effect.is_none()
+                && (!value.is_empty() && (value.contains('.') || value.contains(':')))
     }
 
     /// All registered descriptors in stable order.

@@ -350,6 +350,7 @@ pub fn verify_capability(
     revoked: &[Vec<u8>],
     revocation_as_of: Timestamp,
 ) -> Result<TokenVerification, PolicyError> {
+    Right::new(operation.op.as_str()).map_err(|_| PolicyError::InvalidOperation)?;
     let biscuit = token.parse(root)?;
     let ids = biscuit.revocation_identifiers();
     if ids

@@ -192,7 +192,7 @@ impl BrokerConsentFilter {
         let audience = audience.into();
         let mut selected = BTreeMap::<ConsentAction, Vec<&ConsentRule>>::new();
         for rule in &manifest.rules {
-            if opt_in.contains(&RuleRef::from_rule(rule)) {
+            if opt_in.contains(&RuleRef::from_rule(rule)) && rule_live(rule, now) {
                 selected.entry(rule.action()).or_default().push(rule);
             }
         }
@@ -229,6 +229,9 @@ impl BrokerConsentFilter {
                     constraints.insert(crate::authority::Constraint::WakeCeiling(ceiling));
                 }
             }
+        }
+        if rights.is_empty() {
+            return Err(PolicyError::PolicyDenied);
         }
         let claims = CapabilityClaims::new(
             manifest.principal.to_string(),
