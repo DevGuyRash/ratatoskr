@@ -643,3 +643,76 @@ fn a_later_legal_hold_does_not_repeat_quote_send_validation() {
     };
     assert_eq!(render_quote(c, time(1)).unwrap(), QuoteRendering::Verified);
 }
+
+#[test]
+fn persisted_redaction_precedes_historical_key_and_body_verification() {
+    let mut f = Fixture::new([AtTime { at: day(1) }]);
+    let body = text_body("yes", DerivativePolicy::default());
+    bind_body(&mut f, &body);
+    let target = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
+    let reply = reply_class(&target);
+    let excerpt = Excerpt::Text("yes".into());
+    let quote = Quote {
+        excerpt_digest: excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    };
+    let mut managed = ManagedQuotes::default();
+    managed.track(reply.source, target.source, &quote).unwrap();
+    let tombstone = verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: day(1),
+            },
+            day(1),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    managed.apply_burn(&tombstone, principal(2)).unwrap();
+    let restored: ManagedQuotes =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&managed).unwrap()).unwrap();
+    let feed = fresh_feed(&f, Seq(10), day(1));
+    // The sender's historical key is no longer in the current roster after revocation.
+    let devices = Default::default();
+    let context = QuoteContext {
+        reply: &reply,
+        target: target.source,
+        quote: Some(&quote),
+        held: Some(HeldTarget {
+            message: message(&f),
+            body: &body,
+            local_copy: None,
+        }),
+        feed: &feed,
+        managed: &restored,
+        max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
+        devices: &devices,
+        broker_key: &f.broker_public,
+    };
+    assert_eq!(
+        render_quote(context, day(1)).unwrap(),
+        QuoteRendering::Hidden(Outcome::TargetBurned)
+    );
+}
+
+#[test]
+fn export_preserves_a_consent_verification_failure() {
+    let mut f = Fixture::new([]);
+    let body = text_body(
+        "source",
+        DerivativePolicy {
+            webhook: DerivativeValue::Allow,
+            ..Default::default()
+        },
+    );
+    bind_body(&mut f, &body);
+    let mut checks = export_checks(&f, &body);
+    checks.authority.author_consent = Err(Outcome::PolicyInputStale);
+    assert_eq!(
+        check_export(checks, &f.devices, &f.broker_public, time(0))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+}

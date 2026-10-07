@@ -222,9 +222,9 @@ pub fn check_export(
         }
         DerivativeKind::Summary | DerivativeKind::Artifact => c.body.derivative_policy.project,
     };
-    let author_allows = c.authority.author_consent.is_ok()
-        && (policy_value == DerivativeValue::Allow
-            || (policy_value == DerivativeValue::WithinSpace && same_space));
+    c.authority.author_consent.map_err(Error::Refused)?;
+    let author_allows = policy_value == DerivativeValue::Allow
+        || (policy_value == DerivativeValue::WithinSpace && same_space);
     if !author_allows {
         return Err(if c.relax_inheritance {
             prohibited(&crate::error::PC_35)
@@ -375,21 +375,15 @@ pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRenderin
     {
         return Err(Error::Refused(Outcome::TargetMismatch));
     }
-    let held_class = c
-        .held
+    if c.held
         .as_ref()
-        .map(|held| SourceClass::verify(held.message, c.devices, c.broker_key))
-        .transpose()?;
-    if held_class
-        .as_ref()
-        .is_some_and(|class| class.source != c.target)
-        || c.held
-            .as_ref()
-            .and_then(|held| held.local_copy)
-            .is_some_and(|copy| copy.target() != c.target)
+        .and_then(|held| held.local_copy)
+        .is_some_and(|copy| copy.target() != c.target)
     {
         return Ok(QuoteRendering::Hidden(Outcome::TargetMismatch));
     }
+    // Persisted burn knowledge is sufficient to suppress the excerpt, even after the
+    // historical sender key or body is unavailable. Never re-verify content to redact it.
     if c.feed.notice(&c.target).is_some()
         || c.held
             .as_ref()
@@ -399,6 +393,17 @@ pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRenderin
             .is_some_and(|q| c.managed.marker(c.reply.source, q.excerpt_digest).is_some())
     {
         return Ok(QuoteRendering::Hidden(Outcome::TargetBurned));
+    }
+    let held_class = c
+        .held
+        .as_ref()
+        .map(|held| SourceClass::verify(held.message, c.devices, c.broker_key))
+        .transpose()?;
+    if held_class
+        .as_ref()
+        .is_some_and(|class| class.source != c.target)
+    {
+        return Ok(QuoteRendering::Hidden(Outcome::TargetMismatch));
     }
     let Some(quote) = c.quote else {
         return Ok(if c.held.is_some() {
