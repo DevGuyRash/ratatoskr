@@ -12,7 +12,7 @@
 //!   the broker's annotation, the sender's header signature, and the binding of the header to the
 //!   MLS ciphertext (the AAD MLS authenticated), and decodes the sealed body.
 //! - Step 3 evidence, [`HeaderHonest`], is produced here by [`HeaderHonest::check`] from the
-//!   opened body and the registry's `op_class` for the request's operation.
+//!   opened body and the registry's classes ([`OperationClasses`]) for the request's operation.
 //! - Steps 2, 4 and 5 are decided by tier-1 crates; their evidence ([`AdmissionChecked`],
 //!   [`RequestChecked`], [`ConsentApplied`]) is attested by the pipeline after those decisions.
 //! - Step 6, [`GatesPassed`], carries the dispatched level, which never exceeds the requested or
@@ -138,15 +138,27 @@ impl AdmissionChecked {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeaderHonest(HeaderDigest);
 
+/// What the operation registry (`rtk-policy`) records about a request's operation: the classes
+/// its header must carry (OP-Q1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationClasses {
+    /// The coarse operation class.
+    pub op_class: OpClass,
+    /// The effect class; E2 and E3 operations carry an `effect_key`.
+    pub effect_class: EffectClass,
+}
+
 impl HeaderHonest {
     /// Check header honesty: the body's kind is the header's; the padded plaintext's size is
-    /// `size_bucket`; for a request, the registry's `op_class` for its operation
-    /// (`registry_op_class`, from `rtk-policy`) is the header's and an E2/E3 request carries an
-    /// `effect_key`; and, where a quote's target is held, the quote does not weaken the target's
-    /// class (`quote_weakens_target`, decided by `rtk-retention`).
+    /// `size_bucket`; for a request, the registry's classes for its operation (`registry`, from
+    /// `rtk-policy`; `None` when the operation is not registered) are exactly the header's
+    /// `op_class` and `effect_class`, and the sealed body carries an `effect_key` if and only if
+    /// the registry's effect class is E2 or E3 (no other message carries one); and, where a
+    /// quote's target is held, the quote does not weaken the target's class
+    /// (`quote_weakens_target`, decided by `rtk-retention`).
     pub fn check(
         opened: &Opened,
-        registry_op_class: Option<OpClass>,
+        registry: Option<OperationClasses>,
         quote_weakens_target: bool,
     ) -> Result<Self, ProtoError> {
         let header = &opened.header().statement;
@@ -158,13 +170,23 @@ impl HeaderHonest {
             return Err(ProtoError::HeaderMismatch("size bucket"));
         }
         if let Payload::Request(_) = body.payload {
-            if registry_op_class != Some(header.op_class) {
+            let registered = registry.ok_or(ProtoError::HeaderMismatch("op_class"))?;
+            if registered.op_class != header.op_class {
                 return Err(ProtoError::HeaderMismatch("op_class"));
             }
-            let external = matches!(header.effect_class, Some(EffectClass::E2 | EffectClass::E3));
-            if external && body.effect_key.is_none() {
-                return Err(ProtoError::HeaderMismatch("effect_key missing"));
+            if header.effect_class != Some(registered.effect_class) {
+                return Err(ProtoError::HeaderMismatch("effect_class"));
             }
+            let external = matches!(registered.effect_class, EffectClass::E2 | EffectClass::E3);
+            match (external, body.effect_key.is_some()) {
+                (true, false) => return Err(ProtoError::HeaderMismatch("effect_key missing")),
+                (false, true) => {
+                    return Err(ProtoError::HeaderMismatch("effect_key on an E1 operation"));
+                }
+                _ => {}
+            }
+        } else if body.effect_key.is_some() {
+            return Err(ProtoError::HeaderMismatch("effect_key outside a request"));
         }
         if quote_weakens_target {
             return Err(ProtoError::QuoteWeakensClass);

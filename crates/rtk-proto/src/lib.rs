@@ -143,7 +143,7 @@ pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
 pub use message::{
     AdmissionChecked, ConsentApplied, DispatchPayload, DispatchableMessage, GatesPassed,
-    HeaderHonest, Opened, RequestChecked, UnvalidatedMessage, ValidatedMessage,
+    HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage, ValidatedMessage,
 };
 pub use negotiation::{
     CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,
