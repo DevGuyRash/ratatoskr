@@ -57,7 +57,8 @@ pub use policy::{
 };
 pub use pool::{CuratedPoolMember, PoolRegistration, WitnessPool};
 pub use relay::{
-    FetchDisclosure, RelayLabel, RelayRecord, RelaySelection, RelaySource, select_relay,
+    FetchDisclosure, RelayChoice, RelayLabel, RelayRecord, RelayRegistration, RelaySelection,
+    RelaySource, select_relay, sign_relay_list,
 };
 pub use release::{
     DowngradeStatement, ReleaseArtifact, ReleaseLogLeaf, ReleaseSignature, ReleaseSignerSet,

@@ -849,3 +849,192 @@ fn daily_config_uses_witnessed_publication_and_suspends_even_for_late_or_stale_c
     );
     assert!(cache.current(at).is_none());
 }
+
+#[test]
+fn relays_require_signed_lists_registration_and_a_usable_gateway() {
+    use rtk_proto::Signed;
+    let before = now().checked_sub(DurationMs::from_mins(10)).unwrap();
+    let operator = operator_statement(vec![gateway_config(31, 1)]);
+    let (published, proof) = logged(
+        operator.statement.digest().unwrap().to_vec(),
+        "release.test/log",
+        before,
+        &[1, 2],
+    );
+    let (current, _) = logged(
+        operator.statement.digest().unwrap().to_vec(),
+        "release.test/log",
+        now(),
+        &[1, 2],
+    );
+    let mut gateway = gateway_cache();
+    gateway
+        .accept(
+            &operator,
+            &published,
+            0,
+            &proof,
+            &current,
+            &[],
+            now(),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+    let relay_key = signer(90, KeyClass::Broker);
+    let record = RelayRecord {
+        id: "r1".into(),
+        endpoint: "https://relay.example".into(),
+        operator: Some("independent".into()),
+        infrastructure: Some("independent-host".into()),
+        registration_key: relay_key.verifying_key(),
+    };
+    let relays = vec![record.clone()];
+    let signatures = vec![
+        sign_relay_list(&signer(80, KeyClass::ReleaseSigner), &relays).unwrap(),
+        sign_relay_list(&signer(81, KeyClass::ReleaseSigner), &relays).unwrap(),
+    ];
+    let set = release_set();
+    let source = RelaySource::ReleaseChannel {
+        relays: &relays,
+        signatures: &signatures,
+        signers: &set,
+    };
+    let registration = Signed::sign(
+        RelayRegistration {
+            broker: [7; 32],
+            relay_endpoint: record.endpoint.clone(),
+            gateway: "gateway.example".into(),
+        },
+        &relay_key,
+    )
+    .unwrap();
+    let choose = |sources: &[RelaySource],
+                  choice,
+                  records: &[Signed<RelayRegistration>],
+                  gateway: &GatewayKeyConfigCache| {
+        select_relay(
+            sources,
+            choice,
+            records,
+            gateway,
+            Some("host"),
+            Some("host-infra"),
+            now(),
+        )
+    };
+    let sources = [source];
+    for choice in [
+        RelayChoice::Automatic,
+        RelayChoice::Endpoint(record.endpoint.clone()),
+        RelayChoice::UserSet(record.endpoint.clone()),
+    ] {
+        assert_eq!(
+            choose(
+                &sources,
+                choice,
+                std::slice::from_ref(&registration),
+                &gateway
+            )
+            .unwrap()
+            .label,
+            RelayLabel::Oblivious
+        );
+    }
+    for (choice, records, config) in [
+        (RelayChoice::Off, vec![registration.clone()], &gateway),
+        (RelayChoice::Automatic, vec![], &gateway),
+        (
+            RelayChoice::Automatic,
+            vec![registration.clone()],
+            &gateway_cache(),
+        ),
+    ] {
+        let selected = choose(&sources, choice, &records, config).unwrap();
+        assert_eq!(selected.relay, None);
+        assert_eq!(selected.disclosure, Some(FetchDisclosure::HostSeesIp));
+    }
+    let selected = choose(
+        &[],
+        RelayChoice::UserSet("https://manual.example".into()),
+        &[],
+        &gateway,
+    )
+    .unwrap();
+    assert_eq!(selected.label, RelayLabel::UserSet);
+    assert!(selected.disclosure.is_some());
+    let mut wrong = registration.clone();
+    wrong.statement.broker = [8; 32];
+    assert_eq!(
+        choose(&sources, RelayChoice::Automatic, &[wrong], &gateway)
+            .unwrap()
+            .relay,
+        None
+    );
+    let mut forged = signatures.clone();
+    forged.pop();
+    assert!(
+        choose(
+            &[RelaySource::ReleaseChannel {
+                relays: &relays,
+                signatures: &forged,
+                signers: &set
+            }],
+            RelayChoice::Automatic,
+            std::slice::from_ref(&registration),
+            &gateway
+        )
+        .is_err()
+    );
+    for operator in [Some("".to_owned()), None, Some("host".to_owned())] {
+        let candidate = vec![RelayRecord {
+            operator,
+            ..record.clone()
+        }];
+        let org = signer(91, KeyClass::OrgRoot);
+        let signature = sign_relay_list(&org, &candidate).unwrap();
+        let key = org.verifying_key();
+        let sources = [RelaySource::OrgConfiguration {
+            relays: &candidate,
+            signature: &signature,
+            org_key: &key,
+        }];
+        let selected = choose(
+            &sources,
+            RelayChoice::Endpoint(record.endpoint.clone()),
+            std::slice::from_ref(&registration),
+            &gateway,
+        )
+        .unwrap();
+        assert_eq!(selected.label, RelayLabel::DirectFetchEquivalent);
+        assert!(selected.disclosure.is_some());
+    }
+    let mut revoked = gateway_config(31, 1);
+    revoked.revoked = true;
+    let operator = operator_statement(vec![revoked]);
+    let (publication, proof) = logged(
+        operator.statement.digest().unwrap().to_vec(),
+        "release.test/log",
+        now(),
+        &[1, 2],
+    );
+    assert!(
+        gateway
+            .accept(
+                &operator,
+                &publication,
+                0,
+                &proof,
+                &publication,
+                &[],
+                now(),
+                DurationMs::from_hours(1)
+            )
+            .is_err()
+    );
+    assert_eq!(
+        choose(&sources, RelayChoice::Automatic, &[registration], &gateway)
+            .unwrap()
+            .relay,
+        None
+    );
+}

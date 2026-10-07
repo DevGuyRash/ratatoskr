@@ -1,117 +1,200 @@
-//! Client-chosen relay selection and the explicit direct-fetch disclosure.
+//! Fetcher-selected relays authenticated by release/org lists and gateway registration.
 
-use crate::error::KtError;
+use crate::{GatewayKeyConfigCache, KtError, ReleaseSignature, ReleaseSignerSet};
+use rtk_crypto::{KeyClass, SigningKey, StatementClass, VerifyingKey};
+use rtk_proto::{Signed, Statement};
+use rtk_types::Timestamp;
 use serde::{Deserialize, Serialize};
 
-/// Where a relay candidate came from. The broker-facing API has no free-form relay field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RelaySource {
-    /// Release-channel signed default list.
-    ReleaseChannel,
-    /// Org-signed configuration.
-    OrgConfiguration,
-    /// Explicit hand-entered user setting.
-    UserSet,
-}
+const RELEASE_RELAYS: StatementClass =
+    StatementClass::new("ratatoskr.kt.release-relays", KeyClass::ReleaseSigner);
+const ORG_RELAYS: StatementClass =
+    StatementClass::new("ratatoskr.kt.org-relays", KeyClass::OrgRoot);
+const RELAY_REGISTRATION: StatementClass =
+    StatementClass::new("ratatoskr.kt.relay-registration", KeyClass::Broker);
 
-/// A relay candidate with declared separation facts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayRecord {
-    /// Stable endpoint identifier.
     pub id: String,
-    /// URL/endpoint.
     pub endpoint: String,
-    /// Declared operator (empty means no declaration).
     pub operator: Option<String>,
-    /// Declared infrastructure (empty means no declaration).
     pub infrastructure: Option<String>,
-    /// Signed source classification.
-    pub source: RelaySource,
+    /// The relay operator's key pinned by the signed list.
+    pub registration_key: VerifyingKey,
 }
 
-/// The label and disclosure the UI must show for a fetch.
+/// A source carries its signed input and configured trust anchor, never a caller-asserted label.
+pub enum RelaySource<'a> {
+    ReleaseChannel {
+        relays: &'a [RelayRecord],
+        signatures: &'a [ReleaseSignature],
+        signers: &'a ReleaseSignerSet,
+    },
+    OrgConfiguration {
+        relays: &'a [RelayRecord],
+        signature: &'a ReleaseSignature,
+        org_key: &'a VerifyingKey,
+    },
+}
+pub fn sign_relay_list(
+    key: &SigningKey,
+    relays: &[RelayRecord],
+) -> Result<ReleaseSignature, KtError> {
+    let class = match key.class() {
+        KeyClass::ReleaseSigner => RELEASE_RELAYS,
+        KeyClass::OrgRoot => ORG_RELAYS,
+        _ => return Err(KtError::SignatureInvalid),
+    };
+    Ok(ReleaseSignature {
+        signer: key.verifying_key(),
+        signature: key.sign(class, relays)?,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayRegistration {
+    pub broker: [u8; 32],
+    pub relay_endpoint: String,
+    pub gateway: String,
+}
+impl Statement for RelayRegistration {
+    fn statement_class(&self) -> StatementClass {
+        RELAY_REGISTRATION
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayChoice {
+    Automatic,
+    Off,
+    Endpoint(String),
+    UserSet(String),
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RelayLabel {
-    /// Relay is an independent signed source.
     Oblivious,
-    /// Explicit user choice; does not earn an oblivious guarantee.
     UserSet,
-    /// Relay is operated by the target host or has no declaration.
     DirectFetchEquivalent,
 }
-
-/// Disclosure required before a direct fetch is started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FetchDisclosure {
-    /// The target host sees the client's fetch IP first.
     HostSeesIp,
 }
-
-/// Client selection result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelaySelection {
-    /// Chosen relay, or `None` for direct.
-    pub relay: Option<RelayRecord>,
-    /// Assurance label.
+    pub relay: Option<String>,
     pub label: RelayLabel,
-    /// Disclosure shown before a direct fetch.
     pub disclosure: Option<FetchDisclosure>,
 }
-
-/// Select only from release/org signed candidates, with an explicit user-set escape hatch.
-pub fn select_relay(
-    candidates: &[RelayRecord],
-    user_choice: Option<&str>,
-    target_operator: Option<&str>,
-    target_infrastructure: Option<&str>,
-) -> Result<RelaySelection, KtError> {
-    if let Some(choice) = user_choice {
-        if let Some(candidate) = candidates
-            .iter()
-            .find(|candidate| candidate.endpoint == choice)
-        {
-            return Ok(RelaySelection {
-                relay: Some(candidate.clone()),
-                label: RelayLabel::UserSet,
-                disclosure: None,
-            });
-        }
-        // A hand-entered relay is usable but cannot earn an oblivious label.
-        return Ok(RelaySelection {
-            relay: Some(RelayRecord {
-                id: "user-set".to_owned(),
-                endpoint: choice.to_owned(),
-                operator: None,
-                infrastructure: None,
-                source: RelaySource::UserSet,
-            }),
-            label: RelayLabel::UserSet,
-            disclosure: None,
-        });
-    }
-    for candidate in candidates {
-        if candidate.source == RelaySource::UserSet {
-            continue;
-        }
-        let direct = candidate.operator.is_none()
-            || candidate.infrastructure.is_none()
-            || candidate.operator == target_operator.map(str::to_owned)
-            || candidate.infrastructure == target_infrastructure.map(str::to_owned);
-        if direct {
-            continue;
-        }
-        return Ok(RelaySelection {
-            relay: Some(candidate.clone()),
-            label: RelayLabel::Oblivious,
-            disclosure: None,
-        });
-    }
-    Ok(RelaySelection {
+fn direct() -> RelaySelection {
+    RelaySelection {
         relay: None,
         label: RelayLabel::DirectFetchEquivalent,
         disclosure: Some(FetchDisclosure::HostSeesIp),
-    })
+    }
+}
+
+pub fn select_relay(
+    sources: &[RelaySource<'_>],
+    choice: RelayChoice,
+    registrations: &[Signed<RelayRegistration>],
+    gateway: &GatewayKeyConfigCache,
+    target_operator: Option<&str>,
+    target_infrastructure: Option<&str>,
+    now: Timestamp,
+) -> Result<RelaySelection, KtError> {
+    if choice == RelayChoice::Off {
+        return Ok(direct());
+    }
+    let mut candidates = Vec::new();
+    for source in sources {
+        let relays = match source {
+            RelaySource::ReleaseChannel {
+                relays,
+                signatures,
+                signers,
+            } => {
+                signers.verify(RELEASE_RELAYS, *relays, signatures)?;
+                *relays
+            }
+            RelaySource::OrgConfiguration {
+                relays,
+                signature,
+                org_key,
+            } => {
+                if &signature.signer != *org_key {
+                    return Err(KtError::SignatureInvalid);
+                }
+                org_key.verify(ORG_RELAYS, *relays, &signature.signature)?;
+                *relays
+            }
+        };
+        candidates.extend(relays);
+    }
+    let requested = match &choice {
+        RelayChoice::Endpoint(endpoint) | RelayChoice::UserSet(endpoint) => Some(endpoint.as_str()),
+        _ => None,
+    };
+    let Some(config) = gateway.current(now) else {
+        return Ok(direct());
+    };
+    if let Some(endpoint) = requested {
+        if !candidates
+            .iter()
+            .any(|candidate| candidate.endpoint == endpoint)
+        {
+            return if matches!(choice, RelayChoice::UserSet(_)) && !endpoint.trim().is_empty() {
+                Ok(RelaySelection {
+                    relay: Some(endpoint.to_owned()),
+                    label: RelayLabel::UserSet,
+                    disclosure: Some(FetchDisclosure::HostSeesIp),
+                })
+            } else {
+                Err(KtError::RelayNotAllowed)
+            };
+        }
+    }
+    for candidate in candidates {
+        if requested.is_some_and(|endpoint| candidate.endpoint != endpoint) {
+            continue;
+        }
+        let accepted = registrations.iter().any(|registration| {
+            registration.verify(&candidate.registration_key).is_ok()
+                && registration.statement.relay_endpoint == candidate.endpoint
+                && registration.statement.gateway == config.gateway
+                && registration.statement.broker == config.broker
+        });
+        if !accepted {
+            continue;
+        }
+        let operator = candidate
+            .operator
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let infrastructure = candidate
+            .infrastructure
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let separated = target_operator.is_some_and(|s| !s.trim().is_empty())
+            && target_infrastructure.is_some_and(|s| !s.trim().is_empty())
+            && operator.is_some()
+            && infrastructure.is_some()
+            && operator != target_operator
+            && infrastructure != target_infrastructure;
+        if !separated && requested.is_none() {
+            continue;
+        }
+        return Ok(RelaySelection {
+            relay: Some(candidate.endpoint.clone()),
+            label: if separated {
+                RelayLabel::Oblivious
+            } else {
+                RelayLabel::DirectFetchEquivalent
+            },
+            disclosure: (!separated).then_some(FetchDisclosure::HostSeesIp),
+        });
+    }
+    Ok(direct())
 }

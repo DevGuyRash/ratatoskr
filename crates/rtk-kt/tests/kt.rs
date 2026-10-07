@@ -217,21 +217,6 @@ fn verification_fork_and_send_gate_require_ceremony() {
 }
 
 #[test]
-fn a4_relay_and_daily_config_rules_are_fail_closed() {
-    let relay = RelayRecord {
-        id: "r1".to_owned(),
-        endpoint: "https://relay.example".to_owned(),
-        operator: Some("relay-op".to_owned()),
-        infrastructure: Some("relay-host".to_owned()),
-        source: RelaySource::ReleaseChannel,
-    };
-    let selected = select_relay(&[relay], None, Some("broker-op"), Some("broker-host")).unwrap();
-    assert_eq!(selected.label, RelayLabel::Oblivious);
-    let direct = select_relay(&[], None, Some("broker-op"), Some("broker-host")).unwrap();
-    assert_eq!(direct.disclosure, Some(FetchDisclosure::HostSeesIp));
-}
-
-#[test]
 fn sqlite_log_store_streams_private_updates() {
     let mut store = SqliteStore::open(":memory:").unwrap();
     store.append_leaf("rtk.test/kt/1", 1, b"leaf").unwrap();
