@@ -234,6 +234,31 @@ fn recorded_parameters_outside_the_bound_are_refused_before_stretching() {
 }
 
 #[test]
+fn only_one_store_holds_a_key_file_at_a_time() {
+    // A second store would carry its own copy of the counter and entries and could write back a
+    // stale counter over a newer one (§4.6).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("one owner at a time, please".into());
+    let here = machine("a");
+    let first =
+        FileKeyStore::create(&path, Unlock::Passphrase(&passphrase), AT_BOUND, &here).unwrap();
+    assert!(matches!(
+        FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here),
+        Err(KeyStoreError::InUse)
+    ));
+    assert!(matches!(
+        FileKeyStore::create(&path, Unlock::Passphrase(&passphrase), AT_BOUND, &here),
+        Err(KeyStoreError::InUse)
+    ));
+    assert_eq!(first.advance_state_counter().unwrap(), 1);
+    drop(first);
+
+    let second = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).unwrap();
+    assert_eq!(second.state_counter(), 1);
+}
+
+#[test]
 fn the_size_limit_holds_for_writes_as_well_as_reads() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("identity.key");
@@ -321,6 +346,7 @@ fn a_planted_temporary_file_link_is_never_followed() {
         names,
         [
             "identity.key",
+            "identity.key.lock",
             "identity.key.params",
             "identity.key.tmp",
             "victim"

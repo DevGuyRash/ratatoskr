@@ -42,6 +42,9 @@ pub enum KeyStoreError {
     /// No machine identity is available on this platform.
     #[error("machine identity unavailable")]
     MachineIdUnavailable,
+    /// Another key store, in this process or another, holds the key file.
+    #[error("key file is in use by another key store")]
+    InUse,
     /// The change would make the key file larger than the 1 MiB it can be read back at.
     #[error("key file would exceed its 1 MiB size limit")]
     TooLarge,

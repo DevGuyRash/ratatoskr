@@ -16,11 +16,13 @@
 //! Every write replaces the file atomically (write a fresh, exclusively created temporary file,
 //! `fsync`, rename, `fsync` the directory) and is refused, leaving the file as it was, if the
 //! result would exceed the 1 MiB the reader accepts. Reads are bounded the same way, before any
-//! parsing. One process owns a key file at a time. Salts, nonces and the machine key come from
+//! parsing. One store owns a key file at a time: it holds an exclusive lock on `<file>.lock`
+//! for its lifetime, so a second store for the same file, in this process or another, is
+//! refused and cannot write back a stale counter. Salts, nonces and the machine key come from
 //! the operating system's generator: this is an I/O adapter, not decision code.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -38,6 +40,7 @@ const FORMAT: u32 = 1;
 const AAD_TAG: &str = "ratatoskr.key-file";
 const BINDING_TAG: &[u8] = b"ratatoskr.machine-binding";
 const PARAMS_SUFFIX: &str = ".params";
+const LOCK_SUFFIX: &str = ".lock";
 /// The key file and its parameters file are read, and written, only up to 1 MiB. The ciphertext
 /// is a byte sequence, so the element limit is the size limit.
 const SMALL_FILE: rtk_codec::Limits = rtk_codec::Limits {
@@ -169,11 +172,14 @@ pub struct FileKeyStore {
     machine_binding: [u8; 32],
     wrap_key: AeadKey,
     state: Mutex<State>,
+    /// The exclusive lock on `<path>.lock`, released when the store is dropped.
+    _lock: File,
 }
 
 impl FileKeyStore {
     /// Create an empty key file at `path` (and `<path>.params`), bound to `machine` and wrapped
-    /// under `unlock` with `params`. Refuses parameters outside the §3.9 bound.
+    /// under `unlock` with `params`. Refuses parameters outside the §3.9 bound, an existing key
+    /// file, and a key file another store holds.
     pub fn create(
         path: &Path,
         unlock: Unlock<'_>,
@@ -181,6 +187,7 @@ impl FileKeyStore {
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
         params.check()?;
+        let lock = lock_file(path)?;
         if path.exists() {
             return Err(KeyStoreError::AlreadyExists);
         }
@@ -197,6 +204,7 @@ impl FileKeyStore {
             machine_binding: machine.binding(),
             wrap_key,
             state: Mutex::new(State::default()),
+            _lock: lock,
         };
         write_atomically(
             &params_path(path),
@@ -208,13 +216,15 @@ impl FileKeyStore {
 
     /// Open the key file at `path` on `machine` with `unlock`.
     ///
-    /// Refuses, before any stretching, a file that is readable by others or larger than 1 MiB,
-    /// that is bound to another machine, or whose recorded parameters are outside the §3.9 bound.
+    /// Refuses, before any stretching, a file that another store holds, that is readable by
+    /// others or larger than 1 MiB, that is bound to another machine, or whose recorded
+    /// parameters are outside the §3.9 bound.
     pub fn open(
         path: &Path,
         unlock: Unlock<'_>,
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
+        let lock = lock_file(path)?;
         let params: ParamsFile = decode(&read_small(&params_path(path))?)?;
         params.argon2id.check()?;
         let file: KeyFile = decode(&read_small(path)?)?;
@@ -240,6 +250,7 @@ impl FileKeyStore {
                 counter: file.state_counter,
                 entries,
             }),
+            _lock: lock,
         })
     }
 
@@ -342,6 +353,20 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Take the exclusive lock on `<path>.lock` for one store's lifetime.
+fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
+    let file = private_options()
+        .read(true)
+        .create(true)
+        .truncate(false)
+        .open(sibling(path, LOCK_SUFFIX))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(KeyStoreError::InUse),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 fn associated_data(
