@@ -256,7 +256,7 @@ fn tier_c_injects_only_at_idle_and_queues_refusals() {
 #[test]
 fn pty_fake_tui_receives_only_idle_injection() {
     let script = tempfile::NamedTempFile::new().unwrap();
-    let script_body = b"#!/bin/sh\nprintf 'READY\\n'\nread line\nprintf 'DONE\\n'\n";
+    let script_body = b"printf 'READY\\n'\nread line\nprintf 'DONE\\n'\n";
     fs::write(script.path(), script_body).unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(script.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -264,17 +264,19 @@ fn pty_fake_tui_receives_only_idle_injection() {
     let mut rng = SeededRng::from_u64(43);
     let signer = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
     let listing = TierCListing::sign(
-        "fake",
+        "sh",
         "1.0.0",
-        sha256(script_body),
+        sha256(&fs::read("/bin/sh").unwrap()),
         envelope.clone(),
         ScreenPattern::literal("READY\n").unwrap(),
         Timestamp::from_millis(1),
         &signer,
     )
     .unwrap();
-    let wrapper = TierCWrapper::new(listing, script.path(), envelope, WakeLevel::Normal).unwrap();
-    let mut session = wrapper.launch(script.path(), &[]).unwrap();
+    let wrapper = TierCWrapper::new(listing, "/bin/sh", envelope, WakeLevel::Normal).unwrap();
+    let mut session = wrapper
+        .launch("/bin/sh", &[script.path().display().to_string()])
+        .unwrap();
     let mut screen = String::new();
     for _ in 0..50 {
         screen.push_str(&session.read_available().unwrap());
