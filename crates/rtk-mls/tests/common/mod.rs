@@ -27,6 +27,7 @@ impl World {
         let mut rng = SeededRng::from_u64(900);
         let release = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
         let record = ProfileRegistry {
+            generation: Generation(1),
             suites: vec![SuiteApproval {
                 suite: 1,
                 published_specification: "RFC 9420".into(),
@@ -38,6 +39,7 @@ impl World {
             &[Signed::sign(record, &release).unwrap()],
             &[release.verifying_key()],
             1,
+            None,
         )
         .unwrap();
         let recovery = SigningKey::generate(&mut rng, KeyClass::RecoverySigner);

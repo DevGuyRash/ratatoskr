@@ -11,6 +11,7 @@ fn signed_approval_registry_is_required_and_never_promotes_experimental_suites()
     let signer = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
     let other = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
     let record = ProfileRegistry {
+        generation: Generation(1),
         suites: vec![SuiteApproval {
             suite: 1,
             published_specification: "RFC 9420".into(),
@@ -20,20 +21,31 @@ fn signed_approval_registry_is_required_and_never_promotes_experimental_suites()
     };
     let signed = Signed::sign(record.clone(), &signer).unwrap();
     assert!(
-        ApprovedProfiles::verify(std::slice::from_ref(&signed), &[other.verifying_key()], 1)
-            .is_err()
+        ApprovedProfiles::verify(
+            std::slice::from_ref(&signed),
+            &[other.verifying_key()],
+            1,
+            None
+        )
+        .is_err()
     );
     assert!(
         ApprovedProfiles::verify(
             &[signed.clone(), signed.clone()],
             &[signer.verifying_key(), other.verifying_key()],
-            2
+            2,
+            None
         )
         .is_err()
     );
     assert!(
-        ApprovedProfiles::verify(std::slice::from_ref(&signed), &[signer.verifying_key()], 0)
-            .is_err()
+        ApprovedProfiles::verify(
+            std::slice::from_ref(&signed),
+            &[signer.verifying_key()],
+            0,
+            None
+        )
+        .is_err()
     );
     let mut missing = record.clone();
     missing.suites[0].review_record.clear();
@@ -41,7 +53,8 @@ fn signed_approval_registry_is_required_and_never_promotes_experimental_suites()
         ApprovedProfiles::verify(
             &[Signed::sign(missing, &signer).unwrap()],
             &[signer.verifying_key()],
-            1
+            1,
+            None
         )
         .is_err()
     );
@@ -49,10 +62,12 @@ fn signed_approval_registry_is_required_and_never_promotes_experimental_suites()
         &[signed, Signed::sign(record, &other).unwrap()],
         &[signer.verifying_key(), other.verifying_key()],
         2,
+        None,
     )
     .unwrap();
     approved.require(Profile::Standard).unwrap();
     let experimental = ProfileRegistry {
+        generation: Generation(1),
         suites: vec![SuiteApproval {
             suite: 0x004f,
             published_specification: "draft".into(),
@@ -64,6 +79,7 @@ fn signed_approval_registry_is_required_and_never_promotes_experimental_suites()
         &[Signed::sign(experimental, &signer).unwrap()],
         &[signer.verifying_key()],
         1,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -293,4 +309,51 @@ fn new_group_replacement_is_visible_and_retires_old_keys() {
         ),
         Err(Error::GroupExists)
     ));
+}
+
+#[test]
+fn signed_registry_generations_cannot_restore_a_withdrawn_suite() {
+    let mut rng = SeededRng::from_u64(42);
+    let key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let original = ProfileRegistry {
+        generation: Generation(1),
+        suites: vec![SuiteApproval {
+            suite: 1,
+            published_specification: "RFC 9420".into(),
+            independent_interop: "fixture".into(),
+            review_record: "fixture".into(),
+        }],
+    };
+    let original = Signed::sign(original, &key).unwrap();
+    let pins = [key.verifying_key()];
+    let accepted =
+        ApprovedProfiles::verify(std::slice::from_ref(&original), &pins, 1, None).unwrap();
+    let withdrawn = Signed::sign(
+        ProfileRegistry {
+            generation: Generation(2),
+            suites: vec![],
+        },
+        &key,
+    )
+    .unwrap();
+    let current =
+        ApprovedProfiles::verify(std::slice::from_ref(&withdrawn), &pins, 1, Some(&accepted))
+            .unwrap();
+    assert_eq!(current.generation(), Generation(2));
+    assert!(current.require(Profile::Standard).is_err());
+    assert_eq!(
+        ApprovedProfiles::verify(std::slice::from_ref(&original), &pins, 1, Some(&current))
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let mut conflict = original.statement.clone();
+    conflict.generation = Generation(2);
+    let conflict = Signed::sign(conflict, &key).unwrap();
+    assert!(matches!(
+        ApprovedProfiles::verify(&[conflict], &pins, 1, Some(&current)),
+        Err(Error::Credential)
+    ));
+    ApprovedProfiles::verify(&[withdrawn], &pins, 1, Some(&current)).unwrap();
 }

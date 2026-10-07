@@ -2,6 +2,7 @@ use crate::Error;
 use openmls::prelude::Ciphersuite;
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_proto::{Signed, Statement};
+use rtk_types::{Generation, Outcome};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -39,6 +40,7 @@ pub struct SuiteApproval {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileRegistry {
+    pub generation: Generation,
     pub suites: Vec<SuiteApproval>,
 }
 impl Statement for ProfileRegistry {
@@ -56,6 +58,7 @@ impl ApprovedProfiles {
         records: &[Signed<ProfileRegistry>],
         pins: &[VerifyingKey],
         threshold: usize,
+        previous: Option<&Self>,
     ) -> Result<Self, Error> {
         let record = records.first().ok_or(Error::Credential)?;
         if threshold == 0 || threshold > pins.len() || record.statement.suites.len() > 64 {
@@ -85,9 +88,22 @@ impl ApprovedProfiles {
                 return Err(Error::Credential);
             }
         }
+        if let Some(previous) = previous {
+            if record.statement.generation < previous.registry.generation {
+                return Err(Error::Refused(Outcome::PolicyInputStale));
+            }
+            if record.statement.generation == previous.registry.generation
+                && record.statement != previous.registry
+            {
+                return Err(Error::Credential);
+            }
+        }
         Ok(Self {
             registry: record.statement.clone(),
         })
+    }
+    pub fn generation(&self) -> Generation {
+        self.registry.generation
     }
     pub fn require(&self, profile: Profile) -> Result<Ciphersuite, Error> {
         let cs = profile.ciphersuite()?;
