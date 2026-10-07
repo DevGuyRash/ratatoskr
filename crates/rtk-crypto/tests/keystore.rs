@@ -292,6 +292,42 @@ fn a_machine_key_of_the_wrong_length_is_refused() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_planted_temporary_file_link_is_never_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let victim = dir.path().join("victim");
+    fs::write(&victim, b"not yours").unwrap();
+    std::os::unix::fs::symlink(&victim, dir.path().join("identity.key.tmp")).unwrap();
+
+    let passphrase = Passphrase::new("a passphrase for the link test".into());
+    let store = FileKeyStore::create(
+        &path,
+        Unlock::Passphrase(&passphrase),
+        AT_BOUND,
+        &machine("a"),
+    )
+    .unwrap();
+    store.advance_state_counter().unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"not yours");
+    // Only the store's own files remain beside the planted link: no temporary files.
+    let mut names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "identity.key",
+            "identity.key.params",
+            "identity.key.tmp",
+            "victim"
+        ]
+    );
+}
+
 #[test]
 fn a_restored_snapshot_shows_its_older_counter() {
     // Safe rejoin (§4.6) compares this counter with the broker's record; a restored file must

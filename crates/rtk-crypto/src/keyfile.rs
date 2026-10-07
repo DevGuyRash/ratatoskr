@@ -13,11 +13,11 @@
 //! the key file, its parameters and the machine identity together; that is endpoint compromise
 //! and is not prevented (§4.4).
 //!
-//! Every write replaces the file atomically (write to a temporary file, `fsync`, rename, `fsync`
-//! the directory) and is refused, leaving the file as it was, if the result would exceed the
-//! 1 MiB the reader accepts. Reads are bounded the same way, before any parsing. One process
-//! owns a key file at a time. Salts, nonces and the machine key come from the operating system's
-//! generator: this is an I/O adapter, not decision code.
+//! Every write replaces the file atomically (write a fresh, exclusively created temporary file,
+//! `fsync`, rename, `fsync` the directory) and is refused, leaving the file as it was, if the
+//! result would exceed the 1 MiB the reader accepts. Reads are bounded the same way, before any
+//! parsing. One process owns a key file at a time. Salts, nonces and the machine key come from
+//! the operating system's generator: this is an I/O adapter, not decision code.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -106,17 +106,15 @@ impl MachineKey {
             Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut key = Zeroizing::new([0u8; 32]);
                 OsRng.fill_bytes(key.as_mut());
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                match options.open(path) {
+                match private_options().create_new(true).open(path) {
                     Ok(mut file) => {
-                        file.write_all(key.as_ref())?;
-                        file.sync_all()?;
+                        let written = file.write_all(key.as_ref()).and_then(|()| file.sync_all());
+                        if let Err(error) = written {
+                            drop(file);
+                            let _ = fs::remove_file(path);
+                            return Err(error.into());
+                        }
+                        sync_parent(path)?;
                         Ok(MachineKey(key))
                     }
                     // Another process created it first: use theirs.
@@ -336,8 +334,13 @@ impl KeyStore for FileKeyStore {
 }
 
 fn params_path(path: &Path) -> PathBuf {
+    sibling(path, PARAMS_SUFFIX)
+}
+
+/// `path` with `suffix` appended to its file name.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(PARAMS_SUFFIX);
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -425,6 +428,18 @@ fn decode_entries(payload: &[u8]) -> Result<BTreeMap<String, Entry>, rtk_codec::
     }
 }
 
+/// Options for writing a file only its owner can read: mode `0600` from creation.
+fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
 fn open_private(path: &Path) -> Result<File, KeyStoreError> {
     let file = File::open(path)?;
     check_private(&file)?;
@@ -464,34 +479,37 @@ fn check_private(_file: &File) -> Result<(), KeyStoreError> {
     Ok(())
 }
 
-/// Replace `path` with `bytes`: temporary file (mode 0600), `fsync`, rename, `fsync` directory.
+/// Replace `path` with `bytes`: a fresh temporary file beside it (created exclusively, mode
+/// 0600, so an existing file or link at that name is never followed or reused), `fsync`,
+/// rename, `fsync` the directory. The temporary file is removed if the replacement fails.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let temporary = sibling(path, &format!(".{:016x}.tmp", OsRng.next_u64()));
+    let mut file = private_options().create_new(true).open(&temporary)?;
+    let replaced = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&temporary, path)
+        });
+    if let Err(error) = replaced {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
     }
-    let mut file = options.open(&temporary)?;
+    sync_parent(path)
+}
+
+/// `fsync` the directory holding `path`, so a creation or rename in it is durable.
+fn sync_parent(path: &Path) -> Result<(), KeyStoreError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)?;
-    #[cfg(unix)]
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
         File::open(parent)?.sync_all()?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
