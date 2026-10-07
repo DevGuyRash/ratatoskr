@@ -466,3 +466,17 @@ fn security_answers_have_normative_wording_and_distinct_verification() {
     );
     assert!(VerificationAnswer::Contradicted.automation_paused());
 }
+
+#[test]
+fn normative_catalogs_and_status_registries_are_complete() {
+    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 21);
+    assert_eq!(rtk_labels::catalog::TENSIONS.len(), 42);
+    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
+    assert_eq!(rtk_labels::evidence::all_statuses().count(), 8);
+    assert_eq!(rtk_labels::ux::QuestionId::all().len(), 18);
+    assert!(
+        rtk_labels::catalog::EXPOSURE_PATHS
+            .iter()
+            .all(|entry| !entry.default.is_empty())
+    );
+}
