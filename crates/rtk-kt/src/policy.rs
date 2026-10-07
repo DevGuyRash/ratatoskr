@@ -6,7 +6,6 @@ use crate::log::{CheckpointNote, LogHead};
 use crate::witness::{WitnessPolicy, WitnessRecord, validate_staleness_bound};
 use rtk_types::{DurationMs, EvidenceStatus, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 /// Evidence status for this Ratatoskr-designed construction.
 pub const KT_EVIDENCE_STATUS: EvidenceStatus = EvidenceStatus::Unreviewed;
@@ -72,47 +71,23 @@ pub fn evaluate_freshness(
     }
 }
 
-/// A threshold signature over a witness-list digest, using a release-signing public key.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DigestSignature {
-    /// Key name.
-    pub signer: String,
-    /// C2SP key ID (diagnostic and duplicate guard).
-    pub key_id: u32,
-    /// Ed25519 signature over the digest bytes.
-    #[serde(with = "serde_bytes")]
-    pub signature: Vec<u8>,
-}
+pub const WITNESS_LIST: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
+    "ratatoskr.kt.witness-list",
+    rtk_crypto::KeyClass::ReleaseSigner,
+);
 
-/// Sign a witness-list digest with one release signer or replacing witness.
-pub fn sign_digest(
-    signer: &crate::crypto::TransparencySigningKey,
-    digest: [u8; 32],
-) -> DigestSignature {
-    DigestSignature {
-        signer: signer.name().to_owned(),
-        key_id: signer.public_key().key_id(),
-        signature: signer.sign_message(&digest).to_vec(),
-    }
-}
-
-/// A signed witness-list chain node.
+/// A release-authenticated installer genesis, or a list sequenced under its predecessor's witnesses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitnessList {
-    /// Monotonically increasing list version.
     pub version: u64,
-    /// k-of-n threshold for this list.
     pub k: u8,
-    /// Pinned members.
     pub witnesses: Vec<WitnessRecord>,
-    /// Previous list digest, absent only for the installer genesis.
     pub previous_digest: Option<[u8; 32]>,
-    /// Signatures by release signers (genesis/installer) or the replaced list (rotation).
-    pub signatures: Vec<DigestSignature>,
+    /// Only installer-genesis authentication uses release signatures. Rotation uses the actual
+    /// old-list C2SP cosignatures on the checkpoint containing the next list.
+    pub signatures: Vec<crate::release::ReleaseSignature>,
 }
-
 impl WitnessList {
-    /// Build an unsigned list node. Callers add signatures after computing [`Self::digest`].
     pub fn new(
         version: u64,
         k: u8,
@@ -127,125 +102,94 @@ impl WitnessList {
             signatures: Vec::new(),
         }
     }
-}
-
-impl WitnessList {
-    /// Canonical digest excluding signatures.
     pub fn digest(&self) -> Result<[u8; 32], KtError> {
-        let unsigned = (
-            &self.version,
-            &self.k,
+        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+            self.version,
+            self.k,
             &self.witnesses,
-            &self.previous_digest,
-        );
-        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&unsigned)?))
+            self.previous_digest,
+        ))?))
     }
-
-    /// Validate the installer genesis list against a release threshold.
-    pub fn validate_genesis(
-        &self,
-        now: Timestamp,
-        release_keys: &[TransparencyPublicKey],
-        release_threshold: usize,
-    ) -> Result<(), KtError> {
-        if self.version != 0
-            || self.previous_digest.is_some()
-            || self.k < 2
-            || self.witnesses.len() < 3
-            || self
-                .witnesses
-                .iter()
-                .filter(|w| w.eligible_for_listing(now))
-                .count()
-                < 3
+    fn validate_members(&self, now: Timestamp, minimum: usize) -> Result<(), KtError> {
+        if self.k < 2 || self.witnesses.iter().any(|w| !w.eligible_for_listing(now)) {
+            return Err(KtError::WitnessListInvalid);
+        }
+        let statements = self
+            .witnesses
+            .iter()
+            .map(|w| w.independence.clone())
+            .collect::<Vec<_>>();
+        let distinct_keys = self
+            .witnesses
+            .iter()
+            .map(|w| w.public_key.to_bytes())
+            .collect::<std::collections::BTreeSet<_>>();
+        if crate::count_independent(&statements, &[]) < minimum.max(usize::from(self.k))
+            || distinct_keys.len() != self.witnesses.len()
         {
             return Err(KtError::WitnessListInvalid);
         }
-        verify_digest_threshold(
-            self.digest()?,
-            &self.signatures,
-            release_keys,
-            release_threshold,
-        )
+        Ok(())
+    }
+    pub fn validate_genesis(
+        &self,
+        now: Timestamp,
+        release_set: &crate::release::ReleaseSignerSet,
+    ) -> Result<(), KtError> {
+        if self.version != 0 || self.previous_digest.is_some() {
+            return Err(KtError::WitnessListInvalid);
+        }
+        self.validate_members(now, 3)?;
+        release_set.verify(WITNESS_LIST, &self.digest()?, &self.signatures)
+    }
+    /// Retaining a previous list permits verification of the heads it signed after removal.
+    pub fn verify_head(
+        &self,
+        note: &CheckpointNote,
+        log_key: &TransparencyPublicKey,
+        origin: &str,
+        now: Timestamp,
+        max_staleness: DurationMs,
+    ) -> Result<(), KtError> {
+        if note.head().origin != origin {
+            return Err(KtError::SignatureInvalid);
+        }
+        note.verify_log_signature(log_key)?;
+        let policy = WitnessPolicy::new(self.k, self.witnesses.clone())?;
+        policy.accepts(note, None, &[], now, max_staleness)
     }
 }
+pub fn sign_witness_list(
+    key: &rtk_crypto::SigningKey,
+    list: &WitnessList,
+) -> Result<crate::release::ReleaseSignature, KtError> {
+    Ok(crate::release::ReleaseSignature {
+        signer: key.verifying_key(),
+        signature: key.sign(WITNESS_LIST, &list.digest()?)?,
+    })
+}
 
-/// Check a later list against the one it replaces. If fewer than k old witnesses survive, only a
-/// re-pinned installer may call this with `re_pinned = true`.
+/// A new genesis requires a re-pinned installer. There is no rotation flag that bypasses trust.
+#[allow(clippy::too_many_arguments)]
 pub fn accept_witness_list_rotation(
     current: &WitnessList,
     next: &WitnessList,
+    note: &CheckpointNote,
+    log_index: u64,
+    inclusion_proof: &[u8],
+    log_key: &TransparencyPublicKey,
+    origin: &str,
     now: Timestamp,
-    re_pinned: bool,
+    max_staleness: DurationMs,
 ) -> Result<(), KtError> {
-    if next.version != current.version.saturating_add(1)
+    if current.version.checked_add(1) != Some(next.version)
         || next.previous_digest != Some(current.digest()?)
-        || next.k < 2
-        || next.witnesses.len() < usize::from(next.k)
-        || next
-            .witnesses
-            .iter()
-            .any(|witness| !witness.eligible_for_listing(now))
     {
         return Err(KtError::WitnessListInvalid);
     }
-    let mut survivors = Vec::new();
-    for old in &current.witnesses {
-        if next
-            .witnesses
-            .iter()
-            .any(|candidate| candidate.public_key == old.public_key)
-            && old.eligible_for_listing(now)
-        {
-            survivors.push(old.clone());
-        }
-    }
-    if survivors.len() < usize::from(current.k) && !re_pinned {
-        return Err(KtError::WitnessListInvalid);
-    }
-    let digest = next.digest()?;
-    let mut verified = BTreeSet::new();
-    for signature in &next.signatures {
-        let Some(witness) = survivors
-            .iter()
-            .find(|w| w.name == signature.signer && w.public_key.key_id() == signature.key_id)
-        else {
-            continue;
-        };
-        if witness
-            .public_key
-            .verify_message(&digest, &signature.signature)
-        {
-            verified.insert(signature.signer.clone());
-        }
-    }
-    if verified.len() < usize::from(current.k) && !re_pinned {
-        return Err(KtError::WitnessListInvalid);
-    }
-    Ok(())
-}
-
-fn verify_digest_threshold(
-    digest: [u8; 32],
-    signatures: &[DigestSignature],
-    keys: &[TransparencyPublicKey],
-    threshold: usize,
-) -> Result<(), KtError> {
-    let mut verified = BTreeSet::new();
-    for signature in signatures {
-        let Some(key) = keys
-            .iter()
-            .find(|key| key.name() == signature.signer && key.key_id() == signature.key_id)
-        else {
-            continue;
-        };
-        if key.verify_message(&digest, &signature.signature) {
-            verified.insert(signature.signer.clone());
-        }
-    }
-    if verified.len() >= threshold {
-        Ok(())
-    } else {
-        Err(KtError::ReleaseSignatureInvalid)
-    }
+    next.validate_members(now, usize::from(next.k))?;
+    // The cosigners belong to n, even if every operator migrates out of n+1.
+    current.verify_head(note, log_key, origin, now, max_staleness)?;
+    crate::verify_inclusion(note.head(), log_index, &next.digest()?, inclusion_proof)
+        .map_err(|_| KtError::WitnessListInvalid)
 }

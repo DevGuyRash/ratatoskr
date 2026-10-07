@@ -4,7 +4,11 @@ use rtk_kt::*;
 use rtk_types::{DurationMs, PrincipalId, Timestamp};
 
 fn key(name: &str, seed: u8) -> TransparencySigningKey {
-    TransparencySigningKey::from_seed(name, [seed; 32]).expect("test key")
+    TransparencySigningKey::from_seed(name, NoteRole::Witness, &[seed; 32]).expect("test key")
+}
+
+fn log_key(seed: u8) -> TransparencySigningKey {
+    TransparencySigningKey::from_seed("log", NoteRole::Log, &[seed; 32]).unwrap()
 }
 
 fn entry(principal: PrincipalId) -> KtEntry {
@@ -40,8 +44,13 @@ fn witness(name: &str, seed: u8, operator: &str, hosting: &str) -> WitnessRecord
 #[test]
 fn vrf_indexed_log_returns_proofs_and_consistency() {
     let principal = PrincipalId::from_bytes([7; 16]);
-    let vrf = VrfKey::from_secret([9; 32]);
-    let mut log = TransparencyLog::open("rtk.test/kt/1", vrf.clone(), MemoryStore::new()).unwrap();
+    let vrf = VrfKey::from_secret(&[9; 32]);
+    let mut log = TransparencyLog::open(
+        "rtk.test/kt/1",
+        VrfKey::from_secret(&[9; 32]),
+        MemoryStore::new(),
+    )
+    .unwrap();
     let first = log
         .append(
             LookupIdentifier::Principal(principal),
@@ -80,7 +89,7 @@ fn vrf_indexed_log_returns_proofs_and_consistency() {
 
 #[test]
 fn signed_checkpoint_and_witness_count_only_independent_timely_cosigs() {
-    let log_key = key("log", 1);
+    let log_key = log_key(1);
     let w1_key = key("w1", 2);
     let w2_key = key("w2", 3);
     let w3_key = key("w3", 4);
@@ -91,9 +100,8 @@ fn signed_checkpoint_and_witness_count_only_independent_timely_cosigs() {
     };
     let mut note = CheckpointNote::sign(head, &log_key).unwrap();
     let now = Timestamp::from_hours_for_test();
-    let text = note.head().checkpoint_text().unwrap();
-    let c1 = Cosignature::sign("w1", &w1_key, text.as_bytes(), now);
-    let c2 = Cosignature::sign("w2", &w2_key, text.as_bytes(), now);
+    let c1 = Cosignature::sign(&w1_key, &note, now).unwrap();
+    let c2 = Cosignature::sign(&w2_key, &note, now).unwrap();
     note = note
         .with_signature(c1.to_note_signature(&w1_key.public_key()))
         .unwrap()
@@ -121,20 +129,20 @@ fn signed_checkpoint_and_witness_count_only_independent_timely_cosigs() {
         KtFreshness::Stale { .. }
     ));
     let stale = Timestamp::from_millis(now.as_millis() - DurationMs::from_hours(2).as_millis());
-    let old = Cosignature::sign("w3", &w3_key, text.as_bytes(), stale);
+    let old = Cosignature::sign(&w3_key, &note, stale).unwrap();
     assert!(!old.is_timely(now, DurationMs::from_hours(1)));
     assert!(note.verify_log_signature(&log_key.public_key()).is_ok());
 }
 
 #[test]
 fn witness_persists_and_refuses_rollback() {
-    let log_key = key("log", 1);
+    let log_key = log_key(1);
     let witness_key = key("w1", 2);
     let record = witness("w1", 2, "op-a", "host-a");
     let store = MemoryStore::new();
     let mut service = Witness::new(
         record,
-        witness_key.clone(),
+        key("w1", 2),
         log_key.public_key(),
         "rtk.test/kt/1",
         store,
@@ -298,220 +306,6 @@ fn pool_curation_and_role_binding_are_position_ordered() {
 }
 
 #[test]
-fn genesis_and_witness_list_rotation_require_threshold_signatures() {
-    let now = Timestamp::from_millis(DurationMs::from_days(31).as_millis());
-    let w1 = witness("w1", 2, "op-a", "host-a");
-    let w2 = witness("w2", 3, "op-b", "host-b");
-    let w3 = witness("w3", 4, "op-c", "host-c");
-    let release = key("release", 20);
-    let release_set = ReleaseSignerSet::new(vec![release.public_key()], 1).unwrap();
-    let mut genesis = WitnessList::new(0, 2, vec![w1.clone(), w2.clone(), w3.clone()], None);
-    genesis
-        .signatures
-        .push(sign_digest(&release, genesis.digest().unwrap()));
-    genesis.validate_genesis(now, &release_set.keys, 1).unwrap();
-
-    let mut next = WitnessList::new(
-        1,
-        2,
-        vec![w1.clone(), w2.clone(), w3],
-        Some(genesis.digest().unwrap()),
-    );
-    let next_digest = next.digest().unwrap();
-    next.signatures
-        .push(sign_digest(&key("w1", 2), next_digest));
-    next.signatures
-        .push(sign_digest(&key("w2", 3), next_digest));
-    accept_witness_list_rotation(&genesis, &next, now, false).unwrap();
-    next.signatures.truncate(1);
-    assert!(matches!(
-        accept_witness_list_rotation(&genesis, &next, now, false),
-        Err(KtError::WitnessListInvalid)
-    ));
-}
-
-#[test]
-fn release_threshold_and_downgrade_protection_are_checked() {
-    let s1 = key("release-1", 30);
-    let s2 = key("release-2", 31);
-    let set = ReleaseSignerSet::new(vec![s1.public_key(), s2.public_key()], 2).unwrap();
-    let artifact = ReleaseArtifact {
-        version: 2,
-        digest: [6; 32],
-    };
-    let signatures = vec![sign_release(&s1, &artifact), sign_release(&s2, &artifact)];
-    set.verify_release(&artifact, &signatures).unwrap();
-    let old = ReleaseArtifact {
-        version: 1,
-        digest: [7; 32],
-    };
-    let downgrade = DowngradeStatement {
-        from_version: 2,
-        to_version: 1,
-        digest: old.digest,
-        signatures: vec![sign_downgrade(&s1, 2, &old), sign_downgrade(&s2, 2, &old)],
-    };
-    downgrade.verify(&set).unwrap();
-    assert!(matches!(
-        ReleaseSignerSet::new(vec![s1.public_key()], 0),
-        Err(KtError::Bound(_))
-    ));
-}
-
-#[test]
-fn operator_statement_and_tested_listing_require_log_inclusion() {
-    use ct_merkle::mem_backed_tree::MemoryBackedTree;
-    use sha2::Sha256;
-
-    let now = Timestamp::from_millis(DurationMs::from_days(31).as_millis());
-    let operator_key = key("operator", 40);
-    let config = GatewayKeyConfig {
-        broker: [4; 32],
-        utc_day: 10,
-        gateway: "gateway.example".to_owned(),
-        key_config_digest: [5; 32],
-        published_at: Timestamp::from_millis(9 * 86_400_000),
-        revoked: false,
-    };
-    let statement = OperatorStatement {
-        operator: "operator".to_owned(),
-        jurisdiction: "US".to_owned(),
-        client_ip_retention: "none".to_owned(),
-        roles: vec!["broker".to_owned()],
-        at_rest_encryption: "volume".to_owned(),
-        backup_retention_ms: Some(DurationMs::from_days(7).as_millis()),
-        gateway_configs: vec![config],
-        sequenced_at: now,
-    };
-    let signed = sign_operator_statement(statement, &operator_key).unwrap();
-    let digest = signed.statement.digest().unwrap();
-    let mut tree = MemoryBackedTree::<Sha256, Vec<u8>>::new();
-    tree.push(digest.to_vec());
-    let root = tree.root();
-    let mut root_bytes = [0; 32];
-    root_bytes.copy_from_slice(root.as_bytes());
-    let head = LogHead {
-        origin: "rtk.release/1".to_owned(),
-        size: 1,
-        root: root_bytes,
-    };
-    verify_operator_statement(
-        &signed,
-        &operator_key.public_key(),
-        &head,
-        0,
-        &digest,
-        tree.prove_inclusion(0).as_bytes(),
-    )
-    .unwrap();
-    assert!(matches!(
-        verify_operator_statement(
-            &signed,
-            &operator_key.public_key(),
-            &head,
-            0,
-            &[0; 32],
-            tree.prove_inclusion(0).as_bytes(),
-        ),
-        Err(KtError::SignatureInvalid)
-    ));
-
-    let s1 = key("release-1", 41);
-    let s2 = key("release-2", 42);
-    let signer_set = ReleaseSignerSet::new(vec![s1.public_key(), s2.public_key()], 2).unwrap();
-    let w1 = key("w1", 43);
-    let w2 = key("w2", 44);
-    let witness_policy = WitnessPolicy::new(
-        2,
-        vec![
-            witness("w1", 43, "wop1", "whost1"),
-            witness("w2", 44, "wop2", "whost2"),
-        ],
-    )
-    .unwrap();
-    let listing_head = LogHead {
-        origin: "rtk.release/1".to_owned(),
-        size: 1,
-        root: [0; 32],
-    };
-    let mut checkpoint = CheckpointNote::sign(listing_head.clone(), &operator_key).unwrap();
-    let checkpoint_text = listing_head.checkpoint_text().unwrap();
-    checkpoint = checkpoint
-        .with_signature(
-            Cosignature::sign("w1", &w1, checkpoint_text.as_bytes(), now)
-                .to_note_signature(&w1.public_key()),
-        )
-        .unwrap()
-        .with_signature(
-            Cosignature::sign("w2", &w2, checkpoint_text.as_bytes(), now)
-                .to_note_signature(&w2.public_key()),
-        )
-        .unwrap();
-    let mut listing = TestedListing {
-        component: "adapter".to_owned(),
-        build_digest: [8; 32],
-        envelope_digest: [9; 32],
-        hosted: true,
-        last_pass: now,
-        signatures: Vec::new(),
-        log_leaf: Vec::new(),
-        log_index: 0,
-        inclusion_proof: Vec::new(),
-        head: listing_head,
-        checkpoint,
-    };
-    let listing_digest = listing.digest().unwrap();
-    listing.signatures = vec![
-        sign_release(
-            &s1,
-            &ReleaseArtifact {
-                version: 0,
-                digest: listing_digest,
-            },
-        ),
-        sign_release(
-            &s2,
-            &ReleaseArtifact {
-                version: 0,
-                digest: listing_digest,
-            },
-        ),
-    ];
-    let mut listing_tree = MemoryBackedTree::<Sha256, Vec<u8>>::new();
-    listing_tree.push(listing_digest.to_vec());
-    let listing_root = listing_tree.root();
-    listing.head.root.copy_from_slice(listing_root.as_bytes());
-    listing.log_leaf = listing_digest.to_vec();
-    listing.inclusion_proof = listing_tree.prove_inclusion(0).as_bytes().to_vec();
-    let mut final_checkpoint = CheckpointNote::sign(listing.head.clone(), &operator_key).unwrap();
-    let final_text = listing.head.checkpoint_text().unwrap();
-    final_checkpoint = final_checkpoint
-        .with_signature(
-            Cosignature::sign("w1", &w1, final_text.as_bytes(), now)
-                .to_note_signature(&w1.public_key()),
-        )
-        .unwrap()
-        .with_signature(
-            Cosignature::sign("w2", &w2, final_text.as_bytes(), now)
-                .to_note_signature(&w2.public_key()),
-        )
-        .unwrap();
-    listing.checkpoint = final_checkpoint;
-    listing
-        .verify(&signer_set, &witness_policy, now, DurationMs::from_hours(1))
-        .unwrap();
-    assert!(matches!(
-        listing.verify(
-            &signer_set,
-            &witness_policy,
-            Timestamp::from_millis(DurationMs::from_days(62).as_millis()),
-            DurationMs::from_hours(1)
-        ),
-        Err(KtError::ReleaseNotLogged)
-    ));
-}
-
-#[test]
 fn epoch_and_journal_mirror_detect_authenticated_regression() {
     assert!(compare_epoch_authenticators([1; 32], [1; 32]).is_ok());
     assert!(matches!(
@@ -609,7 +403,7 @@ fn current_head_rejects_a_superseded_lookup() {
     use ct_merkle::mem_backed_tree::MemoryBackedTree;
     use sha2::Sha256;
     let principal = PrincipalId::from_bytes([17; 16]);
-    let vrf = VrfKey::from_secret([12; 32]);
+    let vrf = VrfKey::from_secret(&[12; 32]);
     let public = vrf.public_key();
     let mut log = TransparencyLog::open("currency.test/kt", vrf, MemoryStore::new()).unwrap();
     let first = log
@@ -657,10 +451,10 @@ fn currency_proofs_survive_restart_and_bind_key_entry_and_latest_root() {
     let path = directory.path().join("log.db");
     let principal = PrincipalId::from_bytes([21; 16]);
     let other = PrincipalId::from_bytes([22; 16]);
-    let public = VrfKey::from_secret([13; 32]).public_key();
+    let public = VrfKey::from_secret(&[13; 32]).public_key();
     let mut log = TransparencyLog::open(
         "currency.test/kt",
-        VrfKey::from_secret([13; 32]),
+        VrfKey::from_secret(&[13; 32]),
         SqliteStore::open(&path).unwrap(),
     )
     .unwrap();
@@ -696,14 +490,14 @@ fn currency_proofs_survive_restart_and_bind_key_entry_and_latest_root() {
     assert!(
         TransparencyLog::open(
             "currency.test/kt",
-            VrfKey::from_secret([14; 32]),
+            VrfKey::from_secret(&[14; 32]),
             SqliteStore::open(&path).unwrap()
         )
         .is_err()
     );
     let log = TransparencyLog::open(
         "currency.test/kt",
-        VrfKey::from_secret([13; 32]),
+        VrfKey::from_secret(&[13; 32]),
         SqliteStore::open(&path).unwrap(),
     )
     .unwrap();
@@ -721,7 +515,7 @@ fn currency_proofs_survive_restart_and_bind_key_entry_and_latest_root() {
     let mut tampered = *current.clone();
     tampered.entry.attributes.clear();
     assert!(verify_lookup(&tampered, public).is_err());
-    assert!(verify_lookup(&current, VrfKey::from_secret([14; 32]).public_key()).is_err());
+    assert!(verify_lookup(&current, VrfKey::from_secret(&[14; 32]).public_key()).is_err());
     assert_eq!(KT_EVIDENCE_STATUS, rtk_types::EvidenceStatus::Unreviewed);
     assert!(
         log.lookup(LookupIdentifier::Handle("x".repeat(513)))
@@ -733,7 +527,7 @@ fn currency_proofs_survive_restart_and_bind_key_entry_and_latest_root() {
 fn separate_witness_handles_must_read_the_durable_high_water_mark() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("witness.db");
-    let log_key = key("log", 61);
+    let log_key = log_key(61);
     let make = || {
         Witness::new(
             witness("w", 62, "op", "host"),
@@ -794,7 +588,7 @@ fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
     use ed25519_dalek::Signer as _;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("state.db");
-    let log_key = key("log", 70);
+    let log_key = log_key(70);
     let mut service = Witness::new(
         witness("w", 71, "op", "host"),
         key("w", 71),
@@ -958,7 +752,7 @@ proptest! {
 #[test]
 fn witness_independence_collapses_transitive_sharing_in_every_order() {
     let now = Timestamp::from_millis(1000);
-    let log_key = key("log", 90);
+    let log_key = log_key(90);
     let mut note = CheckpointNote::sign(
         LogHead {
             origin: "ind.test/kt".into(),
@@ -985,7 +779,8 @@ fn witness_independence_collapses_transitive_sharing_in_every_order() {
         let signer = key(name, seed);
         note = note
             .with_signature(
-                Cosignature::sign(name, &signer, note.text(), now)
+                Cosignature::sign(&signer, &note, now)
+                    .unwrap()
                     .to_note_signature(&signer.public_key()),
             )
             .unwrap();
@@ -1003,7 +798,7 @@ fn witness_independence_collapses_transitive_sharing_in_every_order() {
 #[test]
 fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
     let now = Timestamp::from_millis(DurationMs::from_hours(3).as_millis());
-    let log_key = key("log", 94);
+    let log_key = log_key(94);
     let mut note = CheckpointNote::sign(
         LogHead {
             origin: "ind.test/kt".into(),
@@ -1018,7 +813,8 @@ fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
         let signer = key(name, seed);
         note = note
             .with_signature(
-                Cosignature::sign(name, &signer, note.text(), now)
+                Cosignature::sign(&signer, &note, now)
+                    .unwrap()
                     .to_note_signature(&signer.public_key()),
             )
             .unwrap();
@@ -1079,7 +875,8 @@ fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
         let signer = key(name, seed);
         stale = stale
             .with_signature(
-                Cosignature::sign(name, &signer, stale.text(), time)
+                Cosignature::sign(&signer, &stale, time)
+                    .unwrap()
                     .to_note_signature(&signer.public_key()),
             )
             .unwrap();

@@ -42,6 +42,8 @@ pub enum KtError {
     /// A rollback lacks a signed downgrade statement.
     #[error("release-rollback-refused")]
     ReleaseRollbackRefused,
+    #[error("tested-listing-lapsed")]
+    ListingLapsed,
     /// A daily gateway configuration violates A4.
     #[error("gateway-key-config-invalid")]
     GatewayKeyConfigInvalid,
@@ -85,7 +87,7 @@ impl HasOutcome for KtError {
             }
             Self::ReleaseNotLogged | Self::WitnessListInvalid => Outcome::NotVisible,
             Self::PoolRegistrationDenied => Outcome::PolicyDenied,
-            Self::ReleaseRollbackRefused => Outcome::PolicyDenied,
+            Self::ReleaseRollbackRefused | Self::ListingLapsed => Outcome::PolicyDenied,
             Self::RelayNotAllowed | Self::ObliviousFetchSuspended => Outcome::PolicyDenied,
             Self::RoleBindingRevoked => Outcome::PolicyDenied,
             Self::Storage => Outcome::Unknown,
@@ -124,5 +126,11 @@ impl From<signed_note::NoteError> for KtError {
 impl From<vrf_rfc9381::error::VrfError> for KtError {
     fn from(_: vrf_rfc9381::error::VrfError) -> Self {
         Self::Malformed("VRF proof")
+    }
+}
+
+impl From<rtk_crypto::CryptoError> for KtError {
+    fn from(_: rtk_crypto::CryptoError) -> Self {
+        Self::SignatureInvalid
     }
 }

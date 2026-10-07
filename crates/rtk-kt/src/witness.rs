@@ -259,20 +259,23 @@ pub struct Cosignature {
 }
 
 impl Cosignature {
-    /// Sign a checkpoint body at `now`.
+    /// Sign only a parsed checkpoint with a dedicated C2SP witness key.
     pub fn sign(
-        witness_name: impl Into<String>,
         signer: &TransparencySigningKey,
-        checkpoint_text: &[u8],
+        checkpoint: &CheckpointNote,
         now: Timestamp,
-    ) -> Self {
-        let timestamp = now.as_millis() / 1_000;
-        let message = cosignature_message(timestamp, checkpoint_text);
-        Self {
-            witness_name: witness_name.into(),
+    ) -> Result<Self, KtError> {
+        let timestamp = now.as_millis() / 1000;
+        Ok(Self {
+            witness_name: signer.name().to_owned(),
             timestamp,
-            signature: signer.sign_message(&message).to_vec(),
-        }
+            signature: signer
+                .sign_c2sp(
+                    crate::crypto::NoteRole::Witness,
+                    &cosignature_message(timestamp, checkpoint.text()),
+                )?
+                .to_vec(),
+        })
     }
 
     /// Encode as a signed-note signature line payload.
@@ -575,7 +578,7 @@ impl<S: WitnessStore> Witness<S> {
                 WitnessHttpStatus::UnprocessableEntity,
             ));
         }
-        let signature = Cosignature::sign(self.record.name.clone(), &self.signer, note.text(), now)
+        let signature = Cosignature::sign(&self.signer, &note, now)?
             .to_note_signature(&self.signer.public_key());
         let cosigned = note.with_signature(signature.clone())?;
         let new = StoredHead {

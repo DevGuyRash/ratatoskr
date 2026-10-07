@@ -29,7 +29,9 @@ mod storage;
 mod verification;
 mod witness;
 
-pub use crypto::{TransparencyPublicKey, TransparencySigningKey, VrfKey, VrfProof, VrfPublicKey};
+pub use crypto::{
+    NoteRole, TransparencyPublicKey, TransparencySigningKey, VrfKey, VrfProof, VrfPublicKey,
+};
 pub use error::KtError;
 pub use handles::{
     ExternalKeyRoleBinding, HandleBinding, HandleStatus, RoleBindingState, classify_role_binding,
@@ -49,8 +51,8 @@ pub use operator::{
     sign_operator_statement, validate_gateway_configs, verify_operator_statement,
 };
 pub use policy::{
-    DigestSignature, KT_EVIDENCE_STATUS, KtFreshness, StaleReason, WitnessList,
-    accept_witness_list_rotation, evaluate_freshness, sign_digest,
+    KT_EVIDENCE_STATUS, KtFreshness, StaleReason, WitnessList, accept_witness_list_rotation,
+    evaluate_freshness, sign_witness_list,
 };
 pub use pool::{CuratedPoolMember, PoolRegistration, WitnessPool};
 pub use relay::{
@@ -58,7 +60,8 @@ pub use relay::{
 };
 pub use release::{
     DowngradeStatement, ReleaseArtifact, ReleaseLogLeaf, ReleaseSignature, ReleaseSignerSet,
-    ReleaseUpdate, TestedListing, sign_downgrade, sign_release, verify_release_update,
+    ReleaseUpdate, TestedListing, sign_downgrade, sign_release, sign_release_signer_rotation,
+    sign_tested_listing, verify_release_update,
 };
 pub use storage::{LogStore, MemoryStore, SqliteStore, StoredHead, WitnessStore};
 pub use verification::{

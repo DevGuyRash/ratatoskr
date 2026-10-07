@@ -1,7 +1,6 @@
-//! Key wrappers used by the adopted signed-note and RFC 9381 formats.
+//! C2SP-only keys and the RFC 9381 exact-match VRF. Ratatoskr statements use rtk-crypto keys.
 
 use crate::error::KtError;
-use ed25519_dalek::SignatureError;
 use ed25519_dalek::Signer as _;
 use rtk_crypto::Rng;
 use serde::{Deserialize, Serialize};
@@ -11,128 +10,108 @@ use vrf_rfc9381::ec::edwards25519::tai::{
 use vrf_rfc9381::{Proof as _, Prover as _, Verifier as _};
 use zeroize::Zeroizing;
 
-/// A named Ed25519 key used only for transparency notes, witness cosignatures, or release
-/// signatures. The private key is zeroized and deliberately has no formatting or serialization.
+/// C2SP uses adopted raw formats, so its keys are confined to exactly one purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteRole {
+    Log,
+    Witness,
+}
+
+/// A zeroizing, non-cloneable C2SP signing key. No public arbitrary-message signer is exposed.
 pub struct TransparencySigningKey {
     name: String,
     key: ed25519_dalek::SigningKey,
+    role: NoteRole,
 }
-
 impl TransparencySigningKey {
-    /// Generate a named key from injected randomness.
-    pub fn generate(name: impl Into<String>, rng: &mut dyn Rng) -> Result<Self, KtError> {
-        let mut rng = rng;
+    pub fn generate(
+        name: impl Into<String>,
+        role: NoteRole,
+        rng: &mut dyn Rng,
+    ) -> Result<Self, KtError> {
+        let mut seed = Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        Self::from_seed(name, role, &seed)
+    }
+    pub fn from_seed(
+        name: impl Into<String>,
+        role: NoteRole,
+        seed: &[u8; 32],
+    ) -> Result<Self, KtError> {
         let name = name.into();
         if !signed_note::is_key_name_valid(&name) {
             return Err(KtError::Malformed("signer name"));
         }
         Ok(Self {
             name,
-            key: ed25519_dalek::SigningKey::generate(&mut rng),
+            key: ed25519_dalek::SigningKey::from_bytes(seed),
+            role,
         })
     }
-
-    /// Rebuild a key from a seed held by a key store.
-    pub fn from_seed(name: impl Into<String>, seed: [u8; 32]) -> Result<Self, KtError> {
-        let name = name.into();
-        if !signed_note::is_key_name_valid(&name) {
-            return Err(KtError::Malformed("signer name"));
-        }
-        Ok(Self {
-            name,
-            key: ed25519_dalek::SigningKey::from_bytes(&seed),
-        })
-    }
-
-    /// The key name used in a signed-note signature line.
     pub fn name(&self) -> &str {
         &self.name
     }
-
-    /// The public key and C2SP key identifier.
     pub fn public_key(&self) -> TransparencyPublicKey {
-        TransparencyPublicKey::new(self.name.clone(), self.key.verifying_key().to_bytes())
-    }
-
-    /// Sign an arbitrary message for the caller's protocol domain. Callers must construct the
-    /// domain-separated message; this method is private to the protocol wrappers below.
-    pub(crate) fn sign_message(&self, message: &[u8]) -> [u8; 64] {
-        self.key.sign(message).to_bytes()
-    }
-}
-
-impl Clone for TransparencySigningKey {
-    fn clone(&self) -> Self {
-        Self {
+        TransparencyPublicKey {
             name: self.name.clone(),
-            key: self.key.clone(),
+            bytes: self.key.verifying_key().to_bytes(),
         }
     }
-}
-
-impl signed_note::Signer for TransparencySigningKey {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn key_id(&self) -> u32 {
-        self.public_key().key_id()
-    }
-
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignatureError> {
-        Ok(self.key.sign(message).to_bytes().to_vec())
+    pub(crate) fn sign_c2sp(&self, role: NoteRole, message: &[u8]) -> Result<[u8; 64], KtError> {
+        if self.role != role {
+            return Err(KtError::SignatureInvalid);
+        }
+        Ok(self.key.sign(message).to_bytes())
     }
 }
 
-/// A named Ed25519 public key used by the transparency and witness protocols.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "(String, [u8;32])", into = "(String, [u8;32])")]
 pub struct TransparencyPublicKey {
     name: String,
     bytes: [u8; 32],
 }
-
-impl TransparencyPublicKey {
-    /// Construct a key after validating the name and curve point.
-    pub fn new(name: impl Into<String>, bytes: [u8; 32]) -> Self {
-        Self {
-            name: name.into(),
-            bytes,
-        }
+impl TryFrom<(String, [u8; 32])> for TransparencyPublicKey {
+    type Error = KtError;
+    fn try_from((name, bytes): (String, [u8; 32])) -> Result<Self, Self::Error> {
+        Self::new(name, bytes)
     }
-
-    /// The C2SP key name.
+}
+impl From<TransparencyPublicKey> for (String, [u8; 32]) {
+    fn from(key: TransparencyPublicKey) -> Self {
+        (key.name, key.bytes)
+    }
+}
+impl TransparencyPublicKey {
+    pub fn new(name: impl Into<String>, bytes: [u8; 32]) -> Result<Self, KtError> {
+        let name = name.into();
+        if !signed_note::is_key_name_valid(&name) {
+            return Err(KtError::Malformed("signer name"));
+        }
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|_| KtError::Malformed("Ed25519 public key"))?;
+        if key.is_weak() {
+            return Err(KtError::Malformed("weak Ed25519 public key"));
+        }
+        Ok(Self { name, bytes })
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
-
-    /// Raw Ed25519 public-key bytes.
     pub fn to_bytes(&self) -> [u8; 32] {
         self.bytes
     }
-
-    /// The C2SP key ID, over `name || LF || type || public-key`.
     pub fn key_id(&self) -> u32 {
         self.key_id_with_type(1)
     }
-
-    /// The C2SP key ID for an explicit statement type (`0x01` log, `0x04` cosignature).
     pub fn key_id_with_type(&self, key_type: u8) -> u32 {
-        let mut encoded = vec![key_type];
-        encoded.extend_from_slice(&self.bytes);
-        signed_note::key_id(&self.name, &encoded)
+        signed_note::key_id(&self.name, &[&[key_type][..], &self.bytes].concat())
     }
-
-    /// A canonical C2SP verifier-key string.
     pub fn verifier_key(&self) -> Result<String, KtError> {
-        if !signed_note::is_key_name_valid(&self.name) {
-            return Err(KtError::Malformed("signer name"));
-        }
         let key = ed25519_dalek::VerifyingKey::from_bytes(&self.bytes)
             .map_err(|_| KtError::Malformed("Ed25519 public key"))?;
         Ok(signed_note::new_ed25519_verifier_key(&self.name, &key))
     }
-
-    /// Verify a raw Ed25519 message using strict verification.
     pub(crate) fn verify_message(&self, message: &[u8], signature: &[u8]) -> bool {
         let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&self.bytes) else {
             return false;
@@ -156,18 +135,18 @@ pub struct VrfKey {
 impl VrfKey {
     /// Generate an RFC 9381 Edwards25519-Tai key pair from injected randomness.
     pub fn generate(rng: &mut dyn Rng) -> Self {
-        let mut secret = [0u8; 32];
-        rng.fill_bytes(&mut secret);
-        Self::from_secret(secret)
+        let mut secret = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(secret.as_mut());
+        Self::from_secret(&secret)
     }
 
     /// Build a key pair from a seed. The public half is the Ed25519-compatible compressed base
     /// point for this seed, as required by RFC 9381's Edwards25519 suite.
-    pub fn from_secret(secret: [u8; 32]) -> Self {
-        let signing = ed25519_dalek::SigningKey::from_bytes(&secret);
+    pub fn from_secret(secret: &[u8; 32]) -> Self {
+        let signing = ed25519_dalek::SigningKey::from_bytes(secret);
         let public = VrfPublicKey(signing.verifying_key().to_bytes());
         Self {
-            secret: Zeroizing::new(secret),
+            secret: Zeroizing::new(*secret),
             public,
         }
     }
@@ -194,15 +173,6 @@ impl VrfKey {
             pi,
             output: output.to_vec(),
         })
-    }
-}
-
-impl Clone for VrfKey {
-    fn clone(&self) -> Self {
-        Self {
-            secret: Zeroizing::new(*self.secret),
-            public: self.public,
-        }
     }
 }
 

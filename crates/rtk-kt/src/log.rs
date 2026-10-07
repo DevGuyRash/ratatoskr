@@ -256,8 +256,14 @@ impl CheckpointNote {
     /// Construct and sign a note with the log's Ed25519 key.
     pub fn sign(head: LogHead, signer: &TransparencySigningKey) -> Result<Self, KtError> {
         let text = head.checkpoint_text()?;
-        let mut note = signed_note::Note::new(text.as_bytes(), &[])?;
-        note.add_sigs(&[signer])?;
+        let signature = signed_note::Signature::new(
+            signer.name().to_owned(),
+            signer.public_key().key_id(),
+            signer
+                .sign_c2sp(crate::crypto::NoteRole::Log, text.as_bytes())?
+                .to_vec(),
+        )?;
+        let note = signed_note::Note::new(text.as_bytes(), &[signature])?;
         Self::from_note(note.to_bytes())
     }
 

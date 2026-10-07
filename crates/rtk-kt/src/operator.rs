@@ -1,6 +1,9 @@
 //! Signed operator statements and A4's dated gateway-key configuration rule.
 
-use crate::crypto::{TransparencyPublicKey, TransparencySigningKey};
+use rtk_crypto::{KeyClass, SigningKey, StatementClass, VerifyingKey};
+use rtk_proto::{Signed, Statement};
+pub const OPERATOR_STATEMENT: StatementClass =
+    StatementClass::new("ratatoskr.kt.operator-statement", KeyClass::Broker);
 use crate::error::KtError;
 use crate::log::verify_inclusion;
 use crate::witness::validate_staleness_bound;
@@ -46,18 +49,12 @@ pub struct OperatorStatement {
     pub sequenced_at: Timestamp,
 }
 
-/// Signed, but not yet log-proven, operator statement.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedOperatorStatement {
-    /// Statement value.
-    pub statement: OperatorStatement,
-    /// Signer name.
-    pub signer: String,
-    /// Signer key ID.
-    pub key_id: u32,
-    /// Signature over the canonical statement digest.
-    #[serde(with = "serde_bytes")]
-    pub signature: Vec<u8>,
+/// Broker-signed operator statement; the release log authenticates its publication.
+pub type SignedOperatorStatement = Signed<OperatorStatement>;
+impl Statement for OperatorStatement {
+    fn statement_class(&self) -> StatementClass {
+        OPERATOR_STATEMENT
+    }
 }
 
 impl OperatorStatement {
@@ -67,28 +64,17 @@ impl OperatorStatement {
     }
 }
 
-/// Sign an operator statement with a dedicated operator/release key.
 pub fn sign_operator_statement(
     statement: OperatorStatement,
-    signer: &TransparencySigningKey,
+    signer: &SigningKey,
 ) -> Result<SignedOperatorStatement, KtError> {
-    let digest = statement.digest()?;
-    Ok(SignedOperatorStatement {
-        statement,
-        signer: signer.name().to_owned(),
-        key_id: signer.public_key().key_id(),
-        signature: signer.sign_message(&operator_message(&digest)).to_vec(),
-    })
-}
-
-fn operator_message(digest: &[u8; 32]) -> Vec<u8> {
-    [b"ratatoskr-operator-statement/v1\n".as_slice(), digest].concat()
+    Ok(Signed::sign(statement, signer)?)
 }
 
 /// Verify the operator signature and exact release-log inclusion leaf.
 pub fn verify_operator_statement(
     signed: &SignedOperatorStatement,
-    key: &TransparencyPublicKey,
+    key: &VerifyingKey,
     log_head: &crate::log::LogHead,
     log_index: u64,
     log_leaf: &[u8],
@@ -96,11 +82,8 @@ pub fn verify_operator_statement(
 ) -> Result<(), KtError> {
     validate_gateway_configs(&signed.statement.gateway_configs)?;
     let digest = signed.statement.digest()?;
-    if signed.signer != key.name()
-        || signed.key_id != key.key_id()
-        || !key.verify_message(&operator_message(&digest), &signed.signature)
-        || log_leaf != digest.as_slice()
-    {
+    signed.verify(key)?;
+    if log_leaf != digest.as_slice() {
         return Err(KtError::SignatureInvalid);
     }
     verify_inclusion(log_head, log_index, log_leaf, inclusion_proof)
