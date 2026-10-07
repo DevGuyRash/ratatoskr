@@ -77,6 +77,12 @@ impl OrgRoot {
         self.compromised_since
     }
 
+    /// Whether a record sequenced at `sequenced_at` falls in the signed suspect range.
+    pub fn statement_is_suspect(&self, sequenced_at: Timestamp) -> bool {
+        self.compromised_since
+            .is_some_and(|since| sequenced_at >= since)
+    }
+
     /// Re-pins a witnessed replacement root out of band.
     pub fn repin(&mut self, replacement: VerifyingKey) {
         self.key = replacement;

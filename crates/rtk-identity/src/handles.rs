@@ -14,7 +14,7 @@ use crate::error::IdentityError;
 use crate::org::OrgRoot;
 use crate::org::check_external_binding_lifetime;
 
-const IDENTITY_ATTESTATION: StatementClass = StatementClass::new(
+pub(crate) const IDENTITY_ATTESTATION: StatementClass = StatementClass::new(
     "ratatoskr.identity.identity-attestation",
     KeyClass::Controller,
 );
@@ -880,6 +880,9 @@ impl ExternalRoleBinding {
         if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
             return Err(IdentityError::PolicyInputStale);
         }
+        if self.status_high_water > now {
+            return Err(IdentityError::PolicyInputStale);
+        }
         let state = match crate::rotation::classify_statement(
             sequenced_at,
             self.expiry,
@@ -892,9 +895,7 @@ impl ExternalRoleBinding {
             crate::rotation::StatementStatus::Rejected => BindingState::Expired,
             crate::rotation::StatementStatus::Suspect => BindingState::Suspect,
             crate::rotation::StatementStatus::Valid
-                if sequenced_at < self.validity_start
-                    || now < self.validity_start
-                    || now >= self.expiry =>
+                if sequenced_at < self.validity_start || now < self.validity_start =>
             {
                 BindingState::Expired
             }

@@ -98,3 +98,34 @@ pub use rtk_proto::{
     JoinConsent, KeyMaterial, KeyPackageRef, PrincipalCredential, PrincipalKind, Signed,
     SignedControllerStatement,
 };
+
+#[cfg(test)]
+mod invariants {
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn identity_statement_tags_are_unique() {
+        let classes = [
+            crate::admission::ADMISSION_AUTHORIZATION,
+            crate::controller::IDENTITY_AUTHORITY_CONTROLLER_VETO,
+            crate::controller::DEVICE_CONTROLLER_VETO,
+            crate::controller::RECOVERY_CONTROLLER_VETO,
+            crate::core::DEVICE_SET_REMOVAL,
+            crate::core::DEVICE_SET_RECOVERY_REMOVAL,
+            crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            crate::enrollment::ENROLLMENT_PROOF,
+            crate::handles::IDENTITY_ATTESTATION,
+            crate::org::ORG_ROOT_ROTATION,
+            crate::org::ORG_ROOT_ROTATION_SIGNER,
+            crate::org::IDENTITY_AUTHORITY_KEY,
+            crate::org::ORG_ROOT_COMPROMISE,
+            crate::recovery::RECOVERY_VETO,
+            crate::rotation::DEVICE_KEY_ROTATION,
+        ];
+        let tags = classes
+            .into_iter()
+            .map(|class| class.tag())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(tags.len(), classes.len());
+    }
+}

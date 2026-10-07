@@ -360,7 +360,6 @@ impl DeviceSet {
         if certificate.principal != self.principal {
             return Err(IdentityError::NotAdmitted);
         }
-        self.validate_admitter(&certificate, signer, now)?;
         if let Some(device) = self.devices.get(&certificate.device) {
             let recorded = self.entries.iter().any(|entry| {
                 matches!(&entry.kind, DeviceSetEntryKind::Certificate(recorded) if recorded == signed)
@@ -368,7 +367,9 @@ impl DeviceSet {
             if !device.active || !recorded || device.certificate != certificate {
                 return Err(IdentityError::NotAdmitted);
             }
+            return Ok(certificate);
         }
+        self.validate_admitter(&certificate, signer, now)?;
         Ok(certificate)
     }
 

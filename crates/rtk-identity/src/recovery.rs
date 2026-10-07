@@ -81,11 +81,17 @@ impl RecoveryCode {
     pub fn sign<T: Statement>(&self, value: &T) -> Result<rtk_crypto::Signature, IdentityError> {
         use ed25519_dalek::Signer;
 
-        let seed = self.seed();
+        let mut seed = self.seed();
         let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
-        let message = rtk_crypto::signed_bytes(value.statement_class(), value)
-            .map_err(|_| IdentityError::Invalid("recovery statement encoding"))?;
+        let message = match rtk_crypto::signed_bytes(value.statement_class(), value) {
+            Ok(message) => message,
+            Err(_) => {
+                seed.zeroize();
+                return Err(IdentityError::Invalid("recovery statement encoding"));
+            }
+        };
         let signature = signing.sign(&message);
+        seed.zeroize();
         Ok(rtk_crypto::Signature::from_bytes(&signature.to_bytes()))
     }
 
