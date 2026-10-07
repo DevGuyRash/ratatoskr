@@ -9,6 +9,11 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

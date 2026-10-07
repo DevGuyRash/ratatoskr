@@ -2558,6 +2558,13 @@ version = "0.1.0"
 [[package]]
 name = "rtk-labels"
 version = "0.1.0"
+dependencies = [
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-proto",
+ "rtk-types",
+ "serde",
+]
 
 [[package]]
 name = "rtk-links"
