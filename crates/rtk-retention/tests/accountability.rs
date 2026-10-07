@@ -36,6 +36,7 @@ fn fifteen_receipts_are_issuer_labeled_and_never_imply_later_observations() {
                 issuer,
                 time(1),
                 key,
+                &f.devices,
             );
             // Independent expected role table from §9.2 (not may_issue's result).
             let allowed = match kind {
@@ -63,7 +64,7 @@ fn fifteen_receipts_are_issuer_labeled_and_never_imply_later_observations() {
             };
             if allowed {
                 let r = result.unwrap();
-                verify(&r, role, issuer, &key.verifying_key()).unwrap();
+                verify(&r, role, issuer, &key.verifying_key(), &f.devices).unwrap();
                 assert_eq!(r.statement.kind(), kind);
             } else {
                 assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
@@ -275,11 +276,11 @@ fn report_intent(
             path: DisclosurePath::Report,
             recipient_class: RecipientClass::NamedSink,
             host_operated: host,
-            actor: device(1),
+            actor: device(2),
             time: time(1),
             expiry: None,
         },
-        &f.sender,
+        &f.recipient,
     )
     .unwrap()
 }
@@ -287,7 +288,7 @@ fn report_intent(
 fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     let f = Fixture::new([rtk_types::BurnTrigger::AtTime { at: day(1) }]);
     let target = f.annotation.statement.message_ref();
-    let mut r = Reportability::new(target);
+    let mut r = Reportability::new(target, principal(2));
     let mut policy = report_policy();
     let mut log = AuditLog::new(Scope::Space(space()));
     let record = log
@@ -308,21 +309,22 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
             Err(Outcome::PolicyDenied),
             &policy,
             Some(&record),
-            &f.broker_public
+            &f.broker_public,
+            &f.devices
         )
         .unwrap_err()
         .outcome(),
         Outcome::PolicyDenied
     );
     assert_eq!(
-        r.preserve(Ok(()), &policy, None, &f.broker_public)
+        r.preserve(Ok(()), &policy, None, &f.broker_public, &f.devices)
             .unwrap_err()
             .outcome(),
         Outcome::JournalUnavailable
     );
     policy.enabled = false;
     assert!(matches!(
-        r.preserve(Ok(()), &policy, Some(&record), &f.broker_public),
+        r.preserve(Ok(()), &policy, Some(&record), &f.broker_public, &f.devices),
         Err(Error::ReportingDisabled)
     ));
     policy.enabled = true;
@@ -331,7 +333,7 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
             AuditEvent {
                 kind: AuditKind::Declassified,
                 subject: AuditSubject::Message(reference(99)),
-                actor: None,
+                actor: Some(device(2)),
                 at: time(0),
             },
             Generation(1),
@@ -339,13 +341,37 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
         )
         .unwrap();
     assert_eq!(
-        r.preserve(Ok(()), &policy, Some(&wrong), &f.broker_public)
+        r.preserve(Ok(()), &policy, Some(&wrong), &f.broker_public, &f.devices)
             .unwrap_err()
             .outcome(),
         Outcome::TargetMismatch
     );
+    let other_actor = log
+        .prepare(
+            AuditEvent {
+                kind: AuditKind::Declassified,
+                subject: AuditSubject::Message(target),
+                actor: Some(device(1)),
+                at: time(0),
+            },
+            Generation(1),
+            &f.broker,
+        )
+        .unwrap();
+    assert_eq!(
+        r.preserve(
+            Ok(()),
+            &policy,
+            Some(&other_actor),
+            &f.broker_public,
+            &f.devices
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
     assert!(
-        r.preserve(Ok(()), &policy, Some(&record), &f.broker_public)
+        r.preserve(Ok(()), &policy, Some(&record), &f.broker_public, &f.devices)
             .unwrap()
             .declassification
     );
@@ -360,7 +386,7 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
         &f.context(),
     )
     .unwrap();
-    r.burn(&t, principal(2)).unwrap();
+    r.burn(&t).unwrap();
     let r: Reportability = rtk_codec::from_slice(&rtk_codec::to_vec(&r).unwrap()).unwrap();
     let intent = report_intent(&f, target, false);
     r.authorize(&policy, Some(&intent), &f.devices).unwrap();
@@ -372,7 +398,7 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
         Outcome::TargetMismatch
     );
     let mut forged = intent.clone();
-    forged.statement.actor = device(2);
+    forged.statement.actor = device(1);
     assert_eq!(
         r.authorize(&policy, Some(&forged), &f.devices)
             .unwrap_err()
@@ -406,8 +432,8 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
             .unwrap()
             .host_exposure_mark
     );
-    let mut unpreserved = Reportability::new(target);
-    unpreserved.burn(&t, principal(2)).unwrap();
+    let mut unpreserved = Reportability::new(target, principal(2));
+    unpreserved.burn(&t).unwrap();
     assert_eq!(
         unpreserved
             .authorize(&policy, Some(&intent), &f.devices)
@@ -417,7 +443,7 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     );
     assert_eq!(
         unpreserved
-            .preserve(Ok(()), &policy, Some(&record), &f.broker_public)
+            .preserve(Ok(()), &policy, Some(&record), &f.broker_public, &f.devices)
             .unwrap_err()
             .outcome(),
         Outcome::TargetBurned
@@ -479,6 +505,24 @@ fn secret_report_contains_handle_policy_and_only_opaque_custodian_ciphertext() {
     a.franking_tag = record.tag;
     let report = FrankedReport::from_body(body, h, Signed::sign(a, &f.broker).unwrap()).unwrap();
     verify_report(&report, &f.devices, &f.broker_public, &key).unwrap();
+    let audit = AuditLog::new(Scope::Space(space()))
+        .prepare(
+            AuditEvent {
+                kind: AuditKind::Sent,
+                subject: AuditSubject::Message(report.annotation().statement.message_ref()),
+                actor: Some(device(1)),
+                at: time(0),
+            },
+            Generation(1),
+            &f.broker,
+        )
+        .unwrap();
+    assert!(
+        !rtk_codec::to_vec(&audit)
+            .unwrap()
+            .windows(canary.len())
+            .any(|b| b == canary)
+    );
     assert!(
         !report
             .plaintext()
@@ -585,4 +629,21 @@ fn retention_statement_tags_are_unique_including_all_core_classes() {
     ]) {
         assert!(tags.insert(class.tag()), "duplicate {}", class.tag());
     }
+}
+
+#[test]
+fn device_receipts_cannot_be_signed_as_another_device() {
+    let f = Fixture::new([]);
+    assert!(
+        issue(
+            IssuerRole::Endpoint,
+            ReceiptKind::Validated,
+            ReceiptSubject::Message(reference(1)),
+            Issuer::Device(device(2)),
+            time(0),
+            &f.sender,
+            &f.devices
+        )
+        .is_err()
+    );
 }

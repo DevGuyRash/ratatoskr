@@ -308,7 +308,13 @@ fn floor_and_secret_expiry_verified_with_sequencer_time() {
         fired_at: day(1),
     };
     assert_contradicted(verify_tombstone(&f.tombstone(auth.clone(), day(1)), &c));
-    verify_tombstone(&f.tombstone(auth, day(7)), &c).unwrap();
+    let tombstone = f.tombstone(auth, day(7));
+    verify_tombstone(&tombstone, &c).unwrap();
+    c.secret_body = None;
+    assert_eq!(
+        verify_tombstone(&tombstone, &c).unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
 }
 
 #[test]

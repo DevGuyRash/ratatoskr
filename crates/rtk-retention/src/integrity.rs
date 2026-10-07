@@ -244,7 +244,13 @@ fn verify_authorization(
                     due = Some(BurnCause::Trigger(*trigger));
                 }
             }
-            cause = due.ok_or(Error::Contradicted("time trigger not due"))?;
+            cause = due.ok_or(
+                if h.kind == rtk_types::Kind::Secret && c.secret_body.is_none() {
+                    Error::Unverifiable("secret expiry body unavailable")
+                } else {
+                    Error::Contradicted("time trigger not due")
+                },
+            )?;
         }
         BurnAuthorization::AcknowledgmentBased { acknowledgments } => {
             cause = BurnCause::Trigger(BurnTrigger::AfterAck);

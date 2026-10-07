@@ -103,7 +103,16 @@ pub struct RetentionDisclosure {
 }
 
 impl RetentionDisclosure {
-    pub fn validate_content_audit(&self) -> Result<(), Error> {
+    pub fn validate_content_audit(
+        &self,
+        members: &std::collections::BTreeSet<PrincipalId>,
+    ) -> Result<(), Error> {
+        if self
+            .auditor
+            .is_some_and(|auditor| !members.contains(&auditor))
+        {
+            return Err(Error::Invalid("auditor is not a space member"));
+        }
         if self.auditor.is_some() && self.envelope.retention.floor() == DurationMs::ZERO {
             return Err(Error::Invalid("content audit needs a retention floor"));
         }

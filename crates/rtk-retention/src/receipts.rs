@@ -43,8 +43,10 @@ pub fn issue(
     issuer: Issuer,
     now: Timestamp,
     key: &SigningKey,
+    devices: &crate::integrity::DeviceRoster,
 ) -> Result<Signed<Receipt>, Error> {
     check_role(role, kind, issuer)?;
+    check_device_key(issuer, &key.verifying_key(), devices)?;
     if let Issuer::Broker(id) = issuer
         && id != rtk_proto::BrokerId::from_key(&key.verifying_key())
     {
@@ -60,7 +62,9 @@ pub fn verify(
     role: IssuerRole,
     expected_issuer: Issuer,
     key: &VerifyingKey,
+    devices: &crate::integrity::DeviceRoster,
 ) -> Result<(), Error> {
+    check_device_key(expected_issuer, key, devices)?;
     let receipt = receipt.verify(key)?;
     if let Issuer::Broker(id) = expected_issuer
         && id != rtk_proto::BrokerId::from_key(key)
@@ -71,6 +75,21 @@ pub fn verify(
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
     check_role(role, receipt.kind(), receipt.issuer())
+}
+fn check_device_key(
+    issuer: Issuer,
+    key: &VerifyingKey,
+    devices: &crate::integrity::DeviceRoster,
+) -> Result<(), Error> {
+    if let Issuer::Device(device) = issuer {
+        let authority = devices
+            .get(&device)
+            .ok_or(Error::Unverifiable("receipt signer unavailable"))?;
+        if authority.key != *key {
+            return Err(Error::Refused(Outcome::SignatureInvalid));
+        }
+    }
+    Ok(())
 }
 fn check_role(role: IssuerRole, kind: ReceiptKind, issuer: Issuer) -> Result<(), Error> {
     if !role.may_issue(kind) || (role == IssuerRole::Broker) != matches!(issuer, Issuer::Broker(_))

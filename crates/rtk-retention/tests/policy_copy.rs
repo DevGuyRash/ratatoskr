@@ -187,8 +187,18 @@ fn floor_conflicts_hide_until_floor_legal_hold_and_content_audit() {
         force_mls_update_after_burn: true,
         reporting_enabled: true,
     };
-    disclosure.validate_content_audit().unwrap();
-    assert_eq!(disclosure.auditor, Some(principal(1)));
+    let members = std::collections::BTreeSet::from([principal(1)]);
+    disclosure.validate_content_audit(&members).unwrap();
+    assert!(
+        disclosure
+            .validate_content_audit(&Default::default())
+            .is_err()
+    );
+    let without_floor = RetentionDisclosure {
+        envelope: envelope(0, Some(90)),
+        ..disclosure
+    };
+    assert!(without_floor.validate_content_audit(&members).is_err());
 }
 
 #[test]

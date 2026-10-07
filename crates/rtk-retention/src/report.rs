@@ -205,6 +205,7 @@ pub fn verify_report(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reportability {
     target: MessageRef,
+    principal: rtk_types::PrincipalId,
     burned: bool,
     preserved: bool,
 }
@@ -227,23 +228,20 @@ pub struct ReportDisclosure {
     pub host_exposure_mark: bool,
 }
 impl Reportability {
-    pub fn new(target: MessageRef) -> Self {
+    pub fn new(target: MessageRef, principal: rtk_types::PrincipalId) -> Self {
         Self {
             target,
+            principal,
             burned: false,
             preserved: false,
         }
     }
-    pub fn burn(
-        &mut self,
-        tombstone: &crate::integrity::VerifiedTombstone,
-        local: rtk_types::PrincipalId,
-    ) -> Result<(), Error> {
+    pub fn burn(&mut self, tombstone: &crate::integrity::VerifiedTombstone) -> Result<(), Error> {
         if tombstone.target()? != self.target {
             return Err(Error::Refused(Outcome::TargetMismatch));
         }
         if tombstone.scope() == crate::policy::BurnScope::Global
-            || tombstone.principal() == Some(local)
+            || tombstone.principal() == Some(self.principal)
         {
             self.burned = true;
         }
@@ -255,6 +253,7 @@ impl Reportability {
         policy: &ReportPolicy,
         record: Option<&rtk_proto::Signed<crate::audit::AuditRecord>>,
         broker: &VerifyingKey,
+        devices: &DeviceRoster,
     ) -> Result<ReportDisclosure, Error> {
         if !policy.enabled {
             return Err(Error::ReportingDisabled);
@@ -273,6 +272,13 @@ impl Reportability {
         }
         let event: crate::audit::AuditEvent =
             rtk_codec::from_slice_with_limits(record.entry.body(), crate::DECODE_LIMITS)?;
+        if event
+            .actor
+            .and_then(|actor| devices.get(&actor))
+            .is_none_or(|actor| actor.principal != self.principal)
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
         if event.kind != crate::audit::AuditKind::Declassified
             || event.subject != crate::audit::AuditSubject::Message(self.target)
         {
@@ -312,6 +318,9 @@ impl Reportability {
             .get(&signed.statement.actor)
             .ok_or(Error::Unverifiable("disclosure actor missing"))?;
         let intent = signed.verify(&actor.key)?;
+        if actor.principal != self.principal {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
         let host = moderator == ModeratorOperator::Host;
         if intent.space != self.target.space
             || intent.object != rtk_proto::DisclosedObject::Message(self.target)
