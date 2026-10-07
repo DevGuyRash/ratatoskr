@@ -49,9 +49,8 @@ pub use operator::{
     sign_operator_statement, validate_gateway_configs, verify_operator_statement,
 };
 pub use policy::{
-    DigestSignature, IndependentParty, KT_EVIDENCE_STATUS, KtFreshness, PartyRole, StaleReason,
-    WitnessList, accept_witness_list_rotation, count_independent_parties, evaluate_freshness,
-    sign_digest,
+    DigestSignature, KT_EVIDENCE_STATUS, KtFreshness, StaleReason, WitnessList,
+    accept_witness_list_rotation, evaluate_freshness, sign_digest,
 };
 pub use pool::{CuratedPoolMember, PoolRegistration, WitnessPool};
 pub use relay::{
@@ -68,5 +67,5 @@ pub use verification::{
 };
 pub use witness::{
     AddCheckpointRequest, AddCheckpointResponse, Cosignature, IndependenceStatement, Witness,
-    WitnessHttpStatus, WitnessPolicy, WitnessRecord, validate_staleness_bound,
+    WitnessHttpStatus, WitnessPolicy, WitnessRecord, count_independent, validate_staleness_bound,
 };

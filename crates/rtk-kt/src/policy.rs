@@ -3,9 +3,7 @@
 use crate::crypto::TransparencyPublicKey;
 use crate::error::KtError;
 use crate::log::{CheckpointNote, LogHead};
-use crate::witness::{
-    IndependenceStatement, WitnessPolicy, WitnessRecord, validate_staleness_bound,
-};
+use crate::witness::{WitnessPolicy, WitnessRecord, validate_staleness_bound};
 use rtk_types::{DurationMs, EvidenceStatus, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -35,8 +33,6 @@ pub enum StaleReason {
     WitnessQuorum,
     /// All signatures were outside the configured freshness window.
     WitnessesTimely,
-    /// The caller could not reach the witness path.
-    Unreachable,
 }
 
 /// Evaluate consistency, actual signature count, and freshness without reading a clock.
@@ -73,86 +69,6 @@ pub fn evaluate_freshness(
     KtFreshness::Fresh {
         head: note.head.clone(),
         counted,
-    }
-}
-
-/// A party that can occupy either the V or witness role in A3.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndependentParty {
-    /// Stable role-local name.
-    pub name: String,
-    /// Declared operator.
-    pub operator: String,
-    /// Shared independence facts.
-    pub statement: IndependenceStatement,
-    /// V or witness role.
-    pub role: PartyRole,
-}
-
-/// The role used only for evidence and diagnostics; the independence algorithm is unified.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PartyRole {
-    /// Key-transparency witness.
-    Witness,
-    /// Independent verifier.
-    Verifier,
-}
-
-/// Count independent parties after removing anything operated by a blocked party. Parties sharing
-/// any A3 fact count once, regardless of whether one is a V and the other a witness.
-pub fn count_independent_parties(
-    parties: &[IndependentParty],
-    blocked_operators: &BTreeSet<String>,
-) -> usize {
-    let mut components: Vec<BTreeSet<String>> = Vec::new();
-    for party in parties {
-        if blocked_operators.contains(&party.operator) {
-            continue;
-        }
-        let facts = party.statement_facts();
-        if components
-            .iter()
-            .any(|component| !component.is_disjoint(&facts))
-        {
-            continue;
-        }
-        components.push(facts);
-    }
-    components.len()
-}
-
-impl IndependentParty {
-    fn statement_facts(&self) -> BTreeSet<String> {
-        let mut facts = self.statement.clone().facts_for_policy();
-        facts.insert(format!("operator:{}", self.operator));
-        facts
-    }
-}
-
-// Kept as a trait extension so the facts remain one implementation shared with witnesses.
-trait FactsForPolicy {
-    fn facts_for_policy(&self) -> BTreeSet<String>;
-}
-
-impl FactsForPolicy for IndependenceStatement {
-    fn facts_for_policy(&self) -> BTreeSet<String> {
-        let mut facts = BTreeSet::new();
-        if !self.controlling_entity.is_empty() {
-            facts.insert(format!("control:{}", self.controlling_entity));
-        }
-        if !self.hosting_account.is_empty() {
-            facts.insert(format!("hosting:{}", self.hosting_account));
-        }
-        if !self.state_backend.is_empty() {
-            facts.insert(format!("state:{}", self.state_backend));
-        }
-        for value in self.administrators.iter().chain(self.infrastructure.iter()) {
-            if !value.is_empty() {
-                facts.insert(value.clone());
-            }
-        }
-        facts
     }
 }
 

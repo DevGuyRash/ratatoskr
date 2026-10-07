@@ -28,28 +28,79 @@ pub struct IndependenceStatement {
 
 impl IndependenceStatement {
     fn facts(&self) -> BTreeSet<String> {
-        let mut facts = BTreeSet::new();
-        if !self.controlling_entity.is_empty() {
-            facts.insert(self.controlling_entity.clone());
+        if self.controlling_entity.trim().is_empty()
+            || self.hosting_account.trim().is_empty()
+            || self.state_backend.trim().is_empty()
+            || self.administrators.is_empty()
+            || self.infrastructure.is_empty()
+            || self
+                .administrators
+                .iter()
+                .chain(&self.infrastructure)
+                .any(|s| s.trim().is_empty())
+        {
+            return BTreeSet::new();
         }
-        if !self.hosting_account.is_empty() {
-            facts.insert(self.hosting_account.clone());
-        }
-        if !self.state_backend.is_empty() {
-            facts.insert(self.state_backend.clone());
-        }
-        for administrator in &self.administrators {
-            if !administrator.is_empty() {
-                facts.insert(administrator.clone());
-            }
-        }
-        for infrastructure in &self.infrastructure {
-            if !infrastructure.is_empty() {
-                facts.insert(infrastructure.clone());
-            }
-        }
+        let mut facts = BTreeSet::from([
+            format!("entity:{}", self.controlling_entity),
+            format!("hosting:{}", self.hosting_account),
+            format!("state:{}", self.state_backend),
+        ]);
+        facts.extend(self.administrators.iter().map(|s| format!("admin:{s}")));
+        facts.extend(
+            self.infrastructure
+                .iter()
+                .map(|s| format!("infrastructure:{s}")),
+        );
         facts
     }
+}
+
+/// A3's one independence test for V and witness declarations. A component connected to any
+/// excluded party contributes zero; other connected components contribute once, in any order.
+pub fn count_independent(
+    statements: &[IndependenceStatement],
+    excluded: &[IndependenceStatement],
+) -> usize {
+    count_components(
+        statements
+            .iter()
+            .map(IndependenceStatement::facts)
+            .collect(),
+        excluded,
+    )
+}
+
+fn count_components(parties: Vec<BTreeSet<String>>, excluded: &[IndependenceStatement]) -> usize {
+    if excluded
+        .iter()
+        .any(|statement| statement.facts().is_empty())
+    {
+        return 0;
+    }
+    let blocked: BTreeSet<String> = excluded
+        .iter()
+        .flat_map(IndependenceStatement::facts)
+        .collect();
+    let mut components = vec![(blocked, true)];
+    for facts in parties.into_iter().filter(|facts| !facts.is_empty()) {
+        let mut merged = (facts, false);
+        let mut index = 0;
+        while index < components.len() {
+            if !components[index].0.is_disjoint(&merged.0) {
+                let (facts, blocked) = components.swap_remove(index);
+                merged.0.extend(facts);
+                merged.1 |= blocked;
+            } else {
+                index += 1;
+            }
+        }
+        components.push(merged);
+    }
+    components
+        .into_iter()
+        .filter(|(_, blocked)| !blocked)
+        .count()
 }
 
 /// A pinned witness key and its signed independence declaration.
@@ -91,13 +142,13 @@ pub struct WitnessPolicy {
     /// Pinned witness records.
     pub witnesses: Vec<WitnessRecord>,
     /// Host operator is never an independent witness.
-    pub host_operator: Option<String>,
+    pub host_operator: Option<IndependenceStatement>,
     /// Identity-authority operator is never an independent witness.
-    pub identity_authority_operator: Option<String>,
+    pub identity_authority_operator: Option<IndependenceStatement>,
     /// A host-controlled release signer is never an independent witness.
-    pub host_release_signer: Option<String>,
+    pub host_release_signer: Option<IndependenceStatement>,
     /// Custodian operator is excluded by A3.
-    pub custodian_operator: Option<String>,
+    pub custodian_operator: Option<IndependenceStatement>,
 }
 
 impl WitnessPolicy {
@@ -125,10 +176,19 @@ impl WitnessPolicy {
         now: Timestamp,
         max_staleness: DurationMs,
     ) -> usize {
-        let mut counted_facts: Vec<BTreeSet<String>> = Vec::new();
-        let mut counted_names = BTreeSet::new();
+        let mut parties = Vec::new();
+        let mut counted_keys = BTreeSet::new();
         for record in &self.witnesses {
-            let Some(cosig) = note
+            let mut facts = record.independence.facts();
+            if facts.is_empty()
+                || record.declared_operator.trim().is_empty()
+                || record.declared_infrastructure.trim().is_empty()
+            {
+                continue;
+            }
+            facts.insert(format!("entity:{}", record.declared_operator));
+            facts.insert(format!("infrastructure:{}", record.declared_infrastructure));
+            let valid = note
                 .signatures
                 .iter()
                 .filter(|signature| {
@@ -136,45 +196,25 @@ impl WitnessPolicy {
                         && signature.key_id == record.public_key.key_id_with_type(4)
                 })
                 .filter_map(|signature| Cosignature::from_note_signature(signature).ok())
-                .find(|cosig| {
-                    cosig.verify(
-                        note.head
-                            .checkpoint_text()
-                            .ok()
-                            .as_deref()
-                            .unwrap_or_default()
-                            .as_bytes(),
-                        &record.public_key,
-                    ) && cosig.is_timely(now, max_staleness)
-                })
-            else {
-                continue;
-            };
-            if cosig.witness_name != record.name || !counted_names.insert(record.name.clone()) {
-                continue;
+                .any(|cosig| {
+                    cosig.verify(note.text(), &record.public_key)
+                        && cosig.is_timely(now, max_staleness)
+                });
+            if valid && counted_keys.insert(record.public_key.to_bytes()) {
+                parties.push(facts);
             }
-            let blocked = [
-                self.host_operator.as_deref(),
-                self.identity_authority_operator.as_deref(),
-                self.host_release_signer.as_deref(),
-                self.custodian_operator.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|operator| operator == record.declared_operator);
-            if blocked {
-                continue;
-            }
-            let mut facts = record.independence.facts();
-            if !record.declared_operator.is_empty() {
-                facts.insert(format!("operator:{}", record.declared_operator));
-            }
-            if counted_facts.iter().any(|other| !other.is_disjoint(&facts)) {
-                continue;
-            }
-            counted_facts.push(facts);
         }
-        counted_facts.len()
+        let excluded = [
+            self.host_operator.as_ref(),
+            self.identity_authority_operator.as_ref(),
+            self.host_release_signer.as_ref(),
+            self.custodian_operator.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+        count_components(parties, &excluded)
     }
 
     /// Whether a note is fresh and has the required independent signatures.

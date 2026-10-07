@@ -954,3 +954,149 @@ proptest! {
         let _ = verify_consistency(&old_head, &head, &proof);
     }
 }
+
+#[test]
+fn witness_independence_collapses_transitive_sharing_in_every_order() {
+    let now = Timestamp::from_millis(1000);
+    let log_key = key("log", 90);
+    let mut note = CheckpointNote::sign(
+        LogHead {
+            origin: "ind.test/kt".into(),
+            size: 1,
+            root: [1; 32],
+        },
+        &log_key,
+    )
+    .unwrap();
+    let mut records = vec![
+        witness("x", 91, "x", "a"),
+        witness("y", 92, "y", "a"),
+        witness("z", 93, "z", "c"),
+    ];
+    records[1]
+        .independence
+        .administrators
+        .push("shared-y-z".into());
+    records[2]
+        .independence
+        .administrators
+        .push("shared-y-z".into());
+    for (name, seed) in [("x", 91), ("y", 92), ("z", 93)] {
+        let signer = key(name, seed);
+        note = note
+            .with_signature(
+                Cosignature::sign(name, &signer, note.text(), now)
+                    .to_note_signature(&signer.public_key()),
+            )
+            .unwrap();
+    }
+    for order in [[0, 1, 2], [1, 0, 2], [2, 0, 1]] {
+        let policy =
+            WitnessPolicy::new(2, order.into_iter().map(|i| records[i].clone()).collect()).unwrap();
+        assert_eq!(
+            policy.count_independent(&note, now, DurationMs::from_hours(1)),
+            1
+        );
+    }
+}
+
+#[test]
+fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
+    let now = Timestamp::from_millis(DurationMs::from_hours(3).as_millis());
+    let log_key = key("log", 94);
+    let mut note = CheckpointNote::sign(
+        LogHead {
+            origin: "ind.test/kt".into(),
+            size: 1,
+            root: [1; 32],
+        },
+        &log_key,
+    )
+    .unwrap();
+    let records = vec![witness("a", 95, "a", "ah"), witness("b", 96, "b", "bh")];
+    for (name, seed) in [("a", 95), ("b", 96)] {
+        let signer = key(name, seed);
+        note = note
+            .with_signature(
+                Cosignature::sign(name, &signer, note.text(), now)
+                    .to_note_signature(&signer.public_key()),
+            )
+            .unwrap();
+    }
+    let original = WitnessPolicy::new(2, records.clone()).unwrap();
+    assert_eq!(
+        original.count_independent(&note, now, DurationMs::from_hours(1)),
+        2
+    );
+    for fact in 0..5 {
+        let mut host = witness("host", 97, "host", "hosth").independence;
+        let target = &records[0].independence;
+        match fact {
+            0 => host
+                .controlling_entity
+                .clone_from(&target.controlling_entity),
+            1 => host.administrators.clone_from(&target.administrators),
+            2 => host.hosting_account.clone_from(&target.hosting_account),
+            3 => host.state_backend.clone_from(&target.state_backend),
+            _ => host.infrastructure.clone_from(&target.infrastructure),
+        }
+        for role in 0..4 {
+            let mut policy = original.clone();
+            match role {
+                0 => policy.host_operator = Some(host.clone()),
+                1 => policy.identity_authority_operator = Some(host.clone()),
+                2 => policy.host_release_signer = Some(host.clone()),
+                _ => policy.custodian_operator = Some(host.clone()),
+            }
+            assert_eq!(
+                policy.count_independent(&note, now, DurationMs::from_hours(1)),
+                1
+            );
+        }
+    }
+    let mut empty = original.clone();
+    empty.witnesses[0].independence = IndependenceStatement::default();
+    assert_eq!(
+        empty.count_independent(&note, now, DurationMs::from_hours(1)),
+        1
+    );
+    assert_eq!(
+        count_independent(&[IndependenceStatement::default()], &[]),
+        0
+    );
+    assert_eq!(
+        count_independent(
+            &records
+                .iter()
+                .map(|w| w.independence.clone())
+                .collect::<Vec<_>>(),
+            &[]
+        ),
+        2
+    );
+    let mut stale = CheckpointNote::sign(note.head().clone(), &log_key).unwrap();
+    for (name, seed, time) in [("a", 95, now), ("b", 96, Timestamp::UNIX_EPOCH)] {
+        let signer = key(name, seed);
+        stale = stale
+            .with_signature(
+                Cosignature::sign(name, &signer, stale.text(), time)
+                    .to_note_signature(&signer.public_key()),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        original.count_independent(&stale, now, DurationMs::from_hours(1)),
+        1
+    );
+    let forged = note
+        .with_signature(NoteSignature {
+            name: "a".into(),
+            key_id: key("a", 95).public_key().key_id_with_type(4),
+            payload: vec![0; 72],
+        })
+        .unwrap();
+    assert_eq!(
+        original.count_independent(&forged, now, DurationMs::from_hours(1)),
+        2
+    );
+}
