@@ -665,3 +665,59 @@ async fn relay_registration_must_match_the_accepted_gateway_and_host_relays_need
         assert_eq!(error.kind, expected);
     }
 }
+
+#[tokio::test]
+async fn relay_http_failures_are_unavailable_and_invalid_content_is_malformed() {
+    let ca = Ca::new();
+    for (status, content_type, expected) in [
+        (429, "text/plain", "target-unavailable"),
+        (503, "text/plain", "target-unavailable"),
+        (200, "text/plain", "malformed"),
+    ] {
+        let listener = listener().await;
+        let url = destination(&listener, "https", "/ohttp");
+        let net = network(&ca, &[url.origin().clone()], FakeDns::loopback());
+        let acceptor = TlsAcceptor::from(ca.server());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            read_http(&mut stream).await;
+            write_http(&mut stream, status, &[("content-type", content_type)], b"").await;
+        });
+        let relay = RelayForwarder::new(net, url).unwrap();
+        let error = relay
+            .forward(b"opaque", Limits::default())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.outcome().to_string(), expected);
+        if status != 200 {
+            assert_eq!(error.response_status, Some(status));
+        }
+        joined(server).await;
+    }
+}
+
+#[test]
+fn oversized_ohttp_responses_name_the_response_bound() {
+    let gateway = gateway(1, NOW);
+    let config = configured(&gateway, NOW);
+    let target = Destination::parse("https://sink.test/kt").unwrap();
+    let request = EncapsulatedRequest::create(&config, &target, NOW).unwrap();
+    let (_, reply) = gateway.decapsulate(&request.body, NOW).unwrap();
+    let response = reply.encapsulate(http::StatusCode::OK, b"12345").unwrap();
+    let error = request
+        .decapsulate(
+            &response,
+            Limits {
+                response_bytes: 4,
+                ..Limits::default()
+            },
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.outcome().to_string(),
+        "bound-violated:response-body-read-max"
+    );
+}

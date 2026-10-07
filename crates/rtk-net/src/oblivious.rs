@@ -542,7 +542,7 @@ async fn post_ohttp(
     limits: Limits,
 ) -> Result<Zeroizing<Vec<u8>>> {
     if ciphertext.len() > MAX_ENCAPSULATED {
-        return Err(Error::new(ErrorKind::RequestTooLarge));
+        return Err(crate::transport::request_size_error(limits));
     }
     let mut request = HttpRequest::new(
         http::Method::POST,
@@ -570,11 +570,16 @@ async fn post_ohttp(
             SendProgress::default(),
         )
         .await?;
-    if response.status != http::StatusCode::OK
-        || response
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .is_none_or(|value| value != "message/ohttp-res")
+    if response.status != http::StatusCode::OK {
+        let mut error =
+            Error::new(ErrorKind::RelayUnavailable).with_progress(response.first_byte_written);
+        error.response_status = Some(response.status.as_u16());
+        return Err(error);
+    }
+    if response
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .is_none_or(|value| value != "message/ohttp-res")
     {
         return Err(Error::new(ErrorKind::InvalidOhttp));
     }

@@ -1,5 +1,5 @@
 use crate::{
-    Destination, Limits, Network, Origin, Protocol, SendProgress,
+    Connection, Destination, Limits, Network, Origin, Protocol, SendProgress,
     error::{Error, ErrorKind, Result},
     transport::request_size_error,
 };
@@ -43,7 +43,8 @@ impl HttpRequest {
             .map(|(k, v)| k.as_str().len() + v.len() + 4)
             .sum();
         if size > MAX_HEADER_BYTES {
-            return Err(Error::new(ErrorKind::RequestTooLarge));
+            // The fixed header safety cap is not a PRD body-size parameter.
+            return Err(Error::new(ErrorKind::InvalidRequest));
         }
         // Never permit authority overrides, framing ambiguity, proxies, upgrade, or
         // client-IP forwarding. Dedicated WS and OHTTP APIs construct their own headers.
@@ -90,20 +91,45 @@ impl Network {
         progress: SendProgress,
     ) -> Result<HttpResponse> {
         request.check(limits)?;
-        let (deadline, connect_deadline) = limits.deadlines()?;
-        let connection = self
-            .connect(
-                request.destination.clone(),
-                deadline,
-                connect_deadline,
-                progress.clone(),
-            )
-            .await?;
-        let exception = connection.internal_exception().cloned();
+        self.connect_https(request.destination.clone(), limits, progress)
+            .await?
+            .send_http(request, limits)
+            .await
+    }
+
+    /// Establish HTTPS before constructing a native channel-bound request (§4.9).
+    /// The caller can export keying material, then consume this same connection with
+    /// `Connection::send_http`. The original attempt deadline continues throughout.
+    pub async fn connect_https(
+        &self,
+        destination: Destination,
+        limits: Limits,
+        progress: SendProgress,
+    ) -> Result<Connection> {
+        if destination.protocol() != Protocol::Https {
+            return Err(Error::new(ErrorKind::InvalidDestination));
+        }
+        let (deadline, connect) = limits.deadlines()?;
+        self.connect(destination, deadline, connect, progress).await
+    }
+}
+
+impl Connection {
+    /// Send one request over this connection. Origin changes are refused before any
+    /// request bytes leave; dropping this future closes the connection.
+    pub async fn send_http(self, request: HttpRequest, limits: Limits) -> Result<HttpResponse> {
+        request.check(limits)?;
+        limits.deadlines()?;
+        if request.destination.origin() != &self.origin {
+            return Err(Error::new(ErrorKind::InvalidDestination));
+        }
+        let progress = self.progress();
+        let deadline = self.deadline.deadline();
+        let exception = self.internal_exception().cloned();
         let mut builder = hyper::client::conn::http1::Builder::new();
         builder.max_buf_size(MAX_HEADER_BYTES);
         let (mut sender, driver) = builder
-            .handshake::<_, Full<Bytes>>(TokioIo::new(connection))
+            .handshake::<_, Full<Bytes>>(TokioIo::new(self))
             .await
             .map_err(|_| Error::new(ErrorKind::Transport))?;
         let mut uri = request.destination.url.path().to_owned();

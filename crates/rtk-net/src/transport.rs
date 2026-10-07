@@ -59,6 +59,8 @@ pub struct Limits {
     pub absolute: DurationMs,
     pub connect_tls: DurationMs,
     pub request_bytes: usize,
+    /// Registry parameter for the request cap, independent of its configured value.
+    pub request_parameter: Param,
     pub response_bytes: usize,
 }
 impl Default for Limits {
@@ -67,6 +69,7 @@ impl Default for Limits {
             absolute: DurationMs::from_secs(10),
             connect_tls: DurationMs::from_secs(10),
             request_bytes: defaults::EGRESS_EVENT_MAX_SIZE as usize,
+            request_parameter: Param::EgressEventMaxSize,
             response_bytes: defaults::RESPONSE_BODY_READ_MAX as usize,
         }
     }
@@ -82,6 +85,7 @@ impl Limits {
     pub fn ping() -> Self {
         Self {
             request_bytes: defaults::PING_MAX_SIZE as usize,
+            request_parameter: Param::PingMaxSize,
             ..Self::webhook()
         }
     }
@@ -175,12 +179,14 @@ impl Network {
         .map_err(|_| Error::new(ErrorKind::Deadline))??;
         Ok(Connection {
             stream,
+            origin: validated.destination.origin().clone(),
             progress,
             deadline: Box::pin(tokio::time::sleep_until(deadline)),
             peer,
             internal_exception: validated.internal_exception,
             read_remaining: None,
             write_remaining: None,
+            request_parameter: Param::EgressEventMaxSize,
             failed: None,
         })
     }
@@ -225,6 +231,7 @@ impl Network {
             .await?;
         connection.read_remaining = Some(limits.response_bytes);
         connection.write_remaining = Some(limits.request_bytes);
+        connection.request_parameter = limits.request_parameter;
         Ok(connection)
     }
 }
@@ -234,11 +241,13 @@ impl Network {
 pub struct Connection {
     stream: TlsStream<TcpStream>,
     progress: SendProgress,
-    deadline: Pin<Box<Sleep>>,
+    pub(crate) deadline: Pin<Box<Sleep>>,
+    pub(crate) origin: Origin,
     peer: SocketAddr,
     internal_exception: Option<Origin>,
     read_remaining: Option<usize>,
     write_remaining: Option<usize>,
+    request_parameter: Param,
     failed: Option<ErrorKind>,
 }
 impl Connection {
@@ -269,8 +278,13 @@ impl Connection {
             .map_err(|_| Error::new(ErrorKind::Tls))
     }
     pub fn error(&self) -> Error {
-        Error::new(self.failed.unwrap_or(ErrorKind::Transport))
-            .with_progress(self.first_byte_written())
+        let kind = self.failed.unwrap_or(ErrorKind::Transport);
+        let error = if kind == ErrorKind::RequestTooLarge {
+            Error::bound(kind, self.request_parameter)
+        } else {
+            Error::new(kind)
+        };
+        error.with_progress(self.first_byte_written())
     }
     /// Starts another bounded protocol operation on a healthy mail/WS connection.
     /// It cannot resurrect a stream that timed out or failed mid-command.
@@ -282,6 +296,7 @@ impl Connection {
         self.deadline.as_mut().reset(absolute);
         self.read_remaining = Some(limits.response_bytes);
         self.write_remaining = Some(limits.request_bytes);
+        self.request_parameter = limits.request_parameter;
         self.progress = progress;
         Ok(())
     }
@@ -383,12 +398,5 @@ impl AsyncWrite for Connection {
 }
 
 pub(crate) fn request_size_error(limits: Limits) -> Error {
-    Error::bound(
-        ErrorKind::RequestTooLarge,
-        if limits.request_bytes == defaults::PING_MAX_SIZE as usize {
-            Param::PingMaxSize
-        } else {
-            Param::EgressEventMaxSize
-        },
-    )
+    Error::bound(ErrorKind::RequestTooLarge, limits.request_parameter)
 }

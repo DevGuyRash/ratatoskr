@@ -23,6 +23,7 @@ pub enum ErrorKind {
     CapabilityAbsent,
     InvalidOhttp,
     RelayNotAllowed,
+    RelayUnavailable,
     GatewayConfigStale,
     GatewaySuspended,
     DirectFetchDisclosureRequired,
@@ -50,7 +51,7 @@ impl Error {
             kind,
             first_byte_written: false,
             response_status: None,
-            bound: None,
+            bound: (kind == ErrorKind::ResponseTooLarge).then_some(Param::ResponseBodyReadMax),
         }
     }
 
@@ -75,6 +76,9 @@ impl Error {
 
 impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
+        if self.kind == ErrorKind::RelayUnavailable {
+            return Outcome::TargetUnavailable;
+        }
         if self.first_byte_written {
             return Outcome::OutcomeUnknown { reason: None };
         }

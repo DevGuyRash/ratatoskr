@@ -69,6 +69,17 @@ impl WebSocket {
     pub fn peer_addr(&self) -> std::net::SocketAddr {
         self.socket.get_ref().peer_addr()
     }
+    /// Native session proof-of-possession channel binding on the WSS connection.
+    pub fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<()> {
+        self.socket
+            .get_ref()
+            .export_keying_material(output, label, context)
+    }
     fn begin(&mut self, progress: SendProgress) -> Result<()> {
         // The separate frame parser enforces payload size. The stream also caps wire
         // overhead, so excessive fragmentation/control frames cannot evade the budget.

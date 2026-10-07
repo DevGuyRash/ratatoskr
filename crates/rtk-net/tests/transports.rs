@@ -697,3 +697,182 @@ async fn validated_address_fallback_happens_before_any_application_write() {
     assert_eq!(dns.calls.load(Ordering::SeqCst), 1);
     joined(server).await;
 }
+
+#[tokio::test]
+async fn custom_ping_caps_keep_their_parameter_and_oversize_headers_are_malformed() {
+    let ca = Ca::new();
+    let net = network(&ca, &[], FakeDns::loopback());
+    let target = Destination::parse("https://sink.test/").unwrap();
+    let request = HttpRequest::new(
+        http::Method::POST,
+        target.clone(),
+        Zeroizing::new(vec![0; 8193]),
+    );
+    let error = net
+        .send(
+            request,
+            Limits {
+                request_bytes: 8192,
+                ..Limits::ping()
+            },
+            SendProgress::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.outcome().to_string(), "bound-violated:ping-max-size");
+    let mut request = HttpRequest::new(http::Method::GET, target, Zeroizing::new(Vec::new()));
+    request.headers.insert(
+        "x-large",
+        http::HeaderValue::from_bytes(&vec![b'x'; 16385]).unwrap(),
+    );
+    let error = net
+        .send(request, Limits::default(), SendProgress::default())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.outcome().to_string(), "malformed");
+}
+
+#[tokio::test]
+async fn websocket_oversize_message_returns_the_response_bound() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "wss", "/");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let acceptor = TlsAcceptor::from(ca.server());
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+        ws.send(WebSocketMessage::Binary(vec![0; 5].into()))
+            .await
+            .unwrap();
+    });
+    let mut ws = net
+        .connect_websocket(
+            target,
+            Limits {
+                response_bytes: 4,
+                ..Limits::default()
+            },
+            SendProgress::default(),
+        )
+        .await
+        .unwrap();
+    let error = ws.receive().await.err().unwrap();
+    assert_eq!(
+        error.outcome().to_string(),
+        "bound-violated:response-body-read-max"
+    );
+    joined(server).await;
+}
+
+#[tokio::test]
+async fn native_https_and_websocket_requests_use_the_connections_tls_exporter() {
+    let ca = Ca::new();
+    for websocket in [false, true] {
+        let listener = listener().await;
+        let target = destination(
+            &listener,
+            if websocket { "wss" } else { "https" },
+            "/session",
+        );
+        let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+        let acceptor = TlsAcceptor::from(ca.server());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            let mut exporter = [0; 32];
+            stream
+                .get_ref()
+                .1
+                .export_keying_material(&mut exporter, b"EXPORTER-rtk-session", Some(b"challenge"))
+                .unwrap();
+            if websocket {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                assert_eq!(&ws.next().await.unwrap().unwrap().into_data()[..], exporter);
+                ws.send(WebSocketMessage::Binary(exporter.to_vec().into()))
+                    .await
+                    .unwrap();
+            } else {
+                let (_, body) = read_http(&mut stream).await;
+                assert_eq!(body, exporter);
+                write_http(&mut stream, 200, &[], &exporter).await;
+            }
+        });
+        let mut exporter = [0; 32];
+        if websocket {
+            let mut ws = net
+                .connect_websocket(target, Limits::default(), SendProgress::default())
+                .await
+                .unwrap();
+            ws.export_keying_material(&mut exporter, b"EXPORTER-rtk-session", Some(b"challenge"))
+                .unwrap();
+            ws.send(
+                WebSocketMessage::Binary(exporter.to_vec().into()),
+                SendProgress::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                &ws.receive().await.unwrap().unwrap().into_data()[..],
+                exporter
+            );
+        } else {
+            let stream = net
+                .connect_https(target.clone(), Limits::default(), SendProgress::default())
+                .await
+                .unwrap();
+            stream
+                .export_keying_material(&mut exporter, b"EXPORTER-rtk-session", Some(b"challenge"))
+                .unwrap();
+            let response = stream
+                .send_http(
+                    HttpRequest::new(
+                        http::Method::POST,
+                        target,
+                        Zeroizing::new(exporter.to_vec()),
+                    ),
+                    Limits::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(&*response.body, &exporter);
+        }
+        assert_ne!(exporter, [0; 32]);
+        joined(server).await;
+    }
+}
+
+#[tokio::test]
+async fn established_https_connection_refuses_a_different_origin() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let acceptor = TlsAcceptor::from(ca.server());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let _stream = acceptor.accept(tcp).await.unwrap();
+        stop_rx.await.unwrap();
+    });
+    let progress = SendProgress::default();
+    let stream = net
+        .connect_https(target, Limits::default(), progress.clone())
+        .await
+        .unwrap();
+    let error = stream
+        .send_http(
+            request(Destination::parse("https://other.test/").unwrap()),
+            Limits::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::InvalidDestination);
+    assert!(!progress.first_byte_written());
+    stop_tx.send(()).unwrap();
+    joined(server).await;
+}
