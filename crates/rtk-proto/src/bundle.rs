@@ -440,11 +440,13 @@ impl QrPart {
             max_size: MAX_QR_PART_LEN,
             ..Limits::DEFAULT
         };
-        Ok(rtk_codec::from_slice_with_limits(bytes, limits)?)
+        // Convert after decoding so a part count over the limit keeps its typed outcome.
+        let raw: RawQrPart = rtk_codec::from_slice_with_limits(bytes, limits)?;
+        raw.try_into()
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct RawQrPart {
     sequence: [u8; 16],
     index: u16,
