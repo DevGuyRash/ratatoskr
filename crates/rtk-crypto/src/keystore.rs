@@ -42,6 +42,10 @@ pub enum KeyStoreError {
     /// No machine identity is available on this platform.
     #[error("machine identity unavailable")]
     MachineIdUnavailable,
+    /// This platform has no construction for a key file only its owner can access (only Unix
+    /// has one in this build).
+    #[error("capability-absent: no private key-file construction on this platform")]
+    PlatformUnsupported,
     /// Another key store, in this process or another, holds the key file.
     #[error("key file is in use by another key store")]
     InUse,

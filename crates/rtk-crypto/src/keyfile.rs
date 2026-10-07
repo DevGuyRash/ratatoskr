@@ -20,6 +20,10 @@
 //! for its lifetime, so a second store for the same file, in this process or another, is
 //! refused and cannot write back a stale counter. Salts, nonces and the machine key come from
 //! the operating system's generator: this is an I/O adapter, not decision code.
+//!
+//! The `0600` construction exists on Unix only. Elsewhere every entry point reports
+//! [`KeyStoreError::PlatformUnsupported`] (`capability-absent`) rather than write or accept a
+//! key file whose access it cannot restrict or check.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -91,6 +95,7 @@ impl MachineKey {
     /// Load the machine key at `path`, creating it with fresh randomness if it does not exist.
     /// The file must hold exactly 32 bytes; they are read straight into zeroizing storage.
     pub fn load_or_create(path: &Path) -> Result<Self, KeyStoreError> {
+        private_files_supported()?;
         match open_private(path) {
             Ok(mut file) => {
                 let mut key = Zeroizing::new([0u8; 32]);
@@ -186,6 +191,7 @@ impl FileKeyStore {
         params: Argon2Params,
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
+        private_files_supported()?;
         params.check()?;
         let lock = lock_file(path)?;
         if path.exists() {
@@ -224,6 +230,7 @@ impl FileKeyStore {
         unlock: Unlock<'_>,
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
+        private_files_supported()?;
         let lock = lock_file(path)?;
         let params: ParamsFile = decode(&read_small(&params_path(path))?)?;
         params.argon2id.check()?;
@@ -453,6 +460,16 @@ fn decode_entries(payload: &[u8]) -> Result<BTreeMap<String, Entry>, rtk_codec::
     }
 }
 
+#[cfg(unix)]
+fn private_files_supported() -> Result<(), KeyStoreError> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private_files_supported() -> Result<(), KeyStoreError> {
+    Err(KeyStoreError::PlatformUnsupported)
+}
+
 /// Options for writing a file only its owner can read: mode `0600` from creation.
 fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
@@ -501,7 +518,7 @@ fn check_private(file: &File) -> Result<(), KeyStoreError> {
 
 #[cfg(not(unix))]
 fn check_private(_file: &File) -> Result<(), KeyStoreError> {
-    Ok(())
+    Err(KeyStoreError::PlatformUnsupported)
 }
 
 /// Replace `path` with `bytes`: a fresh temporary file beside it (created exclusively, mode
