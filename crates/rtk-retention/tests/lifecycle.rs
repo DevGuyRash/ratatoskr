@@ -228,9 +228,7 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     );
 
     let mut chain = SenderChain::new(space(), device(1));
-    chain
-        .append_tombstone(&global, &f.sender.verifying_key())
-        .unwrap();
+    chain.append_tombstone(&global, &f.devices).unwrap();
     let checkpoint = Checkpoint {
         space: space(),
         position: Seq(2),

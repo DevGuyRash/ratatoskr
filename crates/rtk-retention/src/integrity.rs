@@ -25,6 +25,16 @@ pub struct DeviceAuthority {
 }
 pub type DeviceRoster = BTreeMap<DeviceId, DeviceAuthority>;
 
+pub(crate) fn verify_sender<'a>(
+    header: &'a SignedHeader,
+    devices: &DeviceRoster,
+) -> Result<&'a rtk_proto::PublicHeader, Error> {
+    let device = devices
+        .get(&header.statement.sender_device)
+        .ok_or(Error::Unverifiable("sender device missing from roster"))?;
+    Ok(header.verify(&device.key)?)
+}
+
 /// Lifecycle decision supplied by the request driver, not deserializable client evidence.
 /// That driver owns acceptance/lapse, authorization, disputes and resolution. This verifier
 /// additionally checks every referenced signed header and its sequencer timestamp.
@@ -189,8 +199,7 @@ fn verify_tombstone_inner(
                 acknowledgments,
                 ReceiptKind::AcknowledgedByAgent,
                 target,
-                a.delivered_at,
-                t.time,
+                a.delivered_at..=t.time,
                 &receipt_index,
                 c,
             )?;
@@ -215,8 +224,7 @@ fn verify_tombstone_inner(
                 view_claims,
                 ReceiptKind::DispatchAttempted,
                 target,
-                a.delivered_at,
-                t.time,
+                a.delivered_at..=t.time,
                 &receipt_index,
                 c,
             )?;
@@ -362,8 +370,7 @@ fn resolve_receipts(
     refs: &[[u8; 32]],
     kind: ReceiptKind,
     target: MessageRef,
-    start: Timestamp,
-    end: Timestamp,
+    window: std::ops::RangeInclusive<Timestamp>,
     index: &BTreeMap<[u8; 32], &Signed<Receipt>>,
     c: &BurnVerification<'_>,
 ) -> Result<Vec<(DeviceId, PrincipalId)>, Error> {
@@ -392,8 +399,7 @@ fn resolve_receipts(
         require(
             r.kind() == kind
                 && r.subject() == &ReceiptSubject::Message(target)
-                && r.observed_at() >= start
-                && r.observed_at() <= end,
+                && window.contains(&r.observed_at()),
             "receipt binding",
         )?;
         result.push((device, authority.principal));
@@ -454,11 +460,9 @@ impl SenderChain {
         &mut self,
         seq: Seq,
         header: &SignedHeader,
-        key: &VerifyingKey,
+        devices: &DeviceRoster,
     ) -> Result<(), Error> {
-        header
-            .verify(key)
-            .map_err(|_| Error::Contradicted("sender signature"))?;
+        verify_sender(header, devices)?.validate()?;
         require(
             header.statement.space == self.space
                 && header.statement.sender_device == self.head.sender
@@ -483,12 +487,12 @@ impl SenderChain {
     pub fn append_tombstone(
         &mut self,
         t: &VerifiedTombstone,
-        key: &VerifyingKey,
+        devices: &DeviceRoster,
     ) -> Result<(), Error> {
         self.append(
             t.record().statement.seq,
             &t.record().statement.signed_header,
-            key,
+            devices,
         )
     }
     pub fn compare_checkpoint(

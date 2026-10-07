@@ -87,13 +87,7 @@ fn franked_report_disclosure_has_a_stable_bounded_encoding() {
         Signed::sign(a, &f.broker).unwrap(),
     )
     .unwrap();
-    verify_report(
-        &report,
-        &f.sender.verifying_key(),
-        &f.broker_public,
-        &broker_key,
-    )
-    .unwrap();
+    verify_report(&report, &f.devices, &f.broker_public, &broker_key).unwrap();
     let encoded = report.encode().unwrap();
     assert_eq!(encoded.as_slice(), include_bytes!("golden/report.rce"));
     assert_eq!(

@@ -159,7 +159,7 @@ fn report_fixture(f: &Fixture, text: &str, seed: u64, key: &BrokerFrankingKey) -
         &body.encode().unwrap(),
     );
     let h = Signed::sign(h, &f.sender).unwrap();
-    let record = frank_at_broker(&h, &f.sender.verifying_key(), 1, Seq(1), time(0), key).unwrap();
+    let record = frank_at_broker(&h, &f.devices, 1, Seq(1), time(0), key).unwrap();
     let mut a = annotation(&h, Seq(1), time(0), &f.broker).statement;
     a.franking_tag = record.tag;
     FrankedReport::from_body(&body, h, Signed::sign(a, &f.broker).unwrap()).unwrap()
@@ -176,14 +176,13 @@ fn reports_verify_opening_signature_tag_context_and_independent_adjacent_message
         same_content.header().statement.content_commitment
     );
     for adjacent in [&report, &same_content] {
-        let verified =
-            verify_report(adjacent, &f.sender.verifying_key(), &f.broker_public, &key).unwrap();
+        let verified = verify_report(adjacent, &f.devices, &f.broker_public, &key).unwrap();
         assert_eq!(verified.sender, device(1));
         assert_eq!(verified.evidence, EvidenceStatus::Unreviewed);
         let encoded = adjacent.encode().unwrap();
         let decoded = FrankedReport::decode(&encoded).unwrap();
         assert_eq!(decoded.encode().unwrap(), encoded);
-        verify_report(&decoded, &f.sender.verifying_key(), &f.broker_public, &key).unwrap();
+        verify_report(&decoded, &f.devices, &f.broker_public, &key).unwrap();
     }
     let forged = FrankedReport::from_parts(
         Zeroizing::new(b"different content".to_vec()),
@@ -193,7 +192,7 @@ fn reports_verify_opening_signature_tag_context_and_independent_adjacent_message
     )
     .unwrap();
     assert_eq!(
-        verify_report(&forged, &f.sender.verifying_key(), &f.broker_public, &key)
+        verify_report(&forged, &f.devices, &f.broker_public, &key)
             .unwrap_err()
             .outcome(),
         Outcome::SignatureInvalid
@@ -205,15 +204,7 @@ fn reports_verify_opening_signature_tag_context_and_independent_adjacent_message
         report.annotation().clone(),
     )
     .unwrap();
-    assert!(
-        verify_report(
-            &wrong_key,
-            &f.sender.verifying_key(),
-            &f.broker_public,
-            &key
-        )
-        .is_err()
-    );
+    assert!(verify_report(&wrong_key, &f.devices, &f.broker_public, &key).is_err());
     for field in 0..4 {
         let mut a = report.annotation().statement.clone();
         match field {
@@ -230,30 +221,16 @@ fn reports_verify_opening_signature_tag_context_and_independent_adjacent_message
         )
         .unwrap();
         assert_eq!(
-            verify_report(&altered, &f.sender.verifying_key(), &f.broker_public, &key)
+            verify_report(&altered, &f.devices, &f.broker_public, &key)
                 .unwrap_err()
                 .outcome(),
             Outcome::SignatureInvalid
         );
     }
-    assert!(
-        verify_report(
-            &report,
-            &f.recipient.verifying_key(),
-            &f.broker_public,
-            &key
-        )
-        .is_err()
-    );
-    assert!(
-        verify_report(
-            &report,
-            &f.sender.verifying_key(),
-            &f.sender.verifying_key(),
-            &key
-        )
-        .is_err()
-    );
+    let mut wrong_roster = f.devices.clone();
+    wrong_roster.get_mut(&device(1)).unwrap().key = f.recipient.verifying_key();
+    assert!(verify_report(&report, &wrong_roster, &f.broker_public, &key).is_err());
+    assert!(verify_report(&report, &f.devices, &f.sender.verifying_key(), &key).is_err());
     assert!(REPORTING_LABEL.contains("unreviewed"));
     assert!(REPORTING_LIMITS.contains("cannot reverse"));
 }
@@ -364,11 +341,11 @@ fn secret_report_contains_handle_policy_and_only_opaque_custodian_ciphertext() {
         &body.encode().unwrap(),
     );
     let h = Signed::sign(h, &f.sender).unwrap();
-    let record = frank_at_broker(&h, &f.sender.verifying_key(), 1, Seq(1), time(0), &key).unwrap();
+    let record = frank_at_broker(&h, &f.devices, 1, Seq(1), time(0), &key).unwrap();
     let mut a = annotation(&h, Seq(1), time(0), &f.broker).statement;
     a.franking_tag = record.tag;
     let report = FrankedReport::from_body(&body, h, Signed::sign(a, &f.broker).unwrap()).unwrap();
-    verify_report(&report, &f.sender.verifying_key(), &f.broker_public, &key).unwrap();
+    verify_report(&report, &f.devices, &f.broker_public, &key).unwrap();
     assert!(
         !report
             .plaintext()
@@ -380,5 +357,37 @@ fn secret_report_contains_handle_policy_and_only_opaque_custodian_ciphertext() {
             .plaintext()
             .windows(b"signed use policy".len())
             .any(|b| b == b"signed use policy")
+    );
+}
+
+#[test]
+fn report_and_chain_cannot_claim_another_devices_identity() {
+    let f = Fixture::new([]);
+    let key = BrokerFrankingKey::from_bytes([9; 32]);
+    let mut impersonated = header([]);
+    impersonated.sender_device = device(2);
+    let signed = Signed::sign(impersonated, &f.sender).unwrap();
+    assert_eq!(
+        frank_at_broker(&signed, &f.devices, 1, Seq(1), time(0), &key)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let mut chain = rtk_retention::integrity::SenderChain::new(space(), device(2));
+    assert_eq!(
+        chain
+            .append(Seq(1), &signed, &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    assert_eq!(chain.head().position, 0);
+    let mut missing = f.devices.clone();
+    missing.remove(&device(2));
+    assert_eq!(
+        frank_at_broker(&signed, &missing, 1, Seq(1), time(0), &key)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
     );
 }

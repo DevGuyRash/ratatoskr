@@ -1,6 +1,9 @@
 //! Franked reports: accountability, never prevention (§9.4). No reporting API holds an epoch
 //! secret or decrypts a secret envelope. Every adjacent report must verify independently.
-use crate::Error;
+use crate::{
+    Error,
+    integrity::{DeviceRoster, verify_sender},
+};
 use rtk_crypto::{
     BrokerFrankingKey, ContentCommitment, FrankingContext, FrankingKey, FrankingTag, VerifyingKey,
 };
@@ -27,13 +30,13 @@ pub struct FrankingRecord {
 
 pub fn frank_at_broker(
     header: &SignedHeader,
-    sender_key: &VerifyingKey,
+    devices: &DeviceRoster,
     epoch: u64,
     seq: Seq,
     now: Timestamp,
     key: &BrokerFrankingKey,
 ) -> Result<FrankingRecord, Error> {
-    header.verify(sender_key)?;
+    verify_sender(header, devices)?;
     if seq.0 == 0 {
         return Err(Error::Invalid("unsequenced franking record"));
     }
@@ -162,11 +165,11 @@ pub struct VerifiedReport {
 
 pub fn verify_report(
     report: &FrankedReport,
-    sender_key: &VerifyingKey,
+    devices: &DeviceRoster,
     broker_signing_key: &VerifyingKey,
     broker_franking_key: &BrokerFrankingKey,
 ) -> Result<VerifiedReport, Error> {
-    let h = report.header.verify(sender_key)?;
+    let h = verify_sender(&report.header, devices)?;
     let a = report.annotation.verify(broker_signing_key)?;
     // A reporter can mix unrelated valid records. This is a bad report, not authenticated
     // evidence of a space fork; it must never trigger the contradicted-space response.
