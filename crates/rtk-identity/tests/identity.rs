@@ -1,11 +1,15 @@
+use proptest::prelude::*;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_identity::*;
 use rtk_proto::{
-    Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
-    ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial, Proposal,
-    Signed, rendered_digest,
+    Admitter, BindingRole, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
+    ControllerSet, ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial,
+    Proposal, Signed, rendered_digest,
 };
-use rtk_types::{ClientClass, DurationMs, HasOutcome, KeyCustody, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{
+    ClientClass, DurationMs, HasOutcome, KeyCustody, PrincipalId, SecretHandleId, SpaceId,
+    Timestamp,
+};
 
 fn ids(seed: u8) -> (PrincipalId, rtk_types::DeviceId, SpaceId) {
     (
@@ -53,8 +57,12 @@ fn device_set_requires_an_enrolled_admitter_and_records_the_signer() {
         Admitter::Device(first_id),
     );
     let signed = Signed::sign(second, &first_key).unwrap();
-    set.admit_certificate(signed, &first_key.verifying_key())
-        .unwrap();
+    set.admit_certificate(
+        signed,
+        &first_key.verifying_key(),
+        Timestamp::from_millis(2),
+    )
+    .unwrap();
     assert_eq!(set.active_devices().count(), 2);
 
     let outsider = SigningKey::generate(&mut rng, KeyClass::Device);
@@ -62,7 +70,7 @@ fn device_set_requires_an_enrolled_admitter_and_records_the_signer() {
     let third = certificate(principal, third_id, &outsider, Admitter::Device(third_id));
     let signed = Signed::sign(third, &outsider).unwrap();
     assert!(
-        set.admit_certificate(signed, &outsider.verifying_key())
+        set.admit_certificate(signed, &outsider.verifying_key(), Timestamp::from_millis(2))
             .is_err()
     );
 
@@ -99,6 +107,14 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         Admitter::Device(first_id),
     );
     let signed_candidate = Signed::sign(candidate.clone(), &first_key).unwrap();
+    let mut authenticated_candidate_set = set.clone();
+    authenticated_candidate_set
+        .admit_certificate(
+            signed_candidate.clone(),
+            &first_key.verifying_key(),
+            Timestamp::from_millis(10),
+        )
+        .unwrap();
     let key_package_ref = KeyPackageRef([32; 32]);
     let inviter = PrincipalId::from_bytes([31; 16]);
     let consent = sign_join_consent(
@@ -135,7 +151,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let request = AdmissionRequest {
         certificate: signed_candidate,
         certificate_signer: first_key.verifying_key(),
-        device_set: set.clone(),
+        device_set: authenticated_candidate_set,
         kt: KtAdmissionEvidence {
             device: candidate_id,
             device_key: candidate_key.verifying_key(),
@@ -171,6 +187,14 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             check: AdmissionCheck::JoinConsent
         })
     ));
+    let mut future_head = request.clone();
+    future_head.kt.head_at = Timestamp::from_millis(12);
+    assert!(matches!(
+        validate_add_commit(&future_head, Timestamp::from_millis(11)),
+        Err(IdentityError::AdmissionRejected {
+            check: AdmissionCheck::KeyTransparency
+        })
+    ));
     let mut mismatched_kt = request;
     mismatched_kt.kt.device = first_id;
     assert!(matches!(
@@ -179,6 +203,119 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             check: AdmissionCheck::KeyTransparency
         })
     ));
+    let outsider_consent_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let forged_consent = sign_join_consent(
+        JoinConsent {
+            space,
+            key_package_ref,
+            inviter_principal: inviter,
+            expiry: Timestamp::from_millis(7_200_000),
+        },
+        &outsider_consent_key,
+    )
+    .unwrap();
+    assert!(
+        VerifiedJoinConsent::verify(
+            &forged_consent,
+            &candidate,
+            space,
+            key_package_ref,
+            inviter,
+            Timestamp::from_millis(10),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
+    let mut rng = SeededRng::from_u64(60);
+    let (principal, approving_device, _) = ids(210);
+    let approving_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let new_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device_set = DeviceSet::from_initial(
+        Signed::sign(
+            certificate(
+                principal,
+                approving_device,
+                &approving_key,
+                Admitter::Device(approving_device),
+            ),
+            &approving_key,
+        )
+        .unwrap(),
+        &approving_key.verifying_key(),
+        None,
+    )
+    .unwrap();
+    let new_device = rtk_types::DeviceId::from_bytes([213; 16]);
+    let proposal = Proposal {
+        id: rtk_types::ProposalId::from_bytes([214; 16]),
+        class: CeremonyClass::DeviceLinking,
+        principal,
+        decision: Vec::new(),
+        created_at: Timestamp::from_millis(1),
+        expiry: Timestamp::from_millis(1000),
+    };
+    let rendered = "Link new device";
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: CeremonyClass::DeviceLinking,
+            decision: CeremonyDecision::Confirm,
+            rendered: rendered_digest(&proposal, rendered).unwrap(),
+            channel: CeremonyChannel::SeparateDevice,
+            device: approving_device,
+            confirmed_at: Timestamp::from_millis(2),
+        },
+        &approving_key,
+    )
+    .unwrap();
+    let transcript = b"transcript".to_vec();
+    let mut sas_input = Vec::new();
+    sas_input.extend_from_slice(b"ratatoskr.device-link.sas\0");
+    sas_input.extend_from_slice(&approving_key.verifying_key().to_bytes());
+    sas_input.extend_from_slice(&new_key.verifying_key().to_bytes());
+    sas_input.extend_from_slice(&transcript);
+    let digest = rtk_crypto::sha256(&sas_input);
+    let sas = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let request = |presented_sas: String, approving_key: VerifyingKey| DeviceLinkRequest {
+        approving_device,
+        new_device,
+        approving_key,
+        new_key: new_key.verifying_key(),
+        transcript: transcript.clone(),
+        presented_sas,
+        proposal: proposal.clone(),
+        confirmation: confirmation.clone(),
+        rendered: rendered.to_owned(),
+    };
+    assert!(
+        validate_device_link(
+            &request(String::new(), approving_key.verifying_key()),
+            &device_set
+        )
+        .is_err()
+    );
+    assert!(
+        validate_device_link(
+            &request("00000000".into(), approving_key.verifying_key()),
+            &device_set
+        )
+        .is_err()
+    );
+    assert!(
+        validate_device_link(
+            &request(sas.clone(), approving_key.verifying_key()),
+            &device_set
+        )
+        .is_ok()
+    );
+    let outsider = SigningKey::generate(&mut rng, KeyClass::Device);
+    assert!(validate_device_link(&request(sas, outsider.verifying_key()), &device_set).is_err());
 }
 
 #[test]
@@ -194,6 +331,23 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
     )
     .unwrap();
     let principal = PrincipalId::from_bytes([50; 16]);
+    let device_id = rtk_types::DeviceId::from_bytes([51; 16]);
+    let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device_set = DeviceSet::from_initial(
+        Signed::sign(
+            certificate(
+                principal,
+                device_id,
+                &device_key,
+                Admitter::Device(device_id),
+            ),
+            &device_key,
+        )
+        .unwrap(),
+        &device_key.verifying_key(),
+        None,
+    )
+    .unwrap();
     let statement = SignedControllerStatement::sign_ed25519(
         ControllerStatement {
             principal,
@@ -223,11 +377,42 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         None,
         None,
         None,
+        &device_set,
         &[],
         &[],
+        Timestamp::from_millis(1),
+        DurationMs::from_hours(1),
     )
     .unwrap();
     assert!(matches!(pending, ControllerEvaluation::Pending(_)));
+    let stranger = SigningKey::generate(&mut rng, KeyClass::Device);
+    let stranger_veto = Signed::sign(
+        DeviceControllerVeto {
+            principal,
+            change: statement.digest().unwrap(),
+        },
+        &stranger,
+    )
+    .unwrap();
+    let still_pending = evaluate_controller_change(
+        &set,
+        &statement,
+        principal,
+        Timestamp::from_millis(2),
+        Timestamp::from_millis(1),
+        DurationMs::from_hours(72),
+        &[],
+        None,
+        Some(&stranger_veto),
+        None,
+        &device_set,
+        &[],
+        &[],
+        Timestamp::from_millis(1),
+        DurationMs::from_hours(1),
+    )
+    .unwrap();
+    assert!(matches!(still_pending, ControllerEvaluation::Pending(_)));
     let applied = evaluate_controller_change(
         &set,
         &statement,
@@ -239,8 +424,14 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         None,
         None,
         None,
+        &device_set,
+        &[match pending.clone() {
+            ControllerEvaluation::Pending(pending) => pending,
+            _ => unreachable!("the proposal is pending before its window"),
+        }],
         &[],
-        &[],
+        Timestamp::from_millis(1),
+        DurationMs::from_hours(1),
     )
     .unwrap();
     assert!(matches!(applied, ControllerEvaluation::Applied(_)));
@@ -264,6 +455,190 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
 }
 
 #[test]
+fn unsupported_external_controller_material_is_refused_until_its_verifier_exists() {
+    let mut rng = SeededRng::from_u64(56);
+    let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let set = ControllerSet::new(
+        1,
+        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let passkey = KeyMaterial::Passkey {
+        credential_id: vec![1; 16],
+        cose_key: vec![2; 32],
+    };
+    assert_eq!(
+        apply_controller_change(&set, &ControllerSetChange::AddKey(passkey), &[],).unwrap_err(),
+        IdentityError::PolicyDenied
+    );
+    let openpgp = KeyMaterial::OpenPgp {
+        fingerprint: vec![3; 20],
+        primary: vec![4; 20],
+    };
+    assert_eq!(
+        apply_controller_change(&set, &ControllerSetChange::AddKey(openpgp), &[],).unwrap_err(),
+        IdentityError::PolicyDenied
+    );
+}
+
+#[test]
+fn pending_controller_keys_cannot_sign_high_risk_statements() {
+    let mut rng = SeededRng::from_u64(58);
+    let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let principal = PrincipalId::from_bytes([173; 16]);
+    let set = ControllerSet::new(
+        1,
+        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let statement = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::Reveal {
+                secret: SecretHandleId::from_bytes([174; 16]),
+            },
+            signed_at: Timestamp::from_millis(1),
+        },
+        &[&controller],
+    )
+    .unwrap();
+    let pending = PendingChange {
+        principal,
+        digest: [175; 32],
+        base_version: 1,
+        proposed_at: Timestamp::from_millis(1),
+        window_ends: Timestamp::from_millis(1000),
+        signers: vec![
+            KeyMaterial::Ed25519(controller.verifying_key())
+                .id()
+                .unwrap(),
+        ],
+    };
+    assert_eq!(
+        evaluate_high_risk_statement(
+            &set,
+            &statement,
+            principal,
+            Timestamp::from_millis(2),
+            Timestamp::from_millis(2),
+            DurationMs::from_hours(72),
+            &[],
+            &[pending],
+            &[],
+            Timestamp::from_millis(2),
+            DurationMs::from_hours(1),
+        )
+        .unwrap_err(),
+        IdentityError::PolicyDenied
+    );
+}
+
+#[test]
+fn unsigned_competing_veto_cannot_create_deadlock() {
+    let mut rng = SeededRng::from_u64(59);
+    let c1 = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let c2 = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let replacement = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let principal = PrincipalId::from_bytes([180; 16]);
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(c1.verifying_key()),
+            KeyMaterial::Ed25519(c2.verifying_key()),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device_id = rtk_types::DeviceId::from_bytes([181; 16]);
+    let device_set = DeviceSet::from_initial(
+        Signed::sign(
+            certificate(
+                principal,
+                device_id,
+                &device_key,
+                Admitter::Device(device_id),
+            ),
+            &device_key,
+        )
+        .unwrap(),
+        &device_key.verifying_key(),
+        None,
+    )
+    .unwrap();
+    let statement = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                change: ControllerSetChange::ReplaceKey {
+                    old: KeyMaterial::Ed25519(c1.verifying_key()).id().unwrap(),
+                    new: KeyMaterial::Ed25519(replacement.verifying_key()),
+                },
+                proposed_at: Timestamp::from_millis(1),
+            },
+            signed_at: Timestamp::from_millis(1),
+        },
+        &[&c1],
+    )
+    .unwrap();
+    let current_digest = statement.digest().unwrap();
+    let other_digest = [182; 32];
+    let valid_veto = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::Veto {
+                change: current_digest,
+            },
+            signed_at: Timestamp::from_millis(2),
+        },
+        &[&c2],
+    )
+    .unwrap();
+    let unsigned_competing = SignedControllerStatement {
+        statement: ControllerStatement {
+            principal,
+            body: ControllerStatementBody::Veto {
+                change: other_digest,
+            },
+            signed_at: Timestamp::from_millis(2),
+        },
+        signatures: Vec::new(),
+    };
+    let result = evaluate_controller_change(
+        &set,
+        &statement,
+        principal,
+        Timestamp::from_millis(3),
+        Timestamp::from_millis(1),
+        DurationMs::from_hours(72),
+        &[valid_veto, unsigned_competing],
+        None,
+        None,
+        None,
+        &device_set,
+        &[PendingChange {
+            principal,
+            digest: other_digest,
+            base_version: 1,
+            proposed_at: Timestamp::from_millis(2),
+            window_ends: Timestamp::from_millis(1000),
+            signers: vec![KeyMaterial::Ed25519(c2.verifying_key()).id().unwrap()],
+        }],
+        &[],
+        Timestamp::from_millis(1),
+        DurationMs::from_hours(1),
+    )
+    .unwrap();
+    assert_eq!(result, ControllerEvaluation::Vetoed);
+}
+
+#[test]
 fn root_rotation_requires_pinned_authority_and_monotone_generation() {
     let mut rng = SeededRng::from_u64(4);
     let org = rtk_types::OrgId::from_bytes([70; 16]);
@@ -278,8 +653,14 @@ fn root_rotation_requires_pinned_authority_and_monotone_generation() {
         &root_key,
     )
     .unwrap();
-    root.pin_identity_authority(authority, Timestamp::from_millis(2))
+    root.pin_identity_authority(authority.clone(), Timestamp::from_millis(2))
         .unwrap();
+    assert_eq!(
+        authority
+            .verify(&root, Timestamp::from_millis(1000))
+            .unwrap_err(),
+        IdentityError::NotAdmitted
+    );
     let replacement = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
     let rotation = SignedOrgRootRotation::sign(
         org,
@@ -309,6 +690,60 @@ fn root_rotation_requires_pinned_authority_and_monotone_generation() {
     .unwrap();
     root.apply_compromise(&compromise).unwrap();
     assert!(root.is_compromised());
+    assert_eq!(root.compromised_since(), Some(Timestamp::from_millis(20)));
+}
+
+#[test]
+fn root_rotation_rejects_unpinned_and_below_threshold_signers() {
+    let mut rng = SeededRng::from_u64(57);
+    let org = rtk_types::OrgId::from_bytes([171; 16]);
+    let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let authority_key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let unpinned = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let mut root = OrgRoot::new(org, root_key.verifying_key());
+    root.pin_identity_authority(
+        IdentityAuthorityKeyCertificate::sign(
+            org,
+            authority_key.verifying_key(),
+            Timestamp::from_millis(1),
+            Timestamp::from_millis(1000),
+            &root_key,
+        )
+        .unwrap(),
+        Timestamp::from_millis(2),
+    )
+    .unwrap();
+    root.set_signer_threshold(2).unwrap();
+    let replacement = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let rotation = SignedOrgRootRotation::sign(
+        org,
+        &root_key,
+        replacement.verifying_key(),
+        &[&authority_key, &unpinned],
+        2,
+        1,
+        Timestamp::from_millis(10),
+    )
+    .unwrap();
+    assert!(
+        root.apply_rotation(&rotation, Timestamp::from_millis(11))
+            .is_err()
+    );
+    let wrong_root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let wrong_rotation = SignedOrgRootRotation::sign(
+        org,
+        &wrong_root,
+        replacement.verifying_key(),
+        &[&authority_key],
+        1,
+        1,
+        Timestamp::from_millis(10),
+    )
+    .unwrap();
+    assert!(
+        root.apply_rotation(&wrong_rotation, Timestamp::from_millis(11))
+            .is_err()
+    );
 }
 
 #[test]
@@ -345,8 +780,12 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
     )
     .unwrap();
     assert!(
-        set.admit_certificate(signed.clone(), &authority_key.verifying_key())
-            .is_err()
+        set.admit_certificate(
+            signed.clone(),
+            &authority_key.verifying_key(),
+            Timestamp::from_millis(2),
+        )
+        .is_err()
     );
     assert!(
         DeviceSet::from_initial_org(
@@ -358,6 +797,27 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
             None,
         )
         .is_err()
+    );
+    let credential = PrincipalCredential {
+        principal_id: principal,
+        kind: PrincipalKind::Human,
+        org,
+        handle: None,
+        controller_set: None,
+        issued_at: Timestamp::from_millis(1),
+        expiry: Timestamp::from_millis(1000),
+    };
+    let signed_credential = Signed::sign(credential, &authority_key).unwrap();
+    assert_eq!(
+        Principal::from_verified(
+            &signed_credential,
+            &authority,
+            &root,
+            Timestamp::from_millis(2),
+            set,
+        )
+        .unwrap_err(),
+        IdentityError::PolicyDenied
     );
 }
 
@@ -375,6 +835,59 @@ fn recovery_codes_are_enrolled_single_use_and_rotate() {
     assert!(store.consume(&code, &mut rng).is_err());
     let (next_signer, _next_next) = store.consume(&next, &mut rng).unwrap();
     assert_eq!(next_signer.generation, 2);
+}
+
+#[test]
+fn recovery_code_signs_admission_and_removal_statements() {
+    let mut rng = SeededRng::from_u64(55);
+    let (principal, first_device, _) = ids(200);
+    let first_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let recovery_code = RecoveryCode::generate(&mut rng);
+    let mut set = DeviceSet::from_initial(
+        Signed::sign(
+            certificate(
+                principal,
+                first_device,
+                &first_key,
+                Admitter::Device(first_device),
+            ),
+            &first_key,
+        )
+        .unwrap(),
+        &first_key.verifying_key(),
+        Some(recovery_code.verifying_key()),
+    )
+    .unwrap();
+    let recovered_device = rtk_types::DeviceId::from_bytes([202; 16]);
+    let recovered_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let recovered_certificate = certificate(
+        principal,
+        recovered_device,
+        &recovered_key,
+        Admitter::RecoverySigner(principal),
+    );
+    let recovered_signed = Signed {
+        signature: recovery_code.sign(&recovered_certificate).unwrap(),
+        statement: recovered_certificate,
+    };
+    set.admit_certificate(
+        recovered_signed,
+        &recovery_code.verifying_key(),
+        Timestamp::from_millis(10),
+    )
+    .unwrap();
+    let removal = DeviceSetRecoveryRemoval {
+        principal,
+        device: recovered_device,
+        removed_at: Timestamp::from_millis(11),
+    };
+    let signed_removal = Signed {
+        signature: recovery_code.sign(&removal).unwrap(),
+        statement: removal,
+    };
+    set.remove_by_recovery(signed_removal, &recovery_code.verifying_key())
+        .unwrap();
+    assert!(!set.device(recovered_device).unwrap().is_active());
 }
 
 #[test]
@@ -407,6 +920,20 @@ fn safe_rejoin_distinguishes_restored_from_broker_regression() {
         .unwrap(),
         SafeRejoinDecision::ReadmissionRequired
     );
+    assert_eq!(
+        safe_rejoin_decision(SafeRejoinInput {
+            local_generation: 10,
+            broker_generation: 5,
+            hardware_counter: None,
+            checkpoint_generation: Some(8),
+            local_epoch: 1,
+            broker_epoch: 9,
+            queued_handshakes: 0,
+            key_status: KeyAdmissionStatus::Active,
+        })
+        .unwrap(),
+        SafeRejoinDecision::Restored
+    );
 }
 
 #[test]
@@ -430,6 +957,33 @@ fn handles_are_bounded_org_pinned_and_never_reused() {
             .issue("alice@org.example", PrincipalId::from_bytes([41; 16]))
             .is_err()
     );
+    namespace.issue("bob@org.example", principal).unwrap();
+    namespace.reserve("reserved@org.example").unwrap();
+    assert_eq!(
+        namespace.resolve("reserved@org.example", Timestamp::from_millis(1)),
+        HandleResolution::NotFound
+    );
+    let renamed = namespace
+        .rename(
+            "bob@org.example",
+            "bob2@org.example",
+            principal,
+            RenameInitiator::PrincipalController,
+        )
+        .unwrap();
+    assert_eq!(renamed.principal, principal);
+    namespace
+        .publish_forward(
+            "bob@org.example",
+            principal,
+            Timestamp::from_millis(1),
+            DurationMs::from_days(1),
+        )
+        .unwrap();
+    assert!(matches!(
+        namespace.resolve("bob@org.example", Timestamp::from_millis(2)),
+        HandleResolution::Retired { forward: Some(_) }
+    ));
 }
 
 #[test]
@@ -457,6 +1011,43 @@ fn workspace_resolution_is_pure_and_role_matrix_refuses_wrong_roles() {
         secret_handles: Vec::new(),
     };
     assert!(identity.load([1; 32], 5).unwrap().restored);
+}
+
+#[test]
+fn default_org_controller_set_rejects_duplicate_and_wrong_cc1_slot() {
+    let mut rng = SeededRng::from_u64(61);
+    let keys = [
+        ControllerKeyInfo {
+            key: KeyMaterial::Ed25519(
+                SigningKey::generate(&mut rng, KeyClass::Controller).verifying_key(),
+            ),
+            separation: rtk_types::ControllerSeparation::Cc2,
+            on_agent_host: false,
+        },
+        ControllerKeyInfo {
+            key: KeyMaterial::Ed25519(
+                SigningKey::generate(&mut rng, KeyClass::Controller).verifying_key(),
+            ),
+            separation: rtk_types::ControllerSeparation::Cc2,
+            on_agent_host: false,
+        },
+        ControllerKeyInfo {
+            key: KeyMaterial::Ed25519(
+                SigningKey::generate(&mut rng, KeyClass::Controller).verifying_key(),
+            ),
+            separation: rtk_types::ControllerSeparation::Cc2,
+            on_agent_host: false,
+        },
+    ];
+    assert_eq!(
+        default_org_managed_set(keys.clone()).unwrap_err(),
+        IdentityError::SeparationRequired
+    );
+    let duplicate = [keys[0].clone(), keys[0].clone(), keys[2].clone()];
+    assert_eq!(
+        default_org_managed_set(duplicate).unwrap_err(),
+        IdentityError::DeviceSetConflict
+    );
 }
 
 #[test]
@@ -492,6 +1083,41 @@ fn ticket_pop_is_verified_and_single_use() {
             .redeem(&token, &proof, Timestamp::from_millis(102))
             .is_err()
     );
+    let (mut expired_ticket, expired_token) = EnrollmentTicket::issue_default(
+        TicketIssuer::Principal(principal),
+        rtk_types::OrgId::from_bytes([92; 16]),
+        Some(principal),
+        EnrollmentMode::AgentTicket,
+        Timestamp::from_millis(100),
+        &mut rng,
+    )
+    .unwrap();
+    let expired_proof =
+        EnrollmentProof::sign(&expired_ticket, &expired_token, device, &device_key).unwrap();
+    assert!(matches!(
+        expired_ticket.redeem(
+            &expired_token,
+            &expired_proof,
+            Timestamp::from_millis(100 + 24 * 3_600_000),
+        ),
+        Err(IdentityError::TicketNotUsable)
+    ));
+    let (mut bad_ticket, bad_token) = EnrollmentTicket::issue_default(
+        TicketIssuer::Principal(principal),
+        rtk_types::OrgId::from_bytes([93; 16]),
+        Some(principal),
+        EnrollmentMode::AgentTicket,
+        Timestamp::from_millis(100),
+        &mut rng,
+    )
+    .unwrap();
+    let mut bad_proof =
+        EnrollmentProof::sign(&bad_ticket, &bad_token, device, &device_key).unwrap();
+    bad_proof.signature = Signature::from_bytes(&[0; 64]);
+    assert!(matches!(
+        bad_ticket.redeem(&bad_token, &bad_proof, Timestamp::from_millis(101)),
+        Err(IdentityError::SignatureInvalid)
+    ));
 }
 
 #[test]
@@ -532,6 +1158,16 @@ fn recovery_veto_is_signed_and_expires_with_the_window() {
     let mut rng = SeededRng::from_u64(9);
     let (principal, device, _) = ids(110);
     let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device_set = DeviceSet::from_initial(
+        Signed::sign(
+            certificate(principal, device, &device_key, Admitter::Device(device)),
+            &device_key,
+        )
+        .unwrap(),
+        &device_key.verifying_key(),
+        None,
+    )
+    .unwrap();
     let event = recovery_event(
         principal,
         RecoveryEventKind::RecoveredWithRecoveryKey,
@@ -554,7 +1190,8 @@ fn recovery_veto_is_signed_and_expires_with_the_window() {
         evaluate_recovery(
             event.clone(),
             Timestamp::from_millis(101),
-            Some((&veto, &device_key.verifying_key()))
+            Some(&veto),
+            &device_set,
         )
         .unwrap(),
         RecoveryDecision::Vetoed
@@ -563,7 +1200,8 @@ fn recovery_veto_is_signed_and_expires_with_the_window() {
         evaluate_recovery(
             event,
             Timestamp::from_millis(100 + 24 * 3_600_000 + 1),
-            Some((&veto, &device_key.verifying_key()))
+            Some(&veto),
+            &device_set,
         ),
         Ok(RecoveryDecision::Applied(_))
     ));
@@ -586,9 +1224,18 @@ fn revocation_effects_follow_the_canonical_target_scope() {
     assert!(!effects.end_sessions && !effects.remove_from_spaces && !effects.revoke_custodian);
     let uncommitted = RevocationRecord {
         journal_position: None,
-        ..external
+        ..external.clone()
     };
     assert!(revocation_effects(&uncommitted).is_err());
+    let principal_record = RevocationRecord {
+        target: RevocationTarget::Principal(principal),
+        ..external
+    };
+    assert!(
+        revocation_effects(&principal_record)
+            .unwrap()
+            .revoke_custodian
+    );
 }
 
 #[test]
@@ -608,16 +1255,39 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         None,
     )
     .unwrap();
-    attestation
-        .verify_ed25519(&controller.verifying_key(), &external.verifying_key())
-        .unwrap();
+    let controller_set = ControllerSet::new(
+        1,
+        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: Timestamp::from_millis(1),
+                expiry: Timestamp::from_millis(1000),
+                status_sources: Vec::new(),
+            }),
+            signed_at: Timestamp::from_millis(1),
+        },
+        &[&controller],
+    )
+    .unwrap();
     let mut binding = ExternalRoleBinding::new_verified_ed25519(
         principal,
         BindingRole::Controller,
         attestation,
-        &controller.verifying_key(),
+        &controller_set,
+        &authorization,
         &external.verifying_key(),
         Timestamp::from_millis(2),
+        Timestamp::from_millis(2),
+        Timestamp::from_millis(2),
+        DurationMs::from_hours(1),
         None,
     )
     .unwrap();
@@ -630,9 +1300,35 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         binding.state(
             Timestamp::from_millis(300),
             DurationMs::from_hours(1),
-            Timestamp::from_millis(300)
+            Timestamp::from_millis(300),
+            Timestamp::from_millis(300),
+            DurationMs::from_hours(1),
         ),
-        BindingState::Suspect
+        Ok(BindingState::Suspect)
+    );
+    assert_eq!(
+        binding
+            .state(
+                Timestamp::from_millis(300),
+                DurationMs::from_hours(1),
+                Timestamp::from_millis(300),
+                Timestamp::from_millis(0),
+                DurationMs::from_millis(1),
+            )
+            .unwrap_err(),
+        IdentityError::PolicyInputStale
+    );
+    assert_eq!(
+        binding
+            .state(
+                Timestamp::from_millis(300),
+                DurationMs::from_days(8),
+                Timestamp::from_millis(300),
+                Timestamp::from_millis(300),
+                DurationMs::from_hours(1),
+            )
+            .unwrap_err(),
+        IdentityError::BoundViolated(rtk_types::Param::ExternalKeyStatusPolling)
     );
 }
 
@@ -644,7 +1340,7 @@ fn pre_send_hold_and_recovery_authority_are_explicit() {
                 membership_generation: 1,
                 destination_generation: 1
             },
-            CurrentExpansion {
+            SendSnapshot {
                 membership_generation: 2,
                 destination_generation: 1
             },
@@ -678,6 +1374,48 @@ fn pre_send_hold_and_recovery_authority_are_explicit() {
     assert!(
         authorize_recovery(RecoveryLossCase::Reissue, RecoveryAuthority::RecoverySigner).is_err()
     );
+}
+
+#[test]
+fn join_state_denies_and_lapses_airlock_before_commit() {
+    assert_eq!(
+        JoinState::invited(
+            rtk_proto::ConsentDecision::Deny,
+            Timestamp::from_millis(1),
+            DurationMs::from_hours(1),
+        ),
+        JoinState::Ended
+    );
+    let held = JoinState::invited(
+        rtk_proto::ConsentDecision::Ask,
+        Timestamp::from_millis(1),
+        DurationMs::from_hours(1),
+    );
+    assert_eq!(
+        held.clone().lapse(Timestamp::from_millis(3_600_001)),
+        JoinState::Ended
+    );
+    assert_eq!(held.decline(), JoinState::Ended);
+}
+
+#[test]
+fn recovery_device_replacement_text_names_all_devices() {
+    let principal = PrincipalId::from_bytes([176; 16]);
+    let event = recovery_device_replacement_event(
+        principal,
+        rtk_types::DeviceId::from_bytes([177; 16]),
+        rtk_types::DeviceId::from_bytes([178; 16]),
+        rtk_types::DeviceId::from_bytes([179; 16]),
+        None,
+        Timestamp::from_millis(1),
+        Timestamp::from_millis(1),
+        DurationMs::from_hours(24),
+    )
+    .unwrap();
+    let text = member_visible_text_named(&event, "Alice", None);
+    assert!(text.starts_with("Alice added device device:"));
+    assert!(text.contains("(approved by device:"));
+    assert!(text.contains("and removed device:"));
 }
 
 #[test]
@@ -724,4 +1462,27 @@ fn human_enrollment_requires_a_signed_first_device_ceremony() {
     )
     .unwrap();
     assert_eq!(plan.controller_set.keys().len(), 2);
+    assert!(matches!(
+        prepare_human_enrollment(
+            principal,
+            first_device,
+            working.verifying_key(),
+            working.verifying_key(),
+            Some(RecoveryMethod::AdditionalMethod),
+            RecoveryCode::generate(&mut rng),
+            &proposal,
+            &confirmation,
+            &ceremony_key.verifying_key(),
+            rendered,
+        ),
+        Err(IdentityError::CeremonyRequired { proposal: id }) if id == proposal.id
+    ));
+}
+
+proptest::proptest! {
+    #[test]
+    fn handle_normalization_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
+        let input = String::from_utf8_lossy(&bytes);
+        let _ = normalize_handle(&input);
+    }
 }
