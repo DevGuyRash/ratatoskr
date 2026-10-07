@@ -46,12 +46,7 @@ pub enum Error {
 impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
-            // Tier 0 currently models only the qualified §23.4 form. Display above preserves
-            // the bare §7.2 refusal; downstream should retain the Error variant as well.
-            Self::UnsupportedProfile(profile) => match profile.name().parse() {
-                Ok(id) => Outcome::UnsupportedRequirement { id },
-                Err(_) => Outcome::Failed,
-            },
+            Self::UnsupportedProfile(_) => Outcome::UnsupportedRequirementUnqualified,
             Self::Refused(outcome) => outcome.clone(),
             Self::Malformed => Outcome::Malformed,
             Self::Credential => Outcome::SignatureInvalid,

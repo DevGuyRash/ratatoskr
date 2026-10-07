@@ -299,12 +299,7 @@ fn requirements_and_profiles_never_fall_back() {
     .unwrap();
     assert!(matches!(error, Error::UnsupportedProfile(_)));
     assert_eq!(error.to_string(), "unsupported-requirement");
-    // Tracks M4's tier-0 integration prerequisite; replace with the bare outcome
-    // when rtk-types adds it. Profile names must not become registered capabilities.
-    assert_eq!(
-        error.outcome().to_string(),
-        "unsupported-requirement:long-term-confidential"
-    );
+    assert_eq!(error.outcome().to_string(), "unsupported-requirement");
     assert!(matches!(
         Group::from_space(space()).info(&p, &w.validation()),
         Err(Error::GroupNotFound)

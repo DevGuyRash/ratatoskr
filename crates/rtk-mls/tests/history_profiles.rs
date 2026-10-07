@@ -88,9 +88,7 @@ fn signed_approval_registry_is_required_and_never_promotes_experimental_suites()
             .err()
             .unwrap()
             .outcome(),
-        Outcome::UnsupportedRequirement {
-            id: "standard".parse().unwrap()
-        }
+        Outcome::UnsupportedRequirementUnqualified
     );
     assert!(matches!(
         experimental.require(Profile::LongTermConfidential),
