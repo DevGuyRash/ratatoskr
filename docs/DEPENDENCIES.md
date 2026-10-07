@@ -508,3 +508,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).
+
+### Storage review dependency usage
+
+`rtk-store` uses the existing Tokio dependency for bounded shard/session channels, asynchronous responses, and bounded WAL-reader work; `rtk-store-pg` uses Tokio directly only in tests. The object journal accepts an already configured `reqwest::Client` from the `rtk-net`/`rtk-broker` assembler and a custodian request-signing operation, and constructs no client itself. Both database backends' tests use `rtk-testkit` and its pinned TLS CA; the PostgreSQL test connector uses the workspace's existing `rustls` and `tokio-rustls`. `rtk-crypto` supplies recorded public-key verification and its bounded compute pool. Existing `tempfile`, `zeroize`, `rand_core`, `rand_chacha`, and `proptest` dependencies support temporary databases, reused protocol fixtures, and untrusted recorded-claim parser tests; no secret is serialized or logged by storage records.

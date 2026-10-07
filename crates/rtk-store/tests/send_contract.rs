@@ -22,7 +22,11 @@ async fn generic_actor<P: JournalApplier + 'static, J: JournalStore + 'static>(
                 .is_empty()
         );
         assert_eq!(
-            primary.applied_through(Scope::Space(space)).await.unwrap(),
+            primary
+                .applied_head(rtk_store::JournalKind::Authority, Scope::Space(space))
+                .await
+                .unwrap()
+                .position,
             0
         );
         assert_eq!(journal.head(Scope::Space(space)).await.unwrap().position, 0);
