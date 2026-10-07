@@ -9,8 +9,8 @@ use crate::{
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use instant_acme::{
-    Account, AccountCredentials, BodyWrapper, BytesResponse, ChallengeType, Identifier, NewAccount,
-    NewOrder, Order, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType,
+    Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use rtk_env::Clock;
 use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
@@ -164,9 +164,18 @@ impl AcmeOrder {
     }
     pub async fn challenges(&mut self, kind: ChallengeType) -> Result<Vec<AcmeChallenge>> {
         let mut output = Vec::new();
+        let mut reused_authorization = false;
         let mut authorizations = self.0.authorizations();
         while let Some(authorization) = authorizations.next().await {
             let mut authorization = authorization.map_err(acme_error)?;
+            match authorization.status {
+                AuthorizationStatus::Valid => {
+                    reused_authorization = true;
+                    continue;
+                }
+                AuthorizationStatus::Pending => {}
+                _ => return Err(Error::new(ErrorKind::Acme)),
+            }
             let Some(challenge) = authorization.challenge(kind.clone()) else {
                 return Err(Error::new(ErrorKind::Acme));
             };
@@ -178,7 +187,7 @@ impl AcmeOrder {
                 dns_value: key.dns_value(),
             });
         }
-        if output.is_empty() {
+        if output.is_empty() && !reused_authorization {
             return Err(Error::new(ErrorKind::Acme));
         }
         Ok(output)

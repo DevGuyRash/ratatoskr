@@ -29,7 +29,7 @@ fn renewal_at_one_third_alerts_keeps_current_certificate_and_stops_at_expiry() {
 
 #[tokio::test]
 async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_transport() {
-    for finish in ["valid", "invalid", "stalled"] {
+    for finish in ["valid", "invalid", "stalled", "reused", "mixed", "revoked"] {
         let ca = Ca::new();
         let listener = listener().await;
         let directory = destination(&listener, "https", "/directory");
@@ -41,7 +41,11 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
         let issuer = ca.issuer.clone();
         let server = tokio::spawn(async move {
             let mut pending_tx = Some(pending_tx);
-            let mut phase = "pending";
+            let mut phase = if finish == "reused" {
+                "ready"
+            } else {
+                "pending"
+            };
             let mut issued_pem = String::new();
             let mut order_polls = 0;
             loop {
@@ -67,7 +71,24 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                         serde_json::json!({"status":"valid"})
                     }
                     "/authz" => {
-                        serde_json::json!({"identifier":{"type":"dns","value":"sink.test"},"status":"pending","challenges":[{"type":"http-01","url":format!("{origin}/challenge"),"token":"challenge-token","status":"pending"}]})
+                        if matches!(finish, "reused" | "mixed" | "revoked") {
+                            serde_json::json!({"identifier":{"type":"dns","value":"sink.test"},"status":"valid","challenges":[{"type":"dns-01","url":format!("{origin}/challenge"),"token":"dns-token","status":"valid"}]})
+                        } else {
+                            serde_json::json!({"identifier":{"type":"dns","value":"sink.test"},"status":"pending","challenges":[{"type":"http-01","url":format!("{origin}/challenge"),"token":"challenge-token","status":"pending"}]})
+                        }
+                    }
+                    "/authz-pending" => {
+                        let status = if finish == "revoked" {
+                            "revoked"
+                        } else {
+                            "pending"
+                        };
+                        let challenges = if finish == "revoked" {
+                            serde_json::json!([])
+                        } else {
+                            serde_json::json!([{"type":"http-01","url":format!("{origin}/challenge"),"token":"challenge-token","status":"pending"}])
+                        };
+                        serde_json::json!({"identifier":{"type":"dns","value":"gateway.test"},"status":status,"challenges":challenges})
                     }
                     "/challenge" => {
                         phase = if finish == "invalid" {
@@ -80,7 +101,10 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                     "/new-order" | "/order" | "/finalize" => {
                         if path == "/order" {
                             order_polls += 1;
-                            if finish == "valid" && order_polls >= 2 && phase == "pending" {
+                            if matches!(finish, "valid" | "mixed")
+                                && order_polls >= 2
+                                && phase == "pending"
+                            {
                                 phase = "ready";
                             }
                             if phase == "processing" && order_polls >= 5 {
@@ -109,7 +133,11 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                             issued_pem = csr.signed_by(&issuer).unwrap().pem();
                             phase = "processing";
                         }
-                        serde_json::json!({"status":phase,"authorizations":[format!("{origin}/authz")],"finalize":format!("{origin}/finalize"),"certificate":format!("{origin}/certificate")})
+                        let mut authorizations = vec![format!("{origin}/authz")];
+                        if matches!(finish, "mixed" | "revoked") {
+                            authorizations.push(format!("{origin}/authz-pending"));
+                        }
+                        serde_json::json!({"status":phase,"authorizations":authorizations,"finalize":format!("{origin}/finalize"),"certificate":format!("{origin}/certificate")})
                     }
                     "/certificate" => {
                         write_http(
@@ -152,21 +180,55 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
         )
         .await
         .unwrap();
-        let mut order = account.order(&["sink.test".to_owned()]).await.unwrap();
-        assert!(order.challenges(ChallengeType::Dns01).await.is_err());
-        let challenge = order
-            .challenges(ChallengeType::Http01)
-            .await
-            .unwrap()
-            .remove(0);
-        assert_eq!(challenge.identifier, "sink.test");
-        assert!(challenge.key_authorization.starts_with("challenge-token."));
-        order
-            .challenge_ready("sink.test", ChallengeType::Http01)
-            .await
-            .unwrap();
+        let mut domains = vec!["sink.test".to_owned()];
+        if matches!(finish, "mixed" | "revoked") {
+            domains.push("gateway.test".to_owned());
+        }
+        let mut order = account.order(&domains).await.unwrap();
+        if finish == "revoked" {
+            let error = order.challenges(ChallengeType::Http01).await.err().unwrap();
+            assert_eq!(error.kind, ErrorKind::Acme);
+            assert_eq!(error.outcome(), Outcome::Failed);
+            stop_tx.send(()).unwrap();
+            joined(server).await;
+            continue;
+        }
+        if finish == "reused" {
+            assert!(
+                order
+                    .challenges(ChallengeType::Dns01)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                order
+                    .challenges(ChallengeType::Http01)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            assert!(order.challenges(ChallengeType::Dns01).await.is_err());
+            let challenges = order.challenges(ChallengeType::Http01).await.unwrap();
+            assert_eq!(challenges.len(), 1);
+            let challenge = &challenges[0];
+            assert_eq!(
+                challenge.identifier,
+                if finish == "mixed" {
+                    "gateway.test"
+                } else {
+                    "sink.test"
+                }
+            );
+            assert!(challenge.key_authorization.starts_with("challenge-token."));
+            order
+                .challenge_ready(&challenge.identifier, ChallengeType::Http01)
+                .await
+                .unwrap();
+        }
         let key = rcgen::KeyPair::generate().unwrap();
-        let params = rcgen::CertificateParams::new(vec!["sink.test".to_owned()]).unwrap();
+        let params = rcgen::CertificateParams::new(domains).unwrap();
         let csr = params.serialize_request(&key).unwrap();
         let mut lifecycle = CertificateLifecycle::new(&ca.identity, ca.clock.clone()).unwrap();
         let previous = lifecycle.current().unwrap();
@@ -188,7 +250,7 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
         if finish == "stalled" {
             tokio::time::resume();
         }
-        if finish != "valid" {
+        if matches!(finish, "invalid" | "stalled") {
             let alert = renewed.unwrap_err();
             assert_eq!(alert.outcome(), Outcome::Failed);
             assert!(alert.serving_current_until.is_some());
