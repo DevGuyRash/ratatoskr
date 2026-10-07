@@ -213,6 +213,7 @@ fn external_binding_is_live(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_controller_signature(
     key: &KeyMaterial,
     signature: &ControllerSignature,
@@ -375,6 +376,7 @@ pub fn apply_controller_change(
     .map_err(|_| IdentityError::Invalid("controller set"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn has_controller_veto(
     set: &WireControllerSet,
     proposal: &SignedControllerStatement,
@@ -643,6 +645,7 @@ pub fn evaluate_controller_change(
 /// approval or ask answer).  A routine statement may use the ordinary use threshold; this helper
 /// is deliberately strict and requires two keys for immediate effect, or one key plus an
 /// unvetoed objection window.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_high_risk_statement(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,

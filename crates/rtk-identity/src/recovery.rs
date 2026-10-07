@@ -372,6 +372,7 @@ pub fn recovery_event(
 
 /// Constructs the member-visible one-device-loss event with all three device identities bound into
 /// the event record.
+#[allow(clippy::too_many_arguments)]
 pub fn recovery_device_replacement_event(
     principal: PrincipalId,
     new_device: DeviceId,

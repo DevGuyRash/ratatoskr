@@ -632,6 +632,7 @@ fn verify_attestation_signature(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn authorize_role_binding(
     principal: PrincipalId,
     role: BindingRole,
@@ -716,6 +717,7 @@ pub struct ExternalRoleBinding {
 
 impl ExternalRoleBinding {
     /// Creates a role binding only after both native Ed25519 attestation directions verify.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_verified_ed25519(
         principal: PrincipalId,
         role: BindingRole,
@@ -919,6 +921,7 @@ impl ExternalRoleBinding {
     }
 
     /// Re-signs both directions before the current binding expires.
+    #[allow(clippy::too_many_arguments)]
     pub fn renew(
         &mut self,
         validity_start: Timestamp,
