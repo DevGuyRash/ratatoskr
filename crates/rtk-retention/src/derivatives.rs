@@ -484,11 +484,12 @@ pub fn external_delivery(
     feed: &BurnFeed,
     action: GatedAction,
     source: &SourceClass,
+    copy: &crate::copy::RecipientCopy,
     first_byte_at: Option<Timestamp>,
     now: Timestamp,
     max_staleness: DurationMs,
 ) -> Result<ExternalBurnDecision, Error> {
-    if feed.space() != source.source.space {
+    if feed.space() != source.source.space || copy.target() != source.source {
         return Err(Error::Refused(Outcome::TargetMismatch));
     }
     if first_byte_at.is_some_and(|at| at > now) {
@@ -496,7 +497,7 @@ pub fn external_delivery(
             "transmission timestamp is in the future",
         ));
     }
-    if feed.notice(&source.source).is_some() {
+    if feed.notice(&source.source).is_some() || !copy.may_deliver() {
         return Ok(if first_byte_at.is_some() {
             ExternalBurnDecision::AlreadyInFlightNotRecallable
         } else {

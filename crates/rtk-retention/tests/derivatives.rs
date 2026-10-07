@@ -511,6 +511,7 @@ fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall(
     let f = Fixture::new([AtTime { at: day(1) }]);
     let source = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
     let mut feed = fresh_feed(&f, Seq(1), time(1));
+    let copy = rtk_retention::copy::RecipientCopy::new(source.source, principal(2), time(0));
     for action in [
         GatedAction::Egress,
         GatedAction::BridgePost,
@@ -521,6 +522,7 @@ fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall(
                 &feed,
                 action,
                 &source,
+                &copy,
                 None,
                 time(1),
                 defaults::BURN_SYNC_MAX_STALENESS
@@ -533,6 +535,7 @@ fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall(
                 &feed,
                 action,
                 &source,
+                &copy,
                 None,
                 day(1),
                 defaults::BURN_SYNC_MAX_STALENESS
@@ -548,6 +551,7 @@ fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall(
             &feed,
             GatedAction::Egress,
             &per_principal,
+            &copy,
             None,
             time(1),
             defaults::BURN_SYNC_MAX_STALENESS
@@ -580,6 +584,7 @@ fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall(
             &feed,
             GatedAction::Egress,
             &source,
+            &copy,
             None,
             day(1),
             defaults::BURN_SYNC_MAX_STALENESS
@@ -592,6 +597,7 @@ fn external_burn_before_first_byte_cancels_after_first_byte_never_claims_recall(
             &feed,
             GatedAction::Egress,
             &source,
+            &copy,
             Some(time(2)),
             day(1),
             defaults::BURN_SYNC_MAX_STALENESS
@@ -716,5 +722,121 @@ fn export_preserves_a_consent_verification_failure() {
             .unwrap_err()
             .outcome(),
         Outcome::PolicyInputStale
+    );
+}
+
+#[test]
+fn external_delivery_stops_for_a_recorded_recipient_local_burn() {
+    let f = Fixture::new([]);
+    let source = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
+    let feed = fresh_feed(&f, Seq(1), time(1));
+    let mut copy = rtk_retention::copy::RecipientCopy::new(source.source, principal(2), time(0));
+    assert!(
+        copy.deliver(&f.envelope, &source.burn, time(0), Default::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
+    let request = Signed::sign(
+        BurnRequest {
+            target: source.source,
+            requester: device(2),
+            requested_at: time(1),
+        },
+        &f.recipient,
+    )
+    .unwrap();
+    let mut context = f.context();
+    context.own_copy_principal = Some(principal(2));
+    let facts = rtk_retention::integrity::verify_trigger_authorization(
+        &f.header,
+        &BurnAuthorization::Explicit(request),
+        &context,
+        time(1),
+    )
+    .unwrap();
+    assert!(
+        copy.evaluate(&f.envelope, &source.burn, time(1), facts)
+            .unwrap()
+            .stop_retries
+    );
+    assert!(feed.notice(&source.source).is_none());
+    assert_eq!(
+        external_delivery(
+            &feed,
+            GatedAction::Notify,
+            &source,
+            &copy,
+            None,
+            time(1),
+            defaults::BURN_SYNC_MAX_STALENESS
+        )
+        .unwrap(),
+        ExternalBurnDecision::CancelBeforeFirstByte
+    );
+    let other = rtk_retention::copy::RecipientCopy::new(source.source, principal(3), time(0));
+    assert_eq!(
+        external_delivery(
+            &feed,
+            GatedAction::Notify,
+            &source,
+            &other,
+            None,
+            time(1),
+            defaults::BURN_SYNC_MAX_STALENESS
+        )
+        .unwrap(),
+        ExternalBurnDecision::Eligible
+    );
+}
+
+#[test]
+fn external_delivery_checks_hidden_copies_and_reference_bindings() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let source = SourceClass::verify(message(&f), &f.devices, &f.broker_public).unwrap();
+    let feed = fresh_feed(&f, Seq(1), day(1));
+    let current = f.envelope.legal_hold(DurationMs::from_days(2)).unwrap();
+    let mut hidden = rtk_retention::copy::RecipientCopy::new(source.source, principal(2), time(0));
+    assert!(
+        hidden
+            .deliver(&current, &source.burn, time(0), Default::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
+    assert_eq!(
+        hidden
+            .evaluate(&current, &source.burn, day(1), Default::default())
+            .unwrap()
+            .state,
+        rtk_retention::copy::CopyState::Hidden
+    );
+    assert_eq!(
+        external_delivery(
+            &feed,
+            GatedAction::Notify,
+            &source,
+            &hidden,
+            None,
+            day(1),
+            defaults::BURN_SYNC_MAX_STALENESS
+        )
+        .unwrap(),
+        ExternalBurnDecision::CancelBeforeFirstByte
+    );
+    let unrelated = rtk_retention::copy::RecipientCopy::new(reference(99), principal(2), time(0));
+    assert_eq!(
+        external_delivery(
+            &feed,
+            GatedAction::Notify,
+            &source,
+            &unrelated,
+            None,
+            day(1),
+            defaults::BURN_SYNC_MAX_STALENESS
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::TargetMismatch
     );
 }
