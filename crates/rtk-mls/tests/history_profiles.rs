@@ -239,10 +239,34 @@ fn new_group_replacement_is_visible_and_retires_old_keys() {
     let plaintext = bob.decrypt(&w, old, &header, &message.ciphertext);
     let link: Signed<ReplacementLink> = rtk_codec::from_slice(&plaintext.plaintext).unwrap();
     assert_eq!(link, message.link);
+    // PCS may advance the replacement before the old-group link is delivered.
+    let update_header = alice.header(new_space);
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let update = new
+        .self_update(&p, &alice.signer, &update_header, &w.validation())
+        .unwrap();
+    new.merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
+        .unwrap();
+    tx.commit();
+    bob.process_commit(&w, new, &update, &update_header, &[]);
+    // A correctly signed but false roster digest is still rejected.
+    let mut tampered = link.statement.clone();
+    tampered.roster_digest[0] ^= 1;
+    let tampered = alice.signer.sign_statement(tampered).unwrap();
+    {
+        let tx = bob.store.transaction();
+        let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+        assert!(matches!(
+            old.retire_replaced(&p, &tampered, &header, &w.validation()),
+            Err(Error::PolicyChanged)
+        ));
+    }
     for device in [&mut alice, &mut bob] {
         let tx = device.store.transaction();
         let p = Provider::new(&w.crypto, &mut device.rng, &tx);
-        old.retire_replaced(&p, &link, &w.validation()).unwrap();
+        old.retire_replaced(&p, &link, &header, &w.validation())
+            .unwrap();
         tx.commit();
         let p = Provider::new(&w.crypto, &mut device.rng, &device.store);
         let snapshot = old.info(&p, &w.validation()).unwrap();

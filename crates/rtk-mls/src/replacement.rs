@@ -4,7 +4,7 @@ use crate::{
 };
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Signed, SignedHeader, Statement};
-use rtk_types::{DeviceId, Kind, SpaceId};
+use rtk_types::{Kind, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,10 +15,7 @@ pub struct ReplacementLink {
     pub old_space: SpaceId,
     pub old_epoch: u64,
     pub new_space: SpaceId,
-    pub new_epoch: u64,
-    pub new_profile: Profile,
-    pub new_epoch_authenticator: Vec<u8>,
-    pub signer: DeviceId,
+    pub roster_digest: [u8; 32],
 }
 impl Statement for ReplacementLink {
     fn statement_class(&self) -> StatementClass {
@@ -46,7 +43,7 @@ impl Group {
         if !old.active || new_space == self.space() {
             return Err(Error::PolicyChanged);
         }
-        old.policy.transition(&policy)?;
+        check_policy(&old.policy, &policy)?;
         let public_key = signer.verifying_key()?;
         let cert = old
             .members
@@ -57,7 +54,7 @@ impl Group {
     }
     /// After normal Welcome admissions, create the visible signed link in the old group.
     /// No member may be omitted or substituted. The SDK sequences this control message before
-    /// calling retire_replaced, and retains ProfileRange records for both groups' history.
+    /// calling retire_replaced, and retains the original profile with each group's history.
     pub fn link_replacement<K: MlsKv>(
         &self,
         p: &Provider<'_, K>,
@@ -76,10 +73,7 @@ impl Group {
             old_space: self.space(),
             old_epoch: old.epoch,
             new_space: replacement.space(),
-            new_epoch: new.epoch,
-            new_profile: new.policy.profile,
-            new_epoch_authenticator: replacement.epoch_authenticator(p)?,
-            signer: header.statement.sender_device,
+            roster_digest: roster_digest(&new)?,
         })?;
         let plaintext = zeroize::Zeroizing::new(rtk_codec::to_vec(&link)?);
         let ciphertext = self.encrypt(p, signer, header, &plaintext, v)?;
@@ -91,6 +85,7 @@ impl Group {
         &self,
         p: &Provider<'_, K>,
         link: &Signed<ReplacementLink>,
+        header: &SignedHeader,
         v: &Validation<'_>,
     ) -> Result<(), Error> {
         let old = self.info(p, v)?;
@@ -101,16 +96,18 @@ impl Group {
         let cert = old
             .members
             .iter()
-            .find(|m| m.device == statement.signer)
+            .find(|m| m.device == header.statement.sender_device)
             .ok_or(Error::Credential)?;
+        header.statement.validate()?;
+        header.verify(&cert.device_key)?;
+        if header.statement.space != self.space() || header.statement.kind != Kind::Control {
+            return Err(Error::AadMismatch);
+        }
         link.verify(&cert.device_key)?;
         let replacement = Group::from_space(statement.new_space);
         let new = replacement.info(p, v)?;
         check_rosters(&old, &new)?;
-        if statement.new_epoch != new.epoch
-            || statement.new_profile != new.policy.profile
-            || statement.new_epoch_authenticator != replacement.epoch_authenticator(p)?
-        {
+        if statement.roster_digest != roster_digest(&new)? {
             return Err(Error::PolicyChanged);
         }
         self.retire(p)
@@ -120,7 +117,7 @@ fn check_rosters(old: &GroupSnapshot, new: &GroupSnapshot) -> Result<(), Error> 
     if !old.active || !new.active || old.space == new.space {
         return Err(Error::PolicyChanged);
     }
-    old.policy.transition(&new.policy)?;
+    check_policy(&old.policy, &new.policy)?;
     let roster = |info: &GroupSnapshot| {
         info.members
             .iter()
@@ -128,6 +125,27 @@ fn check_rosters(old: &GroupSnapshot, new: &GroupSnapshot) -> Result<(), Error> 
             .collect::<BTreeMap<_, _>>()
     };
     if roster(old) != roster(new) {
+        return Err(Error::PolicyChanged);
+    }
+    Ok(())
+}
+
+fn roster_digest(info: &GroupSnapshot) -> Result<[u8; 32], Error> {
+    let roster: BTreeMap<_, _> = info
+        .members
+        .iter()
+        .map(|member| (member.device, member))
+        .collect();
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.mls.replacement-roster",
+        &roster,
+    )?)
+}
+fn check_policy(old: &GroupPolicy, new: &GroupPolicy) -> Result<(), Error> {
+    if old.membership != new.membership
+        || !old.required.is_subset(&new.required)
+        || (old.profile == Profile::LongTermConfidential && new.profile == Profile::Standard)
+    {
         return Err(Error::PolicyChanged);
     }
     Ok(())
