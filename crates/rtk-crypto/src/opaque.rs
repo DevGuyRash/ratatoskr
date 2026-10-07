@@ -5,17 +5,19 @@
 //! the callers; broker authentication never uses OPAQUE.
 //!
 //! Suite: ristretto255 OPRF and key exchange group, 3DH, and Argon2id at the §3.9 default cost
-//! (256 MiB, 3 passes) as the key-stretching function, always passed explicitly so the
-//! library's weaker built-in default is never used.
+//! (256 MiB, 3 passes) as the key-stretching function, run in zeroized working memory (the
+//! library's own Argon2 adapter uses a weaker default cost and leaves its memory unwiped).
 //!
 //! Messages travel as bytes; protocol state stays in memory in the typed state values. The
 //! client's export key (for example, to unwrap a retrieved backup) and both sides' session keys
 //! are 64-byte zeroizing secrets.
 
+use chacha20poly1305::aead::generic_array::{ArrayLength, GenericArray};
+use opaque_ke::errors::InternalError;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialFinalization, CredentialRequest,
-    CredentialResponse, Identifiers, RegistrationRequest, RegistrationResponse, RegistrationUpload,
+    CredentialResponse, RegistrationRequest, RegistrationResponse, RegistrationUpload,
     Ristretto255, ServerLogin, ServerLoginStartParameters, ServerRegistration, ServerSetup,
 };
 use zeroize::Zeroizing;
@@ -28,22 +30,29 @@ impl opaque_ke::CipherSuite for Suite {
     type OprfCs = Ristretto255;
     type KeGroup = Ristretto255;
     type KeyExchange = opaque_ke::key_exchange::tripledh::TripleDh;
-    type Ksf = argon2::Argon2<'static>;
+    type Ksf = Stretching;
+}
+
+/// The key-stretching function: Argon2id at [`Argon2Params::DEFAULT`] with the all-zero 16-byte
+/// salt, as `opaque-ke`'s own Argon2 adapter computes it, but in zeroized working memory.
+#[derive(Default)]
+struct Stretching;
+
+impl opaque_ke::ksf::Ksf for Stretching {
+    fn hash<L: ArrayLength<u8>>(
+        &self,
+        input: GenericArray<u8, L>,
+    ) -> Result<GenericArray<u8, L>, InternalError> {
+        let mut output = GenericArray::default();
+        Argon2Params::DEFAULT
+            .stretch(&input, &[0; 16], &mut output)
+            .map_err(|_| InternalError::KsfError)?;
+        Ok(output)
+    }
 }
 
 /// A 64-byte OPAQUE output secret (session key or export key).
 pub type OpaqueSecret = Zeroizing<[u8; 64]>;
-
-fn stretching() -> Result<argon2::Argon2<'static>, CryptoError> {
-    let cost = Argon2Params::DEFAULT;
-    let params = argon2::Params::new(cost.memory_kib, cost.passes, cost.parallelism, None)
-        .map_err(|_| CryptoError::ExcessiveWorkFactor)?;
-    Ok(argon2::Argon2::new(
-        argon2::Algorithm::Argon2id,
-        argon2::Version::V0x13,
-        params,
-    ))
-}
 
 fn secret(output: &[u8]) -> Result<OpaqueSecret, CryptoError> {
     let mut out = Zeroizing::new([0u8; 64]);
@@ -169,14 +178,13 @@ impl OpaqueClientRegistration {
         let mut rng = rng;
         let response =
             RegistrationResponse::deserialize(response).map_err(|_| CryptoError::Malformed)?;
-        let ksf = stretching()?;
         let result = self
             .0
             .finish(
                 &mut rng,
                 passphrase.as_bytes(),
                 response,
-                ClientRegistrationFinishParameters::new(Identifiers::default(), Some(&ksf)),
+                ClientRegistrationFinishParameters::default(),
             )
             .map_err(|_| CryptoError::VerificationFailed)?;
         Ok((
@@ -214,13 +222,12 @@ impl OpaqueClientLogin {
     ) -> Result<(Vec<u8>, OpaqueSecret, OpaqueSecret), CryptoError> {
         let response =
             CredentialResponse::deserialize(response).map_err(|_| CryptoError::Malformed)?;
-        let ksf = stretching()?;
         let result = self
             .0
             .finish(
                 passphrase.as_bytes(),
                 response,
-                ClientLoginFinishParameters::new(None, Identifiers::default(), Some(&ksf)),
+                ClientLoginFinishParameters::default(),
             )
             .map_err(|_| CryptoError::VerificationFailed)?;
         Ok((

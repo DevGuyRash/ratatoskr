@@ -2,9 +2,13 @@
 //!
 //! Argon2id (RFC 9106) stretches a passphrase or a machine-bound key into a wrap key. Its cost is
 //! a §3.9 security bound: at least 64 MiB and 3 passes (default 256 MiB, 3 passes). Parameters
-//! below the bound are refused with `bound-violated:argon2id-cost`; parameters far above any
-//! sane cost are refused before stretching, so a hostile wrapped object cannot exhaust memory or
-//! CPU. Generated passphrases carry 96 bits by default and never fewer than 80.
+//! below the bound are refused with `bound-violated:argon2id-cost`. A wrapped object's recorded
+//! parameters are unauthenticated until it is opened, so costs above a ceiling of four times the
+//! default memory and a few passes are refused before stretching, and the working memory is
+//! reserved fallibly: a hostile wrapped object gets a typed refusal, never an abort. The working
+//! memory is zeroized after use, since its final blocks determine the derived key.
+//!
+//! Generated passphrases carry 96 bits by default and never fewer than 80.
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -48,10 +52,11 @@ impl Argon2Params {
     pub const MIN_MEMORY_KIB: u32 = 64 * 1024;
     /// The §3.9 bound's pass floor.
     pub const MIN_PASSES: u32 = 3;
-    /// Sanity ceiling on memory (4 GiB): higher costs are refused before stretching.
-    pub const MAX_MEMORY_KIB: u32 = 4 * 1024 * 1024;
-    /// Sanity ceiling on passes.
-    pub const MAX_PASSES: u32 = 32;
+    /// Ceiling on memory (1 GiB, four times the default): higher costs are refused before
+    /// stretching.
+    pub const MAX_MEMORY_KIB: u32 = 1024 * 1024;
+    /// Ceiling on passes.
+    pub const MAX_PASSES: u32 = 8;
     /// Sanity ceiling on lanes.
     pub const MAX_PARALLELISM: u32 = 16;
 
@@ -79,15 +84,30 @@ impl Argon2Params {
         salt: &[u8; 16],
     ) -> Result<AeadKey, CryptoError> {
         self.check()?;
-        let params = argon2::Params::new(self.memory_kib, self.passes, self.parallelism, Some(32))
-            .map_err(|_| CryptoError::ExcessiveWorkFactor)?;
-        let argon =
-            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
         let mut key = Zeroizing::new([0u8; 32]);
-        argon
-            .hash_password_into(secret, salt, key.as_mut())
-            .map_err(|_| CryptoError::InvalidLength)?;
+        self.stretch(secret, salt, key.as_mut())?;
         Ok(AeadKey::from_bytes(key))
+    }
+
+    /// Argon2id of `secret` and `salt` into all of `out`, in working memory that is reserved
+    /// fallibly (refused as [`CryptoError::ExcessiveWorkFactor`] when it cannot be had) and
+    /// zeroized afterwards. The caller has checked the parameters.
+    pub(crate) fn stretch(
+        &self,
+        secret: &[u8],
+        salt: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), CryptoError> {
+        let params = argon2::Params::new(self.memory_kib, self.passes, self.parallelism, None)
+            .map_err(|_| CryptoError::ExcessiveWorkFactor)?;
+        let mut memory: Zeroizing<Vec<argon2::Block>> = Zeroizing::new(Vec::new());
+        memory
+            .try_reserve_exact(params.block_count())
+            .map_err(|_| CryptoError::ExcessiveWorkFactor)?;
+        memory.resize(params.block_count(), argon2::Block::default());
+        argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+            .hash_password_into_with_memory(secret, salt, out, &mut memory[..])
+            .map_err(|_| CryptoError::InvalidLength)
     }
 }
 

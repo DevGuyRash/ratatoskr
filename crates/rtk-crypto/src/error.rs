@@ -35,7 +35,8 @@ pub enum CryptoError {
         /// Name of the bounded parameter.
         parameter: &'static str,
     },
-    /// Stretching parameters above the sanity ceiling, refused before any work is done.
+    /// Stretching parameters above the ceiling, refused before any work is done, or whose
+    /// working memory could not be reserved.
     #[error("excessive work factor")]
     ExcessiveWorkFactor,
     /// A value could not be encoded canonically.

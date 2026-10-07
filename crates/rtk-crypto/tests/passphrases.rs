@@ -31,11 +31,34 @@ fn argon2id_cost_is_checked_against_the_bound() {
         let error = params.check().unwrap_err();
         assert_eq!(error.to_string(), "bound-violated:argon2id-cost");
     }
-    let excessive = Argon2Params {
-        memory_kib: u32::MAX,
-        ..AT_BOUND
+    // A recorded cost is unauthenticated until the object opens, so it is capped at 1 GiB and 8
+    // passes: a forged object cannot demand gigabytes or minutes of work.
+    let ceiling = Argon2Params {
+        memory_kib: 1024 * 1024,
+        passes: 8,
+        parallelism: 16,
     };
-    assert_eq!(excessive.check(), Err(CryptoError::ExcessiveWorkFactor));
+    assert_eq!(ceiling.check(), Ok(()));
+    for excessive in [
+        Argon2Params {
+            memory_kib: 1024 * 1024 + 1,
+            ..AT_BOUND
+        },
+        Argon2Params {
+            memory_kib: u32::MAX,
+            ..AT_BOUND
+        },
+        Argon2Params {
+            passes: 9,
+            ..AT_BOUND
+        },
+        Argon2Params {
+            parallelism: 17,
+            ..AT_BOUND
+        },
+    ] {
+        assert_eq!(excessive.check(), Err(CryptoError::ExcessiveWorkFactor));
+    }
     let no_lanes = Argon2Params {
         parallelism: 0,
         ..AT_BOUND

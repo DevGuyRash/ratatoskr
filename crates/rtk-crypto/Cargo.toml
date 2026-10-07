@@ -33,7 +33,7 @@ rsa = { workspace = true, optional = true }
 
 [features]
 # OPAQUE (RFC 9807) for the two §4.11 uses: bridge/gateway web sign-in and backup retrieval.
-opaque = ["dep:opaque-ke", "opaque-ke/argon2"]
+opaque = ["dep:opaque-ke"]
 # sshsig verification of domain-separated statements (SSH keys as controller keys, §4.11).
 sshsig = ["dep:ssh-key"]
 # OpenPGP detached-signature verification with subkey binding and back-signature checks (§4.11).
