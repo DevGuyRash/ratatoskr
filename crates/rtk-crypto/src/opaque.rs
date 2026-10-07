@@ -1,8 +1,11 @@
-//! OPAQUE (RFC 9807) through the adopted `opaque-ke`, for exactly the two §4.11 uses: a human's
-//! sign-in to a bridge or gateway web session, and passphrase-based retrieval of an encrypted
-//! backup. The server never sees the passphrase and a network attacker cannot test guesses
-//! offline; whoever holds the server record can (§4.11). Which uses are permitted is enforced by
-//! the callers; broker authentication never uses OPAQUE.
+//! OPAQUE through the adopted `opaque-ke` 3.0, for exactly the two §4.11 uses: a human's sign-in
+//! to a bridge or gateway web session, and passphrase-based retrieval of an encrypted backup.
+//! The server never sees the passphrase and a network attacker cannot test guesses offline;
+//! whoever holds the server record can (§4.11). Which uses are permitted is enforced by the
+//! callers; broker authentication never uses OPAQUE.
+//!
+//! `opaque-ke` 3.0 implements draft-irtf-cfrg-opaque-16, not the final RFC 9807, so
+//! interoperability with RFC 9807 implementations is not claimed.
 //!
 //! Suite: ristretto255 OPRF and key exchange group, 3DH, and Argon2id at the §3.9 default cost
 //! (256 MiB, 3 passes) as the key-stretching function, run in zeroized working memory (the
@@ -101,7 +104,8 @@ impl OpaqueServerSetup {
     }
 
     /// Login step 2 (server): answer a credential request. With no `record` (unknown account)
-    /// the response is indistinguishable from a real one and login fails at the client.
+    /// the response's bytes are indistinguishable from a real one and login fails at the client;
+    /// `opaque-ke` 3.0 builds that dummy response only on this path, so its timing can differ.
     pub fn login_start(
         &self,
         rng: &mut dyn Rng,

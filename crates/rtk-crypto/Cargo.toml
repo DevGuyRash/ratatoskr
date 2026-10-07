@@ -32,7 +32,8 @@ pgp = { workspace = true, optional = true }
 rsa = { workspace = true, optional = true }
 
 [features]
-# OPAQUE (RFC 9807) for the two §4.11 uses: bridge/gateway web sign-in and backup retrieval.
+# OPAQUE (draft-irtf-cfrg-opaque-16, as opaque-ke 3.0 implements it) for the two §4.11 uses:
+# bridge/gateway web sign-in and backup retrieval.
 opaque = ["dep:opaque-ke"]
 # sshsig verification of domain-separated statements (SSH keys as controller keys, §4.11).
 sshsig = ["dep:ssh-key"]
