@@ -161,17 +161,34 @@ impl Network {
             .map_err(|_| Error::new(ErrorKind::InvalidDestination))?;
         let connector = TlsConnector::from(self.tls.config.clone());
         let (stream, peer) = timeout_at(connect_deadline, async {
-            for address in &validated.addresses {
-                let Ok(tcp) = TcpStream::connect(address).await else {
-                    continue;
+            let address_count = validated.addresses.len();
+            for (index, address) in validated.addresses.iter().enumerate() {
+                let now = Instant::now();
+                let remaining = connect_deadline.saturating_duration_since(now);
+                let addresses_left = (address_count - index) as u32;
+                let attempt_deadline = now
+                    .checked_add(remaining.checked_div(addresses_left).unwrap_or_default())
+                    .unwrap_or(connect_deadline)
+                    .min(connect_deadline);
+                let attempt = async {
+                    let tcp = TcpStream::connect(address)
+                        .await
+                        .map_err(|_| ErrorKind::Connect)?;
+                    tcp.set_nodelay(true).map_err(|_| ErrorKind::Connect)?;
+                    connector
+                        .connect(name.clone(), tcp)
+                        .await
+                        .map_err(|_| ErrorKind::Tls)
                 };
-                tcp.set_nodelay(true)
-                    .map_err(|_| Error::new(ErrorKind::Connect))?;
-                let stream = connector
-                    .connect(name, tcp)
-                    .await
-                    .map_err(|_| Error::new(ErrorKind::Tls))?;
-                return Ok((stream, *address));
+                match timeout_at(attempt_deadline, attempt).await {
+                    Ok(Ok(stream)) => return Ok((stream, *address)),
+                    Ok(Err(ErrorKind::Tls)) => return Err(Error::new(ErrorKind::Tls)),
+                    Ok(Err(_)) => continue,
+                    Err(_) if index + 1 == address_count => {
+                        return Err(Error::new(ErrorKind::Deadline));
+                    }
+                    Err(_) => {}
+                }
             }
             Err(Error::new(ErrorKind::Connect))
         })

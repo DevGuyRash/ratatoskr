@@ -691,6 +691,65 @@ async fn validated_address_fallback_happens_before_any_application_write() {
 }
 
 #[tokio::test]
+async fn a_slow_first_address_gets_a_share_of_the_connect_budget() {
+    let ca = Ca::new();
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = stalled.local_addr().unwrap().port();
+    let good = tokio::net::TcpListener::bind(("127.0.0.2", port))
+        .await
+        .unwrap();
+    let target = Destination::parse(&format!("https://sink.test:{port}/")).unwrap();
+    let dns = FakeDns::new(vec![vec![
+        "127.0.0.1".parse().unwrap(),
+        "127.0.0.2".parse().unwrap(),
+    ]]);
+    let mut policy = policy(&[target.origin().clone()]);
+    policy.internal_destinations[0]
+        .addresses
+        .insert("127.0.0.2".parse().unwrap());
+    let net = Network::new(policy, dns.clone(), ca.client(None));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let stalled_server = tokio::spawn(async move {
+        let (mut tcp, _) = stalled.accept().await.unwrap();
+        // Wait until the first address is in its TLS handshake, before advancing time.
+        tcp.read_u8().await.unwrap();
+        ready_tx.send(()).unwrap();
+        stop_rx.await.unwrap();
+    });
+    let acceptor = TlsAcceptor::from(ca.server());
+    let good_server = tokio::spawn(async move {
+        let (tcp, _) = good.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        read_http(&mut stream).await;
+        write_http(&mut stream, 200, &[], b"second address").await;
+    });
+    let progress = SendProgress::default();
+    let mut client = Box::pin(net.send(request(target), Limits::webhook(), progress.clone()));
+    tokio::select! {
+        result = ready_rx => result.unwrap(),
+        _ = &mut client => panic!("request ended before the first TLS handshake stalled"),
+    }
+    assert!(!progress.first_byte_written());
+    tokio::time::pause();
+    // Two addresses split C1's five seconds. Only the first share has expired.
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    let result = futures::poll!(&mut client);
+    tokio::time::resume();
+    let response = match result {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => client.await,
+    }
+    .unwrap();
+    assert_eq!(&*response.body, b"second address");
+    assert_eq!(dns.calls.load(Ordering::SeqCst), 1);
+    assert!(progress.first_byte_written());
+    stop_tx.send(()).unwrap();
+    joined(good_server).await;
+    joined(stalled_server).await;
+}
+
+#[tokio::test]
 async fn custom_ping_caps_keep_their_parameter_and_oversize_headers_are_malformed() {
     let ca = Ca::new();
     let net = network(&ca, &[], FakeDns::loopback());
