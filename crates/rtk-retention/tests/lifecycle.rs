@@ -132,7 +132,6 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
                 target,
                 quote: Some(&quote),
                 held: None,
-                envelope: &f.envelope,
                 feed,
                 managed,
                 max_staleness: defaults::BURN_SYNC_MAX_STALENESS,

@@ -194,7 +194,6 @@ fn quote_resolution_all_denials_and_unverified_sender_trust() {
     };
     quote.excerpt_digest = excerpt_digest(&quote.excerpt).unwrap();
     let managed = ManagedQuotes::default();
-    let env = envelope(0, Some(90));
     let make = || QuoteContext {
         reply: &reply,
         target: target.source,
@@ -205,7 +204,7 @@ fn quote_resolution_all_denials_and_unverified_sender_trust() {
             author_allows_quote: true,
             burned: false,
         }),
-        envelope: &env,
+
         feed: &feed,
         managed: &managed,
         max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
@@ -340,7 +339,7 @@ fn global_quote_cascade_covers_never_held_targets_and_blocks_rematerialization()
             target: target.source,
             quote: Some(&quote),
             held: None,
-            envelope: &envelope(0, Some(90)),
+
             feed: &feed,
             managed: &managed,
             max_staleness: defaults::BURN_SYNC_MAX_STALENESS,
@@ -478,5 +477,42 @@ fn burned_acceptance_citation_is_exact() {
             "attested by {} at 42; content no longer available.",
             principal(1)
         )
+    );
+}
+
+#[test]
+fn a_later_legal_hold_does_not_repeat_quote_send_validation() {
+    let f = Fixture::new([]);
+    let feed = fresh_feed(&f, Seq(10), time(1));
+    let mut target = source(1, 2);
+    target.burn = class([ViewOnce]);
+    let reply = reply_class(&target);
+    check_quote_class(&reply, &target, &envelope(0, Some(90))).unwrap();
+    assert!(check_quote_class(&reply, &target, &envelope(7, Some(90))).is_err());
+    let quote = Quote {
+        excerpt: Excerpt::Text("yes".into()),
+        excerpt_digest: excerpt_digest(&Excerpt::Text("yes".into())).unwrap(),
+    };
+    let managed = ManagedQuotes::default();
+    assert_eq!(
+        render_quote(
+            QuoteContext {
+                reply: &reply,
+                target: target.source,
+                quote: Some(&quote),
+                held: Some(HeldTarget {
+                    class: &target,
+                    content: HeldContent::Text("yes"),
+                    author_allows_quote: true,
+                    burned: false
+                }),
+                feed: &feed,
+                managed: &managed,
+                max_staleness: defaults::BURN_SYNC_MAX_STALENESS
+            },
+            time(1)
+        )
+        .unwrap(),
+        QuoteRendering::Verified
     );
 }

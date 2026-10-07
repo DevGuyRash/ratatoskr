@@ -312,7 +312,6 @@ pub struct QuoteContext<'a> {
     pub target: MessageRef,
     pub quote: Option<&'a Quote>,
     pub held: Option<HeldTarget<'a>>,
-    pub envelope: &'a Envelope,
     pub feed: &'a BurnFeed,
     pub managed: &'a ManagedQuotes,
     pub max_staleness: DurationMs,
@@ -359,7 +358,11 @@ pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRenderin
         if !held.author_allows_quote {
             return Ok(QuoteRendering::Hidden(Outcome::QuoteDeniedByAuthor));
         }
-        check_quote_class(c.reply, held.class, c.envelope)?;
+        // Floor compatibility is a send-time check. A later legal hold delays existing
+        // messages; it cannot retroactively make their signed quote classes invalid.
+        if !at_least_as_strict(c.reply, held.class)? {
+            return Err(Error::Refused(Outcome::QuoteWeakensClass));
+        }
         gate_quote(
             c.feed,
             c.reply.source,
