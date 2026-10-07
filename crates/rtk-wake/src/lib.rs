@@ -21,7 +21,7 @@ use rtk_types::{
     WakeLevel, WakeReason,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::fmt;
 
 /// An error from a wake decision. It contains no input text, so hostile values cannot make
@@ -52,6 +52,8 @@ pub enum WakeError {
     InvalidAncestry,
     /// A quorum declaration is not k-of-n.
     InvalidQuorum,
+    /// The automatic-reply depth cap requires controller attention.
+    ReplyDepthLimit,
     /// A fingerprint or report field exceeded its bounded input size.
     InputTooLarge,
 }
@@ -71,6 +73,7 @@ impl fmt::Display for WakeError {
             Self::NotAdmitted => "sender was not admitted",
             Self::InvalidAncestry => "invalid wake ancestry",
             Self::InvalidQuorum => "invalid quorum wake",
+            Self::ReplyDepthLimit => "automatic reply requires controller attention",
             Self::InputTooLarge => "wake input is too large",
         })
     }
@@ -96,7 +99,7 @@ impl HasOutcome for WakeError {
             Self::InvalidHeader => Outcome::HeaderMismatch,
             Self::Unvalidated => Outcome::SignatureInvalid,
             Self::NotAdmitted => Outcome::NotAdmitted,
-            Self::InvalidAncestry => Outcome::PolicyDenied,
+            Self::InvalidAncestry | Self::ReplyDepthLimit => Outcome::PolicyDenied,
             Self::InvalidQuorum | Self::InputTooLarge => Outcome::Malformed,
         }
     }
@@ -522,8 +525,8 @@ pub struct WakeGrantInput<'a> {
     pub group: Option<&'a str>,
     pub role: Option<&'a str>,
     pub message_seq: Option<Seq>,
-    /// Loop protection's decision for this participant.
-    pub quarantined: bool,
+    /// Per-space loop detector containing authenticated wake observations.
+    pub cycles: &'a WakeCycleDetector,
 }
 
 /// Computes a broker grant for one recipient. The caller signs the returned level in its
@@ -542,7 +545,7 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
         group,
         role,
         message_seq,
-        quarantined,
+        cycles,
     } = input;
     let requested = if request.targets(recipient) {
         request.wake_requested()
@@ -558,7 +561,10 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
             coalesced_level: None,
         });
     }
-    let authorized = if quarantined || !rights.is_effective_for(message_seq) {
+    let authorized = if cycles.is_quarantined(sender)
+        || cycles.is_quarantined(recipient)
+        || !rights.is_effective_for(message_seq)
+    {
         WakeLevel::None
     } else {
         rights.authorized_level(requested, recipient)
@@ -736,6 +742,10 @@ pub struct DispatchInput<'a> {
     pub request: &'a WakeRequest,
     /// The recipient being evaluated.
     pub target: PrincipalId,
+    /// Authenticated sender principal.
+    pub sender: PrincipalId,
+    /// Per-space loop detector.
+    pub cycles: &'a WakeCycleDetector,
     /// The broker annotation, verified separately from the header.
     pub broker_grant: Option<WakeLevel>,
     /// Recipient consent manifest ceiling.
@@ -837,6 +847,9 @@ pub fn dispatch_wake(
         DispatchGate::Ready => {}
     }
 
+    if input.cycles.is_quarantined(input.sender) || input.cycles.is_quarantined(input.target) {
+        return Ok(DispatchDecision::Held { flags: input.flags });
+    }
     let level = minimum_dispatch_level(
         if input.request.targets(input.target) {
             input.request.wake_requested()
@@ -928,9 +941,9 @@ impl ActivationLimiter {
 pub struct QuorumWake {
     required: usize,
     participants: BTreeSet<PrincipalId>,
-    receipts: BTreeSet<PrincipalId>,
-    claims: BTreeSet<PrincipalId>,
+    arrived: BTreeSet<PrincipalId>,
     deadline: Timestamp,
+    terminal: Option<QuorumDecision>,
 }
 
 /// Current quorum state.
@@ -958,44 +971,46 @@ impl QuorumWake {
         Ok(Self {
             required,
             participants,
-            receipts: BTreeSet::new(),
-            claims: BTreeSet::new(),
+            arrived: BTreeSet::new(),
             deadline,
+            terminal: None,
         })
     }
 
-    /// Records a receipt from a participant. Unknown principals do not count.
-    pub fn record_receipt(&mut self, principal: PrincipalId) -> bool {
-        if self.participants.contains(&principal) {
-            self.receipts.insert(principal)
-        } else {
-            false
+    /// Records a receipt before the deadline. Unknown principals and terminal records do not count.
+    pub fn record_receipt(&mut self, now: Timestamp, principal: PrincipalId) -> bool {
+        if self.evaluate(now) != QuorumDecision::Pending || !self.participants.contains(&principal)
+        {
+            return false;
         }
+        let added = self.arrived.insert(principal);
+        self.evaluate(now);
+        added
     }
 
-    /// Records an executor claim from a participant. Unknown principals do not count.
-    pub fn record_claim(&mut self, principal: PrincipalId) -> bool {
-        if self.participants.contains(&principal) {
-            self.claims.insert(principal)
-        } else {
-            false
-        }
+    /// Records a claim; one principal counts once across both receipts and claims.
+    pub fn record_claim(&mut self, now: Timestamp, principal: PrincipalId) -> bool {
+        self.record_receipt(now, principal)
     }
 
-    /// Evaluates the condition at `now`.
-    pub fn evaluate(&self, now: Timestamp) -> QuorumDecision {
-        let count = self.receipts.union(&self.claims).count();
-        if count >= self.required {
-            QuorumDecision::Fired
-        } else if now >= self.deadline {
+    /// Evaluates and latches the terminal result. An observed deadline cannot be undone.
+    pub fn evaluate(&mut self, now: Timestamp) -> QuorumDecision {
+        if let Some(terminal) = self.terminal {
+            return terminal;
+        }
+        let result = if now >= self.deadline {
             QuorumDecision::ExpiredUnmet
+        } else if self.arrived.len() >= self.required {
+            QuorumDecision::Fired
         } else {
-            QuorumDecision::Pending
-        }
+            return QuorumDecision::Pending;
+        };
+        self.terminal = Some(result);
+        result
     }
 
     /// The exact typed outcome for a terminal quorum state.
-    pub fn outcome(&self, now: Timestamp) -> Option<Outcome> {
+    pub fn outcome(&mut self, now: Timestamp) -> Option<Outcome> {
         match self.evaluate(now) {
             QuorumDecision::Fired => Some(Outcome::Fired),
             QuorumDecision::ExpiredUnmet => Some(Outcome::ExpiredUnmet),
@@ -1014,76 +1029,145 @@ pub fn validate_hop_count(
         return Err(WakeError::InvalidAncestry);
     }
     match parent_hop_count {
-        Some(parent) if hop_count == parent.saturating_add(1) => Ok(()),
+        Some(parent) if parent.checked_add(1) == Some(hop_count) => Ok(()),
         None if hop_count == 0 => Ok(()),
         _ => Err(WakeError::InvalidAncestry),
     }
 }
 
-/// A cycle detector over authenticated sender-to-recipient wake edges.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Windowed cycle detection over authenticated wakes, scoped to one space. Drivers record each
+/// non-duplicate granted wake once. A cycle must traverse every edge twice inside the window;
+/// an ordinary request and reply is allowed. State exhaustion fails closed with `overloaded`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeCycleDetector {
-    edges: BTreeMap<PrincipalId, BTreeSet<PrincipalId>>,
+    edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u32)>>,
     quarantined: BTreeSet<PrincipalId>,
+    window: DurationMs,
+    max_edges: usize,
 }
 
-/// Result of adding one wake edge.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl Default for WakeCycleDetector {
+    fn default() -> Self {
+        Self::new(DurationMs::from_secs(60), 4096)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CycleDecision {
-    /// No cycle was introduced.
     Allowed,
-    /// Only these participants are quarantined.
     Quarantine(BTreeSet<PrincipalId>),
 }
 
 impl WakeCycleDetector {
-    /// Records an authenticated edge and detects a cycle that includes it.
-    pub fn record_edge(&mut self, sender: PrincipalId, recipient: PrincipalId) -> CycleDecision {
-        self.edges.entry(sender).or_default().insert(recipient);
-        let mut path = Vec::new();
-        if find_path(&self.edges, recipient, sender, &mut path) {
-            let participants: BTreeSet<_> = path.into_iter().chain([sender]).collect();
-            self.quarantined.extend(&participants);
-            CycleDecision::Quarantine(participants)
-        } else {
-            CycleDecision::Allowed
+    pub const fn new(window: DurationMs, max_edges: usize) -> Self {
+        Self {
+            edges: BTreeMap::new(),
+            quarantined: BTreeSet::new(),
+            window,
+            max_edges,
         }
     }
 
-    /// Current loop-quarantined participants; other members are unaffected.
-    pub fn quarantined(&self) -> &BTreeSet<PrincipalId> {
-        &self.quarantined
+    pub fn record_edge(
+        &mut self,
+        now: Timestamp,
+        sender: PrincipalId,
+        recipient: PrincipalId,
+    ) -> Result<CycleDecision, WakeError> {
+        self.edges.retain(|_, outgoing| {
+            outgoing.retain(|_, (started, _)| now.saturating_since(*started) < self.window);
+            !outgoing.is_empty()
+        });
+        if self.window == DurationMs::ZERO {
+            return Err(WakeError::Overloaded);
+        }
+        let present = self
+            .edges
+            .get(&sender)
+            .is_some_and(|outgoing| outgoing.contains_key(&recipient));
+        if !present && self.edges.values().map(BTreeMap::len).sum::<usize>() >= self.max_edges {
+            return Err(WakeError::Overloaded);
+        }
+        let (_, count) = self
+            .edges
+            .entry(sender)
+            .or_default()
+            .entry(recipient)
+            .or_insert((now, 0));
+        *count = count.saturating_add(1);
+        if *count < 2 {
+            return Ok(CycleDecision::Allowed);
+        }
+        let Some(participants) = find_path(&self.edges, recipient, sender) else {
+            return Ok(CycleDecision::Allowed);
+        };
+        if self.quarantined.union(&participants).count() > self.max_edges.saturating_mul(2) {
+            return Err(WakeError::Overloaded);
+        }
+        self.quarantined.extend(&participants);
+        Ok(CycleDecision::Quarantine(participants))
     }
 
-    /// Whether a principal is quarantined.
     pub fn is_quarantined(&self, principal: PrincipalId) -> bool {
         self.quarantined.contains(&principal)
     }
+
+    /// An operator can release a participant after handling the loop; incident edges are cleared
+    /// so that old observations cannot immediately quarantine it again.
+    pub fn release(&mut self, principal: PrincipalId) {
+        self.quarantined.remove(&principal);
+        self.edges.remove(&principal);
+        self.edges.retain(|_, outgoing| {
+            outgoing.remove(&principal);
+            !outgoing.is_empty()
+        });
+    }
 }
 
+// Each vertex is visited once, with no recursion or enumeration of alternative paths.
 fn find_path(
-    edges: &BTreeMap<PrincipalId, BTreeSet<PrincipalId>>,
+    edges: &BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u32)>>,
     from: PrincipalId,
     target: PrincipalId,
-    path: &mut Vec<PrincipalId>,
-) -> bool {
-    if from == target {
-        path.push(from);
-        return true;
-    }
-    if path.contains(&from) {
-        return false;
-    }
-    path.push(from);
-    if let Some(nexts) = edges.get(&from) {
-        for next in nexts {
-            if find_path(edges, *next, target, path) {
-                return true;
+) -> Option<BTreeSet<PrincipalId>> {
+    let mut queue = VecDeque::from([from]);
+    let mut parent = BTreeMap::from([(from, from)]);
+    while let Some(current) = queue.pop_front() {
+        if current == target {
+            let mut participants = BTreeSet::from([current]);
+            let mut node = current;
+            while node != from {
+                node = *parent.get(&node)?;
+                participants.insert(node);
+            }
+            return Some(participants);
+        }
+        if let Some(outgoing) = edges.get(&current) {
+            for (next, (_, traversals)) in outgoing {
+                if *traversals >= 2
+                    && let Entry::Vacant(entry) = parent.entry(*next)
+                {
+                    entry.insert(current);
+                    queue.push_back(*next);
+                }
             }
         }
     }
-    let _ = path.pop();
-    false
+    None
+}
+
+/// The SDK derives reply depth from held ancestors (§6.7), then calls this guard before sending
+/// an automatic reply. Reaching the cap asks a controller; it does not discard the incoming text.
+pub fn check_auto_reply_depth(
+    claimed: u64,
+    derived: Option<u64>,
+    maximum: u64,
+) -> Result<(), WakeError> {
+    if claimed.max(derived.unwrap_or(claimed)) >= maximum {
+        Err(WakeError::ReplyDepthLimit)
+    } else {
+        Ok(())
+    }
 }
 
 /// Prevents a bridge from ingesting its own platform post again.

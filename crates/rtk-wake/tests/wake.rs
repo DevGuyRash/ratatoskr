@@ -4,6 +4,7 @@ use rtk_types::{
 };
 use rtk_wake::*;
 use std::collections::BTreeSet;
+static NO_CYCLES: WakeCycleDetector = WakeCycleDetector::new(DurationMs::from_secs(60), 4096);
 
 fn principal(n: u128) -> PrincipalId {
     PrincipalId::from_bytes(n.to_le_bytes())
@@ -46,7 +47,7 @@ fn grant_input<'a>(
         group: None,
         role: None,
         message_seq: Some(Seq(1)),
-        quarantined: false,
+        cycles: &NO_CYCLES,
     }
 }
 fn dispatch_input<'a>(request: &'a WakeRequest, rights: &'a WakeRights) -> DispatchInput<'a> {
@@ -54,6 +55,8 @@ fn dispatch_input<'a>(request: &'a WakeRequest, rights: &'a WakeRights) -> Dispa
         message_id: digest(1),
         request,
         target: principal(2),
+        sender: principal(1),
+        cycles: &NO_CYCLES,
         broker_grant: Some(WakeLevel::Interrupt),
         consent_ceiling: WakeLevel::Interrupt,
         local_policy_ceiling: WakeLevel::Interrupt,
@@ -396,4 +399,46 @@ fn pings_fetch_without_activating_and_slots_are_released() {
     );
     slots.finish();
     assert_eq!(slots.try_start(), Ok(()));
+}
+
+#[test]
+fn loop_quarantine_is_enforced_by_broker_and_endpoint_without_holding_other_members() {
+    let mut cycles = WakeCycleDetector::default();
+    for _ in 0..2 {
+        cycles
+            .record_edge(time(1), principal(1), principal(2))
+            .unwrap();
+        cycles
+            .record_edge(time(1), principal(2), principal(1))
+            .unwrap();
+    }
+    let role = rights(WakeLevel::Urgent);
+    let mut budgets = WakeBudgetLedger::new(budget(10), budget(10));
+    let mut coalescer = WakeCoalescer::new(DurationMs::ZERO);
+    for (sender, target, quarantined) in [(1, 2, true), (2, 3, true), (3, 4, false)] {
+        let request = WakeRequest::new(WakeLevel::Urgent, [principal(target)]).unwrap();
+        let mut input = grant_input(&request, &role, &mut budgets, &mut coalescer);
+        input.cycles = &cycles;
+        input.sender = principal(sender);
+        input.recipient = principal(target);
+        assert_eq!(
+            grant_wake(input).unwrap().granted,
+            if quarantined {
+                WakeLevel::None
+            } else {
+                WakeLevel::Urgent
+            }
+        );
+        let mut endpoint = EndpointWakeState::new(budget(1));
+        let mut input = dispatch_input(&request, &role);
+        input.cycles = &cycles;
+        input.sender = principal(sender);
+        input.target = principal(target);
+        let result = dispatch_wake(&mut endpoint, input).unwrap();
+        assert_eq!(matches!(result, DispatchDecision::Held { .. }), quarantined);
+        assert_eq!(
+            matches!(result, DispatchDecision::Wake { .. }),
+            !quarantined
+        );
+    }
 }
