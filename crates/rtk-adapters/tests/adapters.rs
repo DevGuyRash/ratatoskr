@@ -8,7 +8,9 @@ use rtk_adapters::hooks::{
     INBOX_FETCH_COMMAND, install_claude_hooks, install_codex_notify, uninstall_claude_hooks,
     uninstall_codex_notify,
 };
-use rtk_adapters::profile::{AssistantClassification, AssistantKind, ClassificationStatus};
+use rtk_adapters::profile::{
+    AdapterProfile, AssistantClassification, AssistantKind, ClassificationStatus,
+};
 use rtk_adapters::pty::{
     BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END, InjectionReceipt, ScreenPattern, ScreenState,
     TierCDecision, TierCEnvelope, TierCListing, TierCWrapper, frame_quoted_message,
@@ -176,6 +178,12 @@ fn a1_unexamined_floor_is_explicit() {
         classification.wake,
         ClassificationStatus::Unexamined
     ));
+    let unlisted = AssistantKind::parse_name("new-harness").unwrap();
+    assert!(unlisted.is_a1_assistant());
+    assert_eq!(
+        AdapterProfile::tier_c(ReachClass::R3).wake_tier,
+        rtk_types::WakeTier::C
+    );
 }
 
 #[test]
@@ -287,6 +295,21 @@ fn tier_c_rejects_digest_mismatch_bad_signature_and_interrupt() {
         bad_listing.verify(),
         Err(rtk_adapters::AdapterError::ListingSignatureInvalid)
     ));
+    let mut rng = SeededRng::from_u64(44);
+    let signer_a = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let signer_b = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let threshold_listing = TierCListing::sign_threshold(
+        "fake",
+        "1.0.0",
+        sha256(b"threshold artifact"),
+        TierCEnvelope::new("C", "token", "default").unwrap(),
+        ScreenPattern::literal("READY\n").unwrap(),
+        Timestamp::from_millis(2),
+        2,
+        &[&signer_a, &signer_b],
+    )
+    .unwrap();
+    threshold_listing.verify().unwrap();
     let (wrapper, artifact) = signed_wrapper();
     assert!(matches!(
         TierCWrapper::new(
