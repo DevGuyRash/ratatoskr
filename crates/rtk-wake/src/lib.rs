@@ -13,12 +13,12 @@
 //! minimum; [`WakeBudgetLedger`], [`WakeCoalescer`], [`PingLimiter`] and
 //! [`ActivationLimiter`] keep wake work bounded; [`resolve_role_wake`] implements anycast and
 //! multicast; [`QuorumWake`] and [`WakeCycleDetector`] implement the §6.6 derived patterns;
-//! and [`notification_effect`] keeps Delivered, Flag and Wake costs distinct.
+//! and [`notification_level`] keeps Delivered, Flag and Wake costs distinct.
 #![forbid(unsafe_code)]
 
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId,
-    RequestId, SecretHandleId, Seq, Timestamp, WakeLevel, WakeReason, WakeTier,
+    DurationMs, Generation, HasOutcome, HeaderDigest, Outcome, PrincipalId, Seq, Timestamp,
+    WakeLevel, WakeReason,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,10 +46,8 @@ pub enum WakeError {
     Overloaded,
     /// A message was not validated before a dispatch decision was requested.
     Unvalidated,
-    /// A file-drop item did not pass sidecar signature verification.
-    UnverifiedFile,
-    /// A secret value was offered to a file drop; only its handle may be written.
-    SecretValueInFileDrop,
+    /// The sender was not admitted at the message epoch.
+    NotAdmitted,
     /// A hop count is inconsistent with its parent or exceeds the configured limit.
     InvalidAncestry,
     /// A quorum declaration is not k-of-n.
@@ -70,8 +68,7 @@ impl fmt::Display for WakeError {
             Self::RateLimited => "wake rate limited",
             Self::Overloaded => "wake activation overloaded",
             Self::Unvalidated => "message was not validated",
-            Self::UnverifiedFile => "file-drop message is not verified",
-            Self::SecretValueInFileDrop => "secret value cannot be written to file drop",
+            Self::NotAdmitted => "sender was not admitted",
             Self::InvalidAncestry => "invalid wake ancestry",
             Self::InvalidQuorum => "invalid quorum wake",
             Self::InputTooLarge => "wake input is too large",
@@ -95,10 +92,10 @@ impl HasOutcome for WakeError {
             },
             Self::Overloaded => Outcome::Overloaded,
             Self::NoWillingExecutor => Outcome::NoWillingExecutor,
-            Self::UnverifiedFile => Outcome::SignatureInvalid,
-            Self::MentionRightRequired | Self::SecretValueInFileDrop => Outcome::PolicyDenied,
+            Self::MentionRightRequired => Outcome::PolicyDenied,
             Self::InvalidHeader => Outcome::HeaderMismatch,
             Self::Unvalidated => Outcome::SignatureInvalid,
+            Self::NotAdmitted => Outcome::NotAdmitted,
             Self::InvalidAncestry => Outcome::PolicyDenied,
             Self::InvalidQuorum | Self::InputTooLarge => Outcome::Malformed,
         }
@@ -106,23 +103,49 @@ impl HasOutcome for WakeError {
 }
 
 /// The sender-signed wake fields in a message header. The broker must not mutate this value;
-/// its grant is returned separately in [`BrokerWakeGrant`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// its grant is returned separately in [`WakeGrant`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WakeRequest {
     /// The level the sender asks for.
-    pub wake_requested: WakeLevel,
+    wake_requested: WakeLevel,
     /// Principals in the header's audience that the sender asks to wake.
-    pub wake_targets: BTreeSet<PrincipalId>,
+    wake_targets: BTreeSet<PrincipalId>,
+}
+
+impl<'de> Deserialize<'de> for WakeRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawWakeRequest {
+            wake_requested: WakeLevel,
+            wake_targets: BTreeSet<PrincipalId>,
+        }
+        let raw = RawWakeRequest::deserialize(deserializer)?;
+        Self::new(raw.wake_requested, raw.wake_targets).map_err(serde::de::Error::custom)
+    }
 }
 
 impl WakeRequest {
-    /// Builds a request and rejects the one invalid shape defined by §11.1: `none` with
-    /// targets (or a non-`none` request without a target).
+    /// Builds a request and rejects invalid shapes and oversized explicit fan-out.
     pub fn new(
         wake_requested: WakeLevel,
         targets: impl IntoIterator<Item = PrincipalId>,
     ) -> Result<Self, WakeError> {
+        Self::new_with_max_targets(wake_requested, targets, 256)
+    }
+
+    /// Builds a request with an explicit maximum wake target count.
+    pub fn new_with_max_targets(
+        wake_requested: WakeLevel,
+        targets: impl IntoIterator<Item = PrincipalId>,
+        max_wake_targets: usize,
+    ) -> Result<Self, WakeError> {
         let wake_targets: BTreeSet<_> = targets.into_iter().collect();
+        if wake_targets.len() > max_wake_targets {
+            return Err(WakeError::InputTooLarge);
+        }
         if (wake_requested == WakeLevel::None) != wake_targets.is_empty() {
             return Err(WakeError::InvalidHeader);
         }
@@ -140,6 +163,16 @@ impl WakeRequest {
         }
     }
 
+    /// The requested wake level.
+    pub const fn wake_requested(&self) -> WakeLevel {
+        self.wake_requested
+    }
+
+    /// The signed wake target set.
+    pub fn wake_targets(&self) -> &BTreeSet<PrincipalId> {
+        &self.wake_targets
+    }
+
     /// Checks the header invariant that every wake target is in the public audience.
     pub fn validate_audience(&self, audience: &BTreeSet<PrincipalId>) -> Result<(), WakeError> {
         if self.wake_targets.is_subset(audience) {
@@ -149,16 +182,10 @@ impl WakeRequest {
         }
     }
 
-    /// Whether this request asks for a wake.
-    pub fn is_wake(&self) -> bool {
-        self.wake_requested != WakeLevel::None
+    fn targets(&self, recipient: PrincipalId) -> bool {
+        self.wake_targets.contains(&recipient)
     }
 }
-
-/// Compatibility names used by send and protocol callers.
-pub type WakeMode = WakeRequest;
-/// Compatibility name for the sender-side mode.
-pub type SendWakeMode = WakeRequest;
 
 /// The set of principals a role proof permits a sender to wake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,8 +223,10 @@ pub struct WakeRights {
     pub multicast: bool,
     /// The principals this proof covers.
     pub targets: WakeTargetScope,
-    /// The per-space sequence at which this proof became effective.
-    pub effective_at: Option<Seq>,
+    /// First sequence at which this proof is valid, inclusive.
+    pub valid_from: Option<Seq>,
+    /// Last sequence at which this proof is valid, inclusive.
+    pub valid_until: Option<Seq>,
 }
 
 impl WakeRights {
@@ -208,27 +237,19 @@ impl WakeRights {
             interrupt: false,
             multicast: false,
             targets: WakeTargetScope::default(),
-            effective_at: None,
-        }
-    }
-
-    /// Unrestricted rights for a trusted role snapshot. The caller still supplies budgets.
-    pub fn unrestricted(ceiling: WakeLevel) -> Self {
-        Self {
-            ceiling,
-            interrupt: ceiling == WakeLevel::Interrupt,
-            multicast: false,
-            targets: WakeTargetScope::Any,
-            effective_at: None,
+            valid_from: None,
+            valid_until: None,
         }
     }
 
     /// Whether this proof is valid for a sequenced message.
     pub fn is_effective_for(&self, message_seq: Option<Seq>) -> bool {
-        match (self.effective_at, message_seq) {
-            (Some(at), Some(message)) => message >= at,
-            (Some(_), None) => false,
-            (None, _) => true,
+        match message_seq {
+            Some(message) => {
+                self.valid_from.is_none_or(|from| message >= from)
+                    && self.valid_until.is_none_or(|until| message <= until)
+            }
+            None => self.valid_from.is_none() && self.valid_until.is_none(),
         }
     }
 
@@ -237,141 +258,13 @@ impl WakeRights {
         if requested == WakeLevel::None || !self.targets.allows(target) {
             return WakeLevel::None;
         }
-        let ceiling = if requested == WakeLevel::Interrupt && !self.interrupt {
-            WakeLevel::Urgent.min(self.ceiling)
+        let ordinary_ceiling = self.ceiling.min(WakeLevel::Urgent);
+        let ceiling = if requested == WakeLevel::Interrupt && self.interrupt {
+            WakeLevel::Interrupt
         } else {
-            self.ceiling
+            ordinary_ceiling
         };
         requested.min(ceiling)
-    }
-
-    /// Whether the proof permits a role multicast.
-    pub const fn allows_multicast(&self) -> bool {
-        self.multicast
-    }
-}
-
-/// An authenticated role proof supplied by an endpoint. The proof bytes and signature are
-/// verified by the caller; this value records the already-verified effective rights.
-pub type RoleProof = WakeRights;
-/// Name used by broker callers when passing effective rights.
-pub type EffectiveWakeRights = WakeRights;
-
-/// The adapter mechanism represented by a member's wake tier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WakeTierMechanism {
-    /// Native SDK inside a controlled runtime.
-    Native,
-    /// Lifecycle hook at a turn boundary.
-    Hook,
-    /// Tested PTY wrapper at a positively recognized idle prompt.
-    ProcessWrapper,
-    /// Headless activation run.
-    Activation,
-    /// Skill or tool polling only.
-    Polling,
-    /// Sidecar-verified file drop.
-    FileDrop,
-    /// Human channel, webhook or bridge.
-    BestEffort,
-}
-
-/// Static data for tiers A–G. Dormancy and whether a run is currently active are never part of
-/// this value or published to the directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WakeTierInfo {
-    /// The tier.
-    pub tier: WakeTier,
-    /// How the adapter reaches it.
-    pub mechanism: WakeTierMechanism,
-    /// Whether a validated wake can start or resume semantic work.
-    pub semantic_wake: bool,
-    /// Whether a fresh run can be launched by the adapter.
-    pub launches_run: bool,
-    /// The receipt state a compliant adapter reports, when it can report one.
-    pub receipt: Option<&'static str>,
-}
-
-/// Returns the fixed tier data from §17.1.
-pub const fn wake_tier_info(tier: WakeTier) -> WakeTierInfo {
-    match tier {
-        WakeTier::A => WakeTierInfo {
-            tier,
-            mechanism: WakeTierMechanism::Native,
-            semantic_wake: true,
-            launches_run: false,
-            receipt: Some("injected-into-context"),
-        },
-        WakeTier::B => WakeTierInfo {
-            tier,
-            mechanism: WakeTierMechanism::Hook,
-            semantic_wake: true,
-            launches_run: false,
-            receipt: Some("injected-into-context"),
-        },
-        WakeTier::C => WakeTierInfo {
-            tier,
-            mechanism: WakeTierMechanism::ProcessWrapper,
-            semantic_wake: true,
-            launches_run: false,
-            receipt: Some("written-to-pty"),
-        },
-        WakeTier::D => WakeTierInfo {
-            tier,
-            mechanism: WakeTierMechanism::Activation,
-            semantic_wake: true,
-            launches_run: true,
-            receipt: Some("injected-into-context"),
-        },
-        WakeTier::E => WakeTierInfo {
-            tier,
-            mechanism: WakeTierMechanism::Polling,
-            semantic_wake: false,
-            launches_run: false,
-            receipt: None,
-        },
-        WakeTier::F => WakeTierInfo {
-            tier,
-            mechanism: WakeTierMechanism::FileDrop,
-            semantic_wake: false,
-            launches_run: false,
-            receipt: None,
-        },
-        WakeTier::G => WakeTierInfo {
-            tier,
-            mechanism: WakeTierMechanism::BestEffort,
-            semantic_wake: true,
-            launches_run: false,
-            receipt: None,
-        },
-    }
-}
-
-/// A broker's separately authenticated delivery annotation. `authenticated` is a result of
-/// signature verification by the broker client; rtk-wake intentionally has no crypto or I/O.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrokerWakeGrant {
-    /// The granted level in the delivery annotation.
-    pub wake_granted: WakeLevel,
-    /// The annotation's broker-authentication status, established by the caller.
-    pub authenticated: bool,
-}
-
-impl BrokerWakeGrant {
-    /// A grant produced by a trusted broker path.
-    pub const fn authenticated(wake_granted: WakeLevel) -> Self {
-        Self {
-            wake_granted,
-            authenticated: true,
-        }
-    }
-
-    /// An absent or unverified grant. Endpoints fail closed to `none`.
-    pub const fn unverified() -> Self {
-        Self {
-            wake_granted: WakeLevel::None,
-            authenticated: false,
-        }
     }
 }
 
@@ -387,15 +280,19 @@ pub struct WakeGrant {
     pub reason: Option<WakeReason>,
     /// Whether this message joined an existing coalesced wake window.
     pub coalesced: bool,
+    /// The wake already covering a coalesced message, when there is one.
+    pub coalesced_level: Option<WakeLevel>,
 }
 
 impl WakeGrant {
     /// The typed outcome visible in the sender receipt, if the wake was reduced.
     pub fn outcome(&self) -> Option<Outcome> {
         if self.coalesced {
-            return None;
+            return Some(Outcome::WakeDowngraded {
+                reason: self.reason,
+            });
         }
-        if self.granted == self.requested && !self.coalesced {
+        if self.granted == self.requested {
             return None;
         }
         let reason = self.reason;
@@ -408,33 +305,15 @@ impl WakeGrant {
         )
     }
 
-    /// The receipt text required by §11.2. Coalescing is explicit so it is never silent.
+    /// Exact receipt text from §11.2; the receipt also carries `coalesced_level` when present.
     pub fn receipt_reason(&self) -> Option<String> {
-        if self.coalesced {
-            return Some("coalesced".to_owned());
-        }
         self.outcome()
             .map(|outcome| format!("delivered, {outcome}"))
     }
 }
 
-/// The annotation fields that are signed by a broker in the wire protocol. Signing is left
-/// to the broker; this is only the pure data returned by the decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WakeAnnotation {
-    /// Sequence of the delivery, when the broker has one.
-    pub sequence: Option<Seq>,
-    /// Sequencer generation, when the broker has one.
-    pub generation: Option<Generation>,
-    /// Delivery timestamp supplied by the driver.
-    pub delivered_at: Timestamp,
-    /// The separately authenticated wake grant.
-    pub wake_granted: WakeLevel,
-}
-
-/// A fixed-window counter used for sender, recipient, group, role and ping limits. A zero
-/// capacity is a valid policy that denies every wake. Values are operational policy; the
-/// security bound for dependent guarantees remains the registry in `rtk-types`.
+/// A fixed-window counter used for sender, recipient, group, role and ping limits. A zero-length
+/// window is deny-all; it can never be interpreted as an unlimited policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeBudget {
     capacity: u32,
@@ -454,28 +333,22 @@ impl WakeBudget {
         }
     }
 
-    /// The configured capacity.
-    pub const fn capacity(&self) -> u32 {
-        self.capacity
-    }
-
-    /// The number of tokens still available without advancing time.
-    pub const fn remaining(&self) -> u32 {
-        self.capacity.saturating_sub(self.used)
-    }
-
     /// Returns the remaining tokens at `now`, resetting an expired window.
     pub fn available_at(&mut self, now: Timestamp) -> u32 {
         self.reset_if_expired(now);
-        self.remaining()
+        if self.window.as_millis() == 0 {
+            0
+        } else {
+            self.capacity.saturating_sub(self.used)
+        }
     }
 
     fn reset_if_expired(&mut self, now: Timestamp) {
         let Some(started) = self.window_started else {
             return;
         };
-        if self.window.as_millis() == 0
-            || now.saturating_since(started).as_millis() >= self.window.as_millis()
+        if self.window.as_millis() > 0
+            && now.saturating_since(started).as_millis() >= self.window.as_millis()
         {
             self.used = 0;
             self.window_started = None;
@@ -485,7 +358,7 @@ impl WakeBudget {
     /// Consumes `amount` tokens, returning false without consuming when the budget is short.
     pub fn try_take(&mut self, now: Timestamp, amount: u32) -> bool {
         self.reset_if_expired(now);
-        if amount > self.remaining() {
+        if self.window.as_millis() == 0 || amount > self.capacity.saturating_sub(self.used) {
             return false;
         }
         if amount == 0 {
@@ -499,35 +372,60 @@ impl WakeBudget {
     }
 }
 
-/// Hierarchical sender/recipient/group/role wake budgets. Missing buckets mean that level of
-/// policy is not configured and therefore does not consume a token.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+enum BudgetKey {
+    Sender(PrincipalId),
+    Recipient(PrincipalId),
+    Group(String),
+    Role(String),
+}
+
+/// Hierarchical wake budgets. Sender and recipient buckets are mandatory: unseen principals get
+/// the configured defaults rather than an unlimited path. Group and role buckets stay optional.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeBudgetLedger {
-    sender: BTreeMap<PrincipalId, WakeBudget>,
-    recipient: BTreeMap<PrincipalId, WakeBudget>,
-    group: BTreeMap<String, WakeBudget>,
-    role: BTreeMap<String, WakeBudget>,
+    default_sender: WakeBudget,
+    default_recipient: WakeBudget,
+    buckets: BTreeMap<BudgetKey, WakeBudget>,
+}
+
+impl Default for WakeBudgetLedger {
+    fn default() -> Self {
+        Self::new(
+            WakeBudget::new(0, DurationMs::from_secs(60)),
+            WakeBudget::new(0, DurationMs::from_secs(60)),
+        )
+    }
 }
 
 impl WakeBudgetLedger {
+    /// Creates a ledger with mandatory lazy defaults for sender and recipient principals.
+    pub fn new(default_sender: WakeBudget, default_recipient: WakeBudget) -> Self {
+        Self {
+            default_sender,
+            default_recipient,
+            buckets: BTreeMap::new(),
+        }
+    }
+
     /// Sets a sender bucket.
     pub fn set_sender(&mut self, principal: PrincipalId, budget: WakeBudget) {
-        self.sender.insert(principal, budget);
+        self.buckets.insert(BudgetKey::Sender(principal), budget);
     }
 
     /// Sets a recipient bucket.
     pub fn set_recipient(&mut self, principal: PrincipalId, budget: WakeBudget) {
-        self.recipient.insert(principal, budget);
+        self.buckets.insert(BudgetKey::Recipient(principal), budget);
     }
 
     /// Sets a group-address bucket.
     pub fn set_group(&mut self, group: impl Into<String>, budget: WakeBudget) {
-        self.group.insert(group.into(), budget);
+        self.buckets.insert(BudgetKey::Group(group.into()), budget);
     }
 
     /// Sets a role-address bucket.
     pub fn set_role(&mut self, role: impl Into<String>, budget: WakeBudget) {
-        self.role.insert(role.into(), budget);
+        self.buckets.insert(BudgetKey::Role(role.into()), budget);
     }
 
     /// Atomically consumes one token from each configured applicable bucket.
@@ -539,74 +437,51 @@ impl WakeBudgetLedger {
         group: Option<&str>,
         role: Option<&str>,
     ) -> bool {
-        let mut possible = true;
-        if let Some(bucket) = self.sender.get_mut(&sender) {
-            bucket.available_at(now);
-            possible &= bucket.remaining() >= 1;
-        }
-        if let Some(bucket) = self.recipient.get_mut(&recipient) {
-            bucket.available_at(now);
-            possible &= bucket.remaining() >= 1;
-        }
-        if let Some(key) = group
-            && let Some(bucket) = self.group.get_mut(key)
+        let sender_key = BudgetKey::Sender(sender);
+        let recipient_key = BudgetKey::Recipient(recipient);
+        self.buckets
+            .entry(sender_key.clone())
+            .or_insert_with(|| self.default_sender.clone());
+        self.buckets
+            .entry(recipient_key.clone())
+            .or_insert_with(|| self.default_recipient.clone());
+        let mut keys = vec![sender_key, recipient_key];
+        for key in [
+            group.map(|key| BudgetKey::Group(key.to_owned())),
+            role.map(|key| BudgetKey::Role(key.to_owned())),
+        ]
+        .into_iter()
+        .flatten()
         {
-            bucket.available_at(now);
-            possible &= bucket.remaining() >= 1;
+            if self.buckets.contains_key(&key) {
+                keys.push(key);
+            }
         }
-        if let Some(key) = role
-            && let Some(bucket) = self.role.get_mut(key)
-        {
-            bucket.available_at(now);
-            possible &= bucket.remaining() >= 1;
-        }
-        if !possible {
+        if keys.iter().any(|key| {
+            self.buckets
+                .get_mut(key)
+                .is_none_or(|bucket| bucket.available_at(now) < 1)
+        }) {
             return false;
         }
-        if let Some(bucket) = self.sender.get_mut(&sender) {
-            let _ = bucket.try_take(now, 1);
-        }
-        if let Some(bucket) = self.recipient.get_mut(&recipient) {
-            let _ = bucket.try_take(now, 1);
-        }
-        if let Some(key) = group
-            && let Some(bucket) = self.group.get_mut(key)
-        {
-            let _ = bucket.try_take(now, 1);
-        }
-        if let Some(key) = role
-            && let Some(bucket) = self.role.get_mut(key)
-        {
-            let _ = bucket.try_take(now, 1);
+        for key in keys {
+            if let Some(bucket) = self.buckets.get_mut(&key) {
+                let _ = bucket.try_take(now, 1);
+            }
         }
         true
     }
 }
 
-/// State for the per-recipient wake window. All messages in a live window share one wake.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-recipient wake windows. Higher levels break through lower windows; a refused upgrade
+/// leaves the existing covering wake intact. Briefing contents live in the caller's inbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeCoalescer {
     window: DurationMs,
-    entries: BTreeMap<PrincipalId, CoalescedWake>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct CoalescedWake {
-    started: Timestamp,
-    messages: u32,
-}
-
-/// Result of admitting one message to a wake window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CoalesceResult {
-    /// This is the first message in the window and should create a wake.
-    NewWake,
-    /// The message joins the existing wake and is included in its briefing.
-    Coalesced { message_count: u32 },
+    entries: BTreeMap<PrincipalId, (Timestamp, WakeLevel)>,
 }
 
 impl WakeCoalescer {
-    /// A coalescer with `window` duration.
     pub fn new(window: DurationMs) -> Self {
         Self {
             window,
@@ -614,152 +489,136 @@ impl WakeCoalescer {
         }
     }
 
-    /// Adds one message for `recipient` to its window.
-    pub fn observe(&mut self, now: Timestamp, recipient: PrincipalId) -> CoalesceResult {
-        if let Some(entry) = self.entries.get_mut(&recipient)
-            && self.window.as_millis() > 0
-            && now.saturating_since(entry.started).as_millis() < self.window.as_millis()
-        {
-            entry.messages = entry.messages.saturating_add(1);
-            return CoalesceResult::Coalesced {
-                message_count: entry.messages,
-            };
-        }
-        self.entries.insert(
-            recipient,
-            CoalescedWake {
-                started: now,
-                messages: 1,
-            },
-        );
-        CoalesceResult::NewWake
+    fn covering_level(
+        &mut self,
+        now: Timestamp,
+        recipient: PrincipalId,
+        level: WakeLevel,
+    ) -> Option<WakeLevel> {
+        self.entries
+            .retain(|_, (started, _)| now.saturating_since(*started) < self.window);
+        self.entries
+            .get(&recipient)
+            .and_then(|(_, covering)| (level <= *covering).then_some(*covering))
     }
 
-    /// Drops a recipient's window, for example after the activation consumed its briefing.
+    /// Drops a recipient's window after the adapter consumes its briefing.
     pub fn clear(&mut self, recipient: PrincipalId) {
         self.entries.remove(&recipient);
     }
 }
 
+/// Named broker grant inputs. Consent and quiet hours are evaluated separately for each target.
+pub struct WakeGrantInput<'a> {
+    pub now: Timestamp,
+    pub sender: PrincipalId,
+    pub recipient: PrincipalId,
+    pub request: &'a WakeRequest,
+    pub rights: &'a WakeRights,
+    pub consent_ceiling: WakeLevel,
+    pub quiet_hours_ceiling: WakeLevel,
+    pub budgets: &'a mut WakeBudgetLedger,
+    pub coalescer: &'a mut WakeCoalescer,
+    pub group: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub message_seq: Option<Seq>,
+    /// Loop protection's decision for this participant.
+    pub quarantined: bool,
+}
+
 /// Computes a broker grant for one recipient. The caller signs the returned level in its
 /// delivery annotation and sends the receipt to the sender.
-#[allow(clippy::too_many_arguments)] // each argument is an independent authenticated policy input
-pub fn grant_wake(
-    now: Timestamp,
-    sender: PrincipalId,
-    recipient: PrincipalId,
-    request: &WakeRequest,
-    rights: &WakeRights,
-    consent_ceiling: WakeLevel,
-    quiet_hours_ceiling: WakeLevel,
-    budgets: &mut WakeBudgetLedger,
-    coalescer: &mut WakeCoalescer,
-    group: Option<&str>,
-    role: Option<&str>,
-) -> Result<WakeGrant, WakeError> {
-    if request.wake_requested == WakeLevel::None {
+pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
+    let WakeGrantInput {
+        now,
+        sender,
+        recipient,
+        request,
+        rights,
+        consent_ceiling,
+        quiet_hours_ceiling,
+        budgets,
+        coalescer,
+        group,
+        role,
+        message_seq,
+        quarantined,
+    } = input;
+    let requested = if request.targets(recipient) {
+        request.wake_requested()
+    } else {
+        WakeLevel::None
+    };
+    if requested == WakeLevel::None {
         return Ok(WakeGrant {
             requested: WakeLevel::None,
             granted: WakeLevel::None,
             reason: None,
             coalesced: false,
+            coalesced_level: None,
         });
     }
-    if !request.wake_targets.contains(&recipient) {
-        return Err(WakeError::InvalidHeader);
-    }
-
-    let authorized = rights.authorized_level(request.wake_requested, recipient);
+    let authorized = if quarantined || !rights.is_effective_for(message_seq) {
+        WakeLevel::None
+    } else {
+        rights.authorized_level(requested, recipient)
+    };
     if authorized == WakeLevel::None {
         return Ok(WakeGrant {
-            requested: request.wake_requested,
+            requested,
             granted: WakeLevel::None,
             reason: Some(WakeReason::NoRight),
             coalesced: false,
+            coalesced_level: None,
         });
     }
 
     let mut granted = authorized;
-    let mut reason = (granted < request.wake_requested).then_some(WakeReason::NoRight);
+    let mut reason = (granted < requested).then_some(WakeReason::NoRight);
     if consent_ceiling < granted {
         granted = consent_ceiling;
         reason = Some(WakeReason::RecipientPolicy);
     }
     if quiet_hours_ceiling < granted {
         granted = quiet_hours_ceiling;
-        reason = Some(WakeReason::RateLimit);
+        reason = Some(WakeReason::RecipientPolicy);
     }
     if granted == WakeLevel::None {
         return Ok(WakeGrant {
-            requested: request.wake_requested,
+            requested,
             granted,
             reason,
             coalesced: false,
+            coalesced_level: None,
         });
     }
 
-    if let CoalesceResult::Coalesced { .. } = coalescer.observe(now, recipient) {
+    if let Some(covering_level) = coalescer.covering_level(now, recipient, granted) {
         return Ok(WakeGrant {
-            requested: request.wake_requested,
+            requested,
             granted: WakeLevel::None,
-            reason: None,
+            reason: reason.or(Some(WakeReason::RateLimit)),
             coalesced: true,
+            coalesced_level: Some(covering_level),
         });
     }
     if !budgets.try_consume(now, sender, recipient, group, role) {
-        coalescer.clear(recipient);
         return Ok(WakeGrant {
-            requested: request.wake_requested,
+            requested,
             granted: WakeLevel::None,
             reason: Some(WakeReason::RateLimit),
             coalesced: false,
+            coalesced_level: None,
         });
     }
+    coalescer.entries.insert(recipient, (now, granted));
     Ok(WakeGrant {
-        requested: request.wake_requested,
+        requested,
         granted,
         reason,
         coalesced: false,
+        coalesced_level: None,
     })
-}
-
-/// Computes grants for every target in a request. A failed fan-out decision does not partially
-/// consume the supplied hygiene state: grants are evaluated on a clone and committed together.
-#[allow(clippy::too_many_arguments)] // mirrors the per-delivery broker decision inputs
-pub fn grant_wakes(
-    now: Timestamp,
-    sender: PrincipalId,
-    request: &WakeRequest,
-    rights: &WakeRights,
-    consent_ceiling: WakeLevel,
-    quiet_hours_ceiling: WakeLevel,
-    budgets: &mut WakeBudgetLedger,
-    coalescer: &mut WakeCoalescer,
-    group: Option<&str>,
-    role: Option<&str>,
-) -> Result<BTreeMap<PrincipalId, WakeGrant>, WakeError> {
-    let mut trial_budgets = budgets.clone();
-    let mut trial_coalescer = coalescer.clone();
-    let mut grants = BTreeMap::new();
-    for recipient in &request.wake_targets {
-        let grant = grant_wake(
-            now,
-            sender,
-            *recipient,
-            request,
-            rights,
-            consent_ceiling,
-            quiet_hours_ceiling,
-            &mut trial_budgets,
-            &mut trial_coalescer,
-            group,
-            role,
-        )?;
-        grants.insert(*recipient, grant);
-    }
-    *budgets = trial_budgets;
-    *coalescer = trial_coalescer;
-    Ok(grants)
 }
 
 /// Resolves a role address to one claimant (anycast) or every member (multicast).
@@ -775,7 +634,7 @@ pub fn resolve_role_wake(
         return Err(WakeError::NoWillingExecutor);
     }
     if multicast_requested {
-        if !rights.allows_multicast() {
+        if !rights.multicast {
             return Err(WakeError::MulticastRightRequired);
         }
         if all_members
@@ -792,58 +651,34 @@ pub fn resolve_role_wake(
     if fanout_cap == 0 {
         return Err(WakeError::Overloaded);
     }
-    let mut unique: BTreeSet<_> = all_members
+    let unique: BTreeSet<_> = all_members
         .into_iter()
         .filter(|member| rights.targets.allows(*member))
         .collect();
-    let selected = claimant
-        .filter(|candidate| unique.contains(candidate))
-        .or_else(|| unique.pop_first());
+    let selected = claimant.filter(|candidate| unique.contains(candidate));
     selected
         .map(|value| vec![value])
         .ok_or(WakeError::NoWillingExecutor)
-}
-
-/// The result of the endpoint's four-way dispatch minimum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DispatchLevel {
-    /// An inbox entry and local flags only.
-    None,
-    /// A normal or urgent wake can brief or activate an agent.
-    Wake(WakeLevel),
-    /// A two-phase cooperative interrupt notification.
-    Interrupt,
-}
-
-impl DispatchLevel {
-    /// The represented wake level.
-    pub const fn level(self) -> WakeLevel {
-        match self {
-            Self::None => WakeLevel::None,
-            Self::Wake(level) => level,
-            Self::Interrupt => WakeLevel::Interrupt,
-        }
-    }
 }
 
 /// The endpoint minimum from §11.2. `role_rights` is applied last and can never be raised by
 /// a hostile broker grant or a permissive consent manifest.
 pub fn minimum_dispatch_level(
     requested: WakeLevel,
-    broker_granted: BrokerWakeGrant,
+    broker_granted: Option<WakeLevel>,
     consent_ceiling: WakeLevel,
     local_policy_ceiling: WakeLevel,
     role_rights: &WakeRights,
     target: PrincipalId,
     message_seq: Option<Seq>,
 ) -> WakeLevel {
-    if !broker_granted.authenticated || !role_rights.is_effective_for(message_seq) {
+    if broker_granted.is_none() || !role_rights.is_effective_for(message_seq) {
         return WakeLevel::None;
     }
     let role_level = role_rights.authorized_level(requested, target);
     [
         requested,
-        broker_granted.wake_granted,
+        broker_granted.unwrap_or(WakeLevel::None),
         consent_ceiling,
         local_policy_ceiling,
         role_level,
@@ -893,47 +728,16 @@ pub struct NotificationFlags {
     pub replied_to: bool,
 }
 
-impl NotificationFlags {
-    /// Removes flags pointing at a burned message.
-    pub const fn deleted_on_burn(self) -> Self {
-        Self {
-            mentioned: false,
-            replied_to: false,
-        }
-    }
-
-    /// Whether either local flag is present.
-    pub const fn any(self) -> bool {
-        self.mentioned || self.replied_to
-    }
-}
-
-/// An owned target-bearing view of the sender's signed header for endpoint dispatch. Owning the
-/// header makes it impossible for a caller to pass a level from one header and targets from
-/// another message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WakeRequestView {
-    /// The sender-signed request.
-    pub header: WakeRequest,
-    /// The recipient being evaluated.
-    pub target: PrincipalId,
-}
-
-impl WakeRequestView {
-    /// Creates a view for one recipient.
-    pub const fn new(header: WakeRequest, target: PrincipalId) -> Self {
-        Self { header, target }
-    }
-}
-
 /// Input to [`dispatch_wake`].
 pub struct DispatchInput<'a> {
     /// The message identifier used for endpoint replay deduplication.
     pub message_id: HeaderDigest,
     /// The sender's wake request from the signed header.
-    pub request: WakeRequestView,
+    pub request: &'a WakeRequest,
+    /// The recipient being evaluated.
+    pub target: PrincipalId,
     /// The broker annotation, verified separately from the header.
-    pub broker_grant: BrokerWakeGrant,
+    pub broker_grant: Option<WakeLevel>,
     /// Recipient consent manifest ceiling.
     pub consent_ceiling: WakeLevel,
     /// Endpoint local policy ceiling.
@@ -950,54 +754,20 @@ pub struct DispatchInput<'a> {
     pub flags: NotificationFlags,
     /// Current decision time; used only for a cooperative interrupt deadline.
     pub now: Timestamp,
-    /// Optional interrupt deadline selected by the adapter.
-    pub interrupt_deadline: Option<Timestamp>,
-    /// Keeps the lifetime tied to the endpoint call; no hidden state is retained.
-    _marker: std::marker::PhantomData<&'a ()>,
-}
-
-impl<'a> DispatchInput<'a> {
-    /// Constructs an input without a hidden allocation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        message_id: HeaderDigest,
-        request: WakeRequestView,
-        broker_grant: BrokerWakeGrant,
-        consent_ceiling: WakeLevel,
-        local_policy_ceiling: WakeLevel,
-        role_proof: &'a WakeRights,
-        message_seq: Option<Seq>,
-        validation: MessageValidation,
-        gate: DispatchGate,
-        flags: NotificationFlags,
-        now: Timestamp,
-        interrupt_deadline: Option<Timestamp>,
-    ) -> Self {
-        Self {
-            message_id,
-            request,
-            broker_grant,
-            consent_ceiling,
-            local_policy_ceiling,
-            role_proof,
-            message_seq,
-            validation,
-            gate,
-            flags,
-            now,
-            interrupt_deadline,
-            _marker: std::marker::PhantomData,
-        }
-    }
+    /// Deadline selected by the adapter for an interrupt.
+    pub interrupt_deadline: Timestamp,
 }
 
 /// The action an endpoint may take after validation and the wake minimum.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DispatchDecision {
-    /// Invalid or held content stays in the inbox and never reaches the model.
-    Held {
-        /// The typed reason, when a dispatch gate explicitly burned the message.
+    /// A burned message is discarded and all of its flags deleted.
+    Discarded {
         outcome: Outcome,
+        flags: NotificationFlags,
+    },
+    /// Held content stays in the inbox and never reaches the model.
+    Held {
         /// Flags still visible locally.
         flags: NotificationFlags,
     },
@@ -1012,7 +782,7 @@ pub enum DispatchDecision {
     },
     /// Start the two-phase cooperative interrupt.
     Interrupt {
-        deadline: Option<Timestamp>,
+        deadline: Timestamp,
         flags: NotificationFlags,
     },
 }
@@ -1033,11 +803,6 @@ impl EndpointWakeState {
             pings: PingLimiter::new(ping_budget),
         }
     }
-
-    /// Whether this message ID has already been accepted for delivery.
-    pub fn has_seen(&self, message_id: HeaderDigest) -> bool {
-        self.seen.contains(&message_id)
-    }
 }
 
 /// Applies validation, replay deduplication, the four-way minimum and dispatch gates. The
@@ -1047,15 +812,13 @@ pub fn dispatch_wake(
     state: &mut EndpointWakeState,
     input: DispatchInput<'_>,
 ) -> Result<DispatchDecision, WakeError> {
-    if !input.validation.is_valid() {
+    if !input.validation.signature_valid {
         return Err(WakeError::Unvalidated);
     }
-    if !input
-        .request
-        .header
-        .wake_targets
-        .contains(&input.request.target)
-    {
+    if !input.validation.sender_admitted {
+        return Err(WakeError::NotAdmitted);
+    }
+    if !input.validation.header_honest {
         return Err(WakeError::InvalidHeader);
     }
     if !state.seen.insert(input.message_id) {
@@ -1063,27 +826,28 @@ pub fn dispatch_wake(
     }
     match input.gate {
         DispatchGate::Burned => {
-            return Ok(DispatchDecision::Held {
+            return Ok(DispatchDecision::Discarded {
                 outcome: Outcome::BurnedBeforeDelivery,
-                flags: input.flags,
+                flags: NotificationFlags::default(),
             });
         }
         DispatchGate::Held => {
-            return Ok(DispatchDecision::Held {
-                outcome: Outcome::DeclinedByRecipientPolicy,
-                flags: input.flags,
-            });
+            return Ok(DispatchDecision::Held { flags: input.flags });
         }
         DispatchGate::Ready => {}
     }
 
     let level = minimum_dispatch_level(
-        input.request.header.wake_requested,
+        if input.request.targets(input.target) {
+            input.request.wake_requested()
+        } else {
+            WakeLevel::None
+        },
         input.broker_grant,
         input.consent_ceiling,
         input.local_policy_ceiling,
         input.role_proof,
-        input.request.target,
+        input.target,
         input.message_seq,
     );
     Ok(match level {
@@ -1137,92 +901,25 @@ pub struct ActivationLimiter {
     active: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ActivationDecision {
-    /// A slot was reserved; the adapter may launch after validation.
-    Launch,
-    /// No slot was available; the caller reports `overloaded`.
-    Overloaded,
-}
-
 impl ActivationLimiter {
     /// A limiter with at most `limit` concurrent launches.
     pub const fn new(limit: usize) -> Self {
         Self { limit, active: 0 }
     }
 
-    /// Current number of reserved slots.
-    pub const fn active(&self) -> usize {
-        self.active
-    }
-
     /// Attempts to reserve one slot.
-    pub fn try_start(&mut self) -> ActivationDecision {
+    pub fn try_start(&mut self) -> Result<(), WakeError> {
         if self.active >= self.limit {
-            ActivationDecision::Overloaded
+            Err(WakeError::Overloaded)
         } else {
             self.active = self.active.saturating_add(1);
-            ActivationDecision::Launch
+            Ok(())
         }
     }
 
     /// Releases one slot. Extra releases are ignored rather than panicking at a shutdown edge.
     pub fn finish(&mut self) {
         self.active = self.active.saturating_sub(1);
-    }
-}
-
-/// Static and runtime activation properties. Runtime dormancy is intentionally not published;
-/// this value is a local adapter input only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentActivation {
-    /// The card's static declaration.
-    pub dormant_capable: bool,
-    /// Local runtime state.
-    pub dormant: bool,
-    /// The declared wake tier.
-    pub tier: WakeTier,
-}
-
-/// The seven-item briefing passed to an activation adapter. Secret values never appear here.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivationBriefing {
-    /// Unread messages.
-    pub unread_messages: Vec<MessageRef>,
-    /// Active notices, already reduced to non-secret text or IDs by the caller.
-    pub active_notices: Vec<String>,
-    /// Open requests.
-    pub open_requests: Vec<RequestId>,
-    /// Followed register values, represented by their public projection.
-    pub followed_registers: Vec<String>,
-    /// Secret handles and allowed use classes, never secret values.
-    pub secret_handles: Vec<BriefingSecretHandle>,
-    /// Inherited constraints.
-    pub inherited_constraints: Vec<String>,
-    /// Local flags.
-    pub flags: NotificationFlags,
-}
-
-/// A handle shown in a briefing. Only the opaque ID and use classes cross this boundary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BriefingSecretHandle {
-    /// The opaque handle ID.
-    pub id: SecretHandleId,
-    /// Use classes available to the agent.
-    pub use_classes: Vec<rtk_types::UseClass>,
-}
-
-/// Decides whether a validated wake may trigger a dormant activation.
-pub fn activation_decision(
-    activation: AgentActivation,
-    limiter: &mut ActivationLimiter,
-) -> Result<Option<ActivationDecision>, WakeError> {
-    if !activation.dormant || !activation.dormant_capable || activation.tier != WakeTier::D {
-        return Ok(None);
-    }
-    match limiter.try_start() {
-        ActivationDecision::Launch => Ok(Some(ActivationDecision::Launch)),
-        ActivationDecision::Overloaded => Err(WakeError::Overloaded),
     }
 }
 
@@ -1413,79 +1110,18 @@ pub enum NotificationLevel {
     /// Routing and an inbox entry.
     Delivered,
     /// A local mention or reply flag; no broker wake and no wake budget.
-    Flag(FlagKind),
+    Flag,
     /// A broker-mediated wake.
     Wake(WakeLevel),
 }
 
-/// Which local flag was computed from the sealed body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FlagKind {
-    /// A verified mention.
-    Mentioned,
-    /// A verified reply to the recipient's message.
-    RepliedTo,
-    /// Both local flags were computed for this message.
-    MentionedAndRepliedTo,
-}
-
-/// Observable recipient effects of one notification level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotificationEffect {
-    /// An inbox entry is written.
-    pub inbox_entry: bool,
-    /// A local flag is set.
-    pub flag: Option<FlagKind>,
-    /// Broker routing is needed.
-    pub broker_involved: bool,
-    /// A wake budget token is consumed.
-    pub wake_budget_spent: bool,
-    /// A model run may start after validation and dispatch gates.
-    pub starts_model_run: bool,
-}
-
-/// Maps a notification level to the exact delivery behavior.
-pub fn notification_effect(level: NotificationLevel) -> NotificationEffect {
-    match level {
-        NotificationLevel::Delivered => NotificationEffect {
-            inbox_entry: true,
-            flag: None,
-            broker_involved: true,
-            wake_budget_spent: false,
-            starts_model_run: false,
-        },
-        NotificationLevel::Flag(flag) => NotificationEffect {
-            inbox_entry: true,
-            flag: Some(flag),
-            broker_involved: false,
-            wake_budget_spent: false,
-            starts_model_run: false,
-        },
-        NotificationLevel::Wake(level) => NotificationEffect {
-            inbox_entry: true,
-            flag: None,
-            broker_involved: true,
-            wake_budget_spent: level != WakeLevel::None,
-            starts_model_run: level != WakeLevel::None,
-        },
-    }
-}
-
 /// Selects the highest notification level caused by one delivered message. Flags are local;
 /// a wake takes precedence when the broker grant and endpoint minimum are non-`none`.
-pub fn notification_level(
-    dispatched: WakeLevel,
-    mentioned: bool,
-    replied_to: bool,
-) -> NotificationLevel {
+pub fn notification_level(dispatched: WakeLevel, flags: NotificationFlags) -> NotificationLevel {
     if dispatched != WakeLevel::None {
         NotificationLevel::Wake(dispatched)
-    } else if mentioned && replied_to {
-        NotificationLevel::Flag(FlagKind::MentionedAndRepliedTo)
-    } else if mentioned {
-        NotificationLevel::Flag(FlagKind::Mentioned)
-    } else if replied_to {
-        NotificationLevel::Flag(FlagKind::RepliedTo)
+    } else if flags.mentioned || flags.replied_to {
+        NotificationLevel::Flag
     } else {
         NotificationLevel::Delivered
     }
@@ -1579,14 +1215,6 @@ impl MentionRateLimiter {
         }
     }
 
-    /// Creates independent group and role mention budgets.
-    pub fn new_with_budgets(group_budget: WakeBudget, role_budget: WakeBudget) -> Self {
-        Self {
-            group_budget,
-            role_budget,
-        }
-    }
-
     /// Admits one group mention.
     pub fn admit_group(&mut self, now: Timestamp) -> bool {
         self.group_budget.try_take(now, 1)
@@ -1595,11 +1223,6 @@ impl MentionRateLimiter {
     /// Admits one role mention.
     pub fn admit_role(&mut self, now: Timestamp) -> bool {
         self.role_budget.try_take(now, 1)
-    }
-
-    /// Backwards-compatible short name for a group mention.
-    pub fn admit(&mut self, now: Timestamp) -> bool {
-        self.admit_group(now)
     }
 }
 
@@ -1677,7 +1300,8 @@ pub fn resolve_mention(
                     interrupt: request.wake_requested == WakeLevel::Interrupt,
                     multicast: request.multicast_right,
                     targets: WakeTargetScope::Any,
-                    effective_at: None,
+                    valid_from: None,
+                    valid_until: None,
                 },
                 fanout_cap,
             )?
@@ -1690,185 +1314,4 @@ pub fn resolve_mention(
         wake_targets,
         role_membership_epoch: role_epoch,
     })
-}
-
-/// A sidecar-verified inbox write. The inbox itself is owned by the broker/endpoint adapter;
-/// this decision prevents local untrusted writers from bypassing signed delivery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InboxWriteSource {
-    /// The broker accepted a sender-signed message.
-    BrokerSigned,
-    /// A file-drop sidecar verified a sender-signed message.
-    VerifiedFileDrop,
-    /// Any direct local writer, including a model process.
-    UntrustedLocal,
-}
-
-/// Authorizes an inbox write.
-pub fn authorize_inbox_write(
-    source: InboxWriteSource,
-    signature_valid: bool,
-) -> Result<(), WakeError> {
-    match source {
-        InboxWriteSource::BrokerSigned | InboxWriteSource::VerifiedFileDrop if signature_valid => {
-            Ok(())
-        }
-        InboxWriteSource::VerifiedFileDrop => Err(WakeError::UnverifiedFile),
-        InboxWriteSource::BrokerSigned | InboxWriteSource::UntrustedLocal => {
-            Err(WakeError::UnverifiedFile)
-        }
-    }
-}
-
-/// Content permitted in a file drop. Secret envelopes are represented only by an opaque handle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FileDropContent {
-    /// Ordinary verified message content, whose bytes remain with the sidecar.
-    VerifiedMessage,
-    /// A secret message represented by its handle.
-    SecretHandle(SecretHandleId),
-}
-
-/// Decides what a verified sidecar may write to a file drop.
-pub fn file_drop_write(
-    signature_valid: bool,
-    contains_secret_value: bool,
-    secret_handle: Option<SecretHandleId>,
-) -> Result<FileDropContent, WakeError> {
-    if !signature_valid {
-        return Err(WakeError::UnverifiedFile);
-    }
-    if contains_secret_value {
-        return Err(WakeError::SecretValueInFileDrop);
-    }
-    Ok(secret_handle.map_or(
-        FileDropContent::VerifiedMessage,
-        FileDropContent::SecretHandle,
-    ))
-}
-
-/// Built-in AIPass defect report, routed to an owner role.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DefectReport {
-    /// Owner role that receives the report.
-    pub owner_role: String,
-    /// Target component or operation.
-    pub target: String,
-    /// Reproduction steps.
-    pub steps_to_reproduce: String,
-    /// What happened.
-    pub observed: String,
-    /// What should have happened.
-    pub expected: String,
-    /// Caller-defined severity.
-    pub severity: String,
-}
-
-impl DefectReport {
-    /// The wire kind for the report.
-    pub const fn kind(&self) -> Kind {
-        Kind::DefectReport
-    }
-}
-
-/// Error-watcher state. It emits a report on the first occurrence and on every recurrence at
-/// the configured threshold, allowing the caller to route escalation through the owner role.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ErrorWatcher {
-    threshold: u32,
-    fingerprints: BTreeMap<String, u32>,
-}
-
-impl ErrorWatcher {
-    /// Creates a watcher. A threshold of zero is treated as one.
-    pub fn new(threshold: u32) -> Self {
-        Self {
-            threshold: threshold.max(1),
-            fingerprints: BTreeMap::new(),
-        }
-    }
-
-    /// Records an error and emits a report on recurrence at the threshold.
-    pub fn observe(
-        &mut self,
-        fingerprint: impl Into<String>,
-        report: DefectReport,
-    ) -> Result<Option<DefectReport>, WakeError> {
-        let fingerprint = fingerprint.into();
-        if fingerprint.len() > 256 {
-            return Err(WakeError::InputTooLarge);
-        }
-        let count = self.fingerprints.entry(fingerprint).or_default();
-        *count = count.saturating_add(1);
-        if *count == 1 || *count >= self.threshold {
-            Ok(Some(report))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-/// A compact hygiene bundle for callers that want one deterministic state object. It does not
-/// perform activation, file I/O or signing; it only joins the bounded decisions above.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WakeHygiene {
-    /// Hierarchical sender/recipient budgets.
-    pub budgets: WakeBudgetLedger,
-    /// Per-recipient coalescing state.
-    pub coalescer: WakeCoalescer,
-    /// Local ping limiter.
-    pub pings: PingLimiter,
-    /// Group mention limiter.
-    pub mentions: MentionRateLimiter,
-    /// Activation concurrency cap.
-    pub activations: ActivationLimiter,
-    /// Maximum role/group fan-out.
-    pub fanout_cap: usize,
-}
-
-impl WakeHygiene {
-    /// Builds the hygiene state from explicit operational policy.
-    pub fn new(
-        wake_window: DurationMs,
-        ping_budget: WakeBudget,
-        mention_budget: WakeBudget,
-        activation_limit: usize,
-        fanout_cap: usize,
-    ) -> Self {
-        Self {
-            budgets: WakeBudgetLedger::default(),
-            coalescer: WakeCoalescer::new(wake_window),
-            pings: PingLimiter::new(ping_budget),
-            mentions: MentionRateLimiter::new(mention_budget),
-            activations: ActivationLimiter::new(activation_limit),
-            fanout_cap,
-        }
-    }
-
-    /// Attempts one activation, returning the exact `overloaded` outcome when full.
-    pub fn activate(&mut self) -> Result<ActivationDecision, WakeError> {
-        match self.activations.try_start() {
-            ActivationDecision::Launch => Ok(ActivationDecision::Launch),
-            ActivationDecision::Overloaded => Err(WakeError::Overloaded),
-        }
-    }
-}
-
-/// A minimal two-phase interrupt state held by an adapter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InterruptState {
-    /// Notification has been sent and the agent has until `deadline` to reach a safe point.
-    Notified { deadline: Timestamp },
-    /// The agent reached a safe point.
-    SafePointReached,
-    /// The deadline passed without a safe point.
-    CouldNotStop,
-}
-
-/// Advances a cooperative interrupt without reading a clock.
-pub fn evaluate_interrupt(state: InterruptState, now: Timestamp) -> InterruptState {
-    match state {
-        InterruptState::Notified { deadline } if now >= deadline => InterruptState::CouldNotStop,
-        other => other,
-    }
 }
