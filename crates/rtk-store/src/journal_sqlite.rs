@@ -33,6 +33,24 @@ impl SqliteJournalStore {
 }
 
 impl crate::JournalStore for SqliteJournalStore {
+    async fn scopes(&self) -> StoreResult<Vec<Scope>> {
+        self.database
+            .read(|db| {
+                let mut q = db
+                    .prepare("SELECT scope FROM journal_heads ORDER BY scope")
+                    .map_err(sqlite_error)?;
+                let rows = q
+                    .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(sqlite_error)?;
+                rows.map(|r| {
+                    rtk_codec::from_slice(&r.map_err(sqlite_error)?)
+                        .map_err(|e| StoreError::Invalid(e.to_string()))
+                })
+                .collect()
+            })
+            .await
+    }
+
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         self.database
             .read(move |guard| {
@@ -59,7 +77,7 @@ impl crate::JournalStore for SqliteJournalStore {
                 let mut statement = guard
                     .prepare(
                         "SELECT position, generation, prev_hash, dedup_key, body, hash
-                 FROM journal_entries WHERE scope = ?1 AND position >= ?2
+                 FROM journal_entries WHERE scope = ?1 AND position >= ?2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=?1),0)
                  ORDER BY position LIMIT ?3",
                     )
                     .map_err(sqlite_error)?;
@@ -139,14 +157,18 @@ impl crate::JournalStore for SqliteJournalStore {
         &self,
         scope: Scope,
         position: u64,
-        generation: Generation,
+        lease: crate::SequencerLease,
         prev_hash: EntryHash,
         dedup_key: DedupKey,
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
+        let generation = lease.generation;
         self.database.write(scope, move |tx| {
         let key = encode_scope(scope)?;
 
+        let current = load_head(tx, scope, &key)?;
+        let holder=load_holder_tx(tx,&key)?.unwrap_or_else(||vec![0;32]);
+        if generation!=current.generation || holder!=lease.holder.as_bytes() { return Err(StoreError::Fenced); }
         let dedup = tx
             .query_row(
                 "SELECT position, generation, prev_hash, dedup_key, body, hash
@@ -168,10 +190,10 @@ impl crate::JournalStore for SqliteJournalStore {
             let entry = decode_entry(
                 scope, position, generation, &prev_hash, &dedup_key, body, &hash,
             )?;
+            if entry.position()>current.position || (entry.position()==current.position && entry.hash()!=current.hash) {return Err(StoreError::Invalid("dedup entry is outside the committed head".into()));}
             return Ok(AppendOutcome::Deduplicated(entry));
         }
 
-        let current = load_head(tx, scope, &key)?;
         let expected = current
             .position
             .checked_add(1)
@@ -267,9 +289,10 @@ fn load_holder_tx(tx: &Connection, key: &[u8]) -> StoreResult<Option<Vec<u8>>> {
     tx.query_row(
         "SELECT holder FROM journal_heads WHERE scope=?1",
         params![key],
-        |row| row.get(0),
+        |row| row.get::<_, Option<Vec<u8>>>(0),
     )
     .optional()
+    .map(|value| value.flatten())
     .map_err(sqlite_error)
 }
 

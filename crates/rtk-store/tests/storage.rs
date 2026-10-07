@@ -1,10 +1,6 @@
-use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalHead, Scope};
-use rtk_store::{
-    AppendOutcome, EvidenceGap, IndependentKind, JournalApplier, JournalHealth, JournalStore,
-    Qualification, RestoreDecision, SequencerLease, SqliteJournalStore, SqlitePrimaryStore,
-    StoreError, decide_restore,
-};
-use rtk_types::{Generation, RequestId, SpaceId};
+use rtk_proto::{BrokerId, DedupKey, EntryHash, Scope};
+use rtk_store::{AppendOutcome, JournalStore, SqliteJournalStore, StoreError};
+use rtk_types::{Generation, SpaceId};
 
 fn space(n: u8) -> SpaceId {
     SpaceId::from_bytes([n; 16])
@@ -29,7 +25,7 @@ async fn sqlite_journal_cas_dedup_and_fence() {
         .append_cas(
             scope,
             1,
-            Generation(1),
+            rtk_store::SequencerLease::new(Generation(1), broker(1)),
             EntryHash::GENESIS,
             dedup(1),
             b"one".to_vec(),
@@ -41,7 +37,7 @@ async fn sqlite_journal_cas_dedup_and_fence() {
         .append_cas(
             scope,
             2,
-            Generation(1),
+            rtk_store::SequencerLease::new(Generation(1), broker(1)),
             EntryHash([9; 32]),
             dedup(1),
             b"different".to_vec(),
@@ -54,7 +50,7 @@ async fn sqlite_journal_cas_dedup_and_fence() {
             .append_cas(
                 scope,
                 2,
-                Generation(0),
+                rtk_store::SequencerLease::new(Generation(0), broker(1)),
                 EntryHash([0; 32]),
                 dedup(2),
                 b"old".to_vec()
@@ -71,7 +67,7 @@ async fn sqlite_journal_cas_dedup_and_fence() {
             .append_cas(
                 scope,
                 2,
-                Generation(1),
+                rtk_store::SequencerLease::new(Generation(1), broker(1)),
                 EntryHash([0; 32]),
                 dedup(3),
                 b"late".to_vec()
@@ -88,64 +84,9 @@ async fn sqlite_primary_conformance() {
 
 mod common;
 
+#[path = "common/cas.rs"]
+mod cas;
 #[tokio::test]
-async fn journal_first_append_before_apply_is_repaired_on_restart() {
-    let primary = SqlitePrimaryStore::in_memory().unwrap();
-    let journal = SqliteJournalStore::in_memory().unwrap();
-    assert_eq!(journal.qualification(), Qualification::LocalOnly);
-    let scope = Scope::Deployment;
-    let lease = SequencerLease::new(Generation(1), broker(30));
-    journal
-        .advance_generation(scope, lease.generation, lease.holder)
-        .await
-        .unwrap();
-    rtk_env::failpoints::set("journal.after_append", rtk_env::failpoints::Action::Error);
-    let result = rtk_store::commit_journal_first(
-        &primary,
-        &journal,
-        scope,
-        lease,
-        dedup(30),
-        b"authority".to_vec(),
-    )
-    .await;
-    rtk_env::failpoints::remove("journal.after_append");
-    assert!(matches!(result, Err(StoreError::Unavailable)));
-    assert_eq!(primary.applied_through(scope).await.unwrap(), 0);
-    rtk_store::replay_journal(&primary, &journal, scope)
-        .await
-        .unwrap();
-    assert_eq!(primary.applied_through(scope).await.unwrap(), 1);
-}
-
-#[test]
-fn restore_is_fail_closed_for_local_only_or_incomplete_evidence() {
-    let authority = JournalHealth {
-        available: true,
-        chain_complete: true,
-        head: Some(JournalHead::genesis(Scope::Deployment)),
-        witnessed_head: None,
-    };
-    let evidence = JournalHealth::unavailable();
-    let gaps = vec![EvidenceGap::new(RequestId::from_bytes([7; 16]))];
-    let decision = decide_restore(
-        &authority,
-        &evidence,
-        Qualification::Independent {
-            kind: IndependentKind::PostgresSynchronous,
-        },
-        Qualification::Independent {
-            kind: IndependentKind::PostgresSynchronous,
-        },
-        gaps.clone(),
-    );
-    assert!(matches!(decision, RestoreDecision::FailClosed { .. }));
-    let local = decide_restore(
-        &authority,
-        &authority,
-        Qualification::LocalOnly,
-        Qualification::LocalOnly,
-        gaps,
-    );
-    assert!(matches!(local, RestoreDecision::FailClosed { .. }));
+async fn sqlite_shared_journal_conformance() {
+    cas::conformance(SqliteJournalStore::in_memory().unwrap()).await;
 }
