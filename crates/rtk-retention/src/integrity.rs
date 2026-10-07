@@ -403,6 +403,8 @@ pub struct SenderChain {
     pub space: SpaceId,
     head: ChainHead,
     last_seq: Seq,
+    // Only the range since the last compacted checkpoint; no content.
+    links: BTreeMap<Seq, (HeaderDigest, ChainHead)>,
 }
 impl SenderChain {
     pub fn new(space: SpaceId, sender: DeviceId) -> Self {
@@ -414,6 +416,7 @@ impl SenderChain {
                 link: ChainLink::GENESIS,
             },
             last_seq: Seq(0),
+            links: BTreeMap::new(),
         }
     }
     pub fn head(&self) -> ChainHead {
@@ -445,6 +448,7 @@ impl SenderChain {
             position: n,
             link: self.head.link.next(n, header)?,
         };
+        self.links.insert(seq, (header.digest()?, self.head));
         self.last_seq = seq;
         Ok(())
     }
@@ -480,6 +484,7 @@ impl SenderChain {
             space: proof.checkpoint.space,
             head,
             last_seq: proof.checkpoint.position,
+            links: BTreeMap::new(),
         })
     }
 }
@@ -606,6 +611,10 @@ pub fn compact_tombstones(
                 .next(head.position, &record.signed_header)?
                 == head.link,
             "compact link mismatch",
+        )?;
+        require(
+            chain.links.get(&record.seq) == Some(&(record.signed_header.digest()?, *head)),
+            "tombstone outside verified chain",
         )?;
         compact.push(CompactTombstone {
             seq: record.seq,

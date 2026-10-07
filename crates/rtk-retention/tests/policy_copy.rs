@@ -125,7 +125,7 @@ fn floor_conflicts_hide_until_floor_legal_hold_and_content_audit() {
     );
     let mut c = class([ViewOnce]);
     c.hide_until_floor = true;
-    let mut copy = RecipientCopy::new(time(0));
+    let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
     copy.deliver(&e, &c, time(0), TriggerFacts::default())
         .unwrap();
     let facts = TriggerFacts {
@@ -375,7 +375,7 @@ fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
     let e = envelope(0, Some(1));
     let c = class([AfterAck]);
     for delivered in [false, true] {
-        let mut copy = RecipientCopy::new(time(0));
+        let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
         if delivered {
             copy.deliver(&e, &c, time(0), TriggerFacts::default())
                 .unwrap();
@@ -407,13 +407,13 @@ fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
             Outcome::BurnedBeforeDelivery
         );
         assert_eq!(
-            copy.dispatch(&e, &c, day(1), TriggerFacts::default())
+            copy.dispatch(&e, &c, day(1), TriggerFacts::default(), None)
                 .unwrap_err()
                 .outcome(),
             Outcome::BurnedBeforeDelivery
         );
     }
-    let mut acknowledged = RecipientCopy::new(time(0));
+    let mut acknowledged = RecipientCopy::new(reference(1), principal(1), time(0));
     acknowledged
         .deliver(&e, &c, time(0), TriggerFacts::default())
         .unwrap();
@@ -425,7 +425,7 @@ fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
             .sender_outcome,
         None
     );
-    let mut offline = RecipientCopy::new(time(0));
+    let mut offline = RecipientCopy::new(reference(1), principal(1), time(0));
     assert!(
         offline
             .deliver(&e, &c, day(2), TriggerFacts::default())
@@ -436,12 +436,12 @@ fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
 
 #[test]
 fn view_once_multiple_devices_and_crash_consumes_attempt() {
-    let mut reads = ReadClaims::new(principal(1), 1).unwrap();
+    let mut reads = ReadClaims::new(reference(1), principal(1), &class([ViewOnce])).unwrap();
     reads.claim(device(1)).unwrap();
     assert!(reads.claim(device(2)).is_err());
     assert!(reads.record_attempt(device(2)).is_err());
     let permit = reads.record_attempt(device(1)).unwrap();
-    assert_eq!(permit.ordinal, 1);
+    assert_eq!(permit.ordinal(), 1);
     // Save the actual public state, simulate restart after durable attempt before the call.
     let bytes = rtk_codec::to_vec(&reads).unwrap();
     let mut recovered: ReadClaims = rtk_codec::from_slice(&bytes).unwrap();
@@ -457,12 +457,13 @@ fn view_once_multiple_devices_and_crash_consumes_attempt() {
 
 #[test]
 fn after_n_reads_counts_attempts_and_does_not_replay_crashed_ordinal() {
-    let mut reads = ReadClaims::new(principal(1), 3).unwrap();
+    let mut reads =
+        ReadClaims::new(reference(1), principal(1), &class([AfterNReads { n: 3 }])).unwrap();
     reads.claim(device(1)).unwrap();
     reads.abandon_unattempted(device(1)).unwrap();
     for ordinal in 1..=3 {
         reads.claim(device(2)).unwrap();
-        assert_eq!(reads.record_attempt(device(2)).unwrap().ordinal, ordinal);
+        assert_eq!(reads.record_attempt(device(2)).unwrap().ordinal(), ordinal);
         assert!(reads.record_attempt(device(2)).is_err());
         if ordinal == 2 {
             assert_eq!(
@@ -488,7 +489,7 @@ fn erasure_requires_epoch_advance_and_all_five_local_key_categories() {
         custodian_keys_destroyed: true,
     };
     for delivered in [false, true] {
-        let mut copy = RecipientCopy::new(time(0));
+        let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
         assert!(copy.erase(keys, 1, 2).is_err());
         if delivered {
             copy.deliver(&e, &c, time(0), TriggerFacts::default())
@@ -538,4 +539,64 @@ fn labels_limits_and_checked_overflow_are_honest() {
         check_send(&envelope(0, Some(1)), &class([]), now),
         Err(Error::Invalid(_))
     ));
+}
+
+#[test]
+fn view_once_cannot_dispatch_without_a_durable_read_permit() {
+    let e = envelope(0, Some(90));
+    let c = class([ViewOnce]);
+    let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
+    copy.deliver(&e, &c, time(0), TriggerFacts::default())
+        .unwrap();
+    assert_eq!(
+        copy.dispatch(&e, &c, time(0), TriggerFacts::default(), None)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
+#[test]
+fn dispatch_permits_bind_message_principal_and_count_at_the_public_boundary() {
+    let e = envelope(0, Some(90));
+    let c = class([ViewOnce]);
+    let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
+    copy.deliver(&e, &c, time(0), TriggerFacts::default())
+        .unwrap();
+    for (message, recipient) in [(reference(2), principal(1)), (reference(1), principal(2))] {
+        let mut wrong = ReadClaims::new(message, recipient, &c).unwrap();
+        wrong.claim(device(1)).unwrap();
+        assert_eq!(
+            copy.dispatch(
+                &e,
+                &c,
+                time(0),
+                TriggerFacts::default(),
+                Some(wrong.record_attempt(device(1)).unwrap())
+            )
+            .unwrap_err()
+            .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
+    let mut reads = ReadClaims::new(reference(1), principal(1), &c).unwrap();
+    reads.claim(device(1)).unwrap();
+    let permit = reads.record_attempt(device(1)).unwrap();
+    copy.dispatch(&e, &c, time(0), TriggerFacts::default(), Some(permit))
+        .unwrap();
+    assert_eq!(copy.state(), CopyState::Dispatched);
+    reads.acknowledge(device(1)).unwrap();
+    copy.acknowledge().unwrap();
+    let decision = copy
+        .evaluate(
+            &e,
+            &c,
+            time(1),
+            TriggerFacts {
+                read_attempts: reads.attempts(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(decision.state, CopyState::Burned);
 }

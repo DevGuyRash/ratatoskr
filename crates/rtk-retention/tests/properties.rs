@@ -14,7 +14,7 @@ proptest! {
         use rtk_types::{DurationMs, Generation, Timestamp};
         let e = Envelope::new(DurationMs::ZERO, Ceiling::Finite(DurationMs::from_days(1)), true, Generation(1)).unwrap();
         let class = rtk_proto::HeaderBurnClass::default();
-        let mut copy = RecipientCopy::new(Timestamp::UNIX_EPOCH);
+        let mut copy = RecipientCopy::new(rtk_types::MessageRef { space: rtk_types::SpaceId::from_bytes([1; 16]), seq: rtk_types::Seq(1), header_digest: rtk_types::HeaderDigest::from_bytes([1; 32]) }, rtk_types::PrincipalId::from_bytes([1; 16]), Timestamp::UNIX_EPOCH);
         let mut burned = false;
         for burn in actions {
             if burn {

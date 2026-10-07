@@ -491,8 +491,10 @@ fn burn_feed_is_ordered_first_in_catchup_and_every_gate_checks_freshness() {
     let effects = feed.apply(&entry, Some(&t), true).unwrap().unwrap();
     assert!(
         effects.remove_plaintext_and_message_keys
-            && effects.remove_ciphertext_and_queue_entries
-            && effects.remove_attachment_chunks_and_keys
+            && effects.remove_shared_ciphertext
+            && effects.remove_recipient_queue_entries
+            && effects.remove_attachment_chunks
+            && effects.remove_attachment_keys
             && effects.remove_search_entries_and_notification_flags
             && effects.remove_archive_wrappings
             && effects.redact_managed_quotes
@@ -560,4 +562,99 @@ fn nonburn_authority_positions_explain_sparse_burns_but_missing_entries_do_not()
     assert_eq!(feed.journal_head().position, 2);
     let decoded = decode_entry(&rtk_codec::to_vec(&second).unwrap()).unwrap();
     assert_eq!(decoded, second);
+}
+
+#[test]
+fn feed_high_water_mark_survives_applying_another_authority_entry() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let (t, entry) = burn_entry(&f);
+    let mut feed = BurnFeed::new(space());
+    let initial = Signed::sign(
+        BurnFeedHead {
+            space: space(),
+            journal: FeedHead {
+                position: 0,
+                hash: [0; 32],
+            },
+            through: Seq(10),
+            at: day(1),
+        },
+        &f.broker,
+    )
+    .unwrap();
+    feed.finish_sync(&initial, &f.broker_public, day(1))
+        .unwrap();
+    feed.apply(&entry, Some(&t), false).unwrap();
+    let regressed = Signed::sign(
+        BurnFeedHead {
+            space: space(),
+            journal: FeedHead {
+                position: 1,
+                hash: entry.hash().0,
+            },
+            through: Seq(1),
+            at: time(0),
+        },
+        &f.broker,
+    )
+    .unwrap();
+    assert_contradicted(feed.finish_sync(&regressed, &f.broker_public, day(1)));
+}
+
+#[test]
+fn compaction_does_not_admit_a_signed_header_from_a_different_chain_branch() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let mut chain = SenderChain::new(space(), device(1));
+    chain
+        .append(Seq(1), &f.header, &f.sender.verifying_key())
+        .unwrap();
+    let checkpoint = Checkpoint {
+        space: space(),
+        position: Seq(1),
+        chain_heads: vec![chain.head()],
+        epoch: 1,
+        epoch_authenticator: [4; 32],
+        signer: device(1),
+    };
+    let signed = Signed::sign(checkpoint, &f.sender).unwrap();
+    let proof = covering_checkpoint(
+        &[signed],
+        &BTreeSet::from([principal(1)]),
+        &f.devices,
+        space(),
+        1,
+        [4; 32],
+    )
+    .unwrap();
+    let mut fork = f.header.statement.clone();
+    fork.content_commitment = rtk_crypto::ContentCommitment([5; 32]);
+    let fork = Signed::sign(fork, &f.sender).unwrap();
+    let annotation = annotation(&fork, Seq(1), time(0), &f.broker);
+    let mut c = f.context();
+    c.annotation = &annotation;
+    let t = Signed::sign(
+        Tombstone {
+            seq: Seq(1),
+            signed_header: fork.clone(),
+            burn_authorization: BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: day(1),
+            },
+            time: day(1),
+        },
+        &f.broker,
+    )
+    .unwrap();
+    let verified = verify_tombstone(&t, &c).unwrap();
+    let fork_head = ChainHead {
+        sender: device(1),
+        position: 1,
+        link: ChainLink::GENESIS.next(1, &fork).unwrap(),
+    };
+    assert_contradicted(compact_tombstones(
+        true,
+        &proof,
+        &chain,
+        &[(verified, fork_head)],
+    ));
 }

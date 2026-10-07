@@ -4,7 +4,7 @@ use crate::{
     policy::{self, BurnCause, BurnDecision, Envelope, TriggerFacts},
 };
 use rtk_proto::HeaderBurnClass;
-use rtk_types::{DeviceId, Outcome, PrincipalId, Timestamp};
+use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +21,8 @@ pub enum CopyState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipientCopy {
+    target: MessageRef,
+    principal: PrincipalId,
     state: CopyState,
     sequenced_at: Timestamp,
     delivered: bool,
@@ -37,8 +39,10 @@ pub struct CopyDecision {
 }
 
 impl RecipientCopy {
-    pub fn new(sequenced_at: Timestamp) -> Self {
+    pub fn new(target: MessageRef, principal: PrincipalId, sequenced_at: Timestamp) -> Self {
         Self {
+            target,
+            principal,
             state: CopyState::Sequenced,
             sequenced_at,
             delivered: false,
@@ -136,13 +140,15 @@ impl RecipientCopy {
         Ok(())
     }
 
-    /// The driver also needs the read claim, when applicable, and all non-retention gates.
+    /// Consume a message/principal-bound permit for per-principal classes. Persist the read
+    /// attempt before calling this; the driver also checks all non-retention gates.
     pub fn dispatch(
         &mut self,
         envelope: &Envelope,
         class: &HeaderBurnClass,
         now: Timestamp,
         facts: TriggerFacts,
+        permit: Option<DispatchPermit>,
     ) -> Result<(), Error> {
         self.evaluate(envelope, class, now, facts)?;
         if !self.may_deliver() {
@@ -150,6 +156,16 @@ impl RecipientCopy {
         }
         if !matches!(self.state, CopyState::Delivered | CopyState::Dispatched) {
             return Err(Error::Invalid("dispatch before delivery"));
+        }
+        if class.is_per_principal() {
+            let permit = permit.ok_or(Error::Refused(Outcome::PolicyDenied))?;
+            let limit = read_limit(class).ok_or(Error::Invalid("missing read limit"))?;
+            if permit.target != self.target
+                || permit.principal != self.principal
+                || permit.ordinal > limit
+            {
+                return Err(Error::Refused(Outcome::PolicyDenied));
+            }
         }
         self.state = CopyState::Dispatched;
         Ok(())
@@ -206,6 +222,7 @@ impl KeyCopies {
 /// serializes transitions. There is no lease expiry that can resurrect an attempted read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadClaims {
+    target: MessageRef,
     principal: PrincipalId,
     limit: u32,
     attempts: u32,
@@ -218,17 +235,44 @@ pub struct ReadClaims {
 /// permit after restart: use `recover_unconfirmed` instead.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DispatchPermit {
-    pub principal: PrincipalId,
-    pub device: DeviceId,
-    pub ordinal: u32,
+    target: MessageRef,
+    principal: PrincipalId,
+    device: DeviceId,
+    ordinal: u32,
 }
 
+impl DispatchPermit {
+    pub fn ordinal(&self) -> u32 {
+        self.ordinal
+    }
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+}
+fn read_limit(class: &HeaderBurnClass) -> Option<u32> {
+    class
+        .triggers
+        .triggers()
+        .iter()
+        .filter_map(|t| match t {
+            rtk_types::BurnTrigger::ViewOnce => Some(1),
+            rtk_types::BurnTrigger::AfterNReads { n } => Some(*n),
+            _ => None,
+        })
+        .min()
+}
 impl ReadClaims {
-    pub fn new(principal: PrincipalId, limit: u32) -> Result<Self, Error> {
+    pub fn new(
+        target: MessageRef,
+        principal: PrincipalId,
+        class: &HeaderBurnClass,
+    ) -> Result<Self, Error> {
+        let limit = read_limit(class).ok_or(Error::Invalid("no per-principal trigger"))?;
         if limit == 0 {
             return Err(Error::Invalid("zero read limit"));
         }
         Ok(Self {
+            target,
             principal,
             limit,
             attempts: 0,
@@ -266,6 +310,7 @@ impl ReadClaims {
         self.attempts += 1;
         self.recorded = true;
         Ok(DispatchPermit {
+            target: self.target,
             principal: self.principal,
             device,
             ordinal: self.attempts,

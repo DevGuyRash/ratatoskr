@@ -33,6 +33,7 @@ pub fn inherit(
     let mut floor = DurationMs::ZERO;
     let mut ceiling: Option<DurationMs> = None;
     for s in sources {
+        crate::policy::validate_triggers(&s.burn.triggers)?;
         if created_at < s.sequenced_at {
             return Err(Error::Invalid("derivative predates source"));
         }
@@ -323,7 +324,10 @@ pub struct QuoteContext<'a> {
 /// Call for every render AND injection. A hidden rendering supplies a placeholder, never
 /// excerpt text; quote policy denial leaves the remainder of the reply intact.
 pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRendering, Error> {
-    if c.reply.source.space != c.target.space || c.target.seq >= c.reply.source.seq {
+    if c.feed.space() != c.reply.source.space
+        || c.reply.source.space != c.target.space
+        || c.target.seq >= c.reply.source.seq
+    {
         return Err(Error::Refused(Outcome::TargetMismatch));
     }
     if let Some(held) = &c.held

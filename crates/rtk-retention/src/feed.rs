@@ -38,10 +38,13 @@ pub struct BurnEffects {
     pub target: MessageRef,
     pub scope: BurnScope,
     pub remove_plaintext_and_message_keys: bool,
-    pub remove_ciphertext_and_queue_entries: bool,
-    pub remove_attachment_chunks_and_keys: bool,
+    pub remove_shared_ciphertext: bool,
+    pub remove_recipient_queue_entries: bool,
+    pub remove_attachment_chunks: bool,
+    pub remove_attachment_keys: bool,
     pub remove_search_entries_and_notification_flags: bool,
     pub remove_archive_wrappings: bool,
+    pub rotate_archive_epoch: bool,
     pub redact_managed_quotes: bool,
     pub revoke_snapshot_serving: bool,
     pub stop_egress_bridge_notify_retries: bool,
@@ -53,10 +56,13 @@ impl BurnEffects {
             target: t.target()?,
             scope: t.scope(),
             remove_plaintext_and_message_keys: true,
-            remove_ciphertext_and_queue_entries: t.scope() == BurnScope::Global,
-            remove_attachment_chunks_and_keys: true,
+            remove_shared_ciphertext: t.scope() == BurnScope::Global,
+            remove_recipient_queue_entries: true,
+            remove_attachment_chunks: t.scope() == BurnScope::Global,
+            remove_attachment_keys: true,
             remove_search_entries_and_notification_flags: true,
             remove_archive_wrappings: true,
+            rotate_archive_epoch: true,
             redact_managed_quotes: true,
             revoke_snapshot_serving: true,
             stop_egress_bridge_notify_retries: true,
@@ -82,6 +88,9 @@ impl BurnFeed {
             confirmed: None,
             burned: BTreeMap::new(),
         }
+    }
+    pub fn space(&self) -> SpaceId {
+        self.space
     }
     pub fn journal_head(&self) -> JournalHead {
         self.head
@@ -120,7 +129,6 @@ impl BurnFeed {
             None
         };
         self.head = next;
-        self.confirmed = None;
         Ok(effects)
     }
 
@@ -149,7 +157,9 @@ impl BurnFeed {
             )?;
         }
         require(
-            self.burned.keys().all(|target| target.seq <= head.through),
+            self.burned.iter().all(|(target, t)| {
+                target.seq <= head.through && t.record().statement.time <= head.at
+            }),
             "head behind known burn",
         )?;
         self.confirmed = Some(head.clone());
@@ -159,7 +169,9 @@ impl BurnFeed {
     /// All catch-up burns must be applied and their effects committed before the caller
     /// releases any queued message, including messages whose own target was never held.
     pub fn catch_up_ready(&self) -> bool {
-        self.confirmed.is_some()
+        self.confirmed.as_ref().is_some_and(|h| {
+            h.journal.position == self.head.position && h.journal.hash == self.head.hash.0
+        })
     }
 
     pub fn check_gate(
@@ -172,8 +184,10 @@ impl BurnFeed {
             .check(rtk_types::defaults::Value::Duration(max_staleness))
             .map_err(Error::Refused)?;
         let fresh = self.confirmed.as_ref().is_some_and(|head| {
-            now.checked_since(head.at)
-                .is_some_and(|age| age <= max_staleness)
+            self.catch_up_ready()
+                && now
+                    .checked_since(head.at)
+                    .is_some_and(|age| age <= max_staleness)
                 && match action {
                     GatedAction::Quote { reply } => head.through >= reply,
                     _ => true,
