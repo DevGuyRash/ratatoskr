@@ -12,9 +12,9 @@ const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
   ci       every check below, plus fmt --check, clippy -D warnings, tests, and
-           cargo deny check (licenses, bans, advisories incl. yanked crates,
-           sources); reports what the tests left unproven in this build
-           (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
+           cargo deny check (licenses, bans incl. duplicate versions, advisories
+           incl. yanked crates, sources); reports what the tests left unproven
+           in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
   tiers    crate tier order (docs/ARCHITECTURE.md §2)
   unsafe   #![forbid(unsafe_code)] in every crate except rtk-ffi
   deps     every [workspace.dependencies] entry has a complete docs/DEPENDENCIES.md

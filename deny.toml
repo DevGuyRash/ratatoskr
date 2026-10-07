@@ -1,6 +1,15 @@
 # §22.1 license policy and §22.8 supply-chain rules, enforced with cargo-deny.
 [graph]
 all-features = true
+# The tier-1 platforms (§22.8 ED-24): every artifact is built for these, and only these.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
 
 [licenses]
 # Allowed: permissive licenses that permit free commercial deployment.
@@ -33,8 +42,15 @@ exceptions = [
 ]
 
 [bans]
-multiple-versions = "warn"
+# ED-22: two versions of one crate fail the check (dev-dependency-only duplicates are not in
+# any artifact and are not counted). A duplicate that the listed versions force on us is
+# recorded below with its cause; converge it instead where an entry can.
+multiple-versions = "deny"
 wildcards = "deny"
+skip = [
+    { crate = "base64@0.22.1", reason = "tokio-postgres's postgres-protocol 0.6 uses base64 0.22; rcgen's PEM output (pem 4) uses 0.23" },
+    { crate = "winnow@0.7.15", reason = "toml 0.9 parses with winnow 0.7 and its own toml_parser 1.1 uses winnow 1.0; toml 1.1 uses only winnow 1.0" },
+]
 # GPL-family, AGPL, SSPL, BSL and use-restricting licenses never enter the tree
 # (they are not in the allow list, so cargo-deny rejects them).
 

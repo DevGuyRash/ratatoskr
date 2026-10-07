@@ -8,7 +8,7 @@
 //!
 //! Commands (see `main.rs`): `ci` runs every check below plus `cargo fmt --check`,
 //! `cargo clippy -D warnings`, `cargo test` and `cargo deny check licenses bans advisories
-//! sources` (advisories carry `deny.toml`'s `yanked = "deny"`, ED-22), then
+//! sources` (ED-22: bans refuse duplicate versions, advisories carry `yanked = "deny"`), then
 //! reports what the tests recorded as unproven in this build ([`results::unproven`], for
 //! example PostgreSQL skipped under `RTK_ALLOW_SKIP_PG=1`);
 //! `tiers` ([`tiers::check`]), `unsafe` ([`forbid_unsafe::check`]), `deps`
