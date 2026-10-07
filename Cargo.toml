@@ -60,9 +60,9 @@ rtk-e2e = { path = "crates/rtk-e2e" }
 
 # External crates. Versions verified to build together and to pass `cargo deny check licenses`.
 # Every entry is justified in docs/DEPENDENCIES.md.
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 # MLS and the crypto stack it fixes (align direct primitives with openmls_rust_crypto 0.6).
@@ -78,7 +78,7 @@ x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 chacha20poly1305 = { version = "0.10", features = ["stream"] }
 hkdf = "0.13"
 hmac = "0.13"
-sha2 = "0.11"
+sha2 = { version = "0.11", default-features = false }
 argon2 = { version = "0.5", features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2"
@@ -119,10 +119,10 @@ seccompiler = "0.5"
 nix = { version = "0.30", features = ["user", "sched", "socket", "process", "signal", "fs", "mount", "hostname"] }
 clap = { version = "4", features = ["derive", "env"] }
 toml = "0.9"
-data-encoding = "2"
+data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 qrcode = { version = "0.14", default-features = false }
-proptest = "1"
-tempfile = "3"
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = { version = "3", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"
