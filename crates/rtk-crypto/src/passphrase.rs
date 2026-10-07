@@ -8,7 +8,9 @@
 //! reserved fallibly: a hostile wrapped object gets a typed refusal, never an abort. The working
 //! memory is zeroized after use, since its final blocks determine the derived key.
 //!
-//! Generated passphrases carry 96 bits by default and never fewer than 80.
+//! Generated passphrases carry 96 bits by default and never fewer than 80. The entropy of a
+//! passphrase a person chose cannot be measured, so every chosen passphrase gets the §4.11
+//! warning.
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -165,33 +167,20 @@ impl Passphrase {
         &self.text
     }
 
-    /// Entropy in bits: exact for a generated passphrase; for a chosen one, the conservative
-    /// NIST SP 800-63-1 Appendix A estimate (4 bits for the first character, 2 for the next
-    /// seven, 1.5 for the next twelve, 1 thereafter, plus 6 for mixed case with non-letters).
-    pub fn entropy_bits(&self) -> u32 {
-        if let Some(bits) = self.generated_bits {
-            return bits;
-        }
-        let mut half_bits: u32 = 0;
-        for (index, _) in self.text.chars().enumerate() {
-            half_bits += match index {
-                0 => 8,
-                1..=7 => 4,
-                8..=19 => 3,
-                _ => 2,
-            };
-        }
-        let has_upper = self.text.chars().any(char::is_uppercase);
-        let has_non_letter = self.text.chars().any(|c| !c.is_alphabetic());
-        if has_upper && has_non_letter {
-            half_bits += 12;
-        }
-        half_bits / 2
+    /// Entropy in bits of a generated passphrase. `None` for a passphrase a person chose: its
+    /// entropy cannot be measured from the text (length and character classes say nothing about
+    /// `aaaa…` or a quotation).
+    pub fn entropy_bits(&self) -> Option<u32> {
+        self.generated_bits
     }
 
-    /// The §4.11 warning, in its exact words, when this passphrase is below the 80-bit bound.
+    /// The §4.11 warning, in its exact words, unless this passphrase is known to meet the 80-bit
+    /// bound, which only a generated one is.
     pub fn weakness_warning(&self) -> Option<&'static str> {
-        (self.entropy_bits() < MIN_PASSPHRASE_BITS).then_some(WEAK_PASSPHRASE_WARNING)
+        match self.generated_bits {
+            Some(bits) if bits >= MIN_PASSPHRASE_BITS => None,
+            _ => Some(WEAK_PASSPHRASE_WARNING),
+        }
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {

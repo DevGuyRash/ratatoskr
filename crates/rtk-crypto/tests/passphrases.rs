@@ -133,7 +133,7 @@ fn weakened_or_excessive_recorded_parameters_are_refused_before_stretching() {
 fn generated_passphrases_meet_the_entropy_bound() {
     let mut rng = SeededRng::from_u64(32);
     let default = Passphrase::generate(&mut rng, DEFAULT_PASSPHRASE_BITS).unwrap();
-    assert!(default.entropy_bits() >= 96);
+    assert!(default.entropy_bits() >= Some(96));
     assert_eq!(default.weakness_warning(), None);
     let text = default.expose_secret();
     assert!(text.split('-').all(|group| {
@@ -144,7 +144,8 @@ fn generated_passphrases_meet_the_entropy_bound() {
     }));
 
     let at_bound = Passphrase::generate(&mut rng, 80).unwrap();
-    assert!(at_bound.entropy_bits() >= 80);
+    assert!(at_bound.entropy_bits() >= Some(80));
+    assert_eq!(at_bound.weakness_warning(), None);
     assert_eq!(
         Passphrase::generate(&mut rng, 79).err(),
         Some(CryptoError::BoundViolated {
@@ -161,18 +162,18 @@ fn a_weak_chosen_passphrase_gets_the_warning_in_its_exact_words() {
         WEAK_PASSPHRASE_WARNING,
         "Anyone who obtains the wrapped object can guess it offline."
     );
-    let weak = Passphrase::new("hunter2".into());
-    assert!(weak.entropy_bits() < 80);
-    assert_eq!(weak.weakness_warning(), Some(WEAK_PASSPHRASE_WARNING));
-    // A typed-in copy of a generated-looking string is still judged as chosen.
-    let looks_generated = Passphrase::new("aaaa-aaaa-aaaa-aaaa-aaaa".into());
-    assert_eq!(
-        looks_generated.weakness_warning(),
-        Some(WEAK_PASSPHRASE_WARNING)
-    );
-    let long = Passphrase::new(
-        "The quick brown fox jumps over the lazy dog, then naps by the warm river 42 times.".into(),
-    );
-    assert!(long.entropy_bits() >= 80);
-    assert_eq!(long.weakness_warning(), None);
+    // The entropy of chosen text cannot be measured: length and character classes do not make
+    // a repeated letter, a generated-looking pattern or a famous sentence hard to guess. Every
+    // chosen passphrase gets the warning; only a generated one is known to meet the bound.
+    for chosen in [
+        "hunter2".to_owned(),
+        "a".repeat(64),
+        "aaaa-aaaa-aaaa-aaaa-aaaa".to_owned(),
+        "The quick brown fox jumps over the lazy dog, then naps by the warm river 42 times."
+            .to_owned(),
+    ] {
+        let chosen = Passphrase::new(chosen);
+        assert_eq!(chosen.entropy_bits(), None);
+        assert_eq!(chosen.weakness_warning(), Some(WEAK_PASSPHRASE_WARNING));
+    }
 }
