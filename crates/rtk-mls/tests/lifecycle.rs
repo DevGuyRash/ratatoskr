@@ -32,9 +32,18 @@ fn three_members_aad_removal_exporters_and_epoch_stale() {
         header.aad().unwrap()
     );
     let old = alice.export(&w, group, ExporterPurpose::SFrame);
-    assert_eq!(*old, *bob.export(&w, group, ExporterPurpose::SFrame));
-    assert_eq!(*old, *carol.export(&w, group, ExporterPurpose::SFrame));
-    assert_ne!(*old, *alice.export(&w, group, ExporterPurpose::Locator));
+    assert_eq!(
+        old.as_bytes(),
+        bob.export(&w, group, ExporterPurpose::SFrame).as_bytes()
+    );
+    assert_eq!(
+        old.as_bytes(),
+        carol.export(&w, group, ExporterPurpose::SFrame).as_bytes()
+    );
+    assert_ne!(
+        old.as_bytes(),
+        alice.export(&w, group, ExporterPurpose::Locator).as_bytes()
+    );
     let (stale_header, stale) = alice.encrypt(&w, group, b"old epoch");
     let header = alice.header(space());
     let tx = alice.store.transaction();
@@ -52,7 +61,10 @@ fn three_members_aad_removal_exporters_and_epoch_stale() {
             .is_empty()
     );
     carol.process_commit(&w, group, &commit, &header);
-    assert_ne!(*old, *alice.export(&w, group, ExporterPurpose::SFrame));
+    assert_ne!(
+        old.as_bytes(),
+        alice.export(&w, group, ExporterPurpose::SFrame).as_bytes()
+    );
     let tx = bob.store.transaction();
     let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
     assert_eq!(
@@ -96,8 +108,8 @@ fn three_members_aad_removal_exporters_and_epoch_stale() {
         b"after remove"
     );
     assert_eq!(
-        *alice.export(&w, group, ExporterPurpose::SFrame),
-        *carol.export(&w, group, ExporterPurpose::SFrame)
+        alice.export(&w, group, ExporterPurpose::SFrame).as_bytes(),
+        carol.export(&w, group, ExporterPurpose::SFrame).as_bytes()
     );
 }
 
@@ -183,7 +195,64 @@ fn rollback_then_reload_restores_ratchets_and_pending_commit() {
     assert_eq!(bob.info(&w, group).epoch, epoch);
     bob.process_commit(&w, group, &commit, &header);
     assert_eq!(
-        *alice.export(&w, group, ExporterPurpose::SFrame),
-        *bob.export(&w, group, ExporterPurpose::SFrame)
+        alice.export(&w, group, ExporterPurpose::SFrame).as_bytes(),
+        bob.export(&w, group, ExporterPurpose::SFrame).as_bytes()
     );
+}
+
+#[test]
+fn adopted_key_store_retains_neither_consumed_message_keys_nor_past_epoch_secrets() {
+    use openmls::prelude::tls_codec::Deserialize as _;
+    use openmls::prelude::{self as mls, OpenMlsProvider};
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    let (header, message) = alice.encrypt(&w, group, b"one use key");
+    bob.decrypt(&w, group, &header, &message);
+    {
+        let tx = bob.store.transaction();
+        let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+        let mut raw =
+            mls::MlsGroup::load(p.storage(), &mls::GroupId::from_slice(space().as_bytes()))
+                .unwrap()
+                .unwrap();
+        let parsed = mls::MlsMessageIn::tls_deserialize_exact(&message)
+            .unwrap()
+            .try_into_protocol_message()
+            .unwrap();
+        assert!(raw.process_message(&p, parsed).is_err());
+    }
+    let (_, unused_old) = alice.encrypt(&w, group, b"unread old epoch message");
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let commit = group
+        .self_update(&p, &alice.signer, &header, &w.validation())
+        .unwrap();
+    group
+        .merge_pending(&p, &alice.signer, &w.validation(), |_| Ok(()))
+        .unwrap();
+    tx.commit();
+    bob.process_commit(&w, group, &commit, &header);
+    let tx = bob.store.transaction();
+    let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+    let mut raw = mls::MlsGroup::load(p.storage(), &mls::GroupId::from_slice(space().as_bytes()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        raw.get_past_resumption_psk(mls::GroupEpoch::from(1))
+            .is_none()
+    );
+    let parsed = mls::MlsMessageIn::tls_deserialize_exact(&unused_old)
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap();
+    assert!(matches!(
+        raw.process_message(&p, parsed),
+        Err(mls::ProcessMessageError::ValidationError(
+            mls::ValidationError::UnableToDecrypt(_)
+        ))
+    ));
 }

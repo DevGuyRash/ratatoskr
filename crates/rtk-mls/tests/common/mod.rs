@@ -238,12 +238,7 @@ impl Device {
         tx.commit();
         *app
     }
-    pub fn export(
-        &mut self,
-        w: &World,
-        group: Group,
-        purpose: ExporterPurpose,
-    ) -> zeroize::Zeroizing<Vec<u8>> {
+    pub fn export(&mut self, w: &World, group: Group, purpose: ExporterPurpose) -> ExporterSecret {
         group
             .export_secret(
                 &Provider::new(&w.crypto, &mut self.rng, &self.store),
@@ -253,7 +248,7 @@ impl Device {
             )
             .unwrap()
     }
-    pub fn info(&mut self, w: &World, group: Group) -> GroupInfo {
+    pub fn info(&mut self, w: &World, group: Group) -> GroupSnapshot {
         group
             .info(
                 &Provider::new(&w.crypto, &mut self.rng, &self.store),

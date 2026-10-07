@@ -14,10 +14,16 @@ pub enum Profile {
     LongTermConfidential,
 }
 impl Profile {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::LongTermConfidential => "long-term-confidential",
+        }
+    }
     pub fn ciphersuite(self) -> Result<Ciphersuite, Error> {
         match self {
             Self::Standard => Ok(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519),
-            Self::LongTermConfidential => Err(Error::UnsupportedProfile),
+            Self::LongTermConfidential => Err(Error::UnsupportedProfile(self)),
         }
     }
     pub fn confidentiality(self) -> &'static str {
@@ -101,7 +107,7 @@ impl ApprovedProfiles {
             .iter()
             .any(|s| s.suite == u16::from(cs))
         {
-            return Err(Error::UnsupportedProfile);
+            return Err(Error::UnsupportedProfile(profile));
         }
         Ok(cs)
     }

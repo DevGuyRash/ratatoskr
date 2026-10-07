@@ -4,7 +4,7 @@ use rtk_types::{HasOutcome, Outcome};
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("unsupported-requirement")]
-    UnsupportedProfile,
+    UnsupportedProfile(crate::Profile),
     #[error("{0}")]
     Refused(Outcome),
     #[error("malformed MLS input")]
@@ -44,7 +44,7 @@ impl HasOutcome for Error {
         match self {
             // Tier 0 currently models only the qualified §23.4 form. Display above preserves
             // the bare §7.2 refusal; downstream should retain the Error variant as well.
-            Self::UnsupportedProfile => match "long-term-confidential".parse() {
+            Self::UnsupportedProfile(profile) => match profile.name().parse() {
                 Ok(id) => Outcome::UnsupportedRequirement { id },
                 Err(_) => Outcome::Failed,
             },
@@ -75,5 +75,49 @@ impl From<rtk_codec::Error> for Error {
 impl From<rtk_proto::ProtoError> for Error {
     fn from(error: rtk_proto::ProtoError) -> Self {
         Self::Refused(error.outcome())
+    }
+}
+
+// Keep provider failures distinct from hostile-input refusals. Do not format OpenMLS errors:
+// nested provider diagnostics and upstream Debug output are not an application log format.
+impl From<openmls::prelude::ProcessMessageError<crate::KvError>> for Error {
+    fn from(error: openmls::prelude::ProcessMessageError<crate::KvError>) -> Self {
+        use openmls::prelude::ProcessMessageError as E;
+        match error {
+            E::StorageError(error) => Self::Storage(error),
+            E::LibraryError(_) => Self::Protocol("process message"),
+            E::GroupStateError(_) => Self::Inactive,
+            E::UnauthorizedExternalCommitMessage | E::UnauthorizedExternalApplicationMessage => {
+                Self::ExternalCommit
+            }
+            _ => Self::Authentication,
+        }
+    }
+}
+impl From<openmls::prelude::WelcomeError<crate::KvError>> for Error {
+    fn from(error: openmls::prelude::WelcomeError<crate::KvError>) -> Self {
+        use openmls::prelude::WelcomeError as E;
+        match error {
+            E::StorageError(error) => Self::Storage(error),
+            E::LibraryError(_) => Self::Protocol("process Welcome"),
+            E::CiphersuiteMismatch => Self::UnsupportedProfile(crate::Profile::Standard),
+            _ => Self::Authentication,
+        }
+    }
+}
+impl From<openmls::prelude::MergeCommitError<crate::KvError>> for Error {
+    fn from(error: openmls::prelude::MergeCommitError<crate::KvError>) -> Self {
+        match error {
+            openmls::prelude::MergeCommitError::StorageError(error) => Self::Storage(error),
+            _ => Self::Protocol("merge commit"),
+        }
+    }
+}
+impl From<openmls::prelude::MergePendingCommitError<crate::KvError>> for Error {
+    fn from(error: openmls::prelude::MergePendingCommitError<crate::KvError>) -> Self {
+        match error {
+            openmls::prelude::MergePendingCommitError::MergeCommitError(error) => error.into(),
+            _ => Self::Inactive,
+        }
     }
 }

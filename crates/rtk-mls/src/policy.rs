@@ -94,6 +94,7 @@ impl GroupPolicy {
     }
     pub(crate) fn check(&self, supported: &BTreeSet<CapabilityId>) -> Result<(), Error> {
         self.profile.ciphersuite()?;
+        check_mandatory(supported)?;
         if self.required.len() > 256 || self.witness_keys.len() > 256 {
             return Err(Error::Malformed);
         }
@@ -174,6 +175,7 @@ pub(crate) fn capabilities() -> Capabilities {
 pub(crate) fn leaf_extensions(
     supported: &BTreeSet<CapabilityId>,
 ) -> Result<Extensions<LeafNode>, Error> {
+    check_mandatory(supported)?;
     rtk_proto::check_requirements(supported, supported)?;
     Extensions::from_vec(vec![Extension::Unknown(
         REQUIREMENTS_EXTENSION,
@@ -197,6 +199,15 @@ pub(crate) fn check_leaf(leaf: &LeafNode, required: &BTreeSet<CapabilityId>) -> 
             max_seq_len: 256,
         },
     )?;
+    check_mandatory(&supported)?;
     rtk_proto::check_requirements(&supported, required)?;
+    Ok(())
+}
+
+fn check_mandatory(supported: &BTreeSet<CapabilityId>) -> Result<(), Error> {
+    let mandatory: Vec<_> = rtk_proto::mandatory()
+        .map(|def| def.capability_id())
+        .collect();
+    rtk_proto::check_requirements(supported, &mandatory)?;
     Ok(())
 }

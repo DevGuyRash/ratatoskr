@@ -99,8 +99,8 @@ fn consent_is_bound_and_rechecked_before_any_welcome_processing() {
     tx.commit();
     assert_eq!(bob.info(&w, group).epoch, 1);
     assert_eq!(
-        *alice.export(&w, group, ExporterPurpose::SFrame),
-        *bob.export(&w, group, ExporterPurpose::SFrame)
+        alice.export(&w, group, ExporterPurpose::SFrame).as_bytes(),
+        bob.export(&w, group, ExporterPurpose::SFrame).as_bytes()
     );
 }
 
@@ -289,7 +289,7 @@ fn requirements_and_profiles_never_fall_back() {
     )
     .err()
     .unwrap();
-    assert!(matches!(error, Error::UnsupportedProfile));
+    assert!(matches!(error, Error::UnsupportedProfile(_)));
     assert_eq!(error.to_string(), "unsupported-requirement");
     assert!(matches!(
         Group::from_space(space()).info(&p, &w.validation()),
@@ -331,4 +331,180 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn mandatory_security_capabilities_cannot_be_omitted_from_leaves() {
+    let w = World::new();
+    let mut device = w.device(1);
+    let missing: CapabilityId = "core.signature-binding".parse().unwrap();
+    let mut supported = w.supported.clone();
+    supported.remove(&missing);
+    let v = Validation {
+        supported: &supported,
+        ..w.validation()
+    };
+    let tx = device.store.transaction();
+    let p = Provider::new(&w.crypto, &mut device.rng, &tx);
+    let result = KeyPackage::generate(
+        &p,
+        &device.signer,
+        &device.certificate,
+        DurationMs::from_days(1),
+        &v,
+    );
+    assert_eq!(
+        result
+            .err()
+            .expect("mandatory security cannot be negotiated away")
+            .outcome(),
+        Outcome::UnsupportedRequirement { id: missing }
+    );
+}
+
+#[test]
+fn invitee_missing_a_space_requirement_gets_exact_refusal_before_welcome() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let required: CapabilityId = "register".parse().unwrap();
+    let group = alice.create(
+        &w,
+        space(),
+        GroupPolicy {
+            required: [required.clone()].into(),
+            ..Default::default()
+        },
+    );
+    let mut supported = w.supported.clone();
+    supported.remove(&required);
+    let v = Validation {
+        supported: &supported,
+        ..w.validation()
+    };
+    let tx = bob.store.transaction();
+    let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+    let kp = KeyPackage::generate(
+        &p,
+        &bob.signer,
+        &bob.certificate,
+        DurationMs::from_days(1),
+        &v,
+    )
+    .unwrap();
+    tx.commit();
+    let consent = bob.consent(&w, &kp, space(), alice.certificate.principal);
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let error = group
+        .add_member(
+            &p,
+            &alice.signer,
+            &header,
+            &consent,
+            &kp,
+            &w.validation(),
+            |_| Ok(()),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.outcome(),
+        Outcome::UnsupportedRequirement { id: required }
+    );
+    assert_eq!(group.info(&p, &w.validation()).unwrap().epoch, 0);
+}
+
+#[test]
+fn excessive_key_package_lifetime_is_refused_locally() {
+    let w = World::new();
+    let mut device = w.device(1);
+    let tx = device.store.transaction();
+    let p = Provider::new(&w.crypto, &mut device.rng, &tx);
+    assert!(matches!(
+        KeyPackage::generate(
+            &p,
+            &device.signer,
+            &device.certificate,
+            DurationMs::from_days(100),
+            &w.validation()
+        ),
+        Err(Error::Malformed)
+    ));
+}
+
+#[test]
+fn receiving_members_reverify_join_consent_at_merge() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let mut carol = w.device(3);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    let kp = carol.key_package(&w);
+    let consent = carol.consent(&w, &kp, space(), alice.certificate.principal);
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let messages = group
+        .add_member(
+            &p,
+            &alice.signer,
+            &header,
+            &consent,
+            &kp,
+            &w.validation(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    group
+        .merge_pending(&p, &alice.signer, &w.validation(), |summary| {
+            summary.verify_join_consents(std::slice::from_ref(&messages.consent), w.now)
+        })
+        .unwrap();
+    tx.commit();
+    for wrong in 0..3 {
+        let tx = bob.store.transaction();
+        let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+        let Processed::Commit(staged) = group
+            .process(&p, &messages.commit, &header, &w.validation())
+            .unwrap()
+        else {
+            panic!()
+        };
+        let forged = alice
+            .signer
+            .sign_statement(messages.consent.statement.clone())
+            .unwrap();
+        let (proofs, now) = match wrong {
+            0 => (vec![], w.now),
+            1 => (vec![forged], w.now),
+            _ => (
+                vec![messages.consent.clone()],
+                messages.consent.statement.expiry,
+            ),
+        };
+        assert!(matches!(
+            group.merge(&p, *staged, &w.validation(), |summary| summary
+                .verify_join_consents(&proofs, now)),
+            Err(Error::JoinConsent)
+        ));
+    }
+    assert_eq!(bob.info(&w, group).epoch, 1);
+    let tx = bob.store.transaction();
+    let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+    let Processed::Commit(staged) = group
+        .process(&p, &messages.commit, &header, &w.validation())
+        .unwrap()
+    else {
+        panic!()
+    };
+    group
+        .merge(&p, *staged, &w.validation(), |summary| {
+            summary.verify_join_consents(&[messages.consent], w.now)
+        })
+        .unwrap();
+    tx.commit();
+    assert_eq!(bob.info(&w, group).epoch, 2);
 }

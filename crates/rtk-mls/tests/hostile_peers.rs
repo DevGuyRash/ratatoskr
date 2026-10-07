@@ -296,3 +296,42 @@ fn new_member_external_commit_is_refused() {
         Err(Error::ExternalCommit)
     ));
 }
+
+#[test]
+fn forged_update_path_credential_is_verified_before_merge() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let mut raw = mls::MlsGroup::load(p.storage(), &mls::GroupId::from_slice(space().as_bytes()))
+        .unwrap()
+        .unwrap();
+    let mut cert = alice.certificate.clone();
+    cert.admitted_by = rtk_proto::Admitter::Device(DeviceId::from_bytes([99; 16]));
+    let params = mls::LeafNodeParameters::builder()
+        .with_credential_with_key(mls::CredentialWithKey {
+            credential: mls::BasicCredential::new(rtk_codec::to_vec(&cert).unwrap()).into(),
+            signature_key: alice.certificate.device_key.to_bytes().to_vec().into(),
+        })
+        .build();
+    raw.set_aad(header.aad().unwrap());
+    let commit = raw
+        .self_update(&p, &alice.signer, params)
+        .unwrap()
+        .into_commit();
+    raw.merge_pending_commit(&p).unwrap();
+    tx.commit();
+    {
+        let tx = bob.store.transaction();
+        let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+        assert!(matches!(
+            group.process(&p, &commit.to_bytes().unwrap(), &header, &w.validation()),
+            Err(Error::Credential)
+        ));
+    }
+    assert_eq!(bob.info(&w, group).epoch, 1);
+}

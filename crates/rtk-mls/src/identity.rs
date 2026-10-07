@@ -115,7 +115,11 @@ pub(crate) fn lifetime(now: Timestamp, ttl: DurationMs) -> Result<Lifetime, Erro
         return Err(Error::Malformed);
     }
     // Small skew allowance, decided from the injected timestamp, never Lifetime::default().
-    Ok(Lifetime::init(start.saturating_sub(60), end))
+    let lifetime = Lifetime::init(start.saturating_sub(60), end);
+    if !lifetime.has_acceptable_range() {
+        return Err(Error::Malformed);
+    }
+    Ok(lifetime)
 }
 
 /// Validated public KeyPackage. Private material stays in the provider's transaction.
@@ -162,7 +166,7 @@ impl KeyPackage {
         validation: &Validation<'_>,
     ) -> Result<Self, Error> {
         if kp.ciphersuite() != validation.profiles.require(Profile::Standard)? {
-            return Err(Error::UnsupportedProfile);
+            return Err(Error::UnsupportedProfile(crate::Profile::Standard));
         }
         validation.leaf(kp.leaf_node(), &BTreeSet::new())?;
         let reference = kp

@@ -38,6 +38,33 @@ pub struct CommitSummary {
     pub policy: GroupPolicy,
     pub self_removed: bool,
 }
+impl CommitSummary {
+    /// Check (f) at each receiving endpoint against the independently authenticated Add facts.
+    /// The SDK must also check the other admission conditions in the merge callback.
+    pub fn verify_join_consents(
+        &self,
+        proofs: &[rtk_proto::Signed<rtk_proto::JoinConsent>],
+        now: rtk_types::Timestamp,
+    ) -> Result<(), Error> {
+        for added in &self.adds {
+            let proof = proofs
+                .iter()
+                .find(|p| p.statement.key_package_ref == added.key_package_ref)
+                .ok_or(Error::JoinConsent)?;
+            proof
+                .verify(&added.certificate.device_key)
+                .map_err(|_| Error::JoinConsent)?;
+            if proof.statement.space != self.space
+                || proof.statement.inviter_principal != self.committer.principal
+                || proof.statement.expiry <= now
+            {
+                return Err(Error::JoinConsent);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Cannot be serialized, cloned or moved beyond the provider borrow. Only merge consumes it.
 pub struct StagedCommit<'tx> {
     inner: openmls::prelude::StagedCommit,
@@ -64,17 +91,35 @@ pub enum Processed<'tx> {
 /// Publish only after the transaction commits and the broker accepts/sequences the commit.
 /// No GroupInfo/ExternalPub is ever returned.
 pub struct AddMessages {
+    /// Deliver to current members as member-encrypted admission data so they can reverify it.
+    pub consent: rtk_proto::Signed<rtk_proto::JoinConsent>,
     pub commit: Vec<u8>,
     pub welcome: Vec<u8>,
 }
 #[derive(Clone, Debug)]
-pub struct GroupInfo {
+pub struct GroupSnapshot {
     pub space: SpaceId,
     pub epoch: u64,
     pub policy: GroupPolicy,
     pub members: Vec<GroupMember>,
     pub active: bool,
 }
+/// Exported key material: zeroizing, with no Debug, Display, Clone or serialization.
+///
+/// ```compile_fail
+/// fn log_key(key: &rtk_mls::ExporterSecret) { println!("{key:?}"); }
+/// ```
+/// ```compile_fail
+/// fn serialize_key(key: &rtk_mls::ExporterSecret) { let _ = rtk_codec::to_vec(key); }
+/// ```
+pub struct ExporterSecret(Zeroizing<Vec<u8>>);
+impl ExporterSecret {
+    /// Borrow only for the named consumer's key construction (locator AEAD or SFrame).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Fixed application purposes; callers cannot accidentally reuse another protocol's label.
 #[derive(Clone, Copy, Debug)]
 pub enum ExporterPurpose {
@@ -155,7 +200,11 @@ impl Group {
         }
         (v.verify_certificate)(cert)?;
         let handle = Self { space };
-        if MlsGroup::load(p.storage(), &handle.id())?.is_some() {
+        if MlsGroup::load(p.storage(), &handle.id())?.is_some()
+            || p.storage()
+                .read::<LocalState>("local-state", &space)?
+                .is_some()
+        {
             return Err(Error::GroupExists);
         }
         let config = MlsGroupCreateConfig::builder()
@@ -210,7 +259,7 @@ impl Group {
             return Err(Error::Malformed);
         };
         if welcome.ciphersuite() != cs {
-            return Err(Error::UnsupportedProfile);
+            return Err(Error::UnsupportedProfile(crate::Profile::Standard));
         }
         if !welcome
             .secrets()
@@ -226,9 +275,9 @@ impl Group {
             .use_ratchet_tree_extension(true)
             .build();
         let staged = ProcessedWelcome::new_from_welcome(p, &config, welcome)
-            .map_err(|_| Error::Authentication)?
+            .map_err(Error::from)?
             .into_staged_welcome(p, None)
-            .map_err(|_| Error::Authentication)?;
+            .map_err(Error::from)?;
         if staged.group_context().group_id() != &handle.id() {
             return Err(Error::JoinConsent);
         }
@@ -269,7 +318,7 @@ impl Group {
         &self,
         p: &Provider<'_, K>,
         v: &Validation<'_>,
-    ) -> Result<GroupInfo, Error> {
+    ) -> Result<GroupSnapshot, Error> {
         let group = self.load(p)?;
         let policy = self.validate_group(&group, v)?;
         let members = group
@@ -280,7 +329,7 @@ impl Group {
             })
             .collect::<Result<_, _>>()?;
         let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
-        Ok(GroupInfo {
+        Ok(GroupSnapshot {
             space: self.space,
             epoch: group.epoch().as_u64(),
             policy,
@@ -346,6 +395,7 @@ impl Group {
             .add_members(p, signer, std::slice::from_ref(&kp.inner))
             .map_err(|_| Error::Protocol("add member"))?;
         Ok(AddMessages {
+            consent: consent.signed.clone(),
             commit: commit.to_bytes().map_err(|_| Error::Malformed)?,
             welcome: welcome.to_bytes().map_err(|_| Error::Malformed)?,
         })
@@ -461,9 +511,7 @@ impl Group {
             return Err(Error::EpochStale);
         }
         let base_authenticator = group.epoch_authenticator().as_slice().to_vec();
-        let processed = group
-            .process_message(p, protocol)
-            .map_err(|_| Error::Authentication)?;
+        let processed = group.process_message(p, protocol).map_err(Error::from)?;
         let Sender::Member(index) = processed.sender() else {
             return Err(Error::ExternalCommit);
         };
@@ -614,7 +662,7 @@ impl Group {
         checks(&summary)?;
         group
             .merge_staged_commit(p, staged.inner)
-            .map_err(|_| Error::Protocol("merge commit"))
+            .map_err(Error::from)
     }
     /// Merge our sequenced commit, with the same Ratatoskr validation hook as a received one.
     pub fn merge_pending<K: MlsKv>(
@@ -629,9 +677,7 @@ impl Group {
         let own = self.own(&group, signer, v)?;
         let summary = self.summarize(p, &group, staged, own, v)?;
         checks(&summary)?;
-        group
-            .merge_pending_commit(p)
-            .map_err(|_| Error::Protocol("merge pending commit"))
+        group.merge_pending_commit(p).map_err(Error::from)
     }
     pub fn discard_pending<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
         self.load(p)?
@@ -670,7 +716,7 @@ impl Group {
         purpose: ExporterPurpose,
         context: &[u8],
         v: &Validation<'_>,
-    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+    ) -> Result<ExporterSecret, Error> {
         if context.len() > 64 * 1024 {
             return Err(Error::Malformed);
         }
@@ -678,7 +724,7 @@ impl Group {
         let context = rtk_codec::to_vec(&(self.space, group.epoch().as_u64(), context))?;
         group
             .export_secret(p.crypto(), purpose.label(), &context, 32)
-            .map(Zeroizing::new)
+            .map(|bytes| ExporterSecret(Zeroizing::new(bytes)))
             .map_err(|_| Error::Protocol("export secret"))
     }
     pub fn epoch_authenticator<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<Vec<u8>, Error> {
