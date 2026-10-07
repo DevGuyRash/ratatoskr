@@ -112,10 +112,7 @@ impl OpaqueServerSetup {
         let mut rng = rng;
         let request =
             CredentialRequest::deserialize(request).map_err(|_| CryptoError::Malformed)?;
-        let record = record
-            .map(|record| ServerRegistration::deserialize(&record.0))
-            .transpose()
-            .map_err(|_| CryptoError::Malformed)?;
+        let record = record.map(|record| record.0.clone());
         let result = ServerLogin::start(
             &mut rng,
             &self.0,
@@ -134,18 +131,28 @@ impl OpaqueServerSetup {
 
 /// The server-held OPAQUE record for one account (the "password file"). Not a passphrase
 /// verifier: it cannot be checked by receiving the passphrase, but its holder can test guesses
-/// offline.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct OpaqueRecord(pub Vec<u8>);
+/// offline. It holds the account's masking key, so it is secret: no `Debug`, `Clone` or
+/// serialization; persist it with [`to_bytes`](Self::to_bytes).
+pub struct OpaqueRecord(ServerRegistration<Suite>);
 
 impl OpaqueRecord {
     /// Registration step 4 (server): store the client's upload as the account's record.
     pub fn from_upload(upload: &[u8]) -> Result<Self, CryptoError> {
         let upload =
             RegistrationUpload::<Suite>::deserialize(upload).map_err(|_| CryptoError::Malformed)?;
-        Ok(OpaqueRecord(
-            ServerRegistration::finish(upload).serialize().to_vec(),
-        ))
+        Ok(OpaqueRecord(ServerRegistration::finish(upload)))
+    }
+
+    /// The record's bytes, for sealed storage.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.0.serialize().to_vec())
+    }
+
+    /// Restore a record from [`to_bytes`](Self::to_bytes).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        ServerRegistration::deserialize(bytes)
+            .map(OpaqueRecord)
+            .map_err(|_| CryptoError::Malformed)
     }
 }
 

@@ -20,7 +20,7 @@ fn register(
     let record = OpaqueRecord::from_upload(&upload).unwrap();
     assert!(
         !record
-            .0
+            .to_bytes()
             .windows(passphrase.expose_secret().len())
             .any(|window| window == passphrase.expose_secret().as_bytes())
     );
@@ -36,7 +36,7 @@ fn login_with_the_registered_passphrase_agrees_on_keys() {
 
     // The server's setup and the record survive storage.
     let server = OpaqueServerSetup::from_bytes(&server.to_bytes()).unwrap();
-    let record: OpaqueRecord = rtk_codec::from_slice(&rtk_codec::to_vec(&record).unwrap()).unwrap();
+    let record = OpaqueRecord::from_bytes(&record.to_bytes()).unwrap();
 
     let (client, request) = OpaqueClientLogin::start(&mut rng, &passphrase).unwrap();
     let (server_login, response) = server
@@ -97,6 +97,10 @@ fn malformed_messages_are_refused() {
     ));
     assert!(matches!(
         OpaqueServerSetup::from_bytes(&[0; 10]),
+        Err(CryptoError::Malformed)
+    ));
+    assert!(matches!(
+        OpaqueRecord::from_bytes(&[0; 10]),
         Err(CryptoError::Malformed)
     ));
 }
