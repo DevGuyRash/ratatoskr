@@ -1,4 +1,171 @@
-//! Workspace automation (`cargo xtask`).
+//! `cargo xtask <ci|tiers|unsafe|deps|minimal>`: workspace checks (see the library docs).
 #![forbid(unsafe_code)]
 
-fn main() {}
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use xtask::{deps, forbid_unsafe, minimal, results, tiers, workspace};
+
+const USAGE: &str = "usage: cargo xtask <command>
+
+commands:
+  ci       every check below, plus fmt --check, clippy -D warnings, tests, and
+           cargo deny check (licenses, bans incl. duplicate versions, advisories
+           incl. yanked crates, sources); reports what the tests left unproven
+           in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
+  tiers    crate tier order (docs/ARCHITECTURE.md §2)
+  unsafe   #![forbid(unsafe_code)] in every crate except rtk-ffi
+  deps     every [workspace.dependencies] entry has a complete docs/DEPENDENCIES.md
+           section; members take external crates only from the root, whose entries
+           they use set default-features = false
+  minimal  rtkd --no-default-features builds and carries no optional surface";
+
+type Step = Result<(), String>;
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let result = match (args.next().as_deref(), args.next()) {
+        (Some("ci"), None) => ci(),
+        (Some("tiers"), None) => check_tiers(),
+        (Some("unsafe"), None) => check_unsafe(),
+        (Some("deps"), None) => check_deps(),
+        (Some("minimal"), None) => check_minimal(),
+        _ => Err(USAGE.to_owned()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn ci() -> Step {
+    cargo(&["fmt", "--all", "--", "--check"])?;
+    check_tiers()?;
+    check_unsafe()?;
+    check_deps()?;
+    cargo(&[
+        "deny",
+        "--locked",
+        "check",
+        "licenses",
+        "bans",
+        "advisories",
+        "sources",
+    ])?;
+    cargo(&[
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    check_minimal()?;
+    let results = fresh_results_dir()?;
+    cargo_with(
+        &["test", "--locked", "--workspace"],
+        &[(results::RESULTS_ENV, results.as_os_str())],
+    )?;
+    let unproven = results::unproven(&results)?;
+    if unproven.is_empty() {
+        println!("xtask ci: every check passed");
+    } else {
+        for line in &unproven {
+            println!("xtask ci: {line}");
+        }
+        println!("xtask ci: every check passed, with the build unproven where listed above");
+    }
+    Ok(())
+}
+
+/// An empty `xtask-results` directory in the Cargo target directory, for this run's tests.
+fn fresh_results_dir() -> Result<PathBuf, String> {
+    let target = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => workspace::root().join(dir),
+        None => workspace::root().join("target"),
+    };
+    let dir = target.join("xtask-results");
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot clear {}: {e}", dir.display())),
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+fn check_tiers() -> Step {
+    report("tiers", tiers::check(&workspace::packages()?))
+}
+
+fn check_unsafe() -> Step {
+    report("unsafe", forbid_unsafe::check(&workspace::packages()?))
+}
+
+fn check_deps() -> Step {
+    report(
+        "deps",
+        deps::check_workspace(&workspace::root(), &workspace::packages()?)?,
+    )
+}
+
+fn check_minimal() -> Step {
+    cargo(&[
+        "build",
+        "--locked",
+        "--package",
+        "rtkd",
+        "--no-default-features",
+    ])?;
+    let output = workspace::cargo()
+        .args(minimal::TREE_ARGS)
+        .output()
+        .map_err(|e| format!("cannot run cargo tree: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo tree failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    report(
+        "minimal",
+        minimal::check_tree(&String::from_utf8_lossy(&output.stdout)),
+    )
+}
+
+fn cargo(args: &[&str]) -> Step {
+    cargo_with(args, &[])
+}
+
+fn cargo_with(args: &[&str], env: &[(&str, &OsStr)]) -> Step {
+    println!("xtask: cargo {}", args.join(" "));
+    let status = workspace::cargo()
+        .args(args)
+        .envs(env.iter().copied())
+        .status()
+        .map_err(|e| format!("cannot run cargo {}: {e}", args.join(" ")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("cargo {} failed ({status})", args.join(" ")))
+    }
+}
+
+fn report(name: &str, violations: Vec<String>) -> Step {
+    if violations.is_empty() {
+        println!("xtask {name}: ok");
+        Ok(())
+    } else {
+        Err(format!(
+            "xtask {name}: {} problem(s)\n  {}",
+            violations.len(),
+            violations.join("\n  ")
+        ))
+    }
+}
