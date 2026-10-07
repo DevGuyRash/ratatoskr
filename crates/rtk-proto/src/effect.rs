@@ -32,10 +32,24 @@ pub struct ArgsCommitment(pub [u8; 32]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExtKey(pub [u8; 32]);
 
-/// The attempt record (§10.3), journaled with status `started` before any external call and
-/// signed by the executing device. Its later coarse status (`done`, `failed-definite`,
-/// `unknown`) and the sequence reference of its sealed outcome details are appended as an
-/// [`OutcomeRecord`] naming this `attempt_id`, so each append is immutable once journaled.
+/// The first append of an attempt's logical record (§10.3, Spec 09 §2.5, §3.7, rule 40), signed
+/// by the executing device.
+///
+/// PRD §10.3 specifies one signed attempt record. The execution-evidence journal is append-only
+/// (§19), so that logical record is two appends, joined by `attempt_id`: this `AttemptRecord`,
+/// journaled and durably acknowledged before any external call, then the [`OutcomeRecord`] the
+/// executor appends after the call. Where each §10.3 field lives:
+///
+/// - The coarse status `started` is this append itself. There is no status field to set: an
+///   `AttemptRecord` in the journal means the attempt is `started`, and until an `OutcomeRecord`
+///   for the same `attempt_id` follows, it stays `started` (a crash before the outcome leaves
+///   exactly this state).
+/// - `attempt_id`, `effect_id`, `request_id`, `claim_generation`, `effect_class`, the executor,
+///   the time, `disclosure_ref` (where the operation is a disclosure) and `args_commitment` are
+///   fields of this record and are fixed by this append.
+/// - The coarse statuses `done`, `failed-definite` and `unknown`, and the outcome sequence
+///   reference, are not here: no outcome exists yet. They are the `status` and `details_seq` of
+///   the [`OutcomeRecord`] appended later. No journaled entry is ever rewritten.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
     /// This attempt.
@@ -64,7 +78,8 @@ impl Statement for AttemptRecord {
     }
 }
 
-/// The coarse outcome status a record shows (§10.3).
+/// The coarse statuses an [`OutcomeRecord`] shows (§10.3). The fourth status, `started`, is not a
+/// variant: it is the [`AttemptRecord`] append itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutcomeStatus {
@@ -94,9 +109,21 @@ pub enum DisclosureState {
     EndpointClaimed,
 }
 
-/// The outcome record (§10.3): the coarse status of an attempt and the sequence reference of the
-/// sealed control message holding its details. Signed by the executing device. Decoding refuses
-/// a record that fails [`OutcomeRecord::validate`].
+/// The second append of an attempt's logical record (§10.3 step 5, Spec 09 §3.9), signed by the
+/// executing device and journaled the same way (journal-first) after the external call.
+///
+/// It completes the [`AttemptRecord`] with the same `attempt_id`, and carries the two §10.3 fields
+/// that record cannot have yet:
+///
+/// - the coarse status `done`, `failed-definite` or `unknown` ([`OutcomeStatus`]), and
+/// - the outcome sequence reference, `details_seq`: the sequence number of the sealed control
+///   message holding the outcome details, required for every recorded outcome, `unknown`
+///   included.
+///
+/// `disclosure_ref` stays in the `AttemptRecord` and is not repeated here; for a disclosure,
+/// `disclosure_state` is the state the intent's ledger entry moves to. An attempt with no
+/// `OutcomeRecord` is still `started`: that absence, not a record without details, is how a crash
+/// before the outcome shows. Decoding refuses a record that fails [`OutcomeRecord::validate`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawOutcomeRecord")]
 pub struct OutcomeRecord {
