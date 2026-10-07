@@ -2,10 +2,11 @@
 //! CANON-21.3-OPACITY).
 
 use rtk_crypto::{EffectKey, SeededRng, args_commitment, effect_id, ext_key, hmac_sha256, sha256};
+use rtk_types::{EffectId, RequestId, SpaceId};
 use serde::Serialize;
 
-const SPACE: &[u8] = &[0x11; 16];
-const REQUEST: &[u8] = &[0x22; 16];
+const SPACE: SpaceId = SpaceId::from_bytes([0x11; 16]);
+const REQUEST: RequestId = RequestId::from_bytes([0x22; 16]);
 const STEP: &[u8] = b"step-1";
 
 #[derive(Serialize)]
@@ -23,16 +24,19 @@ fn effect_id_hashes_the_length_prefixed_inputs() {
     let mut framed = vec![16];
     framed.extend_from_slice(b"ratatoskr.effect");
     framed.push(16);
-    framed.extend_from_slice(SPACE);
+    framed.extend_from_slice(SPACE.as_bytes());
     framed.push(16);
-    framed.extend_from_slice(REQUEST);
+    framed.extend_from_slice(REQUEST.as_bytes());
     framed.push(6);
     framed.extend_from_slice(STEP);
-    assert_eq!(effect_id(SPACE, REQUEST, STEP), sha256(&framed));
+    assert_eq!(
+        effect_id(&SPACE, &REQUEST, STEP),
+        EffectId::from_bytes(sha256(&framed))
+    );
     // Golden vector (also computed independently): a change here changes every journaled
     // effect identity.
     assert_eq!(
-        hex(&effect_id(SPACE, REQUEST, STEP)),
+        hex(effect_id(&SPACE, &REQUEST, STEP).as_bytes()),
         "d0d3dca5f0bfb72c1417c45ad5ea4e37304b57d8928cf450525fdbaacbc87b29"
     );
 }
@@ -41,7 +45,7 @@ fn effect_id_hashes_the_length_prefixed_inputs() {
 fn ext_key_golden_vectors() {
     // Computed independently (Python hmac/hashlib) from the §10.3 definition with RCE framing.
     let key = EffectKey::from_bytes([7; 32]);
-    let id = effect_id(SPACE, REQUEST, STEP);
+    let id = effect_id(&SPACE, &REQUEST, STEP);
     assert_eq!(
         hex(&ext_key(&key, &id, 0)),
         "c4b5ad6ff2d77393395bcab17e89cc488cabbb2ac2aa5e97957e33140d2c3a63"
@@ -53,9 +57,27 @@ fn ext_key_golden_vectors() {
 }
 
 #[test]
-fn concatenation_is_unambiguous() {
-    assert_ne!(effect_id(b"ab", b"c", b""), effect_id(b"a", b"bc", b""));
-    assert_ne!(effect_id(b"", b"", b"x"), effect_id(b"x", b"", b""));
+fn every_input_changes_the_effect_id() {
+    let id = effect_id(&SPACE, &REQUEST, STEP);
+    let mut other_space = *SPACE.as_bytes();
+    other_space[15] ^= 1;
+    let mut other_request = *REQUEST.as_bytes();
+    other_request[0] ^= 1;
+    for other in [
+        effect_id(&SpaceId::from_bytes(other_space), &REQUEST, STEP),
+        effect_id(&SPACE, &RequestId::from_bytes(other_request), STEP),
+        effect_id(&SPACE, &REQUEST, b"step-2"),
+        effect_id(&SPACE, &REQUEST, b""),
+        // The step identifier cannot borrow bytes from the request identifier.
+        effect_id(
+            &SPACE,
+            &REQUEST,
+            &[REQUEST.as_bytes().as_slice(), STEP].concat(),
+        ),
+    ] {
+        assert_ne!(other, id);
+    }
+    assert_eq!(id, effect_id(&SPACE, &REQUEST, STEP));
 }
 
 #[test]
@@ -64,19 +86,19 @@ fn every_executor_derives_the_same_ext_key_and_epochs_differ() {
     let original = EffectKey::generate(&mut rng);
     // A replacement or restored executor reads the same effect_key from the request's body.
     let replacement = EffectKey::from_bytes(*original.expose_secret());
-    let id = effect_id(SPACE, REQUEST, STEP);
+    let id = effect_id(&SPACE, &REQUEST, STEP);
 
     assert_eq!(ext_key(&original, &id, 0), ext_key(&replacement, &id, 0));
     assert_ne!(ext_key(&original, &id, 0), ext_key(&original, &id, 1));
     let other_key = EffectKey::generate(&mut rng);
     assert_ne!(ext_key(&original, &id, 0), ext_key(&other_key, &id, 0));
-    let other_id = effect_id(SPACE, REQUEST, b"step-2");
+    let other_id = effect_id(&SPACE, &REQUEST, b"step-2");
     assert_ne!(ext_key(&original, &id, 0), ext_key(&original, &other_id, 0));
 
     let mut framed = vec![13];
     framed.extend_from_slice(b"ratatoskr.ext");
     framed.push(32);
-    framed.extend_from_slice(&id);
+    framed.extend_from_slice(id.as_bytes());
     framed.push(1);
     assert_eq!(
         ext_key(&original, &id, 1),
@@ -87,7 +109,7 @@ fn every_executor_derives_the_same_ext_key_and_epochs_differ() {
 #[test]
 fn args_commitment_is_stable_for_equal_args_and_changes_with_any_input() {
     let key = EffectKey::from_bytes([7; 32]);
-    let id = effect_id(SPACE, REQUEST, STEP);
+    let id = effect_id(&SPACE, &REQUEST, STEP);
     let args = Args {
         url: "https://example.test/pay".into(),
         amount: 5,
@@ -112,7 +134,7 @@ fn args_commitment_is_stable_for_equal_args_and_changes_with_any_input() {
             "webhook.send",
             &args,
             "sink-1",
-            &effect_id(SPACE, REQUEST, b"s"),
+            &effect_id(&SPACE, &REQUEST, b"s"),
         )
         .unwrap(),
         args_commitment(
@@ -132,7 +154,7 @@ fn args_commitment_is_stable_for_equal_args_and_changes_with_any_input() {
 #[test]
 fn args_commitment_is_keyed_so_keyless_digests_never_match() {
     let key = EffectKey::from_bytes([7; 32]);
-    let id = effect_id(SPACE, REQUEST, STEP);
+    let id = effect_id(&SPACE, &REQUEST, STEP);
     // A broker enumerating low-entropy candidates without effect_key computes keyless digests;
     // none of them equals the stored commitment.
     for amount in 0..64u64 {
@@ -141,7 +163,8 @@ fn args_commitment_is_keyed_so_keyless_digests_never_match() {
             amount,
         };
         let commitment = args_commitment(&key, "webhook.send", &args, "sink-1", &id).unwrap();
-        let canonical = rtk_codec::to_vec(&("webhook.send", &args, "sink-1", &id[..])).unwrap();
+        let canonical =
+            rtk_codec::to_vec(&("webhook.send", &args, "sink-1", &id.as_bytes()[..])).unwrap();
         let mut tagged = vec![14];
         tagged.extend_from_slice(b"ratatoskr.args");
         tagged.extend_from_slice(&canonical);

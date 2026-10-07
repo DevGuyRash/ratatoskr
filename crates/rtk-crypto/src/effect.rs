@@ -6,8 +6,10 @@
 //! - `args_commitment = HMAC(effect_key, "ratatoskr.args" ‖ canonical(op, args, target, effect_id))`
 //!
 //! Every `‖` is RCE framing: byte strings are length-prefixed and integers are varints, so no
-//! two different inputs produce the same hashed or MACed bytes. `canonical` is RCE.
+//! two different inputs produce the same hashed or MACed bytes. `canonical` is RCE. A space, a
+//! request and an effect identifier enter as their raw bytes.
 
+use rtk_types::{EffectId, RequestId, SpaceId};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -43,22 +45,24 @@ impl EffectKey {
 
 /// `effect_id`: names the logical effect, independent of device, claim generation and attempt.
 ///
-/// `space`, `request_id` and `step_id` are the canonical byte forms of those identifiers.
-pub fn effect_id(space: &[u8], request_id: &[u8], step_id: &[u8]) -> [u8; 32] {
+/// `step_id` is the canonical byte form of the step identifier.
+pub fn effect_id(space: &SpaceId, request_id: &RequestId, step_id: &[u8]) -> EffectId {
+    let space = space.as_bytes();
+    let request_id = request_id.as_bytes();
     let mut input =
         Vec::with_capacity(EFFECT_TAG.len() + space.len() + request_id.len() + step_id.len() + 8);
     for part in [EFFECT_TAG, space, request_id, step_id] {
         rtk_codec::write_bytes(&mut input, part);
     }
-    sha256(&input)
+    EffectId::from_bytes(sha256(&input))
 }
 
 /// `ext_key`: the external idempotency key every executor derives identically for one logical
 /// effect and `attempt_epoch`.
-pub fn ext_key(effect_key: &EffectKey, effect_id: &[u8; 32], attempt_epoch: u64) -> [u8; 32] {
+pub fn ext_key(effect_key: &EffectKey, effect_id: &EffectId, attempt_epoch: u64) -> [u8; 32] {
     let mut input = Vec::with_capacity(EXT_TAG.len() + 32 + 12);
     rtk_codec::write_bytes(&mut input, EXT_TAG);
-    rtk_codec::write_bytes(&mut input, effect_id);
+    rtk_codec::write_bytes(&mut input, effect_id.as_bytes());
     rtk_codec::write_uvarint(&mut input, attempt_epoch);
     hmac_parts(effect_key.expose_secret(), &[&input])
 }
@@ -70,7 +74,7 @@ pub fn args_commitment<A, T>(
     op: &str,
     args: &A,
     target: &T,
-    effect_id: &[u8; 32],
+    effect_id: &EffectId,
 ) -> Result<[u8; 32], CryptoError>
 where
     A: Serialize + ?Sized,
@@ -78,6 +82,11 @@ where
 {
     let mut input = Vec::new();
     rtk_codec::write_bytes(&mut input, ARGS_TAG);
-    input.extend_from_slice(&rtk_codec::to_vec(&(op, args, target, &effect_id[..]))?);
+    input.extend_from_slice(&rtk_codec::to_vec(&(
+        op,
+        args,
+        target,
+        &effect_id.as_bytes()[..],
+    ))?);
     Ok(hmac_parts(effect_key.expose_secret(), &[&input]))
 }
