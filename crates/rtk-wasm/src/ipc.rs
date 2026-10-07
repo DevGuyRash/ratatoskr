@@ -168,7 +168,19 @@ pub async fn run_host_loop(
             }
             let command = decode_command(&bytes)?;
             let response = match command {
-                Command::Shutdown => Response::Stopped,
+                Command::Shutdown => {
+                    if let Some(inst) = &instance {
+                        inst.stop()?;
+                    }
+                    let mut failed = false;
+                    for (_, worker) in std::mem::take(&mut tasks) {
+                        failed |= worker.await.is_err();
+                    }
+                    if failed {
+                        return Err(Error::Host);
+                    }
+                    Response::Stopped
+                }
                 Command::Install {
                     instance: id,
                     package,

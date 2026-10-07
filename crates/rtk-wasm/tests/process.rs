@@ -6,7 +6,7 @@ use rtk_wasm::{ipc::*, *};
 use std::{process::Stdio, sync::Arc};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-struct ProjectionGate;
+struct ProjectionGate(std::sync::atomic::AtomicU8);
 impl HostGateway for ProjectionGate {
     fn http_outcome(
         &self,
@@ -22,9 +22,10 @@ impl HostGateway for ProjectionGate {
         _: EffectRequest<'a>,
     ) -> HostFuture<'a, JournaledAttempt> {
         Box::pin(async move {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             Ok(JournaledAttempt {
                 record: rtk_proto::AttemptRecord {
-                    attempt_id: rtk_types::AttemptId::from_bytes([8; 16]),
+                    attempt_id: rtk_types::AttemptId::from_bytes([n; 16]),
                     effect_id: rtk_types::EffectId::from_bytes([8; 32]),
                     request_id: c.scope.request,
                     claim_generation: Generation(1),
@@ -54,6 +55,15 @@ impl HostGateway for ProjectionGate {
         Box::pin(async move {
             assert_eq!(r.handle, rtk_types::SecretHandleId::from_bytes([7; 16]));
             assert!(r.response_limit >= 9);
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+                std::fs::write("/ipc/blocked", b"ready").unwrap();
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !std::path::Path::new("/ipc/release").exists()
+                    && std::time::Instant::now() < limit
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
             Ok(zeroize::Zeroizing::new(b"handle:ok".to_vec()))
         })
     }
@@ -98,7 +108,9 @@ fn isolated_child() {
         let stream = stream.expect("authenticated supervisor");
         assert_ne!(stream.peer_credentials().pid, Some(std::process::id()));
         let services = HostServices {
-            gateway: Some(Arc::new(ProjectionGate)),
+            gateway: Some(Arc::new(ProjectionGate(std::sync::atomic::AtomicU8::new(
+                0,
+            )))),
             async_runtime: Some(tokio::runtime::Handle::current()),
             ..HostServices::default()
         };
@@ -379,11 +391,34 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         Response::Completed(reply) => assert_eq!(reply.output[0].bytes, b"handle:ok"),
         _ => panic!("gate invocation failed"),
     }
+    let mut second = scope();
+    second.request = rtk_types::RequestId::from_bytes([11; 16]);
     assert!(matches!(
-        exchange(&mut stream, Command::Shutdown).await,
-        Response::Stopped
+        exchange(
+            &mut stream,
+            Command::Invoke {
+                scope: second,
+                input: InputRecord::Empty
+            }
+        )
+        .await,
+        Response::Started(_)
     ));
-    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !socket_dir.join("blocked").exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut shutdown = tokio::spawn(async move { exchange(&mut stream, Command::Shutdown).await });
+    let premature = tokio::time::timeout(std::time::Duration::from_millis(40), &mut shutdown).await;
+    std::fs::write(socket_dir.join("release"), b"release").unwrap();
+    assert!(
+        premature.is_err(),
+        "Stopped must wait for the blocked invocation to terminate"
+    );
+    assert!(matches!(shutdown.await.unwrap(), Response::Stopped));
     let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
         .await
         .unwrap()
