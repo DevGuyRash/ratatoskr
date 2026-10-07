@@ -455,6 +455,7 @@ impl TierCListing {
     }
 
     /// Creates a threshold-signed listing from distinct release signers.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_threshold(
         harness: impl Into<String>,
         version: impl Into<String>,
