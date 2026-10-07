@@ -1,7 +1,7 @@
 //! Per-recipient state and principal-wide read claims. Persist mutations before their effects.
 use crate::{
     Error,
-    policy::{self, BurnCause, BurnDecision, Envelope, TriggerFacts},
+    policy::{self, BurnCause, BurnDecision, Envelope, TriggerFacts, read_limit},
 };
 use rtk_proto::HeaderBurnClass;
 use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, Timestamp};
@@ -198,43 +198,38 @@ impl RecipientCopy {
         Ok(())
     }
 
-    /// Only describes this controlled copy. The caller must include every locally held
-    /// message/epoch/archive/backup/custodian key, not just the MLS message key.
+    /// The SDK supplies its recorded inventory of remaining local decrypting keys and the
+    /// authenticated MLS epochs. Key destruction/epoch advancement are owned by rtk-sdk and
+    /// rtk-mls. An empty inventory never makes a claim about another endpoint's copies.
+    /// Returns false while erasure is pending; waiting is a lifecycle state, not stale policy.
     pub fn erase(
         &mut self,
-        keys: KeyCopies,
+        remaining_keys: &[KeyCopy],
         message_epoch: u64,
         current_epoch: u64,
-    ) -> Result<(), Error> {
-        if current_epoch <= message_epoch || !keys.all_destroyed() {
-            return Err(Error::Refused(Outcome::PolicyInputStale));
-        }
-        self.state = match self.state {
+    ) -> Result<bool, Error> {
+        let erased = match self.state {
             CopyState::Burned => CopyState::Erased,
             CopyState::BurnedBeforeDelivery => CopyState::BurnedBeforeDeliveryErased,
-            CopyState::Erased | CopyState::BurnedBeforeDeliveryErased => self.state,
+            CopyState::Erased | CopyState::BurnedBeforeDeliveryErased => return Ok(true),
             _ => return Err(Error::Invalid("erasure before burn")),
         };
-        Ok(())
+        if current_epoch <= message_epoch || !remaining_keys.is_empty() {
+            return Ok(false);
+        }
+        self.state = erased;
+        Ok(true)
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KeyCopies {
-    pub message_key_destroyed: bool,
-    pub past_epoch_secrets_destroyed: bool,
-    pub archive_wrapping_keys_destroyed: bool,
-    pub backup_keys_destroyed: bool,
-    pub custodian_keys_destroyed: bool,
-}
-impl KeyCopies {
-    pub fn all_destroyed(self) -> bool {
-        self.message_key_destroyed
-            && self.past_epoch_secrets_destroyed
-            && self.archive_wrapping_keys_destroyed
-            && self.backup_keys_destroyed
-            && self.custodian_keys_destroyed
-    }
+/// Categories in the SDK's local key inventory (§8.1). Each remaining record blocks erasure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCopy {
+    Message,
+    PastEpoch,
+    ArchiveWrapping,
+    Backup,
+    Custodian,
 }
 
 /// One row per (message, principal), shared by all of that principal's devices. The broker
@@ -264,18 +259,6 @@ impl DispatchPermit {
     pub fn ordinal(&self) -> u32 {
         self.ordinal
     }
-}
-fn read_limit(class: &HeaderBurnClass) -> Option<u32> {
-    class
-        .triggers
-        .triggers()
-        .iter()
-        .filter_map(|t| match t {
-            rtk_types::BurnTrigger::ViewOnce => Some(1),
-            rtk_types::BurnTrigger::AfterNReads { n } => Some(*n),
-            _ => None,
-        })
-        .min()
 }
 impl ReadClaims {
     pub fn new(
@@ -307,13 +290,21 @@ impl ReadClaims {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
         if self.attempts >= self.limit {
-            return Err(Error::Refused(Outcome::BurnedBeforeDelivery));
+            return Err(Error::Refused(Outcome::TargetBurned));
         }
         self.owner = Some(device);
         Ok(())
     }
     pub fn abandon_unattempted(&mut self, device: DeviceId) -> Result<(), Error> {
         if self.owner != Some(device) || self.recorded {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        self.owner = None;
+        Ok(())
+    }
+    /// Broker recovery of a dead/revoked owner's claim. An attempted ordinal cannot be released.
+    pub fn release_unattempted(&mut self) -> Result<(), Error> {
+        if self.recorded {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
         self.owner = None;

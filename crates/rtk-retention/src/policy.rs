@@ -471,3 +471,16 @@ pub fn next_deadline(
     }
     Ok(deadline)
 }
+
+pub(crate) fn read_limit(class: &HeaderBurnClass) -> Option<u32> {
+    class
+        .triggers
+        .triggers()
+        .iter()
+        .filter_map(|t| match t {
+            rtk_types::BurnTrigger::ViewOnce => Some(1),
+            rtk_types::BurnTrigger::AfterNReads { n } => Some(*n),
+            _ => None,
+        })
+        .min()
+}

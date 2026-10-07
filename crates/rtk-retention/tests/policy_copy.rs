@@ -506,16 +506,9 @@ fn after_n_reads_counts_attempts_and_does_not_replay_crashed_ordinal() {
 fn erasure_requires_epoch_advance_and_all_five_local_key_categories() {
     let e = envelope(0, Some(1));
     let c = class([]);
-    let keys = KeyCopies {
-        message_key_destroyed: true,
-        past_epoch_secrets_destroyed: true,
-        archive_wrapping_keys_destroyed: true,
-        backup_keys_destroyed: true,
-        custodian_keys_destroyed: true,
-    };
     for delivered in [false, true] {
         let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
-        assert!(copy.erase(keys, 1, 2).is_err());
+        assert!(copy.erase(&[], 1, 2).is_err());
         if delivered {
             assert!(
                 copy.deliver(&e, &c, time(0), TriggerFacts::default())
@@ -530,19 +523,17 @@ fn erasure_requires_epoch_advance_and_all_five_local_key_categories() {
                 .refusal
                 .is_none()
         );
-        assert!(copy.erase(keys, 1, 1).is_err());
-        assert!(
-            copy.erase(
-                KeyCopies {
-                    backup_keys_destroyed: false,
-                    ..keys
-                },
-                1,
-                2
-            )
-            .is_err()
-        );
-        copy.erase(keys, 1, 2).unwrap();
+        assert!(!copy.erase(&[], 1, 1).unwrap());
+        for key in [
+            KeyCopy::Message,
+            KeyCopy::PastEpoch,
+            KeyCopy::ArchiveWrapping,
+            KeyCopy::Backup,
+            KeyCopy::Custodian,
+        ] {
+            assert!(!copy.erase(&[key], 1, 2).unwrap());
+        }
+        assert!(copy.erase(&[], 1, 2).unwrap());
         assert_eq!(
             copy.state(),
             if delivered {
@@ -807,4 +798,38 @@ fn delivery_and_dispatch_return_the_first_burn_and_sender_outcome() {
             );
         }
     }
+}
+
+#[test]
+fn exhausted_read_claim_reports_target_burned() {
+    let mut reads = ReadClaims::new(reference(1), principal(1), &class([ViewOnce])).unwrap();
+    reads.claim(device(1)).unwrap();
+    let _permit = reads.record_attempt(device(1)).unwrap();
+    reads.acknowledge(device(1)).unwrap();
+    assert_eq!(
+        reads.claim(device(2)).unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+}
+
+#[test]
+fn broker_can_release_a_dead_devices_claim_only_before_an_attempt() {
+    let mut reads = ReadClaims::new(reference(1), principal(1), &class([ViewOnce])).unwrap();
+    reads.claim(device(1)).unwrap();
+    reads.release_unattempted().unwrap();
+    reads.claim(device(2)).unwrap();
+    let _permit = reads.record_attempt(device(2)).unwrap();
+    assert_eq!(
+        reads.release_unattempted().unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        reads.recover_unconfirmed(),
+        Some(Outcome::ViewConsumedUnconfirmed)
+    );
+    reads.release_unattempted().unwrap();
+    assert_eq!(
+        reads.claim(device(1)).unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
 }

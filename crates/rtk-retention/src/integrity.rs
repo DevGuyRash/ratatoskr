@@ -210,14 +210,7 @@ fn verify_tombstone_inner(
             )?;
         }
         BurnAuthorization::PerPrincipal { view_claims } => {
-            let limit = triggers
-                .iter()
-                .filter_map(|t| match t {
-                    BurnTrigger::ViewOnce => Some(1),
-                    BurnTrigger::AfterNReads { n } => Some(*n),
-                    _ => None,
-                })
-                .min()
+            let limit = crate::policy::read_limit(c.effective_burn)
                 .ok_or(Error::Contradicted("no read trigger"))?;
             require(limit > 0, "zero read limit")?;
             let receipts = resolve_receipts(
