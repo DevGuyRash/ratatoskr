@@ -1,6 +1,6 @@
 use crate::{
-    DeviceSigner, Error, GroupPolicy, KeyPackage, MlsKv, Provider, Validation, VerifiedJoinConsent,
-    identity, policy,
+    DeviceSigner, Error, GroupPolicy, MlsKv, Provider, Validation, VerifiedJoinConsent, identity,
+    policy,
 };
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
@@ -15,11 +15,6 @@ use zeroize::Zeroizing;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group {
     space: SpaceId,
-}
-/// A stable member reference uses the tier-0 device ID, never a caller-chosen tree index.
-#[derive(Clone, Debug)]
-pub struct GroupMember {
-    pub certificate: DeviceCertificate,
 }
 #[derive(Clone, Debug)]
 pub struct AddedMember {
@@ -71,7 +66,7 @@ pub struct StagedCommit<'tx> {
     inner: openmls::prelude::StagedCommit,
     summary: CommitSummary,
     base_authenticator: Vec<u8>,
-    transaction: &'tx u8,
+    _transaction: std::marker::PhantomData<&'tx ()>,
 }
 impl StagedCommit<'_> {
     pub fn summary(&self) -> &CommitSummary {
@@ -102,7 +97,7 @@ pub struct GroupSnapshot {
     pub space: SpaceId,
     pub epoch: u64,
     pub policy: GroupPolicy,
-    pub members: Vec<GroupMember>,
+    pub members: Vec<DeviceCertificate>,
     pub active: bool,
 }
 /// Exported key material: zeroizing, with no Debug, Display, Clone or serialization.
@@ -341,10 +336,7 @@ impl Group {
         let policy = self.validate_policy(&group, v)?;
         let members = group
             .members()
-            .map(|m| {
-                v.recorded_credential(&m.credential, &m.signature_key)
-                    .map(|certificate| GroupMember { certificate })
-            })
+            .map(|m| v.recorded_credential(&m.credential, &m.signature_key))
             .collect::<Result<_, _>>()?;
         Ok(GroupSnapshot {
             space: self.space,
@@ -377,23 +369,19 @@ impl Group {
     }
     /// Checks the certificate, lock, supported requirements, consent, and the caller's admission
     /// decision before invoking OpenMLS, which creates Welcome secrets immediately.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Keep the consent token, KeyPackage and caller admission hook explicit at the Welcome boundary"
-    )]
     pub fn add_member<K: MlsKv>(
         &self,
         p: &Provider<'_, K>,
         signer: &DeviceSigner,
         header: &SignedHeader,
         consent: &VerifiedJoinConsent,
-        kp: &KeyPackage,
         v: &Validation<'_>,
         admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
     ) -> Result<AddMessages, Error> {
         let mut group = self.operational(p, v)?;
         let policy = self.validate_policy(&group, v)?;
         let own = self.own(&group, signer, v)?;
+        let kp = &consent.key_package;
         consent.check(self.space, own.principal, kp.reference(), v.now)?;
         let cert = v.leaf(kp.inner.leaf_node(), &policy.required)?;
         if cert != consent.invitee {
@@ -558,7 +546,7 @@ impl Group {
                     inner: *staged,
                     summary,
                     base_authenticator,
-                    transaction: &p.transaction_marker,
+                    _transaction: std::marker::PhantomData,
                 })))
             }
             _ => Err(Error::Refused(Outcome::PolicyDenied)), // Only atomic inline commits; no ambient proposal queue.
@@ -687,9 +675,7 @@ impl Group {
         checks: impl FnOnce(&CommitSummary) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut group = self.operational(p, v)?;
-        if !std::ptr::eq(staged.transaction, &p.transaction_marker)
-            || staged.summary.space != self.space
-            || staged.summary.from_epoch != group.epoch().as_u64()
+        if staged.summary.space != self.space
             || staged.base_authenticator != group.epoch_authenticator().as_slice()
         {
             return Err(Error::StaleCommit);

@@ -48,12 +48,11 @@ impl Group {
         }
         old.policy.transition(&policy)?;
         let public_key = signer.verifying_key()?;
-        let cert = &old
+        let cert = old
             .members
             .iter()
-            .find(|m| m.certificate.device_key == public_key)
-            .ok_or(Error::Credential)?
-            .certificate;
+            .find(|m| m.device_key == public_key)
+            .ok_or(Error::Credential)?;
         Group::create(p, new_space, signer, cert, policy, v)
     }
     /// After normal Welcome admissions, create the visible signed link in the old group.
@@ -99,12 +98,11 @@ impl Group {
         if statement.old_space != self.space() || statement.old_epoch != old.epoch {
             return Err(Error::PolicyChanged);
         }
-        let cert = &old
+        let cert = old
             .members
             .iter()
-            .find(|m| m.certificate.device == statement.signer)
-            .ok_or(Error::Credential)?
-            .certificate;
+            .find(|m| m.device == statement.signer)
+            .ok_or(Error::Credential)?;
         link.verify(&cert.device_key)?;
         let replacement = Group::from_space(statement.new_space);
         let new = replacement.info(p, v)?;
@@ -126,7 +124,7 @@ fn check_rosters(old: &GroupSnapshot, new: &GroupSnapshot) -> Result<(), Error> 
     let roster = |info: &GroupSnapshot| {
         info.members
             .iter()
-            .map(|m| (m.certificate.device, m.certificate.clone()))
+            .map(|m| (m.device, m.clone()))
             .collect::<BTreeMap<_, _>>()
     };
     if roster(old) != roster(new) {

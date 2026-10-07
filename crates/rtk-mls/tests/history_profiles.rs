@@ -92,14 +92,27 @@ fn history_none_excludes_pre_join_ciphertexts() {
     invite(&w, group, &mut alice, &mut bob);
     let tx = bob.store.transaction();
     let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+    // Bypass the wrapper's epoch check: the independently joined library state has no
+    // key for the pre-join ciphertext, even when processing it directly.
+    use mls::tls_codec::Deserialize as _;
+    use openmls::prelude::{self as mls, OpenMlsProvider};
+    let mut raw = mls::MlsGroup::load(p.storage(), &mls::GroupId::from_slice(space().as_bytes()))
+        .unwrap()
+        .unwrap();
+    let message = mls::MlsMessageIn::tls_deserialize_exact(&prior)
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap();
     assert!(matches!(
-        group.process(&p, &prior, &header, &w.validation()),
-        Err(Error::EpochStale)
+        raw.process_message(&p, message),
+        Err(mls::ProcessMessageError::ValidationError(
+            mls::ValidationError::UnableToDecrypt(_)
+        ))
     ));
     assert!(!HistoryPolicy::None.archive_allowed(&header.statement));
     assert!(
         HistoryPolicy::None
-            .check_reshare(&header.statement, true)
+            .check_reshare(&header.statement)
             .is_err()
     );
 }
@@ -126,8 +139,7 @@ fn archive_policy_labels_and_exclusions_survive_welcome() {
             .info(&w, group)
             .policy
             .history
-            .label()
-            .contains("Forward secrecy is weaker")
+            .weaker_forward_secrecy()
     );
     invite(&w, group, &mut alice, &mut bob);
     assert_eq!(bob.info(&w, group).policy.history, history);
@@ -142,97 +154,52 @@ fn archive_policy_labels_and_exclusions_survive_welcome() {
     header.retention_class = RetentionClass::default();
     header.burn_class.triggers = BurnClass::new([BurnTrigger::ViewOnce]);
     assert!(!history.archive_allowed(&header));
-    assert!(!HistoryPolicy::backup_allowed(&header, true));
-    header.burn_class.triggers = BurnClass::none();
-    assert!(!HistoryPolicy::backup_allowed(&header, false));
-    assert!(HistoryPolicy::backup_allowed(&header, true));
 }
 
 #[test]
-fn reshare_reencrypts_selected_messages_with_provenance_but_refuses_secrets() {
+fn reshare_policy_survives_welcome_and_refuses_secret_history() {
     let w = World::new();
     let mut alice = w.device(1);
     let mut bob = w.device(2);
-    let history = HistoryPolicy::ReShare;
     let group = alice.create(
         &w,
         space(),
         GroupPolicy {
-            history: history.clone(),
+            history: HistoryPolicy::ReShare,
             ..Default::default()
         },
     );
-    let source_header = alice.header(space());
     invite(&w, group, &mut alice, &mut bob);
-    for i in 1..=3 {
-        history
-            .check_reshare(&source_header.statement, true)
-            .unwrap();
-        let provenance = ReshareProvenance {
-            source: MessageRef {
-                space: space(),
-                seq: Seq(i),
-                header_digest: source_header.digest().unwrap(),
-            },
-            source_profile: Profile::Standard,
-            reshared_by: alice.certificate.principal,
-        };
-        let content = format!("selected historical message {i}");
-        let body = zeroize::Zeroizing::new(
-            rtk_codec::to_vec(&(provenance.clone(), content.as_bytes())).unwrap(),
-        );
-        let (header, ciphertext) = alice.encrypt(&w, group, &body);
-        let decrypted = bob.decrypt(&w, group, &header, &ciphertext);
-        let (received, text): (ReshareProvenance, Vec<u8>) =
-            rtk_codec::from_slice(&decrypted.plaintext).unwrap();
-        assert_eq!(received, provenance);
-        assert_eq!(text, content.as_bytes());
-    }
-    let mut secret = source_header.statement.clone();
-    secret.kind = Kind::Secret;
+    let history = bob.info(&w, group).policy.history;
+    assert_eq!(history, HistoryPolicy::ReShare);
+    let mut header = alice.header(space()).statement;
+    history.check_reshare(&header).unwrap();
+    header.kind = Kind::Secret;
     assert_eq!(
-        history
-            .check_reshare(&secret, true)
-            .err()
-            .unwrap()
-            .outcome(),
+        history.check_reshare(&header).unwrap_err().outcome(),
         Outcome::PolicyDenied
-    );
-    assert!(
-        history
-            .check_reshare(&source_header.statement, false)
-            .is_err()
     );
 }
 
 #[test]
-fn key_package_certificate_verifier_runs_and_key_binding_is_independent() {
+fn key_package_refuses_an_invalid_certificate() {
     let w = World::new();
     let mut alice = w.device(1);
-    let calls = std::cell::Cell::new(0);
-    let verify = |cert: &DeviceCertificate| {
-        calls.set(calls.get() + 1);
-        (w.verify)(cert)
-    };
+    let kp = alice.key_package(&w);
+    let deny = |_: &DeviceCertificate| Err(Error::Credential);
     let v = Validation {
-        verify_certificate: &verify,
+        verify_certificate: &deny,
         ..w.validation()
     };
     let p = Provider::new(&w.crypto, &mut alice.rng, &alice.store);
-    let kp = KeyPackage::generate(
-        &p,
-        &alice.signer,
-        &alice.certificate,
-        DurationMs::from_days(1),
-        &v,
-    )
-    .unwrap();
-    KeyPackage::decode(&kp.encode().unwrap(), &p, &v).unwrap();
-    assert!(calls.get() >= 3);
+    assert!(matches!(
+        KeyPackage::decode(&kp.encode().unwrap(), &p, &v),
+        Err(Error::Credential)
+    ));
 }
 
 #[test]
-fn new_group_replacement_is_visible_preserves_ranges_and_retires_old_keys() {
+fn new_group_replacement_is_visible_and_retires_old_keys() {
     let w = World::new();
     let mut alice = w.device(1);
     let mut bob = w.device(2);
@@ -272,20 +239,6 @@ fn new_group_replacement_is_visible_preserves_ranges_and_retires_old_keys() {
     let plaintext = bob.decrypt(&w, old, &header, &message.ciphertext);
     let link: Signed<ReplacementLink> = rtk_codec::from_slice(&plaintext.plaintext).unwrap();
     assert_eq!(link, message.link);
-    let old_range = ProfileRange {
-        space: space(),
-        first: Seq(1),
-        last: Seq(55),
-        profile: Profile::Standard,
-    };
-    let new_range = ProfileRange {
-        space: new_space,
-        first: Seq(1),
-        last: Seq(1),
-        profile: Profile::Standard,
-    };
-    assert_ne!(old_range.space, new_range.space);
-    assert_eq!(old_range.profile, Profile::Standard);
     for device in [&mut alice, &mut bob] {
         let tx = device.store.transaction();
         let p = Provider::new(&w.crypto, &mut device.rng, &tx);

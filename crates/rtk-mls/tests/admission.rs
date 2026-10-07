@@ -47,7 +47,6 @@ fn consent_is_bound_and_rechecked_before_any_welcome_processing() {
         &alice.signer,
         &header,
         &consent,
-        &kp,
         &w.validation(),
         |_| Err(Error::Refused(Outcome::PolicyInputStale)),
     );
@@ -59,7 +58,6 @@ fn consent_is_bound_and_rechecked_before_any_welcome_processing() {
             &alice.signer,
             &header,
             &consent,
-            &kp,
             &w.validation(),
             |_| Ok(()),
         )
@@ -127,7 +125,6 @@ fn welcome_validation_failure_rolls_back_key_package_consumption() {
             &alice.signer,
             &header,
             &consent,
-            &kp,
             &w.validation(),
             |_| Ok(()),
         )
@@ -203,7 +200,6 @@ fn pairs_solo_and_bridged_membership_locks() {
             &alice.signer,
             &header,
             &consent,
-            &kp,
             &w.validation(),
             |_| Ok(())
         ),
@@ -439,7 +435,6 @@ fn invitee_missing_a_space_requirement_gets_exact_refusal_before_welcome() {
             &alice.signer,
             &header,
             &consent,
-            &kp,
             &w.validation(),
             |_| Ok(()),
         )
@@ -489,7 +484,6 @@ fn receiving_members_reverify_join_consent_at_merge() {
             &alice.signer,
             &header,
             &consent,
-            &kp,
             &w.validation(),
             |_| Ok(()),
         )

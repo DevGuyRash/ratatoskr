@@ -135,6 +135,7 @@ pub(crate) fn lifetime(now: Timestamp, ttl: DurationMs) -> Result<Lifetime, Erro
 
 /// Validated public KeyPackage. Private material stays in the provider's transaction.
 /// It is never a join authorization.
+#[derive(Clone)]
 pub struct KeyPackage {
     pub(crate) inner: openmls::prelude::KeyPackage,
     reference: KeyPackageRef,
@@ -208,6 +209,7 @@ impl KeyPackage {
 /// the invitee's consent manifest has authorized signing the underlying tier-0 JoinConsent.
 /// No serde, public fields or unchecked constructor; add_member is the only Welcome producer.
 pub struct VerifiedJoinConsent {
+    pub(crate) key_package: KeyPackage,
     pub(crate) signed: Signed<JoinConsent>,
     pub(crate) invitee: DeviceCertificate,
 }
@@ -232,6 +234,7 @@ impl VerifiedJoinConsent {
         }
         Ok(Self {
             signed,
+            key_package: key_package.clone(),
             invitee: cert,
         })
     }

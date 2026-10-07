@@ -7,6 +7,7 @@
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider, traits};
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Serialize, de::DeserializeOwned};
+#[cfg(feature = "test-support")]
 use std::{cell::RefCell, collections::BTreeMap};
 use zeroize::Zeroizing;
 
@@ -51,10 +52,12 @@ impl<K: MlsKv + ?Sized> MlsKv for &K {
 }
 
 /// In-memory backend for integration tests. Values are zeroized on overwrite and drop.
+#[cfg(feature = "test-support")]
 #[derive(Default)]
 pub struct MemoryKv {
     values: RefCell<BTreeMap<Vec<u8>, Zeroizing<Vec<u8>>>>,
 }
+#[cfg(feature = "test-support")]
 impl MemoryKv {
     /// One exclusive transaction. Dropping it rolls back, including KeyPackage consumption.
     pub fn transaction(&mut self) -> MemoryTransaction<'_> {
@@ -72,6 +75,7 @@ impl MemoryKv {
         self.values.borrow().keys().cloned().collect()
     }
 }
+#[cfg(feature = "test-support")]
 impl MlsKv for MemoryKv {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         Ok(self
@@ -97,15 +101,18 @@ impl MlsKv for MemoryKv {
     }
 }
 /// Exclusive memory transaction; commit consumes it, drop rolls it back.
+#[cfg(feature = "test-support")]
 pub struct MemoryTransaction<'a> {
     working: MemoryKv,
     parent: &'a mut MemoryKv,
 }
+#[cfg(feature = "test-support")]
 impl MemoryTransaction<'_> {
     pub fn commit(self) {
         *self.parent.values.get_mut() = self.working.values.into_inner();
     }
 }
+#[cfg(feature = "test-support")]
 impl MlsKv for MemoryTransaction<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         self.working.get(key)

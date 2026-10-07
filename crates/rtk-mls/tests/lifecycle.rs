@@ -301,7 +301,7 @@ fn stale_admission_inputs_do_not_stop_existing_members_or_removal() {
         .unwrap();
     assert_eq!(
         group
-            .add_member(&p, &alice.signer, &header, &consent, &kp, &v, |_| Ok(()))
+            .add_member(&p, &alice.signer, &header, &consent, &v, |_| Ok(()))
             .err()
             .unwrap()
             .outcome(),

@@ -37,7 +37,6 @@ pub struct Provider<'a, K> {
     crypto: &'a RustCrypto,
     random: InjectedRand<'a>,
     storage: KvStorage<K>,
-    pub(crate) transaction_marker: u8,
 }
 impl<'a, K: MlsKv> Provider<'a, K> {
     pub fn new(crypto: &'a RustCrypto, rng: &'a mut dyn Rng, kv: K) -> Self {
@@ -45,7 +44,6 @@ impl<'a, K: MlsKv> Provider<'a, K> {
             crypto,
             random: InjectedRand(RefCell::new(rng)),
             storage: KvStorage::new(kv),
-            transaction_marker: 0,
         }
     }
 }

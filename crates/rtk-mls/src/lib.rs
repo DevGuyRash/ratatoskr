@@ -33,4 +33,6 @@ pub use policy::{GroupPolicy, MembershipLock, REQUIREMENTS_EXTENSION};
 pub use profile::{ApprovedProfiles, Profile, ProfileRegistry, SuiteApproval};
 pub use provider::{InjectedRand, Provider};
 pub use replacement::{ReplacementLink, ReplacementMessage};
-pub use storage::{KvError, KvStorage, MemoryKv, MemoryTransaction, MlsKv};
+pub use storage::{KvError, KvStorage, MlsKv};
+#[cfg(feature = "test-support")]
+pub use storage::{MemoryKv, MemoryTransaction};

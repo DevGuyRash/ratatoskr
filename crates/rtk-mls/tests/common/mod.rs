@@ -279,7 +279,6 @@ pub fn invite(
             &inviter.signer,
             &header,
             &consent,
-            &kp,
             &w.validation(),
             |_| Ok(()),
         )

@@ -26,16 +26,6 @@ impl Profile {
             Self::LongTermConfidential => Err(Error::UnsupportedProfile(self)),
         }
     }
-    pub fn confidentiality(self) -> &'static str {
-        match self {
-            Self::Standard => {
-                "Classical adversaries only; no protection against harvest-now-decrypt-later quantum adversaries."
-            }
-            Self::LongTermConfidential => {
-                "Unavailable: no approved hybrid suite in this build. Classical signatures do not provide future quantum-resistant live authentication."
-            }
-        }
-    }
 }
 
 /// Release-channel attestation of all three §7.2 approval predicates. The pinned release
@@ -110,8 +100,5 @@ impl ApprovedProfiles {
             return Err(Error::UnsupportedProfile(profile));
         }
         Ok(cs)
-    }
-    pub fn records(&self) -> &[SuiteApproval] {
-        &self.registry.suites
     }
 }
