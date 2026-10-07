@@ -43,7 +43,7 @@ fn a_valid_message_passes_every_step_in_order() {
     assert_eq!(opened.digest(), sent.deliver.header.digest().unwrap());
     let validated = validate(opened);
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
-    let dispatchable = DispatchableMessage::new(validated, gates, None).unwrap();
+    let dispatchable = DispatchableMessage::new(validated, gates, None, None).unwrap();
     assert_eq!(dispatchable.level(), WakeLevel::Normal);
     assert!(!dispatchable.requires_dispatch_record());
     match dispatchable.payload() {
@@ -393,7 +393,7 @@ fn evidence_about_one_message_cannot_validate_another() {
     );
     let gates = GatesPassed::attest(&validated_first, WakeLevel::Normal);
     assert_eq!(
-        DispatchableMessage::new(validated_other, gates, None).unwrap_err(),
+        DispatchableMessage::new(validated_other, gates, None, None).unwrap_err(),
         ProtoError::EvidenceMismatch
     );
 }
@@ -407,7 +407,7 @@ fn a_secret_is_dispatched_only_as_its_handle() {
 
     let validated = make();
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
-    assert!(DispatchableMessage::new(validated, gates, None).is_err());
+    assert!(DispatchableMessage::new(validated, gates, None, None).is_err());
 
     let validated = make();
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
@@ -420,11 +420,12 @@ fn a_secret_is_dispatched_only_as_its_handle() {
         T0,
         Vec::new(),
     );
-    assert!(DispatchableMessage::new(validated, gates, Some(stranger)).is_err());
+    assert!(DispatchableMessage::new(validated, gates, Some(stranger), None).is_err());
 
     let validated = make();
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
-    let dispatchable = DispatchableMessage::new(validated, gates, Some(secret_handle())).unwrap();
+    let dispatchable =
+        DispatchableMessage::new(validated, gates, Some(secret_handle()), None).unwrap();
     match dispatchable.payload() {
         DispatchPayload::Secret(handle) => assert_eq!(handle.id(), handle_id()),
         other => panic!("a secret dispatched as {other:?}"),
@@ -439,17 +440,78 @@ fn a_secret_is_dispatched_only_as_its_handle() {
 }
 
 #[test]
-fn per_principal_triggers_need_a_durable_dispatch_record() {
+fn per_principal_triggers_need_a_durable_dispatch_record_before_the_payload_is_reachable() {
     let keys = keys();
-    let mut header = header(Kind::Text, OpClass::Inform);
-    header.burn_class = HeaderBurnClass {
-        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
-        hide_until_floor: false,
-    };
-    let sent = send(&keys, header, &text_body("once"), &[]);
+    for trigger in [BurnTrigger::ViewOnce, BurnTrigger::AfterNReads { n: 2 }] {
+        let mut header = header(Kind::Text, OpClass::Inform);
+        header.burn_class = HeaderBurnClass {
+            triggers: BurnClass::new([trigger]),
+            hide_until_floor: false,
+        };
+        let sent = send(&keys, header, &text_body("once"), &[]);
+        let make = || validate(open(&keys, &sent).unwrap());
+
+        let validated = make();
+        assert!(validated.requires_dispatch_record());
+        let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+        assert_eq!(
+            DispatchableMessage::new(validated, gates, None, None).unwrap_err(),
+            ProtoError::Invalid("dispatch-attempted is not recorded"),
+            "{trigger:?} without its record"
+        );
+
+        // A record of another message is no record of this one.
+        let validated = make();
+        let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+        let other = validate(
+            open(
+                &keys,
+                &send(
+                    &keys,
+                    self::header(Kind::Text, OpClass::Inform),
+                    &text_body("another"),
+                    &[],
+                ),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            DispatchableMessage::new(
+                validated,
+                gates,
+                None,
+                Some(DispatchRecorded::attest(&other))
+            )
+            .unwrap_err(),
+            ProtoError::EvidenceMismatch
+        );
+
+        // With the record the message is dispatchable at the gates' level, inbox entry or not.
+        for level in [WakeLevel::None, WakeLevel::Normal] {
+            let validated = make();
+            let gates = GatesPassed::attest(&validated, level);
+            let recorded = DispatchRecorded::attest(&validated);
+            let dispatchable =
+                DispatchableMessage::new(validated, gates, None, Some(recorded)).unwrap();
+            assert!(dispatchable.requires_dispatch_record());
+            assert_eq!(dispatchable.level(), level.min(WakeLevel::Normal));
+            assert!(matches!(
+                dispatchable.payload(),
+                DispatchPayload::Content(Payload::Text(_))
+            ));
+        }
+    }
+
+    // A message without such a trigger needs no record, and a spare one does no harm.
+    let sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &text_body("plain"),
+        &[],
+    );
     let validated = validate(open(&keys, &sent).unwrap());
-    let gates = GatesPassed::attest(&validated, WakeLevel::None);
-    let dispatchable = DispatchableMessage::new(validated, gates, None).unwrap();
-    assert!(dispatchable.requires_dispatch_record());
-    assert_eq!(dispatchable.level(), WakeLevel::None, "an inbox entry only");
+    assert!(!validated.requires_dispatch_record());
+    let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+    let recorded = DispatchRecorded::attest(&validated);
+    assert!(DispatchableMessage::new(validated, gates, None, Some(recorded)).is_ok());
 }

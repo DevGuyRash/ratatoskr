@@ -27,7 +27,8 @@
 //!   [`DeliveryAnnotation`] (broker-signed, separate from the header).
 //! - **Typestate (§6.4):** [`UnvalidatedMessage`] → ([`Opened`], [`AdmissionChecked`],
 //!   [`HeaderHonest`], [`RequestChecked`], [`ConsentApplied`]) → [`ValidatedMessage`] →
-//!   ([`GatesPassed`]) → [`DispatchableMessage`].
+//!   ([`GatesPassed`], and [`DispatchRecorded`] for a per-principal burn trigger) →
+//!   [`DispatchableMessage`].
 //! - **Records:** [`Receipt`] (15 kinds, issuer-checked), [`BurnNotice`], [`Tombstone`],
 //!   [`BurnAuthorization`], [`Checkpoint`], [`Approval`], [`AttemptRecord`], [`OutcomeRecord`],
 //!   [`ReconciliationRecord`], [`DisclosureIntent`], [`EvidenceEvent`] (an attempt and its
@@ -142,8 +143,9 @@ pub use identity::{
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
 pub use message::{
-    AdmissionChecked, ConsentApplied, DispatchPayload, DispatchableMessage, GatesPassed,
-    HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage, ValidatedMessage,
+    AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,
+    GatesPassed, HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage,
+    ValidatedMessage,
 };
 pub use negotiation::{
     CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,

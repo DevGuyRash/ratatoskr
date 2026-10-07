@@ -18,6 +18,10 @@
 //! - Step 6, [`GatesPassed`], carries the dispatched level, which never exceeds the requested or
 //!   the granted level; [`DispatchableMessage::new`] replaces a secret payload's envelopes with
 //!   its handle, so no envelope reaches injection.
+//! - Step 7, [`DispatchRecorded`], is the durable `dispatch-attempted` record a per-principal burn
+//!   trigger (`view-once`, `after-n-reads`) requires before anything is injected or rendered:
+//!   [`DispatchableMessage::new`] refuses such a message without it, so no payload is reachable
+//!   before the record.
 
 use rtk_crypto::VerifyingKey;
 use rtk_types::{EffectClass, HeaderDigest, Kind, OpClass, SecretHandle, WakeLevel};
@@ -279,6 +283,12 @@ impl ValidatedMessage {
     pub fn body(&self) -> &SealedBody {
         &self.body
     }
+
+    /// Whether `dispatch-attempted` must be recorded durably before injection: the message
+    /// carries a per-principal burn trigger (`view-once`, `after-n-reads`, §8.4).
+    pub fn requires_dispatch_record(&self) -> bool {
+        self.header.statement.burn_class.is_per_principal()
+    }
 }
 
 /// Step 6 passed: the message is not burned, a per-principal trigger's view claim is held, and
@@ -310,6 +320,19 @@ impl GatesPassed {
     }
 }
 
+/// Step 7 passed: `dispatch-attempted` is durably recorded (§8.4, §6.4 step 7), so the one
+/// permitted dispatch attempt of a `view-once` or `after-n-reads` message is on record before the
+/// message reaches a model or a view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchRecorded(HeaderDigest);
+
+impl DispatchRecorded {
+    /// Attest that the `dispatch-attempted` record of `message` is durable.
+    pub fn attest(message: &ValidatedMessage) -> Self {
+        DispatchRecorded(message.digest)
+    }
+}
+
 /// The content a dispatchable message may inject.
 #[derive(Debug, Clone, Copy)]
 pub enum DispatchPayload<'a> {
@@ -329,17 +352,25 @@ pub struct DispatchableMessage {
 }
 
 impl DispatchableMessage {
-    /// Clear `message` for dispatch with the gates' evidence. A secret's envelopes and use policy
-    /// are dropped here and `handle` (from the custodian) stands in for them; refused when a
-    /// secret has no handle, the handle names another secret, or the evidence is for another
-    /// message.
+    /// Clear `message` for dispatch with the gates' evidence and, for a message with a
+    /// per-principal burn trigger ([`ValidatedMessage::requires_dispatch_record`]), the durable
+    /// `dispatch-attempted` record. A secret's envelopes and use policy are dropped here and
+    /// `handle` (from the custodian) stands in for them. Refused when such a message has no
+    /// record, a secret has no handle, the handle names another secret, or any evidence is for
+    /// another message.
     pub fn new(
         mut message: ValidatedMessage,
         gates: GatesPassed,
         handle: Option<SecretHandle>,
+        recorded: Option<DispatchRecorded>,
     ) -> Result<Self, ProtoError> {
-        if gates.digest != message.digest {
+        if gates.digest != message.digest
+            || recorded.is_some_and(|recorded| recorded.0 != message.digest)
+        {
             return Err(ProtoError::EvidenceMismatch);
+        }
+        if message.requires_dispatch_record() && recorded.is_none() {
+            return Err(ProtoError::Invalid("dispatch-attempted is not recorded"));
         }
         let secret_handle = match &mut message.body.payload {
             Payload::Secret(secret) => {
@@ -366,10 +397,10 @@ impl DispatchableMessage {
         self.level
     }
 
-    /// Whether `dispatch-attempted` must be recorded durably before injection: the message
-    /// carries a per-principal burn trigger (`view-once`, `after-n-reads`, §8.4).
+    /// Whether the message carries a per-principal burn trigger, so its `dispatch-attempted`
+    /// record was required (and is on record) before it became dispatchable.
     pub fn requires_dispatch_record(&self) -> bool {
-        self.message.header.statement.burn_class.is_per_principal()
+        self.message.requires_dispatch_record()
     }
 
     /// What may be injected.
