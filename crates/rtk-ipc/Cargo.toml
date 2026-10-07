@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 rand_core.workspace = true
-rtk-env.workspace = true
 rtk-types.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
@@ -21,6 +20,7 @@ zeroize.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 rand_chacha.workspace = true
 tempfile.workspace = true
 
