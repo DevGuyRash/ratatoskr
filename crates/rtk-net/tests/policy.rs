@@ -153,29 +153,6 @@ fn exceptions_name_the_origin_and_every_internal_ip_and_deny_wins() {
     );
 }
 
-#[test]
-fn status_and_feature_outcomes_are_exact() {
-    assert_eq!(http_disposition(204), HttpDisposition::Acknowledged);
-    for code in [400, 401, 403, 404, 410, 413, 422] {
-        assert_eq!(http_disposition(code), HttpDisposition::Rejected);
-    }
-    for code in [301, 408, 425, 429, 500, 503] {
-        assert_eq!(http_disposition(code), HttpDisposition::OutcomeUnknown);
-    }
-    if !cfg!(feature = "ohttp") {
-        assert_eq!(
-            require_ohttp().unwrap_err().outcome().to_string(),
-            "capability-absent"
-        );
-    }
-    if !cfg!(feature = "acme") {
-        assert_eq!(
-            require_acme().unwrap_err().outcome().to_string(),
-            "capability-absent"
-        );
-    }
-}
-
 proptest! {
     #[test]
     fn hostile_url_parser_is_total_and_accepted_origins_are_stable(input in ".{0,9000}") {

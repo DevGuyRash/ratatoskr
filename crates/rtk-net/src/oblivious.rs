@@ -640,12 +640,17 @@ impl Network {
         &self,
         destination: Destination,
         limits: Limits,
-        disclosure: Option<&DirectFetchPermit>,
+        disclosure: &DirectFetchPermit,
     ) -> Result<HttpResponse> {
-        if disclosure.is_none_or(|permit| &permit.origin != destination.origin()) {
+        if &disclosure.origin != destination.origin() {
             return Err(Error::new(ErrorKind::DirectFetchDisclosureRequired));
         }
-        self.fetch(destination, limits).await
+        self.send(
+            HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
+            limits,
+            SendProgress::default(),
+        )
+        .await
     }
 }
 pub struct DirectFetchNotice {

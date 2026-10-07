@@ -467,15 +467,6 @@ async fn real_tls_relay_and_gateway_forward_ciphertext_without_client_identity()
     assert_eq!(&*response.body, b"KT answer");
     joined(relay_task).await;
     joined(gateway_task).await;
-    assert_eq!(
-        client_net
-            .direct_fetch(target.clone(), Limits::default(), None)
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::DirectFetchDisclosureRequired
-    );
     let notice = DirectFetchNotice::new(target_origin);
     assert_eq!(notice.text(), "The host sees the fetch IP.");
     let _permit = notice.displayed();
@@ -572,17 +563,9 @@ async fn user_set_relays_require_disclosure_and_direct_fetch_never_falls_back_si
         .kind,
         ErrorKind::DirectFetchDisclosureRequired
     );
-    assert_eq!(
-        net.direct_fetch(target.clone(), Limits::default(), None)
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::DirectFetchDisclosureRequired
-    );
     let wrong = DirectFetchNotice::new(origin()).displayed();
     assert!(
-        net.direct_fetch(target.clone(), Limits::default(), Some(&wrong))
+        net.direct_fetch(target.clone(), Limits::default(), &wrong)
             .await
             .is_err()
     );
@@ -599,7 +582,7 @@ async fn user_set_relays_require_disclosure_and_direct_fetch_never_falls_back_si
     });
     assert_eq!(
         &*net
-            .direct_fetch(target, Limits::default(), Some(&permit))
+            .direct_fetch(target, Limits::default(), &permit)
             .await
             .unwrap()
             .body,

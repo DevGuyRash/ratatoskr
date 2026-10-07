@@ -176,7 +176,15 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
         write_http(&mut stream, 200, &[], b"renewed certificate").await;
     });
     assert_eq!(
-        &*net.fetch(target, Limits::default()).await.unwrap().body,
+        &*net
+            .send(
+                HttpRequest::new(http::Method::GET, target, Zeroizing::new(Vec::new())),
+                Limits::default(),
+                SendProgress::default()
+            )
+            .await
+            .unwrap()
+            .body,
         b"renewed certificate"
     );
     joined(renewed).await;

@@ -58,21 +58,3 @@ impl Dns for SystemDns {
         })
     }
 }
-
-pub(crate) struct PinnedResolver {
-    pub host: String,
-    pub address: std::net::SocketAddr,
-}
-impl reqwest::dns::Resolve for PinnedResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let address = self.address;
-        let allowed = self.host == name.as_str();
-        Box::pin(async move {
-            if !allowed {
-                return Err(Box::new(std::io::Error::other("unpinned name"))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
-        })
-    }
-}

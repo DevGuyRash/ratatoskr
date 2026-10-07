@@ -82,7 +82,7 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 ## http
 
 - **Used by:** `rtk-net` methods, headers, status codes and ACME transport records.
-- **Why:** one HTTP vocabulary shared by Hyper, reqwest and instant-acme; avoids incompatible private header types.
+- **Why:** one HTTP vocabulary shared by Hyper and instant-acme; avoids incompatible private header types.
 - **Attack surface:** untrusted header/URI parsers; hyperium organization, active; bounded by rtk-net. Alternative: hand-written HTTP grammar, rejected by P16.
 - **Features:** defaults off; `std`.
 
@@ -96,7 +96,7 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 ## hyper
 
 - **Used by:** `rtk-net` for effect-bearing HTTP over a tracked TLS stream.
-- **Why:** reqwest's public connector layer cannot observe socket writes; the effect machine requires the first application-write boundary. Hyper's connection API accepts the tracked stream and keeps the driver owned by the request future. Reqwest remains the read-only fetch client.
+- **Why:** Hyper's connection API accepts the tracked TLS stream and keeps the driver owned by the request future. Both GETs and effect-bearing requests share the first application-write boundary.
 - **Attack surface:** untrusted HTTP parsing and framing, including httparse unsafe optimizations; hyperium organization, active and broadly exercised. Alternative: guessing write progress from reqwest errors would misclassify ambiguous effects.
 - **Features:** workspace version; `client`, `http1`. No HTTP/2 or HTTP/3 is selected by rtk-net.
 
@@ -107,19 +107,12 @@ Every dependency has an entry (§22.8): why it is needed, what was considered in
 - **Attack surface:** buffer adaptation and runtime glue; hyperium organization, active.
 - **Features:** workspace version with `tokio`.
 
-## reqwest
-
-- **Used by:** `rtk-net` read-only HTTPS GETs.
-- **Why:** maintained HTTP client with a custom pinned resolver. Redirects, automatic retries, proxy discovery, cookies and referer propagation are disabled; a fresh client prevents stale pooled connections.
-- **Attack surface:** network/HTTP client and TLS configuration, transitive native crypto; seanmonstar/hyperium ecosystem, active. Alternative: only Hyper (would omit the requested reqwest adapter). Ambiguous errors are explicitly marked `possibly_sent`, never asserted to be pre-send.
-- **Features:** existing workspace `rustls`, `json`, `stream`, defaults off. Supplied TLS configuration replaces default root/provider configuration.
-
 ## tokio-tungstenite
 
 - **Used by:** `rtk-net` WebSocket framing over its already validated TLS stream.
 - **Why:** fragmentation, masking, control frames and close behavior must be adopted (P16). Alternative: another tungstenite-family wrapper adds no benefit.
 - **Attack surface:** hostile WebSocket/upgrade parser; snapview/tungstenite maintainers, active. Message/frame limits, wire budgets and deadlines are enforced. No library URL-dialing function is used.
-- **Features:** inherited workspace features; the existing native-root TLS connector is never called by rtk-net.
+- **Features:** `handshake` only; native roots and the unused dialing/TLS connector are disabled.
 
 ## rustls
 

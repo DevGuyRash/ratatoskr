@@ -20,9 +20,9 @@ todo = "warn"
 
 [workspace.dependencies]
 # Internal crates (tier order: docs/ARCHITECTURE.md §2).
-rtk-types = { path = "crates/rtk-types", version = "0.1.0" }
+rtk-types = { path = "crates/rtk-types" }
 rtk-codec = { path = "crates/rtk-codec" }
-rtk-env = { path = "crates/rtk-env", version = "0.1.0" }
+rtk-env = { path = "crates/rtk-env" }
 rtk-crypto = { path = "crates/rtk-crypto" }
 rtk-proto = { path = "crates/rtk-proto" }
 rtk-identity = { path = "crates/rtk-identity" }
@@ -98,7 +98,7 @@ axum = { version = "0.8", features = ["ws"] }
 hyper = "1"
 hyper-util = "0.1"
 tower = "0.5"
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 rcgen = "0.14"

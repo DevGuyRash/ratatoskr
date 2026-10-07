@@ -1,6 +1,5 @@
 use crate::{
     Destination, Limits, Network, Origin, Protocol, SendProgress,
-    dns::PinnedResolver,
     error::{Error, ErrorKind, Result},
     transport::request_size_error,
 };
@@ -71,7 +70,7 @@ impl HttpRequest {
 }
 
 /// A fully bounded response. The HTTP status is an acknowledgment/refusal only;
-/// callers interpret it with `http_disposition` and their own effect contract.
+/// the delivery owner interprets it using its effect contract.
 pub struct HttpResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -195,94 +194,6 @@ impl Network {
                 err.response_status = progress.response_status();
                 err.with_progress(progress.first_byte_written())
             })
-    }
-
-    /// Reqwest path for read-only HTTPS GETs. Its resolver returns exactly one pinned
-    /// address, redirects/proxies/retries are disabled, and each fetch gets a new client.
-    /// Opaque errors are conservatively `possibly_sent`; use `send` for E2/E3 work.
-    pub async fn fetch(&self, destination: Destination, limits: Limits) -> Result<HttpResponse> {
-        if destination.protocol() != Protocol::Https {
-            return Err(Error::new(ErrorKind::InvalidDestination));
-        }
-        let (deadline, connect_deadline) = limits.deadlines()?;
-        let pinned = self.resolve(destination, connect_deadline).await?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .http1_only()
-            .http1_max_headers(64)
-            .pool_max_idle_per_host(0)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .referer(false)
-            .user_agent(USER_AGENT)
-            .dns_resolver(PinnedResolver {
-                host: pinned.destination.host().to_owned(),
-                address: pinned.address,
-            })
-            .tls_backend_preconfigured((*self.tls.config).clone())
-            .connect_timeout(
-                connect_deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .build()
-            .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
-        let run = async {
-            let mut response = client
-                .get(pinned.destination.url.clone())
-                .send()
-                .await
-                .map_err(|err| {
-                    let mut result = Error::new(if err.is_connect() {
-                        ErrorKind::Connect
-                    } else {
-                        ErrorKind::Transport
-                    });
-                    result.possibly_sent = !err.is_connect();
-                    result
-                })?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            let read = async {
-                if status.is_redirection() {
-                    return Err(Error::new(ErrorKind::Redirect));
-                }
-                if response
-                    .content_length()
-                    .is_some_and(|n| n > limits.response_bytes as u64)
-                {
-                    return Err(Error::new(ErrorKind::ResponseTooLarge));
-                }
-                let mut body = Zeroizing::new(Vec::new());
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|_| Error::new(ErrorKind::Transport))?
-                {
-                    if chunk.len() > limits.response_bytes.saturating_sub(body.len()) {
-                        return Err(Error::new(ErrorKind::ResponseTooLarge));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(body)
-            }
-            .await;
-            let body = read.map_err(|mut err| {
-                err.response_status = Some(status.as_u16());
-                err.with_progress(true)
-            })?;
-            Ok(HttpResponse {
-                status,
-                headers,
-                body,
-                first_byte_written: true,
-                internal_exception: pinned.internal_exception,
-            })
-        };
-        timeout_at(deadline, run).await.map_err(|_| {
-            let mut err = Error::new(ErrorKind::Deadline);
-            err.possibly_sent = true;
-            err
-        })?
     }
 }
 

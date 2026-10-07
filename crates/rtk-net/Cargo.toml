@@ -24,7 +24,6 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-reqwest.workspace = true
 tokio-tungstenite.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

@@ -62,7 +62,7 @@ fn acme_error(error: instant_acme::Error) -> Error {
     // Malformed CA protocol replies can follow successful account/order mutation.
     // The adopted protocol cannot prove the absence of a call for other errors.
     let mut error = Error::new(ErrorKind::Acme);
-    error.possibly_sent = true;
+    error.first_byte_written = true;
     error
 }
 

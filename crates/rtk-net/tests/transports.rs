@@ -18,7 +18,7 @@ fn request(destination: Destination) -> HttpRequest {
 }
 
 #[tokio::test]
-async fn http_and_reqwest_pin_dns_enforce_host_sni_and_do_not_redirect() {
+async fn http_get_and_post_pin_dns_enforce_host_sni_and_do_not_redirect() {
     for fetch in [false, true] {
         let ca = Ca::new();
         let listener = listener().await;
@@ -54,10 +54,18 @@ async fn http_and_reqwest_pin_dns_enforce_host_sni_and_do_not_redirect() {
             .await;
         });
         let error = if fetch {
-            net.fetch(target.clone(), Limits::default())
-                .await
-                .err()
-                .unwrap()
+            net.send(
+                HttpRequest::new(
+                    http::Method::GET,
+                    target.clone(),
+                    Zeroizing::new(Vec::new()),
+                ),
+                Limits::default(),
+                SendProgress::default(),
+            )
+            .await
+            .err()
+            .unwrap()
         } else {
             net.send(
                 request(target.clone()),
@@ -420,16 +428,6 @@ async fn every_emitter_denies_mixed_dns_answers_before_connecting() {
         };
         assert_eq!(error.kind, ErrorKind::AddressDenied);
         assert!(error.is_pre_send());
-        if scheme == "https" {
-            assert_eq!(
-                net.fetch(target, Limits::default())
-                    .await
-                    .err()
-                    .unwrap()
-                    .kind,
-                ErrorKind::AddressDenied
-            );
-        }
     }
 }
 
