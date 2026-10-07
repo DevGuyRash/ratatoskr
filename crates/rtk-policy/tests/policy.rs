@@ -11,7 +11,7 @@ use rtk_types::{
     ControllerSeparation, EffectClass, EnforcementClass, Generation, HasOutcome, LinkLevel,
     OpClass, ReachClass, SpaceId, Timestamp, WakeLevel,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 proptest::proptest! {
     #[test]
@@ -1631,6 +1631,25 @@ fn auxiliary_public_policy_decisions_are_bound_and_typed() {
             .unwrap()
             .in_flight,
         InFlightAuthority::ContinueUnderOriginalLimits
+    );
+    let replacement =
+        replace_authority(Generation(1), Generation(2), InFlightAuthority::default()).unwrap();
+    let request_id = rtk_types::RequestId::from_bytes([112; 16]);
+    assert_eq!(
+        replacement.in_flight_for(request_id, &BTreeMap::new()),
+        InFlightAuthority::ContinueUnderOriginalLimits
+    );
+    assert_eq!(
+        replacement.in_flight_for(
+            request_id,
+            &[(
+                request_id,
+                InFlightAuthority::StopAtSafePointAndResumeUnderNewGeneration
+            )]
+            .into_iter()
+            .collect(),
+        ),
+        InFlightAuthority::StopAtSafePointAndResumeUnderNewGeneration
     );
     let mut role = RoleDocument::unsigned(
         "foreign",

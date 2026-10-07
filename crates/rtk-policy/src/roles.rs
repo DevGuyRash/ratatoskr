@@ -1,9 +1,9 @@
 use crate::authority::{Constraint, Right, RoleDocument};
 use crate::error::PolicyError;
 use rtk_crypto::VerifyingKey;
-use rtk_types::{Generation, PrincipalId, Timestamp};
+use rtk_types::{Generation, PrincipalId, RequestId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A signed/audited role edit record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +167,17 @@ pub struct ReplacementAuthority {
     pub new_generation: Generation,
     /// In-flight default.
     pub in_flight: InFlightAuthority,
+}
+
+impl ReplacementAuthority {
+    /// Choose a per-request replacement policy, defaulting to continue under original limits.
+    pub fn in_flight_for(
+        &self,
+        request: RequestId,
+        choices: &BTreeMap<RequestId, InFlightAuthority>,
+    ) -> InFlightAuthority {
+        choices.get(&request).copied().unwrap_or(self.in_flight)
+    }
 }
 
 /// Issue an explicit replacement generation for emergency loosening.

@@ -437,16 +437,8 @@ pub fn guest_rights() -> BTreeSet<Right> {
     [Right::literal("send")].into_iter().collect()
 }
 
-/// Join mode label effect from §13.2.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum JoinLabel {
-    /// Admission is host-independent.
-    HostConfidential,
-    /// Admission can be satisfied by the host/admission agent.
-    OpenSealed,
-    /// Broker-readable target; host confidentiality does not apply.
-    Transparent,
-}
+/// Join mode labels reuse the tier-0 confidentiality vocabulary.
+pub type JoinLabel = rtk_types::ConfidentialityLabel;
 
 /// Join-policy inputs and output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
