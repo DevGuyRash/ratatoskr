@@ -17,6 +17,7 @@
 //! the directory). One process owns a key file at a time. Salts, nonces and the machine key come
 //! from the operating system's generator: this is an I/O adapter, not decision code.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use std::sync::Mutex;
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::hash::sha256;
 use crate::keystore::{Entry, KeyStore, KeyStoreError, State, lock};
@@ -151,22 +152,6 @@ struct KeyFile {
     ciphertext: Vec<u8>,
 }
 
-/// The wrapped contents: `Vec<(name, StoredKey)>` in RCE.
-#[derive(Serialize, Deserialize)]
-enum StoredKey {
-    Signing(KeyClass, [u8; 32]),
-    Agreement([u8; 32]),
-}
-
-impl Drop for StoredKey {
-    fn drop(&mut self) {
-        match self {
-            StoredKey::Signing(_, seed) => seed.zeroize(),
-            StoredKey::Agreement(secret) => secret.zeroize(),
-        }
-    }
-}
-
 /// The §4.4 key file store. See the module documentation.
 pub struct FileKeyStore {
     path: PathBuf,
@@ -235,19 +220,7 @@ impl FileKeyStore {
         let payload = wrap_key
             .open(&AeadNonce(file.nonce), &aad, &file.ciphertext)
             .map_err(|_| KeyStoreError::UnlockFailed)?;
-        let stored: Vec<(String, StoredKey)> = decode(&payload)?;
-        let mut entries = std::collections::BTreeMap::new();
-        for (name, key) in &stored {
-            let entry = match key {
-                StoredKey::Signing(class, seed) => {
-                    Entry::Signing(SigningKey::from_seed(seed, *class))
-                }
-                StoredKey::Agreement(secret) => Entry::Agreement(X25519Secret::from_bytes(secret)),
-            };
-            if entries.insert(name.clone(), entry).is_some() {
-                return Err(KeyStoreError::Malformed);
-            }
-        }
+        let entries = decode_entries(&payload).map_err(|_| KeyStoreError::Malformed)?;
         Ok(FileKeyStore {
             path: path.to_owned(),
             params,
@@ -365,8 +338,10 @@ fn decode<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, KeyStoreError
     rtk_codec::from_slice_with_limits(bytes, SMALL_FILE).map_err(|_| KeyStoreError::Malformed)
 }
 
-/// RCE of `Vec<(String, StoredKey)>`, written by hand into one pre-sized zeroizing buffer so no
-/// key bytes are left behind in reallocated or intermediate buffers.
+/// The wrapped contents, in RCE as `Vec<(String, StoredKey)>` with
+/// `enum StoredKey { Signing(KeyClass, [u8; 32]), Agreement([u8; 32]) }`. Written and read by hand
+/// into and out of zeroizing buffers, so no key bytes are left behind in reallocated or
+/// intermediate buffers, and no secret type implements serialization.
 fn encode_entries(state: &State) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
     let capacity = 10
         + state
@@ -392,6 +367,46 @@ fn encode_entries(state: &State) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
         }
     }
     Ok(out)
+}
+
+fn decode_entries(payload: &[u8]) -> Result<BTreeMap<String, Entry>, rtk_codec::Error> {
+    fn key<'a>(input: &mut &'a [u8]) -> Result<&'a [u8; 32], rtk_codec::Error> {
+        let (key, rest) = input
+            .split_first_chunk()
+            .ok_or(rtk_codec::Error::UnexpectedEnd)?;
+        *input = rest;
+        Ok(key)
+    }
+
+    let mut input = payload;
+    let count = rtk_codec::read_uvarint(&mut input)?;
+    let mut entries = BTreeMap::new();
+    for _ in 0..count {
+        let name = std::str::from_utf8(rtk_codec::read_bytes(&mut input)?)
+            .map_err(|_| rtk_codec::Error::InvalidUtf8)?;
+        let entry = match rtk_codec::read_bytes(&mut input)? {
+            b"Signing" => {
+                let class_start = input;
+                rtk_codec::read_bytes(&mut input)?;
+                let class: KeyClass =
+                    rtk_codec::from_slice(&class_start[..class_start.len() - input.len()])?;
+                Entry::Signing(SigningKey::from_seed(key(&mut input)?, class))
+            }
+            b"Agreement" => Entry::Agreement(X25519Secret::from_bytes(key(&mut input)?)),
+            other => {
+                return Err(rtk_codec::Error::UnknownVariant(
+                    String::from_utf8_lossy(other).into_owned(),
+                ));
+            }
+        };
+        if entries.insert(name.to_owned(), entry).is_some() {
+            return Err(rtk_codec::Error::DuplicateKey);
+        }
+    }
+    match input.len() {
+        0 => Ok(entries),
+        trailing => Err(rtk_codec::Error::TrailingBytes(trailing)),
+    }
 }
 
 fn read_private(path: &Path) -> Result<Vec<u8>, KeyStoreError> {
