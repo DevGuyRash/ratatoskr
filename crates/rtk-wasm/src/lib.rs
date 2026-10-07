@@ -3,7 +3,7 @@
 //! Public entry points: [`ExtensionHost`], [`WasmiHost`], [`select_runtime`],
 //! [`ExtensionPackage`], [`CompiledExtension`], [`ExtensionInstance`], [`Budgets`],
 //! [`GrantAuthority`]/[`Grant`], [`Declaration`], [`InvocationScope`],
-//! [`InvocationInput`], [`ExtensionRegistry`], and [`HandleTable`].
+//! [`InvocationInput`], [`ExtensionRegistry`], [`HandleTable`], and [`ipc`].
 //! [`HostGateway`] is the existing effect-runner/custodian assembly boundary.
 //! The crate README specifies the guest ABI and supervisor obligations.
 //!
@@ -37,3 +37,4 @@ pub use runtime::{
 };
 pub use services::*;
 
+pub mod ipc;
