@@ -187,7 +187,7 @@ pub fn validate_add_commit(
 ) -> Result<AdmissionAccepted, IdentityError> {
     let certificate = request
         .device_set
-        .validate_certificate(&request.certificate, &request.certificate_signer)
+        .validate_certificate(&request.certificate, &request.certificate_signer, now)
         .map_err(|_| IdentityError::AdmissionRejected {
             check: AdmissionCheck::CertificateChain,
         })?;
@@ -280,9 +280,6 @@ pub struct SendSnapshot {
     pub destination_generation: u64,
 }
 
-/// The current state compared with a sender's last snapshot.
-pub type CurrentExpansion = SendSnapshot;
-
 /// Expansion policy for a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExpansionPolicy {
@@ -306,7 +303,7 @@ pub enum PreSendDecision {
 /// Checks the pre-send rule without contacting the broker.
 pub fn pre_send_check(
     snapshot: SendSnapshot,
-    current: CurrentExpansion,
+    current: SendSnapshot,
     policy: ExpansionPolicy,
 ) -> PreSendDecision {
     if snapshot.membership_generation >= current.membership_generation

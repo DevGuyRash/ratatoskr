@@ -151,6 +151,7 @@ pub struct DeviceSet {
     recovery_key: Option<VerifyingKey>,
     org_enrollment_key: Option<VerifyingKey>,
     org_enrollment_org: Option<OrgId>,
+    org_enrollment_expiry: Option<Timestamp>,
     principal_kind: Option<PrincipalKind>,
 }
 
@@ -180,6 +181,7 @@ impl DeviceSet {
             recovery_key,
             org_enrollment_key: None,
             org_enrollment_org: None,
+            org_enrollment_expiry: None,
             principal_kind: None,
         };
         if matches!(certificate.admitted_by, Admitter::OrgEnrollment(_)) {
@@ -221,6 +223,7 @@ impl DeviceSet {
             recovery_key,
             org_enrollment_key: Some(authority_key.key),
             org_enrollment_org: Some(authority_key.org),
+            org_enrollment_expiry: Some(authority_key.expiry),
             principal_kind: Some(principal_kind),
         };
         set.append_certificate(signed, certificate)?;
@@ -244,6 +247,18 @@ impl DeviceSet {
             .filter_map(|(id, d)| d.active.then_some(*id))
     }
 
+    /// Active device signing keys in the authenticated set.
+    pub fn active_device_keys(&self) -> impl Iterator<Item = VerifyingKey> + '_ {
+        self.devices
+            .values()
+            .filter_map(|device| device.active.then_some(device.certificate.device_key))
+    }
+
+    /// The enrolled recovery-signer verification key, if one exists.
+    pub fn recovery_key(&self) -> Option<VerifyingKey> {
+        self.recovery_key
+    }
+
     /// Returns a device record when it is present in the authenticated chain.
     pub fn device(&self, id: DeviceId) -> Option<&Device> {
         self.devices.get(&id)
@@ -255,6 +270,7 @@ impl DeviceSet {
         &mut self,
         signed: Signed<DeviceCertificate>,
         signer: &VerifyingKey,
+        now: Timestamp,
     ) -> Result<(), IdentityError> {
         let certificate = signed
             .verify(signer)
@@ -263,44 +279,49 @@ impl DeviceSet {
         if certificate.principal != self.principal {
             return Err(IdentityError::Invalid("device certificate principal"));
         }
+        self.validate_admitter(&certificate, signer, now)?;
+        if self.devices.contains_key(&certificate.device) {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        self.append_certificate(signed, certificate)
+    }
+
+    fn validate_admitter(
+        &self,
+        certificate: &DeviceCertificate,
+        signer: &VerifyingKey,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
         match certificate.admitted_by {
             Admitter::Device(admitter) => {
                 let Some(device) = self.devices.get(&admitter) else {
-                    return Err(IdentityError::AdmissionRejected {
-                        check: crate::error::AdmissionCheck::CertificateChain,
-                    });
+                    return Err(IdentityError::NotAdmitted);
                 };
                 if !device.active || device.certificate.device_key != *signer {
-                    return Err(IdentityError::AdmissionRejected {
-                        check: crate::error::AdmissionCheck::CertificateChain,
-                    });
+                    return Err(IdentityError::NotAdmitted);
                 }
             }
             Admitter::RecoverySigner(principal) => {
                 if principal != self.principal || self.recovery_key != Some(*signer) {
-                    return Err(IdentityError::AdmissionRejected {
-                        check: crate::error::AdmissionCheck::CertificateChain,
-                    });
+                    return Err(IdentityError::NotAdmitted);
                 }
             }
             Admitter::OrgEnrollment(org) => {
                 if self.org_enrollment_key != Some(*signer)
                     || self.org_enrollment_org != Some(org)
+                    || self
+                        .org_enrollment_expiry
+                        .is_none_or(|expiry| now >= expiry)
                     || !matches!(
                         self.principal_kind,
                         Some(PrincipalKind::Agent | PrincipalKind::Service)
                     )
                 {
-                    return Err(IdentityError::AdmissionRejected {
-                        check: crate::error::AdmissionCheck::CertificateChain,
-                    });
+                    return Err(IdentityError::NotAdmitted);
                 }
             }
         }
-        if self.devices.contains_key(&certificate.device) {
-            return Err(IdentityError::DeviceSetConflict);
-        }
-        self.append_certificate(signed, certificate)
+        Ok(())
     }
 
     /// Appends a newly linked device only after the off-broker SAS ceremony produced a matching
@@ -310,17 +331,18 @@ impl DeviceSet {
         signed: Signed<DeviceCertificate>,
         signer: &VerifyingKey,
         link: &crate::enrollment::LinkApproved,
+        now: Timestamp,
     ) -> Result<(), IdentityError> {
-        if link.approving_device
+        if link.approving_device()
             != match signed.statement.admitted_by {
                 Admitter::Device(device) => device,
                 _ => return Err(IdentityError::NotAdmitted),
             }
-            || signed.statement.device != link.new_device
+            || signed.statement.device != link.new_device()
         {
             return Err(IdentityError::NotAdmitted);
         }
-        self.admit_certificate(signed, signer)
+        self.admit_certificate(signed, signer, now)
     }
 
     /// Verifies a candidate certificate against the authenticated set without mutating it. This is
@@ -329,39 +351,22 @@ impl DeviceSet {
         &self,
         signed: &Signed<DeviceCertificate>,
         signer: &VerifyingKey,
+        now: Timestamp,
     ) -> Result<DeviceCertificate, IdentityError> {
         let certificate = signed
             .verify(signer)
             .map_err(|_| IdentityError::SignatureInvalid)?
             .clone();
-        if certificate.principal != self.principal || self.devices.contains_key(&certificate.device)
-        {
+        if certificate.principal != self.principal {
             return Err(IdentityError::NotAdmitted);
         }
-        match certificate.admitted_by {
-            Admitter::Device(admitter) => {
-                let Some(device) = self.devices.get(&admitter) else {
-                    return Err(IdentityError::NotAdmitted);
-                };
-                if !device.active || device.certificate.device_key != *signer {
-                    return Err(IdentityError::NotAdmitted);
-                }
-            }
-            Admitter::RecoverySigner(principal) => {
-                if principal != self.principal || self.recovery_key != Some(*signer) {
-                    return Err(IdentityError::NotAdmitted);
-                }
-            }
-            Admitter::OrgEnrollment(org) => {
-                if self.org_enrollment_key != Some(*signer)
-                    || self.org_enrollment_org != Some(org)
-                    || !matches!(
-                        self.principal_kind,
-                        Some(PrincipalKind::Agent | PrincipalKind::Service)
-                    )
-                {
-                    return Err(IdentityError::NotAdmitted);
-                }
+        self.validate_admitter(&certificate, signer, now)?;
+        if let Some(device) = self.devices.get(&certificate.device) {
+            let recorded = self.entries.iter().any(|entry| {
+                matches!(&entry.kind, DeviceSetEntryKind::Certificate(recorded) if recorded == signed)
+            });
+            if !device.active || !recorded || device.certificate != certificate {
+                return Err(IdentityError::NotAdmitted);
             }
         }
         Ok(certificate)
@@ -526,7 +531,7 @@ impl DeviceSet {
             return Err(IdentityError::NotAdmitted);
         };
         if generation < record.generation {
-            return Err(IdentityError::BrokerRecordRegressed);
+            return Err(IdentityError::PolicyDenied);
         }
         record.generation = generation;
         Ok(())
@@ -613,6 +618,12 @@ impl Principal {
         let credential = verify_principal_credential(signed, authority_key, root, now)?;
         if credential.principal_id != devices.principal() {
             return Err(IdentityError::Invalid("principal/device-set mismatch"));
+        }
+        if devices
+            .principal_kind
+            .is_some_and(|kind| kind != credential.kind || credential.kind == PrincipalKind::Human)
+        {
+            return Err(IdentityError::PolicyDenied);
         }
         Ok(Self {
             credential,

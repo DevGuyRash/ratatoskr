@@ -9,6 +9,7 @@ use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::core::DeviceSet;
 use crate::error::IdentityError;
 use crate::recovery::{RecoveryCode, RecoverySignerId};
 
@@ -323,7 +324,7 @@ pub fn prepare_human_enrollment(
     first_device: DeviceId,
     working_controller: VerifyingKey,
     recovery_controller: VerifyingKey,
-    recovery_method: Option<RecoveryMethod>,
+    _recovery_method: Option<RecoveryMethod>,
     recovery_code: RecoveryCode,
     proposal: &Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
@@ -345,7 +346,7 @@ pub fn prepare_human_enrollment(
             confirmed.channel,
             CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
         )
-        || (recovery_method.is_none() && recovery_controller == working_controller)
+        || recovery_controller == working_controller
     {
         return Err(IdentityError::CeremonyRequired {
             proposal: proposal.id,
@@ -402,11 +403,23 @@ pub struct DeviceLinkRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkApproved {
     /// Existing approving device.
-    pub approving_device: DeviceId,
+    approving_device: DeviceId,
     /// Newly linked device.
-    pub new_device: DeviceId,
+    new_device: DeviceId,
     /// Digest of the derived short authenticated string.
-    pub sas_digest: [u8; 32],
+    sas_digest: [u8; 32],
+}
+
+impl LinkApproved {
+    /// Existing approving device.
+    pub(crate) fn approving_device(&self) -> DeviceId {
+        self.approving_device
+    }
+
+    /// Newly linked device.
+    pub(crate) fn new_device(&self) -> DeviceId {
+        self.new_device
+    }
 }
 
 fn link_sas(request: &DeviceLinkRequest) -> String {
@@ -423,7 +436,18 @@ fn link_sas(request: &DeviceLinkRequest) -> String {
 }
 
 /// Validates the link ceremony before appending a device-set entry.
-pub fn validate_device_link(request: &DeviceLinkRequest) -> Result<LinkApproved, IdentityError> {
+pub fn validate_device_link(
+    request: &DeviceLinkRequest,
+    device_set: &DeviceSet,
+) -> Result<LinkApproved, IdentityError> {
+    let Some(approving_device) = device_set.device(request.approving_device) else {
+        return Err(IdentityError::NotAdmitted);
+    };
+    if !approving_device.is_active()
+        || approving_device.certificate().device_key != request.approving_key
+    {
+        return Err(IdentityError::NotAdmitted);
+    }
     let confirmation = request
         .confirmation
         .verify(&request.approving_key)

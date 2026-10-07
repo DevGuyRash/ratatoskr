@@ -1,7 +1,5 @@
 //! Recovery signer/code use, objection windows and safe-rejoin decisions.
 
-use std::collections::BTreeSet;
-
 use rtk_crypto::{KeyClass, Rng, StatementClass, VerifyingKey};
 use rtk_proto::{Signed, Statement};
 use rtk_types::{DeviceId, DurationMs, PrincipalId, Timestamp};
@@ -78,6 +76,19 @@ impl RecoveryCode {
             .expect("Ed25519 signing key always yields a valid public key")
     }
 
+    /// Signs a recovery-authorized statement locally. The recovery code itself never crosses the
+    /// API boundary; only the derived signature is returned.
+    pub fn sign<T: Statement>(&self, value: &T) -> Result<rtk_crypto::Signature, IdentityError> {
+        use ed25519_dalek::Signer;
+
+        let seed = self.seed();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let message = rtk_crypto::signed_bytes(value.statement_class(), value)
+            .map_err(|_| IdentityError::Invalid("recovery statement encoding"))?;
+        let signature = signing.sign(&message);
+        Ok(rtk_crypto::Signature::from_bytes(&signature.to_bytes()))
+    }
+
     /// Returns the public identifier derived locally from this code.  The code bytes remain in
     /// the zeroizing container and never cross an API boundary.
     pub fn signer_id(&self) -> RecoverySignerId {
@@ -103,7 +114,6 @@ pub struct RecoverySigner {
 /// Local single-use recovery-code register.  It stores only digests.
 #[derive(Debug, Default)]
 pub struct RecoveryCodeStore {
-    used: BTreeSet<[u8; 32]>,
     enrolled: Option<RecoverySignerId>,
     generation: u64,
 }
@@ -127,11 +137,7 @@ impl RecoveryCodeStore {
         code: &RecoveryCode,
         rng: &mut dyn Rng,
     ) -> Result<(RecoverySigner, RecoveryCode), IdentityError> {
-        let digest = code.digest();
         if self.enrolled != Some(code.signer_id()) {
-            return Err(IdentityError::NotAdmitted);
-        }
-        if !self.used.insert(digest) {
             return Err(IdentityError::NotAdmitted);
         }
         self.generation = self.generation.saturating_add(1);
@@ -175,6 +181,10 @@ pub struct RecoveryEvent {
     pub kind: RecoveryEventKind,
     /// Optional approving/replacing device.
     pub device: Option<DeviceId>,
+    /// Surviving device that approved a replacement, when this is a device-loss event.
+    pub approving_device: Option<DeviceId>,
+    /// Device removed as part of a replacement, when known.
+    pub removed_device: Option<DeviceId>,
     /// Organization named in re-issuance/re-establishment text.
     pub org: Option<rtk_types::OrgId>,
     /// Signer-supplied proposal time, retained for display only.
@@ -264,7 +274,12 @@ pub fn member_visible_text_named(
             format!("{principal_name} was enrolled as a new principal.")
         }
         RecoveryEventKind::NewDevice => {
-            format!("{principal_name} added a device (approved by a surviving device).")
+            match (event.device, event.approving_device, event.removed_device) {
+                (Some(new_device), Some(approving_device), Some(removed_device)) => format!(
+                    "{principal_name} added device {new_device} (approved by {approving_device}) and removed {removed_device}."
+                ),
+                _ => format!("{principal_name} added a device (approved by a surviving device)."),
+            }
         }
         RecoveryEventKind::RecoveredWithRecoveryKey => {
             format!("{principal_name} recovered using a recovery key. No device survived.")
@@ -295,15 +310,18 @@ pub enum RecoveryDecision {
 pub fn evaluate_recovery(
     event: RecoveryEvent,
     now: Timestamp,
-    veto: Option<(&Signed<RecoveryVeto>, &VerifyingKey)>,
+    veto: Option<&Signed<RecoveryVeto>>,
+    device_set: &crate::core::DeviceSet,
 ) -> Result<RecoveryDecision, IdentityError> {
-    let vetoed = veto.is_some_and(|(signed, key)| {
+    let vetoed = veto.is_some_and(|signed| {
         signed.statement.principal == event.principal
             && signed
                 .statement
                 .event
                 .eq(&event.digest().unwrap_or([0; 32]))
-            && signed.verify(key).is_ok()
+            && device_set
+                .active_device_keys()
+                .any(|key| signed.verify(&key).is_ok())
     });
     if vetoed && now < event.window_ends {
         return Ok(RecoveryDecision::Vetoed);
@@ -335,6 +353,8 @@ pub fn recovery_event(
         principal,
         kind,
         device,
+        approving_device: None,
+        removed_device: None,
         org,
         proposed_at,
         sequenced_at,
@@ -342,6 +362,32 @@ pub fn recovery_event(
             .checked_add(window)
             .ok_or(IdentityError::Invalid("recovery window"))?,
     })
+}
+
+/// Constructs the member-visible one-device-loss event with all three device identities bound into
+/// the event record.
+pub fn recovery_device_replacement_event(
+    principal: PrincipalId,
+    new_device: DeviceId,
+    approving_device: DeviceId,
+    removed_device: DeviceId,
+    org: Option<rtk_types::OrgId>,
+    proposed_at: Timestamp,
+    sequenced_at: Timestamp,
+    window: DurationMs,
+) -> Result<RecoveryEvent, IdentityError> {
+    let mut event = recovery_event(
+        principal,
+        RecoveryEventKind::NewDevice,
+        Some(new_device),
+        org,
+        proposed_at,
+        sequenced_at,
+        window,
+    )?;
+    event.approving_device = Some(approving_device);
+    event.removed_device = Some(removed_device);
+    Ok(event)
 }
 
 /// Safe-rejoin input from the endpoint, broker, hardware counter and witnessed checkpoints.
@@ -398,6 +444,7 @@ pub fn safe_rejoin_decision(input: SafeRejoinInput) -> Result<SafeRejoinDecision
         && input
             .hardware_counter
             .is_none_or(|counter| counter <= input.local_generation)
+        && !unexplained_epoch_gap
         && (input
             .hardware_counter
             .is_some_and(|counter| input.broker_generation < counter)
