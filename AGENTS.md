@@ -1,0 +1,14 @@
+# Working in the Ratatoskr repository
+
+Ratatoskr is an end-to-end-encrypted, agent-first communication platform written in Rust. The product requirements are `context/PRD.md`; their implementation-oriented extraction is `context/spec/NN-*.md`; the engineering contract is `docs/ARCHITECTURE.md`; `docs/feature-map-a.md` and `docs/feature-map-b.md` map every feature ID to the crate that owns it; `docs/notes/` holds verified API notes for adopted components (OpenMLS, Biscuit, age, KT/witness, webhooks, wasmi, str0m/SFrame, Linux sandbox, OHTTP/PRECIS/OPAQUE). Read `docs/ARCHITECTURE.md` before changing code.
+
+## Rules
+
+- Stay inside the crates you were assigned. You may add entries to the root `Cargo.toml` `[workspace.dependencies]` (reuse listed versions) and to `docs/DEPENDENCIES.md`.
+- Respect the tier order in `docs/ARCHITECTURE.md` §2 (`cargo xtask tiers` checks it). Tier-1 decision crates are sans-I/O: no clock reads, no randomness draws, no I/O; they take `now` and an injected RNG.
+- `#![forbid(unsafe_code)]` everywhere except `rtk-ffi`. Newtype IDs. Errors implement `rtk_types::HasOutcome` and map to the PRD's exact typed outcome strings. Secret material is zeroizing and never `Debug`/`Display`/`Serialize`. No panic reachable from untrusted input.
+- **Do not over-engineer.** Build what the PRD and specs require with the simplest correct design: no speculative traits, plugin systems, configuration knobs, or abstraction layers that nothing needs now. Do build the full required behavior; no stubs or placeholder TODOs for required features. Where the PRD says a capability is unavailable in this build, return its exact typed refusal.
+- **Tests prove behavior** through public interfaces: integration tests in `tests/`, end-to-end tests in `rtk-e2e`, property tests for parsers of untrusted input, unit tests only for edge-heavy pure functions. No brittle tests of internals.
+- Commit small and often with conventional commits scoped to the crate (`feat(rtk-kt): …`, `fix(rtk-net): …`, `test(rtk-wake): …`). Commits are SSH-signed through 1Password, which can fail transiently under concurrent use; retry with a short backoff and never disable or bypass signing. Leave no uncommitted work.
+- Before finishing: `cargo fmt`, then `cargo build`, `cargo test`, and `cargo clippy --all-targets -- -D warnings` for your crates must pass.
+- PostgreSQL 18 binaries are in `/usr/bin`; `rtk-testkit` starts temporary clusters for tests.
