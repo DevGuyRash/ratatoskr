@@ -123,9 +123,13 @@ impl LedgerEntry {
     }
     pub fn retention(&self, now: Timestamp, cohort: Option<CohortId>) -> RetentionEntry {
         let end = if matches!(self.intent.path, DisclosurePath::Link(_)) {
-            self.revoked_at
-                .or(self.intent.expiry)
-                .filter(|end| *end <= now)
+            match (self.revoked_at, self.intent.expiry) {
+                (Some(revoked), Some(expiry)) => Some(revoked.min(expiry)),
+                (Some(revoked), None) => Some(revoked),
+                (None, Some(expiry)) => Some(expiry),
+                (None, None) => None,
+            }
+            .filter(|end| *end <= now)
         } else {
             self.final_at.filter(|end| *end <= now)
         };

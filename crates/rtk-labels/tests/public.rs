@@ -972,6 +972,89 @@ fn retention_waits_for_live_exposure_end_without_blocking_other_entries() {
 }
 
 #[test]
+fn link_retention_uses_the_earliest_expiry_or_revocation() {
+    let mut rng = SeededRng::from_u64(112);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device = DeviceId::from_bytes([41; 16]);
+    let attempt = AttemptId::from_bytes(id16(42));
+    let space = SpaceId::from_bytes(id16(43));
+    let ledger_id = rtk_proto::LedgerId::from_bytes(id16(44));
+    let issued = Timestamp::from_millis(100);
+    let ar = AttemptRecord {
+        attempt_id: attempt,
+        effect_id: EffectId::from_bytes([45; 32]),
+        request_id: RequestId::from_bytes(id16(46)),
+        claim_generation: Generation(1),
+        effect_class: EffectClass::E2,
+        executor: device,
+        time: issued,
+        disclosure_ref: Some(ledger_id),
+        args_commitment: rtk_proto::ArgsCommitment([0; 32]),
+    };
+    let di = DisclosureIntent {
+        ledger_id,
+        attempt_id: attempt,
+        space,
+        object: DisclosedObject::Space,
+        path: DisclosurePath::Link(rtk_types::LinkLevel::L1),
+        recipient_class: RecipientClass::LinkHolders,
+        host_operated: false,
+        actor: device,
+        time: issued,
+        expiry: Some(Timestamp::from_millis(500)),
+    };
+    let event = AttemptEvent::new(
+        Signed::sign(ar, &key).unwrap(),
+        Some(Signed::sign(di, &key).unwrap()),
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &base_input(),
+            issued,
+        )
+        .unwrap();
+    let mut ledger = DisclosureLedger::new(space);
+    let authorized = ledger
+        .authorize_intent(
+            event,
+            &key.verifying_key(),
+            &history,
+            Generation(1),
+            issued,
+            None,
+        )
+        .unwrap();
+    ledger
+        .apply(
+            authorized,
+            JournalAppend::Durable {
+                position: Seq(1),
+                independent: true,
+            },
+        )
+        .unwrap();
+    ledger
+        .revoke(ledger_id, Timestamp::from_millis(1_000))
+        .unwrap();
+    assert_eq!(
+        ledger
+            .entry(ledger_id)
+            .unwrap()
+            .retention(Timestamp::from_millis(1_000), None)
+            .exposure_end,
+        Some(Timestamp::from_millis(500))
+    );
+}
+
+#[test]
 fn exported_object_line_uses_registration_counts_and_singular_words() {
     let rendered = ledger::ExportedObjects {
         live: BTreeMap::from([("egress webhook".into(), 1)]),
