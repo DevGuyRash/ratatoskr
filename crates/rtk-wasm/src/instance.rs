@@ -1,0 +1,565 @@
+use crate::{
+    Budgets, Capability, CompiledExtension, Declaration, Error, Grant, GrantAuthority,
+    HostServices, Invalid, InvocationScope, Result, Side, Usage,
+};
+use crate::{
+    host::HostContext,
+    meter::{Account, Meter, SharedAccount},
+};
+use rtk_proto::{AttemptRecord, PublicHeader};
+use rtk_types::{AttemptId, DurationMs, Generation, MeterAxis, Outcome, RegistrationId};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+/// Constructed by the daemon only after its platform sandbox construction succeeds.
+/// IPC authenticates the distinct supervisor process; the assembler owns filesystem,
+/// network and identity confinement. False/unavailable always fails closed.
+#[derive(Clone, Copy, Debug)]
+pub struct IsolatedProcess {
+    supervisor_pid: u32,
+}
+impl IsolatedProcess {
+    #[cfg(unix)]
+    pub fn from_authenticated_supervisor(
+        stream: &rtk_ipc::AuthenticatedUnixStream,
+        sandbox_constructed: bool,
+    ) -> Result<Self> {
+        let pid = stream
+            .peer_credentials()
+            .pid
+            .ok_or(Error::Refused(Outcome::CapabilityAbsent))?;
+        if !sandbox_constructed || pid == std::process::id() {
+            return Err(Error::Refused(Outcome::CapabilityAbsent));
+        }
+        Ok(Self {
+            supervisor_pid: pid,
+        })
+    }
+    pub fn supervisor_pid(self) -> u32 {
+        self.supervisor_pid
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Placement {
+    Broker,
+    Endpoint,
+    Isolated(IsolatedProcess),
+}
+impl Placement {
+    pub(crate) fn check(self, m: &crate::Manifest) -> Result<()> {
+        match (self, m.side) {
+            (Self::Broker, Side::Broker) => Ok(()),
+            (Self::Endpoint, Side::Endpoint) if !m.has_egress() => Ok(()),
+            (Self::Isolated(_), Side::Endpoint) => Ok(()),
+            _ => Err(Error::Refused(Outcome::CapabilityAbsent)),
+        }
+    }
+}
+
+/// The broker variant has no body field or generic byte input. Endpoint plaintext
+/// is erased on drop and never formatted as Debug or logged by this crate.
+pub enum InvocationInput {
+    Empty,
+    Broker(PublicHeader),
+    Endpoint {
+        header: Option<PublicHeader>,
+        plaintext: Zeroizing<Vec<u8>>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub instance: RegistrationId,
+    pub generation: Generation,
+    pub namespace: String,
+    pub module_hash: [u8; 32],
+}
+/// Extension output is always at the lowest trust floor. It carries no authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustFloor {
+    External,
+}
+pub struct ExtensionOutput {
+    pub provenance: Provenance,
+    pub trust_floor: TrustFloor,
+    pub kind: Option<rtk_types::ExtensionKind>,
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+pub struct InvocationResult {
+    pub value: i32,
+    pub output: Vec<ExtensionOutput>,
+    pub logs: Vec<String>,
+    pub usage: Usage,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EffectReport {
+    pub generation: Generation,
+    pub attempt: AttemptRecord,
+    pub outcome: Outcome,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SwapStatus {
+    Activated,
+    RolledBack { cause: Error },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SwapReport {
+    pub old_generation: Generation,
+    pub generation: Generation,
+    pub status: SwapStatus,
+    pub effects: Vec<EffectReport>,
+}
+
+pub(crate) struct Control {
+    pub module: CompiledExtension,
+    pub generation: Generation,
+    pub grants: Vec<Grant>,
+    pub declaration: Option<Declaration>,
+    pub quiescing: bool,
+    pub state: Zeroizing<Vec<u8>>,
+    pub state_version: u64,
+    pub active: BTreeMap<u64, CancellationToken>,
+    pub next_invocation: u64,
+    pub effects: BTreeMap<AttemptId, EffectReport>,
+}
+pub(crate) struct Inner {
+    pub id: RegistrationId,
+    pub placement: Placement,
+    pub budgets: Budgets,
+    pub services: HostServices,
+    pub control: Mutex<Control>,
+    pub finished: Condvar,
+    pub account: SharedAccount,
+    pub next_handle: AtomicU64,
+}
+/// Cloneable instance owner. All admissions happen before allocating a Store; traps
+/// drop the Store and its resources. `invoke` and `hot_swap` are blocking APIs.
+#[derive(Clone)]
+pub struct ExtensionInstance {
+    pub(crate) inner: Arc<Inner>,
+}
+impl ExtensionInstance {
+    pub fn install(
+        id: RegistrationId,
+        module: CompiledExtension,
+        placement: Placement,
+        budgets: Budgets,
+        services: HostServices,
+    ) -> Result<Self> {
+        placement.check(module.manifest())?;
+        budgets.validate()?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                id,
+                placement,
+                budgets,
+                services,
+                control: Mutex::new(Control {
+                    module,
+                    generation: Generation(1),
+                    grants: Vec::new(),
+                    declaration: None,
+                    quiescing: false,
+                    state: Zeroizing::new(Vec::new()),
+                    state_version: 0,
+                    active: BTreeMap::new(),
+                    next_invocation: 1,
+                    effects: BTreeMap::new(),
+                }),
+                finished: Condvar::new(),
+                account: Arc::new(Mutex::new(Account::default())),
+                next_handle: AtomicU64::new(1),
+            }),
+        })
+    }
+    pub fn generation(&self) -> Result<Generation> {
+        Ok(self
+            .inner
+            .control
+            .lock()
+            .map_err(|_| Error::Host)?
+            .generation)
+    }
+    pub fn declaration(&self) -> Result<Declaration> {
+        let c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        Ok(Declaration::for_module(
+            self.inner.id,
+            c.generation,
+            c.module.manifest(),
+            c.module.hash,
+        ))
+    }
+    /// Call only AFTER committing this exact record to the plaintext inventory and
+    /// destinations. Any module/generation change invalidates the acknowledgment.
+    pub fn acknowledge_declaration(&self, committed: Declaration) -> Result<()> {
+        let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        if committed
+            != Declaration::for_module(
+                self.inner.id,
+                c.generation,
+                c.module.manifest(),
+                c.module.hash,
+            )
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        c.declaration = Some(committed);
+        Ok(())
+    }
+    pub fn grant(&self, authority: &GrantAuthority, grant: Grant) -> Result<()> {
+        authority.authorize(&grant, self.inner.services.clock.now())?;
+        let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        if c.quiescing {
+            return Err(Error::Quiescing);
+        }
+        if grant.instance != self.inner.id || grant.generation != c.generation {
+            return Err(Error::StaleHandle);
+        }
+        c.module.manifest().operation(&grant.operation)?;
+        if !c.module.manifest().capabilities.contains(&grant.capability) {
+            return Err(Error::Refused(Outcome::CapabilityAbsent));
+        }
+        if c.grants.len() >= 256 {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        if !c.grants.contains(&grant) {
+            c.grants.push(grant);
+        }
+        Ok(())
+    }
+    /// Tightening cancels calls immediately, including blocked host calls. A handle
+    /// opened under this capability cannot be used after a later regrant.
+    pub fn revoke(&self, capability: &Capability) -> Result<()> {
+        let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        c.grants.retain(|g| &g.capability != capability);
+        for token in c.active.values() {
+            token.cancel();
+        }
+        Ok(())
+    }
+    pub fn stop(&self) -> Result<()> {
+        let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        c.quiescing = true;
+        c.grants.clear();
+        for token in c.active.values() {
+            token.cancel();
+        }
+        Ok(())
+    }
+    pub fn usage(&self) -> Result<Usage> {
+        Ok(self
+            .inner
+            .account
+            .lock()
+            .map_err(|_| Error::Host)?
+            .usage
+            .clone())
+    }
+    pub fn active_invocations(&self) -> Result<usize> {
+        Ok(self
+            .inner
+            .control
+            .lock()
+            .map_err(|_| Error::Host)?
+            .active
+            .len())
+    }
+    pub fn invoke(
+        &self,
+        scope: InvocationScope,
+        input: InvocationInput,
+    ) -> Result<InvocationResult> {
+        let (module, export, mut host) = self.prepare(scope, input)?;
+        host.check()?;
+        let (value, mut host) = module.execute(host, &export)?;
+        host.check()?;
+        if host.state_changed {
+            let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+            if c.generation != host.generation {
+                return Err(Error::StaleHandle);
+            }
+            if c.state_version != host.state_version {
+                return Err(Error::StateConflict);
+            }
+            c.state_version = c.state_version.checked_add(1).ok_or(Error::Host)?;
+            c.state = std::mem::replace(&mut host.state, Zeroizing::new(Vec::new()));
+        }
+        Ok(InvocationResult {
+            value,
+            output: std::mem::take(&mut host.output),
+            logs: std::mem::take(&mut host.logs),
+            usage: host.meter.usage.clone(),
+        })
+    }
+    fn prepare(
+        &self,
+        scope: InvocationScope,
+        input: InvocationInput,
+    ) -> Result<(CompiledExtension, String, HostContext)> {
+        let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        if c.quiescing {
+            return Err(Error::Quiescing);
+        }
+        let op = c.module.manifest().operation(&scope.operation)?.clone();
+        match (&input, c.module.manifest().side) {
+            (InvocationInput::Broker(_), Side::Endpoint)
+            | (InvocationInput::Endpoint { .. }, Side::Broker) => {
+                return Err(Error::Refused(Outcome::PolicyDenied));
+            }
+            _ => {}
+        }
+        if matches!(&input,InvocationInput::Endpoint{plaintext,..} if !plaintext.is_empty())
+            && (!c
+                .module
+                .manifest()
+                .capabilities
+                .contains(&Capability::Plaintext)
+                || c.declaration.is_none())
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        if c.module.manifest().has_egress() && c.declaration.is_none() {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        let mut meter = Meter::new(self.inner.budgets, self.inner.account.clone())?;
+        // Runtime stack reservation and retained state are charged BEFORE copying.
+        meter.charge(MeterAxis::HostAllocation, 128 * 1024 + c.state.len() as u64)?;
+        let invocation = c.next_invocation;
+        c.next_invocation = c.next_invocation.checked_add(1).ok_or(Error::Host)?;
+        let cancel = CancellationToken::new();
+        c.active.insert(invocation, cancel.clone());
+        let module = c.module.clone();
+        let generation = c.generation;
+        let state = c.state.clone();
+        let state_version = c.state_version;
+        drop(c);
+        let lease = InvocationLease {
+            inner: self.inner.clone(),
+            invocation,
+        };
+        let host = HostContext::new(
+            self.inner.clone(),
+            generation,
+            scope,
+            op,
+            meter,
+            cancel,
+            Some(lease),
+            state,
+            state_version,
+            input,
+            false,
+        )?;
+        Ok((
+            module.clone(),
+            module
+                .manifest()
+                .operation(&host.scope.operation)?
+                .export
+                .clone(),
+            host,
+        ))
+    }
+    /// Validate was already performed by ExtensionHost::compile. New-generation
+    /// grants are explicit, including expansion; old grants expire on revoke.
+    /// Rollback restores code/state under n+2 with no grants, requiring fresh grants.
+    pub fn hot_swap(
+        &self,
+        new: CompiledExtension,
+        grants: Vec<(GrantAuthority, Grant)>,
+        committed_declaration: Option<Declaration>,
+        quiesce: DurationMs,
+    ) -> Result<SwapReport> {
+        self.inner.placement.check(new.manifest())?;
+        if grants.len() > 256 {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(quiesce.as_millis()))
+            .ok_or(Error::Invalid(Invalid::Limits))?;
+        let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        if c.quiescing {
+            return Err(Error::Quiescing);
+        }
+        if c.module.manifest().namespace != new.manifest().namespace
+            || c.module.manifest().side != new.manifest().side
+        {
+            return Err(Error::Invalid(Invalid::Namespace));
+        }
+        if c.module.manifest().state.is_some() != new.manifest().state.is_some() {
+            return Err(Error::Invalid(Invalid::StateSchema));
+        }
+        let old_generation = c.generation;
+        let next = Generation(old_generation.0.checked_add(1).ok_or(Error::Host)?);
+        let rollback = Generation(old_generation.0.checked_add(2).ok_or(Error::Host)?);
+        for (a, g) in &grants {
+            a.authorize(g, self.inner.services.clock.now())?;
+            if g.instance != self.inner.id
+                || g.generation != next
+                || !new.manifest().capabilities.contains(&g.capability)
+            {
+                return Err(Error::Refused(Outcome::PolicyDenied));
+            }
+            new.manifest().operation(&g.operation)?;
+        }
+        for added in new
+            .manifest()
+            .capabilities
+            .difference(&c.module.manifest().capabilities)
+        {
+            if !grants.iter().any(|(_, g)| &g.capability == added) {
+                return Err(Error::Refused(Outcome::PolicyDenied));
+            }
+        }
+        let expected = Declaration::for_module(self.inner.id, next, new.manifest(), new.hash);
+        if committed_declaration
+            .as_ref()
+            .is_some_and(|d| d != &expected)
+            || ((expected.plaintext_recipient || new.manifest().has_egress())
+                && committed_declaration.is_none())
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        c.quiescing = true;
+        while !c.active.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                for token in c.active.values() {
+                    token.cancel();
+                }
+                c = self.inner.finished.wait(c).map_err(|_| Error::Host)?;
+            } else {
+                c = self
+                    .inner
+                    .finished
+                    .wait_timeout(c, left)
+                    .map_err(|_| Error::Host)?
+                    .0;
+            }
+        }
+        let old = c.module.clone();
+        let snapshot = c.state.clone();
+        c.generation = next;
+        c.grants.clear();
+        c.declaration = None;
+        drop(c);
+        let migration = (|| {
+            let mut state = snapshot.clone();
+            if old.manifest().state.is_some() {
+                state = self.maintenance(&old, next, state, "export_state")?;
+                state = self.maintenance(&new, next, state, "migrate")?;
+                state = self.maintenance(&new, next, state, "health_check")?;
+            }
+            Ok::<_, Error>(state)
+        })();
+        let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        let status = match migration {
+            Ok(state) => {
+                c.module = new;
+                c.state = state;
+                c.grants = grants.into_iter().map(|(_, g)| g).collect();
+                c.declaration = committed_declaration;
+                SwapStatus::Activated
+            }
+            Err(cause) => {
+                c.module = old;
+                c.state = snapshot;
+                c.generation = rollback;
+                SwapStatus::RolledBack { cause }
+            }
+        };
+        c.state_version = c.state_version.saturating_add(1);
+        c.quiescing = false;
+        let effects = c
+            .effects
+            .values()
+            .filter(|e| e.generation == old_generation)
+            .cloned()
+            .collect();
+        self.inner.finished.notify_all();
+        Ok(SwapReport {
+            old_generation,
+            generation: c.generation,
+            status,
+            effects,
+        })
+    }
+    fn maintenance(
+        &self,
+        module: &CompiledExtension,
+        generation: Generation,
+        state: Zeroizing<Vec<u8>>,
+        export: &str,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let op = module
+            .manifest()
+            .operations
+            .first()
+            .ok_or(Error::Invalid(Invalid::Manifest))?
+            .clone();
+        let scope = InvocationScope {
+            space: rtk_types::SpaceId::from_bytes([0; 16]),
+            principal: rtk_types::PrincipalId::from_bytes([0; 16]),
+            request: rtk_types::RequestId::from_bytes([0; 16]),
+            operation: op.name.clone(),
+        };
+        let mut meter = Meter::new(self.inner.budgets, self.inner.account.clone())?;
+        meter.charge(MeterAxis::HostAllocation, 128 * 1024 + state.len() as u64)?;
+        let mut host = HostContext::new(
+            self.inner.clone(),
+            generation,
+            scope,
+            op,
+            meter,
+            CancellationToken::new(),
+            None,
+            state,
+            0,
+            InvocationInput::Empty,
+            true,
+        )?;
+        host.manifest = module.manifest().clone();
+        let (result, host) = module.execute(host, export)?;
+        if result != 0 {
+            return Err(Error::Invalid(Invalid::StateSchema));
+        }
+        Ok(host.state)
+    }
+    /// After durable reconciliation/recording, release bounded report storage. This
+    /// never deletes an attempt from the independent journal.
+    pub fn acknowledge_effect(&self, attempt: AttemptId) -> Result<()> {
+        self.inner
+            .control
+            .lock()
+            .map_err(|_| Error::Host)?
+            .effects
+            .remove(&attempt);
+        Ok(())
+    }
+}
+pub(crate) struct InvocationLease {
+    inner: Arc<Inner>,
+    invocation: u64,
+}
+impl Drop for InvocationLease {
+    fn drop(&mut self) {
+        let mut c = self.inner.control.lock().unwrap_or_else(|p| p.into_inner());
+        c.active.remove(&self.invocation);
+        self.inner.finished.notify_all();
+    }
+}
+impl Inner {
+    pub fn serial(&self) -> Result<u64> {
+        self.next_handle
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .map_err(|_| Error::Host)
+    }
+}

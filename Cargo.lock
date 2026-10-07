@@ -4517,6 +4517,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "wasmi",
+ "wasmi_core",
  "wasmparser 0.228.0",
  "wasmtime",
  "wat",

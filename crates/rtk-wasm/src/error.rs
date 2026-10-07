@@ -8,6 +8,8 @@ pub enum Error {
     Refused(Outcome),
     #[error("invalid extension: {0}")]
     Invalid(Invalid),
+    #[error("extension cancelled")]
+    Cancelled,
     #[error("extension trapped")]
     Trap,
     #[error("stale extension handle or generation")]
@@ -52,6 +54,7 @@ impl HasOutcome for Error {
             Self::StaleHandle => Outcome::Fenced,
             Self::Reentrancy => Outcome::PolicyDenied,
             Self::Quiescing | Self::StateConflict => Outcome::Overloaded,
+            Self::Cancelled => Outcome::TimedOut,
             Self::Trap | Self::Host => Outcome::Failed,
         }
     }

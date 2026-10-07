@@ -607,3 +607,11 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** opaque binary fixtures obscure the behavior under test; a homemade assembler is unnecessary.
 - **Attack surface:** privileged position — test input conversion only; unsafe/native — upstream implementation, no production reachability; reachable code — text parser and encoder; publishers — wasm-tools; maintenance — active; ownership — Bytecode Alliance.
 - **Features:** `default-features = false`.
+
+### `wasmi_core`
+
+- **Version · license:** 2 · `MIT OR Apache-2.0`.
+- **Why:** names the `LimiterError` return type required by wasmi's public `ResourceLimiter` trait, which wasmi 2 does not re-export; the limiter meters instance-wide memory before growth.
+- **Alternatives considered:** StoreLimits alone covers a store but cannot account for aggregate live memory across concurrent invocations.
+- **Attack surface:** privileged position, unsafe/native, maintenance and ownership are the same interpreter core already brought by wasmi; no additional engine or publisher; reachable code — existing value and limiter primitives.
+- **Features:** `default-features = false`; `std`.

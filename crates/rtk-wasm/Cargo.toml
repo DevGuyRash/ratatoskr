@@ -29,6 +29,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 http.workspace = true
 wasmi.workspace = true
+wasmi_core.workspace = true
 wasmparser.workspace = true
 wasmtime = { workspace = true, optional = true }
 
