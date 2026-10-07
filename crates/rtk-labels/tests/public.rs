@@ -430,11 +430,17 @@ fn inventories_keep_roster_and_plaintext_declarations_separate() {
     assert_eq!(roster.len(), 1);
     assert!(views.render().contains("Members declare"));
     assert!(views.render().contains("current ("));
+    assert!(views.render().contains("0 hours old"));
+    assert!(
+        views
+            .render()
+            .contains("Declarations are statements by members, not verified facts.")
+    );
     assert_eq!(views.destinations.len(), 1);
 
     let mut invalid = d;
-    invalid.id = DestinationId([1; 16]);
-    invalid.name = "spoof\nlabel".into();
+    invalid.name = "spoof\u{202e}label".into();
+    invalid.id = invalid.expected_id().unwrap();
     let invalid_decl = EgressDeclaration {
         space: SpaceId::from_bytes([2; 16]),
         member: roster[0].certificate.principal,
@@ -457,6 +463,20 @@ fn inventories_keep_roster_and_plaintext_declarations_separate() {
             None,
         )
         .is_err()
+    );
+
+    let bridge = Destination {
+        id: DestinationId([0; 16]),
+        name: "acme".into(),
+        kind: DestinationKind::Bridge {
+            mode: rtk_proto::BridgeMode::Mirror,
+            platform: "Slack".into(),
+        },
+        placement: Placement::EndpointLocal,
+    };
+    assert_eq!(
+        bridge.display_name(),
+        "Slack workspace \"acme\" via mirror bridge"
     );
 }
 

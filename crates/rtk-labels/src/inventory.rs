@@ -11,13 +11,27 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn valid_text(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty() && value.len() <= max_bytes && value.chars().all(|ch| !ch.is_control())
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.chars().all(|ch| !forbidden_text_char(ch))
+}
+
+fn forbidden_text_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 fn escaped_text(value: &str) -> String {
     value
         .chars()
-        .map(|ch| if ch.is_control() { '�' } else { ch })
+        .map(|ch| if forbidden_text_char(ch) { '�' } else { ch })
         .collect()
 }
 
@@ -116,16 +130,23 @@ impl Destination {
 
     pub fn display_name(&self) -> String {
         match &self.kind {
-            DestinationKind::Bridge { mode, platform } => format!(
-                "{} \"{}\" via {} bridge",
-                escaped_text(platform),
-                escaped_text(&self.name),
-                match mode {
-                    BridgeMode::Mirror => "mirror",
-                    BridgeMode::RelaySealed => "relay-sealed",
-                    BridgeMode::Notify => "notify",
-                }
-            ),
+            DestinationKind::Bridge { mode, platform } => match mode {
+                BridgeMode::Mirror => format!(
+                    "{} workspace \"{}\" via mirror bridge",
+                    escaped_text(platform),
+                    escaped_text(&self.name)
+                ),
+                BridgeMode::RelaySealed => format!(
+                    "{} \"{}\" via relay-sealed bridge",
+                    escaped_text(platform),
+                    escaped_text(&self.name)
+                ),
+                BridgeMode::Notify => format!(
+                    "{} \"{}\" via notify bridge",
+                    escaped_text(platform),
+                    escaped_text(&self.name)
+                ),
+            },
             DestinationKind::Projection { space } => format!("projection to {space}"),
             DestinationKind::CredentialProxy => {
                 format!("org proxy \"{}\"", escaped_text(&self.name))
@@ -489,7 +510,7 @@ impl PlaintextInventory {
         let list = self
             .destinations
             .iter()
-            .map(|d| format!("{} ({} members)", d.destination, d.members))
+            .map(|d| format!("{} ({})", d.destination, d.members))
             .collect::<Vec<_>>()
             .join(", ");
         let mut text = format!(
@@ -526,10 +547,7 @@ impl PlaintextInventory {
                 DeclarationFreshness::Stale => "stale",
                 DeclarationFreshness::Missing => "missing",
             };
-            let age = m.age.map_or_else(
-                || "unknown age".into(),
-                |age| format!("{}ms old", age.as_millis()),
-            );
+            let age = m.age.map_or_else(|| "unknown age".into(), age_text);
             text.push_str(&format!(
                 " Member {}/{}: {state} ({age}).",
                 m.member, m.device
@@ -546,8 +564,18 @@ impl PlaintextInventory {
                 ));
             }
         }
-        text.push_str(" Declarations are statements by members, not verified facts.");
+        text.push_str(" Declarations are statements by members, not verified facts. A malicious member can lie in its declaration; an approved provider can still receive a secret hidden inside an ordinary-looking prompt (sealed secrets exist so that real credentials never need to be in a prompt at all); the approved-destination list only works against members who declare honestly.");
         text
+    }
+}
+
+fn age_text(age: DurationMs) -> String {
+    let hours = age.as_millis() / DurationMs::from_hours(1).as_millis();
+    if hours >= 24 {
+        let days = hours / 24;
+        format!("{days} day{} old", if days == 1 { "" } else { "s" })
+    } else {
+        format!("{hours} hour{} old", if hours == 1 { "" } else { "s" })
     }
 }
 /// No declaration mutates `roster`. Unknown declarations cannot inject extra members.
@@ -650,7 +678,9 @@ mod property_tests {
             let accepted = valid_text(&value, 256);
             prop_assert_eq!(
                 accepted,
-                !value.is_empty() && value.len() <= 256 && value.chars().all(|ch| !ch.is_control())
+                !value.is_empty()
+                    && value.len() <= 256
+                    && value.chars().all(|ch| !super::forbidden_text_char(ch))
             );
         }
     }
