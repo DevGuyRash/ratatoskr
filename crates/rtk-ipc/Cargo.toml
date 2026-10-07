@@ -9,6 +9,20 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rand_core.workspace = true
+rtk-types.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rand_chacha.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

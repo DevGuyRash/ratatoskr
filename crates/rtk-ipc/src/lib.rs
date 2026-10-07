@@ -1,4 +1,1050 @@
-//! Infrastructure: authenticated local IPC.
+//! Authenticated local IPC infrastructure for Ratatoskr.
 //!
-//! PRD: §4.9, §17.5.
+//! This crate implements the local part of PRD §4.9 and §17.5: bounded, byte-oriented
+//! length-prefixed framing; authenticated Unix-domain socket connections; OS peer credentials;
+//! per-client revocable tokens; fail-closed required-peer state; secure socket paths; and the
+//! opt-in loopback HTTP authentication checks. The RCE payload itself belongs to `rtk-codec`;
+//! this crate deliberately transports opaque bytes so framing can be used before that codec is
+//! available.
+//!
+//! The normal Unix flow is [`UnixIpcListener::bind`] on the server and [`connect_unix`] on the
+//! client. `accept` only accepts a socket and returns a pending connection; callers should move
+//! that value into the connection task and call [`UnauthenticatedUnixStream::authenticate`] so a
+//! slow handshake cannot block acceptance of other clients.
 #![forbid(unsafe_code)]
+
+use rand_core::CryptoRngCore;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
+
+use rtk_types::{HasOutcome, Outcome};
+
+use std::collections::HashMap;
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+
+/// The maximum size of one IPC payload, in bytes.
+pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
+
+/// The number of random bytes in every client token.
+pub const CLIENT_TOKEN_BYTES: usize = 32;
+
+/// The deadline applied to both sides of the local authentication handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+
+const FRAME_PREFIX_BYTES: usize = std::mem::size_of::<u32>();
+#[cfg(unix)]
+const AUTH_MAGIC: &[u8; 8] = b"RTKIPC\0\x01";
+#[cfg(unix)]
+const AUTH_OK: &[u8] = b"RTKIPC-OK";
+#[cfg(unix)]
+const AUTH_REJECT: &[u8] = b"RTKIPC-REJECT";
+#[cfg(unix)]
+const AUTH_FRAME_BYTES: usize = AUTH_MAGIC.len() + std::mem::size_of::<u64>() + CLIENT_TOKEN_BYTES;
+#[cfg(unix)]
+const AUTH_RESPONSE_MAX_BYTES: usize = AUTH_REJECT.len();
+
+/// Errors returned by the IPC layer.
+#[derive(Debug, thiserror::Error)]
+pub enum IpcError {
+    /// The operating system reported an I/O error.
+    #[error("ipc I/O: {0}")]
+    Io(#[from] std::io::Error),
+    /// The operating system could not provide peer credentials.
+    #[cfg(unix)]
+    #[error("peer credentials: {0}")]
+    PeerCredentials(#[source] nix::Error),
+    /// This platform has no implemented IPC credential or transport construction.
+    #[error("capability-absent")]
+    CapabilityAbsent,
+    /// A peer UID did not match the guard's expected UID.
+    #[error("peer UID {actual} is not authorized for UID {expected}")]
+    PeerUidMismatch { expected: u32, actual: u32 },
+    /// A client token was absent, malformed, invalid, or revoked.
+    #[error("client token rejected")]
+    TokenRejected,
+    /// The required process is not currently connected and operations fail closed.
+    #[error("required peer is unavailable")]
+    PeerRequired,
+    /// The authentication handshake exceeded its deadline.
+    #[error("IPC handshake timed out")]
+    HandshakeTimedOut,
+    /// A frame's advertised or actual size exceeds the configured limit.
+    #[error("frame size {size} exceeds limit {limit}")]
+    FrameTooLarge { size: usize, limit: usize },
+    /// A frame or authentication payload is not valid for this binding.
+    #[error("malformed IPC frame")]
+    MalformedFrame,
+    /// The peer closed the stream before a complete frame arrived.
+    #[error("unexpected end of IPC stream")]
+    UnexpectedEof,
+    /// A secure socket directory or socket path failed validation.
+    #[error("insecure socket path")]
+    InsecureSocketPath,
+    /// The expected Host value was not a loopback address.
+    #[error("invalid loopback Host")]
+    InvalidLoopbackHost,
+    /// The Host header was absent or did not match the configured loopback address.
+    #[error("loopback Host rejected")]
+    HostRejected,
+    /// An Origin header was present but not allowlisted.
+    #[error("loopback Origin rejected")]
+    OriginRejected,
+    /// The Authorization header was absent or did not contain a valid token.
+    #[error("loopback Authorization rejected")]
+    AuthorizationRejected,
+    /// The injected RNG could not mint a token.
+    #[error("token randomness failed")]
+    Randomness,
+}
+
+impl HasOutcome for IpcError {
+    fn outcome(&self) -> Outcome {
+        match self {
+            IpcError::PeerUidMismatch { .. }
+            | IpcError::TokenRejected
+            | IpcError::HostRejected
+            | IpcError::OriginRejected
+            | IpcError::AuthorizationRejected
+            | IpcError::InsecureSocketPath => Outcome::PolicyDenied,
+            IpcError::PeerRequired => Outcome::TargetUnavailable,
+            IpcError::CapabilityAbsent => Outcome::CapabilityAbsent,
+            IpcError::HandshakeTimedOut => Outcome::TimedOut,
+            IpcError::FrameTooLarge { .. }
+            | IpcError::MalformedFrame
+            | IpcError::UnexpectedEof
+            | IpcError::InvalidLoopbackHost => Outcome::Malformed,
+            IpcError::Io(_) | IpcError::Randomness => Outcome::Failed,
+            #[cfg(unix)]
+            IpcError::PeerCredentials(_) => Outcome::Failed,
+        }
+    }
+}
+
+/// Reads one big-endian u32 length-prefixed payload. The caller's limit is capped at
+/// [`MAX_FRAME_SIZE`], and the payload is reassembled incrementally so a peer-controlled prefix
+/// never causes an allocation above that cap. Do not cancel this future after it starts reading a
+/// frame; cancellation in the middle of a frame consumes an unknown prefix of the stream.
+pub async fn read_frame<R>(reader: &mut R, max_frame_size: usize) -> Result<Vec<u8>, IpcError>
+where
+    R: AsyncRead + Unpin,
+{
+    let limit = max_frame_size.min(MAX_FRAME_SIZE);
+    let mut prefix = [0_u8; FRAME_PREFIX_BYTES];
+    reader
+        .read_exact(&mut prefix)
+        .await
+        .map_err(map_read_error)?;
+    let size = u32::from_be_bytes(prefix) as usize;
+    if size > limit {
+        return Err(IpcError::FrameTooLarge { size, limit });
+    }
+    let mut payload = Vec::with_capacity(size.min(8192));
+    let read = reader
+        .take(size as u64)
+        .read_to_end(&mut payload)
+        .await
+        .map_err(map_read_error)?;
+    if read != size {
+        return Err(IpcError::UnexpectedEof);
+    }
+    Ok(payload)
+}
+
+/// Writes one big-endian u32 length-prefixed payload after enforcing the caller's capped limit.
+/// Do not cancel this future after it starts writing a frame; cancellation can leave a partial
+/// frame on the stream.
+pub async fn write_frame<W>(
+    writer: &mut W,
+    payload: &[u8],
+    max_frame_size: usize,
+) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let limit = max_frame_size.min(MAX_FRAME_SIZE);
+    if payload.len() > limit {
+        return Err(IpcError::FrameTooLarge {
+            size: payload.len(),
+            limit,
+        });
+    }
+    let size = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge {
+        size: payload.len(),
+        limit,
+    })?;
+    writer.write_all(&size.to_be_bytes()).await?;
+    writer.write_all(payload).await?;
+    Ok(())
+}
+
+fn map_read_error(error: std::io::Error) -> IpcError {
+    if error.kind() == ErrorKind::UnexpectedEof {
+        IpcError::UnexpectedEof
+    } else {
+        IpcError::Io(error)
+    }
+}
+
+/// A stable, non-secret identifier for one client token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TokenId(u64);
+
+/// A token returned by [`TokenRegistry::mint`].
+///
+/// The token bytes are deliberately not `Debug`, `Display`, or serializable. Use
+/// [`ClientToken::as_bytes`] only at the IPC boundary and [`ClientToken::authorization_header`]
+/// when constructing a loopback HTTP request.
+pub struct ClientToken {
+    id: TokenId,
+    secret: Zeroizing<[u8; CLIENT_TOKEN_BYTES]>,
+}
+
+impl Clone for ClientToken {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            secret: self.secret.clone(),
+        }
+    }
+}
+
+impl ClientToken {
+    /// The non-secret registry identifier.
+    pub const fn id(&self) -> TokenId {
+        self.id
+    }
+
+    /// The token bytes for the authenticated local-socket handshake.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.secret[..]
+    }
+
+    /// Returns the complete `Authorization` header value (`Bearer <token>`).
+    pub fn authorization_header(&self) -> BearerToken {
+        let encoded = encode_token(self.id, &self.secret);
+        let mut value = Zeroizing::new(String::with_capacity(7 + encoded.len()));
+        value.push_str("Bearer ");
+        value.push_str(encoded.as_str());
+        BearerToken::new(value)
+    }
+}
+
+/// An encoded bearer value containing a token ID and token secret.
+///
+/// This wrapper intentionally does not implement `Debug`, `Display`, or serialization. Callers
+/// pass it to an HTTP client with [`BearerToken::as_str`], then let it drop.
+pub struct BearerToken(Zeroizing<String>);
+
+impl BearerToken {
+    fn new(value: Zeroizing<String>) -> Self {
+        Self(value)
+    }
+
+    /// The header-safe string representation.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+struct TokenRecord {
+    secret: Zeroizing<[u8; CLIENT_TOKEN_BYTES]>,
+}
+
+struct TokenState {
+    next_id: u64,
+    records: HashMap<TokenId, TokenRecord>,
+}
+
+/// A thread-safe registry of distinct, revocable per-client tokens.
+///
+/// Token generation always consumes the caller-supplied [`CryptoRngCore`]; this type never reads
+/// a clock or obtains randomness by itself.
+#[derive(Clone)]
+pub struct TokenRegistry {
+    state: Arc<Mutex<TokenState>>,
+}
+
+impl Default for TokenRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokenRegistry {
+    /// Creates an empty registry.
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(TokenState {
+                next_id: 1,
+                records: HashMap::new(),
+            })),
+        }
+    }
+
+    /// Mints one distinct token using the injected cryptographically secure RNG.
+    pub fn mint(&self, rng: &mut dyn CryptoRngCore) -> Result<ClientToken, IpcError> {
+        let mut secret = Zeroizing::new([0_u8; CLIENT_TOKEN_BYTES]);
+        rng.try_fill_bytes(&mut *secret)
+            .map_err(|_| IpcError::Randomness)?;
+
+        let mut state = lock_unpoisoned(&self.state);
+        let id = TokenId(state.next_id);
+        state.next_id = state.next_id.wrapping_add(1);
+        state.records.insert(
+            id,
+            TokenRecord {
+                secret: secret.clone(),
+            },
+        );
+        Ok(ClientToken { id, secret })
+    }
+
+    /// Revokes a token. Revocation is idempotent and does not disclose whether an ID existed.
+    pub fn revoke(&self, id: TokenId) {
+        lock_unpoisoned(&self.state).records.remove(&id);
+    }
+
+    /// Returns whether a token ID is currently active.
+    pub fn is_active(&self, id: TokenId) -> bool {
+        lock_unpoisoned(&self.state).records.contains_key(&id)
+    }
+
+    /// Checks a token ID and raw token bytes in constant time.
+    pub fn verify(&self, id: TokenId, candidate: &[u8]) -> Result<(), IpcError> {
+        let state = lock_unpoisoned(&self.state);
+        let valid = state
+            .records
+            .get(&id)
+            .is_some_and(|record| constant_time_token_eq(&record.secret, candidate));
+        if valid {
+            Ok(())
+        } else {
+            Err(IpcError::TokenRejected)
+        }
+    }
+
+    /// Checks an encoded token value of the form `<id>.<64 lowercase hex characters>`.
+    pub fn verify_bearer(&self, value: &str) -> Result<(), IpcError> {
+        let (id_text, secret_text) = value.split_once('.').ok_or(IpcError::TokenRejected)?;
+        if id_text.is_empty()
+            || (id_text.len() > 1 && id_text.starts_with('0'))
+            || !id_text.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(IpcError::TokenRejected);
+        }
+        let id = id_text
+            .parse::<u64>()
+            .map(TokenId)
+            .map_err(|_| IpcError::TokenRejected)?;
+        let secret = decode_token_hex(secret_text).ok_or(IpcError::TokenRejected)?;
+        self.verify(id, &*secret)
+    }
+
+    /// Checks a complete `Authorization: Bearer ...` header value. The authentication scheme is
+    /// matched case-insensitively as required by RFC 9110 §11.1.
+    pub fn verify_authorization(&self, header: &str) -> Result<(), IpcError> {
+        const SCHEME: &[u8] = b"Bearer ";
+        let bytes = header.as_bytes();
+        if bytes.len() <= SCHEME.len() || !bytes[..SCHEME.len()].eq_ignore_ascii_case(SCHEME) {
+            return Err(IpcError::TokenRejected);
+        }
+        self.verify_bearer(&header[SCHEME.len()..])
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn constant_time_token_eq(expected: &[u8; CLIENT_TOKEN_BYTES], candidate: &[u8]) -> bool {
+    let mut padded = Zeroizing::new([0_u8; CLIENT_TOKEN_BYTES]);
+    let copied = candidate.len().min(CLIENT_TOKEN_BYTES);
+    padded[..copied].copy_from_slice(&candidate[..copied]);
+    let bytes_equal = expected.ct_eq(&*padded);
+    let length_equal = (candidate.len() as u64).ct_eq(&(CLIENT_TOKEN_BYTES as u64));
+    bool::from(bytes_equal & length_equal)
+}
+
+fn encode_token(id: TokenId, secret: &[u8; CLIENT_TOKEN_BYTES]) -> Zeroizing<String> {
+    let mut encoded = Zeroizing::new(String::with_capacity(24 + CLIENT_TOKEN_BYTES * 2));
+    encoded.push_str(&id.0.to_string());
+    encoded.push('.');
+    for byte in secret {
+        encoded.push(hex_digit(byte >> 4));
+        encoded.push(hex_digit(byte & 0x0f));
+    }
+    encoded
+}
+
+fn hex_digit(value: u8) -> char {
+    if value < 10 {
+        (b'0' + value) as char
+    } else {
+        (b'a' + value - 10) as char
+    }
+}
+
+fn decode_token_hex(value: &str) -> Option<Zeroizing<[u8; CLIENT_TOKEN_BYTES]>> {
+    if value.len() != CLIENT_TOKEN_BYTES * 2 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = Zeroizing::new([0_u8; CLIENT_TOKEN_BYTES]);
+    for (index, output) in decoded.iter_mut().enumerate() {
+        let high = hex_value(*bytes.get(index * 2)?)?;
+        let low = hex_value(*bytes.get(index * 2 + 1)?)?;
+        *output = (high << 4) | low;
+    }
+    Some(decoded)
+}
+
+fn hex_value(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Credentials reported by the operating system for a connected Unix socket peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerCredentials {
+    /// Effective user ID of the peer.
+    pub uid: u32,
+    /// Effective group ID of the peer.
+    pub gid: u32,
+    /// Peer process ID where the platform exposes it.
+    pub pid: Option<u32>,
+}
+
+/// Retrieves peer credentials from a connected Unix stream using the platform's kernel API.
+#[cfg(target_os = "linux")]
+pub fn peer_credentials(stream: &tokio::net::UnixStream) -> Result<PeerCredentials, IpcError> {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials as PeerCredentialsOpt};
+    let credentials = getsockopt(stream, PeerCredentialsOpt).map_err(IpcError::PeerCredentials)?;
+    let pid = u32::try_from(credentials.pid()).map_err(|_| {
+        IpcError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "peer process ID is outside the supported range",
+        ))
+    })?;
+    Ok(PeerCredentials {
+        uid: credentials.uid(),
+        gid: credentials.gid(),
+        pid: Some(pid),
+    })
+}
+
+/// Retrieves peer credentials on macOS using `getpeereid` and `LOCAL_PEERPID`.
+#[cfg(target_os = "macos")]
+pub fn peer_credentials(stream: &tokio::net::UnixStream) -> Result<PeerCredentials, IpcError> {
+    use nix::sys::socket::{getsockopt, sockopt::LocalPeerPid};
+    use nix::unistd::getpeereid;
+    let (uid, gid) = getpeereid(stream).map_err(IpcError::PeerCredentials)?;
+    let pid = getsockopt(stream, LocalPeerPid).map_err(IpcError::PeerCredentials)?;
+    let pid = u32::try_from(pid).map_err(|_| {
+        IpcError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "peer process ID is outside the supported range",
+        ))
+    })?;
+    Ok(PeerCredentials {
+        uid: uid.as_raw(),
+        gid: gid.as_raw(),
+        pid: Some(pid),
+    })
+}
+
+/// The named-pipe/peer-credential construction is not implemented on this Unix target.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn peer_credentials(_stream: &tokio::net::UnixStream) -> Result<PeerCredentials, IpcError> {
+    Err(IpcError::CapabilityAbsent)
+}
+
+/// A guard that combines an expected peer UID with a token registry and a counted peer lease.
+#[derive(Clone)]
+pub struct PeerAuthorization {
+    expected_uid: u32,
+    tokens: TokenRegistry,
+    required: PeerRequired,
+}
+
+impl PeerAuthorization {
+    /// Creates a guard for one OS user and its per-client tokens.
+    pub fn new(expected_uid: u32, tokens: TokenRegistry) -> Self {
+        Self {
+            expected_uid,
+            tokens,
+            required: PeerRequired::new(),
+        }
+    }
+
+    /// Creates a guard for the current effective user on Unix.
+    #[cfg(unix)]
+    pub fn for_current_user(tokens: TokenRegistry) -> Self {
+        use nix::unistd::geteuid;
+        Self::new(geteuid().as_raw(), tokens)
+    }
+
+    /// Returns the fail-closed state shared by authenticated connections from this listener.
+    pub fn required_peer(&self) -> PeerRequired {
+        self.required.clone()
+    }
+
+    /// Checks only the OS-reported peer credentials.
+    pub fn authorize_peer(&self, peer: &PeerCredentials) -> Result<(), IpcError> {
+        if peer.uid == self.expected_uid {
+            Ok(())
+        } else {
+            Err(IpcError::PeerUidMismatch {
+                expected: self.expected_uid,
+                actual: peer.uid,
+            })
+        }
+    }
+
+    /// Checks both the OS-reported peer credentials and a client token.
+    pub fn authorize(
+        &self,
+        peer: &PeerCredentials,
+        token_id: TokenId,
+        token: &[u8],
+    ) -> Result<(), IpcError> {
+        self.authorize_peer(peer)?;
+        self.tokens.verify(token_id, token)
+    }
+}
+
+/// A fail-closed state guard for a process dependency. It starts unavailable and becomes present
+/// only while one or more authenticated streams hold a lease. Accepted streams acquire a lease
+/// from their authorization guard; clients attach one with [`AuthenticatedUnixStream::hold`].
+/// The count prevents an older connection from clearing a newer reconnect.
+///
+/// This guard does not monitor sockets: a lease is released when `recv` observes a framing or
+/// transport error, `send` observes an I/O error, or the stream is dropped. The holder must keep
+/// a `recv` pending while idle and continue receiving frames to observe peer loss. Token
+/// revocation does not close streams or release leases; services must check
+/// [`TokenRegistry::is_active`] and drop revoked streams themselves.
+#[derive(Clone, Default)]
+pub struct PeerRequired {
+    connections: Arc<AtomicUsize>,
+}
+
+impl PeerRequired {
+    /// Creates a guard whose required peer is absent.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_present(&self) -> bool {
+        self.connections.load(Ordering::SeqCst) != 0
+    }
+
+    /// Refuses the operation unless the required peer is present.
+    pub fn check(&self) -> Result<(), IpcError> {
+        if self.is_present() {
+            Ok(())
+        } else {
+            Err(IpcError::PeerRequired)
+        }
+    }
+
+    #[cfg(unix)]
+    fn acquire(&self) -> PeerLease {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        PeerLease(self.clone())
+    }
+}
+
+#[cfg(unix)]
+struct PeerLease(PeerRequired);
+
+#[cfg(unix)]
+impl Drop for PeerLease {
+    fn drop(&mut self) {
+        let _ = self.0.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// An authenticated Unix socket connection with bounded byte framing and token identity.
+///
+/// Required-peer leases track failures observed by `recv`/`send`, not background liveness.
+/// Keep a `recv` pending while idle to observe peer loss, and discard the stream after a framing
+/// or transport error. [`TokenRegistry::revoke`] does not release the lease; the service must
+/// check [`TokenRegistry::is_active`] and drop revoked streams.
+#[cfg(unix)]
+pub struct AuthenticatedUnixStream {
+    stream: tokio::net::UnixStream,
+    peer: PeerCredentials,
+    token_id: TokenId,
+    lease: Option<PeerLease>,
+}
+
+#[cfg(unix)]
+impl AuthenticatedUnixStream {
+    /// Holds a lease for this peer dependency until the stream observes failure or is dropped.
+    /// Replaces any lease already held by this stream.
+    pub fn hold(mut self, required: &PeerRequired) -> Self {
+        self.lease = Some(required.acquire());
+        self
+    }
+
+    /// The authenticated peer credentials.
+    pub const fn peer_credentials(&self) -> PeerCredentials {
+        self.peer
+    }
+
+    /// The token identity authenticated for this connection. Services should call
+    /// [`TokenRegistry::is_active`] for this ID per request or before handling a revoke event.
+    pub const fn token_id(&self) -> TokenId {
+        self.token_id
+    }
+
+    /// Receives one post-authentication payload. Do not cancel this future after it starts
+    /// reading a frame; cancellation in the middle consumes an unknown prefix of the stream.
+    pub async fn recv(&mut self) -> Result<Vec<u8>, IpcError> {
+        let result = read_frame(&mut self.stream, MAX_FRAME_SIZE).await;
+        if result.is_err() {
+            self.lease.take();
+        }
+        result
+    }
+
+    /// Sends one post-authentication payload. Do not cancel this future after it starts writing
+    /// a frame; cancellation can leave a partial frame on the stream.
+    pub async fn send(&mut self, payload: &[u8]) -> Result<(), IpcError> {
+        let result = write_frame(&mut self.stream, payload, MAX_FRAME_SIZE).await;
+        if matches!(result, Err(IpcError::Io(_))) {
+            self.lease.take();
+        }
+        result
+    }
+}
+
+/// A just-accepted Unix connection whose authentication has not run yet.
+#[cfg(unix)]
+pub struct UnauthenticatedUnixStream {
+    stream: tokio::net::UnixStream,
+    authorization: PeerAuthorization,
+}
+
+#[cfg(unix)]
+impl UnauthenticatedUnixStream {
+    /// Completes peer and token authentication under [`HANDSHAKE_TIMEOUT`].
+    pub async fn authenticate(self) -> Result<AuthenticatedUnixStream, IpcError> {
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, self.authenticate_inner())
+            .await
+            .map_err(|_| IpcError::HandshakeTimedOut)?
+    }
+
+    async fn authenticate_inner(mut self) -> Result<AuthenticatedUnixStream, IpcError> {
+        let peer = peer_credentials(&self.stream)?;
+        if let Err(error) = self.authorization.authorize_peer(&peer) {
+            let _ = write_frame(&mut self.stream, AUTH_REJECT, AUTH_RESPONSE_MAX_BYTES).await;
+            return Err(error);
+        }
+        let auth = Zeroizing::new(read_frame(&mut self.stream, AUTH_FRAME_BYTES).await?);
+        let (id, token) = match parse_auth_frame(&auth) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let _ = write_frame(&mut self.stream, AUTH_REJECT, AUTH_RESPONSE_MAX_BYTES).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.authorization.authorize(&peer, id, &*token) {
+            let _ = write_frame(&mut self.stream, AUTH_REJECT, AUTH_RESPONSE_MAX_BYTES).await;
+            return Err(error);
+        }
+        let lease = self.authorization.required.acquire();
+        write_frame(&mut self.stream, AUTH_OK, AUTH_RESPONSE_MAX_BYTES).await?;
+        Ok(AuthenticatedUnixStream {
+            stream: self.stream,
+            peer,
+            token_id: id,
+            lease: Some(lease),
+        })
+    }
+}
+
+/// A Unix listener that accepts connections and authenticates them in caller-owned tasks.
+#[cfg(unix)]
+pub struct UnixIpcListener {
+    listener: tokio::net::UnixListener,
+    authorization: PeerAuthorization,
+}
+
+#[cfg(unix)]
+impl UnixIpcListener {
+    /// Binds a secure listener. A same-user listener uses a 0700 directory and 0600 socket; a
+    /// listener whose allowed peer UID differs from the server UID uses a 0711 directory and
+    /// 0666 socket, with `SO_PEERCRED` and the per-client token remaining the authentication gate.
+    /// The path's parent is the socket directory (the current directory for a bare name), and
+    /// its permissions are set accordingly.
+    pub async fn bind(
+        path: impl AsRef<Path>,
+        authorization: PeerAuthorization,
+    ) -> Result<Self, IpcError> {
+        let listener = bind_secure_unix_socket(path, authorization.expected_uid).await?;
+        Ok(Self {
+            listener,
+            authorization,
+        })
+    }
+
+    /// Accepts one connection without looking up peer credentials or waiting for authentication.
+    /// The returned value should be moved into a per-connection task that calls
+    /// [`UnauthenticatedUnixStream::authenticate`], which also owns credential lookup failures.
+    pub async fn accept(&self) -> Result<UnauthenticatedUnixStream, IpcError> {
+        let (stream, _) = self.listener.accept().await?;
+        Ok(UnauthenticatedUnixStream {
+            stream,
+            authorization: self.authorization.clone(),
+        })
+    }
+}
+
+/// Connects and authenticates to a Unix IPC listener whose UID is the current effective UID.
+#[cfg(unix)]
+pub async fn connect_unix(
+    path: impl AsRef<Path>,
+    token: &ClientToken,
+) -> Result<AuthenticatedUnixStream, IpcError> {
+    use nix::unistd::geteuid;
+    connect_unix_with_server_uid(path, token, geteuid().as_raw()).await
+}
+
+/// Connects and authenticates to a Unix IPC listener after checking its expected server UID
+/// before sending the client token. This is used by system installs where the custodian has a
+/// dedicated UID.
+#[cfg(unix)]
+pub async fn connect_unix_with_server_uid(
+    path: impl AsRef<Path>,
+    token: &ClientToken,
+    expected_server_uid: u32,
+) -> Result<AuthenticatedUnixStream, IpcError> {
+    let stream = tokio::net::UnixStream::connect(path).await?;
+    let peer = peer_credentials(&stream)?;
+    if peer.uid != expected_server_uid {
+        return Err(IpcError::PeerUidMismatch {
+            expected: expected_server_uid,
+            actual: peer.uid,
+        });
+    }
+    let token_id = token.id();
+    let mut stream = stream;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let frame = auth_frame(token);
+        write_frame(&mut stream, &frame, AUTH_FRAME_BYTES).await?;
+        let response = read_frame(&mut stream, AUTH_RESPONSE_MAX_BYTES).await?;
+        if response != AUTH_OK {
+            return Err(IpcError::TokenRejected);
+        }
+        Ok::<(), IpcError>(())
+    })
+    .await
+    .map_err(|_| IpcError::HandshakeTimedOut)??;
+    Ok(AuthenticatedUnixStream {
+        stream,
+        peer,
+        token_id,
+        lease: None,
+    })
+}
+
+#[cfg(unix)]
+fn auth_frame(token: &ClientToken) -> Zeroizing<Vec<u8>> {
+    let mut frame = Zeroizing::new(Vec::with_capacity(AUTH_FRAME_BYTES));
+    frame.extend_from_slice(AUTH_MAGIC);
+    frame.extend_from_slice(&token.id.0.to_be_bytes());
+    frame.extend_from_slice(token.as_bytes());
+    frame
+}
+
+#[cfg(unix)]
+fn parse_auth_frame(
+    frame: &[u8],
+) -> Result<(TokenId, Zeroizing<[u8; CLIENT_TOKEN_BYTES]>), IpcError> {
+    if frame.len() != AUTH_FRAME_BYTES
+        || frame.get(..AUTH_MAGIC.len()) != Some(AUTH_MAGIC.as_slice())
+    {
+        return Err(IpcError::TokenRejected);
+    }
+    let id_start = AUTH_MAGIC.len();
+    let id_end = id_start + std::mem::size_of::<u64>();
+    let id_bytes: [u8; 8] = frame
+        .get(id_start..id_end)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(IpcError::TokenRejected)?;
+    let secret: Zeroizing<[u8; CLIENT_TOKEN_BYTES]> = frame
+        .get(id_end..)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(Zeroizing::new)
+        .ok_or(IpcError::TokenRejected)?;
+    Ok((TokenId(u64::from_be_bytes(id_bytes)), secret))
+}
+
+#[cfg(all(test, unix))]
+mod parser_tests {
+    use super::{decode_token_hex, parse_auth_frame, socket_parent};
+    use proptest::prelude::*;
+    use std::path::Path;
+
+    #[test]
+    fn bare_socket_path_uses_current_directory_as_parent() {
+        assert_eq!(socket_parent(Path::new("x.sock")), Path::new("."));
+    }
+
+    proptest! {
+        #[test]
+        fn auth_frame_parser_never_panics(frame in proptest::collection::vec(any::<u8>(), 0..256)) {
+            let _ = parse_auth_frame(&frame);
+        }
+
+        #[test]
+        fn token_hex_parser_never_panics(value in any::<String>()) {
+            let _ = decode_token_hex(&value);
+        }
+    }
+}
+
+/// Ensures a directory exists, is owned by the current Unix user, and has mode 0700. Only the
+/// final directory is checked for symlinks; system directories such as `/var` and `/tmp` may be
+/// symlinked ancestors on supported Unix platforms.
+#[cfg(unix)]
+pub fn ensure_secure_socket_dir(path: impl AsRef<Path>) -> Result<(), IpcError> {
+    ensure_socket_dir(path.as_ref(), 0o700)
+}
+
+#[cfg(unix)]
+fn ensure_socket_dir(path: &Path, mode: u32) -> Result<(), IpcError> {
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    reject_parent_components(path)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+    {
+        return Err(IpcError::InsecureSocketPath);
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn bind_secure_unix_socket(
+    path: impl AsRef<Path>,
+    expected_uid: u32,
+) -> Result<tokio::net::UnixListener, IpcError> {
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Err(IpcError::InsecureSocketPath);
+    }
+    let parent = socket_parent(path);
+    let server_uid = nix::unistd::geteuid().as_raw();
+    let cross_uid = expected_uid != server_uid;
+    ensure_socket_dir(parent, if cross_uid { 0o711 } else { 0o700 })?;
+    reject_socket_path(path)?;
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_socket() {
+            return Err(IpcError::InsecureSocketPath);
+        }
+        if metadata.uid() != server_uid {
+            return Err(already_exists());
+        }
+        match tokio::net::UnixStream::connect(path).await {
+            Ok(_) => return Err(already_exists()),
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                fs::remove_file(path)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(already_exists()),
+        }
+    }
+    reject_socket_path(path)?;
+    let listener = tokio::net::UnixListener::bind(path)?;
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(if cross_uid { 0o666 } else { 0o600 }),
+    )?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+fn socket_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+fn already_exists() -> IpcError {
+    IpcError::Io(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "socket path already exists",
+    ))
+}
+
+#[cfg(unix)]
+fn reject_parent_components(path: &Path) -> Result<(), IpcError> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        Err(IpcError::InsecureSocketPath)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn reject_socket_path(path: &Path) -> Result<(), IpcError> {
+    reject_parent_components(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(IpcError::InsecureSocketPath),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(IpcError::Io(error)),
+    }
+}
+
+/// Validates a loopback HTTP request's Host, optional Origin, and per-client token.
+pub struct LoopbackHttpGuard {
+    expected_host: String,
+    allowed_origins: Vec<String>,
+    tokens: TokenRegistry,
+}
+
+impl LoopbackHttpGuard {
+    /// Creates a loopback guard. `expected_host` must be a numeric loopback authority, with an
+    /// optional port (for example `127.0.0.1` or `[::1]:9000`).
+    pub fn new(
+        expected_host: impl Into<String>,
+        allowed_origins: impl IntoIterator<Item = impl Into<String>>,
+        tokens: TokenRegistry,
+    ) -> Result<Self, IpcError> {
+        let expected_host = normalize_host(&expected_host.into())?;
+        if !is_loopback_authority(&expected_host) {
+            return Err(IpcError::InvalidLoopbackHost);
+        }
+        Ok(Self {
+            expected_host,
+            allowed_origins: allowed_origins
+                .into_iter()
+                .map(|origin| origin.into())
+                .collect(),
+            tokens,
+        })
+    }
+
+    /// Checks a request. A missing Origin is accepted for non-browser clients such as curl; if
+    /// an Origin is supplied, it must exactly match one of the configured allowlist entries.
+    pub fn check(
+        &self,
+        authorization: Option<&str>,
+        host: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<(), IpcError> {
+        let host = host
+            .map(normalize_host)
+            .transpose()?
+            .ok_or(IpcError::HostRejected)?;
+        if host != self.expected_host {
+            return Err(IpcError::HostRejected);
+        }
+        if let Some(origin) = origin
+            && !self.allowed_origins.iter().any(|allowed| allowed == origin)
+        {
+            return Err(IpcError::OriginRejected);
+        }
+        let authorization = authorization.ok_or(IpcError::AuthorizationRejected)?;
+        self.tokens
+            .verify_authorization(authorization)
+            .map_err(|_| IpcError::AuthorizationRejected)
+    }
+
+    /// The configured loopback Host authority.
+    pub fn expected_host(&self) -> &str {
+        &self.expected_host
+    }
+}
+
+fn normalize_host(host: &str) -> Result<String, IpcError> {
+    if host.is_empty() || host.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(IpcError::HostRejected);
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let address = &rest[..end];
+        if !address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+        {
+            return false;
+        }
+        return rest[end + 1..].is_empty()
+            || rest[end + 1..].strip_prefix(':').is_some_and(|port| {
+                !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+            });
+    }
+    if let Ok(address) = authority.parse::<std::net::IpAddr>() {
+        return address.is_loopback();
+    }
+    let Some((address, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    address.parse::<std::net::IpAddr>().is_ok_and(|address| {
+        address.is_loopback() && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// On Windows, named-pipe IPC is cfg-gated but not implemented in this build.
+#[cfg(windows)]
+pub struct NamedPipeListener;
+
+/// On Windows, the named-pipe construction reports the required typed absence.
+#[cfg(windows)]
+impl NamedPipeListener {
+    /// Returns `capability-absent` until the ACL/client-token implementation is shipped.
+    pub fn bind(
+        _name: impl AsRef<std::ffi::OsStr>,
+        _authorization: PeerAuthorization,
+    ) -> Result<Self, IpcError> {
+        Err(IpcError::CapabilityAbsent)
+    }
+}
+
+#[cfg(windows)]
+/// Named-pipe connection is unavailable in this build.
+pub async fn connect_named_pipe(
+    _name: impl AsRef<std::ffi::OsStr>,
+    _token: &ClientToken,
+) -> Result<(), IpcError> {
+    Err(IpcError::CapabilityAbsent)
+}
