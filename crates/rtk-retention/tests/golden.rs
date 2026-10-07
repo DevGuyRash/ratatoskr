@@ -35,6 +35,12 @@ fn signed_retention_wire_records_have_stable_rce_encodings() {
         .unwrap();
     audit.apply(&record, &f.broker_public).unwrap();
     let head = audit.signed_head(&f.broker).unwrap();
+    let entry = include_bytes!("golden/entry.rce");
+    assert_eq!(
+        rtk_retention::feed::decode_entry(entry).unwrap(),
+        record.statement.entry
+    );
+    assert_eq!(rtk_codec::to_vec(&record.statement.entry).unwrap(), entry);
     assert_eq!(
         rtk_codec::to_vec(&feed).unwrap(),
         include_bytes!("golden/feed-head.rce")

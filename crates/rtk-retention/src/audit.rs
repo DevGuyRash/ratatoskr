@@ -125,7 +125,10 @@ impl AuditLog {
         key: &SigningKey,
     ) -> Result<Signed<AuditRecord>, Error> {
         let bytes = rtk_codec::to_vec(&event)?;
-        let dedup = DedupKey(rtk_proto::tagged_digest("ratatoskr.audit-event", &event)?);
+        let dedup = DedupKey(rtk_proto::tagged_digest(
+            "ratatoskr.audit-event",
+            &(self.head, generation, &event),
+        )?);
         let entry = JournalEntry::after(&self.head, generation, dedup, bytes)?;
         Ok(Signed::sign(
             AuditRecord {
@@ -161,13 +164,28 @@ impl AuditLog {
             key,
         )?)
     }
-    /// Compare at the witnessed position during replay; later entries then extend that head.
-    /// A signed broker head alone is not a KT witness observation.
-    pub fn check_witnessed_head(&self, witnessed: &JournalHead) -> Result<(), Error> {
-        require(
-            self.head == *witnessed,
-            "audit witness mismatch or missing history",
-        )
+    /// Verify the signed suffix from a KT-verified observation to this local head. The KT
+    /// driver owns witness signatures; callers read the suffix at the observation's position.
+    pub fn check_witnessed_head(
+        &self,
+        witnessed: &JournalHead,
+        suffix: &[Signed<AuditRecord>],
+        broker: &VerifyingKey,
+    ) -> Result<(), Error> {
+        if witnessed.scope != self.head.scope {
+            return Err(Error::Invalid("audit witness scope"));
+        }
+        if witnessed.position > self.head.position {
+            return Err(Error::Unverifiable("audit behind witness"));
+        }
+        let mut replay = Self::from_head(*witnessed);
+        for record in suffix {
+            replay.apply(record, broker)?;
+        }
+        if replay.head.position < self.head.position {
+            return Err(Error::Unverifiable("audit witness suffix missing"));
+        }
+        require(replay.head == self.head, "audit witness mismatch")
     }
 }
 

@@ -256,6 +256,6 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     let witness_input = audit.signed_head(&f.broker).unwrap();
     witness_input.verify(&f.broker_public).unwrap();
     audit
-        .check_witnessed_head(&witness_input.statement.head)
+        .check_witnessed_head(&witness_input.statement.head, &[], &f.broker_public)
         .unwrap();
 }

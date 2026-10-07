@@ -82,13 +82,21 @@ fn fifteen_receipts_are_issuer_labeled_and_never_imply_later_observations() {
 fn audit_all_metadata_events_are_signed_chained_and_witness_checked() {
     let f = Fixture::new([]);
     let mut log = AuditLog::new(Scope::Space(space()));
+    let canary = "PLAINTEXT_CANARY_FROM_AN_ACTUAL_MESSAGE";
+    let report = report_fixture(&f, canary, 13, &BrokerFrankingKey::from_bytes([9; 32]));
+    assert!(
+        report
+            .plaintext()
+            .windows(canary.len())
+            .any(|b| b == canary.as_bytes())
+    );
     let mut records = Vec::new();
     for (i, kind) in AuditKind::ALL.into_iter().enumerate() {
         let signed = log
             .prepare(
                 AuditEvent {
                     kind,
-                    subject: AuditSubject::Message(reference(1)),
+                    subject: AuditSubject::Message(report.annotation().statement.message_ref()),
                     actor: Some(device(1)),
                     at: time(i as u64),
                 },
@@ -99,16 +107,25 @@ fn audit_all_metadata_events_are_signed_chained_and_witness_checked() {
         assert_eq!(log.apply(&signed, &f.broker_public).unwrap().kind, kind);
         let bytes = rtk_codec::to_vec(&signed).unwrap();
         assert_eq!(decode_record(&bytes).unwrap(), signed);
-        assert!(
-            !bytes
-                .windows(b"PLAINTEXT_CANARY".len())
-                .any(|s| s == b"PLAINTEXT_CANARY")
-        );
+        assert!(!bytes.windows(canary.len()).any(|s| s == canary.as_bytes()));
         records.push(signed);
     }
     log = AuditLog::from_head(
         rtk_codec::from_slice(&rtk_codec::to_vec(&log.head()).unwrap()).unwrap(),
     );
+    let older = records[4].statement.entry.head();
+    log.check_witnessed_head(&older, &records[5..], &f.broker_public)
+        .unwrap();
+    assert!(matches!(
+        log.check_witnessed_head(&older, &[], &f.broker_public),
+        Err(Error::Unverifiable(_))
+    ));
+    let mut wrong = older;
+    wrong.hash.0[0] ^= 1;
+    assert!(matches!(
+        log.check_witnessed_head(&wrong, &records[5..], &f.broker_public),
+        Err(Error::Contradicted(_))
+    ));
     let head = log.signed_head(&f.broker).unwrap();
     head.verify(&f.broker_public).unwrap();
     let witnessed = head.statement.head;
@@ -116,7 +133,9 @@ fn audit_all_metadata_events_are_signed_chained_and_witness_checked() {
     for record in &records {
         replay.apply(record, &f.broker_public).unwrap();
     }
-    replay.check_witnessed_head(&witnessed).unwrap();
+    replay
+        .check_witnessed_head(&witnessed, &[], &f.broker_public)
+        .unwrap();
     assert!(matches!(
         replay.apply(&records[0], &f.broker_public),
         Err(Error::Contradicted(_))
@@ -132,7 +151,7 @@ fn audit_all_metadata_events_are_signed_chained_and_witness_checked() {
         rewrite.apply(&record, &f.broker_public).unwrap();
     }
     assert!(matches!(
-        rewrite.check_witnessed_head(&witnessed),
+        rewrite.check_witnessed_head(&witnessed, &[], &f.broker_public),
         Err(Error::Contradicted(_))
     ));
     let mut corrupt = records[0].clone();
@@ -504,4 +523,66 @@ fn report_and_chain_cannot_claim_another_devices_identity() {
             .outcome(),
         Outcome::PolicyInputStale
     );
+}
+
+#[test]
+fn identical_audit_events_at_different_positions_are_not_deduplicated() {
+    let f = Fixture::new([]);
+    let mut log = AuditLog::new(Scope::Space(space()));
+    let event = AuditEvent {
+        kind: AuditKind::Delivered,
+        subject: AuditSubject::Message(reference(1)),
+        actor: Some(device(1)),
+        at: time(1),
+    };
+    let first = log
+        .prepare(event.clone(), Generation(1), &f.broker)
+        .unwrap();
+    assert_eq!(
+        log.prepare(event.clone(), Generation(1), &f.broker)
+            .unwrap(),
+        first
+    );
+    log.apply(&first, &f.broker_public).unwrap();
+    let second = log.prepare(event, Generation(1), &f.broker).unwrap();
+    assert_ne!(
+        first.statement.entry.dedup_key(),
+        second.statement.entry.dedup_key()
+    );
+}
+
+#[test]
+fn retention_statement_tags_are_unique_including_all_core_classes() {
+    let f = Fixture::new([]);
+    let audit = AuditLog::new(Scope::Space(space()));
+    let record = audit
+        .prepare(
+            AuditEvent {
+                kind: AuditKind::Sent,
+                subject: AuditSubject::Space(space()),
+                actor: None,
+                at: time(0),
+            },
+            Generation(1),
+            &f.broker,
+        )
+        .unwrap();
+    let head = audit.signed_head(&f.broker).unwrap();
+    let feed = rtk_retention::feed::BurnFeedHead {
+        space: space(),
+        journal: FeedHead {
+            position: 0,
+            hash: [0; 32],
+        },
+        through: Seq(0),
+        at: time(0),
+    };
+    let mut tags = std::collections::BTreeSet::new();
+    for class in rtk_proto::sign::classes::ALL.iter().copied().chain([
+        record.statement.statement_class(),
+        head.statement.statement_class(),
+        feed.statement_class(),
+    ]) {
+        assert!(tags.insert(class.tag()), "duplicate {}", class.tag());
+    }
 }

@@ -32,13 +32,25 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
     #[test]
     fn mutations_of_valid_wire_records_remain_bounded_and_canonical(index in any::<usize>(), replacement in any::<u8>()) {
-        for original in [include_bytes!("golden/report.rce").as_slice(), include_bytes!("golden/audit-record.rce").as_slice(), include_bytes!("golden/feed-head.rce").as_slice()] {
+        for original in [include_bytes!("golden/entry.rce").as_slice(), include_bytes!("golden/report.rce").as_slice(), include_bytes!("golden/audit-record.rce").as_slice(), include_bytes!("golden/feed-head.rce").as_slice()] {
             let mut bytes = original.to_vec();
             let offset = index % bytes.len(); bytes[offset] = replacement;
             if let Ok(report) = FrankedReport::decode(&bytes) { let encoded = report.encode().unwrap(); prop_assert_eq!(encoded.as_slice(), bytes.as_slice()); }
+            if let Ok(entry) = feed::decode_entry(&bytes) { prop_assert_eq!(rtk_codec::to_vec(&entry).unwrap(), bytes.clone()); }
             if let Ok(record) = audit::decode_record(&bytes) { prop_assert_eq!(rtk_codec::to_vec(&record).unwrap(), bytes.clone()); }
             let limits = rtk_codec::Limits { max_size: 65_536, max_depth: 32, max_seq_len: 65_536 };
             if let Ok(head) = rtk_codec::from_slice_with_limits::<rtk_proto::Signed<feed::BurnFeedHead>>(&bytes, limits) { prop_assert_eq!(rtk_codec::to_vec(&head).unwrap(), bytes); }
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
+    #[test]
+    fn generated_journal_entries_always_exercise_successful_decode(position in 1u64..1000, generation in 0u64..1000, body in prop::collection::vec(any::<u8>(), 0..512)) {
+        let entry = rtk_proto::JournalEntry::new(rtk_proto::Scope::Deployment, position, rtk_types::Generation(generation), rtk_proto::EntryHash([3;32]), rtk_proto::DedupKey([4;32]), body).unwrap();
+        let bytes = rtk_codec::to_vec(&entry).unwrap();
+        prop_assert_eq!(feed::decode_entry(&bytes).unwrap(), entry);
+        prop_assert!(feed::decode_entry(&bytes[..bytes.len()-1]).is_err());
     }
 }
