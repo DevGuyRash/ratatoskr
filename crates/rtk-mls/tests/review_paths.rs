@@ -325,3 +325,57 @@ fn bridged_pair_lock_accepts_only_the_recorded_parties_in_real_groups() {
         Err(Error::MembershipLock)
     ));
 }
+
+#[test]
+fn staged_removal_cannot_be_merged_into_another_members_store() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let mut carol = w.device(3);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    let (commit, header, consent) = invite(&w, group, &mut alice, &mut carol);
+    bob.process_commit(&w, group, &commit, &header, &[consent]);
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let removal = group
+        .remove_member(
+            &p,
+            &alice.signer,
+            &header,
+            carol.certificate.device,
+            &w.validation(),
+        )
+        .unwrap();
+    group
+        .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
+        .unwrap();
+    tx.commit();
+    let bob_tx = bob.store.transaction();
+    let bob_provider = Provider::new(&w.crypto, &mut bob.rng, &bob_tx);
+    let carol_tx = carol.store.transaction();
+    let carol_provider = Provider::new(&w.crypto, &mut carol.rng, &carol_tx);
+    let Processed::Commit(staged) = group
+        .process(&bob_provider, &removal, &header, &w.validation())
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!staged.summary().self_removed);
+    // Same space and base authenticator do not make Bob's derived secrets Carol's.
+    assert!(matches!(
+        group.merge(&carol_provider, *staged, &[], &w.validation(), |_| Ok(())),
+        Err(Error::StaleCommit)
+    ));
+    drop(carol_tx);
+    drop(bob_tx);
+    assert_eq!(carol.info(&w, group).epoch, 2);
+    bob.process_commit(&w, group, &removal, &header, &[]);
+    assert!(
+        carol
+            .process_commit(&w, group, &removal, &header, &[])
+            .self_removed
+    );
+    assert!(!carol.info(&w, group).active);
+}

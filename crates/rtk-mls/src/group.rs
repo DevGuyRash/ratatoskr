@@ -67,6 +67,9 @@ pub struct StagedCommit<'tx> {
     inner: openmls::prelude::StagedCommit,
     summary: CommitSummary,
     base_authenticator: Vec<u8>,
+    // Derived secrets belong to this local leaf, even when another endpoint has
+    // the same group ID and epoch authenticator. A lifetime is not a receiver identity.
+    receiver: LeafNodeIndex,
     _transaction: std::marker::PhantomData<&'tx ()>,
 }
 impl StagedCommit<'_> {
@@ -149,7 +152,15 @@ impl Group {
     }
     fn load<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<MlsGroup, Error> {
         // In particular, no failed process_message or rolled-back merge retains MlsGroup.
-        MlsGroup::load(p.storage(), &self.id())?.ok_or(Error::GroupNotFound)
+        if let Some(group) = MlsGroup::load(p.storage(), &self.id())? {
+            return Ok(group);
+        }
+        let state: Option<LocalState> = p.storage().read("local-state", &self.space)?;
+        if state.is_some_and(|state| state.retired.is_some()) {
+            Err(Error::Inactive)
+        } else {
+            Err(Error::GroupNotFound)
+        }
     }
     fn operational<K: MlsKv>(
         &self,
@@ -550,6 +561,7 @@ impl Group {
                     inner: *staged,
                     summary,
                     base_authenticator,
+                    receiver: group.own_leaf_index(),
                     _transaction: std::marker::PhantomData,
                 })))
             }
@@ -681,6 +693,7 @@ impl Group {
     ) -> Result<(), Error> {
         let mut group = self.operational(p, v)?;
         if staged.summary.space != self.space
+            || staged.receiver != group.own_leaf_index()
             || staged.base_authenticator != group.epoch_authenticator().as_slice()
         {
             return Err(Error::StaleCommit);

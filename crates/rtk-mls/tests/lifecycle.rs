@@ -112,7 +112,20 @@ fn three_members_aad_removal_exporters_and_epoch_stale() {
         .collect();
     assert_eq!(labels, vec!["local-state"]);
     let (new_header, new_message) = alice.encrypt(&w, group, b"after remove");
+    let bob_header = bob.header(space());
     let p = Provider::new(&w.crypto, &mut bob.rng, &bob.store);
+    assert!(matches!(
+        group.encrypt(&p, &bob.signer, &bob_header, b"retired", &w.validation()),
+        Err(Error::Inactive)
+    ));
+    assert!(matches!(
+        group.self_update(&p, &bob.signer, &bob_header, &w.validation()),
+        Err(Error::Inactive)
+    ));
+    assert!(matches!(
+        group.export_secret(&p, ExporterPurpose::SFrame, b"retired", &w.validation()),
+        Err(Error::Inactive)
+    ));
     assert!(matches!(
         group.process(&p, &new_message, &new_header, &w.validation()),
         Err(Error::Inactive)
@@ -353,4 +366,24 @@ fn stale_admission_inputs_do_not_stop_existing_members_or_removal() {
     group.merge(&p, *staged, &[], &v, |_| Ok(())).unwrap();
     tx.commit();
     assert!(!bob.info(&w, group).active);
+}
+
+#[test]
+fn retiring_a_group_also_deletes_an_unsequenced_update() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    group
+        .self_update(&p, &alice.signer, &header, &w.validation())
+        .unwrap();
+    group.retire(&p).unwrap();
+    assert!(!group.info(&p, &w.validation()).unwrap().active);
+    tx.commit();
+    let keys = alice.store.keys();
+    assert_eq!(keys.len(), 1);
+    let key: serde_json::Value = serde_json::from_slice(&keys[0]).unwrap();
+    assert_eq!(key[2].as_str(), Some("local-state"));
 }
