@@ -1,6 +1,6 @@
 //! Franked reports: accountability, never prevention (§9.4). No reporting API holds an epoch
 //! secret or decrypts a secret envelope. Every adjacent report must verify independently.
-use crate::{Error, error::require};
+use crate::Error;
 use rtk_crypto::{
     BrokerFrankingKey, ContentCommitment, FrankingContext, FrankingKey, FrankingTag, VerifyingKey,
 };
@@ -168,10 +168,11 @@ pub fn verify_report(
 ) -> Result<VerifiedReport, Error> {
     let h = report.header.verify(sender_key)?;
     let a = report.annotation.verify(broker_signing_key)?;
-    require(
-        a.space == h.space && a.seq.0 > 0 && a.header_digest == report.header.digest()?,
-        "report annotation mismatch",
-    )?;
+    // A reporter can mix unrelated valid records. This is a bad report, not authenticated
+    // evidence of a space fork; it must never trigger the contradicted-space response.
+    if a.space != h.space || a.seq.0 == 0 || a.header_digest != report.header.digest()? {
+        return Err(Error::Refused(Outcome::SignatureInvalid));
+    }
     rtk_crypto::verify_opening(
         &h.content_commitment,
         &report.opening,

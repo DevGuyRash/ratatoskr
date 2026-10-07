@@ -226,8 +226,11 @@ fn reports_verify_opening_signature_tag_context_and_independent_adjacent_message
             Signed::sign(a, &f.broker).unwrap(),
         )
         .unwrap();
-        assert!(
-            verify_report(&altered, &f.sender.verifying_key(), &f.broker_public, &key).is_err()
+        assert_eq!(
+            verify_report(&altered, &f.sender.verifying_key(), &f.broker_public, &key)
+                .unwrap_err()
+                .outcome(),
+            Outcome::SignatureInvalid
         );
     }
     assert!(
