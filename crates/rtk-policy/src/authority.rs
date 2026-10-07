@@ -830,15 +830,6 @@ impl Default for MemberDeclaration {
     }
 }
 
-/// Class comparison for controller separation: CC-1 is strongest, therefore lower enum order is
-/// better. This helper keeps that unusual ordering explicit at call sites.
-pub fn controller_separation_satisfies(
-    actual: ControllerSeparation,
-    minimum: ControllerSeparation,
-) -> bool {
-    actual <= minimum
-}
-
 /// A digest suitable for a ceremony proposal ID. It is deterministic and contains no secret
 /// material beyond the canonical decision bytes supplied by the caller.
 pub fn proposal_digest(decision_bytes: &[u8]) -> [u8; 32] {

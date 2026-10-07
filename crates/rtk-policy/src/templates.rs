@@ -1,9 +1,10 @@
 use crate::authority::Right;
-use crate::enforcement::template_floor_right;
+use crate::enforcement::{normative_template_floor_rights, template_floor_right};
 use crate::error::PolicyError;
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
 use rtk_types::{
-    Confidentiality, ControllerSeparation, Discoverability, EnforcementClass, Timestamp,
+    Confidentiality, ConfidentialityLabel, ControllerSeparation, Discoverability, EnforcementClass,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -62,8 +63,7 @@ impl SpaceTemplate {
                 publishers_only: false,
                 incident_auditor: false,
                 andon_pre_wired: false,
-                min_label: "sealed".to_owned(),
-                floor: TemplateFloor::default(),
+                min_label: ConfidentialityLabel::Sealed,
                 ..Default::default()
             },
             Self::Team => TemplatePolicy {
@@ -79,8 +79,7 @@ impl SpaceTemplate {
                 publishers_only: false,
                 incident_auditor: false,
                 andon_pre_wired: false,
-                min_label: "host-confidential".to_owned(),
-                floor: TemplateFloor::default(),
+                min_label: ConfidentialityLabel::HostConfidential,
                 ..Default::default()
             },
             Self::Swarm => TemplatePolicy {
@@ -96,8 +95,7 @@ impl SpaceTemplate {
                 publishers_only: false,
                 incident_auditor: false,
                 andon_pre_wired: false,
-                min_label: "sealed".to_owned(),
-                floor: TemplateFloor::default(),
+                min_label: ConfidentialityLabel::Sealed,
                 ..Default::default()
             },
             Self::Incident => TemplatePolicy {
@@ -113,8 +111,7 @@ impl SpaceTemplate {
                 publishers_only: false,
                 incident_auditor: true,
                 andon_pre_wired: true,
-                min_label: "host-confidential".to_owned(),
-                floor: TemplateFloor::default(),
+                min_label: ConfidentialityLabel::HostConfidential,
                 ..Default::default()
             },
             Self::Community => TemplatePolicy {
@@ -130,8 +127,7 @@ impl SpaceTemplate {
                 publishers_only: false,
                 incident_auditor: false,
                 andon_pre_wired: false,
-                min_label: "sealed".to_owned(),
-                floor: TemplateFloor::default(),
+                min_label: ConfidentialityLabel::Sealed,
                 ..Default::default()
             },
             Self::Forum => TemplatePolicy {
@@ -147,8 +143,7 @@ impl SpaceTemplate {
                 publishers_only: false,
                 incident_auditor: false,
                 andon_pre_wired: false,
-                min_label: "transparent".to_owned(),
-                floor: TemplateFloor::default(),
+                min_label: ConfidentialityLabel::Transparent,
                 ..Default::default()
             },
             Self::Announce => TemplatePolicy {
@@ -164,8 +159,7 @@ impl SpaceTemplate {
                 publishers_only: true,
                 incident_auditor: false,
                 andon_pre_wired: false,
-                min_label: "sealed".to_owned(),
-                floor: TemplateFloor::default(),
+                min_label: ConfidentialityLabel::Sealed,
                 ..Default::default()
             },
             Self::Paste => TemplatePolicy {
@@ -181,8 +175,7 @@ impl SpaceTemplate {
                 publishers_only: false,
                 incident_auditor: false,
                 andon_pre_wired: false,
-                min_label: "sealed".to_owned(),
-                floor: TemplateFloor::default(),
+                min_label: ConfidentialityLabel::Sealed,
                 ..Default::default()
             },
         };
@@ -229,7 +222,7 @@ pub struct TemplatePolicy {
     pub publishers_only: bool,
     pub incident_auditor: bool,
     pub andon_pre_wired: bool,
-    pub min_label: String,
+    pub min_label: ConfidentialityLabel,
     pub floor: TemplateFloor,
     /// Optional policy details shown by previews for specialized templates.
     #[serde(default)]
@@ -269,7 +262,7 @@ impl Default for TemplatePolicy {
             publishers_only: false,
             incident_auditor: false,
             andon_pre_wired: false,
-            min_label: "sealed".to_owned(),
+            min_label: ConfidentialityLabel::Sealed,
             floor: TemplateFloor::default(),
             swarm_budget: None,
             respond_only_when_addressed: false,
@@ -381,11 +374,6 @@ impl TemplateDocument {
     /// Validate the floor and policy shape before loading.
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.signature.len() != 64
-            || self.policy.min_label.trim().is_empty()
-            || !matches!(
-                self.policy.min_label.as_str(),
-                "sealed" | "host-confidential" | "open-sealed" | "transparent"
-            )
             || matches!(self.publisher, TemplatePublisher::Org(_))
                 && !self
                     .custom_id
@@ -437,7 +425,7 @@ impl TemplateDocument {
         TemplatePreview {
             template: self.template,
             policy: self.policy.clone(),
-            earned_label: self.policy.min_label.clone(),
+            earned_label: self.policy.min_label,
         }
     }
 }
@@ -447,7 +435,7 @@ impl TemplateDocument {
 pub struct TemplatePreview {
     pub template: SpaceTemplate,
     pub policy: TemplatePolicy,
-    pub earned_label: String,
+    pub earned_label: ConfidentialityLabel,
 }
 
 /// Verify a template floor for a named set of rights.
@@ -468,22 +456,5 @@ pub fn validate_template_floor(
 }
 
 fn normative_floor_rights() -> BTreeSet<Right> {
-    [
-        "invite",
-        "admit",
-        "declassify",
-        "spend:*",
-        "secret:share",
-        "bridge:attach",
-        "webhook:register:*",
-        "link:create:L1",
-        "link:create:L2",
-        "link:create:L3",
-        "role:create",
-        "role:edit",
-        "space:admin",
-    ]
-    .into_iter()
-    .map(Right::literal)
-    .collect()
+    normative_template_floor_rights().collect()
 }

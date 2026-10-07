@@ -296,10 +296,11 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
             LinkForbiddenReason::ConsumingGet,
         ));
     }
-    if request.level == LinkLevel::L2 && !request.passphrase_checked_by_server {
-        return Err(PolicyError::LinkForbidden(
-            LinkForbiddenReason::PassphraseOutsideIdentityLayer,
-        ));
+    if request.level == LinkLevel::L2 && request.passphrase_checked_by_server {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::LabeledDowngrade("access control only".to_owned()),
+            label: Some("open-sealed".to_owned()),
+        });
     }
     if request.level == LinkLevel::L3 && request.plaintext_by_broker {
         return Ok(LinkDecision {
@@ -357,7 +358,12 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
                     label: None,
                 });
             }
-            let verdict = if request.earliest_trigger.is_some() {
+            let verdict = if matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+                && request.target_confidentiality == Confidentiality::Sealed
+                && !request.approve_on_redeem
+            {
+                LinkVerdict::LabeledDowngrade("open-sealed while live".to_owned())
+            } else if request.earliest_trigger.is_some() {
                 LinkVerdict::LabeledDowngrade(
                     "serving expiry only; acquired copies are not recalled".to_owned(),
                 )
@@ -405,14 +411,6 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
 /// The guest role granted by a join link: named-thread send only, no wake or ceiling rights.
 pub fn guest_rights() -> BTreeSet<Right> {
     [Right::literal("send")].into_iter().collect()
-}
-
-/// A link's immutable scope is fixed at creation and cannot grow later.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkScope {
-    /// Canonical `(seq, header_digest)` entries encoded by the endpoint.
-    #[serde(with = "serde_bytes")]
-    pub digest: Vec<u8>,
 }
 
 /// Join mode label effect from §13.2.

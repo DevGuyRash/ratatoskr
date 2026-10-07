@@ -20,10 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConsentResult {
     /// The action is accepted, optionally with a wake ceiling.
-    Allow {
-        ceiling: Option<WakeLevel>,
-        reveal: bool,
-    },
+    Allow { ceiling: Option<WakeLevel> },
     /// The action waits in the airlock for a controller ceremony.
     Ask,
     /// The action is declined; `reveal` is internal explain permission and is never sent to a
@@ -382,10 +379,7 @@ pub fn evaluate_consent(
         return ConsentResult::Ask;
     }
     if allow {
-        return ConsentResult::Allow {
-            ceiling,
-            reveal: false,
-        };
+        return ConsentResult::Allow { ceiling };
     }
     default_consent(action, principal_kind, world, policy)
 }
@@ -437,10 +431,7 @@ pub fn default_consent(
                 }
             } else if agent {
                 if sender_is_own_org && listed_org_role {
-                    ConsentResult::Allow {
-                        ceiling: None,
-                        reveal: false,
-                    }
+                    ConsentResult::Allow { ceiling: None }
                 } else {
                     ConsentResult::Deny {
                         revealed_rule: None,
@@ -461,10 +452,7 @@ pub fn default_consent(
                         || right.covers(&Right::literal("admit"))
                 });
                 if sender_is_own_org && holds_admission_right && sealed_or_stronger {
-                    ConsentResult::Allow {
-                        ceiling: None,
-                        reveal: false,
-                    }
+                    ConsentResult::Allow { ceiling: None }
                 } else if listed_org_role && !sender_is_own_org {
                     ConsentResult::Ask
                 } else {
@@ -476,13 +464,9 @@ pub fn default_consent(
                 ConsentResult::Ask
             }
         }
-        ConsentAction::Wake => ConsentResult::Allow {
-            ceiling: None,
-            reveal: false,
-        },
+        ConsentAction::Wake => ConsentResult::Allow { ceiling: None },
         ConsentAction::Mention | ConsentAction::ReplyNotification => ConsentResult::Allow {
             ceiling: Some(WakeLevel::Normal),
-            reveal: false,
         },
         ConsentAction::Dispatch => {
             let operation = world.operation.as_deref();
@@ -492,10 +476,7 @@ pub fn default_consent(
             let other_org_e3 =
                 world.operation_effect_class == Some(EffectClass::E3) && !sender_is_own_org;
             if allowed {
-                ConsentResult::Allow {
-                    ceiling: None,
-                    reveal: false,
-                }
+                ConsentResult::Allow { ceiling: None }
             } else if other_org_e3 {
                 ConsentResult::Ask
             } else {
@@ -518,10 +499,7 @@ pub fn default_consent(
                     _ => false,
                 };
                 if class_allowed {
-                    ConsentResult::Allow {
-                        ceiling: None,
-                        reveal: false,
-                    }
+                    ConsentResult::Allow { ceiling: None }
                 } else {
                     ConsentResult::Deny {
                         revealed_rule: None,
@@ -531,13 +509,9 @@ pub fn default_consent(
                 ConsentResult::Ask
             }
         }
-        ConsentAction::Derivatives => ConsentResult::Allow {
-            ceiling: None,
-            reveal: false,
-        },
+        ConsentAction::Derivatives => ConsentResult::Allow { ceiling: None },
         ConsentAction::Observation => ConsentResult::Allow {
             ceiling: Some(WakeLevel::None),
-            reveal: false,
         },
         ConsentAction::SpacePosture => {
             let label_ok = world.space_confidentiality == Some(Confidentiality::Sealed);
@@ -545,10 +519,7 @@ pub fn default_consent(
                 policy.is_some_and(|p| p.approved_destinations.contains(destination))
             });
             if label_ok && destination_ok {
-                ConsentResult::Allow {
-                    ceiling: None,
-                    reveal: false,
-                }
+                ConsentResult::Allow { ceiling: None }
             } else {
                 ConsentResult::Deny {
                     revealed_rule: None,
@@ -1164,27 +1135,4 @@ pub fn validate_agent_bridge_opt_in(
         });
     }
     Ok(())
-}
-
-/// Whether an action is a non-waivable governance/safety duty.
-pub fn is_non_waivable(action: ConsentAction) -> bool {
-    let _ = action;
-    false
-}
-
-/// Bridge rules are keyed by one attachment or by platform and declared operator.
-pub fn bridge_target_matches(
-    target: &BridgeTarget,
-    attachment: Option<RegistrationId>,
-    platform: Option<(&str, &str)>,
-) -> bool {
-    match target {
-        BridgeTarget::Attachment(id) => attachment == Some(*id),
-        BridgeTarget::Platform {
-            platform: p,
-            operator,
-        } => platform
-            .map(|(candidate, candidate_operator)| p == candidate && operator == candidate_operator)
-            .unwrap_or(false),
-    }
 }

@@ -989,6 +989,20 @@ fn link_verdicts_and_template_floor() {
         .outcome(),
         rtk_types::Outcome::SeparationRequired
     );
+    let webhook = [right("webhook:register")].into_iter().collect();
+    assert_eq!(
+        validate_template_floor(
+            SpaceTemplate::Team,
+            &webhook,
+            ControllerProfile {
+                key_count: 1,
+                separation: ControllerSeparation::Cc3,
+            },
+        )
+        .unwrap_err()
+        .outcome(),
+        rtk_types::Outcome::SeparationRequired
+    );
 }
 
 #[test]
@@ -1019,7 +1033,7 @@ fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
     assert!(evaluate_link(&join).is_ok());
     let host_confidential = LinkRequest {
         target_host_confidential: true,
-        ..join
+        ..join.clone()
     };
     assert!(matches!(
         evaluate_link(&host_confidential),
@@ -1027,6 +1041,23 @@ fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
             LinkForbiddenReason::JoinHostConfidentialWithoutApproval
         ))
     ));
+    let server_passphrase = LinkRequest {
+        level: LinkLevel::L2,
+        passphrase_checked_by_server: true,
+        reader: ReachClass::R2,
+        expiry: Some(Timestamp::from_millis(86_400_000)),
+        now: Timestamp::UNIX_EPOCH,
+        author_allows: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_link(&server_passphrase).unwrap().verdict,
+        LinkVerdict::LabeledDowngrade("access control only".to_owned())
+    );
+    assert_eq!(
+        evaluate_link(&join).unwrap().verdict,
+        LinkVerdict::LabeledDowngrade("open-sealed while live".to_owned())
+    );
     let l0_join = LinkRequest {
         level: LinkLevel::L0,
         verb: LinkVerb::JoinGuest,
@@ -1068,7 +1099,6 @@ fn effective_authority_requires_all_six_terms() {
         space_minimums: None,
         consent: Some(&ConsentResult::Allow {
             ceiling: Some(WakeLevel::Normal),
-            reveal: false,
         }),
         revoked: false,
         policy_generation: Generation(1),
@@ -1145,6 +1175,28 @@ fn approval_defaults_fail_closed_and_high_risk_one_key_waits() {
         ),
         ApprovalDecision::ObjectionWindow { .. }
     ));
+    let admit = OperationRegistry::core().resolve("admit");
+    let admit_context = ApprovalContext {
+        distinct_approvers: 1,
+        approval_policy_generation: 1,
+        current_policy_generation: 1,
+    };
+    assert!(matches!(
+        evaluate_approval(
+            Timestamp::UNIX_EPOCH,
+            &admit,
+            ApprovalRequirement::for_operation(&admit),
+            ApprovalProfile {
+                controller_keys: 1,
+                separation: ControllerSeparation::Cc2,
+                ceremony_completed: true,
+                service_key: false,
+            },
+            admit_context,
+            b"admit",
+        ),
+        ApprovalDecision::ObjectionWindow { .. }
+    ));
 }
 
 #[test]
@@ -1201,7 +1253,7 @@ fn unpublished_consent_is_unknown_and_projection_rollbacks_fail() {
 #[test]
 fn enforcement_map_and_class_floors_are_normative() {
     assert_eq!(enforcement_map().len(), 35);
-    assert_eq!(enforcement_map_row(22).unwrap().label, "advisory, no bound");
+    assert_eq!(enforcement_map()[21].label, "advisory, no bound");
     let x0 = MemberDeclaration::default();
     assert_eq!(
         permits_s2(&x0).unwrap_err().outcome(),

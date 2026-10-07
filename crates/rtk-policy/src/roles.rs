@@ -198,11 +198,3 @@ pub fn replace_authority(
         in_flight,
     })
 }
-
-/// Issue a replacement using the PRD's continue-under-original-limits default.
-pub fn replace_authority_default(
-    current: Generation,
-    requested: Generation,
-) -> Result<ReplacementAuthority, PolicyError> {
-    replace_authority(current, requested, InFlightAuthority::default())
-}

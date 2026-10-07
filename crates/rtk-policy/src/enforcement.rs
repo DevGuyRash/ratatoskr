@@ -1,4 +1,4 @@
-use crate::authority::{MemberDeclaration, Right, SpaceMinimums};
+use crate::authority::{MemberDeclaration, Right};
 use crate::error::PolicyError;
 use rtk_types::{ControllerSeparation, EnforcementClass};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,8 @@ pub struct EnforcementMapRow {
     pub needs_plaintext: bool,
     /// Maximum assurance label the row may claim.
     pub label: &'static str,
+    /// Structured assurance class for comparisons and tests.
+    pub assurance: Assurance,
 }
 
 /// Structured assurance class extracted from a normative map row; qualifiers remain explanatory
@@ -26,26 +28,12 @@ pub enum Assurance {
     EnforcedConditional,
     Verified,
     AdvisoryNoBound,
-    Unavailable,
 }
 
 impl EnforcementMapRow {
     /// The comparable assurance class for this row.
     pub fn assurance(&self) -> Assurance {
-        if self.label.starts_with("advisory") {
-            Assurance::AdvisoryNoBound
-        } else if self.label.starts_with("enforced-conditional")
-            || self.label.starts_with("enforced at")
-            || self.label.starts_with("by ")
-        {
-            Assurance::EnforcedConditional
-        } else if self.label.starts_with("verified") {
-            Assurance::Verified
-        } else if self.label.starts_with("unavailable") {
-            Assurance::Unavailable
-        } else {
-            Assurance::Enforced
-        }
+        self.assurance
     }
 }
 
@@ -56,6 +44,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "MLS and endpoint admission validation",
         needs_plaintext: false,
         label: "enforced-conditional",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 2,
@@ -63,6 +52,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "every endpoint admission validation",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 3,
@@ -70,6 +60,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "every endpoint admission validation",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 4,
@@ -77,6 +68,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "broker header and endpoint re-verification",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 5,
@@ -84,6 +76,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "header, broker annotation and endpoint minimum",
         needs_plaintext: false,
         label: "enforced at endpoint",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 6,
@@ -91,6 +84,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "endpoint validation pipeline and tool gate",
         needs_plaintext: true,
         label: "enforced at X1/X2 mediated paths; advisory at X0",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 7,
@@ -98,6 +92,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "broker request records and endpoint",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 8,
@@ -105,6 +100,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "recipient endpoint before injection",
         needs_plaintext: true,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 9,
@@ -112,6 +108,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "HPKE custodian envelope and sidecar",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 10,
@@ -119,6 +116,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "mediated/veiled gate and sidecar",
         needs_plaintext: true,
         label: "by use class",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 11,
@@ -126,6 +124,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "custodian gate",
         needs_plaintext: true,
         label: "enforced-conditional on SC-1/SC-2 and X1/X2",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 12,
@@ -133,6 +132,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "custodian counters or spend register",
         needs_plaintext: false,
         label: "enforced-conditional",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 13,
@@ -140,6 +140,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "each custodian",
         needs_plaintext: false,
         label: "enforced-conditional",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 14,
@@ -147,6 +148,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "every endpoint",
         needs_plaintext: true,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 15,
@@ -154,6 +156,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "space locator key",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 16,
@@ -161,6 +164,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "broker limits and admit endpoints",
         needs_plaintext: true,
         label: "enforced at compliant endpoints",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 17,
@@ -168,6 +172,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "broker, gateway and KT",
         needs_plaintext: false,
         label: "enforced for callers; never against host",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 18,
@@ -175,6 +180,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "every endpoint",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 19,
@@ -182,6 +188,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "bridge endpoint and consent projection",
         needs_plaintext: true,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 20,
@@ -189,6 +196,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "recipient endpoint",
         needs_plaintext: true,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 21,
@@ -196,6 +204,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "ledger and credential proxy",
         needs_plaintext: true,
         label: "enforced-conditional",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 22,
@@ -203,6 +212,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "endpoint self-report",
         needs_plaintext: false,
         label: "advisory, no bound",
+        assurance: Assurance::AdvisoryNoBound,
     },
     EnforcementMapRow {
         number: 23,
@@ -210,6 +220,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "endpoint gate",
         needs_plaintext: true,
         label: "by enforcement class",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 24,
@@ -217,6 +228,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "member reports",
         needs_plaintext: true,
         label: "accountability only",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 25,
@@ -224,6 +236,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "broker and moderators",
         needs_plaintext: true,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 26,
@@ -231,6 +244,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "broker ciphertext and endpoints plaintext",
         needs_plaintext: true,
         label: "§8.1",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 27,
@@ -238,6 +252,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "recipient endpoint and opt-in broker subset",
         needs_plaintext: true,
         label: "enforced at delivery boundary",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 28,
@@ -245,6 +260,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "controller signature verification",
         needs_plaintext: false,
         label: "enforced when controller separated",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 29,
@@ -252,6 +268,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "every endpoint and KT",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 30,
@@ -259,6 +276,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "endpoint and fresh KT head",
         needs_plaintext: false,
         label: "enforced-conditional",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 31,
@@ -266,6 +284,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "deriving endpoint and bridge",
         needs_plaintext: true,
         label: "enforced at X1/X2; advisory at X0",
+        assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
         number: 32,
@@ -273,6 +292,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "recipient endpoint",
         needs_plaintext: true,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 33,
@@ -280,6 +300,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "broker, gateway and creation endpoint",
         needs_plaintext: false,
         label: "enforced for serving",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 34,
@@ -287,6 +308,7 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "broker and emitting endpoint",
         needs_plaintext: false,
         label: "enforced",
+        assurance: Assurance::Enforced,
     },
     EnforcementMapRow {
         number: 35,
@@ -294,30 +316,13 @@ const MAP: [EnforcementMapRow; 35] = [
         where_enforced: "ceremony channel",
         needs_plaintext: false,
         label: "enforced-conditional",
+        assurance: Assurance::EnforcedConditional,
     },
 ];
 
 /// Return the normative map in stable row order.
 pub fn enforcement_map() -> &'static [EnforcementMapRow; 35] {
     &MAP
-}
-
-/// Return one map row by its one-based ID.
-pub fn enforcement_map_row(number: u8) -> Option<&'static EnforcementMapRow> {
-    MAP.iter().find(|row| row.number == number)
-}
-
-/// Check a member against a space minimum for a right.
-pub fn check_space_minimum(
-    member: &MemberDeclaration,
-    minimums: &SpaceMinimums,
-    rights: &std::collections::BTreeSet<Right>,
-) -> Result<(), PolicyError> {
-    if minimums.permits(rights, member) {
-        Ok(())
-    } else {
-        Err(PolicyError::PolicyDenied)
-    }
 }
 
 /// X0/X1/X2 status for an authority report.
@@ -329,8 +334,6 @@ pub enum EnforcementStatus {
     EnforcedConditional,
     /// Advisory with no finite bound.
     AdvisoryNoBound,
-    /// The requested construction cannot be built on this platform.
-    Unavailable,
 }
 
 /// Report the status of a right's mediated path.
@@ -365,21 +368,44 @@ pub fn permits_contained_secret(member: &MemberDeclaration) -> Result<(), Policy
 
 /// A right that requires separated controller material in the F1 floor.
 pub fn template_floor_right(right: &Right) -> bool {
-    right.as_str() == "invite"
-        || right.as_str() == "admit"
-        || right.as_str() == "declassify"
-        || right.as_str() == "spend"
-        || right.as_str().starts_with("spend:")
-        || right.as_str() == "secret:share"
-        || right.as_str() == "bridge:attach"
-        || right.as_str() == "project"
-        || right.as_str() == "burn"
-        || right.as_str() == "secret:create"
+    matches!(
+        right.as_str(),
+        "invite"
+            | "admit"
+            | "declassify"
+            | "spend"
+            | "secret:share"
+            | "bridge:attach"
+            | "webhook:register"
+            | "link:create:L1"
+            | "link:create:L2"
+            | "link:create:L3"
+            | "role:create"
+            | "role:edit"
+            | "space:admin"
+    ) || right.as_str().starts_with("spend:")
         || right.as_str().starts_with("webhook:register:")
-        || right.as_str().starts_with("link:create:") && right.as_str() != "link:create:L0"
-        || right.as_str() == "role:create"
-        || right.as_str() == "role:edit"
-        || right.as_str() == "space:admin"
+}
+
+/// The single normative floor vocabulary shared by templates and enforcement.
+pub(crate) fn normative_template_floor_rights() -> impl Iterator<Item = Right> {
+    [
+        "invite",
+        "admit",
+        "declassify",
+        "spend",
+        "secret:share",
+        "bridge:attach",
+        "webhook:register",
+        "link:create:L1",
+        "link:create:L2",
+        "link:create:L3",
+        "role:create",
+        "role:edit",
+        "space:admin",
+    ]
+    .into_iter()
+    .map(Right::literal)
 }
 
 /// Exact product statement required by §12.8. No sealed-sender mode is offered.
