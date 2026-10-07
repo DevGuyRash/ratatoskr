@@ -80,6 +80,52 @@ fn a_peer_offering_a_withdrawn_identifier_is_refused() {
 }
 
 #[test]
+fn a_withdrawn_identifier_is_refused_in_the_local_offer_too() {
+    // An offer built without `CapabilityOffer::local`, whose fields are open, gets no pass.
+    let mut local = CapabilityOffer::local(offer_ids()).unwrap();
+    local.ids.insert(id("bridge.notify"));
+    let peer = CapabilityOffer::local(offer_ids()).unwrap();
+    assert_eq!(
+        negotiate(&local, &peer).unwrap_err().outcome().to_string(),
+        "capability-withdrawn:bridge.notify"
+    );
+    assert_eq!(
+        negotiate(&peer, &local).unwrap_err().outcome().to_string(),
+        "capability-withdrawn:bridge.notify"
+    );
+}
+
+#[test]
+fn an_identifier_outside_the_registry_is_never_usable_from_a_selection() {
+    // A selection that was not produced by `negotiate` and names what this build does not know.
+    let selection = CapabilitySelection {
+        ids: BTreeSet::from([id("future.capability"), id("register")]),
+    };
+    assert!(selection.contains(&id("future.capability")));
+    assert_eq!(
+        selection
+            .require_optional(&id("future.capability"))
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    assert!(selection.require_optional(&id("register")).is_ok());
+
+    // Nor is a withdrawn one, even when the selection names it.
+    let selection = CapabilitySelection {
+        ids: BTreeSet::from([id("secret.s2")]),
+    };
+    assert_eq!(
+        selection
+            .require_optional(&id("secret.s2"))
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "capability-withdrawn:secret.s2"
+    );
+}
+
+#[test]
 fn mandatory_security_capabilities_cannot_be_negotiated_away() {
     let local = CapabilityOffer::local(offer_ids()).unwrap();
     let mut peer = local.clone();

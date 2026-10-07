@@ -49,20 +49,18 @@ impl CapabilitySelection {
         self.ids.contains(id)
     }
 
-    /// Use an optional capability: `capability-absent` when the session did not select it,
-    /// `capability-withdrawn:<id>` when it is withdrawn.
+    /// Use an optional capability: `capability-withdrawn:<id>` when it is withdrawn, and
+    /// `capability-absent` when the session did not select it or this build's registry does not
+    /// know it (a selection never legitimately names an identifier outside the registry).
     pub fn require_optional(&self, id: &CapabilityId) -> Result<(), ProtoError> {
-        if let Some(def) = capabilities::lookup(id.as_str())
-            && def.is_withdrawn()
-        {
-            return Err(ProtoError::Refused(Outcome::CapabilityWithdrawn {
-                id: id.clone(),
-            }));
-        }
-        if self.ids.contains(id) {
-            Ok(())
-        } else {
-            Err(ProtoError::Refused(Outcome::CapabilityAbsent))
+        match capabilities::lookup(id.as_str()) {
+            Some(def) if def.is_withdrawn() => {
+                Err(ProtoError::Refused(Outcome::CapabilityWithdrawn {
+                    id: id.clone(),
+                }))
+            }
+            Some(_) if self.ids.contains(id) => Ok(()),
+            _ => Err(ProtoError::Refused(Outcome::CapabilityAbsent)),
         }
     }
 }
@@ -75,7 +73,7 @@ pub fn mandatory() -> impl Iterator<Item = &'static CapabilityDef> {
 
 /// Negotiate a session's selection from the local offer and the peer's.
 ///
-/// Refused with `capability-withdrawn:<id>` when the peer offers a withdrawn identifier, and
+/// Refused with `capability-withdrawn:<id>` when either side offers a withdrawn identifier, and
 /// with `unsupported-requirement:<id>` when either side lacks a mandatory-security capability.
 /// Otherwise the selection is every registered, active identifier both sides offered;
 /// identifiers the local registry does not know are not selected.
@@ -83,7 +81,7 @@ pub fn negotiate(
     local: &CapabilityOffer,
     peer: &CapabilityOffer,
 ) -> Result<CapabilitySelection, ProtoError> {
-    for id in &peer.ids {
+    for id in local.ids.iter().chain(&peer.ids) {
         if let Some(def) = capabilities::lookup(id.as_str())
             && def.is_withdrawn()
         {
