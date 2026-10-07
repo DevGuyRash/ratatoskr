@@ -334,7 +334,7 @@ fn associated_data(
         .map_err(|error| KeyStoreError::Crypto(error.into()))
 }
 
-fn decode<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, KeyStoreError> {
+fn decode<'de, T: Deserialize<'de> + Serialize>(bytes: &'de [u8]) -> Result<T, KeyStoreError> {
     rtk_codec::from_slice_with_limits(bytes, SMALL_FILE).map_err(|_| KeyStoreError::Malformed)
 }
 

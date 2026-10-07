@@ -1,6 +1,6 @@
 //! Decoding refuses everything that is not the canonical encoding, with a typed error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_codec::{
     Error, Limits, from_slice, from_slice_with_limits, read_bytes, read_uvarint, to_vec,
@@ -95,6 +95,26 @@ fn unsorted_and_duplicate_keys_are_refused() {
     assert_eq!(
         from_slice::<BTreeMap<u8, bool>>(&map_duplicate),
         Err(Error::DuplicateKey)
+    );
+}
+
+#[test]
+fn sets_decode_only_in_their_canonical_order_without_duplicates() {
+    let set: BTreeSet<u8> = [1, 2].into();
+    assert_eq!(to_vec(&set).unwrap(), [0x02, 0x01, 0x02]);
+    assert_eq!(from_slice::<BTreeSet<u8>>(&[0x02, 0x01, 0x02]), Ok(set));
+    // Serde would build {1, 2} from both of these, so they are refused as non-canonical.
+    assert_eq!(
+        from_slice::<BTreeSet<u8>>(&[0x02, 0x02, 0x01]),
+        Err(Error::NonCanonical)
+    );
+    assert_eq!(
+        from_slice::<BTreeSet<u8>>(&[0x03, 0x01, 0x02, 0x02]),
+        Err(Error::NonCanonical)
+    );
+    assert_eq!(
+        from_slice::<BTreeSet<u8>>(&[0x02, 0x01, 0x01]),
+        Err(Error::NonCanonical)
     );
 }
 

@@ -55,6 +55,10 @@ pub enum Error {
     /// An enum variant name the type does not declare.
     #[error("rce: unknown variant `{0}`")]
     UnknownVariant(String),
+    /// The input decodes, but re-encoding the value does not reproduce it: it is not the value's
+    /// one canonical encoding (for example a set with duplicate or unordered elements).
+    #[error("rce: input is not the canonical encoding of its value")]
+    NonCanonical,
     /// A sequence or tuple was not fully consumed, or produced a different length than declared.
     #[error("rce: sequence length mismatch")]
     LengthMismatch,

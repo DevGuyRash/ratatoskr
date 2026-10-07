@@ -10,6 +10,7 @@
 //! - [`to_vec`] encodes any `serde::Serialize` value.
 //! - [`from_slice`] decodes with [`Limits::DEFAULT`]; [`from_slice_with_limits`] takes the
 //!   caller's [`Limits`] (maximum input size, nesting depth, and sequence/map element count).
+//!   Both re-encode what they decoded and refuse input that is not exactly that encoding.
 //! - [`write_uvarint`] and [`write_bytes`] append the encoding of one integer or byte string, for
 //!   callers that frame a few fields by hand (key derivations, MAC inputs) without a fallible
 //!   serializer; [`read_uvarint`] and [`read_bytes`] read them back with the decoder's checks.
@@ -31,7 +32,7 @@
 //! | `Option<T>` | tag byte `0x00` (None) or `0x01` followed by `T` |
 //! | `()`, unit structs | nothing |
 //! | newtype structs | the inner value (so ID newtypes encode as what they wrap) |
-//! | sequences (`Vec<T>`, sets) | element count varint, then the elements |
+//! | sequences (`Vec<T>`, `BTreeSet<T>`) | element count varint, then the elements (a `BTreeSet` in its own order, without duplicates) |
 //! | tuples, tuple structs, `[T; N]` | the elements concatenated (arity comes from the type) |
 //! | maps (`BTreeMap`, `HashMap`) | entry count varint, then `key value` pairs |
 //! | structs | a map keyed by field name; every declared field present, no others |
@@ -48,12 +49,15 @@
 //! Decoding accepts only that form: it rejects non-minimal or overflowing varints, unsorted or
 //! duplicate keys, unknown or missing struct fields, unknown enum variants, invalid UTF-8,
 //! booleans and option tags other than `0`/`1`, trailing bytes, and anything over the limits.
-//! Consequently, decoding and re-encoding any accepted input reproduces it byte for byte.
+//! Finally it re-encodes the decoded value and refuses the input with [`Error::NonCanonical`]
+//! unless the two are identical, which catches what a type's own `Deserialize` normalizes (a
+//! `BTreeSet` silently drops duplicate and reorders permuted elements). So decoding and
+//! re-encoding any accepted input reproduces it byte for byte.
 //!
-//! Not supported (decoding fails with [`Error::Unsupported`]): self-describing input
-//! (`deserialize_any`), so untagged, internally or adjacently tagged enums and
-//! `#[serde(flatten)]` cannot be decoded. Do not use `skip_serializing_if` on wire types: every
-//! field must be present.
+//! Not supported: self-describing input (`deserialize_any`), so untagged, internally or
+//! adjacently tagged enums and `#[serde(flatten)]` fail with [`Error::Unsupported`]; and
+//! `HashSet`, which encodes in its iteration order (use a `BTreeSet`, or a `BTreeMap<K, ()>`).
+//! Do not use `skip_serializing_if` on wire types: every field must be present.
 #![forbid(unsafe_code)]
 
 mod de;
@@ -103,13 +107,15 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
     Ok(encoder.out)
 }
 
-/// Decode one RCE value that must span all of `bytes`, under [`Limits::DEFAULT`].
-pub fn from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Error> {
+/// Decode one RCE value that must span all of `bytes` and be its canonical encoding, under
+/// [`Limits::DEFAULT`].
+pub fn from_slice<'de, T: Deserialize<'de> + Serialize>(bytes: &'de [u8]) -> Result<T, Error> {
     from_slice_with_limits(bytes, Limits::DEFAULT)
 }
 
-/// Decode one RCE value that must span all of `bytes`, under the caller's `limits`.
-pub fn from_slice_with_limits<'de, T: Deserialize<'de>>(
+/// Decode one RCE value that must span all of `bytes` and be its canonical encoding, under the
+/// caller's `limits`.
+pub fn from_slice_with_limits<'de, T: Deserialize<'de> + Serialize>(
     bytes: &'de [u8],
     limits: Limits,
 ) -> Result<T, Error> {
@@ -122,7 +128,11 @@ pub fn from_slice_with_limits<'de, T: Deserialize<'de>>(
     let mut decoder = de::Decoder::new(bytes, limits);
     let value = T::deserialize(&mut decoder)?;
     match decoder.remaining() {
-        0 => Ok(value),
-        trailing => Err(Error::TrailingBytes(trailing)),
+        0 => {}
+        trailing => return Err(Error::TrailingBytes(trailing)),
+    }
+    match to_vec(&value) {
+        Ok(canonical) if canonical == bytes => Ok(value),
+        _ => Err(Error::NonCanonical),
     }
 }
