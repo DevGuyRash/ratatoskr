@@ -74,7 +74,7 @@ fn vrf_indexed_log_returns_proofs_and_consistency() {
     assert!(matches!(
         log.lookup(LookupIdentifier::Handle("unknown@example".to_owned()))
             .unwrap(),
-        LookupResult::NotFound(NotFoundResponse { found: false })
+        LookupResult::NotFound
     ));
 }
 
@@ -247,9 +247,9 @@ fn monitor_admission_and_sqlite_state_cover_restart_paths() {
     let principal = PrincipalId::from_bytes([3; 16]);
     let expected = entry(principal);
     let mut observed = expected.clone();
-    observed.attributes.push(KtAttribute::Opaque {
-        name: "new-binding".to_owned(),
-        value: vec![1, 2, 3],
+    observed.attributes.push(KtAttribute::IdentityAttestation {
+        peer: PrincipalId::from_bytes([4; 16]),
+        digest: [1; 32],
     });
     assert_eq!(
         monitor_principal(&expected, &observed),
@@ -627,5 +627,130 @@ fn role_binding_cannot_authorize_a_statement_before_issuance() {
     assert_eq!(
         classify_role_binding(&binding, 14, Timestamp::UNIX_EPOCH),
         Err(KtError::RoleBindingRevoked)
+    );
+}
+
+#[test]
+fn current_head_rejects_a_superseded_lookup() {
+    use ct_merkle::mem_backed_tree::MemoryBackedTree;
+    use sha2::Sha256;
+    let principal = PrincipalId::from_bytes([17; 16]);
+    let vrf = VrfKey::from_secret([12; 32]);
+    let public = vrf.public_key();
+    let mut log = TransparencyLog::open("currency.test/kt", vrf, MemoryStore::new()).unwrap();
+    let first = log
+        .append(
+            LookupIdentifier::Principal(principal),
+            entry(principal),
+            Timestamp::UNIX_EPOCH,
+        )
+        .unwrap();
+    let LookupResult::Found(mut old) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
+    else {
+        panic!("entry")
+    };
+    let mut changed = entry(principal);
+    changed.attributes.push(KtAttribute::IdentityAttestation {
+        peer: PrincipalId::from_bytes([18; 16]),
+        digest: [5; 32],
+    });
+    let second = log
+        .append(
+            LookupIdentifier::Principal(principal),
+            changed.clone(),
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    let mut tree = MemoryBackedTree::<Sha256, Vec<u8>>::new();
+    tree.push(first.leaf);
+    tree.push(second.leaf);
+    old.head = second.head;
+    old.inclusion_proof = tree.prove_inclusion(old.index as usize).as_bytes().to_vec();
+    assert!(
+        verify_lookup(&old, public).is_err(),
+        "an issuance proof is not a currency proof"
+    );
+    let LookupResult::Found(current) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
+    else {
+        panic!("entry")
+    };
+    assert_eq!(verify_lookup(&current, public).unwrap(), &changed);
+}
+
+#[test]
+fn currency_proofs_survive_restart_and_bind_key_entry_and_latest_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("log.db");
+    let principal = PrincipalId::from_bytes([21; 16]);
+    let other = PrincipalId::from_bytes([22; 16]);
+    let public = VrfKey::from_secret([13; 32]).public_key();
+    let mut log = TransparencyLog::open(
+        "currency.test/kt",
+        VrfKey::from_secret([13; 32]),
+        SqliteStore::open(&path).unwrap(),
+    )
+    .unwrap();
+    log.append(
+        LookupIdentifier::Principal(principal),
+        entry(principal),
+        Timestamp::UNIX_EPOCH,
+    )
+    .unwrap();
+    let LookupResult::Found(mut old) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
+    else {
+        panic!("entry")
+    };
+    let mut changed = entry(principal);
+    changed.attributes.push(KtAttribute::IdentityAttestation {
+        peer: other,
+        digest: [8; 32],
+    });
+    log.append(
+        LookupIdentifier::Principal(principal),
+        changed.clone(),
+        Timestamp::from_millis(2),
+    )
+    .unwrap();
+    log.append(
+        LookupIdentifier::Principal(other),
+        entry(other),
+        Timestamp::from_millis(3),
+    )
+    .unwrap();
+    let saved_head = log.head();
+    drop(log);
+    assert!(
+        TransparencyLog::open(
+            "currency.test/kt",
+            VrfKey::from_secret([14; 32]),
+            SqliteStore::open(&path).unwrap()
+        )
+        .is_err()
+    );
+    let log = TransparencyLog::open(
+        "currency.test/kt",
+        VrfKey::from_secret([13; 32]),
+        SqliteStore::open(&path).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(log.head(), saved_head);
+    let LookupResult::Found(current) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
+    else {
+        panic!("entry")
+    };
+    assert_eq!(verify_lookup(&current, public).unwrap(), &changed);
+    old.head = current.head.clone();
+    old.index = current.index;
+    old.leaf.clone_from(&current.leaf);
+    old.inclusion_proof.clone_from(&current.inclusion_proof);
+    assert!(verify_lookup(&old, public).is_err());
+    let mut tampered = *current.clone();
+    tampered.entry.attributes.clear();
+    assert!(verify_lookup(&tampered, public).is_err());
+    assert!(verify_lookup(&current, VrfKey::from_secret([14; 32]).public_key()).is_err());
+    assert_eq!(KT_EVIDENCE_STATUS, rtk_types::EvidenceStatus::Unreviewed);
+    assert!(
+        log.lookup(LookupIdentifier::Handle("x".repeat(513)))
+            .is_err()
     );
 }

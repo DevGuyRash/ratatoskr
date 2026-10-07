@@ -31,11 +31,19 @@ pub enum LookupIdentifier {
 
 impl LookupIdentifier {
     /// Canonical bytes fed to the VRF, including a type byte to prevent cross-kind collisions.
-    pub fn alpha(&self) -> Vec<u8> {
-        match self {
+    pub fn alpha(&self) -> Result<Vec<u8>, KtError> {
+        if let Self::Handle(handle) = self {
+            if handle.len() > 512
+                || handle.chars().any(|c| c.is_whitespace() || c.is_control())
+                || !matches!(handle.split_once('@'), Some((name, org)) if !name.is_empty() && !org.is_empty() && !org.contains('@'))
+            {
+                return Err(KtError::Malformed("normalized handle"));
+            }
+        }
+        Ok(match self {
             Self::Principal(id) => [&[0x01u8][..], id.as_bytes()].concat(),
             Self::Handle(handle) => [&[0x02u8][..], handle.as_bytes()].concat(),
-        }
+        })
     }
 }
 
@@ -67,8 +75,6 @@ pub enum KtAttribute {
     ExternalKeyRole(ExternalKeyRoleBinding),
     /// A two-way identity attestation digest.
     IdentityAttestation { peer: PrincipalId, digest: [u8; 32] },
-    /// An implementation-owned attribute whose bytes are already canonical and non-secret.
-    Opaque { name: String, value: Vec<u8> },
 }
 
 /// RFC 6962 tree head used by the log and witness APIs.
@@ -284,133 +290,179 @@ fn parse_note_signatures(bytes: &[u8]) -> Result<Vec<NoteSignature>, KtError> {
     Ok(result)
 }
 
+/// The public log leaf commits the current VRF-indexed state without exposing an entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MapCheckpoint {
+    recorded_at: Timestamp,
+    root: [u8; 32],
+}
+
+/// Private persisted update, used to rebuild and validate the committed state at startup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct LogLeaf {
     identifier: LookupIdentifier,
-    #[serde(with = "serde_bytes")]
     vrf_output: Vec<u8>,
     entry: KtEntry,
-    recorded_at: Timestamp,
+    salt: [u8; 32],
+    checkpoint: MapCheckpoint,
 }
 
-/// The result of appending one entry.
+/// The result of appending one state update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogAppend {
-    /// New witnessed-capable head.
     pub head: LogHead,
-    /// Position of the new leaf (zero-based).
     pub index: u64,
-    /// Leaf bytes covered by the inclusion proof.
+    /// Public timestamp and state-root commitment, never another principal's entry.
     pub leaf: Vec<u8>,
-    /// VRF proof for the identifier.
     pub vrf_proof: VrfProof,
-    /// Inclusion proof at `head`.
     pub inclusion_proof: Vec<u8>,
 }
 
-/// An exact-match lookup response. It contains no neighboring entries and cannot be used to
-/// enumerate the log.
+/// Current exact-match state with its VRF, sparse-map, and final-checkpoint inclusion proofs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupResponse {
-    /// Requested identifier, echoed only after the caller already named it.
     pub identifier: LookupIdentifier,
-    /// Current entry for the identifier.
     pub entry: KtEntry,
-    /// Zero-based leaf position.
     pub index: u64,
-    /// Canonical leaf bytes.
     #[serde(with = "serde_bytes")]
     pub leaf: Vec<u8>,
-    /// VRF proof binding the named identifier to the index key.
     pub vrf_proof: VrfProof,
-    /// Inclusion proof at `head`.
+    pub salt: [u8; 32],
+    /// Exactly 256 siblings, bottom-up, in the SHA-256-keyed sparse map.
+    pub map_proof: Vec<[u8; 32]>,
     #[serde(with = "serde_bytes")]
     pub inclusion_proof: Vec<u8>,
-    /// Head at which the proof verifies.
     pub head: LogHead,
 }
 
-/// Uniform exact-match response for an unknown, private, or invisible identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotFoundResponse {
-    /// Always false; the shape is intentionally identical for every absence.
-    pub found: bool,
-}
-
-/// The only lookup result variants exposed by the log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LookupResult {
-    /// A matching entry and its proof.
     Found(Box<LookupResponse>),
-    /// Uniform absence.
-    NotFound(NotFoundResponse),
+    NotFound,
 }
 
-/// A memory-backed view of a persisted append-only log.
+/// A persisted append-only log of sparse-map state roots.
 pub struct TransparencyLog<S: LogStore> {
     origin: String,
     vrf: VrfKey,
     storage: S,
     tree: MemoryBackedTree<Sha256, Vec<u8>>,
-    leaves: Vec<Vec<u8>>,
-    latest: BTreeMap<Vec<u8>, u64>,
+    latest: BTreeMap<[u8; 32], LogLeaf>,
+    checkpoint: Option<Vec<u8>>,
 }
 
-/// The narrow client-side KT interface used by SDK and identity callers.
-pub trait KtLog {
-    /// Exact-match lookup through the VRF index.
-    fn lookup(&self, identifier: LookupIdentifier) -> Result<LookupResult, KtError>;
-    /// Current checkpoint head.
-    fn head(&self) -> LogHead;
-    /// Consistency proof from a previously accepted head.
-    fn consistency(&self, old: &LogHead) -> Result<Vec<u8>, KtError>;
+fn value_hash(entry: &KtEntry, salt: &[u8; 32]) -> Result<[u8; 32], KtError> {
+    Ok(sha256(&to_vec(&("ratatoskr.kt.value", entry, salt))?))
+}
+
+fn map_parent(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    sha256(&[&[1][..], left, right].concat())
+}
+
+// Both present and absent queries traverse all 256 levels. Siblings reveal only hashes.
+fn map_root_and_path(
+    entries: &BTreeMap<[u8; 32], LogLeaf>,
+    key: [u8; 32],
+) -> Result<([u8; 32], Vec<[u8; 32]>), KtError> {
+    let mut level = BTreeMap::new();
+    for (key, record) in entries {
+        level.insert(
+            *key,
+            sha256(&[&[0][..], key, &value_hash(&record.entry, &record.salt)?].concat()),
+        );
+    }
+    let mut empty = sha256(b"ratatoskr.kt.empty");
+    let mut path = Vec::with_capacity(256);
+    let mut target = key;
+    for bit in (0..256).rev() {
+        let mask = 1 << (7 - bit % 8);
+        let mut sibling = target;
+        sibling[bit / 8] ^= mask;
+        path.push(level.get(&sibling).copied().unwrap_or(empty));
+        target[bit / 8] &= !mask;
+        let mut parents = BTreeMap::new();
+        for position in level.keys() {
+            let mut left = *position;
+            left[bit / 8] &= !mask;
+            let mut right = left;
+            right[bit / 8] |= mask;
+            parents.entry(left).or_insert_with(|| {
+                map_parent(
+                    level.get(&left).unwrap_or(&empty),
+                    level.get(&right).unwrap_or(&empty),
+                )
+            });
+        }
+        empty = map_parent(&empty, &empty);
+        level = parents;
+    }
+    Ok((level.get(&[0; 32]).copied().unwrap_or(empty), path))
+}
+
+fn verify_map(key: [u8; 32], value: [u8; 32], path: &[[u8; 32]]) -> Result<[u8; 32], KtError> {
+    if path.len() != 256 {
+        return Err(KtError::Malformed("sparse map proof length"));
+    }
+    let mut hash = sha256(&[&[0][..], &key, &value].concat());
+    for (sibling, bit) in path.iter().zip((0..256).rev()) {
+        hash = if key[bit / 8] & (1 << (7 - bit % 8)) == 0 {
+            map_parent(&hash, sibling)
+        } else {
+            map_parent(sibling, &hash)
+        };
+    }
+    Ok(hash)
+}
+
+fn check_identifier(identifier: &LookupIdentifier, entry: &KtEntry) -> Result<(), KtError> {
+    identifier.alpha()?;
+    if matches!(identifier, LookupIdentifier::Principal(id) if *id != entry.principal) {
+        return Err(KtError::Malformed("identifier principal mismatch"));
+    }
+    Ok(())
 }
 
 impl<S: LogStore> TransparencyLog<S> {
-    /// Load a log from storage and rebuild its RFC 6962 tree.
+    /// Rebuild the log, checking the VRF key and every recorded state-root commitment.
     pub fn open(origin: impl Into<String>, vrf: VrfKey, storage: S) -> Result<Self, KtError> {
         let origin = validate_origin(&origin.into())?;
-        let leaves = storage.leaves(&origin)?;
-        if u64::try_from(leaves.len()).map_err(|_| KtError::Storage)? > MAX_CHECKPOINT_SIZE {
-            return Err(KtError::Malformed("log too large"));
-        }
-        let mut tree = MemoryBackedTree::new();
-        let mut latest = BTreeMap::new();
-        for (index, leaf) in leaves.iter().enumerate() {
-            if leaf.len() > 1_048_576 {
-                return Err(KtError::Malformed("log leaf too large"));
-            }
-            let record: LogLeaf = from_slice(leaf)?;
-            tree.push(leaf.clone());
-            latest.insert(
-                record.vrf_output,
-                u64::try_from(index).map_err(|_| KtError::Storage)?,
-            );
-        }
-        Ok(Self {
+        let mut log = Self {
             origin,
             vrf,
             storage,
-            tree,
-            leaves,
-            latest,
-        })
+            tree: MemoryBackedTree::new(),
+            latest: BTreeMap::new(),
+            checkpoint: None,
+        };
+        for bytes in log.storage.leaves(&log.origin)? {
+            if bytes.len() > 1_048_576 {
+                return Err(KtError::Malformed("log leaf too large"));
+            }
+            let record: LogLeaf = from_slice(&bytes)?;
+            check_identifier(&record.identifier, &record.entry)?;
+            let output = log.vrf.prove(&record.identifier.alpha()?)?.output;
+            if record.vrf_output != output {
+                return Err(KtError::SignatureInvalid);
+            }
+            let checkpoint = record.checkpoint.clone();
+            log.latest.insert(sha256(&output), record);
+            if map_root_and_path(&log.latest, [0; 32])?.0 != checkpoint.root {
+                return Err(KtError::SignatureInvalid);
+            }
+            let leaf = to_vec(&checkpoint)?;
+            log.tree.push(leaf.clone());
+            log.checkpoint = Some(leaf);
+        }
+        Ok(log)
     }
 
-    /// The configured origin.
     pub fn origin(&self) -> &str {
         &self.origin
     }
 
-    /// Borrow the backing storage for integration with a deployment transaction.
-    pub fn storage_mut(&mut self) -> &mut S {
-        &mut self.storage
-    }
-
-    /// Current RFC 6962 tree head.
     pub fn head(&self) -> LogHead {
         let root = self.tree.root();
-        let mut bytes = [0u8; 32];
+        let mut bytes = [0; 32];
         bytes.copy_from_slice(root.as_bytes());
         LogHead {
             origin: self.origin.clone(),
@@ -419,65 +471,88 @@ impl<S: LogStore> TransparencyLog<S> {
         }
     }
 
-    /// Append a principal state and return proofs for the newly committed leaf.
+    /// Commit an update durably before returning its checkpoint proof.
     pub fn append(
         &mut self,
         identifier: LookupIdentifier,
         entry: KtEntry,
         recorded_at: Timestamp,
     ) -> Result<LogAppend, KtError> {
-        if entry.principal
-            != match &identifier {
-                LookupIdentifier::Principal(id) => *id,
-                LookupIdentifier::Handle(_) => entry.principal,
-            }
-        {
-            return Err(KtError::Malformed("identifier principal mismatch"));
-        }
-        let vrf_proof = self.vrf.prove(&identifier.alpha())?;
-        let record = LogLeaf {
-            identifier: identifier.clone(),
+        check_identifier(&identifier, &entry)?;
+        let vrf_proof = self.vrf.prove(&identifier.alpha()?)?;
+        let position = self
+            .head()
+            .size
+            .checked_add(1)
+            .filter(|p| *p <= MAX_CHECKPOINT_SIZE)
+            .ok_or(KtError::Storage)?;
+        // Separate secret PRF input supplies a per-update hiding commitment; lookup inputs begin
+        // with 0x01 or 0x02, so cannot collide with this domain.
+        let salt = sha256(
+            &self
+                .vrf
+                .prove(&to_vec(&(
+                    "ratatoskr.kt.salt",
+                    &identifier,
+                    &entry,
+                    position,
+                    recorded_at,
+                ))?)?
+                .output,
+        );
+        let key = sha256(&vrf_proof.output);
+        let mut record = LogLeaf {
+            identifier,
             vrf_output: vrf_proof.output.clone(),
             entry,
-            recorded_at,
+            salt,
+            checkpoint: MapCheckpoint {
+                recorded_at,
+                root: [0; 32],
+            },
         };
-        let leaf = to_vec(&record)?;
-        let position = u64::try_from(self.leaves.len())
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or(KtError::Storage)?;
-        if position > MAX_CHECKPOINT_SIZE {
-            return Err(KtError::Malformed("log size too large"));
-        }
-        self.storage.append_leaf(&self.origin, position, &leaf)?;
+        let previous = self.latest.insert(key, record.clone());
+        let append = (|| {
+            record.checkpoint.root = map_root_and_path(&self.latest, key)?.0;
+            let bytes = to_vec(&record)?;
+            self.storage.append_leaf(&self.origin, position, &bytes)?;
+            Ok::<_, KtError>(to_vec(&record.checkpoint)?)
+        })();
+        let leaf = match append {
+            Ok(leaf) => leaf,
+            Err(error) => {
+                if let Some(previous) = previous {
+                    self.latest.insert(key, previous);
+                } else {
+                    self.latest.remove(&key);
+                }
+                return Err(error);
+            }
+        };
+        self.latest.insert(key, record);
         self.tree.push(leaf.clone());
-        self.leaves.push(leaf.clone());
+        self.checkpoint = Some(leaf.clone());
         let index = position - 1;
-        self.latest.insert(vrf_proof.output.clone(), index);
-        let inclusion_proof = self
-            .tree
-            .prove_inclusion(usize::try_from(index).map_err(|_| KtError::Storage)?)
-            .as_bytes()
-            .to_vec();
         Ok(LogAppend {
             head: self.head(),
             index,
             leaf,
             vrf_proof,
-            inclusion_proof,
+            inclusion_proof: self
+                .tree
+                .prove_inclusion(index as usize)
+                .as_bytes()
+                .to_vec(),
         })
     }
 
-    /// Generate an RFC 6962 consistency proof from `old` to the current head.
     pub fn consistency_proof(&self, old: &LogHead) -> Result<Vec<u8>, KtError> {
         let current = self.head();
         if old.origin != current.origin || old.size > current.size {
-            return Err(KtError::Contradicted);
+            return Err(KtError::Stale);
         }
         if old.size == 0 {
-            if old.root != sha256(b"") {
-                return Err(KtError::Contradicted);
-            }
+            validate_head(old)?;
             return Ok(Vec::new());
         }
         if old.size == current.size {
@@ -488,65 +563,49 @@ impl<S: LogStore> TransparencyLog<S> {
             };
         }
         let additions = usize::try_from(current.size - old.size).map_err(|_| KtError::Storage)?;
-        Ok(self.tree.prove_consistency(additions).as_bytes().to_vec())
+        let proof = self.tree.prove_consistency(additions).as_bytes().to_vec();
+        verify_consistency(old, &current, &proof)?;
+        Ok(proof)
     }
 
-    /// Exact-match lookup. Absence is always a successful `NotFound` response with no reason.
     pub fn lookup(&self, identifier: LookupIdentifier) -> Result<LookupResult, KtError> {
-        let proof = self.vrf.prove(&identifier.alpha())?;
-        let Some(index) = self.latest.get(&proof.output).copied() else {
-            return Ok(LookupResult::NotFound(NotFoundResponse { found: false }));
+        let vrf_proof = self.vrf.prove(&identifier.alpha()?)?;
+        let key = sha256(&vrf_proof.output);
+        let (_, map_proof) = map_root_and_path(&self.latest, key)?;
+        let Some(record) = self.latest.get(&key) else {
+            return Ok(LookupResult::NotFound);
         };
-        let leaf = self
-            .leaves
-            .get(usize::try_from(index).map_err(|_| KtError::Storage)?)
-            .ok_or(KtError::Storage)?;
-        let record: LogLeaf = from_slice(leaf)?;
         if record.identifier != identifier {
-            return Ok(LookupResult::NotFound(NotFoundResponse { found: false }));
+            return Err(KtError::SignatureInvalid);
         }
-        let inclusion_proof = self
-            .tree
-            .prove_inclusion(usize::try_from(index).map_err(|_| KtError::Storage)?)
-            .as_bytes()
-            .to_vec();
+        let head = self.head();
+        let index = head.size.checked_sub(1).ok_or(KtError::Storage)?;
         Ok(LookupResult::Found(Box::new(LookupResponse {
             identifier,
-            entry: record.entry,
+            entry: record.entry.clone(),
             index,
-            leaf: leaf.clone(),
-            vrf_proof: proof,
-            inclusion_proof,
-            head: self.head(),
+            leaf: self.checkpoint.clone().ok_or(KtError::Storage)?,
+            vrf_proof,
+            salt: record.salt,
+            map_proof,
+            inclusion_proof: self
+                .tree
+                .prove_inclusion(index as usize)
+                .as_bytes()
+                .to_vec(),
+            head,
         })))
     }
 }
 
-impl<S: LogStore> KtLog for TransparencyLog<S> {
-    fn lookup(&self, identifier: LookupIdentifier) -> Result<LookupResult, KtError> {
-        Self::lookup(self, identifier)
-    }
-
-    fn head(&self) -> LogHead {
-        Self::head(self)
-    }
-
-    fn consistency(&self, old: &LogHead) -> Result<Vec<u8>, KtError> {
-        Self::consistency_proof(self, old)
-    }
-}
-
-/// Verify a lookup response without access to the log's private VRF key.
+/// Verify that the entry is current at the supplied head, not merely issued before it.
 pub fn verify_lookup(
     response: &LookupResponse,
     vrf_public: VrfPublicKey,
 ) -> Result<&KtEntry, KtError> {
-    let output = vrf_public.verify(&response.identifier.alpha(), &response.vrf_proof)?;
-    let record: LogLeaf = from_slice(&response.leaf)?;
-    if record.identifier != response.identifier
-        || record.vrf_output != output
-        || record.entry != response.entry
-    {
+    check_identifier(&response.identifier, &response.entry)?;
+    let output = vrf_public.verify(&response.identifier.alpha()?, &response.vrf_proof)?;
+    if response.head.size.checked_sub(1) != Some(response.index) {
         return Err(KtError::SignatureInvalid);
     }
     verify_inclusion(
@@ -555,6 +614,15 @@ pub fn verify_lookup(
         &response.leaf,
         &response.inclusion_proof,
     )?;
+    let checkpoint: MapCheckpoint = from_slice(&response.leaf)?;
+    if verify_map(
+        sha256(&output),
+        value_hash(&response.entry, &response.salt)?,
+        &response.map_proof,
+    )? != checkpoint.root
+    {
+        return Err(KtError::SignatureInvalid);
+    }
     Ok(&response.entry)
 }
 
