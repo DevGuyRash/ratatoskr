@@ -8,9 +8,10 @@ use std::sync::{Mutex, PoisonError};
 
 /// Builds binary `bin` of workspace package `package` and returns its path.
 ///
-/// The build uses the same Cargo profile, target directory and target triple as the running
-/// test executable (derived from [`std::env::current_exe`]), so it reuses the artifacts the test
-/// build already produced. Each (package, bin) pair is built once per test process; an
+/// The build uses `Cargo.lock` as it is (`--locked`) and the same Cargo profile, target
+/// directory and target triple as the running test executable (derived from
+/// [`std::env::current_exe`]), so it reuses the artifacts the test build already produced.
+/// Each (package, bin) pair is built once per test process; an
 /// exclusive file lock in the target directory keeps concurrently running test binaries from
 /// racing on the same build.
 ///
@@ -37,7 +38,15 @@ pub fn bin_path(package: &str, bin: &str) -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["build", "--quiet", "--package", package, "--bin", bin])
+        .args([
+            "build",
+            "--quiet",
+            "--locked",
+            "--package",
+            package,
+            "--bin",
+            bin,
+        ])
         .arg("--profile")
         .arg(&layout.profile)
         .arg("--target-dir")
