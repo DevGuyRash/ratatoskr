@@ -284,6 +284,32 @@ fn evidence_claims_require_signature_and_running_build_context() {
 }
 
 #[test]
+fn guarantee_evidence_uses_registered_capabilities() {
+    let mut manifest = EvidenceManifest::new([6; 32], "sqlite");
+    let ids: Vec<_> = manifest.capabilities.keys().cloned().collect();
+    for id in ids {
+        manifest.set_status(&id, EvidenceStatus::Rehearsed).unwrap();
+        manifest
+            .set_status(&id, EvidenceStatus::ImplementationTested)
+            .unwrap();
+        manifest.set_status(&id, EvidenceStatus::Reviewed).unwrap();
+    }
+    let mut rng = SeededRng::from_u64(46);
+    let release_key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    manifest.sign(&release_key).unwrap();
+    let verified = manifest
+        .verify(&release_key.verifying_key(), &[6; 32], "sqlite")
+        .unwrap();
+    let view = guarantees::evaluate("authenticity", &Bounds::ok(), Some(&verified)).unwrap();
+    assert_eq!(view.assurance, Some(guarantees::AssuranceLevel::Enforced));
+    assert!(
+        guarantees::evaluate("authenticity", &Bounds::ok(), None)
+            .unwrap()
+            .is_unavailable()
+    );
+}
+
+#[test]
 fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_plan() {
     let mut rng = SeededRng::from_u64(9);
     let key = SigningKey::generate(&mut rng, KeyClass::Device);

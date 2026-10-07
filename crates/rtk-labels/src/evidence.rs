@@ -258,16 +258,19 @@ impl EvidenceManifest {
             .insert(evidence.capability.clone(), evidence);
     }
     pub fn set_status(&mut self, id: &CapabilityId, status: EvidenceStatus) -> Result<(), Error> {
-        self.capabilities
-            .get_mut(id)
-            .ok_or_else(|| {
-                Error::new(
-                    Outcome::UnsupportedRequirement { id: id.clone() },
-                    "capability absent from evidence manifest",
-                )
-            })?
-            .statuses
-            .insert(status);
+        let evidence = self.capabilities.get_mut(id).ok_or_else(|| {
+            Error::new(
+                Outcome::UnsupportedRequirement { id: id.clone() },
+                "capability absent from evidence manifest",
+            )
+        })?;
+        if status != EvidenceStatus::Unimplemented {
+            evidence.statuses.remove(&EvidenceStatus::Unimplemented);
+        }
+        if status == EvidenceStatus::Reviewed {
+            evidence.statuses.remove(&EvidenceStatus::Unreviewed);
+        }
+        evidence.statuses.insert(status);
         Ok(())
     }
     /// Sign the canonical manifest body with the release/build authority.
