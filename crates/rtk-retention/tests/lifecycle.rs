@@ -241,11 +241,8 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
         signer: device(1),
     };
     let checkpoint = Signed::sign(checkpoint, &f.sender).unwrap();
-    chain
-        .compare_checkpoint(
-            verify_checkpoint(&checkpoint, &f.devices, space(), 1, [9; 32]).unwrap(),
-        )
-        .unwrap();
+    verify_checkpoint(&checkpoint, &f.devices, space(), 1, [9; 32]).unwrap();
+    chain.compare_checkpoint(&checkpoint, &f.devices).unwrap();
     let mut audit = AuditLog::new(Scope::Space(space()));
     let record = audit
         .prepare(

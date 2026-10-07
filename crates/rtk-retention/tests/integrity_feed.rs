@@ -329,7 +329,13 @@ fn sender_chain_detects_dropped_middle_and_withheld_final_across_burns() {
         epoch_authenticator: [1; 32],
         signer: device(1),
     };
-    assert_contradicted(verifier.compare_checkpoint(&checkpoint));
+    assert!(matches!(
+        verifier.compare_checkpoint(
+            &Signed::sign(checkpoint.clone(), &f.sender).unwrap(),
+            &f.devices
+        ),
+        Err(Error::Unverifiable(_))
+    ));
     for (i, h) in headers.iter().enumerate().skip(1) {
         let annotation = annotation(h, Seq(i as u64 + 1), time(0), &f.broker);
         let mut c = f.context();
@@ -355,7 +361,12 @@ fn sender_chain_detects_dropped_middle_and_withheld_final_across_burns() {
             )
             .unwrap();
     }
-    verifier.compare_checkpoint(&checkpoint).unwrap();
+    verifier
+        .compare_checkpoint(
+            &Signed::sign(checkpoint.clone(), &f.sender).unwrap(),
+            &f.devices,
+        )
+        .unwrap();
     assert_eq!(verifier.head(), chain.head());
 }
 
@@ -408,7 +419,7 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
     ));
     let proof =
         covering_checkpoint(&[first, second], &members, &f.devices, space(), 1, [4; 32]).unwrap();
-    let compact = compact_tombstones(true, &proof, &chain, &[(t, chain.head())]).unwrap();
+    let compact = compact_tombstones(true, &proof, &chain, &[t]).unwrap();
     assert_eq!(
         compact,
         vec![CompactTombstone {
@@ -427,12 +438,52 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
         .append(Seq(2), &next, &f.sender.verifying_key())
         .unwrap();
     assert_eq!(chain.head(), resumed.head());
+    let old = verify_tombstone(
+        &f.tombstone(
+            BurnAuthorization::TimeBased {
+                sequenced_at: time(0),
+                fired_at: day(1),
+            },
+            day(1),
+        ),
+        &f.context(),
+    )
+    .unwrap();
+    assert_eq!(
+        compact_tombstones(true, &proof, &chain, std::slice::from_ref(&old)).unwrap(),
+        compact
+    );
+    let live_head = chain.head();
+    chain.prune(&proof).unwrap();
+    assert_eq!(chain.head(), live_head);
+    assert!(matches!(
+        compact_tombstones(true, &proof, &chain, &[old]),
+        Err(Error::Unverifiable(_))
+    ));
+    let mut next = header([]);
+    next.prev_link = live_head.link;
+    chain
+        .append(
+            Seq(3),
+            &Signed::sign(next, &f.sender).unwrap(),
+            &f.sender.verifying_key(),
+        )
+        .unwrap();
+
     let mut fork = checkpoint.clone();
     fork.epoch_authenticator = [5; 32];
-    assert_contradicted(compare_checkpoints(&checkpoint, &fork));
+    assert_contradicted(compare_checkpoints(
+        &Signed::sign(checkpoint.clone(), &f.sender).unwrap(),
+        &Signed::sign(fork, &f.sender).unwrap(),
+        &f.devices,
+    ));
     let mut fork = checkpoint.clone();
     fork.chain_heads[0].link = ChainLink([0; 32]);
-    assert_contradicted(compare_checkpoints(&checkpoint, &fork));
+    assert_contradicted(compare_checkpoints(
+        &Signed::sign(checkpoint.clone(), &f.sender).unwrap(),
+        &Signed::sign(fork, &f.sender).unwrap(),
+        &f.devices,
+    ));
     assert!(checkpoint_required(
         time(10),
         Some(time(9)),
@@ -657,17 +708,7 @@ fn compaction_does_not_admit_a_signed_header_from_a_different_chain_branch() {
     )
     .unwrap();
     let verified = verify_tombstone(&t, &c).unwrap();
-    let fork_head = ChainHead {
-        sender: device(1),
-        position: 1,
-        link: ChainLink::GENESIS.next(1, &fork).unwrap(),
-    };
-    assert_contradicted(compact_tombstones(
-        true,
-        &proof,
-        &chain,
-        &[(verified, fork_head)],
-    ));
+    assert_contradicted(compact_tombstones(true, &proof, &chain, &[verified]));
 }
 
 #[test]
@@ -732,4 +773,36 @@ fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
             .outcome(),
         Outcome::PolicyInputStale
     );
+}
+
+#[test]
+fn checkpoint_comparison_uses_the_covered_prefix_of_a_live_chain() {
+    let f = Fixture::new([]);
+    let mut chain = SenderChain::new(space(), device(1));
+    chain
+        .append(Seq(1), &f.header, &f.sender.verifying_key())
+        .unwrap();
+    let checkpoint = Checkpoint {
+        space: space(),
+        position: Seq(1),
+        chain_heads: vec![chain.head()],
+        epoch: 1,
+        epoch_authenticator: [1; 32],
+        signer: device(1),
+    };
+    let mut h = header([]);
+    h.prev_link = chain.head().link;
+    chain
+        .append(
+            Seq(4),
+            &Signed::sign(h, &f.sender).unwrap(),
+            &f.sender.verifying_key(),
+        )
+        .unwrap();
+    chain
+        .compare_checkpoint(
+            &Signed::sign(checkpoint.clone(), &f.sender).unwrap(),
+            &f.devices,
+        )
+        .unwrap();
 }

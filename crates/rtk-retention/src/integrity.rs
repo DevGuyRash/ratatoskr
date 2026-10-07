@@ -409,6 +409,7 @@ pub struct SenderChain {
     pub space: SpaceId,
     head: ChainHead,
     last_seq: Seq,
+    base: Option<(Seq, ChainHead)>,
     // Only the range since the last compacted checkpoint; no content.
     links: BTreeMap<Seq, (HeaderDigest, ChainHead)>,
 }
@@ -422,6 +423,7 @@ impl SenderChain {
                 link: ChainLink::GENESIS,
             },
             last_seq: Seq(0),
+            base: None,
             links: BTreeMap::new(),
         }
     }
@@ -469,13 +471,66 @@ impl SenderChain {
             key,
         )
     }
-    pub fn compare_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), Error> {
-        require(
-            checkpoint.space == self.space
-                && checkpoint.position >= self.last_seq
-                && checkpoint.chain_heads.contains(&self.head),
-            "checkpoint reveals missing or conflicting chain head",
-        )
+    pub fn compare_checkpoint(
+        &self,
+        checkpoint: &Signed<Checkpoint>,
+        devices: &DeviceRoster,
+    ) -> Result<(), Error> {
+        self.compare_checkpoint_record(authenticate_checkpoint(checkpoint, devices)?)
+    }
+    fn compare_checkpoint_record(&self, checkpoint: &Checkpoint) -> Result<(), Error> {
+        if checkpoint.space != self.space {
+            return Err(Error::Invalid("checkpoint space mismatch"));
+        }
+        if self.base.is_some_and(|(seq, _)| checkpoint.position < seq) {
+            return Err(Error::Unverifiable("checkpoint predates retained chain"));
+        }
+        let local = self
+            .links
+            .range(..=checkpoint.position)
+            .next_back()
+            .map(|(_, (_, head))| *head)
+            .or(self.base.map(|(_, head)| head))
+            .unwrap_or(ChainHead {
+                sender: self.head.sender,
+                position: 0,
+                link: ChainLink::GENESIS,
+            });
+        let peer = checkpoint
+            .chain_heads
+            .iter()
+            .find(|h| h.sender == self.head.sender);
+        if peer.is_some_and(|h| *h == local) || (peer.is_none() && local.position == 0) {
+            return Ok(());
+        }
+        if checkpoint.position > self.last_seq
+            && peer.is_some_and(|h| h.position > self.head.position)
+        {
+            return Err(Error::Unverifiable(
+                "chain behind checkpoint; fetch missing headers",
+            ));
+        }
+        Err(Error::Contradicted(
+            "checkpoint conflicts with verified chain prefix",
+        ))
+    }
+    /// Discard covered metadata after storing the all-member proof and compact records.
+    /// Later links and the live head are retained; older comparisons require the saved proof.
+    pub fn prune(&mut self, proof: &CoveringCheckpoint) -> Result<(), Error> {
+        self.compare_checkpoint_record(&proof.checkpoint)?;
+        let head = proof
+            .checkpoint
+            .chain_heads
+            .iter()
+            .find(|h| h.sender == self.head.sender)
+            .copied()
+            .ok_or(Error::Unverifiable(
+                "sender absent from covering checkpoint",
+            ))?;
+        self.links.retain(|seq, _| *seq > proof.checkpoint.position);
+        self.base = Some((proof.checkpoint.position, head));
+        self.last_seq = self.last_seq.max(proof.checkpoint.position);
+        Ok(())
     }
     /// Resume beyond a compacted range ONLY from its all-member covering checkpoint.
     pub fn resume(proof: &CoveringCheckpoint, sender: DeviceId) -> Result<Self, Error> {
@@ -490,6 +545,7 @@ impl SenderChain {
             space: proof.checkpoint.space,
             head,
             last_seq: proof.checkpoint.position,
+            base: Some((proof.checkpoint.position, head)),
             links: BTreeMap::new(),
         })
     }
@@ -502,11 +558,7 @@ pub fn verify_checkpoint<'a>(
     expected_epoch: u64,
     epoch_authenticator: [u8; 32],
 ) -> Result<&'a Checkpoint, Error> {
-    let c = &signed.statement;
-    let d = devices
-        .get(&c.signer)
-        .ok_or(Error::Unverifiable("checkpoint signer unknown"))?;
-    signed.verify(&d.key)?;
+    let c = authenticate_checkpoint(signed, devices)?;
     if c.space != expected_space {
         return Err(Error::Invalid("checkpoint space mismatch"));
     }
@@ -517,24 +569,45 @@ pub fn verify_checkpoint<'a>(
         c.epoch_authenticator == epoch_authenticator,
         "checkpoint epoch disagreement",
     )?;
-    require(
-        c.chain_heads.windows(2).all(|p| p[0].sender < p[1].sender)
-            && c.chain_heads.iter().all(|h| h.position > 0),
-        "noncanonical chain heads",
-    )?;
     Ok(c)
 }
 
-pub fn compare_checkpoints(a: &Checkpoint, b: &Checkpoint) -> Result<(), Error> {
-    require(a.space == b.space, "checkpoint space mismatch")?;
+fn authenticate_checkpoint<'a>(
+    signed: &'a Signed<Checkpoint>,
+    devices: &DeviceRoster,
+) -> Result<&'a Checkpoint, Error> {
+    let c = &signed.statement;
+    let d = devices
+        .get(&c.signer)
+        .ok_or(Error::Unverifiable("checkpoint signer unknown"))?;
+    signed.verify(&d.key)?;
+    if !c.chain_heads.windows(2).all(|p| p[0].sender < p[1].sender)
+        || c.chain_heads.iter().any(|h| h.position == 0)
+    {
+        return Err(Error::Invalid("noncanonical chain heads"));
+    }
+    Ok(c)
+}
+
+pub fn compare_checkpoints(
+    a: &Signed<Checkpoint>,
+    b: &Signed<Checkpoint>,
+    devices: &DeviceRoster,
+) -> Result<(), Error> {
+    compare_checkpoint_records(
+        authenticate_checkpoint(a, devices)?,
+        authenticate_checkpoint(b, devices)?,
+    )
+}
+fn compare_checkpoint_records(a: &Checkpoint, b: &Checkpoint) -> Result<(), Error> {
+    if a.space != b.space {
+        return Err(Error::Invalid("checkpoint space mismatch"));
+    }
     if a.epoch == b.epoch {
         require(a.epoch_authenticator == b.epoch_authenticator, "epoch fork")?;
     }
     if a.position == b.position {
-        require(
-            a.chain_heads == b.chain_heads && a.epoch == b.epoch,
-            "checkpoint fork",
-        )?;
+        require(a.chain_heads == b.chain_heads, "checkpoint fork")?;
     }
     Ok(())
 }
@@ -570,7 +643,7 @@ pub fn covering_checkpoint(
         require(members.contains(&d.principal), "nonmember checkpoint")?;
         signed_by.insert(d.principal);
         if let Some(f) = first {
-            compare_checkpoints(f, c)?;
+            compare_checkpoint_records(f, c)?;
             if f.position != c.position {
                 return Err(Error::CompactionPending);
             }
@@ -593,37 +666,28 @@ pub fn compact_tombstones(
     enabled: bool,
     proof: &CoveringCheckpoint,
     chain: &SenderChain,
-    tombstones: &[(VerifiedTombstone, ChainHead)],
+    tombstones: &[VerifiedTombstone],
 ) -> Result<Vec<CompactTombstone>, Error> {
     if !enabled {
         return Err(Error::Refused(rtk_types::Outcome::PolicyDenied));
     }
-    chain.compare_checkpoint(&proof.checkpoint)?;
+    chain.compare_checkpoint_record(&proof.checkpoint)?;
     let mut last = Seq(0);
     let mut compact = Vec::new();
-    for (t, head) in tombstones {
+    for t in tombstones {
         let record = &t.record().statement;
         require(
             record.seq > last
                 && record.seq <= proof.checkpoint.position
-                && record.signed_header.statement.space == proof.checkpoint.space
-                && head.sender == chain.head.sender
-                && record.signed_header.statement.sender_device == head.sender
-                && head.position <= chain.head.position
-                && head.position > 0,
+                && record.signed_header.statement.space == chain.space,
             "compaction coverage mismatch",
         )?;
+        let (digest, head) = chain
+            .links
+            .get(&record.seq)
+            .ok_or(Error::Unverifiable("tombstone outside retained chain"))?;
         require(
-            record
-                .signed_header
-                .statement
-                .prev_link
-                .next(head.position, &record.signed_header)?
-                == head.link,
-            "compact link mismatch",
-        )?;
-        require(
-            chain.links.get(&record.seq) == Some(&(record.signed_header.digest()?, *head)),
+            *digest == record.signed_header.digest()?,
             "tombstone outside verified chain",
         )?;
         compact.push(CompactTombstone {
