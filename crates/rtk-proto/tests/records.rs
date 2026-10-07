@@ -1,0 +1,414 @@
+//! Signed records: receipts (§9.2), evidence and authority events (§10.3, §19), approvals
+//! (§6.9), identity statements (§4.1, §4.3), consent and controller statements (§12.9), burn
+//! records (§8.6), cards (§13.1), and ceremonies (§20.1).
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::*;
+use rtk_crypto::{CryptoError, signed_bytes};
+use rtk_proto::sign::classes;
+use rtk_proto::*;
+use rtk_types::{Generation, HasOutcome, Outcome, Timestamp};
+
+#[test]
+fn every_receipt_kind_is_built_only_by_its_issuer_role() {
+    let keys = keys();
+    let broker = Issuer::Broker(broker_id(&keys));
+    let device = Issuer::Device(device());
+    let subject = ReceiptSubject::Message(message_ref());
+    for kind in ReceiptKind::ALL {
+        let by_broker = Receipt::new(kind, subject.clone(), broker, T0);
+        let by_device = Receipt::new(kind, subject.clone(), device, T0);
+        match kind.issuer() {
+            ReceiptIssuer::Broker => {
+                assert!(by_broker.is_ok(), "{kind:?}");
+                assert_eq!(by_device.unwrap_err(), ProtoError::WrongIssuer, "{kind:?}");
+            }
+            ReceiptIssuer::Device => {
+                assert_eq!(by_broker.unwrap_err().outcome(), Outcome::PolicyDenied);
+                assert!(by_device.is_ok(), "{kind:?}");
+            }
+            ReceiptIssuer::Either => {
+                assert!(by_broker.is_ok() && by_device.is_ok(), "{kind:?}");
+            }
+        }
+    }
+    let claims: Vec<_> = ReceiptKind::ALL.iter().filter(|k| k.is_claim()).collect();
+    assert_eq!(claims.len(), 4);
+    assert_eq!(ReceiptKind::ALL.len(), 15);
+}
+
+#[test]
+fn a_receipt_is_signed_with_its_issuers_key_class_and_decoding_checks_the_role() {
+    let keys = keys();
+    let broker = broker_receipt(&keys);
+    assert!(Signed::sign(broker.clone(), &keys.device).is_err());
+    let signed = Signed::sign(broker, &keys.broker).unwrap();
+    assert!(signed.verify(&keys.broker.verifying_key()).is_ok());
+
+    // An `accepted-by-broker` claiming a device issuer does not decode.
+    let mut bytes = rtk_codec::to_vec(&signed.statement).unwrap();
+    let device_issuer = rtk_codec::to_vec(&Issuer::Device(device())).unwrap();
+    let broker_issuer = rtk_codec::to_vec(&Issuer::Broker(broker_id(&keys))).unwrap();
+    let at = bytes
+        .windows(broker_issuer.len())
+        .position(|w| w == broker_issuer.as_slice())
+        .unwrap();
+    bytes.splice(at..at + broker_issuer.len(), device_issuer);
+    assert!(rtk_codec::from_slice::<Receipt>(&bytes).is_err());
+}
+
+#[test]
+fn an_attempt_and_its_disclosure_intent_are_one_append_that_names_each_other() {
+    let keys = keys();
+    let record = Signed::sign(disclosing_attempt_record(), &keys.device).unwrap();
+    let intent = Signed::sign(disclosure_intent(), &keys.device).unwrap();
+    assert!(AttemptEvent::new(record.clone(), Some(intent.clone()), BTreeSet::new()).is_ok());
+
+    // A disclosure without its intent, or an intent for another attempt, is refused.
+    assert!(AttemptEvent::new(record.clone(), None, BTreeSet::new()).is_err());
+    let mut other = disclosure_intent();
+    other.attempt_id = rtk_types::AttemptId::from_bytes([77; 16]);
+    let other = Signed::sign(other, &keys.device).unwrap();
+    assert!(AttemptEvent::new(record, Some(other), BTreeSet::new()).is_err());
+    let plain = Signed::sign(attempt_record(), &keys.device).unwrap();
+    assert!(AttemptEvent::new(plain, Some(intent), BTreeSet::new()).is_err());
+}
+
+#[test]
+fn attempt_records_carry_only_broker_visible_metadata() {
+    let record = attempt_record();
+    let json = serde_json::to_value(&record).unwrap();
+    let fields: BTreeSet<_> = json.as_object().unwrap().keys().cloned().collect();
+    let expected: BTreeSet<String> = [
+        "attempt_id",
+        "effect_id",
+        "request_id",
+        "claim_generation",
+        "effect_class",
+        "executor",
+        "time",
+        "disclosure_ref",
+        "args_commitment",
+    ]
+    .iter()
+    .map(|f| f.to_string())
+    .collect();
+    assert_eq!(fields, expected);
+}
+
+#[test]
+fn journal_dedup_keys_recognize_retries() {
+    let keys = keys();
+    for (name, event) in evidence_events(&keys) {
+        let again = evidence_events(&keys)
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1;
+        assert_eq!(
+            event.dedup_key().unwrap(),
+            again.dedup_key().unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            EvidenceEvent::from_body(&event.to_body().unwrap()).unwrap(),
+            event
+        );
+    }
+    let keys_of: BTreeSet<_> = evidence_events(&keys)
+        .iter()
+        .map(|(_, e)| e.dedup_key().unwrap())
+        .collect();
+    assert_eq!(keys_of.len(), evidence_events(&keys).len());
+    for (_, event) in authority_events(&keys) {
+        assert_eq!(
+            AuthorityEvent::from_body(&event.to_body().unwrap()).unwrap(),
+            event
+        );
+    }
+}
+
+#[test]
+fn the_authority_journal_has_exactly_the_twelve_categories() {
+    let keys = keys();
+    let categories: BTreeSet<_> = authority_events(&keys)
+        .iter()
+        .map(|(_, e)| e.category())
+        .collect();
+    assert_eq!(categories.len(), 12);
+    for (name, event) in authority_events(&keys) {
+        let expected = match name {
+            "controller-set-change"
+            | "controller-veto"
+            | "device-removal"
+            | "custodian-key-revocation"
+            | "consent-filter-change"
+            | "revocation" => Scope::Principal(principal()),
+            "kt-head" => Scope::Org(org()),
+            _ => Scope::Space(space()),
+        };
+        assert_eq!(event.scope(), expected, "{name}");
+    }
+}
+
+#[test]
+fn an_approval_signature_never_verifies_as_another_statement() {
+    let keys = keys();
+    let signed = Signed::sign(approval(), &keys.device).unwrap();
+    let key = keys.device.verifying_key();
+    assert!(signed.verify(&key).is_ok());
+    assert_eq!(
+        signed_bytes(classes::APPROVAL, &approval()).unwrap()[..19],
+        *b"\x12ratatoskr.approval"
+    );
+    for class in classes::ALL
+        .iter()
+        .filter(|c| c.tag() != "ratatoskr.approval")
+    {
+        assert!(key.verify(*class, &approval(), &signed.signature).is_err());
+    }
+    // `request_generation` is in the signed bytes.
+    let mut other = signed.clone();
+    other.statement.request_generation = Generation(2);
+    assert_eq!(
+        other.verify(&key).unwrap_err(),
+        ProtoError::Crypto(CryptoError::VerificationFailed)
+    );
+    // A mutable scope resolved to a different set has a different digest.
+    let first = ApprovalScope::Resolved(vec![(rtk_types::Seq(1), message_ref().header_digest)]);
+    let grown = ApprovalScope::Resolved(vec![
+        (rtk_types::Seq(1), message_ref().header_digest),
+        (rtk_types::Seq(2), message_ref().header_digest),
+    ]);
+    assert_ne!(first.digest().unwrap(), grown.digest().unwrap());
+}
+
+#[test]
+fn statement_tags_are_unique() {
+    let tags: BTreeSet<_> = classes::ALL.iter().map(|c| c.tag()).collect();
+    assert_eq!(tags.len(), classes::ALL.len());
+}
+
+#[test]
+fn a_device_certificate_is_signed_by_its_admitter_class() {
+    let keys = keys();
+    for (admitter, signer, wrong) in [
+        (
+            Admitter::Device(other_device()),
+            &keys.other_device,
+            &keys.recovery,
+        ),
+        (
+            Admitter::RecoverySigner(principal()),
+            &keys.recovery,
+            &keys.device,
+        ),
+        (
+            Admitter::OrgEnrollment(org()),
+            &keys.authority,
+            &keys.device,
+        ),
+    ] {
+        let certificate = device_certificate(&keys, admitter);
+        assert_eq!(
+            Signed::sign(certificate.clone(), wrong)
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        let signed = Signed::sign(certificate, signer).unwrap();
+        assert!(signed.verify(&signer.verifying_key()).is_ok());
+    }
+}
+
+#[test]
+fn controller_sets_and_credentials_keep_their_invariants() {
+    let keys = keys();
+    let key = KeyMaterial::Ed25519(keys.controller.verifying_key());
+    assert!(ControllerSet::new(1, vec![key.clone()], 0, 1).is_err());
+    assert!(ControllerSet::new(1, vec![key.clone()], 1, 2).is_err());
+    let single = ControllerSet::new(1, vec![key], 1, 1).unwrap();
+    assert!(single.is_single_key());
+    let credential = Signed::sign(principal_credential(&keys), &keys.authority).unwrap();
+    assert!(credential.verify(&keys.authority.verifying_key()).is_ok());
+    assert!(Signed::sign(principal_credential(&keys), &keys.device).is_err());
+    let consent = Signed::sign(join_consent(), &keys.device).unwrap();
+    assert!(consent.verify(&keys.device.verifying_key()).is_ok());
+}
+
+#[test]
+fn only_controller_keys_sign_controller_statements() {
+    let keys = keys();
+    for (name, body) in controller_bodies() {
+        let statement = controller_statement(body);
+        let refused = SignedControllerStatement::sign_ed25519(statement.clone(), &[&keys.device])
+            .unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied, "{name}");
+
+        let signed =
+            SignedControllerStatement::sign_ed25519(statement.clone(), &[&keys.controller])
+                .unwrap();
+        assert!(
+            signed
+                .verify_ed25519(&keys.controller.verifying_key())
+                .unwrap()
+        );
+        assert!(
+            !signed
+                .verify_ed25519(&keys.second_controller.verifying_key())
+                .unwrap()
+        );
+        // External signers sign the same bytes a native key signs.
+        assert_eq!(
+            signed.signed_bytes().unwrap(),
+            signed_bytes(
+                rtk_proto::Statement::statement_class(&statement),
+                &statement
+            )
+            .unwrap()
+        );
+    }
+    // A loosening signature does not verify as a narrowing of the same manifest.
+    let loosen = SignedControllerStatement::sign_ed25519(
+        controller_statement(ControllerStatementBody::ConsentLoosen(consent_manifest())),
+        &[&keys.controller],
+    )
+    .unwrap();
+    let mut as_narrow = loosen.clone();
+    as_narrow.statement.body = ControllerStatementBody::ConsentNarrow(consent_manifest());
+    assert!(
+        !as_narrow
+            .verify_ed25519(&keys.controller.verifying_key())
+            .unwrap()
+    );
+    // A device may sign a manifest only as a narrowing; a controller key may not use that tag.
+    let narrowing = Signed::sign(consent_manifest(), &keys.device).unwrap();
+    assert!(narrowing.verify(&keys.device.verifying_key()).is_ok());
+    assert!(Signed::sign(consent_manifest(), &keys.controller).is_err());
+}
+
+#[test]
+fn an_allow_rule_always_carries_an_expiry() {
+    let refused = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Dispatch,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    );
+    assert_eq!(
+        refused.unwrap_err(),
+        ProtoError::Invalid("consent rule: allow without expiry")
+    );
+    // A manifest whose allow rule lost its expiry does not decode.
+    let manifest = consent_manifest();
+    let bytes = rtk_codec::to_vec(&manifest).unwrap();
+    let expiry = rtk_codec::to_vec(&Some(at(86_400_000))).unwrap();
+    let at = bytes
+        .windows(expiry.len())
+        .position(|w| w == expiry.as_slice())
+        .unwrap();
+    let mut stripped = bytes.clone();
+    stripped.splice(at..at + expiry.len(), [0u8]);
+    assert!(rtk_codec::from_slice::<ConsentManifest>(&stripped).is_err());
+    assert_eq!(
+        DerivativePolicy::default().quote,
+        DerivativeValue::WithinSpace
+    );
+    assert!(DerivativePolicy::default().bridge_platforms.is_empty());
+}
+
+#[test]
+fn a_tombstone_keeps_the_signed_header_and_names_its_authorization() {
+    let keys = keys();
+    let tombstone = tombstone(&keys);
+    let notice = tombstone.notice().unwrap();
+    assert_eq!(notice.seq, tombstone.seq);
+    assert_eq!(
+        notice.header_digest,
+        tombstone.signed_header.digest().unwrap()
+    );
+    assert_eq!(notice.trigger_class, BurnTriggerClass::TimeBased);
+    assert_eq!(
+        notice.authorization_ref,
+        tombstone.burn_authorization.digest().unwrap()
+    );
+    let classes: BTreeSet<_> = burn_authorizations(&keys)
+        .iter()
+        .map(BurnAuthorization::trigger_class)
+        .collect();
+    assert_eq!(classes.len(), 7, "one authorization form per trigger class");
+    let signed = Signed::sign(tombstone, &keys.broker).unwrap();
+    assert!(signed.verify(&keys.broker.verifying_key()).is_ok());
+    assert!(Signed::sign(signed.statement.clone(), &keys.device).is_err());
+}
+
+#[test]
+fn a_tampered_card_is_rejected() {
+    let keys = keys();
+    let signed = Signed::sign(card(), &keys.device).unwrap();
+    assert!(signed.verify(&keys.device.verifying_key()).is_ok());
+    let mut tampered = signed.clone();
+    tampered.statement.label = rtk_types::ConfidentialityLabel::HostConfidential;
+    assert!(tampered.verify(&keys.device.verifying_key()).is_err());
+}
+
+#[test]
+fn a_ceremony_signature_covers_exactly_the_rendered_decision() {
+    let keys = keys();
+    let proposal = proposal();
+    let shown = rendered_digest(
+        &proposal,
+        "Approve bridge.attach for thread ops until 12:00?",
+    )
+    .unwrap();
+    let other = rendered_digest(&proposal, "Approve bridge.attach?").unwrap();
+    assert_ne!(shown, other);
+    let mut later = proposal.clone();
+    later.id = rtk_types::ProposalId::from_bytes([1; 16]);
+    assert_ne!(
+        rendered_digest(&later, "Approve bridge.attach for thread ops until 12:00?").unwrap(),
+        shown
+    );
+    let confirmation = CeremonyConfirmation {
+        proposal: proposal.id,
+        class: proposal.class,
+        decision: CeremonyDecision::Confirm,
+        rendered: shown,
+        channel: CeremonyChannel::SeparateDevice,
+        device: device(),
+        confirmed_at: Timestamp::from_millis(1),
+    };
+    let signed = Signed::sign(confirmation, &keys.device).unwrap();
+    let mut swapped = signed.clone();
+    swapped.statement.rendered = other;
+    assert!(signed.verify(&keys.device.verifying_key()).is_ok());
+    assert!(swapped.verify(&keys.device.verifying_key()).is_err());
+}
+
+#[test]
+fn a_use_request_for_an_external_effect_carries_its_journal_evidence() {
+    let keys = keys();
+    let request = use_request(&keys);
+    match request.effect {
+        UseEffect::Journaled {
+            attempt_id,
+            ext_key,
+            ..
+        } => {
+            assert_eq!(attempt_id, attempt());
+            assert_eq!(ext_key, ExtKey([60; 32]));
+        }
+        UseEffect::Internal => panic!("expected a journaled use"),
+    }
+    let passport = Signed::sign(request, &keys.session).unwrap();
+    assert!(passport.verify(&keys.session.verifying_key()).is_ok());
+    assert!(Signed::sign(passport.statement.clone(), &keys.device).is_err());
+}
