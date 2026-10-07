@@ -11,8 +11,9 @@ proptest! {
         let raw = json!({ "wake_requested": level, "wake_targets": targets });
         let result = serde_json::from_value::<WakeRequest>(raw);
         let unique: std::collections::BTreeSet<_> = targets.iter().copied().collect();
-        let valid = (level == WakeLevel::None) == targets.is_empty() && targets.len() <= 256 && unique.len() == targets.len();
+        let valid = (level == WakeLevel::None) == targets.is_empty() && targets.len() <= MAX_WAKE_TARGETS && unique.len() == targets.len();
         prop_assert_eq!(result.is_ok(), valid);
+        prop_assert_eq!(WakeRequest::new(level, targets).is_ok(), valid);
         if let Ok(request) = result {
             prop_assert_eq!(request.wake_requested(), level);
             prop_assert_eq!(request.wake_targets(), &unique);
@@ -38,9 +39,29 @@ fn serde_rejects_invariant_bypass_duplicate_and_oversized_targets() {
     ] {
         assert!(serde_json::from_value::<WakeRequest>(raw).is_err());
     }
+    let oversized: Vec<_> = (0..=MAX_WAKE_TARGETS as u128)
+        .map(|n| PrincipalId::from_bytes(n.to_le_bytes()))
+        .collect();
+    assert!(
+        serde_json::from_value::<WakeRequest>(json!({
+            "wake_requested": "urgent", "wake_targets": oversized,
+        }))
+        .is_err()
+    );
+    assert_eq!(
+        WakeRequest::new(WakeLevel::Urgent, [p, p]),
+        Err(WakeError::InvalidHeader)
+    );
     // Construction also stops before consuming an unbounded caller iterator.
     assert_eq!(
         WakeRequest::new(WakeLevel::Normal, std::iter::repeat(p)),
-        Err(WakeError::InputTooLarge)
+        Err(WakeError::InvalidHeader)
+    );
+    assert_eq!(
+        WakeRequest::new(
+            WakeLevel::Normal,
+            (0_u128..).map(|n| PrincipalId::from_bytes(n.to_le_bytes())),
+        ),
+        Err(WakeError::Overloaded)
     );
 }

@@ -103,10 +103,13 @@ fn requests_enforce_shape_audience_and_explicit_fanout() {
         request.validate_audience(&BTreeSet::from([principal(2)])),
         Ok(())
     );
-    assert_eq!(
-        WakeRequest::new(WakeLevel::Normal, (0..257).map(principal)),
-        Err(WakeError::InputTooLarge)
-    );
+    let oversized = WakeRequest::new(
+        WakeLevel::Normal,
+        (0..=MAX_WAKE_TARGETS as u128).map(principal),
+    )
+    .unwrap_err();
+    assert_eq!(oversized, WakeError::Overloaded);
+    assert_eq!(oversized.outcome().to_string(), "overloaded");
 }
 
 #[test]
@@ -425,6 +428,28 @@ fn anycast_requires_a_claimant_and_multicast_is_bounded() {
     assert_eq!(
         resolve_role_wake(&members, None, true, &role, 2),
         Ok(members.to_vec())
+    );
+}
+
+#[test]
+fn role_fanout_respects_the_decode_ceiling_before_building_a_request() {
+    let mut role = rights(WakeLevel::Normal);
+    role.multicast = true;
+    let mut members: Vec<_> = (0..=MAX_WAKE_TARGETS as u128).map(principal).collect();
+    let error = resolve_role_wake(&members, None, true, &role, MAX_WAKE_TARGETS + 1).unwrap_err();
+    assert_eq!(error.outcome().to_string(), "overloaded");
+
+    members.pop();
+    let targets = resolve_role_wake(&members, None, true, &role, MAX_WAKE_TARGETS).unwrap();
+    let request = WakeRequest::new(WakeLevel::Normal, targets).unwrap();
+    assert_eq!(request.wake_targets().len(), MAX_WAKE_TARGETS);
+    let mut budgets = WakeBudgetLedger::new(budget(1), budget(1));
+    let mut coalescer = WakeCoalescer::new(DurationMs::from_secs(1));
+    assert_eq!(
+        grant_wake(grant_input(&request, &role, &mut budgets, &mut coalescer))
+            .unwrap()
+            .granted,
+        WakeLevel::Normal
     );
 }
 

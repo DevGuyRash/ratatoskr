@@ -40,7 +40,7 @@ pub enum WakeError {
     MulticastRightRequired,
     /// A role had no eligible claimant.
     NoWillingExecutor,
-    /// A bounded queue or activation slot is full.
+    /// A wake fan-out, state table, queue, or activation limit was exceeded.
     Overloaded,
     /// A message was not validated before a dispatch decision was requested.
     Unvalidated,
@@ -52,7 +52,7 @@ pub enum WakeError {
     InvalidQuorum,
     /// The automatic-reply depth cap requires controller attention.
     ReplyDepthLimit,
-    /// A fingerprint or report field exceeded its bounded input size.
+    /// A decoded target list or role identifier exceeded its bounded input size.
     InputTooLarge,
 }
 
@@ -65,7 +65,7 @@ impl fmt::Display for WakeError {
             Self::MentionRightRequired => "mention:all right required",
             Self::MulticastRightRequired => "wake:multicast right required",
             Self::NoWillingExecutor => "no willing executor",
-            Self::Overloaded => "wake activation overloaded",
+            Self::Overloaded => "wake capacity overloaded",
             Self::Unvalidated => "message was not validated",
             Self::NotAdmitted => "sender was not admitted",
             Self::InvalidAncestry => "invalid wake ancestry",
@@ -125,7 +125,7 @@ impl<'de> Deserialize<'de> for WakeRequest {
     }
 }
 
-/// Operational resource cap for a single signed wake request. Bulk sends use bounded batches.
+/// Decode-time sanity ceiling for a signed wake request, not a policy default. Deployments must configure fan-out caps at or below this bound. Request construction and role resolution refuse excess fan-out as `overloaded`; decoding rejects oversized lists before unbounded allocation. Bulk sends use bounded batches.
 pub const MAX_WAKE_TARGETS: usize = 256;
 
 fn deserialize_wake_targets<'de, D: serde::Deserializer<'de>>(
@@ -157,7 +157,7 @@ fn deserialize_wake_targets<'de, D: serde::Deserializer<'de>>(
 }
 
 impl WakeRequest {
-    /// Builds a request and rejects invalid shapes and oversized explicit fan-out.
+    /// Builds a request, rejecting invalid shapes and duplicate targets as `InvalidHeader`, and fan-out above [`MAX_WAKE_TARGETS`] as `Overloaded`.
     pub fn new(
         wake_requested: WakeLevel,
         targets: impl IntoIterator<Item = PrincipalId>,
@@ -165,9 +165,11 @@ impl WakeRequest {
         let mut wake_targets = BTreeSet::new();
         for (count, target) in targets.into_iter().enumerate() {
             if count >= MAX_WAKE_TARGETS {
-                return Err(WakeError::InputTooLarge);
+                return Err(WakeError::Overloaded);
             }
-            wake_targets.insert(target);
+            if !wake_targets.insert(target) {
+                return Err(WakeError::InvalidHeader);
+            }
         }
         if (wake_requested == WakeLevel::None) != wake_targets.is_empty() {
             return Err(WakeError::InvalidHeader);
@@ -662,7 +664,7 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
     })
 }
 
-/// Resolves a role address to one claimant (anycast) or every member (multicast).
+/// Resolves a role address to one claimant (anycast) or every member (multicast). Configure `fanout_cap` at or below [`MAX_WAKE_TARGETS`]; exceeding either bound returns `overloaded` before constructing a signed wake request.
 pub fn resolve_role_wake(
     members: &[PrincipalId],
     claimant: Option<PrincipalId>,
@@ -684,7 +686,7 @@ pub fn resolve_role_wake(
         {
             return Err(WakeError::NoRight);
         }
-        if fanout_cap == 0 || all_members.len() > fanout_cap {
+        if all_members.len() > fanout_cap.min(MAX_WAKE_TARGETS) {
             return Err(WakeError::Overloaded);
         }
         return Ok(all_members.into_iter().collect());
