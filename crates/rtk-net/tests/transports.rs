@@ -148,7 +148,7 @@ async fn private_ca_and_backup_spki_work_wrong_pins_ca_and_name_fail_before_send
 }
 
 #[tokio::test]
-async fn tls12_is_refused_early_data_is_off_hsts_is_present() {
+async fn tls12_is_refused_and_server_early_data_is_disabled() {
     let ca = Ca::new();
     let server_config = ca.server();
     assert_eq!(server_config.max_early_data_size, 0);
@@ -176,14 +176,6 @@ async fn tls12_is_refused_early_data_is_off_hsts_is_present() {
             .is_err()
     );
     joined(server).await;
-    let mut headers = http::HeaderMap::new();
-    tls::insert_hsts(&mut headers);
-    assert_eq!(
-        headers
-            .get(http::header::STRICT_TRANSPORT_SECURITY)
-            .unwrap(),
-        tls::HSTS_VALUE
-    );
 }
 
 #[tokio::test]
@@ -873,6 +865,182 @@ async fn established_https_connection_refuses_a_different_origin() {
         .unwrap();
     assert_eq!(error.kind, ErrorKind::InvalidDestination);
     assert!(!progress.first_byte_written());
+    stop_tx.send(()).unwrap();
+    joined(server).await;
+}
+
+#[tokio::test]
+async fn websocket_upgrade_has_a_short_deadline_independent_of_session_operations() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "wss", "/");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let acceptor = TlsAcceptor::from(ca.server());
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        read_http(&mut stream).await;
+        ready_tx.send(()).unwrap();
+        stop_rx.await.unwrap();
+    });
+    let progress = SendProgress::default();
+    let mut client = Box::pin(net.connect_websocket(
+        target,
+        Limits {
+            absolute: DurationMs::from_secs(60),
+            connect_tls: DurationMs::from_secs(5),
+            ..Limits::default()
+        },
+        progress.clone(),
+    ));
+    tokio::select! { _ = ready_rx => {}, _ = &mut client => panic!("upgrade ended prematurely") }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    let result = futures::poll!(&mut client);
+    tokio::time::resume();
+    stop_tx.send(()).unwrap();
+    joined(server).await;
+    let std::task::Poll::Ready(Err(error)) = result else {
+        panic!("upgrade outlived the connection deadline")
+    };
+    assert_eq!(error.kind, ErrorKind::Deadline);
+    assert!(progress.first_byte_written());
+}
+
+#[tokio::test]
+async fn ip_literal_connections_skip_dns_and_http_errors_carry_hsts_without_early_data() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = Destination::parse(&format!(
+        "https://127.0.0.1:{}/",
+        listener.local_addr().unwrap().port()
+    ))
+    .unwrap();
+    let dns = FakeDns::new(vec![]);
+    let net = network(&ca, &[target.origin().clone()], dns.clone());
+    let mut config = ca.server();
+    // Even a server offering early data and tickets cannot cause the client to use it.
+    std::sync::Arc::make_mut(&mut config).max_early_data_size = 1024;
+    std::sync::Arc::make_mut(&mut config).send_tls13_tickets = 2;
+    let acceptor = TlsAcceptor::from(config);
+    let server = tokio::spawn(async move {
+        for status in [200, 403] {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            assert!(stream.get_mut().1.early_data().is_none());
+            assert!(stream.get_ref().1.server_name().is_none());
+            read_http(&mut stream).await;
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                "max-age=0".parse().unwrap(),
+            );
+            tls::insert_hsts(&mut headers);
+            write_http(
+                &mut stream,
+                status,
+                &[(
+                    "strict-transport-security",
+                    headers[http::header::STRICT_TRANSPORT_SECURITY]
+                        .to_str()
+                        .unwrap(),
+                )],
+                b"response",
+            )
+            .await;
+        }
+    });
+    for status in [200, 403] {
+        let response = net
+            .send(
+                request(target.clone()),
+                Limits::default(),
+                SendProgress::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status.as_u16(), status);
+        assert_eq!(
+            response.headers[http::header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000; includeSubDomains"
+        );
+    }
+    assert_eq!(dns.calls.load(Ordering::SeqCst), 0);
+    joined(server).await;
+}
+
+#[tokio::test]
+async fn mutual_tls_refuses_a_client_without_an_identity() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let config = tls::server_config(
+        &ca.identity,
+        Some(TrustRoots::Private(vec![ca.root.clone()])),
+        ca.clock.clone(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        assert!(TlsAcceptor::from(config).accept(tcp).await.is_err());
+    });
+    assert!(
+        net.send(request(target), Limits::default(), SendProgress::default())
+            .await
+            .is_err()
+    );
+    joined(server).await;
+}
+
+#[tokio::test]
+async fn websocket_session_operations_outlive_the_upgrade_budget_but_have_an_idle_cap() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "wss", "/");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let acceptor = TlsAcceptor::from(ca.server());
+    let (send_tx, send_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let stream = acceptor.accept(tcp).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        send_rx.await.unwrap();
+        ws.send(WebSocketMessage::Binary(b"alive".to_vec().into()))
+            .await
+            .unwrap();
+        stop_rx.await.unwrap();
+    });
+    let mut ws = net
+        .connect_websocket(
+            target,
+            Limits {
+                connect_tls: DurationMs::from_secs(5),
+                absolute: DurationMs::from_secs(60),
+                ..Limits::default()
+            },
+            SendProgress::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    tokio::time::resume();
+    send_tx.send(()).unwrap();
+    assert_eq!(
+        ws.receive().await.unwrap().unwrap().into_data(),
+        &b"alive"[..]
+    );
+    let mut idle = Box::pin(ws.receive());
+    assert!(futures::poll!(&mut idle).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert_eq!(idle.await.err().unwrap().kind, ErrorKind::Deadline);
+    tokio::time::resume();
+    assert_eq!(ws.receive().await.err().unwrap().kind, ErrorKind::Deadline);
     stop_tx.send(()).unwrap();
     joined(server).await;
 }

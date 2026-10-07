@@ -17,12 +17,6 @@ use std::{sync::Arc, time::Duration};
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zeroize::Zeroizing;
 
-pub const TLS_PROVIDER: &str = "aws-lc-rs";
-pub const TLS_SUITES: &[&str] = &[
-    "TLS_AES_256_GCM_SHA384",
-    "TLS_AES_128_GCM_SHA256",
-    "TLS_CHACHA20_POLY1305_SHA256",
-];
 pub const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
 
 /// Apply to all HTTPS responses, including errors, at the HTTP surface boundary.

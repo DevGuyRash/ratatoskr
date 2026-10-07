@@ -29,9 +29,9 @@ impl Network {
         if destination.protocol() != Protocol::Wss {
             return Err(Error::new(ErrorKind::InvalidDestination));
         }
-        let (absolute, connect) = limits.deadlines()?;
+        let (_, connect) = limits.deadlines()?;
         let stream = self
-            .connect(destination.clone(), absolute, connect, progress.clone())
+            .connect(destination.clone(), connect, connect, progress.clone())
             .await?;
         let mut request = destination
             .url()
@@ -44,21 +44,25 @@ impl Network {
         let config = WebSocketConfig::default()
             .max_message_size(Some(limits.response_bytes))
             .max_frame_size(Some(limits.response_bytes));
-        let (socket, _) =
-            tokio_tungstenite::client_async_with_config(request, stream, Some(config))
-                .await
-                .map_err(|error| {
-                    let kind = match error {
-                        tungstenite::Error::Http(ref response)
-                            if response.status().is_redirection() =>
-                        {
-                            ErrorKind::Redirect
-                        }
-                        tungstenite::Error::Capacity(_) => ErrorKind::ResponseTooLarge,
-                        _ => ErrorKind::Transport,
-                    };
-                    Error::new(kind).with_progress(progress.first_byte_written())
-                })?;
+        let (socket, _) = tokio::time::timeout_at(
+            connect,
+            tokio_tungstenite::client_async_with_config(request, stream, Some(config)),
+        )
+        .await
+        .map_err(|_| Error::new(ErrorKind::Deadline).with_progress(progress.first_byte_written()))?
+        .map_err(|error| {
+            let kind = match error {
+                tungstenite::Error::Http(ref response) if response.status().is_redirection() => {
+                    ErrorKind::Redirect
+                }
+                tungstenite::Error::Capacity(_) => ErrorKind::ResponseTooLarge,
+                _ => {
+                    return crate::http_client::transport_error(&error)
+                        .with_progress(progress.first_byte_written());
+                }
+            };
+            Error::new(kind).with_progress(progress.first_byte_written())
+        })?;
         Ok(WebSocket { socket, limits })
     }
 }

@@ -93,6 +93,7 @@ impl Destination {
             "wss" => Protocol::Wss,
             "smtps" => Protocol::Smtps,
             "imaps" => Protocol::Imaps,
+            "smtp" | "imap" => return Err(Error::new(ErrorKind::CapabilityAbsent)),
             _ => return Err(Error::new(ErrorKind::InvalidDestination)),
         };
         let authority = rest.split(['/', '?']).next().unwrap_or_default();

@@ -30,7 +30,7 @@ impl Dns for SystemDns {
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>> {
         Box::pin(async move {
-            use hickory_resolver::proto::rr::{RData, RecordType};
+            use hickory_resolver::proto::rr::RecordType;
             let name = format!("{host}.");
             // lookup_ip's combined strategy suppresses an error in one family if the
             // other succeeds. A timeout/SERVFAIL must not hide denied AAAA answers.
@@ -38,23 +38,107 @@ impl Dns for SystemDns {
                 self.0.lookup(name.as_str(), RecordType::A),
                 self.0.lookup(name.as_str(), RecordType::AAAA)
             );
-            let mut addresses = Vec::new();
-            for result in [v4, v6] {
-                match result {
-                    Ok(records) => {
-                        for record in records.answers() {
-                            match &record.data {
-                                RData::A(ip) => addresses.push(IpAddr::V4(ip.0)),
-                                RData::AAAA(ip) => addresses.push(IpAddr::V6(ip.0)),
-                                _ => {}
-                            }
-                        }
+            merge_answers([v4, v6])
+        })
+    }
+}
+
+fn merge_answers(
+    results: [std::result::Result<hickory_resolver::lookup::Lookup, hickory_resolver::net::NetError>;
+        2],
+) -> Result<Vec<IpAddr>> {
+    use hickory_resolver::proto::rr::RData;
+    let mut addresses = Vec::new();
+    for result in results {
+        match result {
+            Ok(records) => {
+                for record in records.answers() {
+                    match &record.data {
+                        RData::A(ip) => addresses.push(IpAddr::V4(ip.0)),
+                        RData::AAAA(ip) => addresses.push(IpAddr::V6(ip.0)),
+                        _ => {}
                     }
-                    Err(error) if error.is_no_records_found() && !error.is_nx_domain() => {}
-                    Err(_) => return Err(Error::new(ErrorKind::Dns)),
                 }
             }
-            Ok(addresses)
-        })
+            Err(error) if error.is_no_records_found() && !error.is_nx_domain() => {}
+            Err(_) => return Err(Error::new(ErrorKind::Dns)),
+        }
+    }
+    Ok(addresses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_resolver::{
+        lookup::Lookup,
+        net::{DnsError, NetError, NoRecords},
+        proto::{
+            op::{Query, ResponseCode},
+            rr::{
+                Name, RData, RecordType,
+                rdata::{A, AAAA},
+            },
+        },
+    };
+
+    #[test]
+    fn merge_keeps_both_families_and_only_accepts_definitive_no_data() {
+        let name = Name::from_ascii("sink.test.").unwrap();
+        let a_query = Query::query(name.clone(), RecordType::A);
+        let aaaa_query = Query::query(name, RecordType::AAAA);
+        let a = Lookup::from_rdata(a_query.clone(), RData::A(A("8.8.8.8".parse().unwrap())));
+        let aaaa = Lookup::from_rdata(
+            aaaa_query.clone(),
+            RData::AAAA(AAAA("::1".parse().unwrap())),
+        );
+        let addresses = merge_answers([Ok(a.clone()), Ok(aaaa.clone())]).unwrap();
+        assert_eq!(
+            addresses,
+            ["8.8.8.8".parse::<IpAddr>().unwrap(), "::1".parse().unwrap()]
+        );
+        assert_eq!(
+            crate::NetworkPolicy::default()
+                .validate(
+                    crate::Destination::parse("https://sink.test").unwrap(),
+                    &addresses
+                )
+                .unwrap_err()
+                .kind,
+            ErrorKind::AddressDenied
+        );
+        let nodata = || NetError::from(NoRecords::new(aaaa_query.clone(), ResponseCode::NoError));
+        assert_eq!(
+            merge_answers([Ok(a.clone()), Err(nodata())]).unwrap(),
+            vec!["8.8.8.8".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            merge_answers([Err(nodata()), Ok(aaaa.clone())]).unwrap(),
+            vec!["::1".parse::<IpAddr>().unwrap()]
+        );
+        assert!(
+            merge_answers([Err(nodata()), Err(nodata())])
+                .unwrap()
+                .is_empty()
+        );
+        for error in [
+            NetError::from(DnsError::ResponseCode(ResponseCode::ServFail)),
+            NetError::from(DnsError::ResponseCode(ResponseCode::Refused)),
+            NetError::from(NoRecords::new(aaaa_query, ResponseCode::NXDomain)),
+            NetError::from(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        ] {
+            assert_eq!(
+                merge_answers([Ok(a.clone()), Err(error.clone())])
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Dns
+            );
+            assert_eq!(
+                merge_answers([Err(error), Ok(aaaa.clone())])
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Dns
+            );
+        }
     }
 }

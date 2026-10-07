@@ -40,6 +40,7 @@ impl Ca {
             "sink.test".to_owned(),
             "relay.test".to_owned(),
             "gateway.test".to_owned(),
+            "127.0.0.1".to_owned(),
         ])
         .unwrap();
         params.not_before = rcgen::date_time_ymd(2026, 1, 1);

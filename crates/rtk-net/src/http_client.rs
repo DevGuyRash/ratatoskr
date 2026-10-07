@@ -223,7 +223,7 @@ impl Connection {
     }
 }
 
-fn transport_error(error: &(dyn std::error::Error + 'static)) -> Error {
+pub(crate) fn transport_error(error: &(dyn std::error::Error + 'static)) -> Error {
     let mut current = Some(error);
     while let Some(error) = current {
         if let Some(error) = error.downcast_ref::<Error>() {

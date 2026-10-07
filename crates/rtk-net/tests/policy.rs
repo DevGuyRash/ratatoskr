@@ -211,3 +211,13 @@ fn mail_port_grants_do_not_authorize_https_or_websocket_sinks() {
     let mail = Destination::parse("smtps://sink.test").unwrap();
     assert!(policy.check_origin(&mail).is_ok());
 }
+
+#[test]
+fn starttls_only_mail_destinations_get_an_explicit_capability_refusal() {
+    for url in ["smtp://mail.test:587", "imap://mail.test:143"] {
+        assert_eq!(
+            Destination::parse(url).unwrap_err().outcome().to_string(),
+            "capability-absent"
+        );
+    }
+}
