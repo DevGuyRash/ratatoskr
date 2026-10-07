@@ -1,10 +1,12 @@
 //! Bundles (§5.1): signed frames as a file or a sequence of QR codes, for offline transport.
 //!
 //! A bundle is transport, not authority: its items are validated exactly as network delivery
-//! would validate them, and whoever carries it sees headers and never content. Freshness is not
+//! would validate them, and whoever carries it sees headers and never content. A decoded file is
+//! an [`UnverifiedBundle`] that shows neither stamp nor items until the exporter's signature on
+//! the manifest verifies and yields a [`Bundle`]. Freshness is not
 //! portable, so every bundle carries the exporter's high-water marks in a signed
 //! [`FreshnessStamp`]; the importer compares them with its own ([`FreshnessStamp::rolled_back`],
-//! [`FreshnessStamp::missing`]).
+//! [`FreshnessStamp::contradicted`], [`FreshnessStamp::missing`]).
 //!
 //! Limits (§5.1, §25 C1): at most 256 MiB, at most 100,000 items, at most 256 QR parts per
 //! sequence, and QR reassembly within 10 minutes. The parser checks the size before reading, and
@@ -12,7 +14,7 @@
 //! `bound-violated:<parameter>` and nothing is returned, so nothing can be partially applied.
 
 use rtk_codec::Limits;
-use rtk_crypto::SigningKey;
+use rtk_crypto::{SigningKey, VerifyingKey};
 use rtk_types::defaults::{
     BUNDLE_MAX_ITEMS, BUNDLE_MAX_QR_PARTS, BUNDLE_MAX_SIZE, BUNDLE_REASSEMBLY_TIMEOUT,
 };
@@ -99,42 +101,88 @@ pub enum Mark {
     Kt,
 }
 
+/// How an endpoint's head stands against a stamp's head at the same feed.
+enum Standing {
+    /// The endpoint's head is behind or equal: the stamp is no older than the endpoint.
+    Current,
+    /// The endpoint's head is ahead of the stamp's: applying the stamp would roll it back.
+    Ahead,
+    /// Both heads are at one position with different hashes: two histories, a fork.
+    Forked,
+}
+
+fn standing(endpoint: Option<(u64, [u8; 32])>, stamp: (u64, [u8; 32])) -> Standing {
+    match endpoint {
+        Some((position, _)) if position > stamp.0 => Standing::Ahead,
+        Some((position, hash)) if position == stamp.0 && hash != stamp.1 => Standing::Forked,
+        _ => Standing::Current,
+    }
+}
+
 impl FreshnessStamp {
-    /// The marks the endpoint holds higher than the stamp: importing state from this bundle would
-    /// roll them back, so the bundle is `bundle-stale` there and its content is history only.
+    /// Each mark's standing, in the order of [`Mark`]: the generations compare as integers, the
+    /// feed heads as `(position, hash)` and the KT head as `(tree size, root hash)`.
+    fn standings(&self, endpoint: &HighWaterMarks) -> [(Mark, Standing); 5] {
+        let integer = |held: Option<Generation>, stamped: Generation| match held {
+            Some(held) if held > stamped => Standing::Ahead,
+            _ => Standing::Current,
+        };
+        let feed = |held: Option<FeedHead>, stamped: FeedHead| {
+            standing(
+                held.map(|h| (h.position, h.hash)),
+                (stamped.position, stamped.hash),
+            )
+        };
+        [
+            (
+                Mark::SequencerGeneration,
+                integer(endpoint.sequencer_generation, self.sequencer_generation),
+            ),
+            (
+                Mark::PolicyGeneration,
+                integer(endpoint.policy_generation, self.policy_generation),
+            ),
+            (
+                Mark::BurnFeed,
+                feed(endpoint.burn_feed_head, self.burn_feed_head),
+            ),
+            (
+                Mark::RevocationFeed,
+                feed(endpoint.revocation_feed_head, self.revocation_feed_head),
+            ),
+            (
+                Mark::Kt,
+                standing(
+                    endpoint.kt_head.map(|h| (h.tree_size, h.root_hash)),
+                    (self.kt_head.tree_size, self.kt_head.root_hash),
+                ),
+            ),
+        ]
+    }
+
+    /// The marks importing this bundle's state would not move forward: the endpoint holds a
+    /// higher mark than the stamp, or a feed or KT head at the stamp's own position with a
+    /// different hash (a fork, also reported by [`Self::contradicted`]). The bundle is
+    /// `bundle-stale` there and its content is history only; an authority-bearing item is never
+    /// applied against such a mark.
     pub fn rolled_back(&self, endpoint: &HighWaterMarks) -> Vec<Mark> {
-        let mut marks = Vec::new();
-        if endpoint
-            .sequencer_generation
-            .is_some_and(|g| g > self.sequencer_generation)
-        {
-            marks.push(Mark::SequencerGeneration);
-        }
-        if endpoint
-            .policy_generation
-            .is_some_and(|g| g > self.policy_generation)
-        {
-            marks.push(Mark::PolicyGeneration);
-        }
-        if endpoint
-            .burn_feed_head
-            .is_some_and(|h| h.position > self.burn_feed_head.position)
-        {
-            marks.push(Mark::BurnFeed);
-        }
-        if endpoint
-            .revocation_feed_head
-            .is_some_and(|h| h.position > self.revocation_feed_head.position)
-        {
-            marks.push(Mark::RevocationFeed);
-        }
-        if endpoint
-            .kt_head
-            .is_some_and(|h| h.tree_size > self.kt_head.tree_size)
-        {
-            marks.push(Mark::Kt);
-        }
-        marks
+        self.standings(endpoint)
+            .into_iter()
+            .filter(|(_, standing)| !matches!(standing, Standing::Current))
+            .map(|(mark, _)| mark)
+            .collect()
+    }
+
+    /// The marks where the endpoint and the stamp name one position but different hashes: the
+    /// exporter, or whoever carried the bundle, presents a history that contradicts the
+    /// endpoint's own (an equivocated burn or revocation feed, or a KT split view). Never a
+    /// matter of staleness, so the importer reports it as a contradiction.
+    pub fn contradicted(&self, endpoint: &HighWaterMarks) -> Vec<Mark> {
+        self.standings(endpoint)
+            .into_iter()
+            .filter(|(_, standing)| matches!(standing, Standing::Forked))
+            .map(|(mark, _)| mark)
+            .collect()
     }
 
     /// The marks the endpoint has no value for: its content is `offline-stale` until it
@@ -208,10 +256,20 @@ impl Statement for BundleManifest {
     }
 }
 
-/// A bundle: the signed manifest and its items. Verify the manifest's signature with the
-/// exporter's device key before trusting the stamp.
+/// A bundle whose manifest signature has verified: only such a bundle exposes its stamp and its
+/// items. [`Bundle::seal`] builds one from the exporter's own key; [`UnverifiedBundle::verify`]
+/// yields one from a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
+    manifest: Signed<BundleManifest>,
+    items: Vec<BundleItem>,
+}
+
+/// A parsed bundle file whose manifest signature has not been verified. Its stamp and items are
+/// an attacker's until [`Self::verify`] succeeds, so it exposes neither; only the claimed
+/// exporter and space, which let the importer find the key to verify under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnverifiedBundle {
     manifest: Signed<BundleManifest>,
     items: Vec<BundleItem>,
 }
@@ -262,9 +320,9 @@ impl Bundle {
         })
     }
 
-    /// The signed manifest.
-    pub fn manifest(&self) -> &Signed<BundleManifest> {
-        &self.manifest
+    /// The manifest, with the freshness stamp the exporter signed.
+    pub fn manifest(&self) -> &BundleManifest {
+        &self.manifest.statement
     }
 
     /// The items.
@@ -284,9 +342,12 @@ impl Bundle {
         }
         Ok(bytes)
     }
+}
 
+impl UnverifiedBundle {
     /// Parse a bundle file within the limits; the manifest's item count and digest must match.
-    pub fn decode(bytes: &[u8]) -> Result<Bundle, ProtoError> {
+    /// The manifest's signature is not checked here: call [`Self::verify`].
+    pub fn decode(bytes: &[u8]) -> Result<UnverifiedBundle, ProtoError> {
         if bytes.len() > MAX_BUNDLE_LEN {
             return Err(ProtoError::BoundViolated(Param::BundleMaxSize));
         }
@@ -321,9 +382,31 @@ impl Bundle {
             };
             items.push(rtk_codec::from_slice_with_limits(item, limits)?);
         }
-        Ok(Bundle {
+        Ok(UnverifiedBundle {
             manifest: wire.manifest,
             items,
+        })
+    }
+
+    /// The device the manifest claims as exporter: where to look up the key for
+    /// [`Self::verify`]. Unauthenticated.
+    pub fn exporter(&self) -> DeviceId {
+        self.manifest.statement.exporter
+    }
+
+    /// The space the manifest claims. Unauthenticated.
+    pub fn space(&self) -> SpaceId {
+        self.manifest.statement.space
+    }
+
+    /// Verify the manifest's signature under the exporting device's key. The items are covered
+    /// by the signed digest checked at decode, so a verified bundle is exactly what the exporter
+    /// signed.
+    pub fn verify(self, exporter_key: &VerifyingKey) -> Result<Bundle, ProtoError> {
+        self.manifest.verify(exporter_key)?;
+        Ok(Bundle {
+            manifest: self.manifest,
+            items: self.items,
         })
     }
 }
@@ -381,8 +464,9 @@ pub struct QrPart {
 }
 
 impl QrPart {
-    /// Part `index` of `total` of sequence `sequence`. Refused when `total` is outside 1..=256 or
-    /// `index` is not below it.
+    /// Part `index` of `total` of sequence `sequence`. Refused when `total` is outside 1..=256, when
+    /// `index` is not below it, or when the part's encoding, envelope included, would exceed
+    /// [`MAX_QR_PART_LEN`]: a part that exists is a part [`Self::decode`] accepts.
     pub fn new(
         sequence: [u8; 16],
         index: u16,
@@ -395,12 +479,20 @@ impl QrPart {
         if index >= total {
             return Err(ProtoError::Invalid("QR part index"));
         }
-        Ok(QrPart {
+        let part = QrPart {
             sequence,
             index,
             total,
             data,
-        })
+        };
+        let len = rtk_codec::to_vec(&part)?.len();
+        if len > MAX_QR_PART_LEN {
+            return Err(ProtoError::FrameTooLarge {
+                len,
+                limit: MAX_QR_PART_LEN,
+            });
+        }
+        Ok(part)
     }
 
     /// The sequence this part belongs to.
@@ -464,7 +556,8 @@ impl TryFrom<RawQrPart> for QrPart {
 }
 
 /// Cut a bundle file into QR parts of at most `part_data_len` bytes each. Refused when that
-/// takes more than 256 parts.
+/// takes more than 256 parts, and when a part's encoding, envelope included, would exceed
+/// [`MAX_QR_PART_LEN`], so no part is produced that a scanner's [`QrPart::decode`] refuses.
 pub fn qr_parts(
     sequence: [u8; 16],
     bundle: &[u8],
