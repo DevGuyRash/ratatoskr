@@ -1,0 +1,423 @@
+use crate::authority::Right;
+use crate::error::{LinkForbiddenReason, PolicyError};
+use rtk_types::{Confidentiality, LinkLevel, ReachClass, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Link verbs from §13.5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinkVerb {
+    /// Read an immutable snapshot.
+    View,
+    /// Deposit to a drop box.
+    Post,
+    /// Redeem a guest membership ticket.
+    JoinGuest,
+    /// Redeem an enrollment ticket.
+    Enroll,
+}
+
+/// How a link is fetched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetrievalMode {
+    /// GET returns the object repeatedly until expiry/revocation.
+    Repeatable,
+    /// GET is metadata only; POST consumes the object once.
+    Once,
+}
+
+/// Declared gateway for L3 links.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayDeclaration {
+    /// Operator name, if independently declared.
+    pub operator: Option<String>,
+    /// Infrastructure statement, if independently declared.
+    pub infrastructure: Option<String>,
+    /// Whether it is independent of the host.
+    pub host_independent: bool,
+}
+
+impl GatewayDeclaration {
+    /// A gateway is independently declared only when all three statements hold.
+    pub fn independent(&self) -> bool {
+        self.host_independent
+            && self.operator.as_ref().is_some_and(|v| !v.trim().is_empty())
+            && self
+                .infrastructure
+                .as_ref()
+                .is_some_and(|v| !v.trim().is_empty())
+    }
+}
+
+/// Inputs to the normative §13.6 link verdict table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRequest {
+    /// Link level.
+    pub level: LinkLevel,
+    /// Verb.
+    pub verb: LinkVerb,
+    /// Repeatable or once retrieval.
+    pub retrieval: RetrievalMode,
+    /// Reader reach class.
+    pub reader: ReachClass,
+    /// Target space confidentiality.
+    pub target_confidentiality: Confidentiality,
+    /// Whether the target is direct, solo, or bridged-pair locked.
+    pub target_locked: bool,
+    /// Join links into host-confidential spaces need approve-on-redeem.
+    pub approve_on_redeem: bool,
+    /// Serving expiry; every link must have one.
+    pub expiry: Option<Timestamp>,
+    /// Creation time.
+    pub now: Timestamp,
+    /// Whether the immutable snapshot contains view-once/after-n-reads content.
+    pub contains_view_once: bool,
+    /// Whether it contains a secret envelope.
+    pub contains_secret: bool,
+    /// Whether a time-based trigger is present.
+    pub earliest_trigger: Option<Timestamp>,
+    /// Creator's derivative consent.
+    pub author_allows: bool,
+    /// Rights this link would carry (the ceiling list must always be empty).
+    pub ceiling_rights: BTreeSet<Right>,
+    /// A chosen passphrase is outside the identity layer.
+    pub passphrase_outside_identity: bool,
+    /// A passphrase is the only protection for a host-stored key.
+    pub passphrase_only: bool,
+    /// A secret appeared in a query string.
+    pub secret_in_query: bool,
+    /// A credential appeared in a URL path.
+    pub credential_in_path: bool,
+    /// A secret or ticket was sent through a shortener.
+    pub through_shortener: bool,
+    /// Fetching would perform an operation.
+    pub action_link: bool,
+    /// GET consumes state.
+    pub consuming_get: bool,
+    /// L3 gateway declaration.
+    pub gateway: Option<GatewayDeclaration>,
+    /// A GET-only reader cannot use once mode.
+    pub get_only_reader: bool,
+}
+
+impl Default for LinkRequest {
+    fn default() -> Self {
+        Self {
+            level: LinkLevel::L0,
+            verb: LinkVerb::View,
+            retrieval: RetrievalMode::Repeatable,
+            reader: ReachClass::R0,
+            target_confidentiality: Confidentiality::Sealed,
+            target_locked: false,
+            approve_on_redeem: false,
+            expiry: None,
+            now: Timestamp::UNIX_EPOCH,
+            contains_view_once: false,
+            contains_secret: false,
+            earliest_trigger: None,
+            author_allows: true,
+            ceiling_rights: BTreeSet::new(),
+            passphrase_outside_identity: false,
+            passphrase_only: false,
+            secret_in_query: false,
+            credential_in_path: false,
+            through_shortener: false,
+            action_link: false,
+            consuming_get: false,
+            gateway: None,
+            get_only_reader: false,
+        }
+    }
+}
+
+/// The four normative verdict classes plus the explicit unavailable/not-provided cases.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkVerdict {
+    /// Safe on the declared native/local opening path.
+    SafeOnOpeningPath,
+    /// Works, but the object is a labeled confidentiality downgrade.
+    LabeledDowngrade(String),
+    /// The combination is forbidden.
+    Forbidden(LinkForbiddenReason),
+    /// No such mechanism exists (L4/broker plaintext).
+    NotProvided,
+    /// The reader cannot perform this path (for example once on GET-only).
+    NotAvailable,
+    /// No host-proof option exists for this reader.
+    NotHostProof,
+    /// Preferred holder-bound request signature path.
+    PreferredHolderBound,
+}
+
+/// A verdict and the serving label it earns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkDecision {
+    /// Verdict table result.
+    pub verdict: LinkVerdict,
+    /// Optional resulting confidentiality label.
+    pub label: Option<String>,
+}
+
+/// Rights that no link may ever grant.
+pub fn link_rights_ceiling() -> BTreeSet<Right> {
+    [
+        "invite",
+        "admit",
+        "declassify",
+        "spend",
+        "project",
+        "burn",
+        "role:create",
+        "role:edit",
+        "space:admin",
+        "wake:multicast",
+        "mention:all",
+        "request:root",
+        "list",
+        "bridge:attach",
+        "secret:create",
+        "secret:share",
+        "call:start",
+        "template:apply",
+    ]
+    .into_iter()
+    .map(Right::from)
+    .collect()
+}
+
+/// Whether a candidate right is on the link ceiling list.
+pub fn link_grants_allowed(rights: &BTreeSet<Right>) -> bool {
+    let ceiling = link_rights_ceiling();
+    rights.iter().all(|right| {
+        !ceiling.contains(right)
+            && !right.as_str().starts_with("spend:")
+            && !right.as_str().starts_with("link:create")
+            && !right.as_str().starts_with("webhook:")
+            && !right.as_str().starts_with("wake:")
+            && !right.as_str().starts_with("role:")
+    })
+}
+
+/// Evaluate all cells of §13.6 in a fail-closed order.
+pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError> {
+    if request.expiry.is_none() {
+        return Err(PolicyError::LinkForbidden(LinkForbiddenReason::NoExpiry));
+    }
+    if let Some(expiry) = request.expiry {
+        if expiry < request.now {
+            return Err(PolicyError::PolicyDenied);
+        }
+        let max = match request.level {
+            LinkLevel::L0 => rtk_types::defaults::LINK_L0_LIFETIME,
+            LinkLevel::L1 => rtk_types::defaults::LINK_L1_LIFETIME,
+            LinkLevel::L2 => rtk_types::defaults::LINK_L2_LIFETIME,
+            LinkLevel::L3 => rtk_types::defaults::LINK_L3_LIFETIME,
+        };
+        if expiry.saturating_since(request.now) > max {
+            return Err(PolicyError::BoundViolated(match request.level {
+                LinkLevel::L0 => rtk_types::Param::LinkL0Lifetime,
+                LinkLevel::L1 => rtk_types::Param::LinkL1Lifetime,
+                LinkLevel::L2 => rtk_types::Param::LinkL2Lifetime,
+                LinkLevel::L3 => rtk_types::Param::LinkL3Lifetime,
+            }));
+        }
+    }
+    if !request.ceiling_rights.is_empty() && !link_grants_allowed(&request.ceiling_rights) {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::CeilingRight,
+        ));
+    }
+    if request.contains_view_once {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::ViewOnceSnapshot,
+        ));
+    }
+    if request.contains_secret {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::SecretSnapshot,
+        ));
+    }
+    if !request.author_allows {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::AuthorConsent,
+        ));
+    }
+    if request.passphrase_outside_identity {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::PassphraseOutsideIdentityLayer,
+        ));
+    }
+    if request.passphrase_only {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::PassphraseOnly,
+        ));
+    }
+    if request.secret_in_query {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::SecretInQuery,
+        ));
+    }
+    if request.credential_in_path {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::CredentialInPath,
+        ));
+    }
+    if request.through_shortener {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::SecretThroughShortener,
+        ));
+    }
+    if request.action_link {
+        return Err(PolicyError::LinkForbidden(LinkForbiddenReason::ActionLink));
+    }
+    if request.consuming_get {
+        return Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::ConsumingGet,
+        ));
+    }
+    if request.retrieval == RetrievalMode::Once && request.get_only_reader {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::NotAvailable,
+            label: None,
+        });
+    }
+
+    if matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+        if request.target_locked {
+            return Err(PolicyError::LinkForbidden(
+                LinkForbiddenReason::JoinLockedSpace,
+            ));
+        }
+        if request.target_confidentiality == Confidentiality::Sealed && !request.approve_on_redeem {
+            return Err(PolicyError::LinkForbidden(
+                LinkForbiddenReason::JoinHostConfidentialWithoutApproval,
+            ));
+        }
+    }
+
+    match request.level {
+        LinkLevel::L0 => Ok(LinkDecision {
+            verdict: LinkVerdict::SafeOnOpeningPath,
+            label: None,
+        }),
+        LinkLevel::L1 | LinkLevel::L2 => {
+            if request.reader < ReachClass::R2 {
+                return Ok(LinkDecision {
+                    verdict: LinkVerdict::NotHostProof,
+                    label: None,
+                });
+            }
+            let verdict = if request.earliest_trigger.is_some() {
+                LinkVerdict::LabeledDowngrade(
+                    "serving expiry only; acquired copies are not recalled".to_owned(),
+                )
+            } else {
+                LinkVerdict::SafeOnOpeningPath
+            };
+            Ok(LinkDecision {
+                verdict,
+                label: Some("sealed".to_owned()),
+            })
+        }
+        LinkLevel::L3 => {
+            if request.reader < ReachClass::R1 {
+                return Err(PolicyError::UnsupportedForReachClass);
+            }
+            let Some(gateway) = request.gateway.as_ref() else {
+                return Ok(LinkDecision {
+                    verdict: LinkVerdict::NotHostProof,
+                    label: None,
+                });
+            };
+            if !gateway.independent() {
+                if request.target_confidentiality == Confidentiality::Sealed {
+                    return Err(PolicyError::LinkForbidden(
+                        LinkForbiddenReason::HostOperatedGateway,
+                    ));
+                }
+                return Ok(LinkDecision {
+                    verdict: LinkVerdict::LabeledDowngrade(
+                        "gateway operator and services read plaintext".to_owned(),
+                    ),
+                    label: Some("transparent".to_owned()),
+                });
+            }
+            Ok(LinkDecision {
+                verdict: LinkVerdict::LabeledDowngrade(
+                    "gateway operator and reader services read plaintext".to_owned(),
+                ),
+                label: Some("transparent".to_owned()),
+            })
+        }
+    }
+}
+
+/// The guest role granted by a join link: named-thread send only, no wake or ceiling rights.
+pub fn guest_rights() -> BTreeSet<Right> {
+    [Right::from("send")].into_iter().collect()
+}
+
+/// A link's immutable scope is fixed at creation and cannot grow later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkScope {
+    /// Canonical `(seq, header_digest)` entries encoded by the endpoint.
+    #[serde(with = "serde_bytes")]
+    pub digest: Vec<u8>,
+}
+
+/// Join mode label effect from §13.2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinLabel {
+    /// Admission is host-independent.
+    HostConfidential,
+    /// Admission can be satisfied by the host/admission agent.
+    OpenSealed,
+}
+
+/// Join-policy inputs and output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinPolicy {
+    /// The selected mode.
+    pub mode: rtk_proto::JoinMode,
+    /// Target confidentiality.
+    pub confidentiality: Confidentiality,
+    /// Whether admission can be independently verified.
+    pub host_independent_admission: bool,
+}
+
+/// A join attempt outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinDecision {
+    /// A request may enter the airlock.
+    RequestAccepted,
+    /// An invite is required.
+    InviteRequired,
+    /// Explicit auto-admit path.
+    AutoAdmit,
+    /// The selected mode rejects requests.
+    NotAdmitted,
+}
+
+/// Evaluate join mode and its label consequence.
+pub fn evaluate_join_policy(
+    policy: &JoinPolicy,
+    is_join_request: bool,
+) -> (JoinDecision, JoinLabel) {
+    let decision = match (policy.mode, is_join_request) {
+        (rtk_proto::JoinMode::RequestToJoin, true) => JoinDecision::RequestAccepted,
+        (rtk_proto::JoinMode::InviteOnly, true) => JoinDecision::NotAdmitted,
+        (rtk_proto::JoinMode::AutoAdmit, true) => JoinDecision::AutoAdmit,
+        (_, false) => JoinDecision::InviteRequired,
+    };
+    let label = if policy.confidentiality == Confidentiality::Sealed
+        && policy.host_independent_admission
+        && policy.mode != rtk_proto::JoinMode::AutoAdmit
+    {
+        JoinLabel::HostConfidential
+    } else {
+        JoinLabel::OpenSealed
+    };
+    (decision, label)
+}

@@ -1,4 +1,67 @@
-//! Decisions: roles, grants, capability tokens, operation registry, consent, templates.
+//! Pure policy decisions for roles, grants, capability delegation, consent, links, templates,
+//! approvals and enforcement classes.
 //!
-//! PRD: §6.4, §6.15, §12, §13.5.
+//! This crate implements the policy portions of PRD §6.4/§6.9/§6.15, §12, §13.2/§13.5–§13.6,
+//! §14.1/§14.9, §19 F1/F3 and the §4.10 capability-token contract. It is tier 1: every decision
+//! takes an explicit [`rtk_types::Timestamp`] and any randomness through [`rtk_crypto::Rng`].
+//! No function reads a clock, performs I/O, or draws OS randomness.
+//!
+//! Downstream crates use [`effective_authority`] at every boundary, [`OperationRegistry`] for the
+//! one operation registry, [`verify_capability`] and [`CapabilityIssuer`] for Biscuit tokens,
+//! [`evaluate_consent`] for the order-independent consent lattice, [`evaluate_link`] for the
+//! §13.6 verdict table, [`TemplateDocument`] for signed space templates, and [`enforcement_map`]
+//! for the normative X0–X2 map.
 #![forbid(unsafe_code)]
+
+mod approval;
+mod authority;
+mod consent;
+mod enforcement;
+mod error;
+mod links;
+mod operation;
+mod roles;
+mod templates;
+mod token;
+
+pub use approval::{
+    ApprovalContext, ApprovalDecision, ApprovalProfile, ApprovalRequirement, CeremonyRequired,
+    ceremony_required, evaluate_approval, require_human_separation,
+};
+pub use authority::{
+    AuthorityConjunct, AuthorityInput, AuthorizationDecision, Boundary, Constraint, Delegate,
+    GrantTarget, InheritedConstraints, MandatoryRestrictions, MemberDeclaration, OperationRequest,
+    ROLE_DOCUMENT, ReadGrant, Right, RoleDocument, ScopedGrant, SpaceMinimums,
+    controller_separation_satisfies, effective_authority, proposal_digest, proposal_id,
+};
+pub use consent::{
+    AgentConsentPolicy, ConsentProjection, ConsentResult, ConsentWorld, DerivativeExportDecision,
+    ProjectionStore, bridge_target_matches, default_consent, evaluate_consent,
+    evaluate_derivative_export, evaluate_private_consent, is_non_waivable, merge_narrowings,
+    reference_agent_manifest, renew_allow_rule, validate_agent_bridge_opt_in, validate_narrowing,
+};
+pub use enforcement::{
+    EnforcementMapRow, EnforcementReport, EnforcementStatus, SENDER_PRIVACY_STATEMENT,
+    check_space_minimum, enforcement_map, enforcement_map_row, enforcement_status,
+    permits_contained_secret, permits_s2, template_floor_right,
+};
+pub use error::{LinkForbiddenReason, PolicyError};
+pub use links::{
+    GatewayDeclaration, JoinDecision, JoinLabel, JoinPolicy, LinkDecision, LinkRequest, LinkScope,
+    LinkVerb, LinkVerdict, RetrievalMode, evaluate_join_policy, evaluate_link, guest_rights,
+    link_grants_allowed, link_rights_ceiling,
+};
+pub use operation::{ArgsSchema, OperationDescriptor, OperationRegistry};
+pub use roles::{
+    InFlightAuthority, ReplacementAuthority, RoleChangeEffect, RoleEditKind, RoleEditRecord,
+    apply_role_edit, replace_authority,
+};
+pub use templates::{
+    ControllerProfile, ORG_TEMPLATE, RELEASE_TEMPLATE, SpaceTemplate, TemplateDocument,
+    TemplateFloor, TemplatePolicy, TemplatePreview, TemplatePublisher, validate_template_floor,
+};
+pub use token::{
+    Attenuation, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
+    DelegatedCapability, MAX_FACTS, MAX_ITERATIONS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification,
+    verify_capability,
+};
