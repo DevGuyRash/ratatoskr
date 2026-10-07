@@ -342,3 +342,39 @@ fn a_reply_is_one_reference_into_the_same_space() {
     );
     assert_eq!(back.attachments[0].sealed.key.expose_secret(), &[22; 32]);
 }
+
+#[test]
+fn secret_names_policies_and_uses_never_reach_broker_visible_records() {
+    let keys = keys();
+    let canary = "canary-secret-9c1";
+    let mut secret = secret_payload();
+    secret.handle = rtk_types::SecretHandle::new(
+        handle_id(),
+        format!("{canary}-name"),
+        rtk_types::SecretKind::Token,
+        vec![rtk_types::HandleUse {
+            name: format!("bound:{canary}:get"),
+            class: rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra1),
+            enforcement: rtk_types::EnforcementClass::X2,
+        }],
+        None,
+        at(1),
+        Vec::new(),
+    );
+    secret.policy = canary.as_bytes().to_vec();
+    let body = SealedBody::new(Payload::Secret(secret), franking_key());
+    let sent = send(&keys, header(Kind::Secret, OpClass::Inform), &body, &[2048]);
+
+    // What the host sees: the header (`kind: secret`), the annotation, and attempt metadata.
+    let mut visible = rtk_codec::to_vec(&sent.deliver.header).unwrap();
+    visible.extend(rtk_codec::to_vec(&sent.deliver.annotation).unwrap());
+    for (_, event) in evidence_events(&keys) {
+        visible.extend(event.to_body().unwrap());
+    }
+    assert!(
+        !visible
+            .windows(canary.len())
+            .any(|w| w == canary.as_bytes())
+    );
+    assert_eq!(sent.deliver.header.statement.kind, Kind::Secret);
+}
