@@ -85,6 +85,16 @@ impl RecipientCopy {
         now: Timestamp,
         facts: TriggerFacts,
     ) -> Result<CopyDecision, Error> {
+        // The current envelope alone authorizes C. Obsolete event evidence cannot postpone
+        // this independent, absolute deadline while the driver refreshes a policy projection.
+        let facts = if envelope
+            .ceiling_at(self.sequenced_at)?
+            .is_some_and(|at| now >= at)
+        {
+            TriggerFacts::default()
+        } else {
+            facts
+        };
         if facts.target.is_some_and(|target| target != self.target)
             || facts.principal.is_some_and(|p| p != self.principal)
         {

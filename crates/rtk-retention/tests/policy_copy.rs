@@ -855,3 +855,28 @@ fn local_consumption_does_not_swallow_a_later_global_burn() {
         BurnDecision::Delete(BurnCause::Trigger(AtTime { at: day(1) }))
     );
 }
+
+#[test]
+fn ceiling_does_not_wait_for_obsolete_trigger_evidence_to_refresh() {
+    let mut f = Fixture::new([AfterAck]);
+    f.receipts
+        .push(f.receipt(rtk_proto::ReceiptKind::AcknowledgedByAgent, time(1)));
+    let authorization = rtk_proto::BurnAuthorization::AcknowledgmentBased {
+        acknowledgments: vec![rtk_retention::integrity::receipt_digest(&f.receipts[0]).unwrap()],
+    };
+    let old_facts = rtk_retention::integrity::verify_trigger_authorization(
+        &f.header,
+        &authorization,
+        &f.context(),
+        time(1),
+    )
+    .unwrap();
+    let current = f.envelope.legal_hold(DurationMs::from_days(1)).unwrap();
+    let mut copy = RecipientCopy::new(f.annotation.statement.message_ref(), principal(2), time(0));
+    let decision = copy
+        .deliver(&current, &f.header.statement.burn_class, day(90), old_facts)
+        .unwrap();
+    assert_eq!(decision.burn, BurnDecision::Delete(BurnCause::Ceiling));
+    assert_eq!(decision.sender_outcome, Some(Outcome::ExpiredUndelivered));
+    assert_eq!(decision.refusal, Some(Outcome::BurnedBeforeDelivery));
+}
