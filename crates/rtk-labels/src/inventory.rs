@@ -1,14 +1,25 @@
 //! MLS leaves and signed, sealed member declarations (§7.5). Signatures authenticate the
 //! statement's issuer, never the truth of its plaintext-path claims.
 use crate::{Epoch, Error};
-use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
-use rtk_proto::{Admitter, BridgeMode, DeviceCertificate, Signed, Statement};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey, sha256};
+use rtk_proto::{BridgeMode, DeviceCertificate, Signed, Statement};
 use rtk_types::{
     CustodianClass, DelegateClass, DeviceId, DurationMs, EnforcementClass, Generation,
     OperatingParty, OrgId, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn valid_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && value.chars().all(|ch| !ch.is_control())
+}
+
+fn escaped_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { '�' } else { ch })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DestinationId(pub [u8; 16]);
@@ -37,6 +48,13 @@ impl Placement {
             }
         }
     }
+}
+
+pub fn host_operated_for(
+    destination: &Destination,
+    host_parties: &BTreeSet<OperatingParty>,
+) -> bool {
+    destination.placement.host_operated(host_parties)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,11 +103,23 @@ pub struct Destination {
     pub placement: Placement,
 }
 impl Destination {
+    /// Destination IDs are content-addressed so an approved ID cannot be reused for a different
+    /// name, kind, operator, or infrastructure.
+    pub fn expected_id(&self) -> Result<DestinationId, Error> {
+        let bytes = rtk_codec::to_vec(&(&self.name, &self.kind, &self.placement))
+            .map_err(|_| Error::invalid("destination identity encoding"))?;
+        let digest = sha256(&bytes);
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        Ok(DestinationId(id))
+    }
+
     pub fn display_name(&self) -> String {
         match &self.kind {
             DestinationKind::Bridge { mode, platform } => format!(
-                "{platform} \"{}\" via {} bridge",
-                self.name,
+                "{} \"{}\" via {} bridge",
+                escaped_text(platform),
+                escaped_text(&self.name),
                 match mode {
                     BridgeMode::Mirror => "mirror",
                     BridgeMode::RelaySealed => "relay-sealed",
@@ -97,8 +127,10 @@ impl Destination {
                 }
             ),
             DestinationKind::Projection { space } => format!("projection to {space}"),
-            DestinationKind::CredentialProxy => format!("org proxy \"{}\"", self.name),
-            _ => self.name.clone(),
+            DestinationKind::CredentialProxy => {
+                format!("org proxy \"{}\"", escaped_text(&self.name))
+            }
+            _ => escaped_text(&self.name),
         }
     }
 }
@@ -122,15 +154,6 @@ pub struct CryptographicMembershipInventory {
 impl CryptographicMembershipInventory {
     pub fn new(epoch: Epoch, members: Vec<Member>) -> Self {
         Self { epoch, members }
-    }
-    pub fn devices(&self) -> impl Iterator<Item = DeviceId> + '_ {
-        self.members.iter().map(|m| m.certificate.device)
-    }
-    pub fn principals(&self) -> BTreeSet<PrincipalId> {
-        self.members
-            .iter()
-            .map(|m| m.certificate.principal)
-            .collect()
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,12 +296,17 @@ impl SequencedDeclaration {
             &VerifyingKey,
             EnforcementClass,
             bool,
+            &OrgId,
         )>,
     ) -> Result<Self, Error> {
         let d = declaration
             .verify(key)
             .map_err(|_| Error::new(Outcome::SignatureInvalid, "egress declaration"))?;
         if d.refresh_interval == DurationMs::ZERO
+            || d.refresh_interval > DurationMs::from_days(30)
+            || d.destinations.len() > 64
+            || d.unmediated_paths.len() > 64
+            || d.unknown_paths.len() > 64
             || d.destinations
                 .iter()
                 .map(|d| d.id)
@@ -287,25 +315,59 @@ impl SequencedDeclaration {
                 != d.destinations.len()
         {
             return Err(Error::invalid(
-                "declaration interval or duplicate destination",
+                "declaration limits or duplicate destination",
             ));
         }
-        let assurance = if let Some((attestation, org_key, class, org_managed)) = local {
-            let a = attestation
-                .verify(org_key)
-                .map_err(|_| Error::new(Outcome::SignatureInvalid, "org egress attestation"))?;
-            let digest = rtk_proto::tagged_digest("ratatoskr.egress-declaration", d)
-                .map_err(|_| Error::invalid("declaration digest"))?;
-            if a.declaration_digest != digest || class != EnforcementClass::X2 || !org_managed {
-                return Err(Error::new(
-                    Outcome::PolicyDenied,
-                    "locally-enforced needs X2 and an org-managed policy co-signed by that org",
-                ));
+        for destination in &d.destinations {
+            if destination.expected_id()? != destination.id || !valid_text(&destination.name, 256) {
+                return Err(Error::invalid("destination identity or name is invalid"));
             }
-            EgressAssurance::LocallyEnforced
-        } else {
-            EgressAssurance::Declared
-        };
+            match &destination.kind {
+                DestinationKind::Bridge { platform, .. }
+                | DestinationKind::Notify { platform, .. }
+                    if !valid_text(platform, 128) =>
+                {
+                    return Err(Error::invalid("destination platform is invalid"));
+                }
+                DestinationKind::Notify { event_types, .. } if event_types.len() > 32 => {
+                    return Err(Error::invalid("too many notify event types"));
+                }
+                DestinationKind::Notify { event_types, .. }
+                    if event_types.iter().any(|event| !valid_text(event, 64)) =>
+                {
+                    return Err(Error::invalid("notify event type is invalid"));
+                }
+                _ => {}
+            }
+        }
+        if d.unmediated_paths
+            .iter()
+            .chain(d.unknown_paths.iter())
+            .any(|path| !valid_text(path, 256))
+        {
+            return Err(Error::invalid("declaration path is invalid"));
+        }
+        let assurance =
+            if let Some((attestation, org_key, class, org_managed, managing_org)) = local {
+                let a = attestation
+                    .verify(org_key)
+                    .map_err(|_| Error::new(Outcome::SignatureInvalid, "org egress attestation"))?;
+                let digest = rtk_proto::tagged_digest("ratatoskr.egress-declaration", d)
+                    .map_err(|_| Error::invalid("declaration digest"))?;
+                if a.org != *managing_org
+                    || a.declaration_digest != digest
+                    || class != EnforcementClass::X2
+                    || !org_managed
+                {
+                    return Err(Error::new(
+                        Outcome::PolicyDenied,
+                        "locally-enforced needs X2 and an org-managed policy co-signed by that org",
+                    ));
+                }
+                EgressAssurance::LocallyEnforced
+            } else {
+                EgressAssurance::Declared
+            };
         Ok(Self {
             declaration,
             sequence,
@@ -379,39 +441,6 @@ pub enum ExpansionPolicy {
     Notify,
     Hold,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExpansionConfirmation {
-    None,
-    HumanCeremony,
-    AgentPolicy,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DestinationState {
-    Draft,
-    Published,
-    Sequenced,
-    Usable,
-}
-/// A destination is usable only after the signed declaration's control message has a sequence.
-pub fn advance_destination(
-    state: DestinationState,
-    sequenced: bool,
-) -> Result<DestinationState, Error> {
-    match (state, sequenced) {
-        (DestinationState::Draft, false) => Ok(DestinationState::Published),
-        (DestinationState::Published, true) => Ok(DestinationState::Sequenced),
-        (DestinationState::Sequenced, true) => Ok(DestinationState::Usable),
-        (DestinationState::Usable, true) => Ok(DestinationState::Usable),
-        (DestinationState::Published, false) | (DestinationState::Draft, true) => Err(Error::new(
-            Outcome::JournalUnavailable,
-            "destination declaration is not sequenced",
-        )),
-        (DestinationState::Sequenced, false) | (DestinationState::Usable, false) => Err(
-            Error::new(Outcome::Fenced, "destination sequencing regressed"),
-        ),
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressExpansion {
     pub event: String,
@@ -423,12 +452,10 @@ pub fn expansion(
     before: &BTreeSet<DestinationId>,
     after: &BTreeSet<DestinationId>,
     policy: ExpansionPolicy,
-    confirmation: ExpansionConfirmation,
+    confirmed: bool,
 ) -> EgressExpansion {
     let added: BTreeSet<_> = after.difference(before).copied().collect();
-    let paused = !added.is_empty()
-        && policy == ExpansionPolicy::Hold
-        && confirmation == ExpansionConfirmation::None;
+    let paused = !added.is_empty() && policy == ExpansionPolicy::Hold && !confirmed;
     EgressExpansion {
         event: "egress-expansion".into(),
         added,
@@ -440,6 +467,7 @@ pub fn expansion(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DeclarationView {
     pub member: PrincipalId,
+    pub device: DeviceId,
     pub freshness: DeclarationFreshness,
     pub age: Option<DurationMs>,
     pub assurance: Option<EgressAssurance>,
@@ -475,7 +503,7 @@ impl PlaintextInventory {
         for n in &self.notify {
             text.push_str(&format!(
                 " Activity of this space is reported to {} for {} member{} (notify).",
-                n.destination,
+                escaped_text(&n.destination),
                 n.members,
                 if n.members == 1 { "" } else { "s" }
             ));
@@ -493,11 +521,28 @@ impl PlaintextInventory {
             ));
         }
         for m in &self.members {
+            let state = match m.freshness {
+                DeclarationFreshness::Current => "current",
+                DeclarationFreshness::Stale => "stale",
+                DeclarationFreshness::Missing => "missing",
+            };
+            let age = m.age.map_or_else(
+                || "unknown age".into(),
+                |age| format!("{}ms old", age.as_millis()),
+            );
+            text.push_str(&format!(
+                " Member {}/{}: {state} ({age}).",
+                m.member, m.device
+            ));
             if !m.unknown_paths.is_empty() {
                 text.push_str(&format!(
                     " Unknown paths for {}: {}.",
                     m.member,
-                    m.unknown_paths.join(", ")
+                    m.unknown_paths
+                        .iter()
+                        .map(|path| escaped_text(path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
         }
@@ -507,25 +552,32 @@ impl PlaintextInventory {
 }
 /// No declaration mutates `roster`. Unknown declarations cannot inject extra members.
 pub fn plaintext_inventory(
+    space: SpaceId,
     roster: &[Member],
     declarations: &[SequencedDeclaration],
-    generations: &BTreeMap<PrincipalId, Generation>,
+    generations: &BTreeMap<(PrincipalId, DeviceId), Generation>,
     now: Timestamp,
 ) -> PlaintextInventory {
     let mut destinations: BTreeMap<String, BTreeSet<PrincipalId>> = BTreeMap::new();
     let mut notify: BTreeMap<String, BTreeSet<PrincipalId>> = BTreeMap::new();
     let mut members = vec![];
-    for member in roster
+    for (member, device) in roster
         .iter()
-        .map(|m| m.certificate.principal)
+        .map(|m| (m.certificate.principal, m.certificate.device))
         .collect::<BTreeSet<_>>()
     {
         let current = declarations
             .iter()
-            .filter(|d| d.declaration().member == member)
+            .filter(|d| {
+                let declaration = d.declaration();
+                declaration.space == space
+                    && declaration.member == member
+                    && declaration.device == device
+            })
             .max_by_key(|d| d.sequence);
         let mut view = DeclarationView {
             member,
+            device,
             freshness: DeclarationFreshness::Missing,
             age: None,
             assurance: None,
@@ -534,7 +586,7 @@ pub fn plaintext_inventory(
         if let Some(d) = current {
             let raw = d.declaration();
             view.freshness = generations
-                .get(&member)
+                .get(&(member, device))
                 .map_or(DeclarationFreshness::Stale, |g| d.freshness(*g, now));
             view.age = now.checked_since(raw.issued_at);
             view.assurance = Some(d.assurance);
@@ -587,7 +639,19 @@ pub fn plaintext_inventory(
     }
 }
 
-/// The admitting signer is carried unchanged from the tier-0 certificate.
-pub fn admitting_signer(member: &Member) -> Admitter {
-    member.certificate.admitted_by
+#[cfg(test)]
+mod property_tests {
+    use super::valid_text;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn untrusted_declaration_text_is_bounded(value in any::<String>()) {
+            let accepted = valid_text(&value, 256);
+            prop_assert_eq!(
+                accepted,
+                !value.is_empty() && value.len() <= 256 && value.chars().all(|ch| !ch.is_control())
+            );
+        }
+    }
 }

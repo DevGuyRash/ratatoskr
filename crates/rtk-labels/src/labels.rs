@@ -4,13 +4,14 @@ use crate::{
     inventory::{Destination, Member, PlaintextInventory},
     ledger::ExportedObjects,
 };
-use rtk_proto::{DisclosedObject, LedgerId};
+use rtk_proto::{Admitter, DisclosedObject, LedgerId};
 use rtk_types::{
-    ClientClass, ConfidentialityLabel, DurationMs, Generation, OperatingParty, Outcome, Param, Seq,
-    Timestamp, defaults::Value,
+    ClientClass, ConfidentialityLabel, DeviceId, DurationMs, Generation, OperatingParty, Outcome,
+    Param, Seq, Timestamp, defaults::Value,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisclosurePath {
@@ -166,8 +167,8 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
             add(
                 Some(DisclosurePath::FraudulentDevice),
                 format!(
-                    "admitted by {:?} enrollment (same party as host)",
-                    member.certificate.admitted_by
+                    "admitted by {} enrollment (same party as host)",
+                    admitter_text(member.certificate.admitted_by)
                 ),
             );
         }
@@ -223,7 +224,7 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
         .violated_bounds
         .iter()
         .copied()
-        .filter(|p| p.spec().kind == rtk_types::defaults::BoundKind::Security)
+        .filter(|p| matches!(p, Param::KtMaxStaleness | Param::KtWitnessK))
         .collect::<BTreeSet<_>>();
     for (p, v) in [
         (
@@ -258,6 +259,26 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
     }
 }
 
+fn weakening_devices(input: &LabelInputs) -> BTreeSet<DeviceId> {
+    input
+        .roster
+        .iter()
+        .filter(|member| {
+            member.admission.host_satisfiable()
+                || member.certificate.client_class == ClientClass::HostTrusting
+        })
+        .map(|member| member.certificate.device)
+        .collect()
+}
+
+fn admitter_text(admitter: Admitter) -> String {
+    match admitter {
+        Admitter::Device(device) => format!("device {device}"),
+        Admitter::RecoverySigner(principal) => format!("recovery signer {principal}"),
+        Admitter::OrgEnrollment(org) => format!("org enrollment {org}"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Position {
     pub epoch: Epoch,
@@ -270,6 +291,8 @@ pub struct HistoryRecord {
     pub at: Timestamp,
     pub decision: LabelDecision,
     pub host_exports_enabled: bool,
+    /// Present roster devices whose provenance can open a host-readable path.
+    pub weakening_devices: BTreeSet<DeviceId>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExposureMark {
@@ -299,14 +322,6 @@ impl LabelHistory {
     pub fn exposures(&self) -> &[ExposureRecord] {
         &self.exposures
     }
-    /// Append a permanent exposure mark. Repeated ledger IDs are idempotent.
-    pub fn append_exposure_mark(&mut self, mark: ExposureMark) {
-        self.mark(mark);
-    }
-    /// Append a reconciler's negative observation without rewriting the earlier mark.
-    pub fn append_not_occurred(&mut self, ledger: LedgerId, at: Timestamp) {
-        self.not_occurred(ledger, at);
-    }
     pub fn current(&self) -> Option<&HistoryRecord> {
         self.ranges.last()
     }
@@ -319,6 +334,7 @@ impl LabelHistory {
         now: Timestamp,
     ) -> Result<&HistoryRecord, Error> {
         let mut decision = evaluate(input, now);
+        let weakening_devices = weakening_devices(input);
         if let Some(previous) = self.current() {
             if from.seq <= previous.from.seq
                 || from.epoch < previous.from.epoch
@@ -337,8 +353,14 @@ impl LabelHistory {
             {
                 return Err(Error::prohibited("PC-05"));
             }
+            let removed_weakening_device = previous
+                .weakening_devices
+                .difference(&weakening_devices)
+                .next()
+                .is_some();
             if decision.label == ConfidentialityLabel::HostConfidential
                 && previous.decision.label != ConfidentialityLabel::HostConfidential
+                && removed_weakening_device
                 && from.epoch <= previous.from.epoch
             {
                 decision.label = ConfidentialityLabel::Sealed;
@@ -349,12 +371,23 @@ impl LabelHistory {
                 });
             }
         }
+        let should_coalesce = self.current().is_some_and(|previous| {
+            previous.decision == decision
+                && previous.host_exports_enabled == input.host_readable_exports_enabled
+                && previous.weakening_devices == weakening_devices
+        });
+        if should_coalesce {
+            return self
+                .current()
+                .ok_or_else(|| Error::invalid("empty label history"));
+        }
         self.ranges.push(HistoryRecord {
             from,
             generation,
             at: now,
             decision,
             host_exports_enabled: input.host_readable_exports_enabled,
+            weakening_devices,
         });
         self.current()
             .ok_or_else(|| Error::invalid("empty label history"))
@@ -374,20 +407,25 @@ impl LabelHistory {
                 "disclosure uses another policy generation",
             ));
         }
-        if host_readable
-            && (current.decision.label == ConfidentialityLabel::HostConfidential
-                || !current.host_exports_enabled)
-        {
+        if host_readable && current.decision.label == ConfidentialityLabel::HostConfidential {
             return Err(Error::prohibited("PC-05"));
+        }
+        if host_readable && !current.host_exports_enabled {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "host-readable exports are disabled by policy",
+            ));
         }
         Ok(())
     }
     pub(crate) fn mark(&mut self, mark: ExposureMark) {
-        if !self
-            .exposures
-            .iter()
-            .any(|e| matches!(e, ExposureRecord::Mark(m) if m.ledger == mark.ledger))
-        {
+        let same = self.exposures.iter().rev().find_map(|entry| match entry {
+            ExposureRecord::Mark(existing) if existing.ledger == mark.ledger => {
+                Some(existing == &mark)
+            }
+            _ => None,
+        });
+        if same != Some(true) {
             self.exposures.push(ExposureRecord::Mark(mark));
         }
     }
@@ -440,20 +478,69 @@ impl LabelHistory {
                 ));
             }
         }
-        for e in &self.exposures {
-            match e {
-                ExposureRecord::Mark(m) => out.push_str(&format!(
-                    " {:?} {}delivered to a host-operated destination at {}ms.",
-                    m.object,
-                    if m.possible { "possibly " } else { "was " },
-                    m.time.as_millis()
-                )),
-                ExposureRecord::ConfirmedNotOccurred { ledger, .. } => out.push_str(&format!(
-                    " Reconciler confirmed {:?} did not occur; original exposure record retained.",
-                    ledger
-                )),
+        let mut latest_marks = BTreeMap::new();
+        let mut not_occurred = Vec::new();
+        for exposure in &self.exposures {
+            match exposure {
+                ExposureRecord::Mark(mark) => {
+                    latest_marks.insert(mark.ledger, mark);
+                }
+                ExposureRecord::ConfirmedNotOccurred { ledger, .. } => not_occurred.push(*ledger),
             }
+        }
+        for mark in latest_marks.values() {
+            out.push_str(&format!(
+                " {} {}delivered to a host-operated destination on {}.",
+                object_text(&mark.object),
+                if mark.possible { "possibly " } else { "was " },
+                date_text(mark.time)
+            ));
+        }
+        for ledger in not_occurred {
+            out.push_str(&format!(
+                " Reconciler confirmed ledger {} did not occur; the original exposure record is retained.",
+                ledger_text(ledger)
+            ));
         }
         out.trim().to_owned()
     }
+}
+
+fn object_text(object: &DisclosedObject) -> String {
+    match object {
+        DisclosedObject::Message(message) => {
+            format!("message {} sequence {}", message.space, message.seq.0)
+        }
+        DisclosedObject::ThreadRange { thread, from, to } => {
+            format!("thread {thread} (sequences {}–{})", from.0, to.0)
+        }
+        DisclosedObject::Space => "space".into(),
+    }
+}
+
+fn ledger_text(ledger: LedgerId) -> String {
+    let mut text = String::with_capacity(32);
+    for byte in ledger.as_bytes() {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+fn date_text(timestamp: Timestamp) -> String {
+    let days = timestamp.as_millis() / DurationMs::from_days(1).as_millis();
+    let Ok(days) = i64::try_from(days) else {
+        return "far-future".into();
+    };
+    // Howard Hinnant's civil-from-days conversion, with the Unix epoch as day zero.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}")
 }
