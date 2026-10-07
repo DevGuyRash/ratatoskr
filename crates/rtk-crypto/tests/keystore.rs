@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use rtk_crypto::rand_core::RngCore;
 use rtk_crypto::{
     Argon2Params, FileKeyStore, KeyClass, KeyStore, KeyStoreError, MachineId, MachineKey,
     MemoryKeyStore, Passphrase, SeededRng, SigningKey, Unlock, X25519Secret,
@@ -48,6 +49,18 @@ fn a_passphrase_key_file_keeps_keys_and_counter_across_restarts() {
     let mut rng = SeededRng::from_u64(70);
     let device = SigningKey::generate(&mut rng, KeyClass::Device);
     let custodian = X25519Secret::generate(&mut rng);
+    // The same generator replayed gives the private seed and secret those keys were made from.
+    let mut replay = SeededRng::from_u64(70);
+    let mut device_seed = [0u8; 32];
+    replay.fill_bytes(&mut device_seed);
+    let mut custodian_secret = [0u8; 32];
+    replay.fill_bytes(&mut custodian_secret);
+    assert_eq!(
+        ed25519_dalek::SigningKey::from_bytes(&device_seed)
+            .verifying_key()
+            .to_bytes(),
+        device.verifying_key().to_bytes()
+    );
 
     {
         let store =
@@ -68,10 +81,11 @@ fn a_passphrase_key_file_keeps_keys_and_counter_across_restarts() {
     let recorded: RecordedParams =
         rtk_codec::from_slice(&fs::read(params_path(&path)).unwrap()).unwrap();
     assert_eq!(recorded.argon2id, AT_BOUND);
-    // The key file itself never contains the seed in the clear.
+    // The key file itself never contains the private seed or secret in the clear.
     let raw = fs::read(&path).unwrap();
-    let seed_public = device.verifying_key().to_bytes();
-    assert!(!raw.windows(32).any(|window| window == seed_public));
+    for secret in [device_seed, custodian_secret] {
+        assert!(!raw.windows(32).any(|window| window == secret));
+    }
 
     let reopened = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).unwrap();
     assert_eq!(reopened.state_counter(), 2);
