@@ -1,19 +1,21 @@
+mod support;
 use std::time::Duration;
 
 use rtk_proto::{BrokerId, DedupKey};
 use rtk_store::{PrimaryStore, SequencedTxn, SequencerLease, StateTable};
-use rtk_store_pg::{Durability, PostgresPrimaryStore};
+use rtk_store_pg::PostgresPrimaryStore;
 use rtk_testkit::PgCluster;
 use rtk_types::{Generation, Seq, SpaceId};
 
 #[tokio::test]
 async fn abandoned_and_failed_transactions_release_locks_and_never_commit_later() {
-    let cluster = match PgCluster::start().await {
+    let mut cluster = match PgCluster::start().await {
         Ok(cluster) => cluster,
         Err(skip) => return skip.report(),
     };
     let db = cluster.create_database().await;
-    let store = PostgresPrimaryStore::from_config(cluster.config(&db), Durability::AsyncOnly, 1)
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    let store = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 1))
         .await
         .unwrap();
     let observer = cluster.connect(&db).await;

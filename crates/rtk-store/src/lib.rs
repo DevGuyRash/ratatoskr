@@ -90,6 +90,9 @@ pub enum StoreError {
     /// The independent journal or primary could not be reached.
     #[error("journal-unavailable")]
     Unavailable,
+    /// E1 exactly-once is unavailable on asynchronous replication (§19).
+    #[error("E1 unavailable: acknowledged writes may be lost on failover")]
+    E1Unavailable,
     /// A journal or database failed an integrity check.
     #[error("invalid storage state: {0}")]
     Invalid(String),
@@ -108,6 +111,7 @@ impl HasOutcome for StoreError {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Fenced => Outcome::Fenced,
+            Self::E1Unavailable => Outcome::CapabilityAbsent,
             Self::Unavailable => Outcome::JournalUnavailable,
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,

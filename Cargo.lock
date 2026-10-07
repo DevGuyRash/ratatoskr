@@ -3101,9 +3101,11 @@ dependencies = [
  "rtk-store",
  "rtk-testkit",
  "rtk-types",
+ "rustls",
  "serde",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
 ]
 
 [[package]]

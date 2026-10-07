@@ -1,6 +1,7 @@
+mod support;
 use rtk_proto::{BrokerId, DedupKey, EntryHash, Scope};
 use rtk_store::{JournalStore, PrimaryStore, SequencedTxn, SequencerLease};
-use rtk_store_pg::{Durability, PostgresJournalStore, PostgresPrimaryStore};
+use rtk_store_pg::{PostgresJournalStore, PostgresPrimaryStore};
 use rtk_testkit::PgCluster;
 use rtk_types::{Generation, Seq, SpaceId};
 
@@ -13,17 +14,17 @@ fn broker(n: u8) -> BrokerId {
 
 #[tokio::test]
 async fn postgres_primary_and_journal_share_the_fence_and_cas_contract() {
-    let cluster = match PgCluster::start().await {
+    let mut cluster = match PgCluster::start().await {
         Ok(cluster) => cluster,
         Err(skip) => return skip.report(),
     };
     let database = cluster.create_database().await;
+    let tls = support::TlsPools::configure(&mut cluster).await;
     let config = cluster.config(&database);
-    let primary =
-        PostgresPrimaryStore::from_config(config.clone(), Durability::SynchronousQuorum, 4)
-            .await
-            .unwrap();
-    let journal = PostgresJournalStore::from_config(config, Durability::SynchronousQuorum, 4)
+    let primary = PostgresPrimaryStore::from_pool(tls.pool(config.clone(), 4))
+        .await
+        .unwrap();
+    let journal = PostgresJournalStore::from_pool(tls.pool(config, 4), &primary)
         .await
         .unwrap();
     let s = space(21);
@@ -80,12 +81,13 @@ mod common;
 
 #[tokio::test]
 async fn shared_primary_conformance() {
-    let cluster = match PgCluster::start().await {
+    let mut cluster = match PgCluster::start().await {
         Ok(c) => c,
         Err(skip) => return skip.report(),
     };
     let db = cluster.create_database().await;
-    let store = PostgresPrimaryStore::from_config(cluster.config(&db), Durability::AsyncOnly, 4)
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    let store = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 4))
         .await
         .unwrap();
     common::primary(store).await;

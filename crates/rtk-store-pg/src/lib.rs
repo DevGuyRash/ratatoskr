@@ -5,7 +5,7 @@
 //! plus generation CAS and a unique `(scope, position)` and `(scope, dedup_key)` constraint.
 #![forbid(unsafe_code)]
 
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::Pool;
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 use rtk_store::{
     AppendOutcome, JournalApplier, JournalStore, PrimaryStore, Qualification, QueuePointer,
@@ -13,7 +13,7 @@ use rtk_store::{
 };
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
-use tokio_postgres::{Config, NoTls, Row};
+use tokio_postgres::Row;
 
 // Guard owns the client before BEGIN is polled. Cancellation or any error discards the
 // session rather than returning an open/aborted transaction to the pool.
@@ -86,11 +86,11 @@ pub struct Topology {
 impl Topology {
     /// Whether the observed settings meet C3's durability gate.
     pub fn durability(&self) -> Durability {
-        let sync = matches!(
-            self.synchronous_commit.as_str(),
-            "on" | "remote_write" | "remote_apply"
-        );
-        if sync && !self.synchronous_standby_names.trim().is_empty() {
+        let sync = matches!(self.synchronous_commit.as_str(), "on" | "remote_apply");
+        if self.server_major >= 17
+            && sync
+            && self.synchronous_standby_names.trim().starts_with("ANY ")
+        {
             Durability::SynchronousQuorum
         } else {
             Durability::AsyncOnly
@@ -103,6 +103,7 @@ impl Topology {
 pub struct PostgresPrimaryStore {
     pool: Pool,
     durability: Durability,
+    cluster_id: String,
 }
 
 impl std::fmt::Debug for PostgresPrimaryStore {
@@ -114,43 +115,18 @@ impl std::fmt::Debug for PostgresPrimaryStore {
 }
 
 impl PostgresPrimaryStore {
-    /// Creates a pool from a tokio-postgres config and runs migrations.
-    pub async fn from_config(
-        config: Config,
-        durability: Durability,
-        max_size: usize,
-    ) -> StoreResult<Self> {
-        let manager = Manager::from_config(
-            config,
-            NoTls,
-            ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            },
-        );
-        let pool = Pool::builder(manager)
-            .max_size(max_size.max(1))
-            .runtime(Runtime::Tokio1)
-            .build()
-            .map_err(pg_error)?;
-        let store = Self { pool, durability };
-        store.migrate().await?;
-        Ok(store)
-    }
-
-    /// Creates a pool using `deadpool-postgres`'s config wrapper.
-    pub async fn from_deadpool_config(
-        config: deadpool_postgres::Config,
-        durability: Durability,
-        max_size: usize,
-    ) -> StoreResult<Self> {
-        let pool = config
-            .builder(NoTls)
-            .map_err(|e| StoreError::Backend(e.to_string()))?
-            .max_size(max_size.max(1))
-            .runtime(Runtime::Tokio1)
-            .build()
-            .map_err(pg_error)?;
-        let store = Self { pool, durability };
+    /// Uses a pool assembled with the deployment's TLS connector by rtk-broker/rtk-net.
+    /// Startup observes server version, synchronous settings and cluster identity.
+    pub async fn from_pool(pool: Pool) -> StoreResult<Self> {
+        let client = checked_client(&pool).await?;
+        let topology = topology(&client).await?;
+        let cluster_id = cluster_id(&client).await?;
+        let store = Self {
+            pool,
+            durability: topology.durability(),
+            cluster_id,
+        };
+        drop(client);
         store.migrate().await?;
         Ok(store)
     }
@@ -161,25 +137,18 @@ impl PostgresPrimaryStore {
     }
 
     /// E1 is available only for a synchronous quorum deployment.
-    pub fn ensure_e1_available(&self) -> StoreResult<()> {
-        if self.durability == Durability::SynchronousQuorum {
+    pub async fn ensure_e1_available(&self) -> StoreResult<()> {
+        if self.inspect_topology().await?.durability() == Durability::SynchronousQuorum {
             Ok(())
         } else {
-            Err(StoreError::Unavailable)
+            Err(StoreError::E1Unavailable)
         }
     }
 
-    /// Checks the server settings and returns the exact C3 durability classification.
+    /// Observes the current connection's actual settings, including changes after startup.
     pub async fn inspect_topology(&self) -> StoreResult<Topology> {
-        let client = self.pool.get().await.map_err(pg_error)?;
-        let row = client.query_one("SELECT current_setting('server_version_num'), current_setting('synchronous_commit'), current_setting('synchronous_standby_names')", &[]).await.map_err(pg_error)?;
-        let version: String = row.get(0);
-        let server_major = version.parse::<u32>().unwrap_or_default() / 10_000;
-        Ok(Topology {
-            server_major,
-            synchronous_commit: row.get(1),
-            synchronous_standby_names: row.get(2),
-        })
+        let client = self.client().await?;
+        topology(&client).await
     }
 
     /// Creates a sequencer row for a space if it does not already exist.
@@ -244,7 +213,7 @@ impl PostgresPrimaryStore {
         from: Seq,
         max: usize,
     ) -> StoreResult<Vec<SequencedItem>> {
-        let client = self.pool.get().await.map_err(pg_error)?;
+        let client = checked_client(&self.pool).await?;
         let rows = client.query("SELECT seq, generation, dedup_key, ciphertext FROM space_log WHERE space_id=$1 AND seq >= $2 ORDER BY seq LIMIT $3", &[&space.as_bytes().as_slice(), &u64_i64(from.0, "storage integer")?, &i64::try_from(max).unwrap_or(i64::MAX)]).await.map_err(pg_error)?;
         rows.into_iter()
             .map(|row| row_to_item(space, row))
@@ -252,7 +221,7 @@ impl PostgresPrimaryStore {
     }
 
     async fn migrate(&self) -> StoreResult<()> {
-        let client = self.pool.get().await.map_err(pg_error)?;
+        let client = checked_client(&self.pool).await?;
         client.batch_execute("SET default_transaction_isolation = 'read committed';
             CREATE TABLE IF NOT EXISTS sequencer(space_id BYTEA PRIMARY KEY, generation BIGINT NOT NULL, holder_id BYTEA NOT NULL, next_seq BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS space_log(space_id BYTEA NOT NULL, seq BIGINT NOT NULL, generation BIGINT NOT NULL, dedup_key BYTEA NOT NULL, ciphertext BYTEA NOT NULL, PRIMARY KEY(space_id,seq), UNIQUE(space_id,dedup_key));
@@ -264,12 +233,11 @@ impl PostgresPrimaryStore {
             CREATE TABLE IF NOT EXISTS registers(space_id BYTEA NOT NULL, key BYTEA NOT NULL, value BYTEA NOT NULL, PRIMARY KEY(space_id,key));
             CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BYTEA NOT NULL, dedup_key BYTEA NOT NULL, value BYTEA NOT NULL, PRIMARY KEY(space_id,dedup_key));
             CREATE TABLE IF NOT EXISTS applied_journal(scope BYTEA PRIMARY KEY, applied_through BIGINT NOT NULL);
-            CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY, position BIGINT NOT NULL, generation BIGINT NOT NULL, hash BYTEA NOT NULL, holder_id BYTEA);
-            CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL, position BIGINT NOT NULL, generation BIGINT NOT NULL, prev_hash BYTEA NOT NULL, dedup_key BYTEA NOT NULL, body BYTEA NOT NULL, hash BYTEA NOT NULL, PRIMARY KEY(scope,position), UNIQUE(scope,dedup_key));").await.map_err(pg_error)
+").await.map_err(pg_error)
     }
 
     async fn client(&self) -> StoreResult<deadpool_postgres::Client> {
-        self.pool.get().await.map_err(pg_error)
+        checked_client(&self.pool).await
     }
 }
 
@@ -522,100 +490,85 @@ impl SequencedTxn for PgSequencedTxn {
 #[derive(Clone)]
 pub struct PostgresJournalStore {
     pool: Pool,
-    durability: Durability,
+    qualification: Qualification,
 }
 
 impl std::fmt::Debug for PostgresJournalStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostgresJournalStore")
-            .field("durability", &self.durability)
+            .field("qualification", &self.qualification)
             .finish_non_exhaustive()
     }
 }
 
 impl PostgresJournalStore {
-    /// Creates a journal pool and runs the journal migrations.
-    pub async fn from_config(
-        config: Config,
-        durability: Durability,
-        max_size: usize,
-    ) -> StoreResult<Self> {
-        let manager = Manager::from_config(
-            config,
-            NoTls,
-            ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            },
-        );
-        let pool = Pool::builder(manager)
-            .max_size(max_size.max(1))
-            .runtime(Runtime::Tokio1)
-            .build()
-            .map_err(pg_error)?;
-        let store = Self { pool, durability };
-        store.migrate().await?;
-        Ok(store)
-    }
-    /// Creates a journal pool through a deadpool config.
-    pub async fn from_deadpool_config(
-        config: deadpool_postgres::Config,
-        durability: Durability,
-        max_size: usize,
-    ) -> StoreResult<Self> {
-        let pool = config
-            .builder(NoTls)
-            .map_err(|e| StoreError::Backend(e.to_string()))?
-            .max_size(max_size.max(1))
-            .runtime(Runtime::Tokio1)
-            .build()
-            .map_err(pg_error)?;
-        let store = Self { pool, durability };
+    /// Compares the server's cluster identifier with the primary; even a different database
+    /// on the primary cluster cannot qualify as independent. Operational failure-domain,
+    /// credentials and backup separation are attested by rtk-broker's operator statement.
+    pub async fn from_pool(pool: Pool, primary: &PostgresPrimaryStore) -> StoreResult<Self> {
+        let client = checked_client(&pool).await.map_err(journal_failure)?;
+        let observed = topology(&client).await.map_err(journal_failure)?;
+        let separate = cluster_id(&client).await.map_err(journal_failure)? != primary.cluster_id;
+        let qualification = if separate && observed.durability() == Durability::SynchronousQuorum {
+            Qualification::Independent {
+                kind: rtk_store::IndependentKind::PostgresSynchronous,
+            }
+        } else {
+            Qualification::LocalOnly
+        };
+        let store = Self {
+            pool,
+            qualification,
+        };
+        drop(client);
         store.migrate().await?;
         Ok(store)
     }
     async fn migrate(&self) -> StoreResult<()> {
-        let client = self.pool.get().await.map_err(pg_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(pg_error)
+        let client = checked_client(&self.pool).await?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)
     }
     async fn client(&self) -> StoreResult<deadpool_postgres::Client> {
-        self.pool.get().await.map_err(pg_error)
+        let client = checked_client(&self.pool).await.map_err(journal_failure)?;
+        if matches!(self.qualification, Qualification::Independent { .. })
+            && topology(&client)
+                .await
+                .map_err(journal_failure)?
+                .durability()
+                != Durability::SynchronousQuorum
+        {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(client)
     }
-    async fn head_tag(
-        &self,
-        scope: Scope,
-    ) -> StoreResult<(JournalHead, Option<Vec<u8>>, Option<BrokerId>)> {
+    async fn load_head(&self, scope: Scope) -> StoreResult<JournalHead> {
         let client = self.client().await?;
-        let key = scope_bytes(scope)?;
         let row = client
             .query_opt(
-                "SELECT position,generation,hash,holder_id FROM journal_heads WHERE scope=$1",
-                &[&key],
+                "SELECT position,generation,hash FROM journal_heads WHERE scope=$1",
+                &[&scope_bytes(scope)?],
             )
             .await
-            .map_err(pg_error)?;
-        let Some(row) = row else {
-            return Ok((JournalHead::genesis(scope), None, None));
-        };
-        let head = JournalHead {
-            scope,
-            position: i64_u64(row.get::<_, i64>(0), "journal position")?,
-            generation: Generation(i64_u64(row.get::<_, i64>(1), "generation")?),
-            hash: EntryHash(
-                row.get::<_, Vec<u8>>(2)
-                    .try_into()
-                    .map_err(|_| StoreError::Invalid("journal hash length".to_owned()))?,
-            ),
-        };
-        let holder = row
-            .get::<_, Option<Vec<u8>>>(3)
-            .and_then(|bytes| bytes.try_into().ok().map(BrokerId::from_bytes));
-        Ok((head, row.get(2), holder))
+            .map_err(journal_error)?;
+        row.map(|row| {
+            Ok(JournalHead {
+                scope,
+                position: i64_u64(row.get(0), "journal position")?,
+                generation: Generation(i64_u64(row.get(1), "generation")?),
+                hash: EntryHash(
+                    row.get::<_, Vec<u8>>(2)
+                        .try_into()
+                        .map_err(|_| StoreError::Invalid("journal hash length".into()))?,
+                ),
+            })
+        })
+        .unwrap_or_else(|| Ok(JournalHead::genesis(scope)))
     }
 }
 
 impl JournalStore for PostgresJournalStore {
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
-        self.head_tag(scope).await.map(|(head, _, _)| head)
+        self.load_head(scope).await
     }
     async fn read_from(
         &self,
@@ -625,7 +578,7 @@ impl JournalStore for PostgresJournalStore {
     ) -> StoreResult<Vec<JournalEntry>> {
         let client = self.client().await?;
         let limit = i64::try_from(max).unwrap_or(i64::MAX);
-        let rows = client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(pg_error)?;
+        let rows = client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(journal_error)?;
         rows.into_iter()
             .map(|row| row_to_entry(scope, row))
             .collect()
@@ -636,7 +589,9 @@ impl JournalStore for PostgresJournalStore {
         generation: Generation,
         holder: BrokerId,
     ) -> StoreResult<()> {
-        let client = TransactionClient::begin(self.client().await?).await?;
+        let client = TransactionClient::begin(self.client().await?)
+            .await
+            .map_err(journal_failure)?;
         let key = scope_bytes(scope)?;
         let row = client
             .query_opt(
@@ -644,10 +599,10 @@ impl JournalStore for PostgresJournalStore {
                 &[&key],
             )
             .await
-            .map_err(pg_error)?;
+            .map_err(journal_error)?;
         let Some(row) = row else {
-            client.execute("INSERT INTO journal_heads(scope,position,generation,hash,holder_id) VALUES ($1,0,$2,$3,$4) ON CONFLICT DO NOTHING", &[&key,&u64_i64(generation.0, "storage integer")?,&EntryHash::GENESIS.0.as_slice(),&holder.as_bytes().as_slice()]).await.map_err(pg_error)?;
-            client.commit().await?;
+            client.execute("INSERT INTO journal_heads(scope,position,generation,hash,holder_id) VALUES ($1,0,$2,$3,$4) ON CONFLICT DO NOTHING", &[&key,&u64_i64(generation.0, "storage integer")?,&EntryHash::GENESIS.0.as_slice(),&holder.as_bytes().as_slice()]).await.map_err(journal_error)?;
+            client.commit().await.map_err(journal_failure)?;
             return Ok(());
         };
         let current: i64 = row.get(1);
@@ -663,11 +618,11 @@ impl JournalStore for PostgresJournalStore {
             return Err(StoreError::Fenced);
         }
         if generation.0 == current {
-            client.commit().await?;
+            client.commit().await.map_err(journal_failure)?;
             return Ok(());
         }
-        client.execute("UPDATE journal_heads SET generation=$2,holder_id=$3 WHERE scope=$1 AND generation < $2", &[&key,&u64_i64(generation.0, "storage integer")?,&holder.as_bytes().as_slice()]).await.map_err(pg_error)?;
-        client.commit().await
+        client.execute("UPDATE journal_heads SET generation=$2,holder_id=$3 WHERE scope=$1 AND generation < $2", &[&key,&u64_i64(generation.0, "storage integer")?,&holder.as_bytes().as_slice()]).await.map_err(journal_error)?;
+        client.commit().await.map_err(journal_failure)
     }
     async fn append_cas(
         &self,
@@ -678,16 +633,18 @@ impl JournalStore for PostgresJournalStore {
         dedup_key: DedupKey,
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
-        let client = TransactionClient::begin(self.client().await?).await?;
+        let client = TransactionClient::begin(self.client().await?)
+            .await
+            .map_err(journal_failure)?;
         let key = scope_bytes(scope)?;
-        if let Some(row) = client.query_opt("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND dedup_key=$2", &[&key,&dedup_key.0.as_slice()]).await.map_err(pg_error)? { let entry=row_to_entry(scope,row)?; client.commit().await?; return Ok(AppendOutcome::Deduplicated(entry)); }
+        if let Some(row) = client.query_opt("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND dedup_key=$2", &[&key,&dedup_key.0.as_slice()]).await.map_err(journal_error)? { let entry=row_to_entry(scope,row)?; client.commit().await.map_err(journal_failure)?; return Ok(AppendOutcome::Deduplicated(entry)); }
         let row = client
             .query_opt(
                 "SELECT position,generation,hash FROM journal_heads WHERE scope=$1 FOR UPDATE",
                 &[&key],
             )
             .await
-            .map_err(pg_error)?;
+            .map_err(journal_error)?;
         let (current_pos, current_gen, current_hash) = if let Some(row) = row {
             (
                 i64_u64(row.get::<_, i64>(0), "journal position")?,
@@ -711,19 +668,13 @@ impl JournalStore for PostgresJournalStore {
         let entry = JournalEntry::new(scope, position, generation, prev_hash, dedup_key, body)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         rtk_env::failpoint!("journal.append").map_err(|_| StoreError::Unavailable)?;
-        client.execute("INSERT INTO journal_entries(scope,position,generation,prev_hash,dedup_key,body,hash) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.prev_hash().0.as_slice(),&entry.dedup_key().0.as_slice(),&entry.body(),&entry.hash().0.as_slice()]).await.map_err(pg_error)?;
-        client.execute("INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4) ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.hash().0.as_slice()]).await.map_err(pg_error)?;
-        client.commit().await?;
+        client.execute("INSERT INTO journal_entries(scope,position,generation,prev_hash,dedup_key,body,hash) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.prev_hash().0.as_slice(),&entry.dedup_key().0.as_slice(),&entry.body(),&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
+        client.execute("INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4) ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
+        client.commit().await.map_err(journal_failure)?;
         Ok(AppendOutcome::Committed(entry.head()))
     }
     fn qualification(&self) -> Qualification {
-        if self.durability == Durability::SynchronousQuorum {
-            Qualification::Independent {
-                kind: rtk_store::IndependentKind::PostgresSynchronous,
-            }
-        } else {
-            Qualification::LocalOnly
-        }
+        self.qualification
     }
 }
 
@@ -823,8 +774,8 @@ fn row_to_entry(scope: Scope, row: Row) -> StoreResult<JournalEntry> {
         }
     })
 }
-fn pg_error(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
+fn pg_error(error: impl std::fmt::Debug) -> StoreError {
+    StoreError::Backend(format!("{error:?}"))
 }
 
 fn i64_u64(value: i64, field: &'static str) -> StoreResult<u64> {
@@ -834,4 +785,63 @@ fn i64_u64(value: i64, field: &'static str) -> StoreResult<u64> {
 fn u64_i64(value: u64, field: &str) -> StoreResult<i64> {
     i64::try_from(value)
         .map_err(|_| StoreError::Invalid(format!("{field} exceeds PostgreSQL range")))
+}
+
+async fn checked_client(pool: &Pool) -> StoreResult<deadpool_postgres::Client> {
+    let client = pool.get().await.map_err(pg_error)?;
+    let row=client.query_one("SELECT inet_client_addr() IS NULL, COALESCE((SELECT version FROM pg_stat_ssl WHERE pid=pg_backend_pid()), '')", &[]).await.map_err(pg_error)?;
+    if !row.get::<_, bool>(0) && row.get::<_, String>(1) != "TLSv1.3" {
+        drop(deadpool_postgres::Client::take(client));
+        return Err(StoreError::Invalid(
+            "PostgreSQL TCP requires TLS 1.3".into(),
+        ));
+    }
+    client
+        .batch_execute(
+            "SET synchronous_commit=on; SET default_transaction_isolation='read committed'",
+        )
+        .await
+        .map_err(pg_error)?;
+    Ok(client)
+}
+async fn topology(client: &deadpool_postgres::Client) -> StoreResult<Topology> {
+    let row=client.query_one("SELECT current_setting('server_version_num'),current_setting('synchronous_commit'),current_setting('synchronous_standby_names')", &[]).await.map_err(pg_error)?;
+    let version: String = row.get(0);
+    let server_major = version
+        .parse::<u32>()
+        .map_err(|_| StoreError::Invalid("invalid PostgreSQL version".into()))?
+        / 10_000;
+    if server_major < 17 {
+        return Err(StoreError::Invalid(
+            "PostgreSQL 17 or newer required".into(),
+        ));
+    }
+    Ok(Topology {
+        server_major,
+        synchronous_commit: row.get(1),
+        synchronous_standby_names: row.get(2),
+    })
+}
+async fn cluster_id(client: &deadpool_postgres::Client) -> StoreResult<String> {
+    Ok(client
+        .query_one(
+            "SELECT system_identifier::text FROM pg_control_system()",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?
+        .get(0))
+}
+fn journal_error(error: tokio_postgres::Error) -> StoreError {
+    if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
+        StoreError::Fenced
+    } else {
+        StoreError::Unavailable
+    }
+}
+fn journal_failure(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Backend(_) => StoreError::Unavailable,
+        other => other,
+    }
 }

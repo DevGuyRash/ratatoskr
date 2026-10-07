@@ -24,3 +24,5 @@ workspace = true
 
 [dev-dependencies]
 rtk-testkit = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
