@@ -407,7 +407,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** SQLite (§22.6 A-09) for endpoint state, embedded brokers and the SQLite journal store (`rtk-store`), WAL with `synchronous=FULL`.
 - **Alternatives considered:** `sqlx` (async facade over a single-writer engine adds nothing; Ratatoskr runs a writer thread per shard); `libsql`/`limbo` (forks, younger).
 - **Attack surface:** privileged position — reads and writes all local state; files can be planted by a local attacker (bundles are parsed elsewhere); unsafe/native — 377 `unsafe` sites (FFI) and SQLite's C core compiled by `libsqlite3-sys` (INV-1, a build script with a C compiler); reachable code — SQL execution of first-party statements only; publishers — 15 crates beneath it; maintenance — active; ownership — rusqlite organization (SQLite by Hipp et al.).
-- **Features:** defaults (`cache`) plus `bundled` (a pinned SQLite instead of the system library).
+- **Features:** `default-features = false`; `bundled` (a pinned SQLite instead of the system library).
 
 ### `tokio-postgres`
 
@@ -508,3 +508,43 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).
+
+### `signed_note`
+
+- **Why:** Adopted C2SP signed-note parsing and serialization for tlog checkpoints and witness signatures (§7.6, docs/notes/kt-witness.md). The crate validates note text and canonical base64; `rtk-kt` verifies each witness separately so one forged cosignature cannot discard valid independent signatures.
+- **Alternatives considered:** a first-party port of Go `x/mod/sumdb/note` (rejected while the frozen permissively licensed crate remains available).
+- **Attack surface:** parses attacker-supplied signed notes and verifies Ed25519 signatures; no native code; upstream is small and frozen, so the format is pinned and covered by integration tests.
+- **Features:** `default-features = false`.
+- **License:** BSD-3-Clause.
+
+### `ct-merkle`
+
+- **Why:** RFC 6962/9162 Merkle roots, inclusion proofs, and consistency proofs for the append-only KT and release logs.
+- **Alternatives considered:** hand-written tree arithmetic (rejected because the adopted implementation has cross-implementation vectors and bounded proof verification).
+- **Attack surface:** pure Rust proof arithmetic over hostile sizes; `rtk-kt` rejects sizes at the documented panic boundary before verification and uses fallible proof constructors.
+- **Features:** `default-features = false` (serde disabled; leaves are persisted by the crate).
+- **License:** MIT OR Apache-2.0.
+
+### `vrf-rfc9381`
+
+- **Why:** RFC 9381 ECVRF-EDWARDS25519-SHA512-TAI for non-enumerable exact-match KT indexing (§13.9 and docs/notes/kt-witness.md).
+- **Alternatives considered:** `akd_core` (different construction and no public output bytes), KEYTRANS crates without an acceptable license, or a first-party VRF (rejected by P16).
+- **Attack surface:** verifies attacker-supplied VRF proofs; the upstream crate is unaudited and 0.0.x, so `rtk-kt` enforces decode/re-encode canonicality and marks the construction `unreviewed`.
+- **Features:** `default-features = false`, `edwards25519`.
+- **License:** MIT OR Apache-2.0.
+
+### `unicode-normalization`
+
+- **Why:** PRECIS UsernameCaseMapped-compatible normalization before handle exact-match and UTS #39-style skeleton checks (§13.9, F4).
+- **Alternatives considered:** locale-dependent case conversion (rejected because it is not stable) and a first-party Unicode table (rejected).
+- **Attack surface:** bounded Unicode transformation of caller-provided handles; no native code.
+- **Features:** `default-features = false`, `std`.
+- **License:** MIT OR Apache-2.0.
+
+### `signature`
+
+- **Why:** The C2SP `signed_note::Signer` trait's signature error type for the private transparency-key wrapper.
+- **Alternatives considered:** exposing raw Ed25519 signing (rejected by the secret/key separation contract).
+- **Attack surface:** compile-time trait only; cryptographic verification remains in `ed25519-dalek`.
+- **Features:** `default-features = false`.
+- **License:** Apache-2.0 OR MIT.
