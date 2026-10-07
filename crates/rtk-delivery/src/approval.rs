@@ -179,6 +179,11 @@ impl ApprovalBook {
         }) {
             return Err(Outcome::PolicyDenied.into());
         }
+        if matches!(plan.scope, ApprovalScope::Resolved(_))
+            && self.consumed.len().saturating_add(plan.digests.len()) > 65_536
+        {
+            return Err(Outcome::Overloaded.into());
+        }
         for digest in &plan.digests {
             let next = self
                 .revisions
@@ -190,12 +195,7 @@ impl ApprovalBook {
             self.revisions.insert(*digest, next);
         }
         match plan.scope {
-            ApprovalScope::Resolved(_) => {
-                if self.consumed.len().saturating_add(plan.digests.len()) > 65_536 {
-                    return Err(Outcome::Overloaded.into());
-                }
-                self.consumed.extend(plan.digests)
-            }
+            ApprovalScope::Resolved(_) => self.consumed.extend(plan.digests),
             ApprovalScope::Standing { .. } => {
                 for digest in plan.digests {
                     let used = self.standing_used.entry(digest).or_default();
