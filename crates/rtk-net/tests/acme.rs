@@ -3,8 +3,7 @@ mod common;
 use common::*;
 use instant_acme::{ChallengeType, OrderStatus};
 use rtk_net::{acme::*, *};
-use rtk_types::{HasOutcome, Outcome, Timestamp};
-use rustls::pki_types::{CertificateDer, pem::PemObject};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
@@ -30,164 +29,215 @@ fn renewal_at_one_third_alerts_keeps_current_certificate_and_stops_at_expiry() {
 
 #[tokio::test]
 async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_transport() {
-    let ca = Ca::new();
-    let listener = listener().await;
-    let directory = destination(&listener, "https", "/directory");
-    let origin = directory.origin().as_str().to_owned();
-    let net = network(&ca, &[directory.origin().clone()], FakeDns::loopback());
-    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let acceptor = TlsAcceptor::from(ca.server());
-    let issuer = ca.issuer.clone();
-    let server = tokio::spawn(async move {
-        let mut phase = "pending";
-        let mut signed_requests = 0;
-        let mut issued_pem = String::new();
-        loop {
-            let accepted = tokio::select! { _ = &mut stop_rx => break, accepted = listener.accept() => accepted.unwrap() };
-            let mut stream = acceptor.accept(accepted.0).await.unwrap();
-            let (headers, body) = read_http(&mut stream).await;
-            let path = headers.split_whitespace().nth(1).unwrap();
-            if headers.starts_with("POST ") {
-                let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert!(!jws["signature"].as_str().unwrap().is_empty());
-                assert!(jws["protected"].is_string());
-                signed_requests += 1;
-            }
-            let mut status = 200;
-            let mut location = None;
-            let value = match path {
-                "/directory" => {
-                    serde_json::json!({"newNonce":format!("{origin}/nonce"),"newAccount":format!("{origin}/account"),"newOrder":format!("{origin}/new-order")})
+    for finish in ["valid", "invalid", "stalled"] {
+        let ca = Ca::new();
+        let listener = listener().await;
+        let directory = destination(&listener, "https", "/directory");
+        let origin = directory.origin().as_str().to_owned();
+        let net = network(&ca, &[directory.origin().clone()], FakeDns::loopback());
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
+        let acceptor = TlsAcceptor::from(ca.server());
+        let issuer = ca.issuer.clone();
+        let server = tokio::spawn(async move {
+            let mut pending_tx = Some(pending_tx);
+            let mut phase = "pending";
+            let mut issued_pem = String::new();
+            let mut order_polls = 0;
+            loop {
+                let accepted = tokio::select! { _ = &mut stop_rx => break, accepted = listener.accept() => accepted.unwrap() };
+                let mut stream = acceptor.accept(accepted.0).await.unwrap();
+                let (headers, body) = read_http(&mut stream).await;
+                let path = headers.split_whitespace().nth(1).unwrap();
+                if headers.starts_with("POST ") {
+                    let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert!(!jws["signature"].as_str().unwrap().is_empty());
+                    assert!(jws["protected"].is_string());
                 }
-                "/nonce" => serde_json::json!({}),
-                "/account" => {
-                    status = 201;
-                    location = Some(format!("{origin}/account/1"));
-                    serde_json::json!({"status":"valid"})
-                }
-                "/authz" => {
-                    serde_json::json!({"identifier":{"type":"dns","value":"sink.test"},"status":"pending","challenges":[{"type":"http-01","url":format!("{origin}/challenge"),"token":"challenge-token","status":"pending"}]})
-                }
-                "/challenge" => {
-                    phase = "ready";
-                    serde_json::json!({"type":"http-01","url":format!("{origin}/challenge"),"token":"challenge-token","status":"valid"})
-                }
-                "/new-order" | "/order" | "/finalize" => {
-                    if path == "/new-order" {
+                let mut status = 200;
+                let mut location = None;
+                let value = match path {
+                    "/directory" => {
+                        serde_json::json!({"newNonce":format!("{origin}/nonce"),"newAccount":format!("{origin}/account"),"newOrder":format!("{origin}/new-order")})
+                    }
+                    "/nonce" => serde_json::json!({}),
+                    "/account" => {
                         status = 201;
-                        location = Some(format!("{origin}/order"));
+                        location = Some(format!("{origin}/account/1"));
+                        serde_json::json!({"status":"valid"})
                     }
-                    if path == "/finalize" {
-                        let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                        let payload = data_encoding::BASE64URL_NOPAD
-                            .decode(jws["payload"].as_str().unwrap().as_bytes())
-                            .unwrap();
-                        let payload: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                        let csr = data_encoding::BASE64URL_NOPAD
-                            .decode(payload["csr"].as_str().unwrap().as_bytes())
-                            .unwrap();
-                        let mut csr =
-                            rcgen::CertificateSigningRequestParams::from_der(&csr.into()).unwrap();
-                        csr.params.not_before = rcgen::date_time_ymd(2026, 1, 1);
-                        csr.params.not_after = rcgen::date_time_ymd(2028, 1, 1);
-                        issued_pem = csr.signed_by(&issuer).unwrap().pem();
-                        phase = "valid";
+                    "/authz" => {
+                        serde_json::json!({"identifier":{"type":"dns","value":"sink.test"},"status":"pending","challenges":[{"type":"http-01","url":format!("{origin}/challenge"),"token":"challenge-token","status":"pending"}]})
                     }
-                    serde_json::json!({"status":phase,"authorizations":[format!("{origin}/authz")],"finalize":format!("{origin}/finalize"),"certificate":format!("{origin}/certificate")})
+                    "/challenge" => {
+                        phase = if finish == "invalid" {
+                            "invalid"
+                        } else {
+                            "pending"
+                        };
+                        serde_json::json!({"type":"http-01","url":format!("{origin}/challenge"),"token":"challenge-token","status":"valid"})
+                    }
+                    "/new-order" | "/order" | "/finalize" => {
+                        if path == "/order" {
+                            order_polls += 1;
+                            if finish == "valid" && order_polls >= 2 && phase == "pending" {
+                                phase = "ready";
+                            }
+                            if phase == "processing" && order_polls >= 5 {
+                                phase = "valid";
+                            }
+                        }
+                        if path == "/new-order" {
+                            status = 201;
+                            location = Some(format!("{origin}/order"));
+                        }
+                        if path == "/finalize" {
+                            let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let payload = data_encoding::BASE64URL_NOPAD
+                                .decode(jws["payload"].as_str().unwrap().as_bytes())
+                                .unwrap();
+                            let payload: serde_json::Value =
+                                serde_json::from_slice(&payload).unwrap();
+                            let csr = data_encoding::BASE64URL_NOPAD
+                                .decode(payload["csr"].as_str().unwrap().as_bytes())
+                                .unwrap();
+                            let mut csr =
+                                rcgen::CertificateSigningRequestParams::from_der(&csr.into())
+                                    .unwrap();
+                            csr.params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+                            csr.params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+                            issued_pem = csr.signed_by(&issuer).unwrap().pem();
+                            phase = "processing";
+                        }
+                        serde_json::json!({"status":phase,"authorizations":[format!("{origin}/authz")],"finalize":format!("{origin}/finalize"),"certificate":format!("{origin}/certificate")})
+                    }
+                    "/certificate" => {
+                        write_http(
+                            &mut stream,
+                            200,
+                            &[("replay-nonce", "nonce")],
+                            issued_pem.as_bytes(),
+                        )
+                        .await;
+                        continue;
+                    }
+                    _ => panic!("unexpected ACME resource"),
+                };
+                let mut response_headers = vec![
+                    ("content-type", "application/json"),
+                    ("replay-nonce", "nonce"),
+                ];
+                if let Some(location) = &location {
+                    response_headers.push(("location", location));
                 }
-                "/certificate" => {
-                    write_http(
-                        &mut stream,
-                        200,
-                        &[("replay-nonce", "nonce")],
-                        issued_pem.as_bytes(),
-                    )
-                    .await;
-                    continue;
+                let body = if path == "/nonce" {
+                    Vec::new()
+                } else {
+                    serde_json::to_vec(&value).unwrap()
+                };
+                write_http(&mut stream, status, &response_headers, &body).await;
+                if finish == "stalled"
+                    && path == "/order"
+                    && let Some(tx) = pending_tx.take()
+                {
+                    tx.send(()).unwrap();
                 }
-                _ => panic!("unexpected ACME resource"),
-            };
-            let mut response_headers = vec![
-                ("content-type", "application/json"),
-                ("replay-nonce", "nonce"),
-            ];
-            if let Some(location) = &location {
-                response_headers.push(("location", location));
             }
-            let body = if path == "/nonce" {
-                Vec::new()
-            } else {
-                serde_json::to_vec(&value).unwrap()
-            };
-            write_http(&mut stream, status, &response_headers, &body).await;
-        }
-        assert!(signed_requests >= 7);
-    });
-    let (account, credentials) = AcmeAccount::create(
-        net.clone(),
-        directory,
-        &["mailto:operator@example.test"],
-        true,
-    )
-    .await
-    .unwrap();
-    let mut order = account.order(&["sink.test".to_owned()]).await.unwrap();
-    let challenge = order
-        .challenges(ChallengeType::Http01)
-        .await
-        .unwrap()
-        .remove(0);
-    assert_eq!(challenge.identifier, "sink.test");
-    assert!(challenge.key_authorization.starts_with("challenge-token."));
-    order
-        .challenge_ready("sink.test", ChallengeType::Http01)
+        });
+        let (account, credentials) = AcmeAccount::create(
+            net.clone(),
+            directory,
+            &["mailto:operator@example.test"],
+            true,
+        )
         .await
         .unwrap();
-    assert_eq!(order.status().await.unwrap(), OrderStatus::Ready);
-    let key = rcgen::KeyPair::generate().unwrap();
-    let params = rcgen::CertificateParams::new(vec!["sink.test".to_owned()]).unwrap();
-    let csr = params.serialize_request(&key).unwrap();
-    order.finalize_csr(csr.der()).await.unwrap();
-    let issued = order.certificate_pem().await.unwrap().unwrap();
-    let issued = CertificateDer::pem_slice_iter(issued.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    let identity =
-        tls::TlsIdentity::from_pkcs8(issued, Zeroizing::new(key.serialize_der())).unwrap();
-    let mut lifecycle = CertificateLifecycle::new(&ca.identity, ca.clock.clone()).unwrap();
-    lifecycle.install(&identity).unwrap();
-    let restored = AcmeAccount::restore(net, &credentials).await.unwrap();
-    let mut resumed = restored
-        .resume_order(Destination::parse(order.url()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resumed.status().await.unwrap(), OrderStatus::Valid);
-    stop_tx.send(()).unwrap();
-    joined(server).await;
-    // The issued certificate, including its CSR-generated key, serves a real TLS request.
-    let listener = common::listener().await;
-    let target = destination(&listener, "https", "/renewed");
-    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
-    let acceptor = TlsAcceptor::from(lifecycle.current().unwrap());
-    let renewed = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let mut stream = acceptor.accept(tcp).await.unwrap();
-        read_http(&mut stream).await;
-        write_http(&mut stream, 200, &[], b"renewed certificate").await;
-    });
-    assert_eq!(
-        &*net
-            .send(
-                HttpRequest::new(http::Method::GET, target, Zeroizing::new(Vec::new())),
-                Limits::default(),
-                SendProgress::default()
-            )
+        let mut order = account.order(&["sink.test".to_owned()]).await.unwrap();
+        assert!(order.challenges(ChallengeType::Dns01).await.is_err());
+        let challenge = order
+            .challenges(ChallengeType::Http01)
             .await
             .unwrap()
-            .body,
-        b"renewed certificate"
-    );
-    joined(renewed).await;
+            .remove(0);
+        assert_eq!(challenge.identifier, "sink.test");
+        assert!(challenge.key_authorization.starts_with("challenge-token."));
+        order
+            .challenge_ready("sink.test", ChallengeType::Http01)
+            .await
+            .unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["sink.test".to_owned()]).unwrap();
+        let csr = params.serialize_request(&key).unwrap();
+        let mut lifecycle = CertificateLifecycle::new(&ca.identity, ca.clock.clone()).unwrap();
+        let previous = lifecycle.current().unwrap();
+        let mut renewal = Box::pin(lifecycle.renew(
+            &mut order,
+            csr.der(),
+            Zeroizing::new(key.serialize_der()),
+            DurationMs::from_secs(5),
+        ));
+        if finish == "stalled" {
+            tokio::select! {
+                _ = pending_rx => {},
+                _ = &mut renewal => panic!("renewal ended before the CA returned a pending order"),
+            }
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        }
+        let renewed = renewal.await;
+        if finish == "stalled" {
+            tokio::time::resume();
+        }
+        if finish != "valid" {
+            let alert = renewed.unwrap_err();
+            assert_eq!(alert.outcome(), Outcome::Failed);
+            assert!(alert.serving_current_until.is_some());
+            assert!(std::sync::Arc::ptr_eq(
+                &previous,
+                &lifecycle.current().unwrap()
+            ));
+            stop_tx.send(()).unwrap();
+            joined(server).await;
+            continue;
+        }
+        renewed.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &previous,
+            &lifecycle.current().unwrap()
+        ));
+        let restored = AcmeAccount::restore(net, &credentials).await.unwrap();
+        let mut resumed = restored
+            .resume_order(Destination::parse(order.url()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resumed.status().await.unwrap(), OrderStatus::Valid);
+        stop_tx.send(()).unwrap();
+        joined(server).await;
+        // The issued certificate, including its CSR-generated key, serves a real TLS request.
+        let listener = common::listener().await;
+        let target = destination(&listener, "https", "/renewed");
+        let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+        let acceptor = TlsAcceptor::from(lifecycle.current().unwrap());
+        let renewed = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            read_http(&mut stream).await;
+            write_http(&mut stream, 200, &[], b"renewed certificate").await;
+        });
+        assert_eq!(
+            &*net
+                .send(
+                    HttpRequest::new(http::Method::GET, target, Zeroizing::new(Vec::new())),
+                    Limits::default(),
+                    SendProgress::default()
+                )
+                .await
+                .unwrap()
+                .body,
+            b"renewed certificate"
+        );
+        joined(renewed).await;
+    }
 }
 
 #[tokio::test]

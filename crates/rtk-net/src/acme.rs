@@ -1,6 +1,6 @@
 //! ACME through instant-acme's adopted protocol implementation and `Network`'s
 //! validated transport. No default ACME connector is enabled. The assembler persists
-//! account credentials, provisions the returned challenges, and drives renewal.
+//! account credentials, provisions challenges, and schedules bounded renewal attempts.
 use crate::{
     Destination, HttpRequest, Limits, Network, SendProgress,
     error::{Error, ErrorKind, Result},
@@ -10,10 +10,11 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use instant_acme::{
     Account, AccountCredentials, BodyWrapper, BytesResponse, ChallengeType, Identifier, NewAccount,
-    NewOrder, Order, OrderStatus,
+    NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use rtk_env::Clock;
-use rtk_types::{HasOutcome, Outcome, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::{future::Future, pin::Pin, sync::Arc};
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zeroize::Zeroizing;
@@ -167,7 +168,7 @@ impl AcmeOrder {
         while let Some(authorization) = authorizations.next().await {
             let mut authorization = authorization.map_err(acme_error)?;
             let Some(challenge) = authorization.challenge(kind.clone()) else {
-                continue;
+                return Err(Error::new(ErrorKind::Acme));
             };
             let key = challenge.key_authorization();
             output.push(AcmeChallenge {
@@ -176,6 +177,9 @@ impl AcmeOrder {
                 key_authorization: key.as_str().to_owned(),
                 dns_value: key.dns_value(),
             });
+        }
+        if output.is_empty() {
+            return Err(Error::new(ErrorKind::Acme));
         }
         Ok(output)
     }
@@ -273,6 +277,47 @@ impl CertificateLifecycle {
                 *self = next;
                 Ok(())
             }
+            _ => Err(self.renewal_failed()),
+        }
+    }
+    /// Complete one provisioned order and install its matching certificate. The
+    /// assembler schedules this at `due()`, persists the account/order/key first,
+    /// and provisions/marks challenges ready. No task or retry survives cancellation.
+    /// Failure leaves the current certificate installed and returns the renewal alert.
+    pub async fn renew(
+        &mut self,
+        order: &mut AcmeOrder,
+        csr_der: &[u8],
+        key: Zeroizing<Vec<u8>>,
+        budget: DurationMs,
+    ) -> std::result::Result<(), RenewalFailure> {
+        let duration = std::time::Duration::from_millis(budget.as_millis());
+        let deadline = tokio::time::Instant::now()
+            .checked_add(duration)
+            .filter(|_| budget != DurationMs::ZERO)
+            .ok_or_else(|| self.renewal_failed())?;
+        let operation = async {
+            let retry = RetryPolicy::default().timeout(duration);
+            let status = match order.status().await? {
+                OrderStatus::Pending => order.0.poll_ready(&retry).await.map_err(acme_error)?,
+                status => status,
+            };
+            match status {
+                OrderStatus::Ready => order.finalize_csr(csr_der).await?,
+                OrderStatus::Processing | OrderStatus::Valid => {}
+                _ => return Err(Error::new(ErrorKind::Acme)),
+            }
+            let pem = match order.certificate_pem().await? {
+                Some(pem) => pem,
+                None => order.0.poll_certificate(&retry).await.map_err(acme_error)?,
+            };
+            let chain = CertificateDer::pem_slice_iter(pem.as_bytes())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
+            TlsIdentity::from_pkcs8(chain, key)
+        };
+        match tokio::time::timeout_at(deadline, operation).await {
+            Ok(Ok(identity)) => self.install(&identity),
             _ => Err(self.renewal_failed()),
         }
     }
