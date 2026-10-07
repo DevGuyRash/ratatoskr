@@ -109,6 +109,7 @@ pub fn require_custodian_inclusion_at_fresh_head(
 }
 
 /// Compare authenticated reports for the same MLS epoch; different epochs are stale, not a fork.
+/// The caller must supply chain-verified, KT-admitted device certificates.
 pub fn compare_epoch_authenticators(
     left: &rtk_proto::Signed<rtk_proto::Checkpoint>,
     left_device: &rtk_proto::DeviceCertificate,

@@ -10,7 +10,7 @@ use rtk_proto::{
     CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Checkpoint,
     DeliveryAnnotation, DeviceCertificate, Proposal, Signed,
 };
-use rtk_types::{DurationMs, Generation, Seq, Timestamp};
+use rtk_types::{DeviceId, DurationMs, Generation, PrincipalId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -43,6 +43,10 @@ pub enum ContradictionKind {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Attribution {
+    Device {
+        principal: PrincipalId,
+        device: DeviceId,
+    },
     Broker {
         key: VerifyingKey,
     },
@@ -88,12 +92,30 @@ impl ContradictionEvidence {
                 origin: left.head().origin.clone(),
                 key: key.clone(),
             }),
+            ConflictingArtifacts::Members {
+                left_device,
+                right_device,
+                ..
+            } if left_device.device == right_device.device => Some(Attribution::Device {
+                principal: left_device.principal,
+                device: left_device.device,
+            }),
             ConflictingArtifacts::Members { .. } => None,
         }
     }
     pub fn fork_point(&self) -> Option<Seq> {
         match &self.artifacts {
             ConflictingArtifacts::Broker { left, .. } => Some(left.statement.seq),
+            ConflictingArtifacts::Members { left, right, .. }
+                if matches!(self.attributed_party(), Some(Attribution::Device { .. })) =>
+            {
+                Some(
+                    left.checkpoint
+                        .statement
+                        .position
+                        .min(right.checkpoint.statement.position),
+                )
+            }
             _ => None,
         }
     }
@@ -147,6 +169,8 @@ pub(crate) fn verify_checkpoint<'a>(
     Ok(value)
 }
 
+/// Compare authenticated artifacts using device certificates that the caller has already
+/// chain-verified and admitted through KT. Certificate authorization belongs to rtk-identity.
 #[allow(clippy::too_many_arguments)]
 pub fn compare_views(
     previous: &VerificationState,
@@ -282,6 +306,12 @@ pub fn gate_send(
 /// succession driver. This plan never attributes an MLS or KT divergence to a broker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForkResponse {
+    /// Reinitialize without this principal; the driver must agree on a checkpoint no later
+    /// than this pre-fork limit before carrying state forward (E-7.7-9/11).
+    MemberReinitialize {
+        member: PrincipalId,
+        checkpoint: Seq,
+    },
     BrokerSuccession {
         broker: VerifyingKey,
         generation: Generation,
@@ -290,23 +320,35 @@ pub enum ForkResponse {
 }
 impl ContradictionEvidence {
     pub fn response(&self) -> Result<ForkResponse, KtError> {
-        match &self.artifacts {
-            ConflictingArtifacts::Broker { left, key, .. } => Ok(ForkResponse::BrokerSuccession {
-                broker: *key,
-                generation: left.statement.generation,
-                checkpoint: Seq(left
-                    .statement
-                    .seq
-                    .0
-                    .checked_sub(1)
-                    .ok_or(KtError::Contradicted)?),
-            }),
+        match (&self.artifacts, self.attributed_party()) {
+            (ConflictingArtifacts::Broker { left, key, .. }, _) => {
+                Ok(ForkResponse::BrokerSuccession {
+                    broker: *key,
+                    generation: left.statement.generation,
+                    checkpoint: Seq(left
+                        .statement
+                        .seq
+                        .0
+                        .checked_sub(1)
+                        .ok_or(KtError::Contradicted)?),
+                })
+            }
+            (ConflictingArtifacts::Members { .. }, Some(Attribution::Device { principal, .. })) => {
+                Ok(ForkResponse::MemberReinitialize {
+                    member: principal,
+                    checkpoint: Seq(self
+                        .fork_point()
+                        .and_then(|point| point.0.checked_sub(1))
+                        .ok_or(KtError::Contradicted)?),
+                })
+            }
             _ => Err(KtError::Contradicted),
         }
     }
 }
 /// Confirm the exact evidence and response through an authenticated, unexpired ceremony. The
 /// conforming-client/channel classification and normative rendering are rtk-sdk/rtkd-core's.
+/// The caller must supply a chain-verified, KT-admitted owner device certificate.
 pub fn respond_to_fork(
     evidence: &ContradictionEvidence,
     proposal: &Proposal,

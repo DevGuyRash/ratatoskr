@@ -1632,6 +1632,135 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
 }
 
 #[test]
+fn same_device_checkpoint_equivocation_identifies_the_member_and_requires_ceremony() {
+    use rtk_proto::{
+        CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, ChainHead,
+        ChainLink, Proposal, Signed,
+    };
+    use rtk_types::{ProposalId, Seq};
+    let member = device(10);
+    let left = view(10, 1, 5, 1);
+    let mut right = left.clone();
+    right.checkpoint.statement.chain_heads.push(ChainHead {
+        sender: member.device,
+        position: 1,
+        link: ChainLink([2; 32]),
+    });
+    right.checkpoint =
+        Signed::sign(right.checkpoint.statement, &signer(10, KeyClass::Device)).unwrap();
+    let compare = |right: &ComparisonArtifacts, right_device: &rtk_proto::DeviceCertificate| {
+        compare_views(
+            &VerificationState::Unchecked,
+            &left,
+            &member,
+            right,
+            right_device,
+            &witness_policy(),
+            &log_key().public_key(),
+            "release.test/log",
+            now(),
+            DurationMs::from_hours(1),
+        )
+    };
+    let VerificationState::Contradicted { evidence } = compare(&right, &member).unwrap() else {
+        panic!("authenticated member conflict")
+    };
+    assert_eq!(evidence.kind(), ContradictionKind::SenderCheckpoint);
+    assert_eq!(
+        evidence.attributed_party(),
+        Some(Attribution::Device {
+            principal: member.principal,
+            device: member.device,
+        })
+    );
+    assert_eq!(evidence.fork_point(), Some(Seq(5)));
+    let response = evidence.response().unwrap();
+    assert_eq!(
+        response,
+        ForkResponse::MemberReinitialize {
+            member: member.principal,
+            checkpoint: Seq(4)
+        }
+    );
+    let owner = device(11);
+    let proposal = Proposal {
+        id: ProposalId::from_bytes([2; 16]),
+        class: CeremonyClass::AcknowledgeContradiction,
+        principal: owner.principal,
+        decision: rtk_codec::to_vec(&(evidence.digest().unwrap(), &response)).unwrap(),
+        created_at: now(),
+        expiry: now().saturating_add(DurationMs::from_mins(5)),
+    };
+    let rendered = "Reinitialize without the equivocating member, carrying only pre-fork state.";
+    assert_eq!(
+        respond_to_fork(&evidence, &proposal, None, &owner, rendered, now()),
+        Err(KtError::CeremonyRequired)
+    );
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(&proposal, rendered).unwrap(),
+            channel: CeremonyChannel::SeparateDevice,
+            device: owner.device,
+            confirmed_at: now(),
+        },
+        &signer(11, KeyClass::Device),
+    )
+    .unwrap();
+    assert_eq!(
+        respond_to_fork(
+            &evidence,
+            &proposal,
+            Some(&confirmation),
+            &owner,
+            rendered,
+            now()
+        )
+        .unwrap(),
+        response
+    );
+    assert!(
+        respond_to_fork(
+            &evidence,
+            &proposal,
+            Some(&confirmation),
+            &owner,
+            "different response",
+            now()
+        )
+        .is_err()
+    );
+
+    let VerificationState::Contradicted {
+        evidence: epoch_evidence,
+    } = compare(&view(10, 1, 5, 2), &member).unwrap()
+    else {
+        panic!("same-device epoch conflict")
+    };
+    assert_eq!(
+        epoch_evidence.attributed_party(),
+        evidence.attributed_party()
+    );
+    assert_eq!(epoch_evidence.response().unwrap(), response);
+
+    let mut forged = right.clone();
+    forged.checkpoint.statement.position = Seq(4);
+    assert_eq!(compare(&forged, &member), Err(KtError::SignatureInvalid));
+    // A disagreement between two distinct signers preserves evidence without guessing a culprit.
+    let other = device(12);
+    right.checkpoint.statement.signer = other.device;
+    right.checkpoint =
+        Signed::sign(right.checkpoint.statement, &signer(12, KeyClass::Device)).unwrap();
+    let VerificationState::Contradicted { evidence } = compare(&right, &other).unwrap() else {
+        panic!("unattributed conflict")
+    };
+    assert_eq!(evidence.attributed_party(), None);
+    assert_eq!(evidence.response(), Err(KtError::Contradicted));
+}
+
+#[test]
 fn journal_mirror_authenticates_recorded_inputs_and_compares_generations() {
     use rtk_proto::{EntryHash, JournalHead, Scope};
     use rtk_types::{Generation, HasOutcome};
