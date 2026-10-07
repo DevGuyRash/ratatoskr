@@ -243,6 +243,9 @@ impl EquivocationDetector {
                 });
             }
         } else {
+            if self.seen.len() >= 65_536 {
+                self.seen.pop_first();
+            }
             self.seen.insert((generation, seq), digest);
         }
         if self.contradiction.is_some() {

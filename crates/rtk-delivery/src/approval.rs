@@ -60,6 +60,9 @@ impl ApprovalBook {
         if self.consumed.contains(&digest) {
             return Err(Outcome::PolicyDenied.into());
         }
+        if !self.revoked.contains(&digest) && self.revoked.len() >= 65_536 {
+            return Err(Outcome::Overloaded.into());
+        }
         let next = self
             .revisions
             .get(&digest)
@@ -78,6 +81,9 @@ impl ApprovalBook {
         candidates: &[ApprovalCandidate],
         now: Timestamp,
     ) -> Result<ApprovalPlan> {
+        if candidates.len() > 4096 {
+            return Err(Outcome::Overloaded.into());
+        }
         c.authority.clone()?;
         if c.threshold == 0 || c.threshold > c.named_approvers.len() {
             return Err(Outcome::PolicyDenied.into());
@@ -184,7 +190,12 @@ impl ApprovalBook {
             self.revisions.insert(*digest, next);
         }
         match plan.scope {
-            ApprovalScope::Resolved(_) => self.consumed.extend(plan.digests),
+            ApprovalScope::Resolved(_) => {
+                if self.consumed.len().saturating_add(plan.digests.len()) > 65_536 {
+                    return Err(Outcome::Overloaded.into());
+                }
+                self.consumed.extend(plan.digests)
+            }
             ApprovalScope::Standing { .. } => {
                 for digest in plan.digests {
                     let used = self.standing_used.entry(digest).or_default();

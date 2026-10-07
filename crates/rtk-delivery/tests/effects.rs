@@ -124,7 +124,6 @@ fn outcome_is_not_complete_until_its_own_append_is_durable() {
         .observe(ExternalResult::Done, Some(Seq(4)), t(2))
         .unwrap();
     assert_eq!(machine.state(), AttemptState::OutcomePending);
-    assert!(machine.result_sent().is_err());
     let event = machine
         .record_outcome(
             Signed::sign(record, &key).unwrap(),
@@ -143,9 +142,7 @@ fn outcome_is_not_complete_until_its_own_append_is_durable() {
     machine
         .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
         .unwrap();
-    machine.result_sent().unwrap();
-    machine.result_acknowledged().unwrap();
-    assert_eq!(machine.state(), AttemptState::ResultAcknowledged);
+    assert_eq!(machine.state(), AttemptState::Done);
 }
 #[test]
 fn pb1_to_pb5_crash_matrix_never_reexecutes_ambiguous_e3() {

@@ -157,8 +157,6 @@ pub enum AttemptState {
     Done,
     FailedDefinite,
     Abandoned,
-    ResultSent,
-    ResultAcknowledged,
 }
 /// Driver input is an acknowledgement of durable append AND primary apply, never just a send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -804,23 +802,6 @@ impl EffectMachine {
     /// External-system duplicates are reported even for a nonconforming E2 provider.
     pub fn report_duplicate(&mut self) {
         self.observed_duplicates = self.observed_duplicates.saturating_add(1)
-    }
-    pub fn result_sent(&mut self) -> Result<()> {
-        if !matches!(
-            self.state,
-            AttemptState::Done | AttemptState::FailedDefinite | AttemptState::Abandoned
-        ) {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        self.state = AttemptState::ResultSent;
-        Ok(())
-    }
-    pub fn result_acknowledged(&mut self) -> Result<()> {
-        if self.state != AttemptState::ResultSent {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        self.state = AttemptState::ResultAcknowledged;
-        Ok(())
     }
 }
 /// Compute commitments with the tier-0 primitive; never use a bare argument hash.

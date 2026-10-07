@@ -136,6 +136,9 @@ pub struct CancellationTree {
 }
 impl CancellationTree {
     pub fn add(&mut self, id: RequestId, parent: Option<RequestId>) -> Result<()> {
+        if self.parents.len() >= 65_536 {
+            return Err(Outcome::Overloaded.into());
+        }
         if self.parents.contains_key(&id) || parent == Some(id) {
             return Err(Outcome::CasConflict.into());
         }
@@ -362,6 +365,9 @@ impl NoticeBoard {
         admin: bool,
         now: Timestamp,
     ) -> Result<()> {
+        if self.notices.len() >= 65_536 {
+            return Err(Outcome::Overloaded.into());
+        }
         if !post_right || (notice.safety && !admin) {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -393,7 +399,7 @@ impl NoticeBoard {
         Ok(())
     }
     pub fn burn(&mut self, id: MessageRef) {
-        self.inactive.insert(id);
+        self.inactive.remove(&id);
         self.notices.remove(&id);
     }
     /// Drivers select the scopes applicable to a spawn/resume/join briefing; exactly that active set
