@@ -2,8 +2,9 @@
 
 use crate::sqlite::{Database, Session, error as sqlite_error};
 use crate::{
-    JournalApplier, PrimaryStore, QueuePointer, SeqClaim, SequencedItem, SequencedTxn,
-    SequencerLease, StateTable, StoreError, StoreResult, encode_scope, i64_u64, u64_i64,
+    ApplyTxn, EntryHash, JournalApplier, JournalHead, JournalKind, PrimaryStore, QueuePointer,
+    SeqClaim, SequencedItem, SequencedTxn, SequencerLease, StateTable, StoreError, StoreResult,
+    encode_scope, i64_u64, u64_i64,
 };
 use rtk_proto::{BrokerId, DedupKey, JournalEntry, Scope};
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
@@ -44,6 +45,51 @@ impl SqlitePrimaryStore {
 }
 impl PrimaryStore for SqlitePrimaryStore {
     type Txn = SqliteSequencedTxn;
+    async fn claims_since(
+        &self,
+        since: rtk_types::Timestamp,
+    ) -> StoreResult<Vec<(SpaceId, SeqClaim)>> {
+        self.database
+            .read(move |db| {
+                let mut q = db
+                    .prepare("SELECT space_id,key,generation,value FROM claims")
+                    .map_err(sqlite_error)?;
+                let rows = q
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, Vec<u8>>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Vec<u8>>(3)?,
+                        ))
+                    })
+                    .map_err(sqlite_error)?;
+                let mut claims = Vec::new();
+                for row in rows {
+                    let (space, request, generation, value) = row.map_err(sqlite_error)?;
+                    let space = SpaceId::from_bytes(
+                        space
+                            .try_into()
+                            .map_err(|_| StoreError::Invalid("space ID length".into()))?,
+                    );
+                    let request = RequestId::from_bytes(
+                        request
+                            .try_into()
+                            .map_err(|_| StoreError::Invalid("request ID length".into()))?,
+                    );
+                    let claim = SeqClaim::from_record(
+                        request,
+                        Generation(i64_u64(generation, "claim generation")?),
+                        &value,
+                    )?;
+                    if claim.closed_at.is_none_or(|t| t >= since) {
+                        claims.push((space, claim));
+                    }
+                }
+                Ok(claims)
+            })
+            .await
+    }
     async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
         self.database
             .write(Scope::Space(space), move |db| {
@@ -79,7 +125,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         max: usize,
     ) -> StoreResult<Vec<SequencedItem>> {
         self.database.read(move |db| {
-            let mut query = db.prepare("SELECT seq,generation,dedup_key,ciphertext FROM space_log WHERE space_id=?1 AND seq>=?2 ORDER BY seq LIMIT ?3").map_err(sqlite_error)?;
+            let mut query = db.prepare("SELECT seq,generation,dedup_key,ciphertext FROM space_log WHERE space_id=?1 AND seq>=?2 AND burned=0 ORDER BY seq LIMIT ?3").map_err(sqlite_error)?;
             let rows = query.query_map(params![space.as_bytes(), u64_i64(from.0,"sequence")?, i64::try_from(max).unwrap_or(i64::MAX)], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(sqlite_error)?;
             rows.map(|r| { let (seq,generation,key,ciphertext)=r.map_err(sqlite_error)?; Ok(SequencedItem { space, seq:Seq(i64_u64(seq,"sequence")?),generation:Generation(i64_u64(generation,"generation")?),dedup_key:DedupKey(key.try_into().map_err(|_| StoreError::Invalid("dedup key length".into()))?),ciphertext }) }).collect()
         }).await
@@ -122,11 +168,11 @@ impl SequencedTxn for SqliteSequencedTxn {
         let space = self.space;
         let generation = self.lease.generation;
         let item = self.session.call(move |db| {
-            let prior: Option<(i64,i64,Vec<u8>)> = db.query_row("SELECT seq,generation,ciphertext FROM space_log WHERE space_id=?1 AND dedup_key=?2",params![space.as_bytes(),key.0], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sqlite_error)?;
-            if let Some((seq,generation,ciphertext))=prior { return Ok(SequencedItem { space, seq:Seq(i64_u64(seq,"sequence")?),generation:Generation(i64_u64(generation,"generation")?),dedup_key:key,ciphertext }); }
+            let prior: Option<(i64,i64,Vec<u8>,bool)> = db.query_row("SELECT seq,generation,ciphertext,burned FROM space_log WHERE space_id=?1 AND dedup_key=?2",params![space.as_bytes(),key.0], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sqlite_error)?;
+            if let Some((seq,generation,ciphertext,burned))=prior { if burned {return Err(StoreError::Burned);} return Ok(SequencedItem { space, seq:Seq(i64_u64(seq,"sequence")?),generation:Generation(i64_u64(generation,"generation")?),dedup_key:key,ciphertext }); }
             let seq:i64=db.query_row("SELECT next_seq FROM sequencer WHERE space_id=?1",[space.as_bytes()],|r|r.get(0)).map_err(sqlite_error)?;
             let next=seq.checked_add(1).ok_or_else(||StoreError::Invalid("sequence overflow".into()))?;
-            db.execute("INSERT INTO space_log VALUES (?1,?2,?3,?4,?5)",params![space.as_bytes(),seq,u64_i64(generation.0,"generation")?,key.0,ciphertext]).map_err(sqlite_error)?;
+            db.execute("INSERT INTO space_log(space_id,seq,generation,dedup_key,ciphertext) VALUES (?1,?2,?3,?4,?5)",params![space.as_bytes(),seq,u64_i64(generation.0,"generation")?,key.0,ciphertext]).map_err(sqlite_error)?;
             db.execute("UPDATE sequencer SET next_seq=?2 WHERE space_id=?1",params![space.as_bytes(),next]).map_err(sqlite_error)?;
             Ok(SequencedItem { space,seq:Seq(i64_u64(seq,"sequence")?),generation,dedup_key:key,ciphertext })
         }).await?;
@@ -139,7 +185,7 @@ impl SequencedTxn for SqliteSequencedTxn {
             .call(move |db| {
                 let exists: bool = db
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM space_log WHERE space_id=?1 AND seq=?2)",
+                        "SELECT EXISTS(SELECT 1 FROM space_log WHERE space_id=?1 AND seq=?2 AND burned=0)",
                         params![s.as_bytes(), u64_i64(pointer.seq.0, "sequence")?],
                         |r| r.get(0),
                     )
@@ -199,19 +245,21 @@ impl SequencedTxn for SqliteSequencedTxn {
                     .optional()
                     .map_err(sqlite_error)?;
                 v.map(|(g, value)| {
-                    Ok(SeqClaim {
+                    SeqClaim::from_record(
                         request,
-                        generation: Generation(i64_u64(g, "claim generation")?),
-                        value,
-                    })
+                        Generation(i64_u64(g, "claim generation")?),
+                        &value,
+                    )
                 })
                 .transpose()
             })
             .await
     }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
-        let s = self.space;
-        self.session.call(move |db| { let n=db.execute("INSERT INTO claims VALUES (?1,?2,?3,?4) ON CONFLICT(space_id,key) DO UPDATE SET generation=excluded.generation,value=excluded.value WHERE claims.generation <= excluded.generation",params![s.as_bytes(),claim.request.as_bytes(),u64_i64(claim.generation.0,"claim generation")?,claim.value]).map_err(sqlite_error)?; if n==0 { Err(StoreError::Fenced) } else { Ok(()) } }).await
+        let space = self.space;
+        self.session
+            .call(move |db| write_claim(db, space, &claim))
+            .await
     }
     async fn get(&mut self, table: StateTable, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
         let s = self.space;
@@ -253,7 +301,7 @@ impl SequencedTxn for SqliteSequencedTxn {
         self.session
             .call(move |db| {
                 db.execute(
-                    "INSERT INTO sequenced_dedup VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
+                    "INSERT INTO sequenced_dedup(space_id,dedup_key,value) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
                     params![s.as_bytes(), key.0, value],
                 )
                 .map_err(sqlite_error)?;
@@ -263,6 +311,36 @@ impl SequencedTxn for SqliteSequencedTxn {
                     |r| r.get(0),
                 )
                 .map_err(sqlite_error)
+            })
+            .await
+    }
+    async fn ingest_once(
+        &mut self,
+        key: DedupKey,
+        value: Vec<u8>,
+        created: rtk_types::Timestamp,
+        now: rtk_types::Timestamp,
+        retention: crate::DedupRetention,
+    ) -> StoreResult<Vec<u8>> {
+        let space = self.space;
+        self.session.call(move |db| {
+            let expiry=retention.expiry(created,now)?;
+            db.execute("DELETE FROM sequenced_dedup WHERE space_id=?1 AND dedup_key=?2 AND expires_at<=?3",params![space.as_bytes(),key.0,u64_i64(now.as_millis(),"dedup time")?]).map_err(sqlite_error)?;
+            db.execute("INSERT INTO sequenced_dedup(space_id,dedup_key,value,expires_at) VALUES (?1,?2,?3,?4) ON CONFLICT DO NOTHING",params![space.as_bytes(),key.0,value,u64_i64(expiry.as_millis(),"dedup expiry")?]).map_err(sqlite_error)?;
+            db.query_row("SELECT value FROM sequenced_dedup WHERE space_id=?1 AND dedup_key=?2",params![space.as_bytes(),key.0],|r|r.get(0)).map_err(sqlite_error)
+        }).await
+    }
+    async fn expire_dedup(&mut self, now: rtk_types::Timestamp) -> StoreResult<u64> {
+        let space = self.space;
+        self.session
+            .call(move |db| {
+                let n = db
+                    .execute(
+                        "DELETE FROM sequenced_dedup WHERE space_id=?1 AND expires_at<=?2",
+                        params![space.as_bytes(), u64_i64(now.as_millis(), "dedup time")?],
+                    )
+                    .map_err(sqlite_error)?;
+                Ok(n as u64)
             })
             .await
     }
@@ -300,46 +378,331 @@ fn check_fence(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreR
         _ => Err(StoreError::Fenced),
     }
 }
+/// Transactional derived journal state and progress on the shard writer.
+pub struct SqliteApplyTxn {
+    session: Session,
+    kind: JournalKind,
+    head: JournalHead,
+}
 impl JournalApplier for SqlitePrimaryStore {
-    async fn applied_through(&self, scope: Scope) -> StoreResult<u64> {
-        self.database.read(move |db| applied(db, scope)).await
+    type ApplyTxn = SqliteApplyTxn;
+    async fn begin_apply(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        lease: Option<SequencerLease>,
+    ) -> StoreResult<Self::ApplyTxn> {
+        let mut session = self
+            .database
+            .session(scope, 1, move |db| {
+                if let Scope::Space(space) = scope {
+                    db.execute(
+                        "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
+                        params![space.as_bytes(), [0u8; 32]],
+                    )
+                    .map_err(sqlite_error)?;
+                }
+                if let (Scope::Space(space), Some(lease)) = (scope, lease) {
+                    check_fence(db, space, lease)?;
+                }
+                Ok(())
+            })
+            .await?;
+        let head = session.call(move |db| applied(db, kind, scope)).await?;
+        Ok(SqliteApplyTxn {
+            session,
+            kind,
+            head,
+        })
     }
-    async fn apply_journal_entry(&self, entry: &JournalEntry) -> StoreResult<()> {
-        let entry = entry.clone();
-        self.database.write(entry.scope(),move |db| {
-            let current=applied(db,entry.scope())?;
-            if entry.position()<=current { return Ok(()); }
-            if Some(entry.position())!=current.checked_add(1) { return Err(StoreError::Invalid("journal apply gap".into())); }
-            rtk_env::failpoint!("journal.apply").map_err(|_|StoreError::Unavailable)?;
-            db.execute("INSERT INTO applied_journal VALUES (?1,?2) ON CONFLICT(scope) DO UPDATE SET applied_through=excluded.applied_through",params![encode_scope(entry.scope())?,u64_i64(entry.position(),"position")?]).map_err(sqlite_error)?; Ok(())
-        }).await
+    async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
+        self.database.read(move |db| applied(db, kind, scope)).await
+    }
+    async fn state(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        key: DedupKey,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        self.database
+            .read(move |db| {
+                db.query_row(
+                    "SELECT value FROM journal_state WHERE kind=?1 AND scope=?2 AND key=?3",
+                    params![kind.name(), encode_scope(scope)?, key.0],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)
+            })
+            .await
     }
 }
-fn applied(db: &Connection, scope: Scope) -> StoreResult<u64> {
-    let v: Option<i64> = db
+impl ApplyTxn for SqliteApplyTxn {
+    async fn claims(&mut self) -> StoreResult<Vec<SeqClaim>> {
+        let Scope::Space(space) = self.head.scope else {
+            return Ok(Vec::new());
+        };
+        self.session
+            .call(move |db| {
+                let mut q = db
+                    .prepare("SELECT key,generation,value FROM claims WHERE space_id=?1")
+                    .map_err(sqlite_error)?;
+                let rows = q
+                    .query_map([space.as_bytes()], |r| {
+                        Ok((
+                            r.get::<_, Vec<u8>>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Vec<u8>>(2)?,
+                        ))
+                    })
+                    .map_err(sqlite_error)?;
+                rows.map(|r| {
+                    let (request, generation, value) = r.map_err(sqlite_error)?;
+                    let request = RequestId::from_bytes(
+                        request
+                            .try_into()
+                            .map_err(|_| StoreError::Invalid("request ID length".into()))?,
+                    );
+                    SeqClaim::from_record(
+                        request,
+                        Generation(i64_u64(generation, "generation")?),
+                        &value,
+                    )
+                })
+                .collect()
+            })
+            .await
+    }
+    async fn get_sequenced(
+        &mut self,
+        table: StateTable,
+        key: DedupKey,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| {
+                let space = space_scope(scope)?;
+                db.query_row(
+                    &format!(
+                        "SELECT value FROM {} WHERE space_id=?1 AND key=?2",
+                        table.name()
+                    ),
+                    params![space.as_bytes(), key.0],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)
+            })
+            .await
+    }
+    async fn put_sequenced(
+        &mut self,
+        table: StateTable,
+        key: DedupKey,
+        value: Vec<u8>,
+    ) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session.call(move |db| {let space=space_scope(scope)?;db.execute(&format!("INSERT INTO {} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()),params![space.as_bytes(),key.0,value]).map_err(sqlite_error)?;Ok(())}).await
+    }
+    async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| write_claim(db, space_scope(scope)?, &claim))
+            .await
+    }
+    async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| {
+                let space = space_scope(scope)?;
+                let seq = u64_i64(seq.0, "burn sequence")?;
+                let next = seq
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Invalid("burn sequence overflow".into()))?;
+                db.execute(
+                    "UPDATE space_log SET ciphertext=X'',burned=1 WHERE space_id=?1 AND seq=?2",
+                    params![space.as_bytes(), seq],
+                )
+                .map_err(sqlite_error)?;
+                db.execute(
+                    "DELETE FROM queue_pointers WHERE space_id=?1 AND seq=?2",
+                    params![space.as_bytes(), seq],
+                )
+                .map_err(sqlite_error)?;
+                db.execute(
+                    "UPDATE sequencer SET next_seq=MAX(next_seq,?2) WHERE space_id=?1",
+                    params![space.as_bytes(), next],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
+
+    fn head(&self) -> JournalHead {
+        self.head
+    }
+    async fn claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
+        let Scope::Space(space) = self.head.scope else {
+            return Ok(None);
+        };
+        self.session
+            .call(move |db| {
+                let row: Option<(i64, Vec<u8>)> = db
+                    .query_row(
+                        "SELECT generation,value FROM claims WHERE space_id=?1 AND key=?2",
+                        params![space.as_bytes(), request.as_bytes()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                row.map(|(g, v)| {
+                    SeqClaim::from_record(request, Generation(i64_u64(g, "generation")?), &v)
+                })
+                .transpose()
+            })
+            .await
+    }
+    async fn get(&mut self, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        let scope = self.head.scope;
+        let kind = self.kind;
+        self.session
+            .call(move |db| {
+                db.query_row(
+                    "SELECT value FROM journal_state WHERE kind=?1 AND scope=?2 AND key=?3",
+                    params![kind.name(), encode_scope(scope)?, key.0],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)
+            })
+            .await
+    }
+    async fn put(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
+        let scope = self.head.scope;
+        let kind = self.kind;
+        self.session.call(move |db| { db.execute("INSERT INTO journal_state VALUES (?1,?2,?3,?4) ON CONFLICT(kind,scope,key) DO UPDATE SET value=excluded.value",params![kind.name(),encode_scope(scope)?,key.0,value]).map_err(sqlite_error)?; Ok(()) }).await
+    }
+    async fn delete(&mut self, key: DedupKey) -> StoreResult<()> {
+        let scope = self.head.scope;
+        let kind = self.kind;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "DELETE FROM journal_state WHERE kind=?1 AND scope=?2 AND key=?3",
+                    params![kind.name(), encode_scope(scope)?, key.0],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
+    async fn record_applied(&mut self, entry: &JournalEntry) -> StoreResult<()> {
+        rtk_proto::verify_chain(&self.head, std::slice::from_ref(entry))
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let head = entry.head();
+        let kind = self.kind;
+        self.session.call(move |db| { db.execute("INSERT INTO journal_progress VALUES (?1,?2,?3,?4,?5) ON CONFLICT(kind,scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash",params![kind.name(),encode_scope(head.scope)?,u64_i64(head.position,"position")?,u64_i64(head.generation.0,"generation")?,head.hash.0]).map_err(sqlite_error)?; Ok(()) }).await?;
+        self.head = head;
+        Ok(())
+    }
+    async fn commit(self) -> StoreResult<()> {
+        self.session.commit().await
+    }
+}
+fn applied(db: &Connection, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
+    let row: Option<(i64, i64, Vec<u8>)> = db
         .query_row(
-            "SELECT applied_through FROM applied_journal WHERE scope=?1",
-            [encode_scope(scope)?],
-            |r| r.get(0),
+            "SELECT position,generation,hash FROM journal_progress WHERE kind=?1 AND scope=?2",
+            params![kind.name(), encode_scope(scope)?],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(sqlite_error)?;
-    v.map(|v| i64_u64(v, "applied-through"))
-        .transpose()
-        .map(|v| v.unwrap_or(0))
+    row.map(|(position, generation, hash)| {
+        Ok(JournalHead {
+            scope,
+            position: i64_u64(position, "position")?,
+            generation: Generation(i64_u64(generation, "generation")?),
+            hash: EntryHash(
+                hash.try_into()
+                    .map_err(|_| StoreError::Invalid("applied hash length".into()))?,
+            ),
+        })
+    })
+    .unwrap_or_else(|| Ok(JournalHead::genesis(scope)))
 }
 
 fn migrate(connection: &Connection) -> StoreResult<()> {
+    let transaction =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
+    let connection = &transaction;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS space_log(space_id BLOB NOT NULL, seq INTEGER NOT NULL, generation INTEGER NOT NULL, dedup_key BLOB NOT NULL, ciphertext BLOB NOT NULL, PRIMARY KEY(space_id, seq), UNIQUE(space_id, dedup_key));
+         CREATE TABLE IF NOT EXISTS space_log(space_id BLOB NOT NULL, seq INTEGER NOT NULL, generation INTEGER NOT NULL, dedup_key BLOB NOT NULL, ciphertext BLOB NOT NULL, burned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(space_id, seq), UNIQUE(space_id, dedup_key));
          CREATE TABLE IF NOT EXISTS queue_pointers(space_id BLOB NOT NULL, recipient BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(space_id, recipient, seq));
          CREATE TABLE IF NOT EXISTS cursors(space_id BLOB NOT NULL, recipient BLOB NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(space_id, recipient));
          CREATE TABLE IF NOT EXISTS receipts(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS claims(space_id BLOB NOT NULL, key BLOB NOT NULL, generation INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS ledger_slices(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS registers(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
-         CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BLOB NOT NULL, dedup_key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,dedup_key));
-         CREATE TABLE IF NOT EXISTS applied_journal(scope BLOB PRIMARY KEY, applied_through INTEGER NOT NULL);",
-    ).map_err(sqlite_error)
+         CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BLOB NOT NULL, dedup_key BLOB NOT NULL, value BLOB NOT NULL, expires_at INTEGER, PRIMARY KEY(space_id,dedup_key));
+         CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BLOB NOT NULL,position INTEGER NOT NULL,generation INTEGER NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(kind,scope));
+         CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(kind,scope,key));",
+    ).map_err(sqlite_error)?;
+    let has_expiry:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sequenced_dedup') WHERE name='expires_at')",[],|row|row.get(0)).map_err(sqlite_error)?;
+    if !has_expiry {
+        connection
+            .execute_batch("ALTER TABLE sequenced_dedup ADD COLUMN expires_at INTEGER")
+            .map_err(sqlite_error)?;
+    }
+    let has_burned: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('space_log') WHERE name='burned')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_error)?;
+    if !has_burned {
+        connection
+            .execute_batch("ALTER TABLE space_log ADD COLUMN burned INTEGER NOT NULL DEFAULT 0")
+            .map_err(sqlite_error)?;
+    }
+    transaction.commit().map_err(sqlite_error)
+}
+
+fn space_scope(scope: Scope) -> StoreResult<SpaceId> {
+    match scope {
+        Scope::Space(space) => Ok(space),
+        _ => Err(StoreError::Invalid(
+            "sequenced state requires a space scope".into(),
+        )),
+    }
+}
+fn write_claim(db: &Connection, space: SpaceId, claim: &SeqClaim) -> StoreResult<()> {
+    let old: Option<(i64, Vec<u8>)> = db
+        .query_row(
+            "SELECT generation,value FROM claims WHERE space_id=?1 AND key=?2",
+            params![space.as_bytes(), claim.request.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    if let Some((g, v)) = old {
+        let old = SeqClaim::from_record(claim.request, Generation(i64_u64(g, "generation")?), &v)?;
+        if old.generation == claim.generation
+            && (old.executor != claim.executor
+                || old.executor_key != claim.executor_key
+                || old.effect_class != claim.effect_class)
+        {
+            return Err(StoreError::Fenced);
+        }
+    }
+    let n=db.execute("INSERT INTO claims VALUES (?1,?2,?3,?4) ON CONFLICT(space_id,key) DO UPDATE SET generation=excluded.generation,value=excluded.value WHERE claims.generation<=excluded.generation",params![space.as_bytes(),claim.request.as_bytes(),u64_i64(claim.generation.0,"generation")?,claim.to_record()?]).map_err(sqlite_error)?;
+    if n == 0 {
+        Err(StoreError::Fenced)
+    } else {
+        Ok(())
+    }
 }

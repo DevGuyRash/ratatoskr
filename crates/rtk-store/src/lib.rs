@@ -8,7 +8,6 @@
 //! reads a clock as part of a decision.
 #![forbid(unsafe_code)]
 
-use std::fmt;
 use std::future::Future;
 
 use rtk_proto::BrokerId;
@@ -28,11 +27,11 @@ mod sqlite;
 pub use endpoint::EndpointStore;
 pub use journal_sqlite::SqliteJournalStore;
 #[cfg(feature = "object-journal")]
-pub use object_journal::{ObjectJournalConfig, ObjectJournalStore};
+pub use object_journal::ObjectJournalStore;
 pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn};
 pub use restore::{
-    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreReport, decide_restore,
-    evidence_gap_requests, inspect_journal, replay_journal,
+    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, decide_restore, evidence_gap_id,
+    evidence_gap_requests, inspect_journal, mark_evidence_gaps,
 };
 
 /// A holder of a sequencer lease. `BrokerId` is the protocol's stable broker identity and is
@@ -93,15 +92,24 @@ pub enum StoreError {
     /// E1 exactly-once is unavailable on asynchronous replication (§19).
     #[error("E1 unavailable: acknowledged writes may be lost on failover")]
     E1Unavailable,
+    #[error("outcome-unknown: evidence-gap")]
+    EvidenceGap,
+    #[error("policy-input-stale: signed event is older than dedup retention")]
+    DedupTooOld,
+    /// The bounded crypto worker pool refused or could not complete verification.
+    #[error("{0}")]
+    Compute(#[from] rtk_crypto::PoolError),
+    /// A domain validator's exact typed refusal.
+    #[error("{0}")]
+    Refused(Outcome),
+    #[error("burned-before-delivery")]
+    Burned,
     /// A journal or database failed an integrity check.
     #[error("invalid storage state: {0}")]
     Invalid(String),
     /// A bounded configuration was rejected.
     #[error("bound-violated:{parameter}")]
     BoundViolated { parameter: Param },
-    /// An operation is refused while restore is fail-closed.
-    #[error("restore fail-closed: {0}")]
-    FailClosed(String),
     /// A backend returned a non-protocol error. Its text is for diagnostics only.
     #[error("storage backend error: {0}")]
     Backend(String),
@@ -111,12 +119,18 @@ impl HasOutcome for StoreError {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Fenced => Outcome::Fenced,
+            Self::Refused(outcome) => outcome.clone(),
+            Self::Burned => Outcome::BurnedBeforeDelivery,
+            Self::Compute(error) => error.outcome(),
             Self::E1Unavailable => Outcome::CapabilityAbsent,
+            Self::DedupTooOld => Outcome::PolicyInputStale,
+            Self::EvidenceGap => Outcome::OutcomeUnknown {
+                reason: Some(rtk_types::UnknownReason::EvidenceGap),
+            },
             Self::Unavailable => Outcome::JournalUnavailable,
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::FailClosed(_) => Outcome::OutcomeUnknown { reason: None },
             Self::Invalid(_) | Self::Backend(_) => Outcome::Failed,
         }
     }
@@ -130,6 +144,8 @@ pub type StoreResult<T> = Result<T, StoreError>;
 /// Implementations must make `append_cas` durable before returning `Committed`. The caller can
 /// therefore use the returned append as the commit point and apply it to a derived primary.
 pub trait JournalStore: Send + Sync {
+    /// Enumerates every recorded scope, including those created after a primary backup.
+    fn scopes(&self) -> impl Future<Output = StoreResult<Vec<Scope>>> + Send;
     /// Reads the current head, including the fenced generation for an empty journal.
     fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send;
     /// Reads entries at positions `position..position + max`, inclusive of `position`.
@@ -152,7 +168,7 @@ pub trait JournalStore: Send + Sync {
         &self,
         scope: Scope,
         position: u64,
-        generation: Generation,
+        lease: crate::SequencerLease,
         prev_hash: EntryHash,
         dedup_key: DedupKey,
         body: Vec<u8>,
@@ -164,6 +180,11 @@ pub trait JournalStore: Send + Sync {
 /// The single write path for state sequenced in a space. All state that affects sequencing goes
 /// through these methods; direct table writes are private to each backend.
 pub trait PrimaryStore: Send + Sync {
+    /// Reads recorded claim candidates for restore reporting; never inferred from surviving journal entries.
+    fn claims_since(
+        &self,
+        since: rtk_types::Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<(SpaceId, SeqClaim)>>> + Send;
     /// The transaction returned by this backend.
     type Txn: SequencedTxn + Send;
 
@@ -184,7 +205,7 @@ pub trait PrimaryStore: Send + Sync {
         max: usize,
     ) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send;
 
-    /// Locks/checks the space's fence and returns a transaction builder. The final check is
+    /// Locks/checks the space's fence and returns a live transaction. The final check is
     /// repeated while committing, so a succession racing with a paused writer cannot be passed.
     fn sequenced(
         &self,
@@ -194,8 +215,9 @@ pub trait PrimaryStore: Send + Sync {
 }
 
 /// Methods available on a backend's sequenced transaction.
+/// Cancelling an in-flight operation invalidates this transaction.
 pub trait SequencedTxn: Sized + Send {
-    /// Appends one ciphertext to the space log and returns its assigned sequence on commit.
+    /// Appends inside the locked transaction. Its sequence is stable; durability waits for commit.
     fn append_ciphertext(
         &mut self,
         dedup_key: DedupKey,
@@ -250,7 +272,22 @@ pub trait SequencedTxn: Sized + Send {
         key: DedupKey,
         value: Vec<u8>,
     ) -> impl Future<Output = StoreResult<Vec<u8>>> + Send;
-    /// Commits all queued operations under the generation/holder fence.
+    /// Accepts an ingest event once within its validated retention window. rtk-webhooks
+    /// supplies the signature-covered identity/time and authenticated profile horizon.
+    fn ingest_once(
+        &mut self,
+        key: DedupKey,
+        value: Vec<u8>,
+        created: rtk_types::Timestamp,
+        now: rtk_types::Timestamp,
+        retention: DedupRetention,
+    ) -> impl Future<Output = StoreResult<Vec<u8>>> + Send;
+    /// Expires only age-bounded ingest results, under this transaction's fence.
+    fn expire_dedup(
+        &mut self,
+        now: rtk_types::Timestamp,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Durably commits the locked transaction and returns its appended items.
     fn commit(self) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send;
 }
 
@@ -278,15 +315,92 @@ pub struct QueuePointer {
     pub seq: Seq,
 }
 
-/// A stored claim with a monotone generation. The delivery machine owns the encoded state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A recorded claim; the broker records its admitted executor key under the sequencer fence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeqClaim {
     /// Request this claim controls.
     pub request: rtk_types::RequestId,
     /// Claim generation.
     pub generation: Generation,
-    /// Encoded delivery-machine claim state.
-    pub value: Vec<u8>,
+    pub executor: DeviceId,
+    pub executor_key: rtk_crypto::VerifyingKey,
+    pub effect_class: rtk_types::EffectClass,
+    /// The injected acceptance time, retained for restore-gap selection.
+    pub claimable_at: rtk_types::Timestamp,
+    /// Recorded terminal time, if this request can no longer be claimed.
+    pub closed_at: Option<rtk_types::Timestamp>,
+}
+
+impl SeqClaim {
+    /// Decode recorded inputs and reject a blob whose key or generation disagrees with its row.
+    pub fn from_record(
+        request: rtk_types::RequestId,
+        generation: Generation,
+        bytes: &[u8],
+    ) -> StoreResult<Self> {
+        let claim: Self =
+            rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        if claim.request != request
+            || claim.generation != generation
+            || claim.closed_at.is_some_and(|t| t < claim.claimable_at)
+        {
+            return Err(StoreError::Invalid("claim record mismatch".into()));
+        }
+        Ok(claim)
+    }
+    pub fn to_record(&self) -> StoreResult<Vec<u8>> {
+        if self.closed_at.is_some_and(|at| at < self.claimable_at) {
+            return Err(StoreError::Invalid(
+                "claim closes before becoming claimable".into(),
+            ));
+        }
+        rtk_codec::to_vec(self).map_err(|e| StoreError::Invalid(e.to_string()))
+    }
+}
+
+/// Validated §3.9/E4 retention. Unknown provider horizons keep the full deployment default.
+#[derive(Clone, Copy, Debug)]
+pub struct DedupRetention(rtk_types::DurationMs);
+impl DedupRetention {
+    pub fn new(
+        retention: rtk_types::DurationMs,
+        horizon: Option<rtk_types::DurationMs>,
+        skew: rtk_types::DurationMs,
+    ) -> StoreResult<Self> {
+        if horizon.is_none() && retention < rtk_types::defaults::DEDUP_RETENTION {
+            return Err(StoreError::BoundViolated {
+                parameter: Param::DedupRetention,
+            });
+        }
+        rtk_types::defaults::check_dedup_retention(
+            retention,
+            horizon.unwrap_or(rtk_types::DurationMs::from_millis(0)),
+            skew,
+        )
+        .map_err(|_| StoreError::BoundViolated {
+            parameter: Param::DedupRetention,
+        })?;
+        Ok(Self(retention))
+    }
+    pub fn expiry(
+        self,
+        created: rtk_types::Timestamp,
+        now: rtk_types::Timestamp,
+    ) -> StoreResult<rtk_types::Timestamp> {
+        let expiry = created
+            .checked_add(self.0)
+            .ok_or_else(|| StoreError::Invalid("dedup expiry overflow".into()))?;
+        if now >= expiry {
+            Err(StoreError::DedupTooOld)
+        } else {
+            Ok(expiry)
+        }
+    }
+}
+impl Default for DedupRetention {
+    fn default() -> Self {
+        Self(rtk_types::defaults::DEDUP_RETENTION)
+    }
 }
 
 /// The three opaque domain tables sequenced with claims, cursors and ciphertexts.
@@ -320,112 +434,8 @@ pub(crate) fn i64_u64(value: i64, field: &'static str) -> StoreResult<u64> {
     u64::try_from(value).map_err(|_| StoreError::Invalid(format!("negative {field}")))
 }
 
-/// A primary backend which can apply a journal entry and expose its applied-through mark. The
-/// public `PrimaryStore` remains the narrow sequencing contract; this extension is what the
-/// shared restore/commit protocol uses.
-pub trait JournalApplier: PrimaryStore {
-    /// Current journal position applied to this primary scope.
-    fn applied_through(&self, scope: Scope) -> impl Future<Output = StoreResult<u64>> + Send;
-    /// Applies one journal entry and advances `applied_through` in the same transaction.
-    fn apply_journal_entry(
-        &self,
-        entry: &JournalEntry,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
-}
-
-/// The journal-first commit protocol, shared by all primary and journal backends.
-pub async fn commit_journal_first<P, J>(
-    primary: &P,
-    journal: &J,
-    scope: Scope,
-    lease: SequencerLease,
-    dedup_key: DedupKey,
-    body: Vec<u8>,
-) -> StoreResult<AppendOutcome>
-where
-    P: JournalApplier,
-    J: JournalStore,
-{
-    replay_journal(primary, journal, scope).await?;
-    let head = journal.head(scope).await?;
-    let position = head
-        .position
-        .checked_add(1)
-        .ok_or_else(|| StoreError::Invalid("journal position overflow".to_owned()))?;
-    let outcome = journal
-        .append_cas(
-            scope,
-            position,
-            lease.generation,
-            head.hash,
-            dedup_key,
-            body,
-        )
-        .await?;
-    rtk_env::failpoint!("journal.after_append").map_err(|_| StoreError::Unavailable)?;
-    if let AppendOutcome::Committed(new_head) = outcome {
-        let entries = journal.read_from(scope, new_head.position, 1).await?;
-        let entry = entries
-            .into_iter()
-            .next()
-            .ok_or_else(|| StoreError::Invalid("journal append returned no entry".to_owned()))?;
-        primary.apply_journal_entry(&entry).await?;
-        rtk_env::failpoint!("journal.after_apply").map_err(|_| StoreError::Unavailable)?;
-        Ok(AppendOutcome::Committed(new_head))
-    } else {
-        Ok(outcome)
-    }
-}
-
-/// Journal-first authority event helper. The event's protocol scope and stable dedup key are
-/// used, so retries return the earlier `AppendOutcome`.
-pub async fn commit_authority_event<P, J>(
-    primary: &P,
-    journal: &J,
-    lease: SequencerLease,
-    event: &rtk_proto::AuthorityEvent,
-) -> StoreResult<AppendOutcome>
-where
-    P: JournalApplier,
-    J: JournalStore,
-{
-    let body = event
-        .to_body()
-        .map_err(|e| StoreError::Invalid(format!("authority event: {e}")))?;
-    let dedup = event
-        .dedup_key()
-        .map_err(|e| StoreError::Invalid(format!("authority dedup: {e}")))?;
-    commit_journal_first(primary, journal, event.scope(), lease, dedup, body).await
-}
-
-/// Journal-first evidence helper. Evidence records are deployment-scoped because the journal is
-/// the independent execution-evidence authority; callers can still partition primary application
-/// by the sealed record's own space/request fields.
-pub async fn commit_evidence_event<P, J>(
-    primary: &P,
-    journal: &J,
-    lease: SequencerLease,
-    event: &rtk_proto::EvidenceEvent,
-) -> StoreResult<AppendOutcome>
-where
-    P: JournalApplier,
-    J: JournalStore,
-{
-    let body = event
-        .to_body()
-        .map_err(|e| StoreError::Invalid(format!("evidence event: {e}")))?;
-    let dedup = event
-        .dedup_key()
-        .map_err(|e| StoreError::Invalid(format!("evidence dedup: {e}")))?;
-    commit_journal_first(primary, journal, Scope::Deployment, lease, dedup, body).await
-}
-
-/// A small diagnostic wrapper used by tests and operators to identify a backend.
-impl fmt::Display for Qualification {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LocalOnly => f.write_str("local-only"),
-            Self::Independent { kind } => write!(f, "independent:{kind:?}"),
-        }
-    }
-}
+mod apply;
+pub use apply::{
+    ApplyFuture, ApplyTxn, JournalApplier, JournalKind, commit_authority_event,
+    commit_evidence_event, commit_journal_first, device_key_id, replay_journal,
+};

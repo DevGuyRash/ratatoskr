@@ -17,6 +17,7 @@ rtk-types = { workspace = true }
 rtk-codec = { workspace = true }
 rtk-env = { workspace = true }
 rtk-proto = { workspace = true }
+rtk-crypto = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 thiserror = { workspace = true }
@@ -29,3 +30,10 @@ workspace = true
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rand_chacha = { workspace = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+rtk-testkit = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+proptest = { workspace = true }

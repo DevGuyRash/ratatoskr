@@ -23,7 +23,7 @@ pub async fn primary<P: PrimaryStore + Clone + 'static>(store: P) {
     txn.put_claim(SeqClaim {
         request,
         generation: Generation(2),
-        value: vec![2],
+        ..claim(request)
     })
     .await
     .unwrap();
@@ -89,7 +89,7 @@ pub async fn primary<P: PrimaryStore + Clone + 'static>(store: P) {
         txn.put_claim(SeqClaim {
             request,
             generation: Generation(1),
-            value: vec![0]
+            ..claim(request)
         })
         .await,
         Err(StoreError::Fenced)
@@ -111,4 +111,23 @@ pub async fn primary<P: PrimaryStore + Clone + 'static>(store: P) {
             .len(),
         2
     );
+}
+
+pub fn signing_key() -> rtk_crypto::SigningKey {
+    use rand_core::SeedableRng;
+    rtk_crypto::SigningKey::generate(
+        &mut rand_chacha::ChaCha20Rng::from_seed([9; 32]),
+        rtk_crypto::KeyClass::Device,
+    )
+}
+pub fn claim(request: RequestId) -> SeqClaim {
+    SeqClaim {
+        request,
+        generation: Generation(2),
+        executor: DeviceId::from_bytes([9; 16]),
+        executor_key: signing_key().verifying_key(),
+        effect_class: rtk_types::EffectClass::E3,
+        claimable_at: rtk_types::Timestamp::from_millis(100),
+        closed_at: None,
+    }
 }
