@@ -2,7 +2,7 @@
 use crate::{
     Error,
     error::require,
-    policy::{BurnScope, Envelope, trigger_deadline},
+    policy::{BurnCause, BurnScope, Envelope, TriggerFacts, trigger_deadline},
 };
 use rtk_crypto::VerifyingKey;
 use rtk_proto::{
@@ -67,7 +67,7 @@ pub struct BurnVerification<'a> {
     pub receipts: &'a [Signed<Receipt>],
     pub authorized_burners: &'a BTreeSet<PrincipalId>,
     pub own_copy_principal: Option<PrincipalId>,
-    pub secret_expiry: Option<Timestamp>,
+    pub secret_body: Option<&'a rtk_proto::SealedBody>,
     pub request_closure: Option<&'a RequestClosure>,
     pub state_messages: &'a [SequencedHeader<'a>],
     /// Digest of the space-close message authorized by the space-policy driver.
@@ -131,7 +131,52 @@ fn verify_tombstone_inner(
     tombstone: &Signed<Tombstone>,
     c: &BurnVerification<'_>,
 ) -> Result<VerifiedTombstone, Error> {
-    let t = tombstone.verify(c.broker_key)?;
+    let t = &tombstone.statement;
+    let (cause, principal) = verify_authorization(t, c)?;
+    require(
+        t.time >= c.envelope.floor_at(c.annotation.statement.delivered_at)?,
+        "burn before floor",
+    )?;
+    Ok(VerifiedTombstone {
+        tombstone: tombstone.clone(),
+        scope: cause.scope(),
+        principal,
+    })
+}
+
+/// Prepare trigger facts from the same signed evidence used to verify tombstones. Unlike a
+/// tombstone, a fired trigger can precede F: the copy machine hides it until the floor.
+pub fn verify_trigger_authorization(
+    header: &SignedHeader,
+    authorization: &BurnAuthorization,
+    c: &BurnVerification<'_>,
+    now: Timestamp,
+) -> Result<TriggerFacts, Error> {
+    let record = Tombstone {
+        seq: c.annotation.statement.seq,
+        signed_header: header.clone(),
+        burn_authorization: authorization.clone(),
+        time: now,
+    };
+    let (cause, principal) = verify_authorization(&record, c).map_err(|error| match error {
+        Error::Contradicted(_) => Error::Refused(rtk_types::Outcome::PolicyDenied),
+        _ => error,
+    })?;
+    Ok(TriggerFacts {
+        target: Some(c.annotation.statement.message_ref()),
+        principal,
+        at: Some(now),
+        generation: Some(c.envelope.generation),
+        event: Some(cause),
+        read_attempts: 0,
+        active_read: None,
+    })
+}
+
+fn verify_authorization(
+    t: &Tombstone,
+    c: &BurnVerification<'_>,
+) -> Result<(BurnCause, Option<PrincipalId>), Error> {
     let h = &t.signed_header.statement;
     let sender = c
         .devices
@@ -147,10 +192,10 @@ fn verify_tombstone_inner(
             && t.seq.0 > 0,
         "annotation binding",
     )?;
-    require(
-        t.time >= a.delivered_at && t.time >= c.envelope.floor_at(a.delivered_at)?,
-        "burn before floor",
-    )?;
+    require(t.time >= a.delivered_at, "burn predates sequencing")?;
+    if c.envelope.generation < h.policy_generation {
+        return Err(Error::Unverifiable("policy predates signed message"));
+    }
     require(
         h.burn_class
             .triggers
@@ -171,7 +216,7 @@ fn verify_tombstone_inner(
         .collect::<Result<_, Error>>()?;
     let target = a.message_ref();
     let triggers = c.effective_burn.triggers.triggers();
-    let mut scope = BurnScope::Global;
+    let cause;
     let mut principal = None;
     match &t.burn_authorization {
         BurnAuthorization::TimeBased {
@@ -184,13 +229,25 @@ fn verify_tombstone_inner(
                     && *fired_at <= t.time,
                 "invalid trigger times",
             )?;
-            let mut due = c.secret_expiry.is_some_and(|at| at <= *fired_at);
-            for trigger in triggers {
-                due |= trigger_deadline(*trigger, *sequenced_at)?.is_some_and(|at| at <= *fired_at);
+            let mut due = None;
+            if let Some(body) = c.secret_body {
+                verify_body(h, body)?;
+                let rtk_proto::Payload::Secret(secret) = &body.payload else {
+                    return Err(Error::Invalid("expiry from nonsecret body"));
+                };
+                if secret.handle.expiry() <= *fired_at {
+                    due = Some(BurnCause::SecretExpiry);
+                }
             }
-            require(due, "time trigger not due")?;
+            for trigger in triggers {
+                if trigger_deadline(*trigger, *sequenced_at)?.is_some_and(|at| at <= *fired_at) {
+                    due = Some(BurnCause::Trigger(*trigger));
+                }
+            }
+            cause = due.ok_or(Error::Contradicted("time trigger not due"))?;
         }
         BurnAuthorization::AcknowledgmentBased { acknowledgments } => {
+            cause = BurnCause::Trigger(BurnTrigger::AfterAck);
             require(
                 triggers.contains(&BurnTrigger::AfterAck) && !c.recipient_endpoints.is_empty(),
                 "ack trigger absent",
@@ -225,7 +282,11 @@ fn verify_tombstone_inner(
             let principals: BTreeSet<_> = receipts.iter().map(|(_, p)| *p).collect();
             require(principals.len() == 1, "views span principals")?;
             principal = principals.first().copied();
-            scope = BurnScope::RecipientLocal;
+            cause = BurnCause::Trigger(if triggers.contains(&BurnTrigger::ViewOnce) {
+                BurnTrigger::ViewOnce
+            } else {
+                BurnTrigger::AfterNReads { n: limit }
+            });
         }
         BurnAuthorization::Explicit(request) => {
             let d = c
@@ -248,9 +309,10 @@ fn verify_tombstone_inner(
                     }),
                     "own-copy nonrecipient",
                 )?;
-                scope = BurnScope::RecipientLocal;
+                cause = BurnCause::OwnCopy;
                 principal = Some(d.principal);
             } else {
+                cause = BurnCause::Explicit;
                 require(
                     c.authorized_burners.contains(&d.principal),
                     "burn right missing",
@@ -258,6 +320,7 @@ fn verify_tombstone_inner(
             }
         }
         BurnAuthorization::Ceiling { policy_generation } => {
+            cause = BurnCause::Ceiling;
             require(
                 *policy_generation == c.envelope.generation
                     && c.envelope
@@ -275,6 +338,11 @@ fn verify_tombstone_inner(
                 .request_closure
                 .ok_or(Error::Unverifiable("missing request decision"))?;
             let dispute = acceptance_or_lapse.is_some() || window_end.is_some();
+            cause = BurnCause::Trigger(if dispute {
+                BurnTrigger::OnDisputeClose
+            } else {
+                BurnTrigger::OnOperationalClose
+            });
             let closed_at = if dispute {
                 close
                     .dispute_closed_at
@@ -336,6 +404,7 @@ fn verify_tombstone_inner(
             }
         }
         BurnAuthorization::SpaceClose { close_statement } => {
+            cause = BurnCause::Trigger(BurnTrigger::OnSpaceClose);
             let digest = c
                 .authorized_space_close
                 .ok_or(Error::Contradicted("space close unauthorized"))?;
@@ -352,11 +421,7 @@ fn verify_tombstone_inner(
             )?;
         }
     }
-    Ok(VerifiedTombstone {
-        tombstone: tombstone.clone(),
-        scope,
-        principal,
-    })
+    Ok((cause, principal))
 }
 
 fn resolve_receipts(
@@ -727,4 +792,22 @@ pub fn checkpoint_required(
     requested
         || policy_high_risk
         || last_exchange.is_none_or(|last| now.checked_since(last).is_none_or(|age| age >= cadence))
+}
+
+/// Check actual sealed contents against the hiding commitment; no caller-supplied policy or
+/// plaintext-match assertion can stand in for this binding.
+pub(crate) fn verify_body(
+    header: &rtk_proto::PublicHeader,
+    body: &rtk_proto::SealedBody,
+) -> Result<(), Error> {
+    if body.payload.kind() != header.kind {
+        return Err(Error::Refused(rtk_types::Outcome::HeaderMismatch));
+    }
+    rtk_crypto::verify_opening(
+        &header.content_commitment,
+        &body.franking_key,
+        &header.commitment_input()?,
+        &body.encode()?,
+    )?;
+    Ok(())
 }

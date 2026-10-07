@@ -28,6 +28,7 @@ pub struct RecipientCopy {
     delivered: bool,
     acknowledged: bool,
     pending: Option<BurnCause>,
+    global_burn: bool,
 }
 
 #[must_use = "commit the burn effects and sender outcome before performing the allowed action"]
@@ -50,7 +51,14 @@ impl RecipientCopy {
             delivered: false,
             acknowledged: false,
             pending: None,
+            global_burn: false,
         }
+    }
+    pub fn target(&self) -> MessageRef {
+        self.target
+    }
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
     }
     pub fn state(&self) -> CopyState {
         self.state
@@ -77,7 +85,17 @@ impl RecipientCopy {
         now: Timestamp,
         facts: TriggerFacts,
     ) -> Result<CopyDecision, Error> {
-        if self.is_deleted() {
+        if facts.target.is_some_and(|target| target != self.target)
+            || facts.principal.is_some_and(|p| p != self.principal)
+        {
+            return Err(Error::Refused(Outcome::TargetMismatch));
+        }
+        if facts.generation.is_some_and(|g| g != envelope.generation)
+            || facts.at.is_some_and(|at| at > now)
+        {
+            return Err(Error::Unverifiable("trigger evidence is not current"));
+        }
+        if self.is_deleted() && self.global_burn {
             return Ok(CopyDecision {
                 state: self.state,
                 burn: BurnDecision::Keep,
@@ -86,7 +104,14 @@ impl RecipientCopy {
                 refusal: None,
             });
         }
-        let burn = policy::evaluate(envelope, class, self.sequenced_at, now, facts, self.pending)?;
+        let deleted = self.is_deleted();
+        let mut burn =
+            policy::evaluate(envelope, class, self.sequenced_at, now, facts, self.pending)?;
+        if deleted
+            && matches!(burn, BurnDecision::Delete(cause) | BurnDecision::Hide { cause, .. } if cause.scope() == policy::BurnScope::RecipientLocal)
+        {
+            burn = BurnDecision::Keep;
+        }
         let mut sender_outcome = None;
         match burn {
             BurnDecision::Keep => {}
@@ -94,13 +119,14 @@ impl RecipientCopy {
                 self.pending = Some(cause);
                 // The PRD has no Sequenced -> Hidden transition. Keep the queue record,
                 // withhold delivery, and delete it as BurnedBeforeDelivery at the floor.
-                if self.delivered {
+                if self.delivered && !deleted {
                     self.state = CopyState::Hidden;
                 }
             }
             BurnDecision::Delete(cause) => {
                 self.pending = Some(cause);
-                if cause == BurnCause::Ceiling {
+                self.global_burn |= cause.scope() == policy::BurnScope::Global;
+                if cause == BurnCause::Ceiling && !deleted {
                     sender_outcome = if !self.delivered {
                         Some(Outcome::ExpiredUndelivered)
                     } else if !self.acknowledged {
@@ -109,7 +135,9 @@ impl RecipientCopy {
                         None
                     };
                 }
-                self.state = if self.delivered {
+                self.state = if deleted {
+                    self.state
+                } else if self.delivered {
                     CopyState::Burned
                 } else {
                     CopyState::BurnedBeforeDelivery
@@ -161,7 +189,8 @@ impl RecipientCopy {
                 && p.principal == self.principal
                 && p.ordinal > 0
                 && read_limit(class).is_some_and(|limit| p.ordinal <= limit)
-                && facts.read_attempts <= p.ordinal
+                && facts.active_read == Some((p.device, p.ordinal))
+                && facts.read_attempts == p.ordinal
         });
         let mut before_dispatch = facts;
         if valid_permit
@@ -190,7 +219,18 @@ impl RecipientCopy {
         Ok(decision)
     }
 
-    pub fn acknowledge(&mut self) -> Result<(), Error> {
+    pub fn acknowledge(
+        &mut self,
+        receipt: &rtk_proto::Signed<rtk_proto::Receipt>,
+        devices: &crate::integrity::DeviceRoster,
+    ) -> Result<(), Error> {
+        recipient_receipt(
+            receipt,
+            rtk_proto::ReceiptKind::AcknowledgedByAgent,
+            self.target,
+            self.principal,
+            devices,
+        )?;
         if !self.delivered || self.is_deleted() {
             return Err(Error::Invalid("acknowledgment without live delivery"));
         }
@@ -242,6 +282,8 @@ pub struct ReadClaims {
     attempts: u32,
     owner: Option<DeviceId>,
     recorded: bool,
+    receipts: std::collections::BTreeSet<[u8; 32]>,
+    last_attempt: Option<Timestamp>,
 }
 
 /// Produced once by `record_attempt`. Persist that mutation AND the dispatch-attempted
@@ -277,7 +319,28 @@ impl ReadClaims {
             attempts: 0,
             owner: None,
             recorded: false,
+            receipts: Default::default(),
+            last_attempt: None,
         })
+    }
+    pub fn target(&self) -> MessageRef {
+        self.target
+    }
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+    pub fn facts(&self) -> TriggerFacts {
+        TriggerFacts {
+            target: Some(self.target),
+            principal: Some(self.principal),
+            at: self.last_attempt,
+            read_attempts: self.attempts,
+            active_read: self
+                .owner
+                .filter(|_| self.recorded)
+                .map(|owner| (owner, self.attempts)),
+            ..Default::default()
+        }
     }
     pub fn attempts(&self) -> u32 {
         self.attempts
@@ -310,10 +373,34 @@ impl ReadClaims {
         self.owner = None;
         Ok(())
     }
-    pub fn record_attempt(&mut self, device: DeviceId) -> Result<DispatchPermit, Error> {
+    pub fn record_attempt(
+        &mut self,
+        signed: &rtk_proto::Signed<rtk_proto::Receipt>,
+        devices: &crate::integrity::DeviceRoster,
+    ) -> Result<DispatchPermit, Error> {
+        let rtk_proto::Issuer::Device(device) = signed.statement.issuer() else {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        };
+        let authority = devices
+            .get(&device)
+            .ok_or(Error::Unverifiable("read signer unavailable"))?;
+        let receipt = signed.verify(&authority.key)?;
+        let digest = crate::integrity::receipt_digest(signed)?;
+        if receipt.kind() != rtk_proto::ReceiptKind::DispatchAttempted
+            || receipt.subject() != &rtk_proto::ReceiptSubject::Message(self.target)
+            || authority.principal != self.principal
+            || self.receipts.contains(&digest)
+            || self
+                .last_attempt
+                .is_some_and(|at| receipt.observed_at() < at)
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
         if self.owner != Some(device) || self.recorded || self.attempts >= self.limit {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
+        self.receipts.insert(digest);
+        self.last_attempt = Some(receipt.observed_at());
         self.attempts += 1;
         self.recorded = true;
         Ok(DispatchPermit {
@@ -323,7 +410,24 @@ impl ReadClaims {
             ordinal: self.attempts,
         })
     }
-    pub fn acknowledge(&mut self, device: DeviceId) -> Result<bool, Error> {
+    pub fn acknowledge(
+        &mut self,
+        receipt: &rtk_proto::Signed<rtk_proto::Receipt>,
+        devices: &crate::integrity::DeviceRoster,
+    ) -> Result<bool, Error> {
+        let device = recipient_receipt(
+            receipt,
+            rtk_proto::ReceiptKind::AcknowledgedByAgent,
+            self.target,
+            self.principal,
+            devices,
+        )?;
+        if self
+            .last_attempt
+            .is_some_and(|at| receipt.statement.observed_at() < at)
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
         if self.owner != Some(device) || !self.recorded {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
@@ -339,4 +443,27 @@ impl ReadClaims {
         self.recorded = false;
         Some(Outcome::ViewConsumedUnconfirmed)
     }
+}
+
+fn recipient_receipt(
+    signed: &rtk_proto::Signed<rtk_proto::Receipt>,
+    kind: rtk_proto::ReceiptKind,
+    target: MessageRef,
+    principal: PrincipalId,
+    devices: &crate::integrity::DeviceRoster,
+) -> Result<DeviceId, Error> {
+    let rtk_proto::Issuer::Device(device) = signed.statement.issuer() else {
+        return Err(Error::Refused(Outcome::PolicyDenied));
+    };
+    let authority = devices
+        .get(&device)
+        .ok_or(Error::Unverifiable("receipt device unavailable"))?;
+    let receipt = signed.verify(&authority.key)?;
+    if authority.principal != principal
+        || receipt.kind() != kind
+        || receipt.subject() != &rtk_proto::ReceiptSubject::Message(target)
+    {
+        return Err(Error::Refused(Outcome::PolicyDenied));
+    }
+    Ok(device)
 }

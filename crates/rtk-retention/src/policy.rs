@@ -302,17 +302,25 @@ impl BurnCause {
     }
 }
 
-/// Authenticated facts supplied by the sequencer/request driver, never raw client claims.
+/// Evidence-derived inputs. Construct through `ReadClaims::facts` or
+/// `integrity::verify_trigger_authorization`; callers cannot assert that a trigger fired.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TriggerFacts {
-    pub read_attempts: u32,
-    pub all_endpoints_acknowledged: bool,
-    pub operationally_closed: bool,
-    pub dispute_closed: bool,
-    pub space_closed: bool,
-    pub secret_expiry: Option<Timestamp>,
-    pub explicit_burn_authorized: bool,
-    pub own_copy_burn: bool,
+    pub(crate) target: Option<rtk_types::MessageRef>,
+    pub(crate) principal: Option<PrincipalId>,
+    pub(crate) at: Option<Timestamp>,
+    pub(crate) generation: Option<Generation>,
+    pub(crate) read_attempts: u32,
+    pub(crate) event: Option<BurnCause>,
+    pub(crate) active_read: Option<(rtk_types::DeviceId, u32)>,
+}
+impl TriggerFacts {
+    pub fn target(&self) -> Option<rtk_types::MessageRef> {
+        self.target
+    }
+    pub fn principal(&self) -> Option<PrincipalId> {
+        self.principal
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,7 +335,7 @@ pub enum BurnDecision {
 
 /// C > F > triggers > delivery. Hidden/pending triggers must be saved by the driver and
 /// passed again on subsequent evaluations (the copy machine does so).
-pub fn evaluate(
+pub(crate) fn evaluate(
     envelope: &Envelope,
     class: &HeaderBurnClass,
     sequenced_at: Timestamp,
@@ -343,14 +351,11 @@ pub fn evaluate(
         return Ok(BurnDecision::Delete(BurnCause::Ceiling));
     }
     let mut cause = pending;
-    if facts.secret_expiry.is_some_and(|at| now >= at) {
-        cause = Some(BurnCause::SecretExpiry);
-    }
-    if facts.explicit_burn_authorized {
-        cause = Some(BurnCause::Explicit);
-    }
-    if cause.is_none() && facts.own_copy_burn {
-        cause = Some(BurnCause::OwnCopy);
+    if let Some(event) = facts.event
+        && (!matches!(event, BurnCause::Trigger(t) if !class.triggers.triggers().contains(&t)))
+        && (cause.is_none() || event.scope() == BurnScope::Global)
+    {
+        cause = Some(event);
     }
     for trigger in class.triggers.triggers() {
         let fires = match trigger {
@@ -358,10 +363,10 @@ pub fn evaluate(
             BurnTrigger::AfterNReads { n } => facts.read_attempts >= *n,
             BurnTrigger::AtTime { at } => now >= *at,
             BurnTrigger::AfterDuration { after } => now >= add(sequenced_at, *after)?,
-            BurnTrigger::AfterAck => facts.all_endpoints_acknowledged,
-            BurnTrigger::OnOperationalClose => facts.operationally_closed,
-            BurnTrigger::OnDisputeClose => facts.dispute_closed,
-            BurnTrigger::OnSpaceClose => facts.space_closed,
+            BurnTrigger::AfterAck => false,
+            BurnTrigger::OnOperationalClose => false,
+            BurnTrigger::OnDisputeClose => false,
+            BurnTrigger::OnSpaceClose => false,
         };
         // A global burn must not be hidden by an already consumed recipient-local trigger.
         if fires

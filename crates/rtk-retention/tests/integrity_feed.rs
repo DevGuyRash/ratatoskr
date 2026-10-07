@@ -300,8 +300,9 @@ fn assert_contradicted<T>(result: Result<T, Error>) {
 fn floor_and_secret_expiry_verified_with_sequencer_time() {
     let mut f = Fixture::new([]);
     f.envelope = envelope(7, Some(90));
+    let body = secret_body(&mut f, day(1));
     let mut c = f.context();
-    c.secret_expiry = Some(day(1));
+    c.secret_body = Some(&body);
     let auth = BurnAuthorization::TimeBased {
         sequenced_at: time(0),
         fired_at: day(1),
@@ -851,4 +852,50 @@ fn feed_resumes_after_its_cursor_and_preserves_the_confirmed_high_water_mark() {
         .finish_sync(&signed(Seq(11)), &f.broker_public, day(1))
         .unwrap();
     assert!(resumed.catch_up_ready());
+}
+
+#[test]
+fn trigger_decisions_check_the_actual_receipts_target_and_policy_generation() {
+    let mut f = Fixture::new([AfterAck]);
+    f.receipts
+        .push(f.receipt(ReceiptKind::AcknowledgedByAgent, time(1)));
+    let auth = BurnAuthorization::AcknowledgmentBased {
+        acknowledgments: vec![receipt_digest(&f.receipts[0]).unwrap()],
+    };
+    let facts = verify_trigger_authorization(&f.header, &auth, &f.context(), time(1)).unwrap();
+    let mut wrong = rtk_retention::copy::RecipientCopy::new(reference(99), principal(2), time(0));
+    assert_eq!(
+        wrong
+            .evaluate(&f.envelope, &f.header.statement.burn_class, time(1), facts)
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    let mut copy = rtk_retention::copy::RecipientCopy::new(
+        f.annotation.statement.message_ref(),
+        principal(2),
+        time(0),
+    );
+    let held = f.envelope.legal_hold(DurationMs::from_days(1)).unwrap();
+    assert_eq!(
+        copy.evaluate(&held, &f.header.statement.burn_class, time(1), facts)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    f.endpoints.insert(device(3));
+    assert_eq!(
+        verify_trigger_authorization(&f.header, &auth, &f.context(), time(1))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    f.endpoints.remove(&device(3));
+    f.receipts[0].signature = rtk_crypto::Signature::from_bytes(&[0; 64]);
+    assert_eq!(
+        verify_trigger_authorization(&f.header, &auth, &f.context(), time(1))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
 }

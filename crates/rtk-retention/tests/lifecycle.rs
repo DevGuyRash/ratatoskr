@@ -48,7 +48,7 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     );
     let mut reads = ReadClaims::new(target, principal(2), &source.burn).unwrap();
     reads.claim(device(2)).unwrap();
-    let permit = reads.record_attempt(device(2)).unwrap();
+    let permit = attempt(&mut reads, device(2)).unwrap();
     // The endpoint transaction records the attempt and its receipt before the dispatch.
     f.receipts
         .push(f.receipt(ReceiptKind::DispatchAttempted, time(2)));
@@ -58,7 +58,7 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
                 &f.envelope,
                 &source.burn,
                 time(2),
-                TriggerFacts::default(),
+                reads.facts(),
                 Some(permit),
             )
             .unwrap()
@@ -70,15 +70,7 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
         Some(Outcome::ViewConsumedUnconfirmed)
     );
     let local_decision = delivered
-        .evaluate(
-            &f.envelope,
-            &source.burn,
-            time(3),
-            TriggerFacts {
-                read_attempts: reads.attempts(),
-                ..Default::default()
-            },
-        )
+        .evaluate(&f.envelope, &source.burn, time(3), reads.facts())
         .unwrap();
     assert_eq!(local_decision.state, CopyState::Burned);
     let local = verify_tombstone(

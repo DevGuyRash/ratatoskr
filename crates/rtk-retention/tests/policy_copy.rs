@@ -149,10 +149,7 @@ fn floor_conflicts_hide_until_floor_legal_hold_and_content_audit() {
             .refusal
             .is_none()
     );
-    let facts = TriggerFacts {
-        read_attempts: 1,
-        ..Default::default()
-    };
+    let facts = read_facts(1);
     assert_eq!(
         copy.evaluate(&e, &c, day(1), facts).unwrap().state,
         CopyState::Hidden
@@ -198,20 +195,8 @@ fn floor_conflicts_hide_until_floor_legal_hold_and_content_audit() {
 fn every_trigger_scope_and_ceiling_precedence() {
     let e = envelope(0, Some(90));
     let cases = [
-        (
-            ViewOnce,
-            TriggerFacts {
-                read_attempts: 1,
-                ..Default::default()
-            },
-        ),
-        (
-            AfterNReads { n: 3 },
-            TriggerFacts {
-                read_attempts: 3,
-                ..Default::default()
-            },
-        ),
+        (ViewOnce, read_facts(1)),
+        (AfterNReads { n: 3 }, read_facts(3)),
         (AtTime { at: day(1) }, TriggerFacts::default()),
         (
             AfterDuration {
@@ -219,34 +204,10 @@ fn every_trigger_scope_and_ceiling_precedence() {
             },
             TriggerFacts::default(),
         ),
-        (
-            AfterAck,
-            TriggerFacts {
-                all_endpoints_acknowledged: true,
-                ..Default::default()
-            },
-        ),
-        (
-            OnOperationalClose,
-            TriggerFacts {
-                operationally_closed: true,
-                ..Default::default()
-            },
-        ),
-        (
-            OnDisputeClose,
-            TriggerFacts {
-                dispute_closed: true,
-                ..Default::default()
-            },
-        ),
-        (
-            OnSpaceClose,
-            TriggerFacts {
-                space_closed: true,
-                ..Default::default()
-            },
-        ),
+        (AfterAck, event_facts(AfterAck)),
+        (OnOperationalClose, event_facts(OnOperationalClose)),
+        (OnDisputeClose, event_facts(OnDisputeClose)),
+        (OnSpaceClose, event_facts(OnSpaceClose)),
     ];
     for (trigger, facts) in cases {
         let c = class([trigger]);
@@ -269,27 +230,9 @@ fn every_trigger_scope_and_ceiling_precedence() {
     }
     let no_triggers = class([]);
     for (facts, cause) in [
-        (
-            TriggerFacts {
-                secret_expiry: Some(day(1)),
-                ..Default::default()
-            },
-            BurnCause::SecretExpiry,
-        ),
-        (
-            TriggerFacts {
-                explicit_burn_authorized: true,
-                ..Default::default()
-            },
-            BurnCause::Explicit,
-        ),
-        (
-            TriggerFacts {
-                own_copy_burn: true,
-                ..Default::default()
-            },
-            BurnCause::OwnCopy,
-        ),
+        (secret_facts(), BurnCause::SecretExpiry),
+        (explicit_facts(false), BurnCause::Explicit),
+        (explicit_facts(true), BurnCause::OwnCopy),
     ] {
         assert_eq!(
             evaluate(&e, &no_triggers, time(0), day(1), facts, None).unwrap(),
@@ -303,10 +246,7 @@ fn every_trigger_scope_and_ceiling_precedence() {
             &no_triggers,
             time(0),
             day(1),
-            TriggerFacts {
-                explicit_burn_authorized: true,
-                ..Default::default()
-            },
+            explicit_facts(false),
             None
         )
         .unwrap_err()
@@ -364,10 +304,7 @@ fn acceptance_deadline_46_days_and_cancelled_evidence_window() {
         .unwrap(),
         day(33)
     );
-    let cancelled = TriggerFacts {
-        operationally_closed: true,
-        ..Default::default()
-    };
+    let cancelled = event_facts(OnOperationalClose);
     assert_eq!(
         evaluate(&e, &c, time(0), day(2), cancelled, None).unwrap(),
         BurnDecision::Keep
@@ -441,7 +378,7 @@ fn sequencer_ordering_expiry_outcomes_and_no_retry_or_resurrection() {
             .refusal
             .is_none()
     );
-    acknowledged.acknowledge().unwrap();
+    ack_copy(&mut acknowledged).unwrap();
     assert_eq!(
         acknowledged
             .evaluate(&e, &c, day(1), TriggerFacts::default())
@@ -464,8 +401,8 @@ fn view_once_multiple_devices_and_crash_consumes_attempt() {
     let mut reads = ReadClaims::new(reference(1), principal(1), &class([ViewOnce])).unwrap();
     reads.claim(device(1)).unwrap();
     assert!(reads.claim(device(2)).is_err());
-    assert!(reads.record_attempt(device(2)).is_err());
-    let permit = reads.record_attempt(device(1)).unwrap();
+    assert!(attempt(&mut reads, device(2)).is_err());
+    let permit = attempt(&mut reads, device(1)).unwrap();
     assert_eq!(permit.ordinal(), 1);
     // Save the actual public state, simulate restart after durable attempt before the call.
     let bytes = rtk_codec::to_vec(&reads).unwrap();
@@ -476,7 +413,7 @@ fn view_once_multiple_devices_and_crash_consumes_attempt() {
     );
     assert!(recovered.claim(device(1)).is_err());
     assert!(recovered.claim(device(2)).is_err());
-    assert!(recovered.record_attempt(device(1)).is_err());
+    assert!(attempt(&mut recovered, device(1)).is_err());
     assert!(recovered.consumed());
 }
 
@@ -488,15 +425,15 @@ fn after_n_reads_counts_attempts_and_does_not_replay_crashed_ordinal() {
     reads.abandon_unattempted(device(1)).unwrap();
     for ordinal in 1..=3 {
         reads.claim(device(2)).unwrap();
-        assert_eq!(reads.record_attempt(device(2)).unwrap().ordinal(), ordinal);
-        assert!(reads.record_attempt(device(2)).is_err());
+        assert_eq!(attempt(&mut reads, device(2)).unwrap().ordinal(), ordinal);
+        assert!(attempt(&mut reads, device(2)).is_err());
         if ordinal == 2 {
             assert_eq!(
                 reads.recover_unconfirmed(),
                 Some(Outcome::ViewConsumedUnconfirmed)
             );
         } else {
-            assert_eq!(reads.acknowledge(device(2)).unwrap(), ordinal == 3);
+            assert_eq!(ack_reads(&mut reads, device(2)).unwrap(), ordinal == 3);
         }
     }
     assert!(reads.claim(device(1)).is_err());
@@ -604,7 +541,7 @@ fn dispatch_permits_bind_message_principal_and_count_at_the_public_boundary() {
                 &c,
                 time(0),
                 TriggerFacts::default(),
-                Some(wrong.record_attempt(device(1)).unwrap())
+                Some(attempt(&mut wrong, device(1)).unwrap())
             )
             .unwrap_err()
             .outcome(),
@@ -613,27 +550,17 @@ fn dispatch_permits_bind_message_principal_and_count_at_the_public_boundary() {
     }
     let mut reads = ReadClaims::new(reference(1), principal(1), &c).unwrap();
     reads.claim(device(1)).unwrap();
-    let permit = reads.record_attempt(device(1)).unwrap();
+    let permit = attempt(&mut reads, device(1)).unwrap();
     assert!(
-        copy.dispatch(&e, &c, time(0), TriggerFacts::default(), Some(permit))
+        copy.dispatch(&e, &c, time(0), reads.facts(), Some(permit))
             .unwrap()
             .refusal
             .is_none()
     );
     assert_eq!(copy.state(), CopyState::Dispatched);
-    reads.acknowledge(device(1)).unwrap();
-    copy.acknowledge().unwrap();
-    let decision = copy
-        .evaluate(
-            &e,
-            &c,
-            time(1),
-            TriggerFacts {
-                read_attempts: reads.attempts(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    ack_reads(&mut reads, device(1)).unwrap();
+    ack_copy(&mut copy).unwrap();
+    let decision = copy.evaluate(&e, &c, time(1), reads.facts()).unwrap();
     assert_eq!(decision.state, CopyState::Burned);
 }
 
@@ -706,21 +633,12 @@ fn a_recorded_final_read_permit_can_dispatch_before_its_copy_is_burned() {
     );
     let mut reads = ReadClaims::new(reference(1), principal(1), &c).unwrap();
     reads.claim(device(1)).unwrap();
-    let permit = reads.record_attempt(device(1)).unwrap();
+    let permit = attempt(&mut reads, device(1)).unwrap();
     assert!(
-        copy.dispatch(
-            &e,
-            &c,
-            time(0),
-            TriggerFacts {
-                read_attempts: reads.attempts(),
-                ..Default::default()
-            },
-            Some(permit),
-        )
-        .unwrap()
-        .refusal
-        .is_none()
+        copy.dispatch(&e, &c, time(0), reads.facts(), Some(permit),)
+            .unwrap()
+            .refusal
+            .is_none()
     );
     assert_eq!(copy.state(), CopyState::Dispatched);
     assert_eq!(
@@ -728,17 +646,7 @@ fn a_recorded_final_read_permit_can_dispatch_before_its_copy_is_burned() {
         Some(Outcome::ViewConsumedUnconfirmed)
     );
     assert_eq!(
-        copy.evaluate(
-            &e,
-            &c,
-            time(0),
-            TriggerFacts {
-                read_attempts: reads.attempts(),
-                ..Default::default()
-            }
-        )
-        .unwrap()
-        .state,
+        copy.evaluate(&e, &c, time(0), reads.facts()).unwrap().state,
         CopyState::Burned
     );
 }
@@ -804,8 +712,8 @@ fn delivery_and_dispatch_return_the_first_burn_and_sender_outcome() {
 fn exhausted_read_claim_reports_target_burned() {
     let mut reads = ReadClaims::new(reference(1), principal(1), &class([ViewOnce])).unwrap();
     reads.claim(device(1)).unwrap();
-    let _permit = reads.record_attempt(device(1)).unwrap();
-    reads.acknowledge(device(1)).unwrap();
+    let _permit = attempt(&mut reads, device(1)).unwrap();
+    ack_reads(&mut reads, device(1)).unwrap();
     assert_eq!(
         reads.claim(device(2)).unwrap_err().outcome(),
         Outcome::TargetBurned
@@ -818,7 +726,7 @@ fn broker_can_release_a_dead_devices_claim_only_before_an_attempt() {
     reads.claim(device(1)).unwrap();
     reads.release_unattempted().unwrap();
     reads.claim(device(2)).unwrap();
-    let _permit = reads.record_attempt(device(2)).unwrap();
+    let _permit = attempt(&mut reads, device(2)).unwrap();
     assert_eq!(
         reads.release_unattempted().unwrap_err().outcome(),
         Outcome::PolicyDenied
@@ -831,5 +739,109 @@ fn broker_can_release_a_dead_devices_claim_only_before_an_attempt() {
     assert_eq!(
         reads.claim(device(1)).unwrap_err().outcome(),
         Outcome::TargetBurned
+    );
+}
+
+#[test]
+fn reads_require_signed_bound_receipts_and_reject_a_replayed_attempt() {
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Signed};
+    let f = Fixture::new([AfterNReads { n: 2 }]);
+    let target = f.annotation.statement.message_ref();
+    let mut reads = ReadClaims::new(target, principal(2), &f.header.statement.burn_class).unwrap();
+    reads.claim(device(2)).unwrap();
+    let valid = f.receipt(ReceiptKind::DispatchAttempted, time(1));
+    let mut forged = valid.clone();
+    forged.statement = Receipt::new(
+        ReceiptKind::DispatchAttempted,
+        ReceiptSubject::Message(reference(9)),
+        Issuer::Device(device(2)),
+        time(1),
+    )
+    .unwrap();
+    assert_eq!(
+        reads
+            .record_attempt(&forged, &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let wrong_target = Signed::sign(forged.statement.clone(), &f.recipient).unwrap();
+    assert_eq!(
+        reads
+            .record_attempt(&wrong_target, &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mut wrong_principal = f.devices.clone();
+    wrong_principal.get_mut(&device(2)).unwrap().principal = principal(3);
+    assert_eq!(
+        reads
+            .record_attempt(&valid, &wrong_principal)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(reads.attempts(), 0);
+    let _permit = reads.record_attempt(&valid, &f.devices).unwrap();
+    reads
+        .acknowledge(
+            &f.receipt(ReceiptKind::AcknowledgedByAgent, time(2)),
+            &f.devices,
+        )
+        .unwrap();
+    reads.claim(device(2)).unwrap();
+    assert_eq!(
+        reads
+            .record_attempt(&valid, &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(reads.attempts(), 1);
+}
+
+#[test]
+fn recovered_read_state_invalidates_a_precrash_dispatch_permit() {
+    let e = envelope(0, Some(90));
+    let c = class([ViewOnce]);
+    let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
+    assert!(
+        copy.deliver(&e, &c, time(0), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
+    let mut reads = ReadClaims::new(reference(1), principal(1), &c).unwrap();
+    reads.claim(device(1)).unwrap();
+    let permit = attempt(&mut reads, device(1)).unwrap();
+    reads.recover_unconfirmed();
+    let decision = copy
+        .dispatch(&e, &c, time(0), reads.facts(), Some(permit))
+        .unwrap();
+    assert_eq!(decision.refusal, Some(Outcome::BurnedBeforeDelivery));
+    assert_eq!(copy.state(), CopyState::Burned);
+}
+
+#[test]
+fn local_consumption_does_not_swallow_a_later_global_burn() {
+    let e = envelope(0, Some(90));
+    let c = class([ViewOnce, AtTime { at: day(1) }]);
+    let mut copy = RecipientCopy::new(reference(1), principal(1), time(0));
+    assert!(
+        copy.deliver(&e, &c, time(0), TriggerFacts::default())
+            .unwrap()
+            .refusal
+            .is_none()
+    );
+    assert_eq!(
+        copy.evaluate(&e, &c, time(1), read_facts(1)).unwrap().burn,
+        BurnDecision::Delete(BurnCause::Trigger(ViewOnce))
+    );
+    assert_eq!(
+        copy.evaluate(&e, &c, day(1), TriggerFacts::default())
+            .unwrap()
+            .burn,
+        BurnDecision::Delete(BurnCause::Trigger(AtTime { at: day(1) }))
     );
 }

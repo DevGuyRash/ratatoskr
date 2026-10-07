@@ -134,7 +134,7 @@ impl Fixture {
             receipts: &self.receipts,
             authorized_burners: &self.burners,
             own_copy_principal: None,
-            secret_expiry: None,
+            secret_body: None,
             request_closure: None,
             state_messages: &[],
             authorized_space_close: None,
@@ -193,4 +193,268 @@ pub fn reference(seq: u64) -> MessageRef {
         seq: Seq(seq),
         header_digest: HeaderDigest::from_bytes([seq as u8; 32]),
     }
+}
+
+pub fn attempt(
+    reads: &mut rtk_retention::copy::ReadClaims,
+    owner: DeviceId,
+) -> Result<rtk_retention::copy::DispatchPermit, rtk_retention::Error> {
+    let f = Fixture::new([]);
+    let key = if owner == device(1) {
+        &f.sender
+    } else {
+        &f.recipient
+    };
+    let devices = BTreeMap::from([(
+        owner,
+        DeviceAuthority {
+            principal: reads.principal(),
+            key: key.verifying_key(),
+        },
+    )]);
+    let receipt = Signed::sign(
+        Receipt::new(
+            ReceiptKind::DispatchAttempted,
+            ReceiptSubject::Message(reads.target()),
+            Issuer::Device(owner),
+            time(reads.attempts() as u64),
+        )
+        .unwrap(),
+        key,
+    )
+    .unwrap();
+    reads.record_attempt(&receipt, &devices)
+}
+
+// Test the pure precedence rules through the public, message-bound copy boundary.
+pub fn evaluate(
+    e: &Envelope,
+    class: &HeaderBurnClass,
+    sequenced: Timestamp,
+    now: Timestamp,
+    facts: rtk_retention::policy::TriggerFacts,
+    pending: Option<rtk_retention::policy::BurnCause>,
+) -> Result<rtk_retention::policy::BurnDecision, rtk_retention::Error> {
+    assert!(pending.is_none());
+    let mut copy = rtk_retention::copy::RecipientCopy::new(
+        facts.target().unwrap_or(reference(1)),
+        facts.principal().unwrap_or(principal(1)),
+        sequenced,
+    );
+    Ok(copy.evaluate(e, class, now, facts)?.burn)
+}
+
+pub fn read_facts(n: u32) -> rtk_retention::policy::TriggerFacts {
+    let mut reads = rtk_retention::copy::ReadClaims::new(
+        reference(1),
+        principal(1),
+        &class([BurnTrigger::AfterNReads { n }]),
+    )
+    .unwrap();
+    for _ in 0..n {
+        reads.claim(device(1)).unwrap();
+        let _permit = attempt(&mut reads, device(1)).unwrap();
+        ack_reads(&mut reads, device(1)).unwrap();
+    }
+    reads.facts()
+}
+
+pub fn event_facts(trigger: BurnTrigger) -> rtk_retention::policy::TriggerFacts {
+    use rtk_retention::integrity::*;
+    let mut f = Fixture::new([trigger]);
+    let now = day(1);
+    match trigger {
+        BurnTrigger::AfterAck => {
+            f.receipts
+                .push(f.receipt(ReceiptKind::AcknowledgedByAgent, now));
+            verify_trigger_authorization(
+                &f.header,
+                &BurnAuthorization::AcknowledgmentBased {
+                    acknowledgments: vec![receipt_digest(&f.receipts[0]).unwrap()],
+                },
+                &f.context(),
+                now,
+            )
+            .unwrap()
+        }
+        BurnTrigger::OnOperationalClose | BurnTrigger::OnDisputeClose => {
+            let mut close = header([]);
+            close.claimed_state_change = Some(StateChange::Cancel);
+            let close = Signed::sign(close, &f.sender).unwrap();
+            let close_a = annotation(&close, Seq(2), time(1), &f.broker);
+            let mut accept = header([]);
+            accept.claimed_state_change = Some(StateChange::Accept);
+            let accept = Signed::sign(accept, &f.sender).unwrap();
+            let accept_a = annotation(&accept, Seq(3), time(2), &f.broker);
+            let dispute = trigger == BurnTrigger::OnDisputeClose;
+            let state = RequestClosure {
+                request: f.header.statement.request_id,
+                transitions: vec![close.digest().unwrap()],
+                acceptance_or_lapse: dispute.then(|| accept.digest().unwrap()),
+                window_end: dispute.then_some(now),
+                operational_closed_at: time(1),
+                dispute_closed_at: dispute.then_some(now),
+            };
+            let records = [
+                SequencedHeader {
+                    header: &close,
+                    annotation: &close_a,
+                },
+                SequencedHeader {
+                    header: &accept,
+                    annotation: &accept_a,
+                },
+            ];
+            let mut c = f.context();
+            c.state_messages = &records;
+            c.request_closure = Some(&state);
+            verify_trigger_authorization(
+                &f.header,
+                &BurnAuthorization::RequestClose {
+                    transitions: state.transitions.clone(),
+                    acceptance_or_lapse: state.acceptance_or_lapse,
+                    window_end: state.window_end,
+                },
+                &c,
+                now,
+            )
+            .unwrap()
+        }
+        BurnTrigger::OnSpaceClose => {
+            let close = Signed::sign(header([]), &f.sender).unwrap();
+            let a = annotation(&close, Seq(2), time(1), &f.broker);
+            let records = [SequencedHeader {
+                header: &close,
+                annotation: &a,
+            }];
+            let mut c = f.context();
+            c.state_messages = &records;
+            c.authorized_space_close = Some(close.digest().unwrap());
+            verify_trigger_authorization(
+                &f.header,
+                &BurnAuthorization::SpaceClose {
+                    close_statement: *close.digest().unwrap().as_bytes(),
+                },
+                &c,
+                now,
+            )
+            .unwrap()
+        }
+        _ => panic!("event helper only for lifecycle/ack triggers"),
+    }
+}
+
+pub fn explicit_facts(own: bool) -> rtk_retention::policy::TriggerFacts {
+    let f = Fixture::new([]);
+    let mut c = f.context();
+    if own {
+        c.own_copy_principal = Some(principal(2));
+    }
+    let request = Signed::sign(
+        BurnRequest {
+            target: f.annotation.statement.message_ref(),
+            requester: device(if own { 2 } else { 1 }),
+            requested_at: time(0),
+        },
+        if own { &f.recipient } else { &f.sender },
+    )
+    .unwrap();
+    rtk_retention::integrity::verify_trigger_authorization(
+        &f.header,
+        &BurnAuthorization::Explicit(request),
+        &c,
+        time(0),
+    )
+    .unwrap()
+}
+
+pub fn secret_body(f: &mut Fixture, expiry: Timestamp) -> SealedBody {
+    let body = SealedBody::new(
+        Payload::Secret(SecretPayload {
+            handle: SecretHandle::new(
+                SecretHandleId::from_bytes([5; 16]),
+                "secret input".into(),
+                SecretKind::Token,
+                vec![],
+                None,
+                expiry,
+                vec![],
+            ),
+            envelopes: vec![],
+            policy: vec![],
+        }),
+        rtk_crypto::FrankingKey::generate(&mut SeededRng::from_u64(99)),
+    );
+    let mut h = header([]);
+    h.kind = Kind::Secret;
+    h.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &h.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
+    f.header = Signed::sign(h, &f.sender).unwrap();
+    f.annotation = annotation(&f.header, Seq(1), time(0), &f.broker);
+    body
+}
+
+pub fn secret_facts() -> rtk_retention::policy::TriggerFacts {
+    let mut f = Fixture::new([]);
+    let body = secret_body(&mut f, day(1));
+    let mut c = f.context();
+    c.secret_body = Some(&body);
+    rtk_retention::integrity::verify_trigger_authorization(
+        &f.header,
+        &BurnAuthorization::TimeBased {
+            sequenced_at: time(0),
+            fired_at: day(1),
+        },
+        &c,
+        day(1),
+    )
+    .unwrap()
+}
+
+fn acknowledgment(
+    target: MessageRef,
+    principal: PrincipalId,
+    owner: DeviceId,
+) -> (Signed<Receipt>, DeviceRoster) {
+    let f = Fixture::new([]);
+    let key = if owner == device(1) {
+        &f.sender
+    } else {
+        &f.recipient
+    };
+    let devices = BTreeMap::from([(
+        owner,
+        DeviceAuthority {
+            principal,
+            key: key.verifying_key(),
+        },
+    )]);
+    (
+        Signed::sign(
+            Receipt::new(
+                ReceiptKind::AcknowledgedByAgent,
+                ReceiptSubject::Message(target),
+                Issuer::Device(owner),
+                day(1),
+            )
+            .unwrap(),
+            key,
+        )
+        .unwrap(),
+        devices,
+    )
+}
+pub fn ack_copy(copy: &mut rtk_retention::copy::RecipientCopy) -> Result<(), rtk_retention::Error> {
+    let (receipt, devices) = acknowledgment(copy.target(), copy.principal(), device(1));
+    copy.acknowledge(&receipt, &devices)
+}
+pub fn ack_reads(
+    reads: &mut rtk_retention::copy::ReadClaims,
+    owner: DeviceId,
+) -> Result<bool, rtk_retention::Error> {
+    let (receipt, devices) = acknowledgment(reads.target(), reads.principal(), owner);
+    reads.acknowledge(&receipt, &devices)
 }

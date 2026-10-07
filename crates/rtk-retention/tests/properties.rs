@@ -9,23 +9,24 @@ proptest! {
         if let Ok(value) = FrankedReport::decode(&bytes) { let encoded = value.encode().unwrap(); prop_assert_eq!(encoded.as_slice(), bytes.as_slice()); }
     }
     #[test]
-    fn sequencer_never_delivers_after_a_burn(actions in prop::collection::vec(any::<bool>(), 0..100)) {
+    fn sequencer_never_delivers_after_a_burn(actions in prop::collection::vec((any::<bool>(), 0u64..200), 0..100)) {
         use rtk_retention::{copy::RecipientCopy, policy::{Ceiling, Envelope, TriggerFacts}};
-        use rtk_types::{DurationMs, Generation, Timestamp};
-        let e = Envelope::new(DurationMs::ZERO, Ceiling::Finite(DurationMs::from_days(1)), true, Generation(1)).unwrap();
-        let class = rtk_proto::HeaderBurnClass::default();
+        use rtk_types::{DurationMs, Generation, Timestamp, BurnTrigger};
+        let e = Envelope::new(DurationMs::ZERO, Ceiling::Finite(DurationMs::from_millis(150)), true, Generation(1)).unwrap();
+        let class = rtk_proto::HeaderBurnClass { triggers: rtk_types::BurnClass::new([BurnTrigger::AtTime { at: Timestamp::from_millis(100) }]), hide_until_floor: false };
         let mut copy = RecipientCopy::new(rtk_types::MessageRef { space: rtk_types::SpaceId::from_bytes([1; 16]), seq: rtk_types::Seq(1), header_digest: rtk_types::HeaderDigest::from_bytes([1; 32]) }, rtk_types::PrincipalId::from_bytes([1; 16]), Timestamp::UNIX_EPOCH);
         let mut burned = false;
-        for burn in actions {
-            if burn {
-                prop_assert!(copy.evaluate(&e, &class, Timestamp::UNIX_EPOCH, TriggerFacts { explicit_burn_authorized: true, ..Default::default() }).unwrap().stop_retries, "burn stops retries");
-                burned = true;
+        for (evaluate, ms) in actions {
+            let now = Timestamp::from_millis(ms);
+            burned |= ms >= 100;
+            if evaluate {
+                prop_assert_eq!(copy.evaluate(&e, &class, now, TriggerFacts::default()).unwrap().stop_retries, burned);
             } else {
-                let result = copy.deliver(&e, &class, Timestamp::UNIX_EPOCH, TriggerFacts::default());
-                prop_assert_eq!(result.unwrap().refusal.is_some(), burned);
+                prop_assert_eq!(copy.deliver(&e, &class, now, TriggerFacts::default()).unwrap().refusal.is_some(), burned);
             }
         }
     }
+
 }
 
 proptest! {
