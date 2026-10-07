@@ -9,8 +9,8 @@
 
 use std::future::Future;
 
+use futures::StreamExt;
 use futures::channel::mpsc;
-use futures::{SinkExt, StreamExt};
 use rtk_codec::Limits;
 use rtk_types::{
     AttemptId, CapabilityId, DurationMs, HasOutcome, MessageRef, Outcome, Seq, SpaceId,
@@ -320,7 +320,9 @@ impl HasOutcome for TransportError {
 ///
 /// Implementations are bounded: they refuse frames larger than [`Self::max_frame_len`] in both
 /// directions without reading them whole, and their send buffering is bounded, so `send` waits
-/// (backpressure) when the peer is behind instead of queueing without limit.
+/// (backpressure) when the peer is behind instead of queueing without limit. Both futures are
+/// cancellation-safe: a `send` dropped before it completes has not sent the frame, and a `recv`
+/// dropped before it completes has not consumed one.
 pub trait FrameTransport: Send {
     /// The largest encoded frame sent or accepted.
     fn max_frame_len(&self) -> usize;
@@ -374,9 +376,14 @@ impl FrameTransport for MemoryTransport {
             }
             .into());
         }
-        self.tx
-            .send(bytes)
+        // Wait for capacity, then enqueue: dropping this future while it waits sends nothing,
+        // and once it returns the frame is queued. (`SinkExt::send` would also wait for a flush
+        // after enqueueing, so a dropped send could have delivered.)
+        futures::future::poll_fn(|cx| self.tx.poll_ready(cx))
             .await
+            .map_err(|_| TransportError::Closed)?;
+        self.tx
+            .start_send(bytes)
             .map_err(|_| TransportError::Closed)
     }
 
