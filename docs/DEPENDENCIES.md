@@ -465,6 +465,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** `webrtc-rs` (async-coupled, larger); libwebrtc bindings (huge native surface).
 - **Attack surface:** privileged position — parses STUN, DTLS and RTP from the network; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`), aws-lc beneath for DTLS crypto; reachable code — every media-plane parser; publishers — 111 crates beneath it; maintenance — active; ownership — Martin Algesten.
 - **Features:** `default-features = false`; `aws-lc-rs` only. `rtk-calls` uses the ICE-lite SFU pattern with Opus pass-through, fingerprint verification and voice-independent RTP headers. No example server, RED, video codec or SCTP channel is negotiated.
+- **Version convergence:** `dimpl` 0.7.5 and `sctp-proto` 0.10.5 require the rand 0.9 family, while the MLS provider requires rand 0.10. The resulting runtime duplicates are `rand` 0.9.5, `rand_core` 0.9.5, `rand_chacha` 0.9.0 and `getrandom` 0.3.4. Cargo cannot unify these incompatible upstream requirements; the exact intermediate versions need documented entries in `deny.toml`, following its existing duplicate-version policy. Neither the adopted transport nor the MLS provider is replaced to hide the duplication.
 
 ### `sframe`
 
