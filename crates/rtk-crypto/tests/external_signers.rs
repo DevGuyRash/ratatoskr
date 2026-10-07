@@ -66,7 +66,7 @@ mod sshsig {
             let _ = SshPublicKey::from_openssh(&line);
             let key = SshPublicKey::from_openssh(&fixture("ssh-ed25519.pub")).unwrap();
             let armored = armor("SSH SIGNATURE", &bytes);
-            prop_assert!(verify_sshsig(&key, SSHSIG_CONTROLLER_NAMESPACE, CONTROLLER_TEST, &statement(), &armored).is_err());
+            prop_assert!(verify_sshsig(&key, SSHSIG_CONTROLLER_NAMESPACE, CONTROLLER_TEST, &statement(), &armored, false).is_err());
         }
     }
 
@@ -81,7 +81,8 @@ mod sshsig {
                 SSHSIG_CONTROLLER_NAMESPACE,
                 CONTROLLER_TEST,
                 &statement(),
-                &signature
+                &signature,
+                false
             ),
             Ok(())
         );
@@ -93,7 +94,8 @@ mod sshsig {
                 SSHSIG_CONTROLLER_NAMESPACE,
                 OTHER_CLASS,
                 &statement(),
-                &signature
+                &signature,
+                false
             ),
             refused
         );
@@ -103,7 +105,8 @@ mod sshsig {
                 SSHSIG_CONTROLLER_NAMESPACE,
                 CONTROLLER_TEST,
                 &("principal-Q", 1_700_000_000u64),
-                &signature
+                &signature,
+                false
             ),
             refused
         );
@@ -113,7 +116,20 @@ mod sshsig {
                 SSHSIG_CONTROLLER_NAMESPACE,
                 CONTROLLER_TEST,
                 &statement(),
-                &fixture("sshsig-wrong-namespace.sig")
+                &fixture("sshsig-wrong-namespace.sig"),
+                false
+            ),
+            refused
+        );
+        // A plain key has no authenticator data, so it cannot show user verification.
+        assert_eq!(
+            verify_sshsig(
+                &key,
+                SSHSIG_CONTROLLER_NAMESPACE,
+                CONTROLLER_TEST,
+                &statement(),
+                &signature,
+                true
             ),
             refused
         );
@@ -136,10 +152,115 @@ mod sshsig {
                 "ratatoskr-controller",
                 CONTROLLER_TEST,
                 &statement(),
-                "x"
+                "x",
+                false
             ),
             Err(CryptoError::Malformed)
         );
+    }
+
+    const APPLICATION: &str = "ssh:";
+
+    /// A FIDO authenticator's `sk-ssh-ed25519` sshsig over the test statement with `flags` in
+    /// its signed authenticator data, made the way OpenSSH's security-key middleware does.
+    fn fido_signed(flags: u8) -> (SshPublicKey, String) {
+        use ed25519_dalek::Signer;
+        use ssh_key::public::{Ed25519PublicKey, KeyData, SkEd25519};
+        use ssh_key::{Algorithm, HashAlg, LineEnding, SshSig};
+
+        let authenticator = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = KeyData::SkEd25519(SkEd25519::new(
+            Ed25519PublicKey(authenticator.verifying_key().to_bytes()),
+            APPLICATION,
+        ));
+        let message = signed_bytes(CONTROLLER_TEST, &statement()).unwrap();
+        let signed_data =
+            SshSig::signed_data(SSHSIG_CONTROLLER_NAMESPACE, HashAlg::Sha512, &message).unwrap();
+        let counter = 9u32.to_be_bytes();
+        let mut assertion = rtk_crypto::sha256(APPLICATION.as_bytes()).to_vec();
+        assertion.push(flags);
+        assertion.extend_from_slice(&counter);
+        assertion.extend_from_slice(&rtk_crypto::sha256(&signed_data));
+        let mut data = authenticator.sign(&assertion).to_bytes().to_vec();
+        data.push(flags);
+        data.extend_from_slice(&counter);
+        let signature = ssh_key::Signature::new(Algorithm::SkEd25519, data).unwrap();
+        let sshsig = SshSig::new(
+            key.clone(),
+            SSHSIG_CONTROLLER_NAMESPACE,
+            HashAlg::Sha512,
+            signature,
+        )
+        .unwrap();
+        let line = ssh_key::PublicKey::from(key).to_openssh().unwrap();
+        (
+            SshPublicKey::from_openssh(&line).unwrap(),
+            sshsig.to_pem(LineEnding::LF).unwrap(),
+        )
+    }
+
+    #[test]
+    fn fido_signatures_need_user_presence_and_verification_when_required() {
+        let verify = |flags: u8, require_user_verification: bool| {
+            let (key, signature) = fido_signed(flags);
+            verify_sshsig(
+                &key,
+                SSHSIG_CONTROLLER_NAMESPACE,
+                CONTROLLER_TEST,
+                &statement(),
+                &signature,
+                require_user_verification,
+            )
+        };
+        let refused = Err(CryptoError::VerificationFailed);
+        // Presence alone: enough unless the role requires verification.
+        assert_eq!(verify(0x01, false), Ok(()));
+        assert_eq!(verify(0x01, true), refused);
+        // Presence and verification: enough either way.
+        assert_eq!(verify(0x05, false), Ok(()));
+        assert_eq!(verify(0x05, true), Ok(()));
+        // Correctly signed, but without presence (a `no-touch-required` key): refused.
+        assert_eq!(verify(0x00, false), refused);
+        assert_eq!(verify(0x04, true), refused);
+    }
+
+    #[test]
+    fn small_order_ed25519_keys_are_refused() {
+        use ssh_key::public::{Ed25519PublicKey, KeyData, SkEd25519};
+        use ssh_key::{Algorithm, HashAlg, SshSig};
+
+        // The identity point: with R = identity and s = 0, the permissive Ed25519 equation holds
+        // for every message, so anyone can "sign" for this key.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let plain = KeyData::Ed25519(Ed25519PublicKey(identity));
+        let fido = KeyData::SkEd25519(SkEd25519::new(Ed25519PublicKey(identity), APPLICATION));
+
+        let message = signed_bytes(CONTROLLER_TEST, &statement()).unwrap();
+        let mut forged = [0u8; 64];
+        forged[0] = 1;
+        let forgery = SshSig::new(
+            plain.clone(),
+            SSHSIG_CONTROLLER_NAMESPACE,
+            HashAlg::Sha512,
+            ssh_key::Signature::new(Algorithm::Ed25519, forged.to_vec()).unwrap(),
+        )
+        .unwrap();
+        // The adopted verifier alone accepts the forgery ...
+        let parsed = ssh_key::PublicKey::from(plain.clone());
+        assert!(
+            parsed
+                .verify(SSHSIG_CONTROLLER_NAMESPACE, &message, &forgery)
+                .is_ok()
+        );
+        // ... so such keys are refused before any signature is considered.
+        for key in [plain, fido] {
+            let line = ssh_key::PublicKey::from(key).to_openssh().unwrap();
+            assert_eq!(
+                SshPublicKey::from_openssh(&line),
+                Err(CryptoError::InvalidKey)
+            );
+        }
     }
 }
 

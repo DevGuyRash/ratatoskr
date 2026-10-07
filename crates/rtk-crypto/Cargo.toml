@@ -41,6 +41,9 @@ sshsig = ["dep:ssh-key"]
 openpgp = ["dep:pgp", "dep:rsa"]
 
 [dev-dependencies]
+# Build FIDO-backed and forged SSH signatures, and check stored seeds, in tests.
+ed25519-dalek.workspace = true
+ssh-key.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

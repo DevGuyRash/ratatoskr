@@ -6,8 +6,17 @@
 //! of the statement, exactly what a native key would sign. Allowed algorithms: `ssh-ed25519`
 //! and the FIDO-backed `sk-ssh-ed25519@openssh.com`. SSH has no revocation format; a role ends
 //! by binding expiry or a Ratatoskr revocation, which the caller checks.
+//!
+//! What verification establishes beyond `ssh-key`'s own check (§4.11, spec 02 rule 175):
+//! - the Ed25519 key is not a small-order point. `ssh-key` verifies with the permissive Ed25519
+//!   equation, under which such a key accepts a signature on any message that anyone can make;
+//!   native keys verify strictly and never accept one either;
+//! - for a FIDO key, the authenticator's signed flags show user presence, and user verification
+//!   too when the caller's role requires it. A plain `ssh-ed25519` key has no authenticator data,
+//!   so it never satisfies a user-verification requirement.
 
 use serde::Serialize;
+use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, PublicKey, SshSig};
 
 use crate::{CryptoError, StatementClass, signed_bytes};
@@ -18,20 +27,32 @@ pub const SSHSIG_CONTROLLER_NAMESPACE: &str = "ratatoskr-controller";
 /// Upper bound on the size of an OpenSSH public key line or armored signature we parse.
 const MAX_TEXT: usize = 16 * 1024;
 
+/// The FIDO authenticator-data flag for user presence.
+const USER_PRESENT: u8 = 0x01;
+/// The FIDO authenticator-data flag for user verification.
+const USER_VERIFIED: u8 = 0x04;
+
 /// An SSH public key on the allowed list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshPublicKey(PublicKey);
 
 impl SshPublicKey {
     /// Parse an OpenSSH public key line (`ssh-ed25519 AAAA… comment`), refusing algorithms off
-    /// the allowed list.
+    /// the allowed list and Ed25519 keys that are not valid, non-small-order points.
     pub fn from_openssh(line: &str) -> Result<Self, CryptoError> {
         if line.len() > MAX_TEXT {
             return Err(CryptoError::Malformed);
         }
         let key = PublicKey::from_openssh(line.trim()).map_err(|_| CryptoError::Malformed)?;
-        if !allowed(&key.algorithm()) {
-            return Err(CryptoError::UnsupportedAlgorithm);
+        let point = match key.key_data() {
+            KeyData::Ed25519(point) => point.0,
+            KeyData::SkEd25519(sk) => sk.public_key().0,
+            _ => return Err(CryptoError::UnsupportedAlgorithm),
+        };
+        let point =
+            ed25519_dalek::VerifyingKey::from_bytes(&point).map_err(|_| CryptoError::InvalidKey)?;
+        if point.is_weak() {
+            return Err(CryptoError::InvalidKey);
         }
         Ok(SshPublicKey(key))
     }
@@ -42,18 +63,19 @@ impl SshPublicKey {
     }
 }
 
-fn allowed(algorithm: &Algorithm) -> bool {
-    matches!(algorithm, Algorithm::Ed25519 | Algorithm::SkEd25519)
-}
-
 /// Verify an armored `sshsig` signature (`-----BEGIN SSH SIGNATURE-----`) by `key`, in
 /// `namespace`, over `value` as a statement of `class`.
+///
+/// A FIDO key's signature must carry the user-presence flag, and also the user-verification
+/// flag when `require_user_verification` is set (the role requires it); a plain key is refused
+/// when user verification is required.
 pub fn verify_sshsig<T: Serialize + ?Sized>(
     key: &SshPublicKey,
     namespace: &str,
     class: StatementClass,
     value: &T,
     armored_signature: &str,
+    require_user_verification: bool,
 ) -> Result<(), CryptoError> {
     if armored_signature.len() > MAX_TEXT {
         return Err(CryptoError::Malformed);
@@ -63,5 +85,20 @@ pub fn verify_sshsig<T: Serialize + ?Sized>(
     let message = signed_bytes(class, value)?;
     key.0
         .verify(namespace, &message, &signature)
-        .map_err(|_| CryptoError::VerificationFailed)
+        .map_err(|_| CryptoError::VerificationFailed)?;
+    let required = if require_user_verification {
+        USER_PRESENT | USER_VERIFIED
+    } else {
+        USER_PRESENT
+    };
+    let flags = match signature.algorithm() {
+        // The signature data is the Ed25519 signature, the flags byte, then the counter.
+        Algorithm::SkEd25519 => signature.signature().as_bytes().get(64).copied(),
+        _ => None,
+    };
+    match flags {
+        Some(flags) if flags & required == required => Ok(()),
+        None if !require_user_verification => Ok(()),
+        _ => Err(CryptoError::VerificationFailed),
+    }
 }
