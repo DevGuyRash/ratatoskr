@@ -522,16 +522,42 @@ impl SenderChain {
     }
     pub fn append(
         &mut self,
+        message: SequencedHeader<'_>,
+        devices: &DeviceRoster,
+        broker: &VerifyingKey,
+    ) -> Result<(), Error> {
+        let annotation = message.annotation.verify(broker)?;
+        if annotation.seq.0 == 0
+            || annotation.space != message.header.statement.space
+            || annotation.header_digest != message.header.digest()?
+        {
+            return Err(Error::Refused(rtk_types::Outcome::TargetMismatch));
+        }
+        self.append_header(annotation.seq, message.header, devices)
+    }
+    fn append_header(
+        &mut self,
         seq: Seq,
         header: &SignedHeader,
         devices: &DeviceRoster,
     ) -> Result<(), Error> {
         verify_sender(header, devices)?.validate()?;
+        if header.statement.space != self.space
+            || header.statement.sender_device != self.head.sender
+        {
+            return Err(Error::Refused(rtk_types::Outcome::TargetMismatch));
+        }
+        if let Some((digest, _)) = self.links.get(&seq) {
+            return require(
+                *digest == header.digest()?,
+                "two authenticated headers at one sequence",
+            );
+        }
+        if self.base.is_some_and(|(position, _)| seq <= position) {
+            return Err(Error::Unverifiable("header predates retained chain"));
+        }
         require(
-            header.statement.space == self.space
-                && header.statement.sender_device == self.head.sender
-                && seq > self.last_seq
-                && header.statement.prev_link == self.head.link,
+            seq > self.last_seq && header.statement.prev_link == self.head.link,
             "sender chain gap or mismatch",
         )?;
         let n = self
@@ -553,7 +579,7 @@ impl SenderChain {
         t: &VerifiedTombstone,
         devices: &DeviceRoster,
     ) -> Result<(), Error> {
-        self.append(
+        self.append_header(
             t.record().statement.seq,
             &t.record().statement.signed_header,
             devices,

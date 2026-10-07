@@ -552,8 +552,7 @@ fn report_and_chain_cannot_claim_another_devices_identity() {
     );
     let mut chain = rtk_retention::integrity::SenderChain::new(space(), device(2));
     assert_eq!(
-        chain
-            .append(Seq(1), &signed, &f.devices)
+        append_chain(&mut chain, Seq(1), &signed, &f)
             .unwrap_err()
             .outcome(),
         Outcome::SignatureInvalid
@@ -645,5 +644,27 @@ fn device_receipts_cannot_be_signed_as_another_device() {
             &f.devices
         )
         .is_err()
+    );
+}
+
+#[test]
+fn audit_preparation_refuses_a_record_from_a_retired_generation() {
+    let f = Fixture::new([]);
+    let mut log = AuditLog::new(Scope::Space(space()));
+    let event = AuditEvent {
+        kind: AuditKind::Sent,
+        subject: AuditSubject::Space(space()),
+        actor: None,
+        at: time(0),
+    };
+    let first = log
+        .prepare(event.clone(), Generation(2), &f.broker)
+        .unwrap();
+    log.apply(&first, &f.broker_public).unwrap();
+    assert_eq!(
+        log.prepare(event, Generation(1), &f.broker)
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
     );
 }

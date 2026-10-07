@@ -326,12 +326,12 @@ fn sender_chain_detects_dropped_middle_and_withheld_final_across_burns() {
         let mut h = header([AtTime { at: day(1) }]);
         h.prev_link = chain.head().link;
         let h = Signed::sign(h, &f.sender).unwrap();
-        chain.append(Seq(seq), &h, &f.devices).unwrap();
+        append_chain(&mut chain, Seq(seq), &h, &f).unwrap();
         headers.push(h);
     }
     let mut verifier = SenderChain::new(space(), device(1));
-    verifier.append(Seq(1), &headers[0], &f.devices).unwrap();
-    assert_contradicted(verifier.append(Seq(3), &headers[2], &f.devices));
+    append_chain(&mut verifier, Seq(1), &headers[0], &f).unwrap();
+    assert_contradicted(append_chain(&mut verifier, Seq(3), &headers[2], &f));
     let checkpoint = Checkpoint {
         space: space(),
         position: Seq(4),
@@ -437,8 +437,8 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
     let mut next = header([]);
     next.prev_link = chain.head().link;
     let next = Signed::sign(next, &f.sender).unwrap();
-    resumed.append(Seq(2), &next, &f.devices).unwrap();
-    chain.append(Seq(2), &next, &f.devices).unwrap();
+    append_chain(&mut resumed, Seq(2), &next, &f).unwrap();
+    append_chain(&mut chain, Seq(2), &next, &f).unwrap();
     assert_eq!(chain.head(), resumed.head());
     let old = verify_tombstone(
         &f.tombstone(
@@ -465,9 +465,13 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
     ));
     let mut next = header([]);
     next.prev_link = live_head.link;
-    chain
-        .append(Seq(3), &Signed::sign(next, &f.sender).unwrap(), &f.devices)
-        .unwrap();
+    append_chain(
+        &mut chain,
+        Seq(3),
+        &Signed::sign(next, &f.sender).unwrap(),
+        &f,
+    )
+    .unwrap();
 
     let mut fork = checkpoint.clone();
     fork.epoch_authenticator = [5; 32];
@@ -667,7 +671,7 @@ fn feed_high_water_mark_survives_applying_another_authority_entry() {
 fn compaction_does_not_admit_a_signed_header_from_a_different_chain_branch() {
     let f = Fixture::new([AtTime { at: day(1) }]);
     let mut chain = SenderChain::new(space(), device(1));
-    chain.append(Seq(1), &f.header, &f.devices).unwrap();
+    append_chain(&mut chain, Seq(1), &f.header, &f).unwrap();
     let checkpoint = Checkpoint {
         space: space(),
         position: Seq(1),
@@ -777,7 +781,7 @@ fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
 fn checkpoint_comparison_uses_the_covered_prefix_of_a_live_chain() {
     let f = Fixture::new([]);
     let mut chain = SenderChain::new(space(), device(1));
-    chain.append(Seq(1), &f.header, &f.devices).unwrap();
+    append_chain(&mut chain, Seq(1), &f.header, &f).unwrap();
     let checkpoint = Checkpoint {
         space: space(),
         position: Seq(1),
@@ -788,9 +792,7 @@ fn checkpoint_comparison_uses_the_covered_prefix_of_a_live_chain() {
     };
     let mut h = header([]);
     h.prev_link = chain.head().link;
-    chain
-        .append(Seq(4), &Signed::sign(h, &f.sender).unwrap(), &f.devices)
-        .unwrap();
+    append_chain(&mut chain, Seq(4), &Signed::sign(h, &f.sender).unwrap(), &f).unwrap();
     chain
         .compare_checkpoint(
             &Signed::sign(checkpoint.clone(), &f.sender).unwrap(),
@@ -904,4 +906,66 @@ fn trigger_decisions_check_the_actual_receipts_target_and_policy_generation() {
             .outcome(),
         Outcome::PolicyInputStale
     );
+}
+
+#[test]
+fn sender_chain_binds_broker_sequence_and_treats_exact_replay_as_idempotent() {
+    let f = Fixture::new([]);
+    let mut chain = SenderChain::new(space(), device(1));
+    let mut forged = f.annotation.clone();
+    forged.statement.seq = Seq(2);
+    assert_eq!(
+        chain
+            .append(
+                SequencedHeader {
+                    header: &f.header,
+                    annotation: &forged
+                },
+                &f.devices,
+                &f.broker_public
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let mut wrong = f.annotation.statement.clone();
+    wrong.header_digest = rtk_types::HeaderDigest::from_bytes([9; 32]);
+    let wrong = Signed::sign(wrong, &f.broker).unwrap();
+    assert_eq!(
+        chain
+            .append(
+                SequencedHeader {
+                    header: &f.header,
+                    annotation: &wrong
+                },
+                &f.devices,
+                &f.broker_public
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    assert_eq!(chain.head().position, 0);
+    chain
+        .append(
+            SequencedHeader {
+                header: &f.header,
+                annotation: &f.annotation,
+            },
+            &f.devices,
+            &f.broker_public,
+        )
+        .unwrap();
+    let head = chain.head();
+    chain
+        .append(
+            SequencedHeader {
+                header: &f.header,
+                annotation: &f.annotation,
+            },
+            &f.devices,
+            &f.broker_public,
+        )
+        .unwrap();
+    assert_eq!(chain.head(), head);
 }

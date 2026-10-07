@@ -124,6 +124,9 @@ impl AuditLog {
         generation: Generation,
         key: &SigningKey,
     ) -> Result<Signed<AuditRecord>, Error> {
+        if generation < self.head.generation {
+            return Err(Error::Refused(rtk_types::Outcome::Fenced));
+        }
         let bytes = rtk_codec::to_vec(&event)?;
         let dedup = DedupKey(rtk_proto::tagged_digest(
             "ratatoskr.audit-event",

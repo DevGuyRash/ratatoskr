@@ -486,3 +486,20 @@ pub fn text_body(text: &str, policy: DerivativePolicy) -> SealedBody {
     body.derivative_policy = policy;
     body
 }
+
+pub fn append_chain(
+    chain: &mut rtk_retention::integrity::SenderChain,
+    seq: Seq,
+    header: &SignedHeader,
+    f: &Fixture,
+) -> Result<(), rtk_retention::Error> {
+    let annotation = annotation(header, seq, time(0), &f.broker);
+    chain.append(
+        rtk_retention::integrity::SequencedHeader {
+            header,
+            annotation: &annotation,
+        },
+        &f.devices,
+        &f.broker_public,
+    )
+}
