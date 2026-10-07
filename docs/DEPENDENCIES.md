@@ -147,7 +147,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the AEAD for sealed content and the STREAM construction for chunked attachments (`rtk-crypto`).
 - **Alternatives considered:** AES-GCM (hardware-dependent constant time; ChaCha20 is constant-time in software everywhere); `ring`'s AEAD (no STREAM helper).
 - **Attack surface:** privileged position — decrypts attacker-supplied ciphertext under held keys; unsafe/native — none in its own source; SIMD backends in `chacha20`; reachable code — tag verification before plaintext release; publishers — 27 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `stream` (STREAM chunks). The default `alloc` and `getrandom` are unused: `rtk-crypto` draws nonces and keys from its injected RNG.
+- **Features:** `default-features = false`; `alloc` (the `Aead` trait and `Payload` that `AeadKey` seals and opens through, and the STREAM `encrypt_next`/`decrypt_next` methods that return a `Vec`), `stream` (STREAM chunks). The default `getrandom` is unused: `rtk-crypto` draws nonces and keys from its injected RNG.
 
 ### `hkdf`
 
@@ -187,7 +187,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20).
 - **Alternatives considered:** `secrecy` (named in §22.6 A-20; it wraps `zeroize` with a `Debug`-redacting box — Ratatoskr's own secret types already refuse `Debug`/`Display`/`Serialize`, so the extra wrapper adds nothing yet); hand-written volatile writes (would need `unsafe`).
 - **Attack surface:** privileged position — touches every secret buffer; unsafe/native — 18 `unsafe` sites (volatile writes and fences, its purpose); reachable code — small; publishers — 5 crates beneath it (`zeroize_derive` proc macro); maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `derive`.
+- **Features:** `default-features = false`; `alloc` (the `Zeroize` implementations for `Vec` and `String`, so `Zeroizing<Vec<u8>>` and `Zeroizing<String>` hold decrypted payloads, key-file contents and passphrases), `derive`.
 
 ### `subtle`
 
