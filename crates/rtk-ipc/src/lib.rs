@@ -638,7 +638,6 @@ impl AuthenticatedUnixStream {
 #[cfg(unix)]
 pub struct UnauthenticatedUnixStream {
     stream: tokio::net::UnixStream,
-    peer: PeerCredentials,
     authorization: PeerAuthorization,
 }
 
@@ -652,7 +651,8 @@ impl UnauthenticatedUnixStream {
     }
 
     async fn authenticate_inner(mut self) -> Result<AuthenticatedUnixStream, IpcError> {
-        if let Err(error) = self.authorization.authorize_peer(&self.peer) {
+        let peer = peer_credentials(&self.stream)?;
+        if let Err(error) = self.authorization.authorize_peer(&peer) {
             let _ = write_frame(&mut self.stream, AUTH_REJECT, AUTH_RESPONSE_MAX_BYTES).await;
             return Err(error);
         }
@@ -664,15 +664,15 @@ impl UnauthenticatedUnixStream {
                 return Err(error);
             }
         };
-        if let Err(error) = self.authorization.authorize(&self.peer, id, &*token) {
+        if let Err(error) = self.authorization.authorize(&peer, id, &*token) {
             let _ = write_frame(&mut self.stream, AUTH_REJECT, AUTH_RESPONSE_MAX_BYTES).await;
             return Err(error);
         }
-        write_frame(&mut self.stream, AUTH_OK, AUTH_RESPONSE_MAX_BYTES).await?;
         let lease = self.authorization.required.acquire();
+        write_frame(&mut self.stream, AUTH_OK, AUTH_RESPONSE_MAX_BYTES).await?;
         Ok(AuthenticatedUnixStream {
             stream: self.stream,
-            peer: self.peer,
+            peer,
             token_id: id,
             lease: Some(lease),
         })
@@ -702,14 +702,13 @@ impl UnixIpcListener {
         })
     }
 
-    /// Accepts one connection without waiting for its authentication frame. The returned value
-    /// should be moved into a per-connection task that calls [`UnauthenticatedUnixStream::authenticate`].
+    /// Accepts one connection without looking up peer credentials or waiting for authentication.
+    /// The returned value should be moved into a per-connection task that calls
+    /// [`UnauthenticatedUnixStream::authenticate`], which also owns credential lookup failures.
     pub async fn accept(&self) -> Result<UnauthenticatedUnixStream, IpcError> {
         let (stream, _) = self.listener.accept().await?;
-        let peer = peer_credentials(&stream)?;
         Ok(UnauthenticatedUnixStream {
             stream,
-            peer,
             authorization: self.authorization.clone(),
         })
     }

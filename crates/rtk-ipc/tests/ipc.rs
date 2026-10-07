@@ -62,6 +62,7 @@ async fn authenticated_socket_round_trip_uses_real_peer_credentials_and_token_id
     });
 
     let mut client = connect_unix(&socket, &token).await.expect("connect client");
+    assert!(required.check().is_ok());
     client.send(b"request").await.expect("request");
     assert_eq!(client.recv().await.expect("response"), b"response");
     server.await.expect("server task");
@@ -117,6 +118,43 @@ async fn accept_returns_without_waiting_for_a_silent_peer() {
     slow.abort();
     let _ = slow.await;
     silent.shutdown().await.expect("close silent peer");
+}
+
+#[tokio::test]
+async fn disconnected_peer_fails_authentication_without_stopping_accepts() {
+    let (registry, token, _) = tokens();
+    let directory = tempdir().expect("temporary directory");
+    let socket = directory.path().join("ipc.sock");
+    let authorization = PeerAuthorization::for_current_user(registry);
+    let required = authorization.required_peer();
+    let listener = UnixIpcListener::bind(&socket, authorization)
+        .await
+        .expect("bind listener");
+    let disconnected = tokio::net::UnixStream::connect(&socket)
+        .await
+        .expect("short-lived connection");
+    drop(disconnected);
+    let pending = listener.accept().await.expect("accept disconnected peer");
+    assert!(matches!(required.check(), Err(IpcError::PeerRequired)));
+    assert!(matches!(
+        pending.authenticate().await,
+        Err(IpcError::UnexpectedEof | IpcError::PeerCredentials(_) | IpcError::Io(_))
+    ));
+    assert!(matches!(required.check(), Err(IpcError::PeerRequired)));
+
+    let (client, server) = tokio::join!(connect_unix(&socket, &token), async {
+        listener
+            .accept()
+            .await
+            .expect("next accept")
+            .authenticate()
+            .await
+    });
+    let mut client = client.expect("next client authenticates");
+    let mut server = server.expect("next server authenticates");
+    assert!(required.check().is_ok());
+    client.send(b"next request").await.expect("next send");
+    assert_eq!(server.recv().await.expect("next frame"), b"next request");
 }
 
 #[tokio::test]
