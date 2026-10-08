@@ -1024,6 +1024,20 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
+        // A live instance must apply reader revocations before serving replication. Restored
+        // fail-closed instances retain cursor access using the newest root-signed config known.
+        if !self.db.fail_closed {
+            self.db.sync().await?;
+        }
+        if let Some(current) = self
+            .db
+            .read::<OrgConfiguration>(key("configuration", &())?)
+            .await?
+            && current.version >= self.config.version
+            && current != self.config
+        {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
         self.db.notifications(r.from, r.max).await
     }
     pub(crate) async fn rate_limit(&self, bucket: rtk_store::DedupKey, limit: u32) -> Result<()> {
