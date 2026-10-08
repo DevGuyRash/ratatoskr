@@ -561,8 +561,19 @@ impl DisclosureLedger {
             .find(|e| e.intent.attempt_id == r.attempt_id)
             .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
         entry.apply_reconciliation(r)?;
-        if entry.intent.host_operated && r.resolution == Resolution::ConfirmedNotDone {
-            history.not_occurred(entry.intent.ledger_id, r.time);
+        if entry.intent.host_operated {
+            match r.resolution {
+                Resolution::ConfirmedDone => history.mark(ExposureMark {
+                    ledger: entry.intent.ledger_id,
+                    object: entry.intent.object.clone(),
+                    time: r.time,
+                    possible: false,
+                }),
+                Resolution::ConfirmedNotDone => {
+                    history.not_occurred(entry.intent.ledger_id, r.time);
+                }
+                Resolution::Abandoned => {}
+            }
         }
         self.last_position = Some(position);
         Ok(())

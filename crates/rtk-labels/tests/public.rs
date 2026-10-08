@@ -2174,6 +2174,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
             let check = live.check_reconciliation(&rec, &key.verifying_key());
             assert_eq!(live, before);
             assert_eq!(check.is_ok(), state == DisclosureState::Possible);
+            let mut reconciled_history = history.clone();
             let applied = live.reconcile(
                 rec.clone(),
                 &key.verifying_key(),
@@ -2181,12 +2182,30 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                     position: Seq(3),
                     independent: true,
                 },
-                &mut history.clone(),
+                &mut reconciled_history,
             );
             let restored = replayed.replay(EvidenceEvent::Reconciliation(rec.clone()), Seq(3));
             assert_eq!(applied, restored);
             assert_eq!(live, replayed);
             if state == DisclosureState::Possible {
+                let rendered = reconciled_history.render();
+                match resolution {
+                    Resolution::ConfirmedDone => {
+                        assert!(rendered.contains("was delivered to a host-operated destination"));
+                        assert!(!rendered.contains("possibly delivered"));
+                        assert_eq!(reconciled_history.exposures().len(), 2);
+                        assert_eq!(reconciled_history.exposures()[0], history.exposures()[0]);
+                        assert!(matches!(
+                            reconciled_history.exposures().last(),
+                            Some(labels::ExposureRecord::Mark(mark))
+                                if !mark.possible && mark.time == Timestamp::from_millis(3_000)
+                        ));
+                    }
+                    Resolution::ConfirmedNotDone => {
+                        assert!(rendered.contains("did not occur"));
+                    }
+                    Resolution::Abandoned => assert_eq!(reconciled_history, history),
+                }
                 assert!(
                     live.check_reconciliation(&rec, &key.verifying_key())
                         .is_err()
@@ -2197,6 +2216,8 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                         .is_err()
                 );
                 assert_eq!(live, replayed);
+            } else {
+                assert_eq!(reconciled_history, history);
             }
         }
     }
