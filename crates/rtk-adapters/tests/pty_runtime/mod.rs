@@ -1,7 +1,12 @@
 // Qualify the scripted TUI through the same release-log gate library consumers use.
 use rtk_adapters::pty::*;
 use rtk_types::{Timestamp, WakeLevel};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+#[path = "../common/commands.rs"]
+mod commands;
 #[path = "../common/mod.rs"]
 mod common;
 #[path = "../release/mod.rs"]
@@ -20,13 +25,21 @@ struct Harness {
 }
 impl Harness {
     fn start() -> Option<Self> {
-        let program = common::python3("Tier C PTY runtime")?;
-        common::require_program("sleep", "Tier C PTY runtime")?;
+        let python = commands::require_program("python3", "Tier C PTY runtime")?;
+        // Resolve through Python itself: PATH can contain a version-manager or multicall shim
+        // whose canonical filename changes its argv[0] dispatch behavior.
+        let output = std::process::Command::new(python)
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "python3 discovery failed");
+        let program = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+            .canonicalize()
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("control");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let program = program.canonicalize().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pty_runtime/fake_tui.py");
         let listing = TierCListing {
             harness: "fake-tui".to_owned(),
@@ -162,16 +175,8 @@ fn pinned_envelope_and_split_utf8_are_observed_in_the_child() {
     assert_eq!(envelope["env"]["TERM"], "xterm-256color");
     assert_eq!(envelope["env"]["LC_ALL"], "C");
     assert_eq!(envelope["env"]["LANG"], "C");
-    let Some(shell) = common::require_program(
-        "sh",
-        "pinned_envelope_and_split_utf8_are_observed_in_the_child",
-    ) else {
-        return;
-    };
-    let actual_shell = Path::new(envelope["env"]["SHELL"].as_str().unwrap())
-        .canonicalize()
-        .unwrap();
-    assert_eq!(actual_shell, shell.canonicalize().unwrap());
+    // SHELL is a pinned environment value, not an executable this fixture invokes.
+    assert_eq!(envelope["env"]["SHELL"], "/bin/sh");
     assert!(
         envelope["env"].as_object().unwrap().keys().all(|key| [
             "PATH", "HOME", "USER", "TERM", "LANG", "LC_ALL", "SHELL"
@@ -192,6 +197,11 @@ fn pinned_envelope_and_split_utf8_are_observed_in_the_child() {
 
 #[test]
 fn inherited_slave_does_not_hang_session_drop() {
+    let Some(kill) =
+        commands::require_program("kill", "inherited_slave_does_not_hang_session_drop")
+    else {
+        return;
+    };
     let Some(mut harness) = Harness::start() else {
         return;
     };
@@ -200,12 +210,12 @@ fn inherited_slave_does_not_hang_session_drop() {
     drop(harness);
     let elapsed = start.elapsed();
     // The descendant is a fixture deliberately outside the direct child's lifetime.
-    let Some(kill) = common::require_program("kill", "inherited_slave_does_not_hang_session_drop")
-    else {
-        return;
-    };
-    let _ = std::process::Command::new(kill)
-        .args(["-KILL", &pid.to_string()])
-        .status();
+    assert!(
+        std::process::Command::new(kill)
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(elapsed < std::time::Duration::from_secs(2));
 }

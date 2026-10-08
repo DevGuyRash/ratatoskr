@@ -3,7 +3,6 @@ import base64
 import json
 import os
 import select
-import shutil
 import socket
 import subprocess
 import sys
@@ -55,12 +54,8 @@ while True:
         elif command == 'envelope':
             response = json.dumps({'env': dict(os.environ), 'size': list(os.get_terminal_size(0))})
         elif command == 'grandchild':
-            sleep = shutil.which('sleep')
-            if sleep is None:
-                response = 'missing sleep'
-            else:
-                child = subprocess.Popen([sleep, '10'], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)
-                response = str(child.pid)
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)
+            response = str(child.pid)
         elif command == 'exit':
             control.sendall(b'bye\n')
             break

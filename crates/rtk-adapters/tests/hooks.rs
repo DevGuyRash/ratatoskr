@@ -1,6 +1,9 @@
 use rtk_adapters::hooks::*;
 use serde_json::json;
 use std::fs;
+#[cfg(unix)]
+#[path = "common/commands.rs"]
+mod commands;
 
 fn read(path: &std::path::Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
@@ -115,11 +118,21 @@ fn registered_commands_run_through_a_stub_rtk_and_emit_context() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
+    let Some(shell) = commands::require_program(
+        "sh",
+        "registered_commands_run_through_a_stub_rtk_and_emit_context",
+    ) else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
     let stub = dir.path().join("stub-bin");
     fs::create_dir(&stub).unwrap();
     let rtk = stub.join("rtk");
-    fs::write(&rtk, "#!/bin/sh\nprintf '%s\\n' 'pending message'\n").unwrap();
+    fs::write(
+        &rtk,
+        "test \"$#\" = 1 && test \"$1\" = inbox || exit 1\nprintf '%s\\n' 'pending message'\n",
+    )
+    .unwrap();
     fs::set_permissions(&rtk, fs::Permissions::from_mode(0o700)).unwrap();
     let path_env = format!(
         "{}:{}",
@@ -139,10 +152,8 @@ fn registered_commands_run_through_a_stub_rtk_and_emit_context() {
                 .as_str()
                 .unwrap();
             assert_eq!(command, INBOX_HOOK_COMMAND);
-            let mut words = command.split_whitespace();
-            let program = words.next().unwrap();
-            let output = Command::new(program)
-                .args(words)
+            let output = Command::new(&shell)
+                .args(["-c", command])
                 .env("PATH", &path_env)
                 .output()
                 .unwrap();

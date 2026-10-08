@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "common/commands.rs"]
+mod commands;
 mod common;
 
 use rtk_adapters::activation::*;
@@ -50,13 +52,18 @@ fn request(program: impl AsRef<Path>, args: Vec<String>) -> ActivationRequest {
 
 #[test]
 fn process_receives_the_complete_multiline_briefing_on_stdin() {
-    let Some(sh) = common::require_program(
+    let Some(sh) = commands::require_program(
         "sh",
         "process_receives_the_complete_multiline_briefing_on_stdin",
     ) else {
         return;
     };
 
+    if commands::require_program("cat", "activation stdin").is_none()
+        || commands::require_program("env", "activation environment").is_none()
+    {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("briefing");
     // The shell is the test harness, not the launcher's command construction.
@@ -97,19 +104,19 @@ fn process_receives_the_complete_multiline_briefing_on_stdin() {
 
 #[test]
 fn wake_evidence_target_cap_and_launch_failure_are_enforced() {
-    let Some(true_cmd) = common::require_program(
+    let Some(true_cmd) = commands::require_program(
         "true",
         "wake_evidence_target_cap_and_launch_failure_are_enforced",
     ) else {
         return;
     };
-    let Some(false_cmd) = common::require_program(
+    let Some(false_cmd) = commands::require_program(
         "false",
         "wake_evidence_target_cap_and_launch_failure_are_enforced",
     ) else {
         return;
     };
-    let Some(cat_cmd) = common::require_program(
+    let Some(cat_cmd) = commands::require_program(
         "cat",
         "wake_evidence_target_cap_and_launch_failure_are_enforced",
     ) else {
@@ -178,13 +185,13 @@ fn wake_evidence_target_cap_and_launch_failure_are_enforced() {
 
 #[test]
 fn completion_token_cannot_release_another_adapters_slot() {
-    let Some(false_cmd) = common::require_program(
+    let Some(false_cmd) = commands::require_program(
         "false",
         "completion_token_cannot_release_another_adapters_slot",
     ) else {
         return;
     };
-    let Some(cat_cmd) = common::require_program(
+    let Some(cat_cmd) = commands::require_program(
         "cat",
         "completion_token_cannot_release_another_adapters_slot",
     ) else {
@@ -223,7 +230,7 @@ fn completion_token_cannot_release_another_adapters_slot() {
 
 #[test]
 fn malformed_briefing_never_launches() {
-    let Some(true_cmd) = common::require_program("true", "malformed_briefing_never_launches")
+    let Some(true_cmd) = commands::require_program("true", "malformed_briefing_never_launches")
     else {
         return;
     };
@@ -251,19 +258,19 @@ fn malformed_briefing_never_launches() {
 #[cfg(target_os = "linux")]
 #[test]
 fn exited_child_releases_capacity_even_when_its_token_is_lost() {
-    let Some(sh) = common::require_program(
+    let Some(sh) = commands::require_program(
         "sh",
         "exited_child_releases_capacity_even_when_its_token_is_lost",
     ) else {
         return;
     };
-    let Some(cat_cmd) = common::require_program(
+    let Some(cat_cmd) = commands::require_program(
         "cat",
         "exited_child_releases_capacity_even_when_its_token_is_lost",
     ) else {
         return;
     };
-    let Some(true_cmd) = common::require_program(
+    let Some(true_cmd) = commands::require_program(
         "true",
         "exited_child_releases_capacity_even_when_its_token_is_lost",
     ) else {
@@ -343,7 +350,11 @@ fn exited_child_releases_capacity_even_when_its_token_is_lost() {
 #[cfg(target_os = "linux")]
 #[test]
 fn agent_output_is_not_sent_to_daemon_streams() {
-    let Some(sh) = common::require_program("sh", "agent_output_is_not_sent_to_daemon_streams")
+    if commands::require_program("readlink", "activation output streams").is_none() {
+        return;
+    }
+
+    let Some(sh) = commands::require_program("sh", "agent_output_is_not_sent_to_daemon_streams")
     else {
         return;
     };
@@ -355,13 +366,13 @@ fn agent_output_is_not_sent_to_daemon_streams() {
 
 #[test]
 fn try_finish_polls_without_blocking_and_releases_completed_slot() {
-    let Some(cat_cmd) = common::require_program(
+    let Some(cat_cmd) = commands::require_program(
         "cat",
         "try_finish_polls_without_blocking_and_releases_completed_slot",
     ) else {
         return;
     };
-    let Some(true_cmd) = common::require_program(
+    let Some(true_cmd) = commands::require_program(
         "true",
         "try_finish_polls_without_blocking_and_releases_completed_slot",
     ) else {
