@@ -1,4 +1,9 @@
 //! Owned signed wire records, pinned as RCE vectors (ARCHITECTURE §4.2).
+//! The manifest vector intentionally includes the complete capability registry, security
+//! bounds, parameter partitions, and pair/group coverage from `EvidenceManifest::new`.
+//! Registry changes can change this vector without changing its wire format; review those
+//! changes before regenerating it. A partial registry would fail manifest verification.
+//! Its release signature covers the RCE body with `signature: None`, not a separate digest.
 //! Regenerate deliberately with RTK_BLESS_GOLDEN=1 cargo test -p rtk-labels --test golden.
 use rtk_crypto::{KeyClass, SeededRng, SigningKey, StatementClass};
 use rtk_labels::{Epoch, EvidenceManifest, inventory::*};
