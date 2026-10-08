@@ -167,6 +167,41 @@ pub trait JournalStore: Send + Sync {
         position: u64,
         max: usize,
     ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send;
+    /// Finds a committed entry by its deduplication key before validating a retry.
+    /// The default bounded scan keeps every journal backend conforming while making retry
+    /// semantics independent of the backend's index representation.
+    fn find_dedup(
+        &self,
+        scope: Scope,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<JournalEntry>>> + Send {
+        async move {
+            let mut position = 1;
+            loop {
+                let entries = self.read_from(scope, position, 128).await?;
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                for entry in &entries {
+                    if entry.dedup_key() == key {
+                        return Ok(Some(entry.clone()));
+                    }
+                }
+                let Some(last) = entries.last() else {
+                    return Ok(None);
+                };
+                let next = last
+                    .position()
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Invalid("journal position overflow".into()))?;
+                if next <= position || entries.len() < 128 {
+                    return Ok(None);
+                }
+                position = next;
+            }
+        }
+    }
+
     /// Advances the generation and holder before a new sequencer appends anything.
     fn advance_generation(
         &self,
