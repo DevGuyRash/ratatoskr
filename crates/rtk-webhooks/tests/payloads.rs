@@ -164,6 +164,54 @@ fn ping_coalescing_is_bounded_and_burn_metadata_stays_out() {
     );
 }
 
+#[test]
+fn oversized_coalesced_ping_does_not_poison_the_next_slot() {
+    let id = RegistrationId::from_bytes([1; 16]);
+    let mut queue = PingCoalescer::new(1).unwrap();
+    let data = PingData {
+        subscription: "x".repeat(4000),
+        space: "s".into(),
+        cursor: Some(1),
+        kind: None,
+        wake_granted: None,
+    };
+    queue.push(id, data, false).unwrap();
+    assert!(
+        queue
+            .take(
+                id,
+                EventId::new("p").unwrap(),
+                "https://broker.example/",
+                common::now()
+            )
+            .is_err()
+    );
+    queue
+        .push(
+            id,
+            PingData {
+                subscription: "small".into(),
+                space: "s".into(),
+                cursor: Some(2),
+                kind: None,
+                wake_granted: None,
+            },
+            false,
+        )
+        .unwrap();
+    assert!(
+        queue
+            .take(
+                id,
+                EventId::new("p2").unwrap(),
+                "https://broker.example/",
+                common::now()
+            )
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[tokio::test]
 async fn rotation_keeps_pins_and_queued_keys_until_both_conditions_hold() {
     let f = Fixture::new().await;

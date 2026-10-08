@@ -351,11 +351,10 @@ impl PingCoalescer {
         source: &str,
         now: Timestamp,
     ) -> Result<Option<FrozenEvent>> {
-        let Some((data, burn)) = self.pending.get(&sink) else {
+        let Some((data, burn)) = self.pending.remove(&sink) else {
             return Ok(None);
         };
-        let event = FrozenEvent::ping(id, source, now, data.clone(), *burn)?;
-        self.pending.remove(&sink);
+        let event = FrozenEvent::ping(id, source, now, data, burn)?;
         Ok(Some(event))
     }
 }
