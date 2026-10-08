@@ -464,13 +464,10 @@ async fn prepare_handover<P: JournalApplier, J: JournalStore>(
         .propose_verifier_transition(f.command(transition.clone()))
         .await
         .unwrap();
-    assert_eq!(
-        a.authorize_commit(pending.clone())
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::Fenced
-    );
+    // One operator's vote is not a quorum freeze. Read and idempotent old-regime work
+    // remain available until transition-begin is committed.
+    assert_eq!(a.verifier_epoch().await.unwrap().statement.epoch, epoch);
+    assert_eq!(a.authorize_commit(pending.clone()).await.unwrap(), grant);
     assert_eq!(
         a.verifier_transition_vote(f.command(())).await.unwrap(),
         approval
@@ -516,18 +513,138 @@ async fn prepare_handover<P: JournalApplier, J: JournalStore>(
         log,
     }
 }
-async fn handover_round_trip<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
+async fn handover_round_trip<P: JournalApplier, J: JournalStore>(
+    p: Arc<P>,
+    j: Arc<J>,
+    fresh_p: Arc<P>,
+    fresh_j: Arc<J>,
+) {
     let mut h = prepare_handover(p.clone(), j.clone(), false).await;
     let old_epoch = h.pending.statement.authorization.epoch;
+    let old_configuration = configuration(&h.f.keys.signing_key(VERIFIER_KEY).unwrap().unwrap());
+    // A separate member has the same authenticated devices, but no old verifier journal
+    // or shared keystore. All successor signatures come from its real public endpoints.
+    let mut fresh = Fixture::new();
+    let second = fresh.open(fresh_p.clone(), fresh_j.clone()).await;
+    fresh.enroll(&second, 2, PrincipalKind::Agent).await;
+    fresh
+        .keys
+        .put_signing_key(VERIFIER_KEY, &h.keys[1])
+        .unwrap();
+    let before_import = second.journal_head().await.unwrap();
+    let handover = h.evidence.transition.state.clone();
+    let mut wrong = handover.clone();
+    wrong.cells[0].head[0] ^= 1;
+    assert!(
+        second
+            .import_verifier_handover(
+                fresh.command(old_configuration.clone()),
+                h.evidence.clone(),
+                wrong
+            )
+            .await
+            .is_err()
+    );
+    let mut incomplete = handover.clone();
+    incomplete.releases.pop();
+    assert!(
+        second
+            .import_verifier_handover(
+                fresh.command(old_configuration.clone()),
+                h.evidence.clone(),
+                incomplete
+            )
+            .await
+            .is_err()
+    );
+    let mut unwitnessed = h.evidence.clone();
+    unwitnessed.witnessed.checkpoint =
+        rtk_kt::CheckpointNote::sign(unwitnessed.witnessed.checkpoint.head().clone(), &h.log)
+            .unwrap();
+    assert!(
+        second
+            .import_verifier_handover(
+                fresh.command(old_configuration.clone()),
+                unwitnessed,
+                handover.clone()
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(before_import, second.journal_head().await.unwrap());
+    second
+        .import_verifier_handover(
+            fresh.command(old_configuration),
+            h.evidence.clone(),
+            handover,
+        )
+        .await
+        .unwrap();
+    drop(second);
+    let second = fresh.open(fresh_p.clone(), fresh_j.clone()).await;
+    assert_eq!(
+        second.verifier_epoch().await.unwrap_err().outcome(),
+        Outcome::Fenced
+    );
+    let second_vote = second
+        .accept_verifier_transition(h.evidence.clone())
+        .await
+        .unwrap();
     h.f.keys.put_signing_key(VERIFIER_KEY, &h.keys[0]).unwrap();
     let accepted =
         h.a.accept_verifier_transition(h.evidence.clone())
             .await
             .unwrap();
-    let approvals = vec![
-        accepted,
-        Signed::sign(h.evidence.transition.clone(), &h.keys[1]).unwrap(),
-    ];
+    let approvals = vec![accepted, second_vote];
+    // Both acceptance and adoption compare actual imported state, not just the signed
+    // digest argument. Simulate a damaged local release record through the store interface.
+    use rtk_store::ApplyTxn;
+    let VerifierReleaseState::Redeemed(receipt) = &h.evidence.transition.state.releases[0] else {
+        panic!("missing redeemed release")
+    };
+    let release_key = rtk_store::DedupKey(
+        rtk_proto::tagged_digest(
+            "ratatoskr.authority.verifier-release",
+            &receipt.authorization.release,
+        )
+        .unwrap(),
+    );
+    let scope = rtk_store::Scope::Org(fresh.config.statement.org);
+    let kind = rtk_store::JournalKind::Authority;
+    let original = fresh_p
+        .state(kind, scope, release_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut damaged = receipt.clone();
+    damaged.authorization.commitment[0] ^= 1;
+    let mut tx = fresh_p.begin_apply(kind, scope, None).await.unwrap();
+    tx.put(
+        release_key,
+        rtk_codec::to_vec(&Signed::sign(damaged, &h.keys[1]).unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        second
+            .accept_verifier_transition(h.evidence.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    assert_eq!(
+        second
+            .adopt_verifier_transition(h.evidence.clone(), approvals.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    let mut tx = fresh_p.begin_apply(kind, scope, None).await.unwrap();
+    tx.put(release_key, original).await.unwrap();
+    tx.commit().await.unwrap();
     let before = h.a.journal_head().await.unwrap();
     let mut unwitnessed = h.evidence.clone();
     unwitnessed.witnessed.checkpoint =
@@ -550,9 +667,20 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: A
     );
     assert_eq!(h.a.journal_head().await.unwrap(), before);
     let beacon =
-        h.a.adopt_verifier_transition(h.evidence.clone(), approvals)
+        h.a.adopt_verifier_transition(h.evidence.clone(), approvals.clone())
             .await
             .unwrap();
+    let second_beacon = second
+        .adopt_verifier_transition(h.evidence.clone(), approvals)
+        .await
+        .unwrap();
+    assert_eq!(second_beacon.statement, beacon.statement);
+    assert!(
+        second
+            .redeem_commit(h.pending.clone(), vec![h.grant.clone()])
+            .await
+            .is_err()
+    );
     assert_eq!(beacon.statement.epoch.counter, 0);
     assert_ne!(beacon.statement.epoch.config, old_epoch.config);
     assert!(!beacon.statement.bootstrap);
@@ -572,6 +700,17 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: A
         }))
         .await
         .unwrap();
+    let second_lease = second
+        .takeover_cell(fresh.command(TakeoverCell {
+            cell: old.cell,
+            device: old.device,
+            expected_token: old.token,
+            ttl_epochs: 10,
+            wall_expiry: Some(fresh.clock.now().saturating_add(DurationMs::from_hours(1))),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(lease.statement, second_lease.statement);
     let mut changed = old.clone();
     changed.epoch = beacon.statement.epoch;
     changed.token = lease.statement.token;
@@ -606,23 +745,43 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: A
     )
     .unwrap();
     let grant = h.a.authorize_commit(request.clone()).await.unwrap();
-    let receipt =
-        h.a.redeem_commit(
-            request,
-            vec![grant, Signed::sign(next, &h.keys[1]).unwrap()],
-        )
+    let second_grant = second.authorize_commit(request.clone()).await.unwrap();
+    let quorum = vec![grant, second_grant];
+    let second_receipt = second
+        .redeem_commit(request.clone(), quorum.clone())
         .await
         .unwrap();
+    let receipt = h.a.redeem_commit(request, quorum).await.unwrap();
+    assert_eq!(
+        receipt.statement.authorization,
+        second_receipt.statement.authorization
+    );
+    drop(second);
+    let second = fresh.open(fresh_p, fresh_j).await;
+    assert_eq!(
+        second.verifier_epoch().await.unwrap().statement.epoch,
+        beacon.statement.epoch
+    );
     assert!(!receipt.statement.bootstrap);
     h.a = h.f.open(p, j).await;
     assert_eq!(
         h.a.verifier_epoch().await.unwrap().statement.epoch,
         beacon.statement.epoch
     );
+    assert_eq!(
+        h.a.verifier_handover_state(h.f.command(())).await.unwrap(),
+        second
+            .verifier_handover_state(fresh.command(()))
+            .await
+            .unwrap(),
+        "successor members must agree on the next complete handover"
+    );
 }
 #[tokio::test]
 async fn sqlite_witnessed_handover_expires_old_authorizations_and_resumes() {
     handover_round_trip(
+        Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+        Arc::new(SqliteJournalStore::in_memory().unwrap()),
         Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
         Arc::new(SqliteJournalStore::in_memory().unwrap()),
     )
@@ -643,7 +802,21 @@ async fn postgres_witnessed_handover_expires_old_authorizations_and_resumes() {
             .await
             .unwrap(),
     );
-    handover_round_trip(p, j).await;
+    let fresh_db = pg.create_database().await;
+    let fresh_p = Arc::new(
+        rtk_store_pg::PostgresPrimaryStore::from_pool(tls.pool(pg.config(&fresh_db), 4))
+            .await
+            .unwrap(),
+    );
+    let fresh_j = Arc::new(
+        rtk_store_pg::PostgresJournalStore::from_pool(
+            tls.pool(pg.config(&fresh_db), 4),
+            fresh_p.as_ref(),
+        )
+        .await
+        .unwrap(),
+    );
+    handover_round_trip(p, j, fresh_p, fresh_j).await;
 }
 #[tokio::test]
 async fn conflicting_witnessed_freezes_halt_persistently() {
@@ -688,7 +861,7 @@ async fn conflicting_witnessed_freezes_halt_persistently() {
 }
 
 #[tokio::test]
-async fn independent_old_members_sign_the_same_state_and_freeze_before_voting() {
+async fn independent_old_members_sign_the_same_state_and_freeze_at_quorum() {
     let template = prepare_handover(
         Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
         Arc::new(SqliteJournalStore::in_memory().unwrap()),
@@ -786,10 +959,7 @@ async fn independent_old_members_sign_the_same_state_and_freeze_before_voting() 
             .propose_verifier_transition(f.command(transition.clone()))
             .await
             .unwrap();
-        assert_eq!(
-            a.authorize_commit(request).await.unwrap_err().outcome(),
-            Outcome::Fenced
-        );
+        a.authorize_commit(request).await.unwrap();
         assert_eq!(
             a.verifier_transition_vote(f.command(())).await.unwrap(),
             vote
@@ -803,4 +973,80 @@ async fn independent_old_members_sign_the_same_state_and_freeze_before_voting() 
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn uncommitted_transition_can_abort_and_old_work_invalidates_votes() {
+    let template = prepare_handover(
+        Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+        Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        false,
+    )
+    .await;
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let vkey = SigningKey::generate(&mut f.rng, KeyClass::Verifier);
+    f.keys.put_signing_key(VERIFIER_KEY, &vkey).unwrap();
+    let mut epoch = a
+        .configure_verifier(f.command(configuration(&vkey)))
+        .await
+        .unwrap()
+        .statement
+        .epoch;
+    for abort in [true, false] {
+        let transition = VerifierTransition {
+            successor: template.evidence.transition.successor.clone(),
+            state: a.verifier_handover_state(f.command(())).await.unwrap(),
+            custodians: vec![],
+        };
+        let vote = a
+            .propose_verifier_transition(f.command(transition.clone()))
+            .await
+            .unwrap();
+        assert_eq!(a.verifier_epoch().await.unwrap().statement.epoch, epoch);
+        if abort {
+            a.abort_verifier_transition(f.command(transition.clone()))
+                .await
+                .unwrap();
+        }
+        epoch = a
+            .advance_verifier_epoch(f.command(epoch))
+            .await
+            .unwrap()
+            .statement
+            .epoch;
+        assert!(
+            a.begin_verifier_transition(f.command(transition), vec![vote])
+                .await
+                .is_err()
+        );
+    }
+    let transition = VerifierTransition {
+        successor: template.evidence.transition.successor.clone(),
+        state: a.verifier_handover_state(f.command(())).await.unwrap(),
+        custodians: vec![],
+    };
+    let vote = a
+        .propose_verifier_transition(f.command(transition.clone()))
+        .await
+        .unwrap();
+    a.begin_verifier_transition(f.command(transition.clone()), vec![vote])
+        .await
+        .unwrap();
+    assert_eq!(
+        a.abort_verifier_transition(f.command(transition))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(
+        a.verifier_epoch().await.unwrap_err().outcome(),
+        Outcome::Fenced
+    );
 }

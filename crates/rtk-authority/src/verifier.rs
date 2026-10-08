@@ -232,10 +232,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
     }
     async fn verifier_state(&self) -> Result<VerifierState> {
-        let state = self.load_verifier_state().await?;
-        if state.halted || state.frozen.is_some() {
+        let mut state = self.load_verifier_state().await?;
+        if state.halted || state.frozen.as_ref().is_some_and(|f| f.committed) {
             return Err(Error::Refused(Outcome::Fenced));
         }
+        // An ordinary state change cancels an uncommitted vote. A vote alone cannot
+        // freeze the member; transition-begin must still match its exact snapshot.
+        state.frozen = None;
         Ok(state)
     }
     async fn load_verifier_state(&self) -> Result<VerifierState> {
@@ -717,7 +720,11 @@ fn verify_transition_anchor(
     now: Timestamp,
 ) -> Result<bool> {
     transition_quorum(old, &evidence.transition, &evidence.approvals)?;
-    if evidence.transition.state.epoch.config != old.id()? || evidence.entry.position() == 0 {
+    evidence.transition.successor.validate()?;
+    if evidence.transition.state.epoch.config != old.id()?
+        || evidence.transition.successor.id()? == old.id()?
+        || evidence.entry.position() == 0
+    {
         return Err(denied());
     }
     let (policy, log) = transition_witness_policy(old, &evidence.transition.successor)?;
@@ -914,8 +921,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(())
     }
-    /// A transition vote is returned only after this member has durably stopped old operations.
-    /// The operator and all owning custodians authorize the exact state before voting.
+    /// Record a vote over the exact operator/custodian-authorized snapshot. Old operations
+    /// remain available; any state change invalidates the vote before transition-begin.
     pub async fn propose_verifier_transition(
         &self,
         command: Signed<OperatorCommand<VerifierTransition>>,
@@ -936,7 +943,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.anchor_verifier(state, tx).await?;
         Ok(vote)
     }
-    /// Recover a durable vote after a dropped reply; this never resumes the old regime.
+    /// Recover a durable vote after a dropped reply.
     pub async fn verifier_transition_vote(
         &self,
         query: Signed<OperatorCommand<()>>,
@@ -949,6 +956,22 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(Error::Refused(Outcome::Fenced));
         }
         Ok(state.frozen.ok_or_else(missing)?.vote)
+    }
+    /// Withdraw a local vote that has not committed. A quorum freeze can never be aborted.
+    pub async fn abort_verifier_transition(
+        &self,
+        command: Signed<OperatorCommand<VerifierTransition>>,
+    ) -> Result<()> {
+        let _guard = self.verifier_guard.lock().await;
+        let mut tx = self.db.begin().await?;
+        let transition = self.operator(&command, &mut tx).await?;
+        let mut state = self.load_verifier_state().await?;
+        let frozen = state.frozen.as_ref().ok_or_else(missing)?;
+        if state.halted || frozen.committed || frozen.transition != transition {
+            return Err(Error::Refused(Outcome::Fenced));
+        }
+        state.frozen = None;
+        self.anchor_verifier(state, tx).await
     }
     /// Durable old-quorum freeze. No old grant, redemption, epoch advance or lease follows it.
     pub async fn begin_verifier_transition(
@@ -965,6 +988,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(Error::Refused(Outcome::Fenced));
         }
         let vote = frozen.vote.clone();
+        if transition.state.anchor.checked_add(1) != Some(state.anchor) {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        let mut snapshot = state.clone();
+        snapshot.anchor = transition.state.anchor;
+        self.check_transition(&snapshot, &transition).await?;
         let configuration = state.configuration.clone();
         let proposal = transition.clone();
         let signatures = approvals.clone();
@@ -1001,6 +1030,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let frozen = state.frozen.as_ref().ok_or_else(missing)?;
         if !frozen.committed {
             return Err(Error::Refused(Outcome::Fenced));
+        }
+        if let Some(imported) = self
+            .db
+            .read::<AnchoredVerifierTransition>(key("verifier-handover", &state.epoch.config)?)
+            .await?
+        {
+            return if imported.witnessed == witnessed {
+                Ok(imported)
+            } else {
+                Err(denied())
+            };
         }
         let entry = self
             .db
@@ -1043,6 +1083,167 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             witnessed,
         })
     }
+    async fn check_frozen_handover(&self, state: &VerifierState) -> Result<()> {
+        let frozen = state.frozen.as_ref().ok_or_else(missing)?;
+        let mut local = self.handover_state(state).await?;
+        // Freeze/import advances the rollback counter beyond the signed snapshot.
+        // All authority-bearing state must still match that snapshot exactly.
+        local.anchor = frozen.transition.state.anchor;
+        if !frozen.committed || local != frozen.transition.state {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        Ok(())
+    }
+    /// Initialize a fresh successor member from the complete witnessed handover. The
+    /// operator pins the old membership, as in initial configuration. This imports only
+    /// verifier state; current device authentication remains the authority's responsibility.
+    /// The member stays frozen until accept/adopt verifies the successor quorum.
+    pub async fn import_verifier_handover(
+        &self,
+        command: Signed<OperatorCommand<VerifierConfiguration>>,
+        evidence: AnchoredVerifierTransition,
+        handover: VerifierHandoverState,
+    ) -> Result<()> {
+        let _guard = self.verifier_guard.lock().await;
+        let mut tx = self.db.begin().await?;
+        let configuration = self.operator(&command, &mut tx).await?;
+        if self.db.raw(key("verifier-state", &())?).await?.is_some()
+            || self.keys.state_counter() != 0
+            || evidence.entry.scope() != self.db.scope
+            || handover != evidence.transition.state
+        {
+            return Err(denied());
+        }
+        let old = configuration.clone();
+        let now = self.clock.now();
+        let (evidence, conflict) = self
+            .compute
+            .submit(move || -> Result<_> {
+                let conflict = verify_transition_anchor(&old, &evidence, now)?;
+                Ok((evidence, conflict))
+            })?
+            .await??;
+        let vote = self.verifier_sign(evidence.transition.clone()).await?;
+        if !evidence
+            .transition
+            .successor
+            .members
+            .iter()
+            .any(|m| vote.verify(&m.statement.key).is_ok())
+        {
+            return Err(denied());
+        }
+        let state = VerifierState {
+            configuration,
+            epoch: handover.epoch,
+            // anchor_verifier advances once more to the witnessed freeze's anchor, so
+            // independently imported members can later agree on another handover.
+            anchor: handover.anchor.checked_add(1).ok_or_else(denied)?,
+            last_time: now,
+            frozen: Some(FrozenTransition {
+                vote,
+                committed: true,
+                transition: evidence.transition.clone(),
+                approvals: evidence.approvals.clone(),
+                position: evidence.entry.position(),
+            }),
+            halted: conflict,
+        };
+        tx.changes.push(
+            self.db
+                .change(key("verifier-handover", &state.epoch.config)?, &evidence)
+                .await?,
+        );
+        if conflict {
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("verifier-equivocation", &state.epoch.config)?,
+                        &evidence,
+                    )
+                    .await?,
+            );
+            self.anchor_verifier(state, tx).await?;
+            return Err(Error::Refused(Outcome::Fenced));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, cell) in handover.cells.iter().enumerate() {
+            if !seen.insert(cell.lease.cell.0) {
+                return Err(denied());
+            }
+            // These signatures attest the local imported copies. Their old epochs remain
+            // unusable after adoption; the witnessed digest authenticates their history.
+            let imported = VerifierCellState {
+                lease: self.verifier_sign(cell.lease.clone()).await?,
+                head: cell.head,
+            };
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("verifier-cell-index", &(index as u64))?,
+                        &cell.lease.cell,
+                    )
+                    .await?,
+            );
+            tx.changes.push(
+                self.db
+                    .change(key("verifier-cell", &cell.lease.cell)?, &imported)
+                    .await?,
+            );
+        }
+        tx.changes.push(
+            self.db
+                .change(
+                    key("verifier-cell-count", &())?,
+                    &(handover.cells.len() as u64),
+                )
+                .await?,
+        );
+        seen.clear();
+        for (index, release) in handover.releases.iter().enumerate() {
+            let authorization = match release {
+                VerifierReleaseState::Expired(authorization) => authorization,
+                VerifierReleaseState::Redeemed(receipt) => &receipt.authorization,
+            };
+            if !seen.insert(authorization.release.0) {
+                return Err(denied());
+            }
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("verifier-release-index", &(index as u64))?,
+                        &authorization.release,
+                    )
+                    .await?,
+            );
+            let signed = self.verifier_sign(authorization.clone()).await?;
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("verifier-authorization", &authorization.release)?,
+                        &signed,
+                    )
+                    .await?,
+            );
+            if let VerifierReleaseState::Redeemed(receipt) = release {
+                let signed = self.verifier_sign(receipt.clone()).await?;
+                tx.changes.push(
+                    self.db
+                        .change(key("verifier-release", &authorization.release)?, &signed)
+                        .await?,
+                );
+            }
+        }
+        tx.changes.push(
+            self.db
+                .change(
+                    key("verifier-release-count", &())?,
+                    &(handover.releases.len() as u64),
+                )
+                .await?,
+        );
+        self.anchor_verifier(state, tx).await
+    }
     /// A successor member verifies the independent anchor before countersigning the digest.
     pub async fn accept_verifier_transition(
         &self,
@@ -1059,6 +1260,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(Error::Refused(Outcome::Fenced));
         }
+        self.check_frozen_handover(&state).await?;
         let configuration = state.configuration.clone();
         let now = self.clock.now();
         let (evidence, conflict) = self
@@ -1093,7 +1295,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(vote)
     }
-    /// The retained journal state is the handover state; key/host migration belongs to assembly.
     /// New members countersign the same witnessed digest before the new epoch can serve.
     pub async fn adopt_verifier_transition(
         &self,
@@ -1111,6 +1312,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
+        self.check_frozen_handover(&state).await?;
         let configuration = state.configuration.clone();
         let now = self.clock.now();
         let (evidence, conflict) = self
