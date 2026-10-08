@@ -2,16 +2,20 @@
 //!
 //! PRD sections implemented by this core pass: §4.1–§4.6 (device identity and keys through the
 //! key store, enrollment client side, admission checks (a)–(f) at every member, join-consent
-//! before any Welcome, the pre-send rule's inputs, recovery and safe rejoin with the monotonic
-//! state generation), §4.9 (session proof of possession), §5 (frames over a `FrameTransport`,
-//! cursor resume, scoped send idempotency, offline outbox, reconnect), §5.1 (bundles with
-//! freshness stamps, `bundle-stale`, `offline-stale`, crash-safe import), §6.1–§6.5 (spaces,
-//! threads, typed requests with capability tokens, header honesty, the seven-step validation
-//! pipeline and dispatch gates), §6.7–§6.13 (replies, mentions, approvals, reactions, progress,
-//! edits as supersede, direct and note-to-self spaces, locators, registers with CAS), §7.1–§7.4
-//! (MLS through `rtk-mls`, with its state committed in the endpoint transaction), §8.4–§8.5
-//! (burn and view-once gates on the endpoint), §10.3 (the [`EffectRunner`]), §19
-//! (`broker-record-regressed`).
+//! before any Welcome, the pre-send rule with its change banner and ceremony hold, recovery and
+//! safe rejoin with the monotonic state generation), §4.9 (session proof of possession), §4.10
+//! (capability tokens checked at every boundary, `policy-input-stale`), §5 (frames over a
+//! `FrameTransport`, cursor resume, scoped send idempotency, offline outbox, reconnect), §5.1
+//! (bundles with freshness stamps, `bundle-stale`, `offline-stale`, crash-safe import, the
+//! stale-authority gate), §6.1–§6.5 (spaces from signed templates, threads, typed requests with
+//! capability tokens, header honesty, the seven-step validation pipeline, dispatch gates and the
+//! tool gate), §6.7–§6.13 (replies and gated quotes, mentions, approvals, reactions, progress,
+//! edits as supersede, notices, endpoint-local reminders, direct and note-to-self spaces and
+//! `rtk dm`, locators, registers with CAS), §7.1–§7.4 (MLS through `rtk-mls`, with its state
+//! committed in the endpoint transaction), §8.1–§8.5 (erasure after burn, recipient-copy burns,
+//! view-once claims, the per-space burn feed and its sync gate), §10.3–§10.4 (the
+//! [`EffectRunner`], journal-first, with replacement-executor takeover), §18.5 (equivocation
+//! detection), §19 (`broker-record-regressed`), §20 (automation pauses under a warning).
 //!
 //! # Shape
 //!
@@ -27,12 +31,16 @@
 //! authenticates with a device-certified session key, resumes every space from its cursor,
 //! flushes the offline outbox with stable idempotency keys, feeds deliveries through the
 //! validation pipeline, and reconnects with bounded backoff. [`WssConnector`] dials the broker
-//! over WSS through `rtk-net`.
+//! over WSS through `rtk-net`. The [`EffectRunner`] runs every E2/E3 effect journal-first
+//! through the client, with failpoints `executor.pb1`–`executor.pb5` at its persistence
+//! boundaries; deliveries carry `endpoint.apply_delivery`, bundle import `import.after_item`.
 //!
-//! Seams for services built elsewhere (the broker's directory, KT serving, the identity
-//! authority, the custodian) are explicit inputs: [`PrincipalFacts`], [`AuthorityFeeds`],
-//! [`CommitterAdmission`](rtk_identity::CommitterAdmission) records, and Welcome/KeyPackage
-//! artifacts the caller carries between endpoints.
+//! Seams for services built elsewhere are explicit inputs: [`PrincipalFacts`] (device-set chains
+//! and KT evidence from KT serving), [`AuthorityFeeds`] (revocation, burn and KT heads from the
+//! broker or identity authority), [`BurnFeedEntry`] with a signed head (a space's burn feed
+//! served by the broker), [`CommitterAdmission`](rtk_identity::CommitterAdmission) records,
+//! Welcome/KeyPackage artifacts the caller carries between endpoints, and the signed
+//! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
 mod bundle;
