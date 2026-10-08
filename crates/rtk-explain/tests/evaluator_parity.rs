@@ -497,7 +497,6 @@ fn admission() -> rtk_identity::AdmissionRequest {
     let mut rng = rtk_crypto::SeededRng::from_u64(124);
     let first_key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
     let key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
-    let broker = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Broker);
     let first = DeviceId::from_bytes([1; 16]);
     let candidate = DeviceId::from_bytes([2; 16]);
     let space = SpaceId::from_bytes([1; 16]);
@@ -547,8 +546,10 @@ fn admission() -> rtk_identity::AdmissionRequest {
             committer_principal: principal(2),
             committer: first,
             right: AdmissionRight::Invite,
+            key_package_ref: package,
+            policy_generation: 1,
         },
-        &broker,
+        &first_key,
     )
     .unwrap();
     rtk_identity::AdmissionRequest {
@@ -561,11 +562,12 @@ fn admission() -> rtk_identity::AdmissionRequest {
             head_at: now(),
             witness_operators: vec!["first".into(), "second".into()],
             host_operator: None,
+            identity_authority_operator: None,
         },
         kt_max_staleness: DurationMs::from_hours(1),
         witness_k: 2,
         committer,
-        committer_signer: broker.verifying_key(),
+        policy_generation: 1,
         committer_device_set: set,
         committer_certificate: signed_first,
         committer_device_key: first_key.verifying_key(),
@@ -582,9 +584,19 @@ fn admission() -> rtk_identity::AdmissionRequest {
 }
 #[test]
 fn admission_checks_a_through_f_and_success_use_identity_evaluator() {
-    let s = snapshot();
+    let mut s = snapshot();
+    let policy = rtk_identity::EndpointAdmissionPolicy {
+        space: SpaceId::from_bytes([1; 16]),
+        generation: 1,
+        members: [(DeviceId::from_bytes([1; 16]), principal(2))].into(),
+        invite_holders: [principal(2)].into(),
+        admit_holders: Default::default(),
+        approved_joins: Default::default(),
+        auto_admit: Default::default(),
+    };
+    s.admission_policy = Some(policy.clone());
     let valid = admission();
-    assert!(rtk_identity::validate_add_commit(&valid, s.now).is_ok());
+    assert!(rtk_identity::validate_add_commit(&valid, &policy, s.now).is_ok());
     for failure in 0..7 {
         let mut request = valid.clone();
         match failure {
@@ -597,7 +609,7 @@ fn admission_checks_a_through_f_and_success_use_identity_evaluator() {
             _ => {}
         }
         let expected = gate(
-            rtk_identity::validate_add_commit(&request, s.now)
+            rtk_identity::validate_add_commit(&request, &policy, s.now)
                 .map(|_| ())
                 .map_err(|e| e.outcome()),
         );
@@ -607,6 +619,18 @@ fn admission_checks_a_through_f_and_success_use_identity_evaluator() {
         assert_eq!(evaluate(&s, &a).decision, expected);
         assert_eq!(before, format!("{s:?}").into_bytes());
     }
+    let mut a = action();
+    a.kind = ActionKind::Admission(Box::new(valid));
+    s.admission_policy.as_mut().unwrap().invite_holders.clear();
+    assert_eq!(
+        evaluate(&s, &a).decision,
+        Decision::Refused(Outcome::NotAdmitted)
+    );
+    s.admission_policy = None;
+    assert_eq!(
+        evaluate(&s, &a).decision,
+        Decision::Unknown(NotEvaluatedReason::MissingAdmissionSnapshot)
+    );
 }
 
 #[test]

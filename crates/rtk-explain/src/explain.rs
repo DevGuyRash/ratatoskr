@@ -491,7 +491,7 @@ impl KeyReport {
             id: binding.key().id().map_err(|e| Error(e.outcome()))?,
             roles: vec![binding.role()],
             binding_expiry: Some(binding.expiry()),
-            external_status_at: Some(binding.status_high_water()),
+            external_status_at: binding.status_high_water(),
             external_status_fresh,
             revoked_at: binding.revoked_at(),
         })

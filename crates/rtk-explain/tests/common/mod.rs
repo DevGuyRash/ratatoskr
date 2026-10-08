@@ -147,6 +147,7 @@ pub fn snapshot() -> PolicySnapshot {
         projections: ProjectionStore::default(),
         claims: BTreeMap::new(),
         budgets: BTreeMap::new(),
+        admission_policy: None,
     }
 }
 pub fn action() -> Action {

@@ -595,7 +595,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
     let mut rng = rtk_crypto::SeededRng::from_u64(706);
     let controller = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller);
     let external = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller);
-    let key = KeyMaterial::Ed25519(external.verifying_key());
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let set = ControllerSet::new(
         1,
         vec![KeyMaterial::Ed25519(controller.verifying_key())],
@@ -634,15 +634,82 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
         BindingRole::Controller,
         attestation,
         &set,
+        &[],
         &authorization,
         &external.verifying_key(),
         now(),
         now(),
-        now(),
         DurationMs::from_hours(1),
+        None,
         None,
     )
     .unwrap();
+    let device_key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
+    let root_key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::OrgRoot);
+    let issuer =
+        rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::IdentityAuthority);
+    let org = OrgId::from_bytes([1; 16]);
+    let root = rtk_identity::OrgRoot::new(org, root_key.verifying_key());
+    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        org,
+        issuer.verifying_key(),
+        now(),
+        expiry,
+        &root_key,
+    )
+    .unwrap();
+    let device = DeviceId::from_bytes([1; 16]);
+    let devices = rtk_identity::DeviceSet::from_initial(
+        Signed::sign(
+            DeviceCertificate {
+                device,
+                principal: principal(1),
+                device_key: device_key.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(device),
+                issued_at: now(),
+            },
+            &device_key,
+        )
+        .unwrap(),
+        &device_key.verifying_key(),
+        None,
+    )
+    .unwrap();
+    let owner = rtk_identity::Principal::from_verified(
+        &Signed::sign(
+            PrincipalCredential {
+                principal_id: principal(1),
+                org,
+                kind: PrincipalKind::Human,
+                handle: None,
+                controller_set: Some(set.clone()),
+                issued_at: now(),
+                expiry,
+            },
+            &issuer,
+        )
+        .unwrap(),
+        &authority,
+        &root,
+        now(),
+        devices,
+    )
+    .unwrap();
+    let status = Signed::sign(
+        rtk_identity::BindingStatusUpdate {
+            principal: principal(1),
+            binding: binding.binding_id().unwrap(),
+            sources: binding.status_sources().to_vec(),
+            polled_at: now(),
+        },
+        &issuer,
+    )
+    .unwrap();
+    binding
+        .update_status(&status, &owner, &authority, &root, now(), now())
+        .unwrap();
     for (age, fresh) in [
         (DurationMs::ZERO, true),
         (DurationMs::from_hours(1), true),
@@ -726,7 +793,29 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
             parameter: Param::ExternalKeyStatusPolling
         }
     );
-    binding.revoke(now(), None);
+    let revocation = binding.revocation_statement(None).unwrap();
+    binding
+        .revoke_by_controllers(
+            &revocation,
+            &[(
+                KeyMaterial::Ed25519(controller.verifying_key())
+                    .id()
+                    .unwrap(),
+                ControllerSignature::Ed25519(
+                    controller
+                        .sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                        .unwrap(),
+                ),
+            )],
+            &set,
+            &[],
+            now(),
+            now(),
+            now(),
+            DurationMs::from_hours(1),
+            None,
+        )
+        .unwrap();
     let revoked = KeyReport::from_binding(
         &binding,
         now(),

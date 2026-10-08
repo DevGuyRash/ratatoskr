@@ -33,6 +33,7 @@ pub enum NotEvaluatedReason {
     SecretEvaluatorNotWired,
     MissingClaimSnapshot,
     MissingBudgetSnapshot,
+    MissingAdmissionSnapshot,
     EvaluatorUnknown,
 }
 
@@ -152,6 +153,8 @@ pub struct PolicySnapshot {
     pub projections: rtk_policy::ProjectionStore,
     pub claims: BTreeMap<rtk_types::RequestId, rtk_delivery::ClaimCoordinator>,
     pub budgets: BTreeMap<rtk_delivery::BudgetId, rtk_delivery::BudgetLedger>,
+    /// Authenticated endpoint roles and join policy, gathered separately from the Add request.
+    pub admission_policy: Option<rtk_identity::EndpointAdmissionPolicy>,
 }
 
 #[derive(Clone, Debug)]
@@ -844,9 +847,12 @@ fn evaluate_kind(snapshot: &PolicySnapshot, action: &Action) -> KindResult {
             });
             unknown
         }
-        ActionKind::Admission(request) => {
-            Decision::result(rtk_identity::validate_add_commit(request, snapshot.now).map(|_| ()))
-        }
+        ActionKind::Admission(request) => match &snapshot.admission_policy {
+            Some(policy) => Decision::result(
+                rtk_identity::validate_add_commit(request, policy, snapshot.now).map(|_| ()),
+            ),
+            None => Decision::Unknown(NotEvaluatedReason::MissingAdmissionSnapshot),
+        },
         ActionKind::Template {
             document,
             publisher_key,
