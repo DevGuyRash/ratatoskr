@@ -125,7 +125,7 @@ async fn separate_gateway_endpoint() {
         key.verifying_key(),
     )
     .unwrap();
-    let clock = rtk_env::ManualClock::new(NOW);
+    let clock = rtk_env::ManualClock::new(NOW.saturating_add(DurationMs::from_millis(1)));
     for turn in 0..2 {
         let body = Zeroizing::new(b"gateway-only content".to_vec());
         let lid = LedgerId::from_bytes([130 + turn; 16]);

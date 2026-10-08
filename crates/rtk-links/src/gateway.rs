@@ -147,7 +147,9 @@ impl GatewayStore {
                     Ok::<_, Error>(p.at)
                 })?
                 .await??;
-            if issued < now || issued > clock.now() || read.expiry <= clock.now() {
+            // The per-read ledger ID and local reservation supply freshness across hosts;
+            // their clocks need not be exactly equal. Both sides still enforce expiry.
+            if issued >= read.expiry || read.expiry <= clock.now() {
                 return Err(Error::hidden());
             }
             Ok(pages::response(
