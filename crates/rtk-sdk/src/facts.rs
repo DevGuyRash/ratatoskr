@@ -115,6 +115,9 @@ pub(crate) struct Marks {
     pub kt: Option<KtTreeHead>,
     /// When the KT head was obtained from an authoritative source.
     pub kt_at: Option<Timestamp>,
+    /// How many independently operated witnesses cosigned that head, as verified here.
+    #[serde(default)]
+    pub kt_witnesses: u64,
 }
 
 /// The highest sequencer generation seen in a verified annotation of `space`: generations

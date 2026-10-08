@@ -4790,6 +4790,7 @@ dependencies = [
 name = "rtk-sdk"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "deadpool-postgres",
  "futures",
  "http",

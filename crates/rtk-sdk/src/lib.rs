@@ -43,6 +43,7 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+mod andon;
 mod approval;
 mod bundle;
 mod burn;
@@ -66,6 +67,7 @@ mod space;
 mod store;
 mod wss;
 
+pub use andon::{Andon, AndonScope};
 pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,

@@ -552,7 +552,10 @@ impl EffectRunner {
                 let record = space::load(ctx.tx, message.space)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
                 let authority = crate::dispatch::revalidate(ctx, &record, message).map(|_| ());
-                let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?;
+                // A warning, or an andon in force for this principal, holds every effect: none
+                // starts, and none continues (§20, §14.5).
+                let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
+                    || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?.engaged();
                 let resync = crate::rejoin::rejoin_state(ctx.tx)?.resync_pending;
                 Ok((burn, authority, paused, resync))
             })

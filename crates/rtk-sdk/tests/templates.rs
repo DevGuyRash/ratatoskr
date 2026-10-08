@@ -1,0 +1,147 @@
+//! Specialized template behavior and authenticated invitations (§6.15).
+mod common;
+
+use common::{Member, Pki, WAIT, introduce, join};
+use rtk_crypto::KeyStore;
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{Payload, PrincipalKind, Signed, TextPayload};
+use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, Connector, SpaceKind};
+use rtk_types::{HasOutcome, Outcome};
+
+async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C) {
+    let alice = Member::enroll(pki, 3001, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 3002, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connect());
+    let b = BrokerClient::start(bob.endpoint.clone(), connect());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let content = || {
+        Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: "publisher announcement".into(),
+                supersedes: None,
+            }),
+        )
+    };
+    assert_eq!(
+        bob.endpoint.send(content()).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = alice.endpoint.send(content()).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+
+    // An inviter cannot rewrite the creator's common policy while keeping its statement.
+    let mut invitation = alice
+        .endpoint
+        .invite(space, bob.principal)
+        .await
+        .unwrap()
+        .statement;
+    invitation.policy.policy.publishers_only = false;
+    let signer = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let forged = Signed::sign(invitation, &signer).unwrap();
+    assert_eq!(
+        bob.endpoint
+            .consider_invitation(forged)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::HeaderMismatch
+    );
+
+    assert_eq!(
+        alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Incident), SpaceKind::Group)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let incident = alice
+        .endpoint
+        .create_audited_space(pki.template(SpaceTemplate::Incident), bob.principal)
+        .await
+        .unwrap();
+    join(pki, &alice, &a, &bob, incident).await;
+    let info = bob.endpoint.space_info(incident).await.unwrap();
+    assert_eq!(info.auditor, Some(bob.principal));
+    let mut short = Compose::new(
+        incident,
+        info.main_thread,
+        Payload::Text(TextPayload {
+            text: "evidence".into(),
+            supersedes: None,
+        }),
+    );
+    short.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+            after: rtk_types::DurationMs::from_mins(1),
+        }]),
+        hide_until_floor: false,
+    });
+    assert!(
+        bob.endpoint.send(short).await.is_err(),
+        "incident evidence must respect its retention floor"
+    );
+    let control = bob
+        .endpoint
+        .andon(
+            incident,
+            AndonScope::Space,
+            Andon {
+                pause_dispatch: true,
+                stop_execution: true,
+            },
+        )
+        .await
+        .unwrap();
+    b.wait_accepted(control, WAIT).await.unwrap();
+    common::eventually(&alice.endpoint, || async {
+        !alice.endpoint.andons(incident).await.unwrap().is_empty()
+    })
+    .await;
+
+    // The creator is a member too: agents-only cannot be bypassed by creating the group.
+    assert_eq!(
+        alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Swarm), SpaceKind::Group)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn specialized_templates_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    specialized_templates(&pki, || broker.connector()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn specialized_templates_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    specialized_templates(&pki, || broker.connector()).await;
+}

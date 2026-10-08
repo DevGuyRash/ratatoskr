@@ -282,6 +282,19 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
+    // The space's policy decides who posts what (`announce`: publishers send, members react).
+    if let Some(right) = space::post_right(&compose.payload.kind())
+        && !record.policy.holds(ctx.principal()?, right)
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    // The burn class must fit the space's retention envelope: a trigger that could fire
+    // before the floor is refused before anything is sealed (§8.3).
+    let burn_class = compose
+        .burn
+        .clone()
+        .unwrap_or_else(|| record.policy.default_burn.clone());
+    rtk_retention::policy::check_send(&record.policy.envelope()?, &burn_class, ctx.now)?;
     if compose.payload.kind() != Kind::Control {
         pre_send(ctx, compose.space)?;
     }

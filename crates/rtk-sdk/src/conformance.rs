@@ -56,6 +56,11 @@ pub(crate) fn require_conforming_client(ctx: &Ctx<'_>, proposal: &Proposal) -> R
     Ok(())
 }
 
+/// Whether this endpoint's own client release was verified through release transparency.
+pub(crate) fn release_verified(tx: &crate::store::Tx<'_>) -> Result<bool> {
+    tx.exists(kind::SINGLETON, CLIENT_RELEASE)
+}
+
 impl Endpoint {
     /// Verify the release this frontend runs through release transparency and record it, making
     /// this endpoint a conforming ceremony client (decision B3). `installed` is the version the

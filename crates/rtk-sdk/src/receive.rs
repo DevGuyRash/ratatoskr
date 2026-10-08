@@ -221,8 +221,14 @@ fn validate_steps(
     };
     let weakens = quote_weakens_target(ctx, record, &opened).map_err(|e| (3, e.outcome()))?;
     let honesty = HeaderHonest::check(&opened, registry, weakens).map_err(|e| (3, e.outcome()))?;
-    // Step 4: for a request, the capability token, ancestry and hop limit, and the budget; for
-    // a result, its lineage and the claim's fence.
+    // Step 4: the sender's right to post this kind in the space; for a request, the capability
+    // token, ancestry and hop limit, and the budget; for a result, its lineage and the claim's
+    // fence.
+    if let Some(right) = space::post_right(&header.kind)
+        && !record.policy.holds(sender.principal, right)
+    {
+        return Err((4, Outcome::PolicyDenied));
+    }
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
             check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;

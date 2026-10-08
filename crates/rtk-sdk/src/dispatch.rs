@@ -819,7 +819,8 @@ fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
             }
             if let Some(record) = space::find(ctx.tx, entry.message.space)?
                 && record.state != SpaceState::Contradicted
-                && automation_paused(ctx.tx, ctx.now, &record)?
+                && (automation_paused(ctx.tx, ctx.now, &record)?
+                    || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.engaged())
             {
                 // Past every key of this space.
                 let mut skip = entry.message.space.as_bytes().to_vec();
@@ -875,7 +876,8 @@ impl Endpoint {
                 ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human;
             if agent
                 && let Some(record) = space::find(ctx.tx, message.space)?
-                && automation_paused(ctx.tx, ctx.now, &record)?
+                && (automation_paused(ctx.tx, ctx.now, &record)?
+                    || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.engaged())
             {
                 return Ok(Err(Outcome::PolicyDenied));
             }
@@ -933,7 +935,11 @@ impl Endpoint {
     ) -> Result<()> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, executing.space)?;
-            if automation_paused(ctx.tx, ctx.now, &record)? {
+            // A warning pauses automation; a stop-execution andon interrupts running work at its
+            // next tool call (§20, §14.5).
+            if automation_paused(ctx.tx, ctx.now, &record)?
+                || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.stop_execution
+            {
                 return Ok(Err(Outcome::PolicyDenied));
             }
             if let Err(outcome) = retention_gate(ctx, executing)? {
