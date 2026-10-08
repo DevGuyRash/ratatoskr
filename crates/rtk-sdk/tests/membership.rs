@@ -398,7 +398,7 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
         .record_committer_admission(admission)
         .await
         .unwrap();
-    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(invitation).await.unwrap()
+    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(*invitation).await.unwrap()
     else {
         panic!("contact allowed");
     };
@@ -462,7 +462,7 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
     assert!(matches!(
         carol
             .endpoint
-            .consider_invitation(invitation)
+            .consider_invitation(*invitation)
             .await
             .unwrap(),
         JoinDecision::Held { .. }
@@ -496,7 +496,10 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
         panic!("a new direct space");
     };
     assert_eq!(
-        dave.endpoint.consider_invitation(invitation).await.unwrap(),
+        dave.endpoint
+            .consider_invitation(*invitation)
+            .await
+            .unwrap(),
         JoinDecision::Declined
     );
     a.close().await;

@@ -306,7 +306,7 @@ pub enum DirectSpace {
         /// The space.
         space: SpaceId,
         /// The invitation the peer answers.
-        invitation: Signed<Invitation>,
+        invitation: Box<Signed<Invitation>>,
     },
 }
 
@@ -437,7 +437,7 @@ impl Endpoint {
         let space = self
             .create_space(template, SpaceKind::Direct { peer })
             .await?;
-        let invitation = self.invite(space, peer).await?;
+        let invitation = Box::new(self.invite(space, peer).await?);
         Ok(DirectSpace::Created { space, invitation })
     }
 
