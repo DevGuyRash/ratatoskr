@@ -178,8 +178,11 @@ impl LeakageLedger {
     pub fn allocate(&mut self, id: SliceId, owner: CustodianId, bits: u32) -> Result<()> {
         self.ensure_active()?;
         let allocated: u64 = self.slices.values().map(|s| s.cap as u64).sum();
-        if self.slices.contains_key(&id) || allocated + bits as u64 > self.cap as u64 {
-            return Err(Error::bound(Param::QL));
+        if self.slices.contains_key(&id) {
+            return Err(Error::denied("slice already exists"));
+        }
+        if allocated + bits as u64 > self.cap as u64 {
+            return Err(Outcome::SecretBudgetExhausted.into());
         }
         self.slices.insert(
             id,
@@ -209,13 +212,15 @@ impl LeakageLedger {
                 .filter(|r| r.slice == slice)
                 .map(|r| r.charge.factor()),
         )?;
-        fits(s.spent, local, charge.factor(), s.cap)?;
+        fits(s.spent, local, charge.factor(), s.cap)
+            .map_err(|_| Error::from(Outcome::SecretBudgetExhausted))?;
         fits(
             self.spent,
             self.reserved_factor(),
             charge.factor(),
             self.cap,
         )
+        .map_err(|_| Error::from(Outcome::SecretBudgetExhausted))
     }
     /// Reserve before computing. A crash retains this charge. The same logical release can
     /// only adopt the original slice/charge, and consumption will never debit it twice.
@@ -301,14 +306,15 @@ impl LeakageLedger {
         let new_cap = s
             .cap
             .checked_sub(bits)
-            .ok_or_else(|| Error::bound(Param::QL))?;
+            .ok_or_else(|| Error::from(Outcome::SecretBudgetExhausted))?;
         let reserved = product(
             self.reservations
                 .values()
                 .filter(|r| r.slice == source)
                 .map(|r| r.charge.factor()),
         )?;
-        fits(s.spent, reserved, 1, new_cap)?;
+        fits(s.spent, reserved, 1, new_cap)
+            .map_err(|_| Error::from(Outcome::SecretBudgetExhausted))?;
         if let Some(s) = self.slices.get_mut(&source) {
             s.cap = new_cap;
         }
@@ -325,12 +331,13 @@ impl LeakageLedger {
     /// Pauses the lineage. Resolve all outstanding reservations (cancel only with proof
     /// of no disclosure), then call `reconcile_slices` before further charged releases.
     pub fn lower_cap(&mut self, cap: u32) -> Result<()> {
-        self.ensure_active()?;
         defaults::check_q_l(cap, Some(self.cap), self.h, self.margin)?;
         fits(self.spent, 1, 1, cap)?;
         if cap < self.cap {
             self.cap = cap;
-            self.status = LedgerStatus::Paused;
+            if self.status == LedgerStatus::Active {
+                self.status = LedgerStatus::Paused;
+            }
         }
         Ok(())
     }
@@ -410,7 +417,7 @@ impl LeakageLedger {
         }
         self.ensure_active()?;
         if self.spent == (1u64 << self.cap) {
-            return Err(Error::bound(Param::QL));
+            return Err(Outcome::SecretBudgetExhausted.into());
         }
         Ok(())
     }

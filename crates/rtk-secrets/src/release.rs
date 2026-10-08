@@ -204,7 +204,13 @@ impl ReleaseBook {
                 .get(id)
                 .ok_or_else(|| Error::denied("missing lineage"))?;
             l.can_reserve(source.slice, source.custodian, c.need)
-                .map_err(|_| Error::from(Outcome::CellWouldSeal))?;
+                .map_err(|e| {
+                    if e.outcome == Outcome::SecretBudgetExhausted {
+                        Error::from(Outcome::CellWouldSeal)
+                    } else {
+                        e
+                    }
+                })?;
         }
         if let Some(c) = self.cells.get_mut(&id) {
             c.lineages = next;
@@ -262,12 +268,7 @@ impl ReleaseBook {
             match l.reserve(release, source.slice, source.custodian, charge) {
                 Ok(true) => {}
                 Ok(false) => return Err(Error::denied("release already owned by another record")),
-                Err(e)
-                    if e.outcome
-                        == (Outcome::BoundViolated {
-                            parameter: rtk_types::Param::QL,
-                        }) =>
-                {
+                Err(e) if e.outcome == Outcome::SecretBudgetExhausted => {
                     sealed = true;
                     break;
                 }

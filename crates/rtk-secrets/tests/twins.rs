@@ -354,3 +354,23 @@ fn prepared_twin_call_survives_restart_and_refunds_only_explicit_unobserved_abor
     charge.release = ReleaseId([2; 16]);
     recovered.prepare(&charge, &mut ledgers).unwrap();
 }
+
+#[test]
+fn exhausted_twin_alarm_budget_refuses_before_request_with_budget_outcome() {
+    let (mut gate, mut ledgers, charge) = setup();
+    let first = ledgers.get_mut(&LineageId::from_bytes([1; 16])).unwrap();
+    first
+        .reserve(
+            ReleaseId([9; 16]),
+            charge.primary_slice,
+            charge.custodian,
+            Charge::bits(48).unwrap(),
+        )
+        .unwrap();
+    first.consume(ReleaseId([9; 16])).unwrap();
+    assert_eq!(
+        gate.prepare(&charge, &mut ledgers).unwrap_err().outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    assert!(!ledgers.values().any(LeakageLedger::has_open_reservations));
+}

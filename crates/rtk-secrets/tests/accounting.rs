@@ -338,3 +338,97 @@ fn audit_detects_overlapping_multi_use_sequenced_transfers() {
     );
     assert!(audit.contradicted());
 }
+
+#[test]
+fn lowering_cap_while_paused_preserves_creator_limit_and_terminality() {
+    let mut l = ledger();
+    l.lower_cap(12).unwrap();
+    l.lower_cap(10).unwrap();
+    l.register_non_independent(110).unwrap();
+    assert_eq!(l.cap(), 10);
+    l.reconcile_slices(&BTreeMap::from([(SliceId([1; 16]), 10)]))
+        .unwrap();
+    assert!(
+        l.can_reserve(
+            SliceId([1; 16]),
+            CustodianId([1; 32]),
+            Charge::bits(11).unwrap()
+        )
+        .is_err()
+    );
+    l.freeze().unwrap();
+    l.lower_cap(8).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Frozen);
+}
+
+#[test]
+fn veiled_at_margin_or_exhausted_cap_is_refused() {
+    let margin = LeakageLedger::new(LineageId::from_bytes([1; 16]), 80, 80, None).unwrap();
+    assert_eq!(margin.tier(), Tier::M);
+    assert_eq!(
+        margin.require_veiled().unwrap_err().outcome(),
+        Outcome::SecretBudgetZeroVeiledRefused
+    );
+    let mut l = ledger();
+    l.require_veiled().unwrap();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(48).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    assert_eq!(
+        l.require_veiled().unwrap_err().outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(
+        l.can_reserve(
+            SliceId([1; 16]),
+            CustodianId([1; 32]),
+            Charge::bits(1).unwrap()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(
+        l.allocate(SliceId([2; 16]), CustodianId([2; 32]), 1)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(
+        l.transfer(
+            SliceId([1; 16]),
+            CustodianId([1; 32]),
+            SliceId([2; 16]),
+            CustodianId([2; 32]),
+            1
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+}
+
+#[test]
+fn repeated_partitioned_ordinal_contradicts_even_across_restored_audit() {
+    let mut audit = SpendAudit::default();
+    let stamp = SpendStamp::Partitioned {
+        slice: SliceId([1; 16]),
+        ordinal: 1,
+    };
+    audit.observe(stamp).unwrap();
+    audit
+        .observe(SpendStamp::Partitioned {
+            slice: SliceId([2; 16]),
+            ordinal: 1,
+        })
+        .unwrap();
+    let mut restored: SpendAudit =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&audit).unwrap()).unwrap();
+    assert!(restored.observe(stamp).is_err());
+    assert!(restored.contradicted());
+}

@@ -478,27 +478,12 @@ impl UseState {
         }
         if charged {
             new_ledger.ensure_active()?;
-            let created = new_ledger
-                .reserve(
-                    context.release,
-                    context.leak_slice,
-                    context.custodian,
-                    context.response_charge,
-                )
-                .map_err(|e| {
-                    if e.outcome
-                        == (Outcome::BoundViolated {
-                            parameter: Param::QL,
-                        })
-                    {
-                        Error::new(
-                            Outcome::SecretBudgetExhausted,
-                            "sealed: charged response capacity exhausted",
-                        )
-                    } else {
-                        e
-                    }
-                })?;
+            let created = new_ledger.reserve(
+                context.release,
+                context.leak_slice,
+                context.custodian,
+                context.response_charge,
+            )?;
             if !created {
                 return Err(Error::denied(
                     "charged use release identity already reserved or consumed",

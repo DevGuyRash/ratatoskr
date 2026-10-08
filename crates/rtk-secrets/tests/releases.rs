@@ -333,3 +333,30 @@ fn new_release_book_cannot_adopt_an_existing_debit() {
         );
     }
 }
+
+#[test]
+fn delivery_preserves_pause_refusal_instead_of_claiming_capacity_exhaustion() {
+    let mut l = ledger();
+    l.register_non_independent(100).unwrap();
+    let id = l.id();
+    let ledgers = BTreeMap::from([(id, l)]);
+    let mut b = ReleaseBook::default();
+    let cell = CellId([1; 16]);
+    b.create_cell(cell, Charge::bits(1).unwrap(), 1).unwrap();
+    assert_eq!(
+        b.deliver(
+            cell,
+            1,
+            id,
+            Provenance::UncertifiedMediated,
+            &ledgers,
+            &sources()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::QL
+        }
+    );
+    assert!(b.lineages(cell).unwrap().is_empty());
+}
