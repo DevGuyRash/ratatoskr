@@ -367,12 +367,12 @@ fn authority(
             .operation
             .target
             .is_some_and(|id| !action.recipients.contains_key(&id))
-            || request
-                .wake_targets()
-                .iter()
-                .any(|id| !action.recipients.contains_key(id))
         {
             return Decision::Refused(Outcome::HeaderMismatch);
+        }
+        if let Err(error) = request.validate_audience(&action.recipients.keys().copied().collect())
+        {
+            return Decision::Refused(error.outcome());
         }
     }
     let a = &snapshot.authority;

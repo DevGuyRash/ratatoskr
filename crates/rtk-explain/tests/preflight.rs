@@ -123,12 +123,29 @@ fn send_rejects_targets_missing_from_recipient_inputs() {
         Decision::Refused(Outcome::HeaderMismatch)
     );
     a.operation.target = None;
-    a.kind =
-        ActionKind::Send(rtk_wake::WakeRequest::new(WakeLevel::Normal, [principal(3)]).unwrap());
-    assert_eq!(
-        evaluate(&s, &a).decision,
-        Decision::Refused(Outcome::HeaderMismatch)
-    );
+    for (request, expected) in [
+        (rtk_wake::WakeRequest::none(), Decision::Allowed),
+        (
+            rtk_wake::WakeRequest::new(WakeLevel::Normal, [principal(2)]).unwrap(),
+            Decision::Allowed,
+        ),
+        (
+            rtk_wake::WakeRequest::new(WakeLevel::Normal, [principal(3)]).unwrap(),
+            Decision::Refused(Outcome::HeaderMismatch),
+        ),
+        (
+            rtk_wake::WakeRequest::new(WakeLevel::Normal, [principal(2), principal(3)]).unwrap(),
+            Decision::Refused(Outcome::HeaderMismatch),
+        ),
+    ] {
+        let execution = request.validate_audience(&a.recipients.keys().copied().collect());
+        assert_eq!(
+            execution.err().map(|error| error.outcome()),
+            expected.outcome()
+        );
+        a.kind = ActionKind::Send(request);
+        assert_eq!(evaluate(&s, &a).decision, expected);
+    }
 }
 
 #[test]
