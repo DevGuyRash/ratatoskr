@@ -44,6 +44,100 @@ fn approval_input(a: &Action) -> ApprovalInput {
         decision_digest: [1; 32],
     }
 }
+
+fn signed_approver(input: &ApprovalInput, signer: PrincipalId, seed: u64) -> ApprovalCandidate {
+    let mut rng = rtk_crypto::SeededRng::from_u64(seed);
+    let key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
+    let c = &input.context;
+    let approval = Approval {
+        space_id: c.space,
+        policy_generation: c.policy_generation,
+        op_id: c.op.clone(),
+        op_digest: operation_digest(&c.op, &c.args).unwrap(),
+        args_digest: args_digest(&c.args).unwrap(),
+        scope_digest: c.scope.digest().unwrap(),
+        request_id: c.request,
+        request_generation: c.request_generation,
+        approver_principal: signer,
+        decision: rtk_proto::ApprovalDecision::Approve,
+        not_before: now(),
+        expiry: Timestamp::from_millis(9000),
+    };
+    ApprovalCandidate {
+        approval: Signed::sign(approval, &key).unwrap(),
+        key: key.verifying_key(),
+        principal: signer,
+        bridge_asserted: false,
+        standing_fresh: true,
+        ceremony_confirmed: true,
+        separation: ControllerSeparation::Cc2,
+        human: true,
+    }
+}
+
+#[test]
+fn space_human_approval_refusals_survive_registry_threshold_checks() {
+    let mut s = snapshot();
+    let mut a = action();
+    a.operation.op = "test.approved".into();
+    a.recipients.clear();
+    a.kind = ActionKind::Operation;
+    s.registry
+        .register(
+            rtk_policy::OperationDescriptor::new(
+                "test.approved",
+                "test/1",
+                [],
+                OpClass::Act,
+                EffectClass::E1,
+                E3Stance::AtMostOnce,
+                true,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut input = approval_input(&a);
+    input.context.human_required = true;
+    input.context.threshold = 2;
+    input.context.named_approvers.insert(principal(3));
+    input.candidates = vec![
+        signed_approver(&input, principal(2), 80),
+        signed_approver(&input, principal(3), 81),
+    ];
+    for expected in [Outcome::CeremonyRequired, Outcome::SeparationRequired] {
+        input.candidates[0].ceremony_confirmed = expected != Outcome::CeremonyRequired;
+        input.candidates[0].separation = if expected == Outcome::SeparationRequired {
+            ControllerSeparation::Cc3
+        } else {
+            ControllerSeparation::Cc2
+        };
+        let execution = s
+            .approvals
+            .evaluate(&input.context, &input.candidates, s.now)
+            .unwrap_err()
+            .outcome();
+        assert_eq!(execution, expected);
+        a.approval = Some(input.clone());
+        assert_eq!(
+            evaluate(&s, &a).effect.approval,
+            Decision::Refused(expected)
+        );
+    }
+    input.candidates[0].separation = ControllerSeparation::Cc2;
+    a.approval = Some(input.clone());
+    let report = evaluate(&s, &a);
+    assert_eq!(report.effect.required_approvers, 2);
+    assert!(report.effect.ceremony_required);
+    assert_eq!(report.decision, Decision::Allowed);
+    // Multiple signing devices for one principal never satisfy a two-principal threshold.
+    input.candidates[1] = signed_approver(&input, principal(2), 82);
+    a.approval = Some(input);
+    assert_eq!(
+        evaluate(&s, &a).effect.approval,
+        Decision::Refused(Outcome::PolicyDenied)
+    );
+}
 #[test]
 fn link_creation_refusals_match_reader_capability_and_driver_contract() {
     for (request, expected) in [
@@ -553,9 +647,11 @@ fn registry_ceremony_separation_objection_and_stale_approval_gates_are_preserved
     let report = evaluate(&s, &a);
     assert!(report.effect.approval_requirement.high_risk);
     assert!(report.effect.ceremony_required);
-    assert_eq!(
-        report.effect.approval,
-        Decision::Refused(Outcome::PolicyDenied)
+    assert!(
+        serde_json::to_value(&report.effect.approval)
+            .unwrap()
+            .get("objection-window")
+            .is_some()
     );
     a.approval
         .as_mut()

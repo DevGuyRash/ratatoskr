@@ -45,13 +45,19 @@ pub enum Decision {
     Deferred(Outcome),
     /// The bridge emits a placeholder while withholding content.
     Placeholder(Outcome),
+    /// A controller statement is pending; the policy evaluator defines no refusal outcome.
+    ObjectionWindow {
+        proposal: rtk_types::ProposalId,
+    },
     Refused(Outcome),
     Unknown(NotEvaluatedReason),
 }
 impl Decision {
+    /// The shared outcome, when one exists. `None` is not sufficient to establish Allowed:
+    /// a pending objection window has a proposal instead of a typed refusal.
     pub fn outcome(&self) -> Option<Outcome> {
         match self {
-            Self::Allowed => None,
+            Self::Allowed | Self::ObjectionWindow { .. } => None,
             Self::Refused(o) | Self::Deferred(o) | Self::Placeholder(o) => Some(o.clone()),
             Self::Unknown(_) => Some(Outcome::Unknown),
         }
@@ -73,7 +79,7 @@ impl Decision {
         let priority = |decision: &Self| match decision {
             Self::Allowed => 0,
             Self::Placeholder(_) => 1,
-            Self::Deferred(_) => 2,
+            Self::Deferred(_) | Self::ObjectionWindow { .. } => 2,
             Self::Unknown(_) => 3,
             Self::Refused(_) => 4,
         };
@@ -404,7 +410,28 @@ pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
     let classification =
         rtk_delivery::classify_operation(Some(declaration)).map_err(|e| e.outcome());
     let requirement = rtk_policy::ApprovalRequirement::for_operation(&descriptor);
-    let approval = evaluate_approval(snapshot, action, requirement);
+    let required_approvers =
+        action
+            .approval
+            .as_ref()
+            .map_or(usize::from(requirement.threshold), |a| {
+                a.context
+                    .threshold
+                    .max(usize::from(requirement.threshold))
+                    .max(1)
+            });
+    let ceremony_required = requirement.human_required
+        || action
+            .approval
+            .as_ref()
+            .is_some_and(|a| a.context.human_required);
+    let approval = evaluate_approval(
+        snapshot,
+        action,
+        requirement,
+        required_approvers,
+        ceremony_required,
+    );
 
     // Recipient authority is evaluated below with that recipient's own published result.
     let target_consent = action.operation.target.and_then(|id| {
@@ -507,20 +534,8 @@ pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
         effect: EffectReport {
             classification,
             approval_requirement: requirement,
-            required_approvers: action.approval.as_ref().map_or(
-                usize::from(requirement.threshold),
-                |a| {
-                    a.context
-                        .threshold
-                        .max(usize::from(requirement.threshold))
-                        .max(1)
-                },
-            ),
-            ceremony_required: requirement.human_required
-                || action
-                    .approval
-                    .as_ref()
-                    .is_some_and(|a| a.context.human_required),
+            required_approvers,
+            ceremony_required,
             approval,
         },
         action: action_decision,
@@ -666,6 +681,8 @@ fn evaluate_approval(
     snapshot: &PolicySnapshot,
     action: &Action,
     requirement: rtk_policy::ApprovalRequirement,
+    required_approvers: usize,
+    ceremony_required: bool,
 ) -> Decision {
     if requirement.threshold == 0 && !requirement.human_required && action.approval.is_none() {
         return Decision::Allowed;
@@ -680,20 +697,28 @@ fn evaluate_approval(
     let mut context = input.context.clone();
     context.op = action.operation.op.clone();
     context.args = action.operation.args.clone();
-    context.threshold = context
-        .threshold
-        .max(usize::from(requirement.threshold))
-        .max(1);
-    context.human_required |= requirement.human_required;
+    context.threshold = required_approvers;
+    context.human_required = ceremony_required;
     let plan = snapshot
         .approvals
         .evaluate(&context, &input.candidates, snapshot.now);
     let mut policy_context = input.policy_context;
-    policy_context.distinct_approvers = if plan.is_ok() {
-        requirement.threshold
-    } else {
-        0
-    };
+    policy_context.distinct_approvers = plan.as_ref().map_or(0, |plan| {
+        input
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate
+                    .approval
+                    .digest()
+                    .is_ok_and(|digest| plan.digests().contains(&digest))
+            })
+            .map(|candidate| candidate.approval.statement.approver_principal)
+            .collect::<BTreeSet<_>>()
+            .len()
+            .try_into()
+            .unwrap_or(u8::MAX)
+    });
     let policy = rtk_policy::evaluate_approval(
         requirement,
         snapshot.authority.approval_profile,
@@ -705,11 +730,16 @@ fn evaluate_approval(
         rtk_policy::ApprovalDecision::CeremonyRequired { .. } => {
             Decision::Refused(Outcome::CeremonyRequired)
         }
-        rtk_policy::ApprovalDecision::ObjectionWindow { .. } => {
-            Decision::Refused(Outcome::PolicyDenied)
+        rtk_policy::ApprovalDecision::ObjectionWindow { proposal } => {
+            Decision::ObjectionWindow { proposal }
         }
         rtk_policy::ApprovalDecision::SeparationRequired => {
             Decision::Refused(Outcome::SeparationRequired)
+        }
+        rtk_policy::ApprovalDecision::Denied(rtk_policy::PolicyError::InvalidApproval)
+            if plan.is_err() =>
+        {
+            Decision::result(plan.map(|_| ()))
         }
         rtk_policy::ApprovalDecision::Denied(error) => Decision::Refused(error.outcome()),
     }
