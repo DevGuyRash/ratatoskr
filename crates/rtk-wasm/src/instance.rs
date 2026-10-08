@@ -98,8 +98,26 @@ pub struct ExtensionOutput {
 pub struct InvocationResult {
     pub value: i32,
     pub output: Vec<ExtensionOutput>,
-    pub logs: Vec<String>,
+    logs: Vec<String>,
+    log_destinations: std::collections::BTreeSet<String>,
     pub usage: Usage,
+}
+impl InvocationResult {
+    /// Local inspection only. Exporters must use `logs_for_export`.
+    pub fn logs(&self) -> &[String] { &self.logs }
+    /// The allowlist was captured from the acknowledged declaration at invocation.
+    pub fn logs_for_export(&self, destination: &str) -> Result<&[String]> {
+        if !self.log_destinations.contains(destination) {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        Ok(&self.logs)
+    }
+}
+impl Drop for InvocationResult {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.logs.zeroize();
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EffectReport {
@@ -234,7 +252,9 @@ impl ExtensionInstance {
             return Err(Error::Refused(Outcome::CapabilityAbsent));
         }
         c.grants.retain(|_, g| now < g.expires_at);
-        if c.grants.len() >= self.inner.budgets.grants as usize && !c.grants.contains_key(&grant.key()) {
+        if c.grants.len() >= self.inner.budgets.grants as usize
+            && !c.grants.contains_key(&grant.key())
+        {
             return Err(Error::Refused(Outcome::Overloaded));
         }
         c.grants.insert(grant.key(), grant);
@@ -315,6 +335,7 @@ impl ExtensionInstance {
             value,
             output: std::mem::take(&mut host.output),
             logs: std::mem::take(&mut host.logs),
+            log_destinations: host.manifest.log_destinations.clone(),
             usage: host.meter.usage.clone(),
         })
     }

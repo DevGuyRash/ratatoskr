@@ -146,9 +146,10 @@ fn handles_close_on_trap_and_logs_are_sanitized() {
         let instance = install(&*host, manifest([Capability::Log]), &w, Budgets::default());
         authorize(&instance, [Capability::Log]);
         let out = instance.invoke(scope(), InvocationInput::Empty).unwrap();
-        assert_eq!(out.logs[0].len(), 1024);
-        assert!(!out.logs[0].chars().any(char::is_control));
-        assert!(out.logs[0].starts_with("hello??"));
+        assert_eq!(out.logs()[0].len(), 1024);
+        assert_eq!(out.logs_for_export("undeclared.example").unwrap_err().outcome(), Outcome::PolicyDenied);
+        assert!(!out.logs()[0].chars().any(char::is_control));
+        assert!(out.logs()[0].starts_with("hello??"));
     }
 }
 #[test]
@@ -261,10 +262,18 @@ proptest! {
 fn unknown_or_unbuilt_runtime_is_absent() {
     let error = select_runtime("first-party").err().unwrap();
     assert_eq!(error, Error::InterpreterGate);
-    for condition in ["spec-suite", "differential-fuzzing", "independent review", "named owner"] {
+    for condition in [
+        "spec-suite",
+        "differential-fuzzing",
+        "independent review",
+        "named owner",
+    ] {
         assert!(error.to_string().contains(condition));
     }
-    assert_eq!(select_runtime("unknown").err().unwrap().outcome(), Outcome::CapabilityAbsent);
+    assert_eq!(
+        select_runtime("unknown").err().unwrap().outcome(),
+        Outcome::CapabilityAbsent
+    );
     assert_eq!(
         select_runtime("homemade").err().unwrap().outcome(),
         Outcome::CapabilityAbsent

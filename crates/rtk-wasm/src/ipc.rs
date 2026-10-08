@@ -14,11 +14,17 @@ use zeroize::Zeroizing;
 pub(crate) mod erased_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
     use zeroize::Zeroizing;
-    pub fn serialize<S: Serializer>(bytes: &Zeroizing<Vec<u8>>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        bytes: &Zeroizing<Vec<u8>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_bytes(bytes)
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Zeroizing<Vec<u8>>, D::Error> {
-        serde_bytes::ByteBuf::deserialize(deserializer).map(|bytes| Zeroizing::new(bytes.into_vec()))
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, D::Error> {
+        serde_bytes::ByteBuf::deserialize(deserializer)
+            .map(|bytes| Zeroizing::new(bytes.into_vec()))
     }
 }
 
@@ -206,7 +212,11 @@ pub async fn run_host_loop(
                                 }
                             }
                         }
-                        Command::Collect { request } if tasks.get(&request).is_some_and(|task| !task.is_finished()) => Response::Pending(request),
+                        Command::Collect { request }
+                            if tasks.get(&request).is_some_and(|task| !task.is_finished()) =>
+                        {
+                            Response::Pending(request)
+                        }
                         Command::Collect { request } => match tasks.remove(&request) {
                             None => Response::Refused(Error::Refused(Outcome::NotFound)),
                             Some(task) => match task.await.map_err(|_| Error::Host)? {

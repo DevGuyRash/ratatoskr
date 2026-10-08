@@ -133,7 +133,10 @@ async fn exchange(stream: &mut rtk_ipc::AuthenticatedUnixStream, command: Comman
         .unwrap();
     decode_response(&stream.recv().await.unwrap()).unwrap()
 }
-async fn collect(stream: &mut rtk_ipc::AuthenticatedUnixStream, request: rtk_types::RequestId) -> Response {
+async fn collect(
+    stream: &mut rtk_ipc::AuthenticatedUnixStream,
+    request: rtk_types::RequestId,
+) -> Response {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             match exchange(stream, Command::Collect { request }).await {
@@ -141,7 +144,9 @@ async fn collect(stream: &mut rtk_ipc::AuthenticatedUnixStream, request: rtk_typ
                 response => return response,
             }
         }
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
@@ -315,8 +320,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         .await,
         Response::Started(_)
     ));
-    match collect(&mut stream, scope().request).await
-    {
+    match collect(&mut stream, scope().request).await {
         Response::Completed(reply) => assert_eq!(reply.value, 15),
         _ => panic!("invocation failed"),
     }
@@ -384,8 +388,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         .await,
         Response::Started(_)
     ));
-    match collect(&mut stream, scope().request).await
-    {
+    match collect(&mut stream, scope().request).await {
         Response::Completed(reply) => assert_eq!(&*reply.output[0].bytes, b"handle:ok"),
         _ => panic!("gate invocation failed"),
     }
@@ -409,8 +412,24 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
     })
     .await
     .unwrap();
-    assert!(matches!(tokio::time::timeout(std::time::Duration::from_millis(100), exchange(&mut stream, Command::Collect { request: rtk_types::RequestId::from_bytes([11; 16]) })).await.unwrap(), Response::Pending(_)));
-    assert!(matches!(exchange(&mut stream, Command::Revoke(Capability::Output)).await, Response::Ok));
+    assert!(matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            exchange(
+                &mut stream,
+                Command::Collect {
+                    request: rtk_types::RequestId::from_bytes([11; 16])
+                }
+            )
+        )
+        .await
+        .unwrap(),
+        Response::Pending(_)
+    ));
+    assert!(matches!(
+        exchange(&mut stream, Command::Revoke(Capability::Output)).await,
+        Response::Ok
+    ));
     let mut shutdown = tokio::spawn(async move { exchange(&mut stream, Command::Shutdown).await });
     let premature = tokio::time::timeout(std::time::Duration::from_millis(40), &mut shutdown).await;
     std::fs::write(socket_dir.join("release"), b"release").unwrap();

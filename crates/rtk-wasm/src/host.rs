@@ -126,17 +126,29 @@ impl HostContext {
         }
         let now = self.inner.services.clock.now();
         let c = self.inner.control.lock().map_err(|_| Error::Host)?;
-        let key = (self.scope.space, self.scope.principal, self.scope.operation.clone(), cap.clone(), None);
-        if !c.grants.get(&key).into_iter().chain(&self.invocation_grants).any(|g| {
-            g.instance == self.inner.id
-                && g.generation == self.generation
-                && g.space == self.scope.space
-                && g.principal == self.scope.principal
-                && g.operation == self.scope.operation
-                && &g.capability == cap
-                && g.invocation.is_none_or(|r| r == self.scope.request)
-                && now < g.expires_at
-        }) {
+        let key = (
+            self.scope.space,
+            self.scope.principal,
+            self.scope.operation.clone(),
+            cap.clone(),
+            None,
+        );
+        if !c
+            .grants
+            .get(&key)
+            .into_iter()
+            .chain(&self.invocation_grants)
+            .any(|g| {
+                g.instance == self.inner.id
+                    && g.generation == self.generation
+                    && g.space == self.scope.space
+                    && g.principal == self.scope.principal
+                    && g.operation == self.scope.operation
+                    && &g.capability == cap
+                    && g.invocation.is_none_or(|r| r == self.scope.request)
+                    && now < g.expires_at
+            })
+        {
             return Err(Error::Refused(Outcome::CapabilityAbsent));
         }
         Ok(())
@@ -448,7 +460,8 @@ impl HostContext {
             .gateway
             .clone()
             .ok_or(Error::Refused(Outcome::JournalUnavailable))?;
-        let response_limit = u64::from(request.response_limit).min(rtk_types::defaults::RESPONSE_BODY_READ_MAX);
+        let response_limit =
+            u64::from(request.response_limit).min(rtk_types::defaults::RESPONSE_BODY_READ_MAX);
         if response_limit == 0 {
             return Err(Error::Invalid(Invalid::Limits));
         }
@@ -495,8 +508,12 @@ impl HostContext {
             .as_millis()
             .max(1) as u64;
         let limits = rtk_net::Limits {
-            absolute: rtk_types::DurationMs::from_millis(left.min(rtk_types::defaults::WEBHOOK_ATTEMPT_DEADLINE.as_millis())),
-            connect_tls: rtk_types::DurationMs::from_millis(left.min(rtk_types::defaults::WEBHOOK_CONNECT_DEADLINE.as_millis())),
+            absolute: rtk_types::DurationMs::from_millis(
+                left.min(rtk_types::defaults::WEBHOOK_ATTEMPT_DEADLINE.as_millis()),
+            ),
+            connect_tls: rtk_types::DurationMs::from_millis(
+                left.min(rtk_types::defaults::WEBHOOK_CONNECT_DEADLINE.as_millis()),
+            ),
             request_bytes: request.body.len().max(1),
             response_bytes: response_limit as usize,
             ..rtk_net::Limits::default()
@@ -576,7 +593,15 @@ impl HostContext {
         } else {
             OutcomeStatus::Unknown
         };
-        let recorded = self.finish_effect(&gateway, &attempt, status, result.as_ref().err().map(|_| Outcome::OutcomeUnknown { reason: None }));
+        let recorded = self.finish_effect(
+            &gateway,
+            &attempt,
+            status,
+            result
+                .as_ref()
+                .err()
+                .map(|_| Outcome::OutcomeUnknown { reason: None }),
+        );
         let output = result?;
         recorded?;
         if output.len() > request.response_limit as usize {
@@ -585,7 +610,13 @@ impl HostContext {
         self.capability(&cap)?;
         self.resource(cap, Resource::Buffer(output))
     }
-    fn finish_effect(&mut self, gateway: &Arc<dyn HostGateway>, attempt: &JournaledAttempt, status: OutcomeStatus, outcome: Option<Outcome>) -> Result<()> {
+    fn finish_effect(
+        &mut self,
+        gateway: &Arc<dyn HostGateway>,
+        attempt: &JournaledAttempt,
+        status: OutcomeStatus,
+        outcome: Option<Outcome>,
+    ) -> Result<()> {
         // A cancelled or failed append leaves the original unknown report intact.
         self.wait(gateway.finish(attempt, status))?;
         let mut control = self.inner.control.lock().map_err(|_| Error::Host)?;

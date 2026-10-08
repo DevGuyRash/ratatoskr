@@ -62,7 +62,9 @@ impl Default for Budgets {
 }
 impl Budgets {
     pub fn validate(&self) -> Result<()> {
-        if self.grants > 65536 { return Err(Error::Invalid(Invalid::Limits)); }
+        if self.grants > 65536 {
+            return Err(Error::Invalid(Invalid::Limits));
+        }
         for b in [self.invocation, self.instance] {
             if b.wall_clock == DurationMs::ZERO
                 || b.wall_clock.as_millis() > 86_400_000

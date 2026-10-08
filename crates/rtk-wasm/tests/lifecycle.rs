@@ -538,7 +538,24 @@ fn grants_scale_prune_expiry_and_preserve_request_binding() {
     let mut budgets = Budgets::default();
     budgets.grants = 300;
     let host = WasmiHost::new();
-    let i = ExtensionInstance::install(RegistrationId::from_bytes([4;16]), compiled(&host, manifest([Capability::Output]), &module(&["emit"], "i64.const 0 i64.const 1 i64.const 0 call $emit drop i32.const 0")), Placement::Endpoint, budgets, HostServices { clock: clock.clone(), ..HostServices::default() }).unwrap();
+    let i = ExtensionInstance::install(
+        RegistrationId::from_bytes([4; 16]),
+        compiled(
+            &host,
+            manifest([Capability::Output]),
+            &module(
+                &["emit"],
+                "i64.const 0 i64.const 1 i64.const 0 call $emit drop i32.const 0",
+            ),
+        ),
+        Placement::Endpoint,
+        budgets,
+        HostServices {
+            clock: clock.clone(),
+            ..HostServices::default()
+        },
+    )
+    .unwrap();
     let (authority, grants) = grant_set(Generation(1), [Capability::Output]);
     for n in 0u128..300 {
         let mut grant = grants[0].clone();
@@ -546,12 +563,23 @@ fn grants_scale_prune_expiry_and_preserve_request_binding() {
         grant.expires_at = rtk_types::Timestamp::from_millis(100);
         i.grant(&authority, grant).unwrap();
     }
-    assert_eq!(i.grant(&authority, grants[0].clone()).unwrap_err().outcome(), Outcome::Overloaded);
+    assert_eq!(
+        i.grant(&authority, grants[0].clone())
+            .unwrap_err()
+            .outcome(),
+        Outcome::Overloaded
+    );
     clock.advance(DurationMs::from_millis(100));
     i.grant(&authority, grants[0].clone()).unwrap();
     i.invoke(scope(), InvocationInput::Empty).unwrap();
     // Updating one tuple replaces it, even at capacity; request grants never merge.
     i.grant(&authority, grants[0].clone()).unwrap();
     i.revoke(&Capability::Output).unwrap();
-    assert_eq!(i.invoke(scope(), InvocationInput::Empty).err().unwrap().outcome(), Outcome::CapabilityAbsent);
+    assert_eq!(
+        i.invoke(scope(), InvocationInput::Empty)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
 }

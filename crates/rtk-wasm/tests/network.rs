@@ -111,7 +111,9 @@ impl HostGateway for Journal {
     }
     fn finish<'a>(&'a self, _: &'a JournaledAttempt, status: OutcomeStatus) -> HostFuture<'a, ()> {
         Box::pin(async move {
-            if self.fail_finish { return Err(Error::Refused(Outcome::JournalUnavailable)); }
+            if self.fail_finish {
+                return Err(Error::Refused(Outcome::JournalUnavailable));
+            }
             self.finished.lock().unwrap().push(status);
             Ok(())
         })
@@ -387,10 +389,20 @@ async fn origin_private_address_and_external_budgets_fail_closed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redirects_and_oversized_responses_are_not_consumed() {
     for (response, response_limit) in [
-        (b"HTTP/1.1 302 Found\r\nlocation: https://elsewhere.test/\r\ncontent-length: 0\r\n\r\n"
-            .to_vec(), 16),
-        (b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n012345678901234567890123456789".to_vec(), 16),
-        (b"HTTP/1.1 200 OK\r\ncontent-length: 65537\r\n\r\n".to_vec(), 131072),
+        (
+            b"HTTP/1.1 302 Found\r\nlocation: https://elsewhere.test/\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            16,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n012345678901234567890123456789"
+                .to_vec(),
+            16,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\ncontent-length: 65537\r\n\r\n".to_vec(),
+            131072,
+        ),
     ] {
         let tls = Tls::new();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -717,10 +729,26 @@ async fn definitive_effects_release_report_slots_without_acknowledgment() {
     let journal = Arc::new(Journal::default());
     let mut budgets = Budgets::default();
     budgets.instance.external_requests = 400;
-    let inst = instance(&WasmiHost::new(), origin, &NetworkRequest { destination: format!("{origin}/api"), body: vec![], response_limit: 16 }, HostServices {
-        network: Some(tls.network(origin, dns(vec![vec!["127.0.0.1".parse().unwrap()]]), false)),
-        gateway: Some(journal.clone()), async_runtime: Some(tokio::runtime::Handle::current()), ..HostServices::default()
-    }, budgets);
+    let inst = instance(
+        &WasmiHost::new(),
+        origin,
+        &NetworkRequest {
+            destination: format!("{origin}/api"),
+            body: vec![],
+            response_limit: 16,
+        },
+        HostServices {
+            network: Some(tls.network(
+                origin,
+                dns(vec![vec!["127.0.0.1".parse().unwrap()]]),
+                false,
+            )),
+            gateway: Some(journal.clone()),
+            async_runtime: Some(tokio::runtime::Handle::current()),
+            ..HostServices::default()
+        },
+        budgets,
+    );
     for _ in 0..300 {
         let error = call(&inst).await.err().unwrap();
         assert_ne!(error.outcome(), Outcome::Overloaded);

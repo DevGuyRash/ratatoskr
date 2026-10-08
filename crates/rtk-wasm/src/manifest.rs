@@ -336,9 +336,21 @@ impl Declaration {
     }
 }
 
-pub(crate) type GrantKey = (SpaceId, PrincipalId, ExtensionKind, Capability, Option<RequestId>);
+pub(crate) type GrantKey = (
+    SpaceId,
+    PrincipalId,
+    ExtensionKind,
+    Capability,
+    Option<RequestId>,
+);
 impl Grant {
     pub(crate) fn key(&self) -> GrantKey {
-        (self.space, self.principal, self.operation.clone(), self.capability.clone(), self.invocation)
+        (
+            self.space,
+            self.principal,
+            self.operation.clone(),
+            self.capability.clone(),
+            self.invocation,
+        )
     }
 }
