@@ -2065,6 +2065,8 @@ async fn send(
     let request = builder
         .body(http_body_util::Full::new(bytes::Bytes::from(body)))
         .unwrap();
+    // A keep-alive connection takes the next request only once it has finished the last.
+    sender.ready().await.unwrap();
     let response = sender.send_request(request).await.unwrap();
     let status = response.status().as_u16();
     let headers = response.headers().clone();
