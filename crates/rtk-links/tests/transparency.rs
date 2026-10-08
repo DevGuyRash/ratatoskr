@@ -71,6 +71,49 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
         NOW,
     )
     .unwrap();
+    let make_forward = |name: &str, duration| {
+        rtk_proto::Signed::sign(
+            HandleForward {
+                handle: format!("{name}@org.example"),
+                device: device(),
+                successor: PrincipalId::from_bytes([77; 16]),
+                org: "successor.example".into(),
+                issued_at: NOW,
+                until: NOW.saturating_add(duration),
+            },
+            &signer(),
+        )
+        .unwrap()
+    };
+    let forward = make_forward("old", DurationMs::from_mins(30));
+    let excessive = make_forward("long", DurationMs::from_days(91));
+    for f in [&forward, &excessive] {
+        let mut retired = KtEntry {
+            principal: creator(),
+            devices: vec![cert.clone()],
+            custodian_keys: vec![],
+            credentials: vec![],
+            controller_set: None,
+            attributes: vec![],
+        };
+        retired.attributes.push(KtAttribute::Handle(HandleBinding {
+            handle: f.statement.handle.clone(),
+            principal: creator(),
+            status: HandleStatus::Retired,
+            kt_position: 3,
+            forward_until: Some(f.statement.until),
+        }));
+        retired.attributes.push(KtAttribute::IdentityAttestation {
+            peer: f.statement.successor,
+            digest: rtk_proto::tagged_digest("ratatoskr.handle.forward/1", f).unwrap(),
+        });
+        log.append(
+            LookupIdentifier::Handle(f.statement.handle.clone()),
+            retired,
+            NOW,
+        )
+        .unwrap();
+    }
     let root_key = TransparencySigningKey::from_seed("home-log", NoteRole::Log, &[5; 32]).unwrap();
     let (a, ak) = witness(1);
     let (b, bk) = witness(2);
@@ -152,24 +195,127 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
     );
     let org_key = SigningKey::generate(&mut SeededRng::from_u64(44), KeyClass::OrgRoot);
     let root = rtk_identity::OrgRoot::new(OrgId::from_bytes([1; 16]), org_key.verifying_key());
-    let home = HomeKt {
-        org: "org.example",
-        origin: "org.example/kt/1",
-        root: &root,
-        vrf: vrf.public_key(),
-    };
+    let route = rtk_proto::Signed::sign(
+        HomeKtBinding {
+            org: "org.example".into(),
+            org_id: root.org(),
+            origin: "org.example/kt/1".into(),
+            log_key: root_key.public_key(),
+            vrf: vrf.public_key().to_bytes(),
+            issued_at: NOW,
+            expiry: NOW.saturating_add(DurationMs::from_days(1)),
+        },
+        &org_key,
+    )
+    .unwrap();
+    let home = HomeKt::verify(route.clone(), &root, NOW).unwrap();
+    let mut forged_route = route.clone();
+    forged_route.statement.vrf = VrfKey::from_secret(&[99; 32]).public_key().to_bytes();
+    assert!(HomeKt::verify(forged_route, &root, NOW).is_err());
+    let mut forged_route = route.clone();
+    forged_route.statement.origin = "other.example/kt/1".into();
+    assert!(HomeKt::verify(forged_route, &root, NOW).is_err());
     let rates = RateDecision {
         caller: true,
         identity: true,
         org: true,
     };
+    let retired = log
+        .lookup(LookupIdentifier::Handle("old@org.example".into()))
+        .unwrap();
+    let resolved = verify_handle_lookup(
+        "old@org.example",
+        &home,
+        rates,
+        &freshness,
+        &retired,
+        &note,
+        Some(&forward),
+        NOW,
+    )
+    .unwrap();
+    assert!(resolved.forwarded);
+    assert_eq!(resolved.principal, forward.statement.successor);
+    assert!(resolved.display.contains("successor.example"));
+    assert_eq!(
+        verify_handle_lookup(
+            "old@org.example",
+            &home,
+            rates,
+            &freshness,
+            &retired,
+            &note,
+            None,
+            NOW
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::HandleRetired
+    );
+    assert_eq!(
+        verify_handle_lookup(
+            "old@org.example",
+            &home,
+            rates,
+            &freshness,
+            &retired,
+            &note,
+            Some(&forward),
+            forward.statement.until
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::HandleRetired
+    );
+    let long = log
+        .lookup(LookupIdentifier::Handle("long@org.example".into()))
+        .unwrap();
+    assert_eq!(
+        verify_handle_lookup(
+            "long@org.example",
+            &home,
+            rates,
+            &freshness,
+            &long,
+            &note,
+            Some(&excessive),
+            NOW
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::HandleRetired
+    );
+    let mut tampered = forward.clone();
+    tampered.statement.successor = creator();
+    assert!(
+        verify_handle_lookup(
+            "old@org.example",
+            &home,
+            rates,
+            &freshness,
+            &retired,
+            &note,
+            Some(&tampered),
+            NOW
+        )
+        .is_err()
+    );
     let lookup = log
         .lookup(LookupIdentifier::Handle("alice@org.example".into()))
         .unwrap();
     assert_eq!(
-        verify_handle_lookup("ALICE@org.example", &home, rates, &freshness, &lookup, NOW)
-            .unwrap()
-            .display,
+        verify_handle_lookup(
+            "ALICE@org.example",
+            &home,
+            rates,
+            &freshness,
+            &lookup,
+            &note,
+            None,
+            NOW
+        )
+        .unwrap()
+        .display,
         "alice@org.example"
     );
     assert!(
@@ -179,17 +325,33 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
             rates,
             &freshness,
             &lookup,
+            &note,
+            None,
             NOW
         )
         .is_err()
     );
     assert!(
-        verify_handle_lookup("ali@org.example", &home, rates, &freshness, &lookup, NOW).is_err()
+        verify_handle_lookup(
+            "ali@org.example",
+            &home,
+            rates,
+            &freshness,
+            &lookup,
+            &note,
+            None,
+            NOW
+        )
+        .is_err()
     );
-    let foreign = HomeKt {
-        origin: "other.example/kt/1",
-        ..home
-    };
+    let mut foreign_route = route.statement.clone();
+    foreign_route.origin = "other.example/kt/1".into();
+    let foreign = HomeKt::verify(
+        rtk_proto::Signed::sign(foreign_route, &org_key).unwrap(),
+        &root,
+        NOW,
+    )
+    .unwrap();
     assert!(
         verify_handle_lookup(
             "alice@org.example",
@@ -197,6 +359,8 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
             rates,
             &freshness,
             &lookup,
+            &note,
+            None,
             NOW
         )
         .is_err()
