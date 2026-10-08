@@ -257,7 +257,8 @@ fn run_effect(
     let req = request(20);
     let sp = space(20);
     let effect = rtk_crypto::effect_id(&sp, &req, b"canonical");
-    let ek = EffectKey::from_bytes(id32((seed as u8).wrapping_add(40)));
+    let mut effect_rng = SeededRng::from_u64(seed + 40);
+    let ek = EffectKey::generate(&mut effect_rng);
     let a_key = SigningKey::generate(&mut SeededRng::from_u64(seed + 1), KeyClass::Device);
     let b_key = SigningKey::generate(&mut SeededRng::from_u64(seed + 2), KeyClass::Device);
     let a_claim = claim(req, device(1), 1);
@@ -895,6 +896,7 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
             .contains(&RevocationId(id16(9)));
     criteria.insert("restore intact journals".into(), intact);
     criteria.insert("restore evidence gap".into(), gap);
+    criteria.insert("E3 never re-executed after restore".into(), intact && gap);
     criteria.insert(
         "revocation survives restore".into(),
         report.revocation_in_force_after_restore,
