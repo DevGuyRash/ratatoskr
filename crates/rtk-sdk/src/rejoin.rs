@@ -247,7 +247,7 @@ impl Endpoint {
     /// First step of readmitting a restored device (an `invite` holder): commit the removal of
     /// its old leaf.
     pub async fn readmit_remove(&self, request: &RejoinRequest) -> Result<OutboxId> {
-        self.remove_device(request.space, request.certificate.statement.device)
+        self.remove_for_readmission(request.space, request.certificate.statement.device)
             .await
     }
 

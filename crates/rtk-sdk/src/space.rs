@@ -502,7 +502,18 @@ impl Endpoint {
     /// Remove a device from a space with a commit (§7.4). Requires `space:admin`, except that a
     /// principal may remove its own devices.
     pub async fn remove_device(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| remove_device(ctx, space, device))
+        self.run_changed(move |ctx| remove_device(ctx, space, device, false))
+            .await
+    }
+
+    /// The first step of readmitting a restored device (§4.6): an `invite` holder commits the
+    /// removal of its old leaf, so its fresh leaf can be added.
+    pub(crate) async fn remove_for_readmission(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| remove_device(ctx, space, device, true))
             .await
     }
 
@@ -1044,7 +1055,12 @@ fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
     })
 }
 
-fn remove_device(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
+fn remove_device(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+    readmission: bool,
+) -> Result<OutboxId> {
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.principal;
     let mut record = load(ctx.tx, space)?;
@@ -1063,7 +1079,10 @@ fn remove_device(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<
             .map(|m| m.principal))
     })?
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    if target_principal != me && !record.policy.holds(me, "space:admin") {
+    let permitted = target_principal == me
+        || record.policy.holds(me, "space:admin")
+        || (readmission && record.policy.holds(me, "invite"));
+    if !permitted {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let header = outbox::commit_header(ctx, &mut record)?;
