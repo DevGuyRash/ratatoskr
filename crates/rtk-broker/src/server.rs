@@ -8,8 +8,9 @@
 //!   the fallback for networks that block WebSockets. Every authenticated HTTPS request carries
 //!   an `rtk-proof` header: the session-key-signed proof over method, path, body hash, timestamp
 //!   and nonce;
-//! - unauthenticated reads: `GET /v1/operator-statement`, `GET /v1/directory?q=`, and the KT
-//!   reads (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
+//! - unauthenticated reads: `GET /v1/operator-statement` (and its release-log inclusion,
+//!   `GET /v1/operator-statement/inclusion`), `GET /v1/directory?q=`, and the KT reads
+//!   (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
 //!
 //! Channel binding (§4.9): on native direct TLS a session proof signs the connection's TLS
 //! exporter value; a browser (a request carrying an allowed `Origin`, answered with CORS headers)
@@ -75,6 +76,8 @@ pub(crate) struct Server<P, J> {
     pub(crate) behind_proxy: bool,
     pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
     pub(crate) statement: Bytes,
+    /// The statement's inclusion in the release transparency log, when the operator gave it.
+    pub(crate) inclusion: Option<Bytes>,
 }
 
 impl<P, J> Server<P, J> {
@@ -467,6 +470,14 @@ where
                 "application/vnd.ratatoskr.operator-statement",
                 server.statement.clone(),
             ),
+            (Method::GET, "/v1/operator-statement/inclusion") => match &server.inclusion {
+                Some(inclusion) => respond(
+                    StatusCode::OK,
+                    "application/vnd.ratatoskr.operator-inclusion",
+                    inclusion.clone(),
+                ),
+                None => not_found(),
+            },
             (Method::GET, "/v1/directory") => directory(server, request, ip),
             (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip).await,
             (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,

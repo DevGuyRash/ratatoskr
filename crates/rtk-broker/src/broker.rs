@@ -56,6 +56,24 @@ pub struct BrokerBuilder<P, J> {
     federation: Option<crate::federation::FederationSettings>,
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
+    inclusion: Option<OperatorInclusion>,
+}
+
+/// The operator statement's inclusion in the release transparency log (§3.8), as that log's
+/// operator returned it for this broker's statement: endpoints check it against a fresh,
+/// witnessed head of the log ([`rtk_kt::verify_operator_statement`]). A broker without one
+/// serves its statement unlogged, and endpoints flag it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OperatorInclusion {
+    /// The release log's origin.
+    pub origin: String,
+    /// A checkpoint of the release log that includes the statement.
+    pub checkpoint: rtk_kt::CheckpointNote,
+    /// The statement digest's position in the log.
+    pub log_index: u64,
+    /// Its inclusion proof under the checkpoint.
+    #[serde(with = "serde_bytes")]
+    pub inclusion_proof: Vec<u8>,
 }
 
 impl<P, J> BrokerBuilder<P, J>
@@ -103,7 +121,15 @@ where
             federation: None,
             links: None,
             witnessed: None,
+            inclusion: None,
         }
+    }
+
+    /// Serve the operator statement's inclusion in the release transparency log (§3.8). It must
+    /// include this broker's statement, or the broker does not start.
+    pub fn operator_inclusion(mut self, inclusion: OperatorInclusion) -> Self {
+        self.inclusion = Some(inclusion);
+        self
     }
 
     /// Check the journals against their last witnessed heads at start (§19): a journal behind
@@ -218,6 +244,27 @@ where
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
         let statement: SignedOperatorStatement =
             rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
+        let inclusion = match &self.inclusion {
+            Some(inclusion) => {
+                let head = inclusion.checkpoint.head();
+                if head.origin != inclusion.origin
+                    || rtk_kt::verify_inclusion(
+                        head,
+                        inclusion.log_index,
+                        &statement.statement.digest()?,
+                        &inclusion.inclusion_proof,
+                    )
+                    .is_err()
+                {
+                    return Err(BrokerError::Config(
+                        "the operator statement's log inclusion does not include this statement"
+                            .into(),
+                    ));
+                }
+                Some(Bytes::from(rtk_codec::to_vec(inclusion)?))
+            }
+            None => None,
+        };
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         let sessions = Arc::new(Sessions::default());
@@ -311,6 +358,7 @@ where
             behind_proxy: self.behind_proxy,
             links: self.links,
             statement,
+            inclusion,
         });
         shared.tracker.spawn(serve(server, listener));
         let federation_addr = match peer_listener {

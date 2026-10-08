@@ -446,6 +446,10 @@ pub struct OperatorConfig {
     /// Roles the operator plays (`release-signer`, `kt-witness`, `proxy`, …).
     #[serde(default)]
     pub roles: Vec<rtk_kt::OperatorRole>,
+    /// The statement's inclusion in the release transparency log (an RCE-encoded
+    /// [`crate::OperatorInclusion`]), once the log's operator logged it.
+    #[serde(default)]
+    pub inclusion: Option<PathBuf>,
 }
 
 /// Peering with other brokers (§18).

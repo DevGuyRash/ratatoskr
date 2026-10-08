@@ -69,7 +69,7 @@ mod sink;
 mod space;
 pub mod wire;
 
-pub use broker::{Broker, BrokerBuilder};
+pub use broker::{Broker, BrokerBuilder, OperatorInclusion};
 pub use config::BrokerConfig;
 pub use context::Caller;
 pub use directory::Directory;

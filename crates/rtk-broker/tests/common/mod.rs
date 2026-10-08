@@ -383,6 +383,8 @@ pub struct Start {
     pub listen: Option<SocketAddr>,
     /// The journals' last witnessed heads to check at start.
     pub witnessed: Option<rtk_broker::WitnessedHeads>,
+    /// The operator statement's inclusion in the release transparency log.
+    pub inclusion: Option<rtk_broker::OperatorInclusion>,
 }
 
 impl Default for Start {
@@ -401,6 +403,7 @@ impl Default for Start {
             services: Vec::new(),
             listen: None,
             witnessed: None,
+            inclusion: None,
         }
     }
 }
@@ -507,6 +510,7 @@ pub fn operator() -> OperatorConfig {
         legal_demand_policy: "published at example.org/legal".into(),
         transparency_report_cadence: "yearly".into(),
         roles: Vec::new(),
+        inclusion: None,
     }
 }
 
@@ -692,6 +696,9 @@ impl Env {
         }
         if let Some(witnessed) = options.witnessed {
             broker = broker.witnessed_heads(witnessed);
+        }
+        if let Some(inclusion) = options.inclusion {
+            broker = broker.operator_inclusion(inclusion);
         }
         let broker = match federation {
             Some(settings) => broker.federation(settings),
@@ -1002,23 +1009,30 @@ fn witness(seed: u8) -> (rtk_kt::TransparencySigningKey, rtk_kt::WitnessRecord) 
     (key, record)
 }
 
-/// The authority journal `heads` checkpointed in a log signed by `log_key` and co-signed by two
-/// of three independent witnesses (the policy asks for two).
-pub fn witnessed(
-    heads: &[rtk_proto::JournalHead],
+/// A transparency log of `leaves` under `origin`: its checkpoint, signed by `log_key` and
+/// co-signed by two of three independent witnesses; the policy that asks for two; and each
+/// leaf's inclusion proof.
+pub struct CosignedLog {
+    pub note: rtk_kt::CheckpointNote,
+    pub policy: rtk_kt::WitnessPolicy,
+    pub proofs: Vec<Vec<u8>>,
+}
+
+pub fn cosigned_log(
+    origin: &str,
+    leaves: &[Vec<u8>],
     log_key: &rtk_kt::TransparencySigningKey,
-) -> rtk_broker::WitnessedHeads {
-    let origin = "rtk.test/journal-heads";
+) -> CosignedLog {
     let mut tree = ct_merkle::mem_backed_tree::MemoryBackedTree::<sha2::Sha256, Vec<u8>>::new();
-    for head in heads {
-        tree.push(rtk_kt::encode_journal_head(head).unwrap());
+    for leaf in leaves {
+        tree.push(leaf.clone());
     }
     let mut root = [0u8; 32];
     root.copy_from_slice(tree.root().as_bytes());
     let mut note = rtk_kt::CheckpointNote::sign(
         rtk_kt::LogHead {
             origin: origin.into(),
-            size: heads.len() as u64,
+            size: leaves.len() as u64,
             root,
         },
         log_key,
@@ -1038,19 +1052,42 @@ pub fn witnessed(
         host,
     )
     .unwrap();
-    rtk_broker::WitnessedHeads {
+    CosignedLog {
+        note,
         policy,
+        proofs: (0..leaves.len())
+            .map(|index| tree.prove_inclusion(index).as_bytes().to_vec())
+            .collect(),
+    }
+}
+
+/// The authority journal `heads` checkpointed in a co-signed log signed by `log_key`.
+pub fn witnessed(
+    heads: &[rtk_proto::JournalHead],
+    log_key: &rtk_kt::TransparencySigningKey,
+) -> rtk_broker::WitnessedHeads {
+    let origin = "rtk.test/journal-heads";
+    let leaves: Vec<_> = heads
+        .iter()
+        .map(|head| rtk_kt::encode_journal_head(head).unwrap())
+        .collect();
+    let log = cosigned_log(origin, &leaves, log_key);
+    rtk_broker::WitnessedHeads {
+        policy: log.policy,
         origin: origin.into(),
         log_key: log_key.public_key(),
         authority: heads
             .iter()
+            .zip(log.proofs)
             .enumerate()
-            .map(|(index, head)| rtk_kt::WitnessedJournalHead {
-                journal_head: *head,
-                checkpoint: note.clone(),
-                kt_index: index as u64,
-                inclusion_proof: tree.prove_inclusion(index).as_bytes().to_vec(),
-            })
+            .map(
+                |(index, (head, inclusion_proof))| rtk_kt::WitnessedJournalHead {
+                    journal_head: *head,
+                    checkpoint: log.note.clone(),
+                    kt_index: index as u64,
+                    inclusion_proof,
+                },
+            )
             .collect(),
         evidence: Vec::new(),
     }
