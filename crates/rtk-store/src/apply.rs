@@ -175,18 +175,28 @@ where
     let (scope, key, body) = event;
     // Catch-up is already committed journal work. Persist it before evaluating the
     // new request, whose refusal/cancellation must not roll that recovery back.
-    let (mut tx, head) = loop {
+    let (mut tx, head, prior) = loop {
         let mut tx = primary.begin_apply(kind, scope, Some(lease)).await?;
         let head = journal.head(scope).await?;
+        let prior = journal.find_dedup(scope, key).await?;
         let behind = tx.head().position < head.position;
-        apply_to_head(&mut tx, journal, head, apply).await?;
+        let catchup_failure = |error| match (prior.is_some(), error) {
+            (true, _) => StoreError::CommitUnknown,
+            (false, StoreError::CommitUnknown) => StoreError::Unavailable,
+            (false, error) => error,
+        };
+        apply_to_head(&mut tx, journal, head, apply)
+            .await
+            .map_err(catchup_failure)?;
         if !behind {
-            break (tx, head);
+            break (tx, head, prior);
         }
-        tx.commit().await?;
+        // Only earlier journal work was applied. This request is still uncommitted unless
+        // its key was already present; do not report its outcome as ambiguous otherwise.
+        tx.commit().await.map_err(catchup_failure)?;
         // Reacquire the fence and re-read the head: another holder may have progressed.
     };
-    if let Some(entry) = journal.find_dedup(scope, key).await? {
+    if let Some(entry) = prior {
         if entry.position() > tx.head().position {
             apply_to_head(&mut tx, journal, entry.head(), apply)
                 .await
