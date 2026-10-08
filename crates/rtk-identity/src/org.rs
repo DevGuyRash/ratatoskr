@@ -126,7 +126,8 @@ impl OrgRoot {
             .verify(&self.key)
             .map_err(|_| IdentityError::SignatureInvalid)?;
         self.compromised = true;
-        self.compromised_since = Some(statement.statement.compromised_since);
+        let since = statement.statement.compromised_since;
+        self.compromised_since = Some(self.compromised_since.map_or(since, |old| old.min(since)));
         Ok(())
     }
 

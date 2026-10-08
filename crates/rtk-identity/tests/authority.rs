@@ -1,0 +1,120 @@
+use rtk_crypto::SeededRng;
+use rtk_identity::*;
+use rtk_types::{ClientClass, DeviceId, KeyCustody, OrgId, PrincipalId, Timestamp};
+
+#[test]
+fn org_enrolled_device_set_cannot_be_relabelled_by_another_org_credential() {
+    let mut rng = SeededRng::from_u64(703);
+    let principal = PrincipalId::from_bytes([30; 16]);
+    let org = OrgId::from_bytes([31; 16]);
+    let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let authority_key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let root = OrgRoot::new(org, root_key.verifying_key());
+    let authority = IdentityAuthorityKeyCertificate::sign(
+        org,
+        authority_key.verifying_key(),
+        Timestamp::from_millis(1),
+        Timestamp::from_millis(1000),
+        &root_key,
+    )
+    .unwrap();
+    let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device = Signed::sign(
+        DeviceCertificate {
+            principal,
+            device: DeviceId::from_bytes([32; 16]),
+            device_key: device_key.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::OrgEnrollment(org),
+            issued_at: Timestamp::from_millis(1),
+        },
+        &authority_key,
+    )
+    .unwrap();
+    let devices = DeviceSet::from_initial_org(
+        device,
+        &authority,
+        &root,
+        Timestamp::from_millis(2),
+        PrincipalKind::Agent,
+        None,
+    )
+    .unwrap();
+    let credential = PrincipalCredential {
+        principal_id: principal,
+        org,
+        kind: PrincipalKind::Agent,
+        handle: None,
+        controller_set: None,
+        issued_at: Timestamp::from_millis(1),
+        expiry: Timestamp::from_millis(1000),
+    };
+    assert!(
+        Principal::from_verified(
+            &Signed::sign(credential.clone(), &authority_key).unwrap(),
+            &authority,
+            &root,
+            Timestamp::from_millis(2),
+            devices.clone()
+        )
+        .is_ok()
+    );
+    let foreign_org = OrgId::from_bytes([33; 16]);
+    let foreign_root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let foreign_authority_key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let foreign_root = OrgRoot::new(foreign_org, foreign_root_key.verifying_key());
+    let foreign_authority = IdentityAuthorityKeyCertificate::sign(
+        foreign_org,
+        foreign_authority_key.verifying_key(),
+        Timestamp::from_millis(1),
+        Timestamp::from_millis(1000),
+        &foreign_root_key,
+    )
+    .unwrap();
+    let foreign_credential = Signed::sign(
+        PrincipalCredential {
+            org: foreign_org,
+            ..credential
+        },
+        &foreign_authority_key,
+    )
+    .unwrap();
+    assert_eq!(
+        Principal::from_verified(
+            &foreign_credential,
+            &foreign_authority,
+            &foreign_root,
+            Timestamp::from_millis(2),
+            devices
+        )
+        .unwrap_err(),
+        IdentityError::PolicyDenied
+    );
+}
+
+#[test]
+fn repeated_compromise_statements_never_shrink_the_suspect_range() {
+    let mut rng = SeededRng::from_u64(704);
+    let org = OrgId::from_bytes([34; 16]);
+    let key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let mut root = OrgRoot::new(org, key.verifying_key());
+    for (reported, earliest) in [(10, 10), (500, 10), (5, 5), (10, 5)] {
+        let signed = Signed::sign(
+            RootCompromiseStatement {
+                org,
+                root: key.verifying_key(),
+                compromised_since: Timestamp::from_millis(reported),
+            },
+            &key,
+        )
+        .unwrap();
+        root.apply_compromise(&signed).unwrap();
+        assert_eq!(
+            root.compromised_since(),
+            Some(Timestamp::from_millis(earliest))
+        );
+        assert!(root.statement_is_suspect(Timestamp::from_millis(10)));
+        assert!(!root.statement_is_suspect(Timestamp::from_millis(earliest - 1)));
+    }
+}

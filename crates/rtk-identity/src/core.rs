@@ -637,6 +637,12 @@ impl Principal {
             return Err(IdentityError::Invalid("principal/device-set mismatch"));
         }
         if devices
+            .org_enrollment_org
+            .is_some_and(|org| org != credential.org)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        if devices
             .principal_kind
             .is_some_and(|kind| kind != credential.kind || credential.kind == PrincipalKind::Human)
         {
