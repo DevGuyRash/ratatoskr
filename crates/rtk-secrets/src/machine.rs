@@ -35,6 +35,9 @@ pub struct AdapterAdmission {
     pub whole_value_candidate: bool,
 }
 pub struct UseContext<'a> {
+    /// Current independent capability observations and the operation registry's effect class.
+    pub observed_capabilities: &'a crate::custody::CapabilityEvidence,
+    pub operation_effect: EffectClass,
     pub custody: Custody,
     pub enforcement: rtk_types::EnforcementClass,
     pub custodian: CustodianId,
@@ -67,6 +70,8 @@ pub enum CredentialAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedUse {
     pub handle: SecretHandleId,
+    pub lineage: rtk_types::LineageId,
+    pub policy_digest: [u8; 32],
     pub class: UseClass,
     pub charged: bool,
     pub count: SpendStamp,
@@ -86,7 +91,9 @@ pub struct UseState {
     rates: BTreeMap<(CustodianId, String), RateWindow>,
     revealed_agents: BTreeSet<PrincipalId>,
     rotate_at_source: bool,
+    write_residual: bool,
     used: BTreeSet<([u8; 32], [u8; 32])>,
+    releases: BTreeSet<ReleaseId>,
 }
 impl UseState {
     pub fn new(policy: &UsePolicy, now: Timestamp) -> Result<Self> {
@@ -95,6 +102,7 @@ impl UseState {
             handle: policy.handle,
             generation: policy.generation,
             revoked: false,
+            write_residual: false,
             burned: false,
             counts: CountBudget::new(
                 &policy.budget,
@@ -102,6 +110,7 @@ impl UseState {
             )?,
             rates: BTreeMap::new(),
             used: BTreeSet::new(),
+            releases: BTreeSet::new(),
             revealed_agents: BTreeSet::new(),
             rotate_at_source: policy
                 .uses
@@ -115,6 +124,9 @@ impl UseState {
     }
     pub fn revealed_agents(&self) -> &BTreeSet<PrincipalId> {
         &self.revealed_agents
+    }
+    pub fn write_residual(&self) -> bool {
+        self.write_residual
     }
     pub fn rotate_at_source(&self) -> bool {
         self.rotate_at_source
@@ -153,6 +165,12 @@ impl UseState {
             self.counts = counts;
         }
         self.generation = policy.generation;
+        self.write_residual = false;
+        self.rotate_at_source = policy
+            .uses
+            .iter()
+            .any(|u| matches!(u.form, UseForm::Contained { .. }))
+            && policy.recipients.iter().any(|r| r.agent);
         self.revealed_agents.clear();
         self.revoked = false;
         self.burned = false;
@@ -186,6 +204,7 @@ impl UseState {
             || policy.holder != request.cell_key.to_bytes()
             || policy.space != request.space
             || self.used.contains(&nonce)
+            || self.releases.contains(&context.release)
         {
             return Err(Error::denied(
                 "passport and policy verification binding or replay",
@@ -205,13 +224,14 @@ impl UseState {
             .find(|r| r.principal == passport.caller() && r.custodian == context.custodian)
             .ok_or_else(|| Error::denied("wrong recipient custodian"))?;
         let clause = p.clause(&request.use_name)?;
-        let mode = if matches!(clause.form, UseForm::Contained { .. }) {
+        let mode = if clause.class == UseClass::Mediated(MraClass::Mra4) {
             CarryMode::S2Contained
         } else {
             CarryMode::S2Bound
         };
+        let observed = p.evidence.with_observed(context.observed_capabilities)?;
         check_recipient(
-            &p.evidence,
+            &observed,
             RecipientPath {
                 mode,
                 agent: recipient.agent,
@@ -246,7 +266,10 @@ impl UseState {
                 let a = context
                     .adapter
                     .ok_or_else(|| Error::denied("adapter absent"))?;
-                if !a.reviewed || !a.grammar_valid || !a.parameters_safe {
+                if (!a.reviewed && class != UseClass::Mediated(MraClass::Mra4))
+                    || !a.grammar_valid
+                    || !a.parameters_safe
+                {
                     return Err(Error::outside());
                 }
                 candidate = a.whole_value_candidate;
@@ -341,10 +364,31 @@ impl UseState {
                 charged = true;
             }
         }
+        // §25 E1: an unreviewed adapter may enforce grammar only under the explicitly
+        // signed MRA-4 class and D4 ceremony; it never silently downgrades an opaque grant.
+        if class == UseClass::Mediated(MraClass::Mra4)
+            && recipient.agent
+            && !context.grant.is_some_and(|g| {
+                g.permits(
+                    ControllerGrantKind::PassThrough,
+                    p,
+                    recipient.principal,
+                    clause,
+                    now,
+                )
+            })
+        {
+            return Err(Outcome::CeremonyRequired.into());
+        }
         if !context.authority_allowed || !context.approvals_satisfied || !context.andon_clear {
             return Err(Outcome::PolicyDenied.into());
         }
-        match (clause.effect, request.effect) {
+        if clause.effect != context.operation_effect {
+            return Err(Error::policy(
+                "effect class differs from registered operation",
+            ));
+        }
+        match (context.operation_effect, request.effect) {
             (EffectClass::E1, UseEffect::Internal) => {}
             (
                 EffectClass::E2,
@@ -413,6 +457,7 @@ impl UseState {
         };
         self.counts = counts;
         self.used.insert(nonce);
+        self.releases.insert(context.release);
         *ledger = new_ledger;
         self.rates
             .insert((context.custodian, clause.name.clone()), window);
@@ -421,8 +466,11 @@ impl UseState {
             self.revealed_agents.insert(recipient.principal);
             self.rotate_at_source = true;
         }
+        self.write_residual |= write_residual;
         Ok(AdmittedUse {
             handle: self.handle,
+            lineage: p.lineage,
+            policy_digest: p.digest()?,
             class,
             charged,
             count: stamp,
@@ -432,11 +480,96 @@ impl UseState {
             release: context.release,
         })
     }
+    /// D4 records reveal at grant time, even if no use is ever performed. The record
+    /// remains until rotation; the pin restricts gate delivery, not this exposure label.
+    pub fn record_pass_through_grant(
+        &mut self,
+        verified: &VerifiedPolicy<'_>,
+        grant: &VerifiedControllerGrant,
+        now: Timestamp,
+    ) -> Result<()> {
+        let p = verified.policy();
+        self.live(p, now, now)?;
+        if verified.at != now || p.high_value || p.evidence.hard_floor() {
+            return Err(Error::denied("pass-through grant forbidden"));
+        }
+        let g = grant.grant();
+        let clause = p.clause(&g.use_name)?;
+        if clause.class != UseClass::Mediated(MraClass::Mra4)
+            || !p.acknowledgments.reveal_equivalent
+            || !p
+                .recipients
+                .iter()
+                .any(|r| r.principal == g.recipient && r.agent)
+            || !grant.permits(
+                ControllerGrantKind::PassThrough,
+                p,
+                g.recipient,
+                clause,
+                now,
+            )
+        {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        self.revealed_agents.insert(g.recipient);
+        self.rotate_at_source = true;
+        Ok(())
+    }
+    /// Reveal is separate from a use right. It requires a human recipient under S3 or
+    /// a creator-controller ceremony on a user-verified device; SC-1 hard floors still apply.
+    pub fn reveal(
+        &mut self,
+        verified: &VerifiedPolicy<'_>,
+        recipient: PrincipalId,
+        path: RecipientPath,
+        grant: Option<&VerifiedControllerGrant>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let p = verified.policy();
+        self.live(p, now, now)?;
+        if verified.at != now || verified.caller != recipient {
+            return Err(Error::denied("reveal policy binding"));
+        }
+        let r = p
+            .recipients
+            .iter()
+            .find(|r| r.principal == recipient)
+            .ok_or_else(|| Error::denied("reveal recipient"))?;
+        let mut path = path;
+        path.mode = CarryMode::S3;
+        path.agent = r.agent;
+        check_recipient(&p.evidence, path)?;
+        match p.reveal {
+            crate::policy::Reveal::Never => return Err(Error::denied("reveal never")),
+            crate::policy::Reveal::HumanRecipient if r.agent => {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+            crate::policy::Reveal::Controller => {
+                let g = grant
+                    .ok_or_else(|| Error::from(Outcome::CeremonyRequired))?
+                    .grant();
+                if g.kind != ControllerGrantKind::Reveal
+                    || g.creator != p.creator
+                    || g.handle != p.handle
+                    || g.generation != p.generation
+                    || g.recipient != recipient
+                    || g.expires <= now
+                    || g.use_name != "reveal"
+                {
+                    return Err(Outcome::CeremonyRequired.into());
+                }
+            }
+            _ => {}
+        }
+        self.record_s3();
+        Ok(())
+    }
     pub fn relay(
         &mut self,
         parent: &VerifiedPolicy<'_>,
         child: &UsePolicy,
         input: &RelayContext<'_>,
+        ledger: &mut LeakageLedger,
         now: Timestamp,
     ) -> Result<RelayDecision> {
         let p = parent.policy();
@@ -466,6 +599,9 @@ impl UseState {
         {
             return Err(Error::denied("relay target or depth"));
         }
+        if matches!(input.target, RelayTarget::Role { .. }) && !input.role_membership_verified {
+            return Err(Error::denied("relay role membership not established"));
+        }
         if !input.consent {
             return Err(Outcome::DeclinedByRecipientPolicy.into());
         }
@@ -478,20 +614,53 @@ impl UseState {
         {
             return Err(Error::denied("relay principal mismatch"));
         }
-        check_recipient(&p.evidence, input.path)?;
-        if child.budget.mode != BudgetMode::Partitioned
-            || child.budget.count != Some(input.grant.size)
-            || child.budget.slices != vec![input.grant.clone()]
+        for clause in &policy.uses {
+            let mut path = input.path;
+            path.mode = if clause.class == UseClass::Mediated(MraClass::Mra4) {
+                CarryMode::S2Contained
+            } else {
+                CarryMode::S2Bound
+            };
+            path.agent = policy.recipients[0].agent;
+            path.veiled = clause.class == UseClass::Veiled;
+            path.signed_same_host_ack = policy.acknowledgments.same_host_custody;
+            path.require_attested = policy.require_attested;
+            check_recipient(
+                &policy.evidence.with_observed(input.observed_capabilities)?,
+                path,
+            )?;
+        }
+        let uncounted = p.budget.mode == BudgetMode::None
+            && child.budget.mode == BudgetMode::None
+            && input.grant.size == 0;
+        if !uncounted
+            && (child.budget.mode != BudgetMode::Partitioned
+                || child.budget.count != Some(input.grant.size)
+                || child.budget.slices != vec![input.grant.clone()])
         {
             return Err(Error::denied("child requires its transferred partition"));
         }
+        if ledger.id() != p.lineage {
+            return Err(Error::denied("wrong relay lineage"));
+        }
+        let mut next_ledger = ledger.clone();
+        next_ledger.transfer(
+            input.leakage.source,
+            input.source_custodian,
+            input.leakage.child,
+            input.grant.custodian,
+            input.leakage.bits,
+        )?;
         let mut counts = self.counts.clone();
         match counts.mode() {
-            BudgetMode::Partitioned => counts.transfer(
-                input.source_custodian,
-                input.source_slice,
-                input.grant.clone(),
-            )?,
+            BudgetMode::Partitioned => {
+                counts.transfer(
+                    input.source_custodian,
+                    input.source_slice,
+                    input.grant.clone(),
+                )?;
+                counts.export_slice(input.grant.id)?;
+            }
             BudgetMode::Sequenced => {
                 let (expected, at) = input
                     .register
@@ -504,20 +673,27 @@ impl UseState {
                     true,
                 )?;
             }
-            BudgetMode::None => {
-                return Err(Error::denied(
-                    "uncounted relay must not invent counted allowance",
-                ));
-            }
+            BudgetMode::None => {}
         }
         self.counts = counts;
+        *ledger = next_ledger;
         Ok(RelayDecision {
             policy,
             transferred: input.grant.size,
         })
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct LeakTransfer {
+    pub source: SliceId,
+    pub child: SliceId,
+    pub bits: u32,
+}
 pub struct RelayContext<'a> {
+    pub observed_capabilities: &'a crate::custody::CapabilityEvidence,
+    pub leakage: LeakTransfer,
+    /// Verified current role membership when target is a role; ignored for exact principals.
+    pub role_membership_verified: bool,
     pub target: &'a RelayTarget,
     pub share_authorized: bool,
     pub consent: bool,

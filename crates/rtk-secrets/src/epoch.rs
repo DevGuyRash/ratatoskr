@@ -131,12 +131,14 @@ impl VerifierState {
         if self.halted {
             return Err(Error::policy("verifier halted: conflicting anchors"));
         }
+        // None means the driver could not obtain the current online quorum; this is
+        // the secret budget authority being unreachable, not a signature verdict.
         let p = proof.ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?;
         if p.epoch != self.epoch || p.command != command {
             return Err(Outcome::EpochStale.into());
         }
         if !p.signers.is_subset(&self.set.members) || p.signers.len() < self.set.threshold {
-            return Err(Outcome::SecretBudgetUnreachable.into());
+            return Err(Error::denied("invalid or insufficient V quorum proof"));
         }
         Ok(())
     }

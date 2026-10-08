@@ -101,8 +101,12 @@ pub fn adapter() -> AdapterAdmission {
         whole_value_candidate: false,
     }
 }
+pub static OBSERVED: std::sync::LazyLock<CapabilityEvidence> =
+    std::sync::LazyLock::new(|| policy().evidence);
 pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission) -> UseContext<'a> {
     UseContext {
+        observed_capabilities: &OBSERVED,
+        operation_effect: EffectClass::E1,
         custody: Custody {
             class: CustodianClass::Sc2,
             basis: ClassBasis::Declared,
@@ -158,8 +162,11 @@ pub fn attestation(key: &rtk_crypto::SigningKey) -> passport::CellAttestation {
         verified: true,
     }
 }
+static RELAY_SIGNERS: std::sync::LazyLock<BTreeMap<CustodianId, rtk_crypto::VerifyingKey>> =
+    std::sync::LazyLock::new(BTreeMap::new);
 pub fn verification(key: &rtk_crypto::SigningKey) -> PolicyVerification<'static> {
     PolicyVerification {
+        relay_signers: &RELAY_SIGNERS,
         now: now(),
         caller: principal(2),
         holder: key.verifying_key().to_bytes(),

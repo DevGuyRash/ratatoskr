@@ -30,16 +30,18 @@ fn confinement() -> AuthorityConfinement {
         issuer_scope_within_operation_set: true,
     }
 }
-fn admitted() -> AdmittedUse {
+fn admitted(n: u8) -> AdmittedUse {
     AdmittedUse {
         handle: policy().handle,
+        lineage: policy().lineage,
+        policy_digest: [1; 32],
         class: UseClass::Mediated(MraClass::Mra3),
         charged: true,
         count: SpendStamp::Uncounted,
         credential: CredentialAction::UseAtGate,
         reveal_equivalent: false,
         write_residual: false,
-        release: ReleaseId([1; 16]),
+        release: ReleaseId([n; 16]),
     }
 }
 fn start(book: &mut IssuanceBook, n: u8) {
@@ -51,7 +53,7 @@ fn start(book: &mut IssuanceBook, n: u8) {
             lineage: LineageId::from_bytes([1; 16]),
         },
         protocol(),
-        &admitted(),
+        &admitted(n),
         &confinement(),
         [1; 32],
         now(),
@@ -171,4 +173,40 @@ fn authority_confinement_lifetime_abort_and_monitor_refusals() {
         BTreeSet::from([AuthorityHandleId([2; 32])])
     );
     assert!(AuthorityMonitor::new(DurationMs::from_mins(16), now()).is_err());
+}
+
+#[test]
+fn aborted_inflight_authority_stays_quarantined_and_passport_admission_is_single_instance() {
+    let mut b = IssuanceBook::default();
+    start(&mut b, 1);
+    let id = IssuanceId([1; 16]);
+    assert!(
+        b.start(
+            Intent {
+                instance: IssuanceId([9; 16]),
+                issuer: "issuer".into(),
+                idempotency_key: Some("duplicate".into()),
+                lineage: policy().lineage
+            },
+            protocol(),
+            &admitted(1),
+            &confinement(),
+            [1; 32],
+            now()
+        )
+        .is_err()
+    );
+    b.step(id, "mint", PolicyStep::Fresh, [1; 32]).unwrap();
+    assert_eq!(
+        b.step(id, "mint", PolicyStep::RevokedOrNarrowed, [1; 32])
+            .unwrap(),
+        IssuanceAction::SealAndRevoke
+    );
+    b.seal_during_abort(id, vec![handle(1)], &[], now())
+        .unwrap();
+    assert_eq!(b.abort_completed(id, true).unwrap(), Phase::IssuanceAborted);
+    assert!(b.closure_open(id, now()).unwrap());
+    assert!(b.authority_possibly_live(policy().lineage, now()));
+    b.confirm_revoked(AuthorityHandleId([1; 32]), true).unwrap();
+    assert!(!b.closure_open(id, now()).unwrap());
 }

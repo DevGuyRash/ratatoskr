@@ -1,0 +1,491 @@
+mod common;
+use common::*;
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_policy::CapabilityIssuer;
+use rtk_proto::{ExtKey, ExternalClass, Signed, UseEffect};
+use rtk_secrets::{budget::*, ledger::*, machine::*, passport::*, policy::*, *};
+use rtk_types::*;
+use std::collections::BTreeMap;
+fn run(
+    p: &UsePolicy,
+    s: &mut UseState,
+    l: &mut LeakageLedger,
+    c: &UseContext<'_>,
+    n: u8,
+    at: Timestamp,
+) -> rtk_secrets::Result<AdmittedUse> {
+    let mut rng = SeededRng::from_seed([2; 32]);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        at,
+        p.expires,
+        &mut rng,
+    )?;
+    let mut verification = verification(&key);
+    verification.now = at;
+    verification.revocation_as_of = c.revocation_as_of;
+    let verified = cred.verify(issuer.root().unwrap(), &verification)?;
+    let mut req = request(p, &key, n).statement;
+    if p.uses[0].effect != EffectClass::E1 {
+        req.effect = UseEffect::Journaled {
+            class: if p.uses[0].effect == EffectClass::E2 {
+                ExternalClass::E2
+            } else {
+                ExternalClass::E3
+            },
+            attempt_id: AttemptId::from_bytes([n; 16]),
+            ext_key: ExtKey([n; 32]),
+        };
+    }
+    let req = Signed::sign(req, &key).unwrap();
+    let mut att = attestation(&key);
+    att.valid_until = p.expires;
+    let mut book = PassportBook::default();
+    let passport = book.redeem(&req, &att, principal(2), req.statement.request_id, at)?;
+    s.admit(&verified, &passport, c, l, at)
+}
+fn grant(p: &UsePolicy, kind: ControllerGrantKind) -> VerifiedControllerGrant {
+    let mut rng = SeededRng::from_u64(300);
+    let key = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let g = ControllerGrant {
+        acknowledgment: match kind {
+            ControllerGrantKind::PassThrough => "acknowledged: reveal-equivalent",
+            ControllerGrantKind::HighValueWrite => {
+                "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
+            }
+            ControllerGrantKind::Reveal => "reveal",
+        }
+        .into(),
+        kind,
+        creator: p.creator,
+        handle: p.handle,
+        generation: p.generation,
+        recipient: principal(2),
+        destination: destination(),
+        use_name: p.uses[0].name.clone(),
+        expires: p.expires,
+    };
+    VerifiedControllerGrant::verify(
+        &Signed::sign(g, &key).unwrap(),
+        &ControllerEvidence {
+            creator: p.creator,
+            key: key.verifying_key(),
+            human: true,
+            separation: ControllerSeparation::Cc2,
+            user_verified: true,
+            ceremony_completed: true,
+        },
+        now(),
+    )
+    .unwrap()
+}
+#[test]
+fn high_value_twin_charged_fallback_and_expiring_write_decisions() {
+    let mut p = policy();
+    p.high_value = true;
+    let d = destination();
+    let mut a = adapter();
+    a.safe_idempotent_read = false;
+    let mut c = context(&d, &a);
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    assert_eq!(
+        run(&p, &mut state, &mut l, &c, 1, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    assert_eq!(state.counts().remaining(CustodianId([1; 32])), Some(100));
+    let g = grant(&p, ControllerGrantKind::HighValueWrite);
+    c.grant = Some(&g);
+    let result = run(&p, &mut state, &mut l, &c, 2, now()).unwrap();
+    assert!(result.charged && result.write_residual);
+    assert_eq!(l.reserved_factor(), 2);
+    a.issuer_expiring_credentials = true;
+    let c = context(&d, &a);
+    let mut state = UseState::new(&p, now()).unwrap();
+    let result = run(&p, &mut state, &mut ledger(), &c, 1, now()).unwrap();
+    assert!(
+        matches!(result.credential,CredentialAction::MintExpiring{high_value:true,lifetime} if lifetime<=p.expires.saturating_since(now()))
+    );
+    a.safe_idempotent_read = true;
+    a.issuer_can_mint_twin = true;
+    let c = context(&d, &a);
+    assert!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .is_err()
+    );
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra2);
+    p.uses[0].twin = Some(VersionId([2; 16]));
+    a.twin_available = true;
+    let c = context(&d, &a);
+    assert!(
+        !run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .unwrap()
+        .charged
+    );
+    a.persistent_twin_mismatch = true;
+    let c = context(&d, &a);
+    let result = run(
+        &p,
+        &mut UseState::new(&p, now()).unwrap(),
+        &mut ledger(),
+        &c,
+        1,
+        now(),
+    )
+    .unwrap();
+    assert!(result.charged);
+    assert_eq!(result.class, UseClass::Mediated(MraClass::Mra3));
+}
+#[test]
+fn pass_through_requires_exact_controller_grant_and_records_reveal() {
+    let mut p = policy();
+    p.uses[0].name = "http-header".into();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    p.uses[0].form = UseForm::Contained {
+        form: ContainedForm::HttpHeader,
+        position: "Authorization".into(),
+        method: None,
+        path_prefix: None,
+    };
+    p.acknowledgments.reveal_equivalent = true;
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    let mut state = UseState::new(&p, now()).unwrap();
+    assert_eq!(
+        run(&p, &mut state, &mut ledger(), &c, 1, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    let g = grant(&p, ControllerGrantKind::PassThrough);
+    c.grant = Some(&g);
+    assert!(
+        run(&p, &mut state, &mut ledger(), &c, 2, now())
+            .unwrap()
+            .reveal_equivalent
+    );
+    assert!(state.revealed_agents().contains(&principal(2)));
+    assert!(state.rotate_at_source());
+    let mut rotated = p.clone();
+    rotated.generation = Generation(2);
+    state.rotate_policy(&rotated, false, now()).unwrap();
+    assert!(state.revealed_agents().is_empty());
+    c.release = ReleaseId([3; 16]);
+    assert_eq!(
+        run(&rotated, &mut state, &mut ledger(), &c, 3, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    p.high_value = true;
+    assert!(p.validate(now()).is_err());
+    let mut rng = SeededRng::from_u64(400);
+    let key = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let signed = Signed::sign(g.grant().clone(), &key).unwrap();
+    let mut evidence = ControllerEvidence {
+        creator: p.creator,
+        key: key.verifying_key(),
+        human: false,
+        separation: ControllerSeparation::Cc2,
+        user_verified: true,
+        ceremony_completed: true,
+    };
+    assert!(VerifiedControllerGrant::verify(&signed, &evidence, now()).is_err());
+    evidence.human = true;
+    evidence.separation = ControllerSeparation::Cc3;
+    assert!(VerifiedControllerGrant::verify(&signed, &evidence, now()).is_err());
+}
+#[test]
+fn every_use_gate_refuses_before_count_and_ledger_spend() {
+    let mut p = policy();
+    p.uses[0].effect = EffectClass::E3;
+    let d = destination();
+    let a = adapter();
+    for gate in 0..9 {
+        let mut c = context(&d, &a);
+        let mut state = UseState::new(&p, now()).unwrap();
+        match gate {
+            0 => c.authority_allowed = false,
+            1 => c.approvals_satisfied = false,
+            2 => c.andon_clear = false,
+            3 => c.journal_acknowledged = false,
+            4 => c.network_policy_allowed = false,
+            5 => c.enforcement = EnforcementClass::X0,
+            6 => c.custody.class = CustodianClass::Sc3,
+            7 => state.revoke(),
+            _ => state.burn(),
+        };
+        let mut l = ledger();
+        assert!(
+            run(&p, &mut state, &mut l, &c, 1, now()).is_err(),
+            "gate {gate}"
+        );
+        assert_eq!(state.counts().remaining(CustodianId([1; 32])), Some(100));
+        assert_eq!(l.spent_factor(), 1);
+        assert_eq!(l.reserved_factor(), 1);
+    }
+    let c = context(&d, &a);
+    let at = now().saturating_add(DurationMs::from_mins(6));
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            at
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let mut p = policy();
+    p.uses[0].class = UseClass::Veiled;
+    p.uses[0].form = UseForm::Veiled {
+        form: ContainedForm::Env,
+    };
+    p.uses[0].destination = Destination::Executable {
+        digest: [4; 32],
+        arguments: vec![],
+    };
+    let mut c = context(&p.uses[0].destination, &a);
+    c.veiled_cell_available = false;
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    c.veiled_cell_available = true;
+    let mut low = LeakageLedger::new(p.lineage, 20, 80, None).unwrap();
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut low,
+            &c,
+            1,
+            now()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::SecretBudgetZeroVeiledRefused
+    );
+}
+#[test]
+fn appendix_g_predicates_reserve_before_request_and_exhaust_exactly() {
+    let mut p = policy();
+    p.uses[0].charged = true;
+    p.uses[0].rate = None;
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    let mut s = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    let mut requests = 0;
+    for n in 1..=48 {
+        c.release = ReleaseId([n; 16]);
+        run(&p, &mut s, &mut l, &c, n, now()).unwrap();
+        requests += 1;
+        l.consume(c.release).unwrap();
+        assert_eq!(l.spent_bits(), n as f64);
+    }
+    c.release = ReleaseId([49; 16]);
+    assert_eq!(
+        run(&p, &mut s, &mut l, &c, 49, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(requests, 48);
+    assert_eq!(l.recovery_probability(), 2f64.powi(-80));
+    l.register_non_independent(128).unwrap();
+    assert_eq!(
+        run(&p, &mut s, &mut l, &c, 50, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+}
+#[test]
+fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
+    let mut rng = SeededRng::from_u64(80);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let p = policy();
+    let c = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let mut check = verification(&key);
+    check.relay = true;
+    let v = c.verify(issuer.root().unwrap(), &check).unwrap();
+    let mut child = p.clone();
+    child.depth = 1;
+    child.recipients = vec![Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: CustodianId([2; 32]),
+    }];
+    let grant = SliceGrant {
+        id: SliceId([2; 16]),
+        custodian: CustodianId([2; 32]),
+        size: 2,
+    };
+    child.budget = BudgetPolicy {
+        mode: BudgetMode::Partitioned,
+        count: Some(2),
+        slices: vec![grant.clone()],
+    };
+    let mut input = RelayContext {
+        observed_capabilities: &OBSERVED,
+        leakage: LeakTransfer {
+            source: SliceId([1; 16]),
+            child: SliceId([2; 16]),
+            bits: 12,
+        },
+        role_membership_verified: false,
+        target: &rtk_proto::RelayTarget::Principal(principal(3)),
+        share_authorized: true,
+        consent: true,
+        source_custodian: CustodianId([1; 32]),
+        source_slice: SliceId([1; 16]),
+        grant,
+        register: None,
+        revocation_as_of: now(),
+        path: recipient_path(),
+    };
+    let mut s = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    s.relay(&v, &child, &input, &mut l, now()).unwrap();
+    assert_eq!(s.counts().remaining(CustodianId([1; 32])), Some(98));
+    assert_eq!(l.slice_cap(SliceId([1; 16])), Some(36));
+    assert_eq!(l.slice_cap(SliceId([2; 16])), Some(12));
+    for failure in 0..5 {
+        let mut s = UseState::new(&p, now()).unwrap();
+        let mut l = ledger();
+        let mut wider = child.clone();
+        match failure {
+            0 => wider.expires = Timestamp::from_millis(p.expires.as_millis() + 1),
+            1 => wider.depth = 0,
+            2 => input.consent = false,
+            3 => {
+                input.consent = true;
+                input.share_authorized = false;
+            }
+            _ => {
+                input.share_authorized = true;
+                input.path.enforcement = EnforcementClass::X0;
+            }
+        }
+        assert!(s.relay(&v, &wider, &input, &mut l, now()).is_err());
+        assert_eq!(s.counts().remaining(CustodianId([1; 32])), Some(100));
+        assert_eq!(l.slice_cap(SliceId([1; 16])), Some(48));
+    }
+    let signer = SigningKey::generate(&mut rng, KeyClass::Device);
+    let cert = Signed::sign(
+        RelayCertificate {
+            source: CustodianId([1; 32]),
+            parent_digest: p.digest().unwrap(),
+            child: child.clone(),
+            target: rtk_proto::RelayTarget::Principal(principal(3)),
+            at: now(),
+        },
+        &signer,
+    )
+    .unwrap();
+    let token = rtk_policy::CapabilityToken::from_bytes(c.token().to_bytes()).unwrap();
+    let delegated = PolicyCredential::from_relay(p.clone(), vec![cert], token).unwrap();
+    let signers = BTreeMap::from([(CustodianId([1; 32]), signer.verifying_key())]);
+    let mut verification = verification(&key);
+    verification.caller = principal(3);
+    verification.relay_signers = &signers;
+    delegated
+        .verify(issuer.root().unwrap(), &verification)
+        .unwrap();
+}
+
+#[test]
+fn unreviewed_adapter_requires_explicit_mra4_and_floor_evidence_cannot_be_suppressed() {
+    let mut p = policy();
+    let d = destination();
+    let mut a = adapter();
+    a.reviewed = false;
+    let c = context(&d, &a);
+    assert!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .is_err()
+    );
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    p.acknowledgments.reveal_equivalent = true;
+    let g = grant(&p, ControllerGrantKind::PassThrough);
+    let mut c = context(&d, &a);
+    c.grant = Some(&g);
+    assert!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .unwrap()
+        .reveal_equivalent
+    );
+    let mut observed = p.evidence.clone();
+    observed.destination_mints = true;
+    c.observed_capabilities = &observed;
+    c.custody.class = CustodianClass::Sc1;
+    assert!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            2,
+            now()
+        )
+        .is_err()
+    );
+}

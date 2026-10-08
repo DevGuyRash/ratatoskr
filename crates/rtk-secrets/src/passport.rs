@@ -31,6 +31,9 @@ impl VerifiedPassport<'_> {
     }
 }
 impl PassportBook {
+    /// This book is the authoritative nonce tombstone store, including rejected uses.
+    /// Persist it even when admission fails; restore it only from the anchored custodian
+    /// snapshot. UseState also prevents reuse of a borrowed VerifiedPassport in memory.
     /// Recompute all admission decisions after this check. Persist nonce consumption with the
     /// use's reservation before execution. A rejected use may consume a nonce, never a use.
     pub fn redeem<'a>(

@@ -71,7 +71,7 @@ struct CountSlice {
 pub enum SpendStamp {
     Uncounted,
     Partitioned { slice: SliceId, ordinal: u64 },
-    Sequenced { slot: u64, seq: Seq },
+    Sequenced { slot: u64, seq: Seq, uses: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +190,7 @@ impl CountBudget {
         let stamp = SpendStamp::Sequenced {
             slot: self.next_slot,
             seq: at,
+            uses,
         };
         self.next_slot = end;
         self.seq = Some(at);
@@ -231,6 +232,19 @@ impl CountBudget {
         );
         Ok(())
     }
+    /// Move a newly transferred slice to a child's independent count state. Retain a
+    /// zero-allowance tombstone here so its ID can never be reused or spent by the parent.
+    pub(crate) fn export_slice(&mut self, id: SliceId) -> Result<()> {
+        let s = self
+            .slices
+            .get_mut(&id)
+            .ok_or_else(|| Error::denied("unknown exported slice"))?;
+        if s.next_ordinal != 1 {
+            return Err(Error::denied("exported slice already spent"));
+        }
+        s.remaining = 0;
+        Ok(())
+    }
     /// Restoration destroys local slices; sequenced state lives at the register, not here.
     pub fn discard_restored_slices(&mut self, custodian: CustodianId) {
         for s in self.slices.values_mut().filter(|s| s.owner == custodian) {
@@ -246,6 +260,7 @@ impl CountBudget {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SpendAudit {
     seen: BTreeSet<(Option<SliceId>, u64)>,
+    ranges: BTreeMap<u64, u64>,
     contradicted: bool,
 }
 impl SpendAudit {
@@ -256,7 +271,30 @@ impl SpendAudit {
         let key = match stamp {
             SpendStamp::Uncounted => return Ok(()),
             SpendStamp::Partitioned { slice, ordinal } => (Some(slice), ordinal),
-            SpendStamp::Sequenced { slot, .. } => (None, slot),
+            SpendStamp::Sequenced { slot, uses, .. } => {
+                let end = slot
+                    .checked_add(uses)
+                    .filter(|_| uses > 0)
+                    .ok_or_else(|| Error::malformed("invalid reservation range"))?;
+                if self
+                    .ranges
+                    .range(..=slot)
+                    .next_back()
+                    .is_some_and(|(_, end)| *end > slot)
+                    || self
+                        .ranges
+                        .range(slot..)
+                        .next()
+                        .is_some_and(|(start, _)| *start < end)
+                {
+                    self.contradicted = true;
+                    return Err(Error::policy(
+                        "contradicted: overlapping winning reservations",
+                    ));
+                }
+                self.ranges.insert(slot, end);
+                return Ok(());
+            }
         };
         if !self.seen.insert(key) {
             self.contradicted = true;

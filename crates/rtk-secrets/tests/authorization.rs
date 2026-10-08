@@ -146,3 +146,128 @@ fn policy_tail_and_raw_crypto_refusals() {
     child.expires = Timestamp::from_millis(base.expires.as_millis() + 1);
     assert!(base.intersect(&child, now()).is_err());
 }
+
+#[test]
+fn passport_tampering_wrong_request_and_unattested_keys_refused() {
+    let mut rng = SeededRng::from_u64(777);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let p = policy();
+    let request = request(&p, &key, 1);
+    let mut a = attestation(&key);
+    let mut book = PassportBook::default();
+    assert!(
+        book.redeem(
+            &request,
+            &a,
+            principal(3),
+            request.statement.request_id,
+            now()
+        )
+        .is_err()
+    );
+    assert!(
+        book.redeem(
+            &request,
+            &a,
+            principal(2),
+            RequestId::from_bytes([2; 16]),
+            now()
+        )
+        .is_err()
+    );
+    let mut changed = request.clone();
+    changed.statement.nonce = [9; 32];
+    assert_eq!(
+        book.redeem(
+            &changed,
+            &a,
+            principal(2),
+            request.statement.request_id,
+            now()
+        )
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let mut changed = request.statement.clone();
+    changed.clause = "another clause".into();
+    let changed = rtk_proto::Signed::sign(changed, &key).unwrap();
+    assert!(
+        book.redeem(
+            &changed,
+            &a,
+            principal(2),
+            request.statement.request_id,
+            now()
+        )
+        .is_err()
+    );
+    a.verified = false;
+    assert!(
+        book.redeem(
+            &request,
+            &a,
+            principal(2),
+            request.statement.request_id,
+            now()
+        )
+        .is_err()
+    );
+    for format in [
+        DecryptionFormat::Age,
+        DecryptionFormat::Hpke,
+        DecryptionFormat::OpenPgp {
+            integrity_protected: true,
+        },
+    ] {
+        assert_eq!(
+            check_decryption(format, false, true).unwrap_err().outcome(),
+            Outcome::DecryptFailed
+        );
+        assert_eq!(
+            check_decryption(format, true, false).unwrap_err().outcome(),
+            Outcome::DecryptFailed
+        );
+    }
+    assert_eq!(
+        check_decryption(
+            DecryptionFormat::OpenPgp {
+                integrity_protected: false
+            },
+            true,
+            true
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::DecryptFailed
+    );
+    for output in [
+        CryptoOutput::PublicSignature,
+        CryptoOutput::Mac,
+        CryptoOutput::Otp,
+        CryptoOutput::Decryption,
+    ] {
+        assert_ne!(
+            crypto_output(rtk_secrets::ledger::Tier::L, output),
+            OutputDisposition::ReturnPublic
+        );
+    }
+    let p = policy();
+    assert_eq!(
+        p.clause("not-admitted")
+            .err()
+            .unwrap()
+            .outcome()
+            .to_string(),
+        "secret-use-denied: outside adapter"
+    );
+}
+proptest::proptest! {
+    #[test]
+    fn policy_parser_and_validation_never_panic(mutations in proptest::collection::vec((proptest::prelude::any::<usize>(),proptest::prelude::any::<u8>()),0..10)) {
+        let mut bytes=rtk_codec::to_vec(&policy()).unwrap();
+        for (at,value) in mutations {let n=bytes.len();bytes[at%n]=value;}
+        if let Ok(p)=rtk_codec::from_slice::<UsePolicy>(&bytes) {let _=p.validate(now());let _=p.digest();}
+    }
+}

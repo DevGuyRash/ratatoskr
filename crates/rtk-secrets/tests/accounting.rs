@@ -307,3 +307,25 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn audit_detects_overlapping_multi_use_sequenced_transfers() {
+    let mut audit = SpendAudit::default();
+    audit
+        .observe(SpendStamp::Sequenced {
+            slot: 0,
+            seq: Seq(1),
+            uses: 4,
+        })
+        .unwrap();
+    assert!(
+        audit
+            .observe(SpendStamp::Sequenced {
+                slot: 2,
+                seq: Seq(2),
+                uses: 3
+            })
+            .is_err()
+    );
+    assert!(audit.contradicted());
+}

@@ -46,6 +46,24 @@ impl CapabilityEvidence {
             KindBasis::CreatorDeclared
         })
     }
+    /// Merge independent observations from the custodian's reviewed adapter/issuer registry.
+    /// An owner-signed declaration can add a floor, never suppress observed capability.
+    pub fn with_observed(&self, observed: &Self) -> Result<Self> {
+        let mut e = self.clone();
+        if let Some(kind) = observed.recognized_kind {
+            if kind != e.kind {
+                return Err(Error::denied("recognized format contradicts declared kind"));
+            }
+            e.recognized_kind = Some(kind);
+        }
+        e.policy_decrypts |= observed.policy_decrypts;
+        e.policy_mints |= observed.policy_mints;
+        e.destination_mints |= observed.destination_mints;
+        e.issuer_scope_mints |= observed.issuer_scope_mints;
+        e.creator_declares_minting |= observed.creator_declares_minting;
+        e.production |= observed.production;
+        Ok(e)
+    }
     pub fn hard_floor(&self) -> bool {
         self.kind == SecretKind::DecryptionKey
             || self.policy_decrypts
@@ -137,7 +155,13 @@ pub fn check_recipient(evidence: &CapabilityEvidence, path: RecipientPath) -> Re
         return Err(Error::denied("SC-1 capability permits only bound use"));
     }
     if path.mode == CarryMode::S3 {
+        if evidence.hard_floor() && path.custody.class != CustodianClass::Sc1 {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         return Ok(());
+    }
+    if path.veiled && evidence.floor(false) == CustodianClass::Sc1 && !path.signed_same_host_ack {
+        return Err(Outcome::UnsupportedForRecipient.into());
     }
     if path.enforcement == EnforcementClass::X0
         || path.custody.class == CustodianClass::Sc3

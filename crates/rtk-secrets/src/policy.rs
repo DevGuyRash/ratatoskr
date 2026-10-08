@@ -238,7 +238,9 @@ impl UsePolicy {
                         operation,
                         domain,
                     },
-                    UseClass::Mediated(MraClass::Mra1 | MraClass::Mra2 | MraClass::Mra3),
+                    UseClass::Mediated(
+                        MraClass::Mra1 | MraClass::Mra2 | MraClass::Mra3 | MraClass::Mra4,
+                    ),
                 ) => {
                     if adapter.is_empty()
                         || operation.is_empty()
@@ -282,6 +284,17 @@ impl UsePolicy {
                     }
                 }
                 _ => return Err(Error::policy("use form and admission class disagree")),
+            }
+            if u.class == UseClass::Mediated(MraClass::Mra4) {
+                if self.high_value || self.evidence.hard_floor() {
+                    return Err(Error::denied("pass-through forbidden for this capability"));
+                }
+                if u.rate.is_none() {
+                    return Err(Error::bound(Param::SecretUseRate));
+                }
+                if agent && !self.acknowledgments.reveal_equivalent {
+                    return Err(Error::policy("reveal-equivalent acknowledgment required"));
+                }
             }
             if u.class == UseClass::Mediated(MraClass::Mra3)
                 && agent
@@ -387,6 +400,8 @@ impl UsePolicy {
 pub struct PolicyCredential {
     policy: UsePolicy,
     token: CapabilityToken,
+    root_policy: Option<UsePolicy>,
+    relays: Vec<Signed<RelayCertificate>>,
 }
 impl PolicyCredential {
     pub fn mint(
@@ -412,10 +427,40 @@ impl PolicyCredential {
         let token = issuer
             .mint(&OperationRegistry::core(), now, &claims, rng)
             .map_err(|e| Error::from(e.outcome()))?;
-        Ok(Self { policy, token })
+        Ok(Self {
+            policy,
+            token,
+            root_policy: None,
+            relays: vec![],
+        })
     }
     pub fn from_parts(policy: UsePolicy, token: CapabilityToken) -> Self {
-        Self { policy, token }
+        Self {
+            policy,
+            token,
+            root_policy: None,
+            relays: vec![],
+        }
+    }
+    /// Restore a relay's root policy, custodian-signed transfer chain, and the child token
+    /// attenuated by `rtk-policy`. Verification authenticates every transfer and intersection.
+    pub fn from_relay(
+        root_policy: UsePolicy,
+        relays: Vec<Signed<RelayCertificate>>,
+        token: CapabilityToken,
+    ) -> Result<Self> {
+        let policy = relays
+            .last()
+            .ok_or_else(|| Error::denied("relay chain empty"))?
+            .statement
+            .child
+            .clone();
+        Ok(Self {
+            policy,
+            token,
+            root_policy: Some(root_policy),
+            relays,
+        })
     }
     pub fn policy(&self) -> &UsePolicy {
         &self.policy
@@ -429,6 +474,48 @@ impl PolicyCredential {
         input: &PolicyVerification<'_>,
     ) -> Result<VerifiedPolicy<'_>> {
         self.policy.validate(input.now)?;
+        let root_policy = self.root_policy.as_ref().unwrap_or(&self.policy);
+        let mut parent = root_policy;
+        for signed in &self.relays {
+            let cert = &signed.statement;
+            let key = input.relay_signers.get(&cert.source).ok_or_else(|| {
+                Error::denied("relay custodian signing key missing from KT evidence")
+            })?;
+            signed
+                .verify(key)
+                .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
+            if cert.parent_digest != parent.digest()?
+                || !parent.recipients.iter().any(|r| r.custodian == cert.source)
+                || cert.at > input.now
+                || cert.child.depth
+                    != parent
+                        .depth
+                        .checked_add(1)
+                        .ok_or_else(|| Error::denied("relay depth overflow"))?
+            {
+                return Err(Error::denied("relay certificate binding"));
+            }
+            let permission = parent
+                .relay
+                .as_ref()
+                .ok_or_else(|| Error::denied("parent not relayable"))?;
+            if parent.depth >= permission.maximum_depth
+                || !permission.targets.contains(&cert.target)
+            {
+                return Err(Error::denied("relay certificate target"));
+            }
+            if let RelayTarget::Principal(p) = cert.target
+                && !cert.child.recipients.iter().all(|r| r.principal == p)
+            {
+                return Err(Error::denied("relay recipient binding"));
+            }
+            parent.intersect(&cert.child, input.now)?;
+            parent = &cert.child;
+        }
+        if parent != &self.policy {
+            return Err(Error::denied("relay chain tip differs from policy"));
+        }
+
         crate::budget::check_freshness(
             input.revocation_as_of,
             input.now,
@@ -450,7 +537,7 @@ impl PolicyCredential {
             root,
             input.now,
             &operation,
-            &self.policy.audience()?,
+            &root_policy.audience()?,
             input.holder,
             input.revoked,
             input.revocation_as_of,
@@ -475,7 +562,9 @@ impl PolicyCredential {
         })
     }
 }
+/// Key bindings must come from authenticated KT, not from the relay certificate itself.
 pub struct PolicyVerification<'a> {
+    pub relay_signers: &'a BTreeMap<CustodianId, VerifyingKey>,
     pub now: Timestamp,
     pub caller: PrincipalId,
     pub holder: [u8; 32],
@@ -550,8 +639,11 @@ impl VerifiedControllerGrant {
         let grant = signed
             .verify(&evidence.key)
             .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
-        if grant.creator != evidence.creator || grant.expires <= now {
-            return Err(Outcome::CeremonyRequired.into());
+        if grant.creator != evidence.creator {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        if grant.expires <= now {
+            return Err(Error::denied("controller grant expired"));
         }
         let ack = match grant.kind {
             ControllerGrantKind::PassThrough => "acknowledged: reveal-equivalent",
@@ -591,4 +683,21 @@ impl VerifiedControllerGrant {
 }
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A custodian's signed assertion that transfer-before-emission completed under the
+/// anchored parent budget. It is not signed by an agent or a relay carrier. The driver
+/// signs this only after persisting `UseState::relay` and the lineage slice transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCertificate {
+    pub source: CustodianId,
+    pub parent_digest: [u8; 32],
+    pub child: UsePolicy,
+    pub target: RelayTarget,
+    pub at: Timestamp,
+}
+impl Statement for RelayCertificate {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.secret.relay-certificate", KeyClass::Device)
+    }
 }
