@@ -693,18 +693,18 @@ fn unsupported_external_controller_material_is_refused_until_its_verifier_exists
         credential_id: vec![1; 16],
         cose_key: vec![2; 32],
     };
-    assert_eq!(
-        apply_controller_change(&set, &ControllerSetChange::AddKey(passkey), &[],).unwrap_err(),
-        IdentityError::PolicyDenied
-    );
-    let openpgp = KeyMaterial::OpenPgp {
-        fingerprint: vec![3; 20],
-        primary: vec![4; 20],
-    };
-    assert_eq!(
-        apply_controller_change(&set, &ControllerSetChange::AddKey(openpgp), &[],).unwrap_err(),
-        IdentityError::PolicyDenied
-    );
+    for key in [
+        passkey,
+        KeyMaterial::OpenPgp {
+            fingerprint: vec![3; 20],
+            primary: vec![3; 20],
+        },
+    ] {
+        let error =
+            apply_controller_change(&set, &ControllerSetChange::AddKey(key), &[]).unwrap_err();
+        assert_eq!(error.outcome(), rtk_types::Outcome::CapabilityAbsent);
+        assert_eq!(error.to_string(), "capability-absent");
+    }
 }
 
 #[test]

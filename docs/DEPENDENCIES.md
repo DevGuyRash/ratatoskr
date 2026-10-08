@@ -524,3 +524,9 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Alternatives considered:** a local confusables table (rejected: it would drift from UTS #39); Unicode normalization alone (does not detect cross-script confusables).
 - **Attack surface:** consumes untrusted Unicode but is a `no_std`, `unsafe_code`-free table lookup with no I/O; namespace code limits the input through PRECIS and stores only the normalized form/skeleton.
 - **Features:** `default-features = false`; skeleton and security-profile modules only.
+
+### `rtk-identity` external-controller verifier requirements
+
+PRD §4.11 and spec 02 §3.10/T-BYO-2 require an adopted WebAuthn/COSE verifier that checks the statement-digest challenge, allowed algorithm, and signed user-presence/user-verification flags. The current `rtk-crypto` API does not supply it. OpenPGP controller verification also needs the authenticated full certificate and exact signing-key/subkey input at the evaluation boundary; `KeyMaterial::OpenPgp` currently carries fingerprints only. Until those inputs and verifiers are available, `rtk-identity` refuses these controller operations as `capability-absent`. SSH controller verification and SSH/OpenPGP identity attestations are exercised with reference-tool signatures in `crates/rtk-identity/tests/fixtures`.
+
+The remaining OpenPGP dependency request is a verifier for a submitted self-authenticating revocation signature, including its reason and creation time, for spec 02 T-BYO-15. Rejecting a certificate that already contains a revocation, as the current adopted wrapper does, is not that operation. These are requests for the existing `rtk-crypto`/protocol owners; no second cryptographic implementation is introduced in the identity decision crate.

@@ -254,7 +254,9 @@ fn verify_controller_signature(
             .is_ok())
         }
         (KeyMaterial::OpenPgp { .. }, ControllerSignature::OpenPgp(_))
-        | (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => Ok(false),
+        | (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => {
+            Err(IdentityError::ExternalControllerUnavailable)
+        }
         _ => Ok(false),
     }
 }
@@ -312,7 +314,7 @@ pub fn apply_controller_change(
     match change {
         ControllerSetChange::AddKey(key) => {
             if !supported(key) {
-                return Err(IdentityError::PolicyDenied);
+                return Err(IdentityError::ExternalControllerUnavailable);
             }
             if let KeyMaterial::Ed25519(candidate) = key
                 && device_keys.iter().any(|device| device == candidate)
@@ -336,7 +338,7 @@ pub fn apply_controller_change(
         }
         ControllerSetChange::ReplaceKey { old, new } => {
             if !supported(new) {
-                return Err(IdentityError::PolicyDenied);
+                return Err(IdentityError::ExternalControllerUnavailable);
             }
             if let KeyMaterial::Ed25519(candidate) = new
                 && device_keys.iter().any(|device| device == candidate)
@@ -543,7 +545,7 @@ pub fn evaluate_controller_change(
         .iter()
         .any(|key| !matches!(key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_)))
     {
-        return Err(IdentityError::PolicyDenied);
+        return Err(IdentityError::ExternalControllerUnavailable);
     }
     if statement.statement.principal != owner
         || *base_version != set.version()
@@ -844,7 +846,7 @@ pub fn default_org_managed_set(
     let mut ids = BTreeSet::new();
     for key in &keys {
         if !matches!(&key.key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_)) {
-            return Err(IdentityError::PolicyDenied);
+            return Err(IdentityError::ExternalControllerUnavailable);
         }
         let id = key
             .key
