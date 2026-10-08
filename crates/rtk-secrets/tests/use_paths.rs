@@ -449,6 +449,39 @@ fn appendix_g_predicates_reserve_commit_bytes_with_v_and_exhaust_exactly() {
             first_at: now(),
             bucket_width: DurationMs::from_millis(1),
         };
+        if n == 1 {
+            let mut wider = channel.clone();
+            wider.symbols = 4;
+            assert!(
+                book.reserve_use(cell, 1, &admitted, wider, &sources, &mut ledgers)
+                    .is_err()
+            );
+            let mut wrong_source = sources.clone();
+            wrong_source.get_mut(&p.lineage).unwrap().custodian = CustodianId([9; 32]);
+            assert!(
+                book.reserve_use(
+                    cell,
+                    1,
+                    &admitted,
+                    channel.clone(),
+                    &wrong_source,
+                    &mut ledgers
+                )
+                .is_err()
+            );
+            // Adversarial staging through the low-level API must not let a new S_C
+            // record adopt a debit consumed outside its authorized byte commit.
+            let mut consumed = ledgers.clone();
+            consumed
+                .get_mut(&p.lineage)
+                .unwrap()
+                .consume(c.release)
+                .unwrap();
+            assert!(
+                book.reserve_use(cell, 1, &admitted, channel.clone(), &sources, &mut consumed)
+                    .is_err()
+            );
+        }
         assert_eq!(
             book.reserve_use(cell, 1, &admitted, channel.clone(), &sources, &mut ledgers)
                 .unwrap(),
