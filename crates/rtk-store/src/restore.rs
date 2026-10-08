@@ -82,7 +82,8 @@ impl RestoreDecision {
     }
 }
 
-/// Durable broker-wide restore gate. The restore driver records its decision before serving.
+/// Durable primary-store restore gate. The driver records its decision on every primary
+/// shard before serving; service-level gates use the same decision.
 /// Changing it serializes with live transactions; clones and reopened stores see the same gate.
 /// Only the operator's restore/reconciliation driver may record `Serve`, after inspecting and
 /// replaying both journals. Per-request evidence-gap marks still require reconciliation.
