@@ -8,12 +8,17 @@
 
 mod common;
 
-use common::{Member, Pki, WAIT, direct_space, eventually, introduce};
+use std::collections::BTreeSet;
+
+use common::{CHARGE_E2, Member, Pki, WAIT, direct_space, eventually, introduce};
 use rtk_crypto::KeyStore;
 use rtk_env::failpoints::{self, Action};
-use rtk_proto::{BundleItem, DispatchPayload, Payload, PrincipalKind, UnverifiedBundle};
-use rtk_sdk::{BrokerClient, DEVICE_KEY, HistoryStatus, InboxState, SdkError};
-use rtk_types::{MessageRef, Outcome, Seq, SpaceId};
+use rtk_policy::Right;
+use rtk_proto::{Audience, BundleItem, DispatchPayload, Payload, PrincipalKind, UnverifiedBundle};
+use rtk_sdk::{
+    BrokerClient, DEVICE_KEY, EffectRunner, HistoryStatus, InboxState, RequestSpec, SdkError,
+};
+use rtk_types::{DurationMs, Generation, HasOutcome, MessageRef, Outcome, Seq, SpaceId, WakeLevel};
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -25,8 +30,18 @@ async fn offline_history(
     bob: &Member,
     count: usize,
 ) -> (SpaceId, Vec<MessageRef>) {
+    offline_history_at(pki, &pki.sqlite_broker(), alice, bob, count).await
+}
+
+/// As [`offline_history`], through `broker`.
+async fn offline_history_at(
+    pki: &Pki,
+    broker: &common::SqliteBroker,
+    alice: &Member,
+    bob: &Member,
+    count: usize,
+) -> (SpaceId, Vec<MessageRef>) {
     introduce(alice, bob).await;
-    let broker = pki.sqlite_broker();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
@@ -191,6 +206,99 @@ async fn a_bundle_older_than_the_importers_marks_is_stale_and_its_content_histor
         assert!(matches!(refused, SdkError::Outcome(Outcome::BundleStale)));
     }
     assert!(bob.endpoint.next_dispatch().await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 75, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 76, PrincipalKind::Human).await;
+    let broker = pki.sqlite_broker();
+    let (space, _) = offline_history_at(&pki, &broker, &alice, &bob, 0).await;
+    // While Bob is offline Alice sends a typed E2 request; it reaches him only in a bundle.
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (sent, request) = alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: CHARGE_E2.into(),
+            args: rtk_codec::to_vec(&3u32).unwrap(),
+            capability,
+            deadline: alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([bob.principal]),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(sent).await.unwrap();
+    a.close().await;
+    let bundle = alice
+        .endpoint
+        .export_bundle(
+            space,
+            Seq(message.seq.0 - 1),
+            rtk_proto::MAX_BUNDLE_LEN,
+            100_000,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    // Bob already holds newer authority than the exporter stamped.
+    bob.endpoint.apply_feeds(pki.feeds(5)).await.unwrap();
+    let imported = bob.endpoint.import_bundle(bundle).await.unwrap();
+    assert_eq!(imported.freshness, Some(Outcome::BundleStale));
+    let history = bob.endpoint.history(space).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .find(|entry| entry.message == message)
+            .map(|entry| entry.status.clone()),
+        Some(HistoryStatus::HistoryOnly)
+    );
+    // Not dispatched, not authorizing a tool, not claimable, not runnable (§5.1).
+    assert_eq!(
+        bob.endpoint.dispatch(message).await.unwrap_err().outcome(),
+        Outcome::BundleStale
+    );
+    assert_eq!(
+        bob.endpoint
+            .authorize_tool(message, CHARGE_E2.into(), rtk_codec::to_vec(&3u32).unwrap())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BundleStale
+    );
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let runner = EffectRunner::new(bob.endpoint.clone());
+    assert_eq!(
+        runner
+            .claim(&b, space, request, Generation(1))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BundleStale
+    );
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
