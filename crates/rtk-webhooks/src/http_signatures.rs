@@ -76,7 +76,12 @@ impl ReplayCache {
             capacity,
         })
     }
-    pub fn accept(&mut self, proof: &Verified, policy: Policy, now: Timestamp) -> Result<()> {
+    pub(crate) fn accept(
+        &mut self,
+        proof: &Verified,
+        policy: Policy,
+        now: Timestamp,
+    ) -> Result<()> {
         self.entries.retain(|_, until| now <= *until);
         let key = (proof.key_id.clone(), proof.nonce.clone());
         if self.entries.contains_key(&key) {

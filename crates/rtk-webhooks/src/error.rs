@@ -29,12 +29,18 @@ impl Error {
         )
     }
 
-    pub(crate) const fn policy(reason: &'static str) -> Self {
-        Self::new(Outcome::PolicyDenied, reason)
+    pub(crate) fn prohibited(id: &'static str) -> Self {
+        match id.parse() {
+            Ok(rule) => Self::new(
+                Outcome::ProhibitedCombination { rule },
+                "prohibited webhook combination",
+            ),
+            Err(_) => Self::malformed("unknown combination rule"),
+        }
     }
 
-    pub(crate) const fn target_unavailable(reason: &'static str) -> Self {
-        Self::new(Outcome::TargetUnavailable, reason)
+    pub(crate) const fn policy(reason: &'static str) -> Self {
+        Self::new(Outcome::PolicyDenied, reason)
     }
 
     pub(crate) const fn unknown(reason: &'static str) -> Self {
@@ -82,3 +88,9 @@ impl From<rtk_crypto::CryptoError> for Error {
 
 /// Result returned by this crate.
 pub type Result<T> = core::result::Result<T, Error>;
+
+impl From<rtk_crypto::PoolError> for Error {
+    fn from(value: rtk_crypto::PoolError) -> Self {
+        Self::new(value.outcome(), "bounded crypto pool")
+    }
+}

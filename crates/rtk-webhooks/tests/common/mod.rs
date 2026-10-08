@@ -31,6 +31,7 @@ impl MacAdapter for Custodian {
         id: &str,
         timestamp: &str,
         body: &[u8],
+        _: rtk_delivery::CallPermit,
     ) -> Result<[u8; 32]> {
         Ok(self.tag(MacInput::Standard {
             id,
@@ -49,4 +50,23 @@ pub fn now() -> rtk_types::Timestamp {
 }
 pub fn key() -> rtk_webhooks::Ed25519SigningKey {
     rtk_webhooks::Ed25519SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(1))
+}
+
+
+pub fn call_permit() -> rtk_delivery::CallPermit {
+    rtk_delivery::CallPermit {
+        attempt_id: rtk_types::AttemptId::from_bytes([1; 16]),
+        ext_key: rtk_proto::ExtKey([1; 32]),
+        claim_generation: rtk_types::Generation(1),
+    }
+}
+
+pub fn compute() -> std::sync::Arc<rtk_crypto::ComputePool> {
+    std::sync::Arc::new(
+        rtk_crypto::ComputePool::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::num::NonZeroUsize::new(16).unwrap(),
+        )
+        .unwrap(),
+    )
 }

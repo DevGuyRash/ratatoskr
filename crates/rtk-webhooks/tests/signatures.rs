@@ -26,7 +26,20 @@ async fn published_standard_webhooks_vectors_and_custodial_hmac() {
         let handle = SecretHandleId::from_bytes([1; 16]);
         let signer = WebhookSigner::CompatHmac(handle);
         let now = Timestamp::from_millis(ts.parse::<u64>().unwrap() * 1000);
-        assert_eq!(signer.sign(id, ts, body, &mac).await.unwrap(), expected);
+        assert_eq!(
+            signer
+                .sign(
+                    id,
+                    ts,
+                    body,
+                    &mac,
+                    &common::compute(),
+                    Some(common::call_permit())
+                )
+                .await
+                .unwrap(),
+            expected
+        );
         assert_eq!(
             verify(
                 id,
@@ -35,7 +48,8 @@ async fn published_standard_webhooks_vectors_and_custodial_hmac() {
                 body,
                 &[TrustedKey::CompatHmac(handle)],
                 now,
-                &mac
+                &mac,
+                &common::compute(),
             )
             .await
             .unwrap()
@@ -72,6 +86,7 @@ async fn published_standard_webhooks_vectors_and_custodial_hmac() {
         &[TrustedKey::Ed25519(pk)],
         now(),
         &NoMac,
+        &common::compute(),
     )
     .await
     .unwrap();
@@ -85,9 +100,17 @@ async fn raw_binary_rotation_and_freshness_are_strict() {
     let pk2 = second.verifying_key();
     let one = WebhookSigner::Ed25519(first);
     let two = WebhookSigner::Ed25519(second);
-    let headers = SignedWebhookHeaders::sign(&[&one, &two], "evt_1", now(), &[0, 255, 1], &NoMac)
-        .await
-        .unwrap();
+    let headers = SignedWebhookHeaders::sign(
+        &[&one, &two],
+        "evt_1",
+        now(),
+        &[0, 255, 1],
+        &NoMac,
+        &common::compute(),
+        None,
+    )
+    .await
+    .unwrap();
     let sig = format!("v9,invalid v1a,bad {}", headers.webhook_signature);
     for pk in [pk, pk2] {
         verify(
@@ -98,13 +121,17 @@ async fn raw_binary_rotation_and_freshness_are_strict() {
             &[TrustedKey::Ed25519(pk)],
             now(),
             &NoMac,
+            &common::compute(),
         )
         .await
         .unwrap();
     }
     for delta in [301, -301] {
         let ts = (1_614_265_330_i64 + delta).to_string();
-        let signature = one.sign("evt_1", &ts, b"body", &NoMac).await.unwrap();
+        let signature = one
+            .sign("evt_1", &ts, b"body", &NoMac, &common::compute(), None)
+            .await
+            .unwrap();
         assert!(
             verify(
                 "evt_1",
@@ -113,7 +140,8 @@ async fn raw_binary_rotation_and_freshness_are_strict() {
                 b"body",
                 &[TrustedKey::Ed25519(pk)],
                 now(),
-                &NoMac
+                &NoMac,
+                &common::compute(),
             )
             .await
             .is_err()
@@ -127,7 +155,8 @@ async fn raw_binary_rotation_and_freshness_are_strict() {
             &[0, 255, 1],
             &[TrustedKey::Ed25519(pk)],
             now(),
-            &NoMac
+            &NoMac,
+            &common::compute(),
         )
         .await
         .is_err()
@@ -140,7 +169,8 @@ async fn raw_binary_rotation_and_freshness_are_strict() {
             b"changed",
             &[TrustedKey::Ed25519(pk)],
             now(),
-            &NoMac
+            &NoMac,
+            &common::compute(),
         )
         .await
         .is_err()
@@ -263,6 +293,27 @@ fn rfc9421_b26_signature_base_matches_independent_vector() {
         data_encoding::BASE64.encode(&key.sign(base.as_bytes()).to_bytes()),
         "wqcAqbmYJ2ji2glfAMaRy4gruYYnx2nEFN2HN6jrnDnQCK1u02Gb04v9EDgwUPiu4A0w6vuQv5lIp5WPpBKRCw=="
     );
+    headers.insert("signature-input", input.parse().unwrap());
+    headers.insert("signature", "sig-b26=:wqcAqbmYJ2ji2glfAMaRy4gruYYnx2nEFN2HN6jrnDnQCK1u02Gb04v9EDgwUPiu4A0w6vuQv5lIp5WPpBKRCw==:".parse().unwrap());
+    assert!(
+        hs::verify(
+            &hs::Request {
+                method: &http::Method::POST,
+                uri: &"http://example.com/foo?param=Value&Pet=dog"
+                    .parse()
+                    .unwrap(),
+                headers: &headers,
+                body: b""
+            },
+            "test-key-ed25519",
+            Ed25519VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap(),
+            hs::Policy::default(),
+            &mut hs::ReplayCache::new(8).unwrap(),
+            Timestamp::from_millis(1_618_884_473_000)
+        )
+        .is_err(),
+        "an interoperable RFC example is not a holder proof under the stricter Ratatoskr profile"
+    );
 }
 
 proptest::proptest! {
@@ -278,6 +329,47 @@ proptest::proptest! {
 #[test]
 fn data_free_cloudevents_are_valid_but_dual_data_is_not() {
     use rtk_webhooks::cloudevents::CloudEvent;
-    CloudEvent::from_json(br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping"}"#).unwrap();
+    CloudEvent::from_json(
+        br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping"}"#,
+    )
+    .unwrap();
     assert!(CloudEvent::from_json(br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping","data":{},"data_base64":"eA=="}"#).is_err());
+}
+
+#[test]
+fn cloudevents_null_data_is_present_and_extensions_are_ce_typed() {
+    use rtk_webhooks::cloudevents::CloudEvent;
+    let event = CloudEvent::from_json(
+        br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping","data":null}"#,
+    )
+    .unwrap();
+    assert_eq!(event.data, Some(serde_json::Value::Null));
+    assert!(CloudEvent::from_json(br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping","data":null,"data_base64":"eA=="}"#).is_err());
+    assert!(
+        event
+            .with_extension("fraction", serde_json::json!(1.5))
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn signing_size_limit_precedes_the_custodian_call() {
+    let signer = WebhookSigner::CompatHmac(SecretHandleId::from_bytes([1; 16]));
+    let body = vec![0; rtk_types::defaults::INGEST_BODY_DECLARED_MAX as usize + 1];
+    let error = signer
+        .sign(
+            "event",
+            "1614265330",
+            &body,
+            &NoMac,
+            &common::compute(),
+            Some(common::call_permit()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.outcome(),
+        rtk_types::Outcome::BoundViolated {
+            parameter: rtk_types::Param::IngestBodyMaxSize
+        }
+    );
 }

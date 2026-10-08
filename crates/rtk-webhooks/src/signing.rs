@@ -48,6 +48,7 @@ pub trait MacAdapter: Send + Sync {
         id: &str,
         timestamp: &str,
         body: &[u8],
+        attempt: rtk_delivery::CallPermit,
     ) -> impl Future<Output = Result<[u8; 32]>> + Send;
     fn verify(
         &self,
@@ -66,6 +67,7 @@ impl MacAdapter for NoMac {
         _: &str,
         _: &str,
         _: &[u8],
+        _: rtk_delivery::CallPermit,
     ) -> Result<[u8; 32]> {
         Err(Error::new(
             rtk_types::Outcome::CapabilityAbsent,
@@ -81,11 +83,11 @@ impl MacAdapter for NoMac {
 }
 
 /// A per-registration key, separate from device/controller keys; zeroized by dalek on drop.
-pub struct Ed25519SigningKey(ed25519_dalek::SigningKey);
+pub struct Ed25519SigningKey(Box<ed25519_dalek::SigningKey>);
 impl Ed25519SigningKey {
     pub fn generate(rng: &mut dyn rtk_crypto::Rng) -> Self {
         let mut rng = rng;
-        Self(ed25519_dalek::SigningKey::generate(&mut rng))
+        Self(Box::new(ed25519_dalek::SigningKey::generate(&mut rng)))
     }
     /// Consumes a zeroizing Svix key (`seed || public key`). No secret text is returned.
     pub fn from_prefixed(text: Zeroizing<String>) -> Result<Self> {
@@ -105,7 +107,7 @@ impl Ed25519SigningKey {
             .try_into()
             .map_err(|_| Error::malformed("key length"))?;
         ed25519_dalek::SigningKey::from_keypair_bytes(pair)
-            .map(Self)
+            .map(|key| Self(Box::new(key)))
             .map_err(|_| Error::malformed("key pair"))
     }
     pub fn verifying_key(&self) -> Ed25519VerifyingKey {
@@ -192,14 +194,41 @@ impl WebhookSigner {
         timestamp: &str,
         body: &[u8],
         mac: &impl MacAdapter,
+        compute: &rtk_crypto::ComputePool,
+        attempt: Option<rtk_delivery::CallPermit>,
     ) -> Result<String> {
         validate_event_id(id)?;
         parse_timestamp(timestamp)?;
+        if body.len() > defaults::INGEST_BODY_DECLARED_MAX as usize {
+            return Err(Error::bound(rtk_types::Param::IngestBodyMaxSize));
+        }
         match self {
-            Self::Ed25519(key) => key.sign(id, timestamp, body),
+            Self::Ed25519(key) => {
+                let key = Ed25519SigningKey(key.0.clone());
+                let id = id.to_owned();
+                let timestamp = timestamp.to_owned();
+                let body = Zeroizing::new(body.to_vec());
+                compute
+                    .submit(move || key.sign(&id, &timestamp, &body))
+                    .map_err(Error::from)?
+                    .await
+                    .map_err(Error::from)?
+            }
             Self::CompatHmac(handle) => Ok(format!(
                 "v1,{}",
-                BASE64.encode(&mac.sign_webhook(*handle, id, timestamp, body).await?)
+                BASE64.encode(
+                    &mac.sign_webhook(
+                        *handle,
+                        id,
+                        timestamp,
+                        body,
+                        attempt.ok_or_else(|| Error::new(
+                            rtk_types::Outcome::JournalUnavailable,
+                            "webhook MAC requires journaled attempt"
+                        ))?
+                    )
+                    .await?
+                )
             )),
         }
     }
@@ -219,6 +248,8 @@ impl SignedWebhookHeaders {
         now: Timestamp,
         body: &[u8],
         mac: &impl MacAdapter,
+        compute: &rtk_crypto::ComputePool,
+        attempt: Option<rtk_delivery::CallPermit>,
     ) -> Result<Self> {
         if keys.is_empty() || keys.len() > 16 {
             return Err(Error::malformed("signing key count"));
@@ -226,7 +257,10 @@ impl SignedWebhookHeaders {
         let timestamp = (now.as_millis() / 1000).to_string();
         let mut signatures = Vec::with_capacity(keys.len());
         for key in keys {
-            signatures.push(key.sign(id, &timestamp, body, mac).await?);
+            signatures.push(
+                key.sign(id, &timestamp, body, mac, compute, attempt)
+                    .await?,
+            );
         }
         Ok(Self {
             webhook_id: id.to_owned(),
@@ -284,6 +318,7 @@ pub fn parse_signature_header(header: &str) -> Result<Vec<(SigningMode, Vec<u8>)
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn verify(
     id: &str,
     timestamp: &str,
@@ -292,6 +327,7 @@ pub async fn verify(
     keys: &[TrustedKey],
     now: Timestamp,
     mac: &impl MacAdapter,
+    compute: &rtk_crypto::ComputePool,
 ) -> Result<VerifiedWebhook> {
     let ts = parse_timestamp(timestamp)?;
     if !fresh(ts, now) {
@@ -302,13 +338,46 @@ pub async fn verify(
     if keys.len() > 16 {
         return Err(Error::malformed("verification key count"));
     }
+    let ed_keys: Vec<_> = keys
+        .iter()
+        .filter_map(|key| match key {
+            TrustedKey::Ed25519(k) => Some(*k),
+            _ => None,
+        })
+        .collect();
+    let ed_signatures: Vec<_> = entries
+        .iter()
+        .filter(|(m, _)| *m == SigningMode::Ed25519)
+        .filter_map(|(_, b)| Signature::from_slice(b).ok())
+        .collect();
+    if !ed_keys.is_empty() && !ed_signatures.is_empty() {
+        let valid = compute
+            .submit(move || {
+                ed_signatures.iter().any(|sig| {
+                    ed_keys
+                        .iter()
+                        .any(|key| key.0.verify_strict(&content, sig).is_ok())
+                })
+            })
+            .map_err(Error::from)?
+            .await
+            .map_err(Error::from)?;
+        if valid {
+            return Ok(VerifiedWebhook {
+                webhook_id: id.to_owned(),
+                timestamp: ts,
+                mode: SigningMode::Ed25519,
+            });
+        }
+    }
     for (mode, bytes) in entries {
+        if mode != SigningMode::CompatHmac {
+            continue;
+        }
         for key in keys {
-            let valid = match (key, mode) {
-                (TrustedKey::Ed25519(key), SigningMode::Ed25519) => Signature::from_slice(&bytes)
-                    .is_ok_and(|sig| key.0.verify_strict(&content, &sig).is_ok()),
-                (TrustedKey::CompatHmac(handle), SigningMode::CompatHmac) => {
-                    mac.verify(
+            if let TrustedKey::CompatHmac(handle) = key
+                && mac
+                    .verify(
                         *handle,
                         MacInput::Standard {
                             id,
@@ -318,10 +387,7 @@ pub async fn verify(
                         &bytes,
                     )
                     .await?
-                }
-                _ => false,
-            };
-            if valid {
+            {
                 return Ok(VerifiedWebhook {
                     webhook_id: id.to_owned(),
                     timestamp: ts,

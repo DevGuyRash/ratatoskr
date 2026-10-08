@@ -38,10 +38,18 @@ pub struct CloudEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
     /// JSON event data. This and `data_base64` are mutually exclusive; both can be absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_data"
+    )]
     pub data: Option<Value>,
     /// Binary event data represented by standard padded base64.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_base64"
+    )]
     pub data_base64: Option<String>,
     /// Lowercase extension attributes.
     #[serde(flatten)]
@@ -297,7 +305,11 @@ fn validate_extension(name: &str, value: &Value) -> Result<()> {
                 | "data"
                 | "data_base64"
         )
-        || !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+        || !match value {
+            Value::String(_) | Value::Bool(_) => true,
+            Value::Number(n) => n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+            _ => false,
+        }
     {
         return Err(Error::malformed("invalid CloudEvents extension"));
     }
@@ -313,6 +325,18 @@ pub fn extensions_from_object(object: &Map<String, Value>) -> Result<BTreeMap<St
             Ok((name.clone(), value.clone()))
         })
         .collect()
+}
+
+fn present_data<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> core::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+fn present_base64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> core::result::Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -340,7 +364,7 @@ mod tests {
         assert_eq!(parsed["type"], ACTIVITY_TYPE);
         assert!(parsed["data"]["cursor"].is_null());
         assert!(parsed["data"]["kind"].is_null());
-        assert!(!bytes.iter().any(|byte| *byte == b'\n'));
+        assert!(!bytes.contains(&b'\n'));
     }
 
     #[test]
