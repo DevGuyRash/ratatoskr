@@ -43,7 +43,10 @@ pub struct Verified {
     pub created: Timestamp,
     pub expires: Timestamp,
 }
-/// Deployment replay policy; defaults share C1's registered five-minute freshness value.
+/// Deployment replay policy. The maximum window reuses C1's registered five-minute
+/// freshness value. Zero clock skew deliberately accepts no extra replay time; deployments
+/// with synchronized clocks need no additional tolerance. These are application policy
+/// choices because §4.9 does not mandate a separate HTTP-signature time bound.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
     pub max_window: DurationMs,

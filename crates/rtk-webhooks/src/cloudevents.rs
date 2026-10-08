@@ -37,7 +37,7 @@ pub struct CloudEvent {
     /// Optional RFC 3339 creation time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
-    /// JSON event data. Exactly one of this and `data_base64` is present.
+    /// JSON event data. This and `data_base64` are mutually exclusive; both can be absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
     /// Binary event data represented by standard padded base64.
@@ -129,7 +129,7 @@ impl CloudEvent {
         {
             return Err(Error::malformed("invalid CloudEvents required attribute"));
         }
-        if self.data.is_some() == self.data_base64.is_some() {
+        if self.data.is_some() && self.data_base64.is_some() {
             return Err(Error::malformed("CloudEvents data must be exclusive"));
         }
         if let Some(time) = &self.time {

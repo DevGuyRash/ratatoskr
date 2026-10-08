@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 use rtk_types::{DurationMs, SecretHandleId, Timestamp};
-use rtk_webhooks::{http_signatures as hs, signing::*, *};
+use rtk_webhooks::{http_signatures as hs, signing::*};
 use zeroize::Zeroizing;
 
 #[tokio::test]
@@ -273,4 +273,11 @@ proptest::proptest! {
         let _ = Ed25519VerifyingKey::from_prefixed(&text);
         let _ = hs::signature_base(&hs::Request { method: &http::Method::POST, uri: &"https://example.com/".parse().unwrap(), headers: &http::HeaderMap::new(), body: b"" }, &text, "rtk");
     }
+}
+
+#[test]
+fn data_free_cloudevents_are_valid_but_dual_data_is_not() {
+    use rtk_webhooks::cloudevents::CloudEvent;
+    CloudEvent::from_json(br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping"}"#).unwrap();
+    assert!(CloudEvent::from_json(br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping","data":{},"data_base64":"eA=="}"#).is_err());
 }

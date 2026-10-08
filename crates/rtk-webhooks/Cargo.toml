@@ -22,8 +22,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
-hmac.workspace = true
-sha2.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
 http.workspace = true
@@ -34,6 +32,11 @@ url.workspace = true
 age.workspace = true
 
 [dev-dependencies]
+rtk-store.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 rtk-testkit.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
