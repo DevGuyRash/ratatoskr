@@ -13047,7 +13047,7 @@
           "witnesses": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/WitnessPolicy"
+                "$ref": "#/components/schemas/SpaceWitnessPolicy"
               },
               {
                 "type": "null"
@@ -13181,7 +13181,7 @@
           "witnesses": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/WitnessPolicy"
+                "$ref": "#/components/schemas/SpaceWitnessPolicy"
               },
               {
                 "type": "null"
@@ -13231,6 +13231,29 @@
           "label",
           "policy_generation",
           "required_capabilities"
+        ],
+        "type": "object"
+      },
+      "SpaceWitnessPolicy": {
+        "additionalProperties": false,
+        "properties": {
+          "threshold": {
+            "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "witnesses": {
+            "description": "Witness public-key identifiers from the configured, authenticated registry.",
+            "items": {
+              "$ref": "#/components/schemas/WitnessKeyId"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "witnesses",
+          "threshold"
         ],
         "type": "object"
       },
@@ -14169,28 +14192,10 @@
         ],
         "type": "object"
       },
-      "WitnessPolicy": {
-        "additionalProperties": false,
-        "properties": {
-          "threshold": {
-            "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "witnesses": {
-            "description": "Witness public-key identifiers from the configured, authenticated registry.",
-            "items": {
-              "$ref": "#/components/schemas/ControllerKeyId"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "witnesses",
-          "threshold"
-        ],
-        "type": "object"
+      "WitnessKeyId": {
+        "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
       }
     },
     "securitySchemes": {
@@ -28691,7 +28696,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/5"
+                          "const": "cli.json.preflight/6"
                         }
                       }
                     }
@@ -28716,7 +28721,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/5",
+        "x-rtk-json-capability": "cli.json.preflight/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -33824,7 +33829,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.create/1"
+                          "const": "cli.json.space.create/2"
                         }
                       }
                     }
@@ -33849,7 +33854,7 @@
         },
         "summary": "Create a space from a template and explicit policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.create/1",
+        "x-rtk-json-capability": "cli.json.space.create/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -33976,7 +33981,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.fork/1"
+                          "const": "cli.json.space.fork/2"
                         }
                       }
                     }
@@ -34001,7 +34006,7 @@
         },
         "summary": "Create a derived space with re-encrypted, attributed history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.fork/1",
+        "x-rtk-json-capability": "cli.json.space.fork/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -35193,7 +35198,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.update/1"
+                          "const": "cli.json.space.update/2"
                         }
                       }
                     }
@@ -35218,7 +35223,7 @@
         },
         "summary": "Sequence a space policy change under its generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.update/1",
+        "x-rtk-json-capability": "cli.json.space.update/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -36103,7 +36108,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.apply/1"
+                          "const": "cli.json.template.apply/2"
                         }
                       }
                     }
@@ -36128,7 +36133,7 @@
         },
         "summary": "Instantiate a space template after policy checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.apply/1",
+        "x-rtk-json-capability": "cli.json.template.apply/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",

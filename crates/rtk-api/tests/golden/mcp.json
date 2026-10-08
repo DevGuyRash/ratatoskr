@@ -1166,11 +1166,6 @@
           ],
           "type": "string"
         },
-        "ControllerKeyId": {
-          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
         "ControllerSeparation": {
           "enum": [
             "CC-1",
@@ -1325,7 +1320,7 @@
             "witnesses": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/WitnessPolicy"
+                  "$ref": "#/$defs/SpaceWitnessPolicy"
                 },
                 {
                   "type": "null"
@@ -1339,6 +1334,29 @@
             "confidentiality",
             "discoverability",
             "required_capabilities"
+          ],
+          "type": "object"
+        },
+        "SpaceWitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/WitnessKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
           ],
           "type": "object"
         },
@@ -1492,31 +1510,13 @@
           ],
           "type": "object"
         },
-        "WitnessPolicy": {
-          "additionalProperties": false,
-          "properties": {
-            "threshold": {
-              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "witnesses": {
-              "description": "Witness public-key identifiers from the configured, authenticated registry.",
-              "items": {
-                "$ref": "#/$defs/ControllerKeyId"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "witnesses",
-            "threshold"
-          ],
-          "type": "object"
+        "WitnessKeyId": {
+          "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -1588,7 +1588,7 @@
         "witnesses": {
           "anyOf": [
             {
-              "$ref": "#/$defs/WitnessPolicy"
+              "$ref": "#/$defs/SpaceWitnessPolicy"
             },
             {
               "type": "null"
@@ -1752,11 +1752,6 @@
             "open-sealed",
             "transparent"
           ],
-          "type": "string"
-        },
-        "ControllerKeyId": {
-          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
-          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "ControllerSeparation": {
@@ -1952,7 +1947,7 @@
             "witnesses": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/WitnessPolicy"
+                  "$ref": "#/$defs/SpaceWitnessPolicy"
                 },
                 {
                   "type": "null"
@@ -1963,6 +1958,29 @@
           "required": [
             "space",
             "if_generation"
+          ],
+          "type": "object"
+        },
+        "SpaceWitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/WitnessKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
           ],
           "type": "object"
         },
@@ -2116,31 +2134,13 @@
           ],
           "type": "object"
         },
-        "WitnessPolicy": {
-          "additionalProperties": false,
-          "properties": {
-            "threshold": {
-              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "witnesses": {
-              "description": "Witness public-key identifiers from the configured, authenticated registry.",
-              "items": {
-                "$ref": "#/$defs/ControllerKeyId"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "witnesses",
-            "threshold"
-          ],
-          "type": "object"
+        "WitnessKeyId": {
+          "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.update/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.update/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Sequenced policy change; locked memberships cannot be unlocked here.",
@@ -2242,7 +2242,7 @@
         "witnesses": {
           "anyOf": [
             {
-              "$ref": "#/$defs/WitnessPolicy"
+              "$ref": "#/$defs/SpaceWitnessPolicy"
             },
             {
               "type": "null"
@@ -2430,11 +2430,6 @@
             "open-sealed",
             "transparent"
           ],
-          "type": "string"
-        },
-        "ControllerKeyId": {
-          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
-          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "ControllerSeparation": {
@@ -2639,7 +2634,7 @@
             "witnesses": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/WitnessPolicy"
+                  "$ref": "#/$defs/SpaceWitnessPolicy"
                 },
                 {
                   "type": "null"
@@ -2659,6 +2654,29 @@
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "SpaceWitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/WitnessKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
+          ],
+          "type": "object"
         },
         "TemplateFloor": {
           "properties": {
@@ -2810,31 +2828,13 @@
           ],
           "type": "object"
         },
-        "WitnessPolicy": {
-          "additionalProperties": false,
-          "properties": {
-            "threshold": {
-              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "witnesses": {
-              "description": "Witness public-key identifiers from the configured, authenticated registry.",
-              "items": {
-                "$ref": "#/$defs/ControllerKeyId"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "witnesses",
-            "threshold"
-          ],
-          "type": "object"
+        "WitnessKeyId": {
+          "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -3283,11 +3283,6 @@
           ],
           "type": "string"
         },
-        "ControllerKeyId": {
-          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
         "ControllerSeparation": {
           "enum": [
             "CC-1",
@@ -3442,7 +3437,7 @@
             "witnesses": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/WitnessPolicy"
+                  "$ref": "#/$defs/SpaceWitnessPolicy"
                 },
                 {
                   "type": "null"
@@ -3456,6 +3451,29 @@
             "confidentiality",
             "discoverability",
             "required_capabilities"
+          ],
+          "type": "object"
+        },
+        "SpaceWitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/WitnessKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
           ],
           "type": "object"
         },
@@ -3622,31 +3640,13 @@
           ],
           "type": "object"
         },
-        "WitnessPolicy": {
-          "additionalProperties": false,
-          "properties": {
-            "threshold": {
-              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "witnesses": {
-              "description": "Witness public-key identifiers from the configured, authenticated registry.",
-              "items": {
-                "$ref": "#/$defs/ControllerKeyId"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "witnesses",
-            "threshold"
-          ],
-          "type": "object"
+        "WitnessKeyId": {
+          "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply/1:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -8081,11 +8081,6 @@
           ],
           "type": "object"
         },
-        "ControllerKeyId": {
-          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
-        },
         "ControllerSeparation": {
           "enum": [
             "CC-1",
@@ -9445,7 +9440,7 @@
             "witnesses": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/WitnessPolicy"
+                  "$ref": "#/$defs/SpaceWitnessPolicy"
                 },
                 {
                   "type": "null"
@@ -9465,6 +9460,29 @@
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "SpaceWitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/WitnessKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
+          ],
+          "type": "object"
         },
         "TemplateApplyRequest": {
           "additionalProperties": false,
@@ -9875,31 +9893,13 @@
             }
           ]
         },
-        "WitnessPolicy": {
-          "additionalProperties": false,
-          "properties": {
-            "threshold": {
-              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "witnesses": {
-              "description": "Witness public-key identifiers from the configured, authenticated registry.",
-              "items": {
-                "$ref": "#/$defs/ControllerKeyId"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "witnesses",
-            "threshold"
-          ],
-          "type": "object"
+        "WitnessKeyId": {
+          "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/5:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",

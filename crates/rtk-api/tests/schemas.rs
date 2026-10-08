@@ -158,6 +158,19 @@ fn schema_names_artifacts_and_hints_are_meaningful() {
 }
 
 #[test]
+fn space_witnesses_use_their_own_key_references() {
+    let schema = ops::SpaceCreate::spec().request_schema();
+    let policy = &schema["$defs"]["SpaceWitnessPolicy"];
+    assert_eq!(
+        policy["properties"]["witnesses"]["items"]["$ref"],
+        "#/$defs/WitnessKeyId"
+    );
+    let validator = jsonschema::validator_for(&schema["$defs"]["WitnessKeyId"]).unwrap();
+    assert!(validator.is_valid(&json!("ab".repeat(32))));
+    assert!(!validator.is_valid(&json!(vec![0xab; 32])));
+}
+
+#[test]
 fn openapi_is_valid_against_the_official_31_document_schema() {
     // OpenAPI Initiative schema, pinned by $id in the fixture; no network resolution.
     let schema: Value = serde_json::from_str(include_str!("golden/openapi-meta.json")).unwrap();

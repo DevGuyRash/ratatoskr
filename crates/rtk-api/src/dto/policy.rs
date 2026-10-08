@@ -1,5 +1,5 @@
 //! Space, retention and discovery operations required by specs 04, 05, 08, 11 and 17.
-use super::*;
+use super::intent::hex32;
 use crate::schema::Via;
 use rtk_types::*;
 use schemars::JsonSchema;
@@ -23,12 +23,22 @@ pub enum HistoryPolicy {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WitnessPolicy {
+pub struct SpaceWitnessPolicy {
     /// Witness public-key identifiers from the configured, authenticated registry.
-    pub witnesses: Vec<ControllerKeyId>,
+    pub witnesses: Vec<WitnessKeyId>,
     /// Independent co-signatures required; evaluated against the §3.9 bound by the daemon.
     pub threshold: u32,
 }
+
+/// A witness signing-key reference in the authenticated witness registry (§7.6).
+/// This is not a controller-key digest and is resolved only against that registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct WitnessKeyId(
+    #[serde(with = "hex32")]
+    #[schemars(schema_with = "hex32::schema")]
+    pub [u8; 32],
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]

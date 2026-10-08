@@ -29,7 +29,7 @@ pub struct SpaceCreateRequest {
     #[serde(default)]
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub archive_custodians: Vec<PrincipalId>,
-    pub witnesses: Option<WitnessPolicy>,
+    pub witnesses: Option<SpaceWitnessPolicy>,
     #[schemars(with = "Option<Via<DurationMs>>")]
     pub kt_max_staleness: Option<DurationMs>,
 }
@@ -74,7 +74,7 @@ pub struct SpaceUpdateRequest {
     pub history_policy: Option<HistoryPolicy>,
     #[schemars(with = "Option<Vec<Via<PrincipalId>>>")]
     pub archive_custodians: Option<Vec<PrincipalId>>,
-    pub witnesses: Option<WitnessPolicy>,
+    pub witnesses: Option<SpaceWitnessPolicy>,
     #[schemars(with = "Option<Via<DurationMs>>")]
     pub kt_max_staleness: Option<DurationMs>,
 }
