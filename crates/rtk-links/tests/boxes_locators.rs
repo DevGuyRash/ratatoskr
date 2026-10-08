@@ -289,3 +289,138 @@ proptest::proptest! {
         proptest::prop_assert_eq!(PublicLinkUrl::parse(public.as_str()).unwrap(),public);
     }
 }
+
+#[test]
+fn nested_ciphertext_overhead_never_exceeds_the_fetch_limit() {
+    let (mut rng, signer, cert, mut provenance, fragment) = fixture();
+    provenance.level = LinkLevel::L2;
+    let pass = Passphrase::new("local size-bound test factor".into());
+    let params = Argon2Params {
+        memory_kib: 65536,
+        ..Argon2Params::DEFAULT
+    };
+    let mut content = zeroize::Zeroizing::new(vec![7; linkbox::MAX_BOX_BYTES - 8192]);
+    assert_eq!(
+        linkbox::seal(
+            &fragment,
+            Some((&pass, params)),
+            provenance.clone(),
+            &content,
+            &signer,
+            &mut rng,
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::Malformed
+    );
+    content.truncate(linkbox::MAX_BOX_BYTES - 16384);
+    let ciphertext = linkbox::seal(
+        &fragment,
+        Some((&pass, params)),
+        provenance.clone(),
+        &content,
+        &signer,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(ciphertext.len() <= linkbox::MAX_BOX_BYTES);
+    assert_eq!(
+        linkbox::open(&ciphertext, &fragment, Some(&pass), &cert, provenance.link)
+            .unwrap()
+            .content,
+        content
+    );
+}
+
+#[test]
+fn stock_age_and_openssl_open_the_documented_nested_format() {
+    use std::{io::Write, process::Command};
+    let (mut rng, signer, cert, mut provenance, fragment) = fixture();
+    let directory = tempfile::tempdir().unwrap();
+    let mut key = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+    key.write_all(fragment.identity_text().as_bytes()).unwrap();
+    let decrypt = |identity: &std::path::Path, ciphertext: &[u8]| {
+        let mut input = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        input.write_all(ciphertext).unwrap();
+        let output = Command::new("age")
+            .arg("-d")
+            .arg("-i")
+            .arg(identity)
+            .arg(input.path())
+            .output()
+            .expect("Go age CLI required for interop");
+        assert!(output.status.success(), "age interoperability failed");
+        zeroize::Zeroizing::new(output.stdout)
+    };
+    let text = b"R2 interoperable content";
+    let pass = Passphrase::new("local test passphrase".into());
+    let params = Argon2Params {
+        memory_kib: 65536,
+        ..Argon2Params::DEFAULT
+    };
+    for level in [LinkLevel::L1, LinkLevel::L2] {
+        provenance.level = level;
+        let factor = (level == LinkLevel::L2).then_some((&pass, params));
+        let ciphertext = linkbox::seal(
+            &fragment,
+            factor,
+            provenance.clone(),
+            text,
+            &signer,
+            &mut rng,
+        )
+        .unwrap();
+        let mut container = decrypt(key.path(), &ciphertext);
+        if level == LinkLevel::L2 {
+            let end = container.iter().position(|b| *b == b'\n').unwrap();
+            let (params, salt) = linkbox::parse_passphrase_header(&container[..end]).unwrap();
+            let output = Command::new("openssl")
+                .args(["kdf", "-keylen", "32", "-kdfopt"])
+                .arg(format!("pass:{}", pass.expose_secret()))
+                .arg("-kdfopt")
+                .arg(format!("hexsalt:{}", data_encoding::HEXLOWER.encode(&salt)))
+                .arg("-kdfopt")
+                .arg(format!("memcost:{}", params.memory_kib))
+                .arg("-kdfopt")
+                .arg(format!("iter:{}", params.passes))
+                .args(["-kdfopt", "lanes:1", "-kdfopt", "threads:1", "ARGON2ID"])
+                .output()
+                .expect("OpenSSL with ARGON2ID required");
+            assert!(output.status.success());
+            let hex = zeroize::Zeroizing::new(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .trim()
+                    .replace(':', ""),
+            );
+            let raw =
+                zeroize::Zeroizing::new(data_encoding::HEXUPPER.decode(hex.as_bytes()).unwrap());
+            let encoded = zeroize::Zeroizing::new(
+                bech32::encode::<bech32::Bech32>(
+                    bech32::Hrp::parse("age-secret-key-").unwrap(),
+                    &raw,
+                )
+                .unwrap()
+                .to_uppercase(),
+            );
+            let mut inner_key = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+            inner_key.write_all(encoded.as_bytes()).unwrap();
+            container = decrypt(inner_key.path(), &container[end + 1..]);
+        }
+        assert!(container.starts_with(b"rtk-linkbox/1\n"));
+        assert!(container.ends_with(text));
+        assert_eq!(
+            linkbox::open(
+                &ciphertext,
+                &fragment,
+                factor.map(|f| f.0),
+                &cert,
+                provenance.link
+            )
+            .unwrap()
+            .content
+            .as_slice(),
+            text
+        );
+    }
+}

@@ -85,7 +85,11 @@ pub fn seal(
             middle
         }
     };
-    age::encrypt(&fragment.identity.to_public(), &middle).map_err(|_| crypt_error())
+    let boxed = age::encrypt(&fragment.identity.to_public(), &middle).map_err(|_| crypt_error())?;
+    if boxed.len() > MAX_BOX_BYTES {
+        return Err(Error::malformed());
+    }
+    Ok(boxed)
 }
 
 /// Open using an already authenticated creator certificate. Offline use must use a pinned
