@@ -4863,6 +4863,7 @@ dependencies = [
  "pgp",
  "precis-profiles",
  "proptest",
+ "rtk-codec",
  "rtk-crypto",
  "rtk-proto",
  "rtk-types",

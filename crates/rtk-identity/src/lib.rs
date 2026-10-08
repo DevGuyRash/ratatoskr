@@ -37,6 +37,7 @@ mod handles;
 mod join;
 mod org;
 mod pairing;
+mod principal_key;
 mod recovery;
 mod rotation;
 mod workspace;
@@ -79,6 +80,7 @@ pub use org::{
     check_external_binding_lifetime,
 };
 pub use pairing::pairing;
+pub use principal_key::*;
 pub use recovery::{
     KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore, RecoveryDecision,
     RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner, RecoverySignerId,
