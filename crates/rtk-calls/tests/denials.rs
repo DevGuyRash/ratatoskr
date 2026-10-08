@@ -298,6 +298,88 @@ fn epoch_handoff_cannot_change_identity_call_or_counter_reservation() {
     assert!(crypto.decrypt(&packet).is_err());
 }
 
+#[test]
+fn stale_call_snapshots_cannot_readmit_departed_devices() {
+    for departure in ["leave", "remove", "end"] {
+        let mut fixture = CallFixture::new();
+        let device = fixture.devices[0].certificate.device;
+        let authority = Authority {
+            device,
+            start: true,
+            join: true,
+            administer: false,
+        };
+        let now = Instant::now();
+        let address = "127.0.0.1:45200".parse().unwrap();
+        let (_, offer, _) = Endpoint::new(
+            BuildGate::for_test(),
+            fixture.keys(0),
+            3,
+            SpeakingMode::Hidden,
+            "127.0.0.1:45201".parse().unwrap(),
+            address,
+            now,
+        )
+        .unwrap();
+        let stale = fixture.call.clone();
+        let mut forwarder =
+            Forwarder::new(BuildGate::for_test(), &fixture.call, address, now).unwrap();
+        forwarder.join(&fixture.call, device, &offer, now).unwrap();
+        match departure {
+            "leave" => fixture.call.leave(device).unwrap(),
+            "remove" => {
+                fixture
+                    .call
+                    .update_roster(
+                        fixture.call.epoch() + 1,
+                        fixture.devices[1..]
+                            .iter()
+                            .map(|d| d.certificate.device)
+                            .collect(),
+                    )
+                    .unwrap();
+            }
+            "end" => fixture.call.end(authority).unwrap(),
+            _ => unreachable!(),
+        }
+        assert_eq!(forwarder.sync_call(&fixture.call).unwrap(), vec![device]);
+        assert!(
+            matches!(
+                forwarder.join(&stale, device, &offer, now),
+                Err(Error::PolicyDenied)
+            ),
+            "{departure}"
+        );
+        assert!(
+            matches!(forwarder.sync_call(&stale), Err(Error::PolicyDenied)),
+            "{departure}"
+        );
+        assert_eq!(forwarder.participant_count(), 0);
+
+        if departure == "leave" {
+            // Join must also advance the accepted snapshot, even without SyncCall.
+            fixture
+                .call
+                .join(BuildGate::for_test(), authority, SendProfile::HIDDEN_AUDIO)
+                .unwrap();
+            let mut forwarder =
+                Forwarder::new(BuildGate::for_test(), &stale, address, now).unwrap();
+            forwarder.join(&fixture.call, device, &offer, now).unwrap();
+            forwarder.leave(device);
+            assert!(matches!(
+                forwarder.join(&stale, device, &offer, now),
+                Err(Error::PolicyDenied)
+            ));
+            assert!(matches!(
+                forwarder.sync_call(&stale),
+                Err(Error::PolicyDenied)
+            ));
+            forwarder.join(&fixture.call, device, &offer, now).unwrap();
+            assert_eq!(forwarder.participant_count(), 1);
+        }
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
     #[test]

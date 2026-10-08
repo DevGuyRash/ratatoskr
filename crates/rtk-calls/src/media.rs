@@ -410,6 +410,7 @@ struct Leg {
 /// It cannot accept EpochKeys, and has no MediaCrypto or exporter field.
 pub struct Forwarder {
     call: CallId,
+    revision: u64,
     local: SocketAddr,
     mode: SpeakingMode,
     cap: usize,
@@ -440,6 +441,7 @@ impl Forwarder {
         }
         Ok(Self {
             call: call.id(),
+            revision: call.revision(),
             local,
             mode: call.mode(),
             cap: call.cap(),
@@ -464,6 +466,7 @@ impl Forwarder {
         now: Instant,
     ) -> Result<(String, ForwarderOutput), Error> {
         self.check_call(call)?;
+        call.require_active()?;
         self.check_time(now)?;
         if !call.participants().contains_key(&device) {
             return Err(Error::PolicyDenied);
@@ -499,9 +502,7 @@ impl Forwarder {
         ))
     }
     pub fn sync_call(&mut self, call: &Call) -> Result<Vec<DeviceId>, Error> {
-        if call.id() != self.call {
-            return Err(Error::PolicyDenied);
-        }
+        self.check_call(call)?;
         let removed = self
             .legs
             .keys()
@@ -631,11 +632,15 @@ impl Forwarder {
         }
         Ok(out)
     }
-    fn check_call(&self, call: &Call) -> Result<(), Error> {
-        call.require_active()?;
-        if call.id() != self.call || call.cap() != self.cap || call.mode() != self.mode {
+    fn check_call(&mut self, call: &Call) -> Result<(), Error> {
+        if call.id() != self.call
+            || call.cap() != self.cap
+            || call.mode() != self.mode
+            || call.revision() < self.revision
+        {
             return Err(Error::PolicyDenied);
         }
+        self.revision = call.revision();
         Ok(())
     }
     fn check_time(&mut self, now: Instant) -> Result<(), Error> {

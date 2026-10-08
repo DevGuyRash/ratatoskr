@@ -91,6 +91,7 @@ pub struct Call {
     mode: SpeakingMode,
     cap: usize,
     epoch: u64,
+    revision: u64,
     roster: BTreeSet<DeviceId>,
     participants: BTreeMap<DeviceId, StreamInstance>,
     generations: BTreeMap<DeviceId, u32>,
@@ -132,6 +133,7 @@ impl Call {
             mode,
             cap: bandwidth.participant_cap()?,
             epoch,
+            revision: 0,
             roster,
             participants: BTreeMap::new(),
             generations: BTreeMap::new(),
@@ -166,6 +168,7 @@ impl Call {
             .filter(|n| *n < (1 << 24))
             .ok_or(Error::CounterExhausted)?;
         let stream = StreamInstance(generation);
+        self.revision = self.next_revision()?;
         self.generations.insert(authority.device, generation);
         self.participants.insert(authority.device, stream);
         Ok(stream)
@@ -173,9 +176,11 @@ impl Call {
 
     pub fn leave(&mut self, device: DeviceId) -> Result<(), Error> {
         self.require_active()?;
-        self.participants
-            .remove(&device)
-            .ok_or(Error::PolicyDenied)?;
+        if !self.participants.contains_key(&device) {
+            return Err(Error::PolicyDenied);
+        }
+        self.revision = self.next_revision()?;
+        self.participants.remove(&device);
         Ok(())
     }
 
@@ -186,6 +191,7 @@ impl Call {
         {
             return Err(Error::PolicyDenied);
         }
+        self.revision = self.next_revision()?;
         self.active = false;
         self.participants.clear();
         Ok(())
@@ -206,6 +212,13 @@ impl Call {
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+    /// Orders every successful state mutation, including joins/leaves within one epoch.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn next_revision(&self) -> Result<u64, Error> {
+        self.revision.checked_add(1).ok_or(Error::CounterExhausted)
     }
     pub fn participants(&self) -> &BTreeMap<DeviceId, StreamInstance> {
         &self.participants
@@ -240,6 +253,7 @@ impl Call {
             .filter(|id| !roster.contains(id))
             .copied()
             .collect();
+        self.revision = self.next_revision()?;
         self.participants.retain(|id, _| roster.contains(id));
         self.roster = roster;
         self.epoch = epoch;
