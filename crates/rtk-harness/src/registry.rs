@@ -132,7 +132,8 @@ fn missing(id: &str) -> &'static [&'static str] {
     match id {
         "H-RACE-1" | "H-RACE-4" | "H-RACE-8" | "H-RPL-8" | "H-RPL-9" | "H-RPL-16" | "H-EFF-1"
         | "H-EFF-2" | "H-EFF-3" | "H-ADM-3" | "H-ADM-5" | "H-ADM-10" | "H-OFF-2" | "H-ADV-6"
-        | "H-ADV-7" => &[],
+        | "H-ADV-7" | "H-ADV-2" | "H-RPL-1" | "H-RPL-2" | "H-RPL-3" | "H-RPL-4" | "H-RPL-5"
+        | "H-APR-1" | "H-APR-2" => &[],
         "H-CNT-1" => &[
             "The complete PB1-PB5 and journal fault matrix is run by canonical_scenario and storage integration tests, not this one named seed",
         ],

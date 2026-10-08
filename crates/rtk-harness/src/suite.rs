@@ -1,4 +1,6 @@
 //! Additional standing scenarios driving merged machines.
+mod approvals;
+mod retention;
 use rtk_labels::labels::{AdmissionPolicy, KtStatus, LabelInputs, OperatorStatementEffects};
 use rtk_types::{DurationMs, Timestamp};
 pub(crate) fn label_input(now: Timestamp) -> LabelInputs {
@@ -529,6 +531,8 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     );
     effect_cases(&mut results, &mut rng, now, &device_key)?;
     disclosure_cases(&mut results, &mut rng, now, &device_key)?;
+    retention::run(&mut results, &mut rng, now)?;
+    approvals::run(&mut results, &mut rng, now)?;
     Ok(results)
 }
 

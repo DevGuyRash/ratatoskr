@@ -34,3 +34,29 @@ fn every_scenario_has_execution_results_or_explicit_missing_owners() {
     }
 }
 
+#[test]
+fn merged_retention_and_approval_machines_execute_their_standing_regressions() {
+    for seed in [0, 1, 29, u64::MAX] {
+        for model in StoreModel::ALL {
+            let report = run_scenarios(seed, model).unwrap();
+            for id in [
+                "H-ADV-2", "H-RPL-1", "H-RPL-2", "H-RPL-3", "H-RPL-4", "H-RPL-5", "H-APR-1",
+                "H-APR-2",
+            ] {
+                let result = report.iter().find(|r| r.id == id).unwrap();
+                assert_eq!(
+                    result.coverage,
+                    Coverage::Rehearsed,
+                    "{id}: {:?}",
+                    result.missing
+                );
+                assert!(
+                    result.checks.iter().all(|(_, passed)| *passed),
+                    "{id}: {:?}",
+                    result.checks
+                );
+                assert!(!result.checks.is_empty());
+            }
+        }
+    }
+}
