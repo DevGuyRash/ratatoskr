@@ -383,13 +383,26 @@ fn stale_call_snapshots_cannot_readmit_departed_devices() {
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
     #[test]
-    fn udp_and_sframe_parsers_do_not_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2200)) {
-        let mut fixture=CallFixture::new();let now=Instant::now();let address="127.0.0.1:46000".parse().unwrap();
-        let mut forwarder=Forwarder::new(BuildGate::for_test(),&fixture.call,address,now).unwrap();
-        let (mut endpoint,offer,_)=Endpoint::new(BuildGate::for_test(),fixture.keys(0),3,SpeakingMode::Hidden,"127.0.0.1:46001".parse().unwrap(),address,now).unwrap();
-        forwarder.join(&fixture.call,fixture.devices[0].certificate.device,&offer,now).unwrap();
-        let _=forwarder.receive(now,"127.0.0.1:46001".parse().unwrap(),&bytes);
-        let _=endpoint.receive(now,address,&bytes);
-        let mut crypto=MediaCrypto::new(fixture.keys(0)).unwrap();let _=crypto.decrypt(&bytes);
+    fn udp_and_sframe_parsers_do_not_panic(
+        bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..2200)
+    ) {
+        let mut fixture = CallFixture::new();
+        let now = Instant::now();
+        let address = "127.0.0.1:46000".parse().unwrap();
+        let mut forwarder = Forwarder::new(BuildGate::for_test(), &fixture.call, address, now).unwrap();
+        let (mut endpoint, offer, _) = Endpoint::new(
+            BuildGate::for_test(),
+            fixture.keys(0),
+            3,
+            SpeakingMode::Hidden,
+            "127.0.0.1:46001".parse().unwrap(),
+            address,
+            now,
+        ).unwrap();
+        forwarder.join(&fixture.call, fixture.devices[0].certificate.device, &offer, now).unwrap();
+        let _ = forwarder.receive(now, "127.0.0.1:46001".parse().unwrap(), &bytes);
+        let _ = endpoint.receive(now, address, &bytes);
+        let mut crypto = MediaCrypto::new(fixture.keys(0)).unwrap();
+        let _ = crypto.decrypt(&bytes);
     }
 }

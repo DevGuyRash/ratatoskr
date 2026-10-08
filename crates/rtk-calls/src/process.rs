@@ -238,23 +238,37 @@ pub async fn run(
                 });
                 let mut buffer = [0; 2048];
                 tokio::select! {
-                    result=&mut incoming=>break Zeroizing::new(result?),
-                    received=receive_udp(&socket,&mut buffer)=>{
-                        let (size,source)=received?;let current=now(&mut last);
-                        let (next,result)=pool.submit(move|| {let result=state.receive(current,source,&buffer[..size]);(state,result)})
-                            .map_err(|_|Error::Transport)?.await.map_err(|_|Error::Transport)?;
-                        state=next;
+                    result = &mut incoming => break Zeroizing::new(result?),
+                    received = receive_udp(&socket, &mut buffer) => {
+                        let (size, source) = received?;
+                        let current = now(&mut last);
+                        let (next, result) = pool
+                            .submit(move || {
+                                let result = state.receive(current, source, &buffer[..size]);
+                                (state, result)
+                            })
+                            .map_err(|_| Error::Transport)?
+                            .await
+                            .map_err(|_| Error::Transport)?;
+                        state = next;
                         match result {
-                            Ok(packets)=>transmit(&socket,packets).await?,
-                            Err(Error::Malformed|Error::PolicyDenied)=>{},
-                            Err(error)=>return Err(error),
+                            Ok(packets) => transmit(&socket, packets).await?,
+                            Err(Error::Malformed | Error::PolicyDenied) => {},
+                            Err(error) => return Err(error),
                         }
                     }
-                    ()=tokio::time::sleep(wait)=>{
-                        let current=now(&mut last);
-                        let (next,result)=pool.submit(move|| {let result=state.tick(current);(state,result)})
-                            .map_err(|_|Error::Transport)?.await.map_err(|_|Error::Transport)?;
-                        state=next;transmit(&socket,result?).await?;
+                    () = tokio::time::sleep(wait) => {
+                        let current = now(&mut last);
+                        let (next, result) = pool
+                            .submit(move || {
+                                let result = state.tick(current);
+                                (state, result)
+                            })
+                            .map_err(|_| Error::Transport)?
+                            .await
+                            .map_err(|_| Error::Transport)?;
+                        state = next;
+                        transmit(&socket, result?).await?;
                     }
                 }
             }
