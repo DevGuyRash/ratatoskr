@@ -4,6 +4,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use rtk_api::{LocalClient, Operation, Request, SSE_END, dto::*, encode_sse_response, ops};
+use rtk_ipc::TokenRegistry;
 use rtk_types::{DurationMs, HasOutcome, Outcome, ProposalId, SpaceId};
 use serde_json::json;
 use std::{
@@ -18,7 +19,6 @@ use tokio::{
     net::{UnixListener, UnixStream},
     task::JoinSet,
 };
-use zeroize::Zeroizing;
 
 const DEADLINE: Duration = Duration::from_secs(3);
 
@@ -124,17 +124,23 @@ async fn hyper_server_round_trips_typed_requests() {
     let (mut server, listener) = Server::new();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
+    let tokens = TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
     server.tasks.spawn(async move {
         for _ in 0..2 {
             let (socket, _) = listener.accept().await.unwrap();
             let seen = seen.clone();
+            let tokens = tokens.clone();
             let service = service_fn(move |req: hyper::Request<Incoming>| {
                 let seen = seen.clone();
+                let tokens = tokens.clone();
                 async move {
                     assert_eq!(req.method(), "POST");
                     assert_eq!(req.uri().path(), "/v1/operations/inbox");
                     assert_eq!(req.headers()["host"], "localhost");
-                    assert_eq!(req.headers()["authorization"], "Bearer local-test-client");
+                    tokens
+                        .verify_authorization(req.headers()["authorization"].to_str().unwrap())
+                        .unwrap();
                     let bytes = req.into_body().collect().await.unwrap().to_bytes();
                     let decoded = ops::Inbox::spec().decode_request(&bytes).unwrap();
                     seen.lock().unwrap().push(decoded);
@@ -155,9 +161,7 @@ async fn hyper_server_round_trips_typed_requests() {
         }
     });
     let mut client = server.client();
-    client
-        .set_token(Zeroizing::new("local-test-client".into()))
-        .unwrap();
+    client.set_token(token.authorization_header());
     let typed = client.call::<ops::Inbox>(&inbox(), DEADLINE).await.unwrap();
     let repeated = client.call::<ops::Inbox>(&inbox(), DEADLINE).await.unwrap();
     assert_eq!(typed, page_reply());
@@ -271,14 +275,8 @@ async fn credentials_and_peer_identity_fail_closed() {
         .uid()
         .wrapping_add(1);
     let mut client = LocalClient::new(&server.path, uid);
-    assert!(
-        client
-            .set_token(Zeroizing::new("header\r\ninjection".into()))
-            .is_err()
-    );
-    client
-        .set_token(Zeroizing::new("local-test-client".into()))
-        .unwrap();
+    let token = TokenRegistry::new().mint(&mut rand_core::OsRng).unwrap();
+    client.set_token(token.authorization_header());
     assert_eq!(
         client
             .call::<ops::Inbox>(&inbox(), DEADLINE)

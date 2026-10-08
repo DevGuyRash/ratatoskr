@@ -12,6 +12,7 @@ use hyper::{
     client::conn::http1::{self, Connection},
 };
 use hyper_util::rt::TokioIo;
+use rtk_ipc::BearerToken;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::VecDeque,
@@ -20,7 +21,6 @@ use std::{
     time::Duration,
 };
 use tokio::net::UnixStream;
-use zeroize::Zeroizing;
 
 type Driver = Connection<TokioIo<UnixStream>, Full<Bytes>>;
 
@@ -29,7 +29,7 @@ type Driver = Connection<TokioIo<UnixStream>, Full<Bytes>>;
 pub struct LocalClient {
     socket: PathBuf,
     expected_server_uid: u32,
-    token: Option<Zeroizing<String>>,
+    token: Option<BearerToken>,
 }
 
 impl LocalClient {
@@ -43,14 +43,10 @@ impl LocalClient {
         }
     }
 
-    /// Install an already-issued per-client bearer value (without the `Bearer ` prefix).
-    /// Storage is zeroizing; temporary HTTP header copies are sensitive, never logged.
-    pub fn set_token(&mut self, token: Zeroizing<String>) -> Result<(), ApiError> {
-        if token.is_empty() || token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(ApiError::new(ErrorKind::InvalidInput));
-        }
+    /// Install the IPC owner's issued credential, including its encoded token ID.
+    /// The wrapper is zeroizing and has no Debug, Display or Serialize implementation.
+    pub fn set_token(&mut self, token: BearerToken) {
         self.token = Some(token);
-        Ok(())
     }
 
     /// Execute a typed unary operation with an absolute budget for the whole exchange.
@@ -152,10 +148,9 @@ impl LocalClient {
         let socket = UnixStream::connect(&self.socket)
             .await
             .map_err(|_| ApiError::new(ErrorKind::Connect))?;
-        let peer = socket
-            .peer_cred()
+        let peer = rtk_ipc::peer_credentials(&socket)
             .map_err(|_| ApiError::new(ErrorKind::Authentication))?;
-        if peer.uid() != self.expected_server_uid {
+        if peer.uid != self.expected_server_uid {
             return Err(ApiError::new(ErrorKind::Authentication));
         }
         let (mut sender, mut driver) = http1::handshake(TokioIo::new(socket))
@@ -177,8 +172,7 @@ impl LocalClient {
             .body(Full::new(Bytes::from(bytes)))
             .map_err(|_| ApiError::new(ErrorKind::InvalidInput))?;
         if let Some(token) = &self.token {
-            let value = Zeroizing::new(format!("Bearer {}", token.as_str()));
-            let mut header = HeaderValue::from_bytes(value.as_bytes())
+            let mut header = HeaderValue::from_bytes(token.as_str().as_bytes())
                 .map_err(|_| ApiError::new(ErrorKind::InvalidInput))?;
             header.set_sensitive(true);
             request.headers_mut().insert(header::AUTHORIZATION, header);

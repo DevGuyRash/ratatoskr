@@ -4722,8 +4722,10 @@ dependencies = [
  "hyper-util",
  "jsonschema",
  "proptest",
+ "rand_core 0.6.4",
  "rtk-codec",
  "rtk-delivery",
+ "rtk-ipc",
  "rtk-labels",
  "rtk-policy",
  "rtk-proto",
@@ -4734,7 +4736,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "zeroize",
 ]
 
 [[package]]
