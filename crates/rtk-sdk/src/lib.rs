@@ -45,6 +45,7 @@
 
 mod andon;
 mod approval;
+mod attachment;
 mod authority;
 mod bundle;
 mod burn;
@@ -74,6 +75,7 @@ mod verification;
 mod wss;
 
 pub use andon::{Andon, AndonScope};
+pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
 pub use authority::{AuthorityRules, AuthoritySnapshot};
 pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{

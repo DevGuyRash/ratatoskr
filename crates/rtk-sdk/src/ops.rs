@@ -290,6 +290,7 @@ pub(crate) fn apply_sequenced(
     history_only: bool,
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
+    crate::attachment::record(ctx.tx, message, body)?;
     crate::burn::track_quote(ctx.tx, message, body)?;
     if own && !history_only {
         undelivered_mentions(ctx.tx, &header.statement, body, message)?;
