@@ -522,6 +522,21 @@ where
         self.shared.journals.mode()
     }
 
+    /// Record an identity authority's signed enrollment status before issuing a link-enrolled
+    /// principal's credential. The journal is the commit point; updates end existing sessions
+    /// so they must authenticate again under the new status.
+    pub async fn principal_status(
+        &self,
+        status: rtk_proto::Signed<crate::wire::PrincipalStatus>,
+    ) -> BrokerResult<crate::wire::AuthorityAck> {
+        crate::authority::principal_status(
+            &self.shared,
+            &self.sessions,
+            crate::wire::PrincipalStatusSubmit { status },
+        )
+        .await
+    }
+
     /// Append a principal's state to the hosted KT log (the identity authority's path).
     pub fn kt_append(
         &self,

@@ -55,6 +55,82 @@ fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
     }
 }
 
+pub(crate) fn principal_status_key(org: rtk_types::OrgId) -> rtk_proto::DedupKey {
+    crate::wire::state_key("principal-status", org.as_bytes())
+}
+
+pub(crate) async fn principal_status<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    submit: crate::wire::PrincipalStatusSubmit,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    let status = &submit.status.statement;
+    let now = shared.now();
+    if status.version == 0 || status.issued_at > now {
+        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+    }
+    let anchor = shared
+        .anchor(status.org)
+        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+    let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
+    let authorities = anchor.authorities.clone();
+    let checked = submit.status.clone();
+    crate::space::run_compute(shared, move || {
+        if authorities.iter().any(|authority| {
+            authority.verify(&root, now).is_ok()
+                && authority.issued_at <= checked.statement.issued_at
+                && checked.verify(&authority.key).is_ok()
+        }) {
+            Ok(())
+        } else {
+            Err(BrokerError::refused(Outcome::SignatureInvalid))
+        }
+    })
+    .await?;
+    let principal = status.principal;
+    let scope = Scope::Principal(principal);
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    let lease = scope_lease(shared, scope).await?;
+    let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
+        "ratatoskr.broker.principal-status",
+        &submit,
+    )?);
+    let checked = submit.status.clone();
+    let result = shared
+        .journals
+        .commit_authority_body(lease, scope, key, encode(&submit)?, move |tx| {
+            Box::pin(async move {
+                use rtk_store::ApplyTxn;
+                let previous = tx.get(principal_status_key(checked.statement.org)).await?;
+                let current = previous
+                    .map(|bytes| {
+                        rtk_codec::from_slice::<rtk_proto::Signed<crate::wire::PrincipalStatus>>(
+                            &bytes,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?;
+                if current.is_some_and(|old| {
+                    old != checked && old.statement.version >= checked.statement.version
+                }) {
+                    return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
+                }
+                Ok(())
+            })
+        })
+        .await?;
+    shared
+        .hub
+        .close_all(sessions.devices_of(principal), &Outcome::PolicyInputStale);
+    Ok(ack(&result))
+}
+
 /// Revoke a device or the whole principal. A principal's own device may revoke another of its
 /// devices or the principal; the org's identity authority revokes through its own service.
 pub(crate) async fn revoke<P, J>(

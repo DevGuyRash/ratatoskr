@@ -63,6 +63,8 @@ pub mod ops {
     pub const BURN: &str = "authority.burn";
     /// [`RevokeSubmit`](super::RevokeSubmit).
     pub const REVOKE: &str = "authority.revoke";
+    /// [`PrincipalStatusSubmit`](super::PrincipalStatusSubmit).
+    pub const PRINCIPAL_STATUS: &str = "authority.principal-status";
     /// [`ConsentFilterSubmit`](super::ConsentFilterSubmit).
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
     /// [`AuthorityAck`](super::AuthorityAck).
@@ -291,6 +293,39 @@ pub struct RevokeSubmit {
     pub requested_at: Timestamp,
 }
 
+/// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
+/// An enrollment-link issuer records `probationary = true` before releasing the credential;
+/// only a later authority-signed version may end that probation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalStatus {
+    /// The principal whose enrollment this describes.
+    pub principal: PrincipalId,
+    /// Its issuing org.
+    pub org: OrgId,
+    /// Monotonically increasing status version, starting at one.
+    pub version: u64,
+    /// Whether principal-level probation is in force.
+    pub probationary: bool,
+    /// Authority issuance time.
+    pub issued_at: Timestamp,
+}
+
+impl rtk_proto::Statement for PrincipalStatus {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.principal-status",
+            rtk_crypto::KeyClass::IdentityAuthority,
+        )
+    }
+}
+
+/// Authority-signed enrollment status, transportable through any authenticated session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalStatusSubmit {
+    /// The issuer's signed status, also the complete journal replay input.
+    pub status: Signed<PrincipalStatus>,
+}
+
 /// A principal's broker-enforced consent filter (§12.9): the opted-in coarse rules, published
 /// as a manifest projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +417,7 @@ frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
+frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);

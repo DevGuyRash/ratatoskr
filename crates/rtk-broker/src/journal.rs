@@ -322,16 +322,6 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
     {
-        self.require_serving()?;
-        let scope = event.scope();
-        self.settle(scope).await?;
-        self.ensure_registered(JournalKind::Authority, scope)
-            .await?;
-        let before = self
-            .primary
-            .applied_head(JournalKind::Authority, scope)
-            .await?
-            .position;
         let body = if data.card.is_none() && data.credential.is_none() {
             event.to_body()?
         } else {
@@ -340,6 +330,30 @@ where
                 data,
             })?
         };
+        self.commit_authority_body(lease, event.scope(), key, body, validate)
+            .await
+    }
+
+    pub(crate) async fn commit_authority_body<V>(
+        &self,
+        lease: SequencerLease,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+        body: Vec<u8>,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    {
+        self.require_serving()?;
+        self.settle(scope).await?;
+        self.ensure_registered(JournalKind::Authority, scope)
+            .await?;
+        let before = self
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?
+            .position;
         let outcome = match rtk_store::commit_journal_first(
             &self.primary,
             &self.authority,
@@ -870,6 +884,10 @@ fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
 /// The authority apply handler: derive the primary's view from one committed entry.
 fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
     Box::pin(async move {
+        if let Ok(record) = decode::<crate::wire::PrincipalStatusSubmit>(entry.body()) {
+            let key = crate::authority::principal_status_key(record.status.statement.org);
+            return tx.put(key, store_encode(&record.status)?).await;
+        }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
         if let Some(card) = data.card {
             tx.put(card_key(), store_encode(&card)?).await?;

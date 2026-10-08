@@ -313,8 +313,8 @@ impl Sessions {
             });
         }
         let probationary = shared
-            .anchor(credential.org)
-            .is_some_and(|anchor| anchor.probationary);
+            .probationary(credential.org, credential.principal_id)
+            .await?;
         let expires = verified
             .expires
             .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms)))
@@ -378,12 +378,13 @@ impl Sessions {
         peer: rtk_proto::BrokerId,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         credential: Signed<rtk_proto::PrincipalCredential>,
+        probationary: bool,
     ) -> BrokerResult<Arc<Session>>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        self.server_side(shared, Some(peer), certificate, credential)
+        self.server_side(shared, Some(peer), certificate, credential, probationary)
             .await
     }
 
@@ -401,7 +402,7 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        self.server_side(shared, None, certificate, credential)
+        self.server_side(shared, None, certificate, credential, false)
             .await
     }
 
@@ -413,6 +414,7 @@ impl Sessions {
         origin: Option<rtk_proto::BrokerId>,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         credential: Signed<rtk_proto::PrincipalCredential>,
+        home_probationary: bool,
     ) -> BrokerResult<Arc<Session>>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -439,9 +441,10 @@ impl Sessions {
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        let probationary = shared
-            .anchor(verified.org)
-            .is_some_and(|anchor| anchor.probationary);
+        let probationary = home_probationary
+            || shared
+                .probationary(verified.org, verified.principal_id)
+                .await?;
         let caller = Caller {
             device: statement.device,
             principal: statement.principal,
@@ -1569,6 +1572,11 @@ where
         (AUTHORITY_CAP, wire::ops::REVOKE) => {
             let revoke: wire::RevokeSubmit = frame.open()?;
             let ack = crate::authority::revoke(shared, sessions, &caller, revoke).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::PRINCIPAL_STATUS) => {
+            let submit: wire::PrincipalStatusSubmit = frame.open()?;
+            let ack = crate::authority::principal_status(shared, sessions, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {

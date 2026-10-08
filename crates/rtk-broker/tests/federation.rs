@@ -37,6 +37,62 @@ on_both! {
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
+    enrollment_probation_reaches_the_remote_sequencer => principal_probation;
+}
+
+async fn principal_probation(env: Env) {
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let issuer_id = pair.b_org.identity();
+    let mut issuer = Client::connect(pair.b.addr, &env.ca, &issuer_id).await;
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(
+        &issuer
+            .call(&pair.b_org.principal_status(bob_id.principal, 1, true))
+            .await,
+    )
+    .unwrap();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut policy = rtk_broker::SpacePolicy::new_private(alice_id.principal);
+    policy.generation = rtk_types::Generation(2);
+    policy
+        .roles
+        .get_mut("owner")
+        .unwrap()
+        .insert(rtk_policy::Right::new("wake:multicast").unwrap());
+    policy
+        .assignments
+        .insert(bob_id.principal, ["owner".to_owned()].into());
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(
+        &alice
+            .call(&rtk_broker::wire::PolicyChange { space, policy })
+            .await,
+    )
+    .unwrap();
+    let spec = Spec {
+        policy_generation: rtk_types::Generation(2),
+        ..Spec::text().wake(
+            rtk_types::WakeLevel::Normal,
+            [alice_id.principal, bob_id.principal],
+        )
+    };
+    let accepted: SendAccepted = open_or_refusal(
+        &bob.call(&message(&bob_id, space, 1, &spec, b"no multicast"))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        accepted.wake,
+        Some(Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        })
+    );
+    bob.close().await;
+    alice.close().await;
+    issuer.close().await;
+    pair.stop().await;
 }
 
 /// Two brokers: A (the world's, homing `env.org`, hosting `a.example`) and B (homing its own
@@ -403,6 +459,7 @@ fn forwarded(
         origin: Box::new(Origin {
             certificate: origin.certificate.clone(),
             credential: origin.credential.clone(),
+            probationary: false,
         }),
         frame,
     }

@@ -27,6 +27,7 @@ on_both! {
     the_directory_lists_only_what_a_right_holder_listed => directory;
     principals_list_themselves_with_declared_availability => availability;
     principal_cards_are_rebuilt_from_journals_without_the_primary => card_restore;
+    enrollment_links_restrict_a_principal_in_a_trusted_org => principal_probation;
     a_principal_lists_and_unlists_again_and_its_listing_survives_restarts => relisting;
     a_card_published_through_a_crash_is_listed_after_it => card_through_crash;
     join_requests_are_rate_limited_per_identity_and_org => join_requests;
@@ -346,6 +347,81 @@ async fn card_restore(env: Env) {
         "restore preserves the availability rate history"
     );
     client.close().await;
+    broker.stop().await;
+}
+
+/// §13.5 enroll links make their principal probationary, independently of its org. Only the
+/// pinned identity authority may set or release that restriction, and restore cannot lose it.
+async fn principal_probation(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let issuer_id = env.org.identity();
+    let linked_id = env.org.identity();
+    let mut issuer = Client::connect(broker.addr, &env.ca, &issuer_id).await;
+    let status = env.org.principal_status(linked_id.principal, 1, true);
+    let mut forged = status.clone();
+    forged.status.statement.probationary = false;
+    assert_eq!(
+        refused(&issuer.call(&forged).await),
+        Outcome::SignatureInvalid
+    );
+    let ack: AuthorityAck = open_or_refusal(&issuer.call(&status).await).unwrap();
+    let retry: AuthorityAck = open_or_refusal(&issuer.call(&status).await).unwrap();
+    assert_eq!(retry.position, ack.position);
+    assert!(retry.deduplicated);
+    let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
+    let publish = CardPublish {
+        card: principal_card(&linked_id, 1, WakeTier::D, "Link enrollee"),
+    };
+    assert_eq!(refused(&linked.call(&publish).await), Outcome::PolicyDenied);
+    open_or_refusal::<CardAck>(
+        &issuer
+            .call(&CardPublish {
+                card: principal_card(&issuer_id, 1, WakeTier::D, "Regular enrollee"),
+            })
+            .await,
+    )
+    .unwrap();
+    issuer.close().await;
+    linked.close().await;
+    broker.stop().await;
+
+    let backup = Stores::named(&env, "probation-backup").await;
+    let stores = Stores {
+        primary: backup.primary,
+        ..Stores::main(&env)
+    };
+    let broker = env
+        .start_with(&stores, env.seed, Start::default(), None)
+        .await;
+    let mut issuer = Client::connect(broker.addr, &env.ca, &issuer_id).await;
+    let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
+    assert_eq!(
+        refused(&linked.call(&publish).await),
+        Outcome::PolicyDenied,
+        "journal replay retains probation"
+    );
+    open_or_refusal::<AuthorityAck>(
+        &issuer
+            .call(&env.org.principal_status(linked_id.principal, 2, false))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        linked.ended(WAIT).await,
+        Some(Some(Outcome::PolicyInputStale))
+    );
+    let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
+    open_or_refusal::<CardAck>(&linked.call(&publish).await).unwrap();
+    assert_eq!(
+        refused(
+            &issuer
+                .call(&env.org.principal_status(linked_id.principal, 1, true))
+                .await
+        ),
+        Outcome::PolicyInputStale
+    );
+    linked.close().await;
+    issuer.close().await;
     broker.stop().await;
 }
 

@@ -105,6 +105,27 @@ pub struct Identity {
 }
 
 impl Org {
+    pub fn principal_status(
+        &self,
+        principal: PrincipalId,
+        version: u64,
+        probationary: bool,
+    ) -> rtk_broker::wire::PrincipalStatusSubmit {
+        rtk_broker::wire::PrincipalStatusSubmit {
+            status: Signed::sign(
+                rtk_broker::wire::PrincipalStatus {
+                    principal,
+                    org: self.id,
+                    version,
+                    probationary,
+                    issued_at: now(),
+                },
+                &self.authority,
+            )
+            .unwrap(),
+        }
+    }
+
     pub fn new(probationary: bool) -> Self {
         let id = OrgId::from_bytes(random16());
         let root = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);

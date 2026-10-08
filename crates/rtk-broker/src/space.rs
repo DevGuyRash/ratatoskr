@@ -561,7 +561,30 @@ where
         result
     }
 
-    async fn handle(&mut self, command: Command) {
+    async fn handle(&mut self, mut command: Command) {
+        let caller = match &mut command {
+            Command::Create { caller, .. }
+            | Command::Send { caller, .. }
+            | Command::Commit { caller, .. }
+            | Command::Subscribe { caller, .. }
+            | Command::Member { caller, .. }
+            | Command::Rights { caller, .. }
+            | Command::Receipts { caller, .. }
+            | Command::Policy { caller, .. }
+            | Command::Burn { caller, .. }
+            | Command::JoinRequest { caller, .. }
+            | Command::Evidence { caller, .. } => Some(caller),
+            _ => None,
+        };
+        if let Some(caller) = caller {
+            match self.shared.probationary(caller.org, caller.principal).await {
+                Ok(probationary) => caller.probationary |= probationary,
+                Err(error) => {
+                    refuse(command, error);
+                    return;
+                }
+            }
+        }
         // A failed authority commit may have left this space's view behind its journal: settle
         // it before deciding anything from it, and refuse while it cannot be (§19: nothing acts
         // on primary state between the commit point and its application). Reads of the stored

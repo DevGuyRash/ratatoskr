@@ -163,6 +163,28 @@ where
     pub(crate) fn anchor(&self, org: OrgId) -> Option<&TrustAnchor> {
         self.trust.iter().find(|anchor| anchor.org == org)
     }
+
+    /// Org-level probation and independently certified enrollment-link probation both apply.
+    pub(crate) async fn probationary(
+        &self,
+        org: OrgId,
+        principal: PrincipalId,
+    ) -> BrokerResult<bool> {
+        if self.anchor(org).is_some_and(|anchor| anchor.probationary) {
+            return Ok(true);
+        }
+        let status = self
+            .journals
+            .authority_state(
+                Scope::Principal(principal),
+                crate::authority::principal_status_key(org),
+            )
+            .await?;
+        Ok(status
+            .map(|bytes| decode::<rtk_proto::Signed<crate::wire::PrincipalStatus>>(&bytes))
+            .transpose()?
+            .is_some_and(|status| status.statement.probationary))
+    }
 }
 
 /// The authority journal as the hosted services see it ([`crate::router::Authority`]).

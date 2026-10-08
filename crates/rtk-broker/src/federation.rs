@@ -186,6 +186,8 @@ pub struct Origin {
     pub certificate: Signed<DeviceCertificate>,
     /// Its principal's credential.
     pub credential: Signed<PrincipalCredential>,
+    /// Enrollment restrictions authenticated by the home broker, preserved by relays.
+    pub probationary: bool,
 }
 
 /// What travels on a link.
@@ -685,6 +687,7 @@ impl Federation {
         let origin = Box::new(Origin {
             certificate: session.caller.certificate.clone(),
             credential: session.caller.credential.clone(),
+            probationary: session.caller.probationary,
         });
         self.forwarded
             .lock()
@@ -1871,6 +1874,7 @@ where
             peer,
             origin.certificate.clone(),
             origin.credential.clone(),
+            origin.probationary,
         )
         .await?;
     federation
