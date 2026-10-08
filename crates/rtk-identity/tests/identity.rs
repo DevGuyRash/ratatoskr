@@ -216,7 +216,6 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         witness_k: 2,
         committer: authorization,
         policy_generation: 1,
-        committer_signer: first_key.verifying_key(),
         committer_device_set: set.clone(),
         committer_certificate: signed_first,
         committer_device_key: first_key.verifying_key(),

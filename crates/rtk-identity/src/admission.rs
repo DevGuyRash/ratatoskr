@@ -276,8 +276,6 @@ pub struct AdmissionRequest {
     pub committer: Signed<CommitterAdmission>,
     /// Policy generation authenticated by the MLS commit/header.
     pub policy_generation: u64,
-    /// Must be the current committer device key; a broker key is never accepted here.
-    pub committer_signer: VerifyingKey,
     /// Authenticated device set of the committer's principal.
     pub committer_device_set: DeviceSet,
     /// The committer's current device certificate from that set.
@@ -366,7 +364,6 @@ pub fn validate_add_commit(
         || committer.candidate_principal != certificate.principal
         || committer.committer_principal != committer_certificate.principal
         || committer.committer != committer_certificate.device
-        || request.committer_signer != committer_certificate.device_key
         || !policy.permits(
             committer,
             request.key_package_ref,
@@ -425,21 +422,27 @@ pub struct AgentExpansionApproval {
 /// Clears `expansion: hold` only for the exact snapshot accepted by the current agent policy.
 /// Seeing a bridge in this diff does not create the separate author bridge opt-in.
 pub fn confirm_expansion_by_policy(
+    kind: rtk_proto::PrincipalKind,
+    proposal: rtk_types::ProposalId,
     space: SpaceId,
     current: SendSnapshot,
     policy_generation: u64,
     approval: &AgentExpansionApproval,
 ) -> Result<SendSnapshot, IdentityError> {
+    if kind != rtk_proto::PrincipalKind::Agent {
+        return Err(IdentityError::CeremonyRequired { proposal });
+    }
     if approval.space != space
         || approval.snapshot != current
         || approval.policy_generation != policy_generation
     {
         return Err(IdentityError::PolicyInputStale);
     }
-    if approval.decision != rtk_proto::ConsentDecision::Allow {
-        return Err(IdentityError::PolicyDenied);
+    match approval.decision {
+        rtk_proto::ConsentDecision::Allow => Ok(current),
+        rtk_proto::ConsentDecision::Ask => Err(IdentityError::CeremonyRequired { proposal }),
+        rtk_proto::ConsentDecision::Deny => Err(IdentityError::PolicyDenied),
     }
-    Ok(current)
 }
 
 /// The last snapshot acknowledged by a sender.

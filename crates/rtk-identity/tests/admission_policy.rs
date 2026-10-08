@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 use rtk_identity::*;
-use rtk_types::{DeviceId, PrincipalId, SpaceId};
+use rtk_types::{DeviceId, HasOutcome, PrincipalId, ProposalId, SpaceId};
 
 fn admission_fixture() -> (AdmissionRequest, EndpointAdmissionPolicy, SigningKey) {
     use rtk_types::{ClientClass, DurationMs, KeyCustody, Timestamp};
@@ -54,7 +54,6 @@ fn admission_fixture() -> (AdmissionRequest, EndpointAdmissionPolicy, SigningKey
         witness_k: 2,
         committer: Signed::sign(claim.clone(), &committer).unwrap(),
         policy_generation: 7,
-        committer_signer: committer.verifying_key(),
         committer_device_set: DeviceSet::from_initial(
             committer_certificate.clone(),
             &committer.verifying_key(),
@@ -169,6 +168,7 @@ fn admit_and_auto_admit_require_exact_local_approval_and_current_membership() {
 #[test]
 fn an_agent_can_clear_only_the_expansion_its_current_policy_allowed() {
     let space = SpaceId::from_bytes([1; 16]);
+    let proposal = ProposalId::from_bytes([8; 16]);
     let old = SendSnapshot {
         membership_generation: 1,
         destination_generation: 1,
@@ -187,17 +187,21 @@ fn an_agent_can_clear_only_the_expansion_its_current_policy_allowed() {
         policy_generation: 4,
         decision: rtk_proto::ConsentDecision::Allow,
     };
-    let acknowledged = confirm_expansion_by_policy(space, current, 4, &approval).unwrap();
+    let acknowledged =
+        confirm_expansion_by_policy(PrincipalKind::Agent, proposal, space, current, 4, &approval)
+            .unwrap();
     assert_eq!(
         pre_send_check(acknowledged, current, ExpansionPolicy::Hold),
         PreSendDecision::Send
     );
     assert_eq!(
-        confirm_expansion_by_policy(space, current, 5, &approval),
+        confirm_expansion_by_policy(PrincipalKind::Agent, proposal, space, current, 5, &approval),
         Err(IdentityError::PolicyInputStale)
     );
     assert_eq!(
         confirm_expansion_by_policy(
+            PrincipalKind::Agent,
+            proposal,
             space,
             SendSnapshot {
                 membership_generation: 3,
@@ -214,10 +218,63 @@ fn an_agent_can_clear_only_the_expansion_its_current_policy_allowed() {
     ] {
         approval.decision = decision;
         assert_eq!(
-            confirm_expansion_by_policy(space, current, 4, &approval),
-            Err(IdentityError::PolicyDenied)
+            confirm_expansion_by_policy(
+                PrincipalKind::Agent,
+                proposal,
+                space,
+                current,
+                4,
+                &approval
+            ),
+            Err(if decision == rtk_proto::ConsentDecision::Ask {
+                IdentityError::CeremonyRequired { proposal }
+            } else {
+                IdentityError::PolicyDenied
+            })
+        );
+        assert_eq!(
+            pre_send_check(old, current, ExpansionPolicy::Hold),
+            PreSendDecision::Paused
         );
     }
+    approval.decision = rtk_proto::ConsentDecision::Allow;
+    for kind in [
+        PrincipalKind::Human,
+        PrincipalKind::Service,
+        PrincipalKind::ExtensionHost,
+    ] {
+        assert_eq!(
+            confirm_expansion_by_policy(kind, proposal, space, current, 4, &approval)
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "ceremony-required"
+        );
+        assert_eq!(
+            pre_send_check(old, current, ExpansionPolicy::Hold),
+            PreSendDecision::Paused
+        );
+    }
+    let before = approval;
+    assert_eq!(
+        confirm_expansion_by_policy(
+            PrincipalKind::Agent,
+            proposal,
+            SpaceId::from_bytes([9; 16]),
+            current,
+            4,
+            &approval
+        )
+        .unwrap_err()
+        .outcome()
+        .to_string(),
+        "policy-input-stale"
+    );
+    assert_eq!(approval, before);
+    assert_eq!(
+        pre_send_check(old, current, ExpansionPolicy::Hold),
+        PreSendDecision::Paused
+    );
 }
 
 proptest! {
