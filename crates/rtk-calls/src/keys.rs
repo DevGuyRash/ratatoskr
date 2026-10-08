@@ -155,6 +155,7 @@ impl EpochKeys {
 pub struct MediaCrypto {
     keys: EpochKeys,
     enc: EncryptionKey,
+    dec: Vec<DecryptionKey>,
     counter: MonotonicCounter,
     replay: ReplayAttackProtectionStore,
 }
@@ -162,10 +163,12 @@ impl MediaCrypto {
     pub fn new(keys: EpochKeys) -> Result<Self, Error> {
         keys.context.validate()?;
         let enc = encryption_key(&keys)?;
+        let dec = decryption_keys(&keys)?;
         let (first, last) = keys.context.stream.counters();
         Ok(Self {
             keys,
             enc,
+            dec,
             counter: MonotonicCounter::with_start_value(first, last),
             replay: ReplayAttackProtectionStore::new(Tolerance::new(64)),
         })
@@ -185,7 +188,9 @@ impl MediaCrypto {
             return Err(Error::EpochStale);
         }
         let enc = encryption_key(&keys)?;
+        let dec = decryption_keys(&keys)?;
         self.enc = enc;
+        self.dec = dec;
         self.keys = keys; // old base and AEAD key zeroize here; there is no grace-key store
         self.replay.retain(|_| false);
         Ok(())
@@ -215,17 +220,24 @@ impl MediaCrypto {
             .members
             .get(index)
             .ok_or(Error::DecryptFailed)?;
-        let key = DecryptionKey::derive_from(SUITE, kid, &*self.keys.base)
-            .map_err(|_| Error::DecryptFailed)?;
+        let key = self.dec.get(index).ok_or(Error::DecryptFailed)?;
         let mut plaintext = Zeroizing::new(Vec::new());
         frame
-            .validated_decrypt_into(&key, &mut *plaintext, &mut self.replay)
+            .validated_decrypt_into(key, &mut *plaintext, &mut self.replay)
             .map_err(|_| Error::DecryptFailed)?;
         if plaintext.len() != FRAME_BYTES {
             return Err(Error::DecryptFailed);
         }
         Ok((sender, plaintext))
     }
+}
+fn decryption_keys(keys: &EpochKeys) -> Result<Vec<DecryptionKey>, Error> {
+    (0..keys.context.members.len())
+        .map(|index| {
+            DecryptionKey::derive_from(SUITE, keys.context.kid(index), &*keys.base)
+                .map_err(|_| Error::Malformed)
+        })
+        .collect()
 }
 fn encryption_key(keys: &EpochKeys) -> Result<EncryptionKey, Error> {
     let index = keys
