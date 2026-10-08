@@ -59,6 +59,7 @@ impl Fixture {
                 namespace: "example.org".into(),
                 operators: vec![operator.verifying_key()],
                 feed_readers: vec![feed_reader.verifying_key()],
+                security_owners: vec![PrincipalId::from_bytes([3; 16])],
                 reidentification_threshold: 1,
                 authority: IdentityAuthorityKeyCertificate::sign(
                     org,

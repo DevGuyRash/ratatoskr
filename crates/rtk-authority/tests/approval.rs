@@ -47,6 +47,7 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let operator_key = SigningKey::generate(&mut f.rng, KeyClass::Controller);
     let recovery = SigningKey::generate(&mut f.rng, KeyClass::Controller);
     let mut plan = f.plan(4, PrincipalKind::Agent);
+    plan.credential_expiry = f.config.statement.authority.expiry;
     plan.controllers = Some(
         ControllerSet::new(
             1,
@@ -89,17 +90,37 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         principal: subject,
         version: 1,
         base_version: None,
-        rules: vec![],
+        rules: vec![
+            ConsentRule::new(
+                ConsentSubject::Org(f.config.statement.org),
+                ConsentAction::Contact,
+                ConsentDecision::Allow,
+                None,
+                ConsentScope::Global,
+                Some(f.clock.now().saturating_add(DurationMs::from_days(30))),
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
         issued_at: f.clock.now(),
     };
     let reviewed = ReviewedManifest {
+        org: f.config.statement.org,
         manifest: manifest.clone(),
         author: operator,
         reviewer: security,
         reviewed_at: f.clock.now(),
-        permitted_bodies: vec![tagged_digest("ratatoskr.authority.reviewed-body", &body).unwrap()],
+        permitted_bodies: vec![body.clone()],
         approvers: vec![security],
     };
+    assert!(
+        reviewed
+            .render()
+            .unwrap()
+            .contains(&SecretHandleId::from_bytes([5; 16]).to_string())
+    );
     let confirmation = confirm(
         &f,
         reviewed.proposal().unwrap(),
@@ -107,7 +128,38 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         reviewer.certificate.statement.device,
         &reviewer_key,
     );
-    a.review_manifest(f.command(reviewed), confirmation)
+    let authorship = Signed::sign(
+        ManifestAuthorship {
+            author: operator,
+            device: human.certificate.statement.device,
+            manifest: manifest.clone(),
+        },
+        &human_key,
+    )
+    .unwrap();
+    let mut forged = reviewed.clone();
+    forged.author = security;
+    assert_eq!(
+        a.review_manifest(f.command(forged), confirmation.clone(), authorship.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mut shared = confirmation.statement.clone();
+    shared.channel = CeremonyChannel::SharedShell;
+    assert_eq!(
+        a.review_manifest(
+            f.command(reviewed.clone()),
+            Signed::sign(shared, &reviewer_key).unwrap(),
+            authorship.clone()
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::SeparationRequired
+    );
+    a.review_manifest(f.command(reviewed), confirmation, authorship)
         .await
         .unwrap();
     let statement = ControllerStatement {
@@ -172,8 +224,45 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             .verify_ed25519(&service)
             .unwrap()
     );
+    // A 60-day-old reviewed version can renew routine allowances without another ceremony.
+    f.clock.advance(DurationMs::from_days(60));
+    let mut renewed = manifest.clone();
+    renewed.version = 2;
+    renewed.base_version = Some(1);
+    renewed.issued_at = f.clock.now();
+    renewed.rules = vec![
+        ConsentRule::new(
+            ConsentSubject::Org(f.config.statement.org),
+            ConsentAction::Contact,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            Some(f.clock.now().saturating_add(DurationMs::from_days(30))),
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+    ];
+    let routine = ControllerStatement {
+        principal: subject,
+        body: ControllerStatementBody::ConsentReplace(renewed),
+        signed_at: f.clock.now(),
+    };
+    assert!(
+        a.cosign(CosignRequest {
+            statement: SignedControllerStatement::sign_ed25519(routine, &[]).unwrap(),
+            operator,
+            confirmation: None,
+            exception: None
+        })
+        .await
+        .unwrap()
+        .verify_ed25519(&service)
+        .unwrap()
+    );
     // Review currency also limits unchanged automatic renewal.
-    f.clock.advance(DurationMs::from_days(91));
+    f.clock.advance(DurationMs::from_days(31));
     let routine = ControllerStatement {
         principal: subject,
         body: ControllerStatementBody::ConsentReplace(manifest),
@@ -216,4 +305,82 @@ async fn postgres_approval_bounds_ceremonies_review_expiry() {
             .unwrap(),
     );
     approval(p, j).await;
+}
+
+#[tokio::test]
+async fn only_security_owner_reviews_and_single_admin_self_review_is_labeled() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (owner, owner_key) = f.enroll(&a, 3, PrincipalKind::Human).await;
+    let (other, other_key) = f.enroll(&a, 4, PrincipalKind::Human).await;
+    let author = owner.credential.statement.principal_id;
+    let manifest = ConsentManifest {
+        principal: PrincipalId::from_bytes([5; 16]),
+        version: 1,
+        base_version: None,
+        rules: vec![],
+        issued_at: f.clock.now(),
+    };
+    let authorship = Signed::sign(
+        ManifestAuthorship {
+            author,
+            device: owner.certificate.statement.device,
+            manifest: manifest.clone(),
+        },
+        &owner_key,
+    )
+    .unwrap();
+    let mut reviewed = ReviewedManifest {
+        org: f.config.statement.org,
+        manifest,
+        author,
+        reviewer: other.credential.statement.principal_id,
+        reviewed_at: f.clock.now(),
+        permitted_bodies: vec![],
+        approvers: vec![author],
+    };
+    let confirmation = confirm(
+        &f,
+        reviewed.proposal().unwrap(),
+        reviewed.render().unwrap(),
+        other.certificate.statement.device,
+        &other_key,
+    );
+    assert_eq!(
+        a.review_manifest(
+            f.command(reviewed.clone()),
+            confirmation,
+            authorship.clone()
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+    reviewed.reviewer = author;
+    let confirmation = confirm(
+        &f,
+        reviewed.proposal().unwrap(),
+        reviewed.render().unwrap(),
+        owner.certificate.statement.device,
+        &owner_key,
+    );
+    let receipt = a
+        .review_manifest(f.command(reviewed.clone()), confirmation, authorship)
+        .await
+        .unwrap();
+    receipt.verify(&f.config.statement.authority.key).unwrap();
+    assert!(receipt.statement.self_review);
+    assert!(reviewed.render().unwrap().contains("Self-review: true"));
+    assert_eq!(
+        a.manifest_review(reviewed.manifest.principal)
+            .await
+            .unwrap(),
+        receipt
+    );
 }

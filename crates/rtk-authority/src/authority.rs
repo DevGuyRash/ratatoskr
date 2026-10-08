@@ -29,6 +29,7 @@ pub struct OrgConfiguration {
     pub operators: Vec<VerifyingKey>,
     /// Broker keys permitted to consume the private replication feed.
     pub feed_readers: Vec<VerifyingKey>,
+    pub security_owners: Vec<PrincipalId>,
     /// Number of distinct configured operators attesting the out-of-band re-identification.
     pub reidentification_threshold: u8,
     pub authority: IdentityAuthorityKeyCertificate,

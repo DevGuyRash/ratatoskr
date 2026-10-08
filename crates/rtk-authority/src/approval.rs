@@ -27,16 +27,29 @@ pub fn approval_key_name(principal: PrincipalId) -> String {
 /// commitment, never a wildcard or a caller assertion that an action fits a policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewedManifest {
+    pub org: rtk_types::OrgId,
     pub manifest: ConsentManifest,
     pub author: PrincipalId,
     pub reviewer: PrincipalId,
     pub reviewed_at: Timestamp,
-    pub permitted_bodies: Vec<[u8; 32]>,
+    pub permitted_bodies: Vec<ControllerStatementBody>,
     pub approvers: Vec<PrincipalId>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestAuthorship {
+    pub author: PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub manifest: ConsentManifest,
+}
+impl Statement for ManifestAuthorship {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.authority.manifest-authorship", KeyClass::Device)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestReview {
     pub version: ReviewedManifest,
+    pub authorship: Signed<ManifestAuthorship>,
     pub confirmation: Signed<CeremonyConfirmation>,
     pub self_review: bool,
 }
@@ -66,13 +79,44 @@ impl ReviewedManifest {
         })
     }
     pub fn render(&self) -> Result<String> {
-        Ok(format!(
-            "Review org agent manifest. Principal {}. Author {}. Reviewer {}. Version {}. Rules and bounds digest {:?}. Every loosening from the reference must be reviewed.",
+        let reference = rtk_policy::reference_agent_manifest(
+            self.manifest.issued_at,
             self.manifest.principal,
-            self.author,
-            self.reviewer,
-            self.manifest.version,
-            rtk_crypto::sha256(&encode(self)?)
+            &rtk_policy::AgentConsentPolicy {
+                own_org: Some(self.org),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| Error::Refused(rtk_types::HasOutcome::outcome(&e)))?;
+        let loosenings: Vec<_> = self
+            .manifest
+            .rules
+            .iter()
+            .filter(|rule| {
+                let mut candidate = reference.clone();
+                candidate.version = reference.version + 1;
+                candidate.base_version = Some(reference.version);
+                candidate.rules.retain(|old| {
+                    old.subject() != rule.subject()
+                        || old.action() != rule.action()
+                        || old.scope() != rule.scope()
+                });
+                candidate.rules.push((*rule).clone());
+                rtk_policy::validate_narrowing(&reference, &candidate).is_err()
+            })
+            .collect();
+        let rendered = serde_json::to_string_pretty(&(
+            "Proposed version and permitted statements",
+            self,
+            "Reference manifest",
+            &reference,
+            "Loosenings against reference",
+            loosenings,
+        ))
+        .map_err(|_| Error::Refused(Outcome::Malformed))?;
+        Ok(format!(
+            "Review org agent manifest. Every listed loosening requires review. Self-review: {}.\n{rendered}",
+            self.author == self.reviewer
         ))
     }
 }
@@ -108,10 +152,8 @@ pub fn approval_proposal(
 }
 pub fn render_approval(statement: &ControllerStatement) -> Result<String> {
     Ok(format!(
-        "Approve controller statement for {}. Statement class {}. Exact decision digest {:?}. This approval does not grant rights or membership.",
-        statement.principal,
-        statement.statement_class().tag(),
-        rtk_crypto::sha256(&encode(statement)?)
+        "Approve the following controller statement. This approval does not grant rights or membership.\n{}",
+        serde_json::to_string_pretty(statement).map_err(|_| Error::Refused(Outcome::Malformed))?
     ))
 }
 
@@ -216,9 +258,23 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         command: Signed<OperatorCommand<ReviewedManifest>>,
         confirmation: Signed<CeremonyConfirmation>,
+        authorship: Signed<ManifestAuthorship>,
     ) -> Result<Signed<ManifestReview>> {
         let mut tx = self.db.begin().await?;
         let version = self.operator(&command, &mut tx).await?;
+        let author = authorship.verify(&self.active_device(authorship.statement.device).await?)?;
+        if author.author != version.author
+            || author.manifest != version.manifest
+            || self
+                .db
+                .read::<PrincipalId>(key("device", &author.device)?)
+                .await?
+                != Some(author.author)
+            || version.org != self.config.org
+            || !self.config.security_owners.contains(&version.reviewer)
+        {
+            return Err(denied());
+        }
         if version.reviewed_at > self.clock.now()
             || version.approvers.is_empty()
             || version.permitted_bodies.len() > 1024
@@ -252,6 +308,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let review = ManifestReview {
             version,
+            authorship,
             confirmation,
             self_review,
         };
@@ -298,6 +355,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)?;
         if record.revoked
+            || self.clock.now() >= record.enrollment.credential.statement.expiry
             || record
                 .high_risk_withheld_until
                 .is_some_and(|t| t > self.clock.now())
@@ -362,14 +420,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             _ => false,
         };
-        let within = routine
-            || review
-                .version
-                .permitted_bodies
-                .contains(&rtk_proto::tagged_digest(
-                    "ratatoskr.authority.reviewed-body",
-                    &statement.body,
-                )?);
+        let within = routine || review.version.permitted_bodies.contains(&statement.body);
         if !routine {
             let proposal = approval_proposal(statement, request.operator)?;
             let confirmation = request
