@@ -23,8 +23,8 @@ mod revocation;
 pub use revocation::*;
 mod monitor;
 pub use monitor::{
-    BindingAuthorization, MonitorRegistration, PollSchedule, RecoveryRoleBindingAuthorization,
-    StatusHighWater, StatusSource, poll_schedule,
+    BindingAuthorization, ExternalStatus, MonitorRegistration, PollSchedule,
+    RecoveryRoleBindingAuthorization, StatusHighWater, StatusSource, poll_schedule,
 };
 #[cfg(feature = "openpgp")]
 pub use monitor::{ExternalRevocation, verify_external_revocation};

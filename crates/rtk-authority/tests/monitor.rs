@@ -212,15 +212,14 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     {
         *signature = recovery_signature;
     }
-    a.monitor_binding(f.command(registration), binding, dual)
+    a.monitor_binding(f.command(registration), binding.clone(), dual)
         .await
         .unwrap();
+    let status = a.external_status(principal, id).await.unwrap();
+    assert_eq!(status.label(), Some("external-status-stale"));
     assert_eq!(
-        a.external_status(principal, id)
-            .await
-            .unwrap_err()
-            .to_string(),
-        "external-status-stale"
+        status.warning(),
+        Some("An external revocation could be unseen.")
     );
     let watermark = a.poll_external_key(principal, id, &network).await.unwrap();
     watermark.verify(&f.config.statement.authority.key).unwrap();
@@ -237,18 +236,21 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     );
     drop(a);
     let a = f.open(p, j).await;
-    assert_eq!(a.external_status(principal, id).await.unwrap(), watermark);
+    assert_eq!(
+        a.external_status(principal, id).await.unwrap().high_water,
+        Some(watermark)
+    );
     f.clock
         .advance(DurationMs::from_hours(24).saturating_add(DurationMs::from_millis(1)));
+    assert_eq!(binding.state(f.clock.now(), DurationMs::from_hours(24), f.clock.now(), f.clock.now(), DurationMs::from_hours(1)).unwrap(), rtk_identity::BindingState::ExternalStatusStale);
+    let status = a.external_status(principal, id).await.unwrap();
+    assert_eq!(status.label(), Some("external-status-stale"));
     assert_eq!(
-        a.external_status(principal, id)
-            .await
-            .unwrap_err()
-            .to_string(),
-        "external-status-stale"
+        status.warning(),
+        Some("An external revocation could be unseen.")
     );
     assert!(a.poll_external_key(principal, id, &network).await.is_err());
-    assert!(a.external_status(principal, id).await.is_err());
+    assert!(a.external_status(principal, id).await.unwrap().stale);
     let request = BindingRevocation {
         revoke: Revoke {
             id: RevocationId::from_bytes([60; 16]),

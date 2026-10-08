@@ -68,6 +68,21 @@ pub struct StatusHighWater {
     pub sources: Vec<[u8; 32]>,
     pub advisory_only: bool,
 }
+/// PRD §4.11's advisory overlay. Stale external status does not revoke a live binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalStatus {
+    pub high_water: Option<Signed<StatusHighWater>>,
+    pub stale: bool,
+}
+impl ExternalStatus {
+    pub fn label(&self) -> Option<&'static str> {
+        self.stale.then_some("external-status-stale")
+    }
+    pub fn warning(&self) -> Option<&'static str> {
+        self.stale
+            .then_some("An external revocation could be unseen.")
+    }
+}
 impl Statement for StatusHighWater {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new(
@@ -259,7 +274,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         principal: PrincipalId,
         id: ControllerKeyId,
-    ) -> Result<Signed<StatusHighWater>> {
+    ) -> Result<ExternalStatus> {
         self.db.sync().await?;
         self.require_external_binding(principal, id).await?;
         let watch: Watch = self
@@ -271,17 +286,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if now < watch.validity_start || now >= watch.expiry {
             return Err(denied());
         }
-        if poll_schedule(
+        let stale = poll_schedule(
             now,
             watch.high_water.as_ref().map(|s| s.statement.polled_at),
             watch.next_attempt,
             watch.registration.polling,
         )?
-        .stale
-        {
-            return Err(Error::ExternalStatusStale);
-        }
-        watch.high_water.ok_or_else(missing)
+        .stale;
+        Ok(ExternalStatus {
+            high_water: watch.high_water,
+            stale,
+        })
     }
     /// One bounded polling pass; the daemon schedules subsequent calls. No background task is
     /// started here. A forged/malformed/revoked OpenPGP document cannot refresh liveness.
@@ -306,7 +321,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             watch.registration.polling,
         )?;
         if !schedule.due {
-            return watch.high_water.ok_or(Error::ExternalStatusStale);
+            return watch
+                .high_water
+                .ok_or(Error::Refused(Outcome::PolicyInputStale));
         }
         let mut observed = vec![];
         for source in &watch.registration.sources {
@@ -327,7 +344,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .await;
             let body = match result {
                 Ok(response) if response.status.is_success() => response.body,
-                Ok(_) => return Err(Error::ExternalStatusStale),
+                Ok(_) => return Err(Error::Refused(Outcome::PolicyInputStale)),
                 Err(e) => return Err(e.into()),
             };
             observed.push(rtk_crypto::sha256(&body));

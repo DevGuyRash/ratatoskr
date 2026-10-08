@@ -3,9 +3,6 @@ use rtk_types::{HasOutcome, Outcome, ProposalId};
 /// Service refusals retain the shared protocol outcome, without request or secret data.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Binding status overlay; shared Outcome currently represents stale input generically.
-    #[error("external-status-stale")]
-    ExternalStatusStale,
     #[error("{0}")]
     Refused(Outcome),
     #[error("ceremony-required")]
@@ -32,7 +29,6 @@ pub enum Error {
 impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::ExternalStatusStale => Outcome::PolicyInputStale,
             Self::Refused(o) => o.clone(),
             Self::CeremonyRequired { .. } => Outcome::CeremonyRequired,
             Self::Identity(e) => e.outcome(),
