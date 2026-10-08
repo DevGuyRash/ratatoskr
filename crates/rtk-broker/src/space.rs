@@ -1008,6 +1008,18 @@ where
         if record.closed_at.is_some() && matches!(change, StateChange::Claim | StateChange::Renew) {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
+        // A claim held by a device that was revoked or left the space is fenced (§4.7): the
+        // next claimant takes the request at the next generation without waiting for the lease.
+        if let Some(claim) = record.claim {
+            let holder = self.roster.members.get(&claim.holder).map(|e| e.principal);
+            let lapsed = match holder {
+                None => true,
+                Some(principal) => self.shared.is_revoked(principal, claim.holder).await?,
+            };
+            if lapsed {
+                record.claim = None;
+            }
+        }
         let mut coordinator = ClaimCoordinator::from_stored(
             request,
             record.last_generation,
