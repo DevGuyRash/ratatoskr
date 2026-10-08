@@ -25,3 +25,5 @@ mod approval;
 pub use approval::*;
 mod opaque;
 pub use opaque::*;
+mod verifier;
+pub use verifier::*;
