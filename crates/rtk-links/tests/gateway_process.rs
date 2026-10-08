@@ -49,6 +49,7 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
         .await
         .unwrap();
     let store = LinkStore {
+        pending_deposits: &Default::default(),
         primary: &primary,
         authority: &journal,
         space: space(),

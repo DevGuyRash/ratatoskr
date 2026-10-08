@@ -21,6 +21,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
     let clock = rtk_env::ManualClock::new(NOW);
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([3; 32]));
     let store = LinkStore {
+        pending_deposits: &Default::default(),
         primary: &primary,
         authority: &journal,
         space: space(),

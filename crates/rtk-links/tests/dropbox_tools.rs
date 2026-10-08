@@ -80,6 +80,7 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
             .await
             .unwrap();
         let store = LinkStore {
+            pending_deposits: &Default::default(),
             primary: &primary,
             authority: &journal,
             space: space(),

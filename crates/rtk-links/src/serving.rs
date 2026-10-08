@@ -12,7 +12,10 @@ use rtk_store::{
     StoreError, StoreResult,
 };
 use rtk_types::{HasOutcome, LinkId, LinkLevel, Outcome, PrincipalId, SpaceId, Timestamp};
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, Weak},
+};
 use zeroize::Zeroizing;
 
 /// All non-link authority events must be routed by the assembler to their own handler. This
@@ -60,6 +63,10 @@ pub struct LinkStore<'a, P: JournalApplier, J> {
     pub lease: SequencerLease,
     pub restore: &'a rtk_store::RestoreDecision,
     pub clock: &'a dyn rtk_env::Clock,
+    /// Share one map across this broker sequencer's LinkStore handles. Weak tokens reserve
+    /// in-flight quota without storage locks; dropping the request releases its token.
+    /// Durable quota and replay checks still run under the fence on both sides of screening.
+    pub pending_deposits: &'a Mutex<BTreeMap<(SpaceId, LinkId), Vec<Weak<()>>>>,
     /// The broker's dispatcher for every authority category in this space, routing
     /// LinkEnded to apply_authority. A link-only deployment can pass apply_authority.
     pub apply:
@@ -679,9 +686,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.commit().await?;
         Ok(())
     }
-    /// Admit under the fence before contacting the receiving endpoint. The transaction
-    /// reserves the available quota through screening and MLS sealing; cancellation or a
-    /// refused screen rolls it back. The entire operation, including screening, is uniform.
+    /// Admit and reserve quota under a short fence, then screen with no transaction open.
+    /// Reopen the fence and recheck liveness, credentials, replay and quota before accepting.
+    /// Refusal or cancellation releases the request's reservation, without an async cleanup
+    /// task or a durable quota debit. The entire operation, including screening, is uniform.
     pub async fn deposit<F>(
         &self,
         request: ServeRequest<'_>,
@@ -789,6 +797,75 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 )>,
             >,
     {
+        let (tx, row, _) = self
+            .admit_deposit(&request, deposit, credential, facts, broker, gateway)
+            .await?;
+        let reservation = Arc::new(());
+        {
+            let mut pending = self.pending_deposits.lock().map_err(|_| {
+                Error::new(Outcome::JournalUnavailable, "deposit admission unavailable")
+            })?;
+            pending.retain(|_, entries| {
+                entries.retain(|entry| entry.strong_count() != 0);
+                !entries.is_empty()
+            });
+            let entries = pending.entry((self.space, request.link)).or_default();
+            if row
+                .declaration
+                .uses
+                .is_some_and(|uses| entries.len() >= uses.saturating_sub(row.redemptions) as usize)
+            {
+                return Err(Error::hidden());
+            }
+            entries.push(Arc::downgrade(&reservation));
+        }
+        tx.commit().await?;
+        let declaration = row.declaration.clone();
+        let encrypted = deposit.clone();
+        let (screened, receiver) = screen(declaration.clone(), encrypted.clone()).await?;
+        let screened = broker
+            .compute
+            .submit(move || {
+                screened.verify(&declaration, &encrypted, &receiver)?;
+                Ok::<_, Error>(screened)
+            })?
+            .await??;
+        let (mut tx, mut row, replay_key) = self
+            .admit_deposit(&request, deposit, credential, facts, broker, gateway)
+            .await?;
+        let now = self.clock.now();
+        if gateway.is_some_and(|(claim, _)| claim.expiry <= now) {
+            return Err(Error::hidden());
+        }
+        if let Some(key) = replay_key {
+            tx.put_sequenced(StateTable::Receipts, key, encode(&(request.link, now))?)
+                .await?;
+        }
+        row.redeem(request.ip, facts, now)?;
+        if !row.ciphertext_available {
+            tx.delete(box_key(request.link)).await?;
+        }
+        let key = deposit_key(request.link, row.redemptions)?;
+        tx.put_sequenced(StateTable::Registers, key, encode(&screened)?)
+            .await?;
+        record_receipt(&mut tx, &row, request.ip, now, broker).await?;
+        tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
+            .await?;
+        tx.put(gate_key(request.link), encode(&row.serving_gate())?)
+            .await?;
+        tx.commit().await?;
+        Ok(row.redemptions)
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_deposit(
+        &self,
+        request: &ServeRequest<'_>,
+        deposit: &crate::dropbox::Deposit,
+        credential: Option<&crate::dropbox::DepositCredential>,
+        facts: &ActionFacts,
+        broker: &BrokerSigner<'_>,
+        gateway: Option<(&crate::gateway::PostRequest, PrincipalId)>,
+    ) -> Result<(P::ApplyTxn, LinkRecord, Option<DedupKey>)> {
         if request.method != Method::Post {
             return Err(Error::denied());
         }
@@ -797,7 +874,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         let mut tx = self.current().await?;
         let now = self.clock.now();
-        let mut row: LinkRecord = decode(
+        let row: LinkRecord = decode(
             &tx.get_sequenced(StateTable::Registers, row_key(request.link))
                 .await?
                 .ok_or_else(Error::hidden)?,
@@ -806,6 +883,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if row.declaration.verb != LinkVerb::Post {
             return Err(Error::hidden());
         }
+        let mut replay_key = None;
         if row.declaration.level == LinkLevel::L3 {
             let (claim, principal) = gateway.ok_or_else(Error::hidden)?;
             if claim.space != self.space
@@ -831,8 +909,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             if tx.get_sequenced(StateTable::Receipts, key).await?.is_some() {
                 return Err(Error::hidden());
             }
-            tx.put_sequenced(StateTable::Receipts, key, encode(&(claim.link, now))?)
-                .await?;
+            replay_key = Some(key);
         } else if gateway.is_some() {
             return Err(Error::hidden());
         }
@@ -843,31 +920,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         {
             return Err(Error::hidden());
         }
-        let declaration = row.declaration.clone();
-        let deposit = deposit.clone();
-        let (screened, receiver) = screen(declaration.clone(), deposit.clone()).await?;
-        let screened = broker
-            .compute
-            .submit(move || {
-                screened.verify(&declaration, &deposit, &receiver)?;
-                Ok::<_, Error>(screened)
-            })?
-            .await??;
-        let now = self.clock.now();
-        row.redeem(request.ip, facts, now)?;
-        if !row.ciphertext_available {
-            tx.delete(box_key(request.link)).await?;
-        }
-        let key = deposit_key(request.link, row.redemptions)?;
-        tx.put_sequenced(StateTable::Registers, key, encode(&screened)?)
-            .await?;
-        record_receipt(&mut tx, &row, request.ip, now, broker).await?;
-        tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
-            .await?;
-        tx.put(gate_key(request.link), encode(&row.serving_gate())?)
-            .await?;
-        tx.commit().await?;
-        Ok(row.redemptions)
+        Ok((tx, row, replay_key))
     }
 }
 

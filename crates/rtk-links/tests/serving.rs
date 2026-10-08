@@ -32,6 +32,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .await
         .unwrap();
     let store = LinkStore {
+        pending_deposits: &Default::default(),
         primary,
         authority: journal,
         space: space(),
@@ -219,6 +220,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     assert!(store.declaration_outbox(id(25)).await.unwrap().is_none());
     exercise_deposits(&store, &broker).await;
+    exercise_screening_concurrency(&store, &broker, &clock).await;
     let (live, _) = activate(spec(18, LinkLevel::L1, LinkVerb::View));
     let identity = age::x25519::Identity::generate();
     let large = age::encrypt(&identity.to_public(), &vec![42u8; 2 * 1024 * 1024]).unwrap();
@@ -694,6 +696,248 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         closed_store.inspect(id(5)).await.err().unwrap().outcome(),
         Outcome::JournalUnavailable
     );
+}
+
+async fn exercise_screening_concurrency<P: JournalApplier, J: JournalStore>(
+    store: &LinkStore<'_, P, J>,
+    broker: &BrokerSigner<'_>,
+    clock: &rtk_env::ManualClock,
+) {
+    use rtk_links::dropbox;
+    use std::time::Duration;
+    let other_space = SpaceId::from_bytes([91; 16]);
+    store
+        .primary
+        .advance_generation(other_space, store.lease.generation, store.lease.holder)
+        .await
+        .unwrap();
+    store
+        .authority
+        .advance_generation(
+            Scope::Space(other_space),
+            store.lease.generation,
+            store.lease.holder,
+        )
+        .await
+        .unwrap();
+    let other = LinkStore {
+        space: other_space,
+        ..*store
+    };
+    store
+        .create(row(85, LinkLevel::L1, RetrievalMode::Repeatable).0, vec![1])
+        .await
+        .unwrap();
+    for n in 86..=89 {
+        let mut s = spec(n, LinkLevel::L1, LinkVerb::Post);
+        s.uses = Some(if n == 89 { 2 } else { 1 });
+        let live = activate(s).0;
+        let d = live.declaration().clone();
+        let declaration = d.clone();
+        let (fragment, descriptor) = broker
+            .compute
+            .submit(move || {
+                let fragment = urls::Fragment::generate(
+                    rtk_net::Origin::parse("https://broker.example").unwrap(),
+                );
+                let descriptor = dropbox::seal_box(
+                    &declaration,
+                    &fragment,
+                    None,
+                    &signer(),
+                    &mut SeededRng::from_u64(90),
+                )
+                .unwrap();
+                (fragment, descriptor)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        store
+            .create(NewLink::dropbox(live, descriptor).unwrap(), vec![1])
+            .await
+            .unwrap();
+        let ciphertext = store
+            .serve(request(n, Method::Get, 0), ready_facts(&facts()), broker)
+            .await
+            .unwrap()
+            .into_body();
+        let opened = broker
+            .compute
+            .submit(move || {
+                dropbox::open_box(&ciphertext, &fragment, None, &certificate(), id(n)).unwrap()
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let deposit = opened
+            .seal_external(b"screened without a primary transaction")
+            .unwrap();
+        let screened = screened_deposit(&d, &deposit);
+        if n == 86 || n == 89 {
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            let pending = store.deposit(
+                request(n, Method::Post, 0),
+                &deposit,
+                |_, _| async {
+                    started.send(()).unwrap();
+                    released.await.unwrap();
+                    Ok(screened.clone())
+                },
+                Some(&opened.credential),
+                ready_facts(&facts()),
+                broker,
+            );
+            let exercise = async {
+                waiting.await.unwrap();
+                // These must complete while screening is still waiting for release.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    assert_eq!(
+                        store
+                            .serve(request(85, Method::Get, 0), ready_facts(&facts()), broker)
+                            .await
+                            .unwrap()
+                            .status(),
+                        200
+                    );
+                    assert_eq!(
+                        other.inspect(id(85)).await.err().unwrap().outcome(),
+                        Outcome::NotFound
+                    );
+                    if n == 86 {
+                        assert_eq!(
+                            store
+                                .deposit(
+                                    request(n, Method::Post, 1),
+                                    &deposit,
+                                    |_, _| async { panic!("reserved quota reached screen") },
+                                    Some(&opened.credential),
+                                    ready_facts(&facts()),
+                                    broker
+                                )
+                                .await
+                                .unwrap_err()
+                                .outcome(),
+                            Outcome::NotFound
+                        );
+                        store.revoke(d.link, true, false).await.unwrap();
+                    } else {
+                        // Another accepted deposit must be reflected by the delayed commit.
+                        assert_eq!(
+                            store
+                                .deposit(
+                                    request(n, Method::Post, 1),
+                                    &deposit,
+                                    |_, _| async { Ok(screened.clone()) },
+                                    Some(&opened.credential),
+                                    ready_facts(&facts()),
+                                    broker
+                                )
+                                .await
+                                .unwrap(),
+                            1
+                        );
+                    }
+                })
+                .await
+                .expect("a pending screen must not hold any primary fence");
+                release.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(pending, exercise);
+            if n == 86 {
+                assert_eq!(result.unwrap_err().outcome(), Outcome::NotFound);
+                assert_eq!(
+                    store.inspect(d.link).await.unwrap().state(NOW),
+                    State::Revoked
+                );
+                assert!(store.deposit_outbox(d.link, 1).await.unwrap().is_none());
+            } else {
+                assert_eq!(result.unwrap(), 2);
+                assert_eq!(store.inspect(d.link).await.unwrap().redemptions(), 2);
+            }
+        } else if n == 87 {
+            let started = tokio::sync::Notify::new();
+            let mut pending = Box::pin(store.deposit(
+                request(n, Method::Post, 0),
+                &deposit,
+                |_, _| async {
+                    started.notify_one();
+                    std::future::pending().await
+                },
+                Some(&opened.credential),
+                ready_facts(&facts()),
+                broker,
+            ));
+            tokio::select! {
+                _ = started.notified() => {},
+                result = &mut pending => panic!("screen did not suspend: {result:?}"),
+            }
+            drop(pending);
+            assert!(
+                store
+                    .deposit(
+                        request(n, Method::Post, 0),
+                        &deposit,
+                        |_, _| async { Err(Error::new(Outcome::PolicyDenied, "receiver refusal")) },
+                        Some(&opened.credential),
+                        ready_facts(&facts()),
+                        broker
+                    )
+                    .await
+                    .is_err()
+            );
+            // Cancellation and receiver refusal both release quota. A receiver may re-enter
+            // the same primary store, including a different space on SQLite's writer.
+            let accepted = tokio::time::timeout(
+                Duration::from_secs(2),
+                store.deposit(
+                    request(n, Method::Post, 0),
+                    &deposit,
+                    |_, _| async {
+                        assert_eq!(
+                            store
+                                .serve(request(85, Method::Get, 0), ready_facts(&facts()), broker)
+                                .await
+                                .unwrap()
+                                .status(),
+                            200
+                        );
+                        assert_eq!(
+                            other.inspect(id(85)).await.err().unwrap().outcome(),
+                            Outcome::NotFound
+                        );
+                        Ok(screened)
+                    },
+                    Some(&opened.credential),
+                    ready_facts(&facts()),
+                    broker,
+                ),
+            )
+            .await
+            .expect("screening may touch the primary store")
+            .unwrap();
+            assert_eq!(accepted, 1);
+        } else {
+            let result = store
+                .deposit(
+                    request(n, Method::Post, 0),
+                    &deposit,
+                    |_, _| async {
+                        clock.set(d.expiry);
+                        Ok(screened)
+                    },
+                    Some(&opened.credential),
+                    ready_facts(&facts()),
+                    broker,
+                )
+                .await;
+            assert_eq!(result.unwrap_err().outcome(), Outcome::NotFound);
+            assert_eq!(store.inspect(d.link).await.unwrap().redemptions(), 0);
+            assert!(store.deposit_outbox(d.link, 1).await.unwrap().is_none());
+            clock.set(NOW);
+        }
+    }
 }
 
 async fn exercise_deposits<P: JournalApplier, J: JournalStore>(

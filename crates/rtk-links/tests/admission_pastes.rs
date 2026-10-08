@@ -693,6 +693,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         .await
         .unwrap();
     let store = LinkStore {
+        pending_deposits: &Default::default(),
         primary: &primary,
         authority: &journal,
         space: space(),
