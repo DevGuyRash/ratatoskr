@@ -236,7 +236,12 @@ fn quorum_counts_actual_independent_signatures() {
         commitment: [1; 32],
     };
     let one = Signed::sign(a.clone(), &keys[0]).unwrap();
-    assert!(verify_commit_quorum(&config, &a, &[one.clone(), one.clone()]).is_err());
+    assert_eq!(
+        verify_commit_quorum(&config, &a, &[one.clone(), one.clone()])
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     verify_commit_quorum(
         &config,
         &a,

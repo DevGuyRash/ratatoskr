@@ -272,6 +272,7 @@ async fn parent_ticket_requires_parent_admission_and_new_key_possession() {
         )
         .await;
     let (parent, parent_key) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let (other, _) = f.enroll(&a, 4, PrincipalKind::Human).await;
     let plan = f.plan(3, PrincipalKind::Agent);
     let request = Signed::sign(
         ParentTicketRequest {
@@ -295,6 +296,15 @@ async fn parent_ticket_requires_parent_admission_and_new_key_possession() {
         .issue_parent_ticket(request.clone(), &mut f.rng)
         .await
         .unwrap();
+    let mut wrong_parent = request.statement.clone();
+    wrong_parent.parent = other.credential.statement.principal_id;
+    wrong_parent.nonce = [2; 16];
+    let error = a
+        .issue_parent_ticket(Signed::sign(wrong_parent, &parent_key).unwrap(), &mut f.rng)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.outcome(), Outcome::PolicyDenied);
     assert!(a.issue_parent_ticket(request, &mut f.rng).await.is_err());
     let device = DeviceId::from_bytes([3; 16]);
     let dk = SigningKey::generate(&mut f.rng, KeyClass::Device);
