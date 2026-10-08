@@ -6,6 +6,12 @@
 //! action. A failed persistence attempt must not publish the mutated state or its effects.
 //! State snapshots are for the custodian's sealed, rollback-protected store, never endpoint
 //! backups. All input evidence is supplied by the corresponding trusted adapter/driver.
+//!
+//! Start with [`policy::PolicyCredential`], [`passport::PassportBook`] and
+//! [`machine::UseState`]. [`ledger`], [`release`] and [`twin`] account observations;
+//! [`registry`] and [`issuance`] preserve lineage and authority history; [`epoch`] gates
+//! commits; [`custody`] enforces capability floors; [`labels`] renders the shared handle.
+//! The crate README specifies atomic persistence, replay, adapter and driver obligations.
 #![forbid(unsafe_code)]
 
 pub mod budget;
