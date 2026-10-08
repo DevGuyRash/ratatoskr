@@ -11,6 +11,8 @@ use std::{convert::Infallible, os::unix::fs::PermissionsExt, process::Stdio, tim
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+static PROCESS_SPAWNS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn tokens() -> (TokenRegistry, ClientToken, ClientToken) {
     let registry = TokenRegistry::new();
     let mut rng = ChaCha20Rng::from_seed([11; 32]);
@@ -93,6 +95,7 @@ async fn raw_peer_checked_socket_serves_http_without_a_binary_handshake() {
 
 #[tokio::test]
 async fn curl_unix_socket_authenticates_each_agent_in_the_http_layer() {
+    let _serial = PROCESS_SPAWNS.lock().await;
     match tokio::process::Command::new("curl")
         .arg("--version")
         .output()
@@ -192,6 +195,7 @@ async fn raw_listener_rejects_a_wrong_uid_before_exposing_any_stream() {
 
 #[tokio::test]
 async fn raw_listener_preserves_active_sockets_rebinds_stale_and_refuses_symlinks() {
+    let _serial = PROCESS_SPAWNS.lock().await;
     let directory = tempdir().unwrap();
     let path = directory.path().join("api.sock");
     let uid = nix::unistd::geteuid().as_raw();
