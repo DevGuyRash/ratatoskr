@@ -443,9 +443,7 @@ pub fn validate_device_link(
     let Some(approving_device) = device_set.device(request.approving_device) else {
         return Err(IdentityError::NotAdmitted);
     };
-    if !approving_device.is_active()
-        || approving_device.certificate().device_key != request.approving_key
-    {
+    if !approving_device.is_active() || approving_device.current_key() != request.approving_key {
         return Err(IdentityError::NotAdmitted);
     }
     let confirmation = request

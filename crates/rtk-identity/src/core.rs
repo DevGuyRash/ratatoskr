@@ -85,24 +85,30 @@ impl Statement for RecoveryKeyRotation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     certificate: DeviceCertificate,
+    current_key: VerifyingKey,
     generation: Generation,
     active: bool,
 }
 
 impl Device {
-    /// Creates an active device record.  The certificate itself must be verified before this
-    /// constructor is used; [`DeviceSet::from_initial`] performs that check.
-    pub fn new(certificate: DeviceCertificate) -> Self {
+    // Constructed only after the device-set admission checks.
+    fn new(certificate: DeviceCertificate) -> Self {
         Self {
+            current_key: certificate.device_key,
             certificate,
             generation: Generation(0),
             active: true,
         }
     }
 
-    /// The device certificate.
+    /// The original certificate retained in the signed admission chain.
     pub fn certificate(&self) -> &DeviceCertificate {
         &self.certificate
+    }
+
+    /// The active signing key after all authenticated continuity rotations.
+    pub fn current_key(&self) -> VerifyingKey {
+        self.current_key
     }
 
     /// The endpoint's registered monotonic generation.
@@ -251,7 +257,7 @@ impl DeviceSet {
     pub fn active_device_keys(&self) -> impl Iterator<Item = VerifyingKey> + '_ {
         self.devices
             .values()
-            .filter_map(|device| device.active.then_some(device.certificate.device_key))
+            .filter_map(|device| device.active.then_some(device.current_key))
     }
 
     /// The enrolled recovery-signer verification key, if one exists.
@@ -297,7 +303,7 @@ impl DeviceSet {
                 let Some(device) = self.devices.get(&admitter) else {
                     return Err(IdentityError::NotAdmitted);
                 };
-                if !device.active || device.certificate.device_key != *signer {
+                if !device.active || device.current_key != *signer {
                     return Err(IdentityError::NotAdmitted);
                 }
             }
@@ -347,6 +353,7 @@ impl DeviceSet {
 
     /// Verifies a candidate certificate against the authenticated set without mutating it. This is
     /// the certificate-chain check used by space admission before any MLS material is derived.
+    /// Returns the certificate attributes with the current key from authenticated rotations.
     pub fn validate_certificate(
         &self,
         signed: &Signed<DeviceCertificate>,
@@ -367,14 +374,18 @@ impl DeviceSet {
             if !device.active || !recorded || device.certificate != certificate {
                 return Err(IdentityError::NotAdmitted);
             }
-            return Ok(certificate);
+            return Ok(DeviceCertificate {
+                device_key: device.current_key,
+                ..certificate
+            });
         }
         self.validate_admitter(&certificate, signer, now)?;
         Ok(certificate)
     }
 
     /// Verifies that a signed certificate is the authenticated current certificate for an active
-    /// device in this set. The chain entry is the source of truth for the admitting signature.
+    /// device in this set. The chain entry is the source of truth for the admitting signature;
+    /// the returned view carries the current key after authenticated continuity rotations.
     pub fn verify_current_device(
         &self,
         signed: &Signed<DeviceCertificate>,
@@ -384,7 +395,7 @@ impl DeviceSet {
         let Some(device) = self.devices.get(&certificate.device) else {
             return Err(IdentityError::NotAdmitted);
         };
-        if !device.active || device.certificate.device_key != *device_key {
+        if !device.active || device.current_key != *device_key {
             return Err(IdentityError::NotAdmitted);
         }
         let recorded = self.entries.iter().any(|entry| {
@@ -393,7 +404,10 @@ impl DeviceSet {
         if !recorded || certificate.principal != self.principal {
             return Err(IdentityError::NotAdmitted);
         }
-        Ok(certificate)
+        Ok(DeviceCertificate {
+            device_key: device.current_key,
+            ..certificate
+        })
     }
 
     /// Removes a device by a signed append-only removal statement.  A removal is valid only when
@@ -413,7 +427,7 @@ impl DeviceSet {
         let Some(admitted_by) = self
             .devices
             .iter()
-            .find(|(_, d)| d.active && d.certificate.device_key == *signer)
+            .find(|(_, d)| d.active && d.current_key == *signer)
             .map(|(id, _)| Admitter::Device(*id))
         else {
             return Err(IdentityError::AdmissionRejected {
@@ -480,7 +494,7 @@ impl DeviceSet {
             || !self
                 .devices
                 .values()
-                .any(|device| device.active && device.certificate.device_key == *signer)
+                .any(|device| device.active && device.current_key == *signer)
         {
             return Err(IdentityError::NotAdmitted);
         }
@@ -490,7 +504,7 @@ impl DeviceSet {
             admitted_by: Admitter::Device(
                 self.devices
                     .iter()
-                    .find(|(_, device)| device.certificate.device_key == *signer)
+                    .find(|(_, device)| device.current_key == *signer)
                     .map(|(id, _)| *id)
                     .ok_or(IdentityError::NotAdmitted)?,
             ),
@@ -509,10 +523,10 @@ impl DeviceSet {
         let Some(device) = self.devices.get_mut(&rotation.device) else {
             return Err(IdentityError::NotAdmitted);
         };
-        if !device.active || device.certificate.device_key != rotation.old_key {
+        if !device.active || device.current_key != rotation.old_key {
             return Err(IdentityError::NotAdmitted);
         }
-        device.certificate.device_key = rotation.new_key;
+        device.current_key = rotation.new_key;
         self.entries.push(DeviceSetEntry {
             kind: DeviceSetEntryKind::DeviceKeyRotation(rotation),
             admitted_by: Admitter::Device(device.certificate.device),

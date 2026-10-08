@@ -104,7 +104,10 @@ impl CustodianKeyRotation {
     pub fn apply(&self, device_set: &crate::core::DeviceSet) -> Result<Vec<u64>, IdentityError> {
         let device_certificate = device_set.verify_current_device(
             &self.device_certificate,
-            &self.device_certificate.statement.device_key,
+            &device_set
+                .device(self.device_certificate.statement.device)
+                .ok_or(IdentityError::NotAdmitted)?
+                .current_key(),
         )?;
         let old = crate::core::verify_custodian_key_certificate(&self.old, &device_certificate)?;
         let new = crate::core::verify_custodian_key_certificate(&self.new, &device_certificate)?;

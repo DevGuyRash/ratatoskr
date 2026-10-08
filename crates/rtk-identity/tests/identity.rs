@@ -229,6 +229,71 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let accepted = validate_add_commit(&request, Timestamp::from_millis(11)).unwrap();
     assert_eq!(accepted.device(), candidate_id);
 
+    // A signed continuity rotation keeps the recorded certificate valid, but admission and
+    // fresh join consent must use the new device key.
+    let mut rotated = request.clone();
+    let new_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    rotated
+        .device_set
+        .apply_device_key_rotation(
+            DeviceKeyRotation::sign(
+                candidate_id,
+                &candidate_key,
+                new_key.verifying_key(),
+                Timestamp::from_millis(12),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let current_certificate = rotated
+        .device_set
+        .validate_certificate(
+            &rotated.certificate,
+            &rotated.certificate_signer,
+            Timestamp::from_millis(13),
+        )
+        .unwrap();
+    assert_eq!(current_certificate.device_key, new_key.verifying_key());
+    assert_eq!(
+        rotated
+            .device_set
+            .verify_current_device(&rotated.certificate, &new_key.verifying_key())
+            .unwrap(),
+        current_certificate
+    );
+    assert_eq!(
+        rotated
+            .device_set
+            .verify_current_device(&rotated.certificate, &candidate_key.verifying_key())
+            .unwrap_err(),
+        IdentityError::NotAdmitted
+    );
+    rotated.kt.device_key = new_key.verifying_key();
+    assert_eq!(
+        validate_add_commit(&rotated, Timestamp::from_millis(13)).unwrap_err(),
+        IdentityError::AdmissionRejected {
+            check: AdmissionCheck::JoinConsent
+        }
+    );
+    let renewed_consent = sign_join_consent(consent.statement.clone(), &new_key).unwrap();
+    rotated.join_consent = Some(
+        VerifiedJoinConsent::verify(
+            &renewed_consent,
+            &current_certificate,
+            space,
+            key_package_ref,
+            inviter,
+            Timestamp::from_millis(13),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        validate_add_commit(&rotated, Timestamp::from_millis(13))
+            .unwrap()
+            .device(),
+        candidate_id
+    );
+
     let mut forged = request.clone();
     forged.join_consent = None;
     assert!(matches!(
@@ -1311,7 +1376,7 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
             .unwrap();
     set.apply_device_key_rotation(rotation).unwrap();
     assert_eq!(
-        set.device(device).unwrap().certificate().device_key,
+        set.device(device).unwrap().current_key(),
         new.verifying_key()
     );
 
@@ -1333,10 +1398,21 @@ fn custodian_rotation_requires_the_authenticated_device_certificate() {
     let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
     let device_certificate = certificate(principal, device, &device_key, Admitter::Device(device));
     let signed_device_certificate = Signed::sign(device_certificate.clone(), &device_key).unwrap();
-    let set = DeviceSet::from_initial(
+    let mut set = DeviceSet::from_initial(
         signed_device_certificate.clone(),
         &device_key.verifying_key(),
         None,
+    )
+    .unwrap();
+    let new_device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    set.apply_device_key_rotation(
+        DeviceKeyRotation::sign(
+            device,
+            &device_key,
+            new_device_key.verifying_key(),
+            Timestamp::from_millis(2),
+        )
+        .unwrap(),
     )
     .unwrap();
     let old = CustodianKeyCertificate {
@@ -1350,8 +1426,8 @@ fn custodian_rotation_requires_the_authenticated_device_certificate() {
         ..old.clone()
     };
     let rotation = CustodianKeyRotation {
-        old: Signed::sign(old, &device_key).unwrap(),
-        new: Signed::sign(new, &device_key).unwrap(),
+        old: Signed::sign(old, &new_device_key).unwrap(),
+        new: Signed::sign(new, &new_device_key).unwrap(),
         device_certificate: signed_device_certificate,
         spent_counters: vec![1, 3, 5],
     };
