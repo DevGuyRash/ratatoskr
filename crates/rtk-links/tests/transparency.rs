@@ -99,6 +99,40 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
         panic!("principal exists")
     };
     linkbox::verify_online_creator(&cert, &freshness, &response, vrf.public_key(), NOW).unwrap();
+    let fragment = rtk_links::urls::Fragment::generate(
+        rtk_net::Origin::parse("https://broker.example").unwrap(),
+    );
+    let ciphertext = linkbox::seal(
+        &fragment,
+        None,
+        linkbox::Provenance {
+            link: id(55),
+            creator: creator(),
+            device: device(),
+            created_at: NOW,
+            source_label: ConfidentialityLabel::Sealed,
+            level: LinkLevel::L1,
+            content_digest: [0; 32],
+        },
+        b"unknown creator snapshot",
+        &signer(),
+        &mut SeededRng::from_u64(55),
+    )
+    .unwrap();
+    let pending = linkbox::decrypt(&ciphertext, &fragment, None).unwrap();
+    let (hint, _) = pending.creator_hint();
+    let LookupResult::Found(discovered) = log.lookup(LookupIdentifier::Principal(hint)).unwrap()
+    else {
+        panic!("creator lookup")
+    };
+    assert_eq!(
+        pending
+            .verify_online(&freshness, &discovered, vrf.public_key(), id(55), NOW)
+            .unwrap()
+            .content
+            .as_slice(),
+        b"unknown creator snapshot"
+    );
     let mut forged = cert.clone();
     forged.device_key =
         SigningKey::generate(&mut SeededRng::from_u64(88), KeyClass::Device).verifying_key();

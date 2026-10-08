@@ -101,6 +101,70 @@ pub fn open(
     certificate: &DeviceCertificate,
     expected_link: LinkId,
 ) -> Result<OpenedBox> {
+    decrypt(ciphertext, fragment, passphrase)?.verify(certificate, expected_link)
+}
+
+/// Authenticated age plaintext whose author is not yet trusted. Only lookup hints are
+/// exposed; content and holder credentials stay inaccessible until provenance verifies.
+pub struct UnverifiedBox {
+    provenance: Signed<Provenance>,
+    content: Zeroizing<Vec<u8>>,
+    level: LinkLevel,
+}
+impl UnverifiedBox {
+    pub fn creator_hint(&self) -> (PrincipalId, DeviceId) {
+        (
+            self.provenance.statement.creator,
+            self.provenance.statement.device,
+        )
+    }
+    pub fn verify(
+        self,
+        certificate: &DeviceCertificate,
+        expected_link: LinkId,
+    ) -> Result<OpenedBox> {
+        let value = self.provenance.verify(&certificate.device_key)?;
+        if value.creator != certificate.principal
+            || value.device != certificate.device
+            || value.link != expected_link
+            || value.level != self.level
+            || value.content_digest != sha256(&self.content)
+        {
+            return Err(crypt_error());
+        }
+        Ok(OpenedBox {
+            provenance: self.provenance,
+            content: self.content,
+        })
+    }
+    /// Resolve the hinted device only from an inclusion proof at the fresh, witnessed head.
+    pub fn verify_online(
+        self,
+        freshness: &rtk_kt::KtFreshness,
+        lookup: &rtk_kt::LookupResponse,
+        vrf: rtk_kt::VrfPublicKey,
+        expected_link: LinkId,
+        now: Timestamp,
+    ) -> Result<OpenedBox> {
+        let entry = rtk_kt::verify_lookup(lookup, vrf)?;
+        let (principal, device) = self.creator_hint();
+        let certificate = entry
+            .devices
+            .iter()
+            .find(|c| c.principal == principal && c.device == device)
+            .ok_or_else(crypt_error)?;
+        verify_online_creator(certificate, freshness, lookup, vrf, now)?;
+        self.verify(certificate, expected_link)
+    }
+}
+
+/// Decrypt both layers completely before returning untrusted creator lookup hints.
+/// Run this and provenance verification on ComputePool.
+pub fn decrypt(
+    ciphertext: &[u8],
+    fragment: &Fragment,
+    passphrase: Option<&Passphrase>,
+) -> Result<UnverifiedBox> {
     let outer = bounded_age(ciphertext)?;
     let middle =
         Zeroizing::new(age::decrypt(&fragment.identity, &outer).map_err(|_| crypt_error())?);
@@ -140,19 +204,11 @@ pub fn open(
     let record_end = 4usize.checked_add(len).ok_or_else(Error::malformed)?;
     let provenance: Signed<Provenance> =
         rtk_codec::from_slice(body.get(4..record_end).ok_or_else(Error::malformed)?)?;
-    let value = provenance.verify(&certificate.device_key)?;
     let content = body.get(record_end..).ok_or_else(Error::malformed)?;
-    if value.creator != certificate.principal
-        || value.device != certificate.device
-        || value.link != expected_link
-        || value.level != level
-        || value.content_digest != sha256(content)
-    {
-        return Err(crypt_error());
-    }
-    Ok(OpenedBox {
+    Ok(UnverifiedBox {
         provenance,
         content: Zeroizing::new(content.to_vec()),
+        level,
     })
 }
 

@@ -74,19 +74,24 @@ pub fn open_box(
 ) -> Result<OpenedDropBox> {
     let opened =
         crate::linkbox::open(ciphertext, fragment, passphrase, certificate, expected_link)?;
-    let body = opened
-        .content
-        .strip_prefix(BOX_PREFIX)
-        .ok_or_else(Error::malformed)?;
-    let factor = std::str::from_utf8(body.get(..22).ok_or_else(Error::malformed)?)
-        .map_err(|_| Error::malformed())?;
-    let credential = DepositCredential::parse(factor)?;
-    let receiver = rtk_codec::from_slice(body.get(22..).ok_or_else(Error::malformed)?)?;
-    Ok(OpenedDropBox {
-        credential,
-        receiver,
-        provenance: opened.provenance,
-    })
+    OpenedDropBox::from_verified(opened)
+}
+impl OpenedDropBox {
+    pub fn from_verified(opened: crate::linkbox::OpenedBox) -> Result<Self> {
+        let body = opened
+            .content
+            .strip_prefix(BOX_PREFIX)
+            .ok_or_else(Error::malformed)?;
+        let factor = std::str::from_utf8(body.get(..22).ok_or_else(Error::malformed)?)
+            .map_err(|_| Error::malformed())?;
+        let credential = DepositCredential::parse(factor)?;
+        let receiver = rtk_codec::from_slice(body.get(22..).ok_or_else(Error::malformed)?)?;
+        Ok(OpenedDropBox {
+            credential,
+            receiver,
+            provenance: opened.provenance,
+        })
+    }
 }
 impl OpenedDropBox {
     pub fn associated_data(&self, depositor: PrincipalId) -> Result<Vec<u8>> {

@@ -105,19 +105,24 @@ pub fn open_box(
 ) -> Result<OpenedTicket> {
     let opened =
         crate::linkbox::open(ciphertext, fragment, passphrase, certificate, expected_link)?;
-    let plain = opened
-        .content
-        .strip_prefix(TICKET_PREFIX)
-        .ok_or_else(not_admitted)?;
-    let bytes = plain.get(..16).ok_or_else(not_admitted)?;
-    let credential = TicketCredential(Zeroizing::new(
-        bytes.try_into().map_err(|_| not_admitted())?,
-    ));
-    Ok(OpenedTicket {
-        credential,
-        provenance: opened.provenance,
-        content: Zeroizing::new(plain[16..].to_vec()),
-    })
+    OpenedTicket::from_verified(opened)
+}
+impl OpenedTicket {
+    pub fn from_verified(opened: crate::linkbox::OpenedBox) -> Result<Self> {
+        let plain = opened
+            .content
+            .strip_prefix(TICKET_PREFIX)
+            .ok_or_else(not_admitted)?;
+        let bytes = plain.get(..16).ok_or_else(not_admitted)?;
+        let credential = TicketCredential(Zeroizing::new(
+            bytes.try_into().map_err(|_| not_admitted())?,
+        ));
+        Ok(OpenedTicket {
+            credential,
+            provenance: opened.provenance,
+            content: Zeroizing::new(plain[16..].to_vec()),
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redemption {

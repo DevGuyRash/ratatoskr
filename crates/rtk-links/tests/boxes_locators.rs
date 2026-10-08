@@ -177,7 +177,8 @@ fn fragment_is_client_only_and_origin_pin_rejects_redirects() {
     opener.verify_final_origin().unwrap();
     let short = f.share("https://short.example/slug").unwrap();
     let mut opener = OpenUrl::parse(&short).unwrap();
-    assert!(opener.redirect("https://evil.example/l/slug").is_err());
+    let evil = PublicLinkUrl::new(Origin::parse("https://evil.example").unwrap(), p.link).unwrap();
+    assert!(opener.redirect(evil.as_str()).is_err());
     opener.redirect(public.as_str()).unwrap();
     assert_eq!(
         opener.fragment.identity_text().as_str(),
@@ -447,4 +448,46 @@ fn stock_age_and_openssl_open_the_documented_nested_format() {
             text
         );
     }
+}
+
+#[test]
+fn provenance_binds_link_level_and_unknown_creator_before_content_release() {
+    let (mut rng, signer, cert, provenance, fragment) = fixture();
+    let boxed = linkbox::seal(
+        &fragment,
+        None,
+        provenance.clone(),
+        b"private snapshot",
+        &signer,
+        &mut rng,
+    )
+    .unwrap();
+    let unverified = linkbox::decrypt(&boxed, &fragment, None).unwrap();
+    assert_eq!(unverified.creator_hint(), (cert.principal, cert.device));
+    assert!(
+        unverified
+            .verify(&cert, LinkId::from_bytes([99; 16]))
+            .is_err()
+    );
+    let identity: age::x25519::Identity = fragment.identity_text().parse().unwrap();
+    let mut false_level = provenance.clone();
+    false_level.level = LinkLevel::L2;
+    false_level.content_digest = rtk_crypto::sha256(b"private snapshot");
+    let record =
+        rtk_codec::to_vec(&rtk_proto::Signed::sign(false_level, &signer).unwrap()).unwrap();
+    let mut container = b"rtk-linkbox/1\n".to_vec();
+    container.extend_from_slice(&(record.len() as u32).to_be_bytes());
+    container.extend(record);
+    container.extend_from_slice(b"private snapshot");
+    let hostile = age::encrypt(&identity.to_public(), &container).unwrap();
+    assert!(linkbox::open(&hostile, &fragment, None, &cert, provenance.link).is_err());
+    assert_eq!(
+        linkbox::decrypt(&boxed, &fragment, None)
+            .unwrap()
+            .verify(&cert, provenance.link)
+            .unwrap()
+            .content
+            .as_slice(),
+        b"private snapshot"
+    );
 }
