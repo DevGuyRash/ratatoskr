@@ -294,35 +294,17 @@ fn derive_identity(
     params: Argon2Params,
     salt: &[u8; 16],
 ) -> Result<age::x25519::Identity> {
-    params.check()?;
-    // rtk-crypto's checked Argon2 parameters are public, but its raw derivation is private.
-    // Use the same adopted primitive; age needs raw X25519 bytes, not the AEAD wrap API.
-    let p = argon2::Params::new(
-        params.memory_kib,
-        params.passes,
-        params.parallelism,
-        Some(32),
-    )
-    .map_err(|_| Error::malformed())?;
-    let mut memory = Zeroizing::new(Vec::new());
-    memory
-        .try_reserve_exact(p.block_count())
-        .map_err(|_| Error::new(Outcome::Overloaded, "Argon2 memory"))?;
-    memory.resize(p.block_count(), argon2::Block::default());
-    let mut key = Zeroizing::new([0; 32]);
-    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, p)
-        .hash_password_into_with_memory(
-            passphrase.expose_secret().as_bytes(),
-            salt,
-            &mut key[..],
-            &mut memory[..],
-        )
-        .map_err(|_| crypt_error())?;
+    let key = params.derive_key(passphrase.expose_secret().as_bytes(), salt)?;
     use bech32::ToBase32;
-    let encoded = Zeroizing::new(
-        bech32::encode("age-secret-key-", key.to_base32(), bech32::Variant::Bech32)
-            .map_err(|_| Error::malformed())?,
-    );
+    // Write directly into the zeroizing string, without an intermediate key-bearing Vec<u5>.
+    let mut encoded = Zeroizing::new(String::new());
+    let mut writer =
+        bech32::Bech32Writer::new("age-secret-key-", bech32::Variant::Bech32, &mut *encoded)
+            .map_err(|_| Error::malformed())?;
+    key.expose_secret()
+        .write_base32(&mut writer)
+        .map_err(|_| Error::malformed())?;
+    writer.finalize().map_err(|_| Error::malformed())?;
     // age 0.11 compares its textual HRP with the canonical upper-case spelling.
     let canonical = Zeroizing::new(encoded.to_uppercase());
     canonical.parse().map_err(|_| crypt_error())

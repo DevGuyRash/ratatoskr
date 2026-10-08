@@ -4942,7 +4942,6 @@ name = "rtk-links"
 version = "0.1.0"
 dependencies = [
  "age",
- "argon2",
  "bech32",
  "bytes",
  "data-encoding",

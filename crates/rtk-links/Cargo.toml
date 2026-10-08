@@ -37,7 +37,6 @@ bytes.workspace = true
 tokio.workspace = true
 age = { workspace = true, features = ["armor"] }
 bech32.workspace = true
-argon2.workspace = true
 time.workspace = true
 
 [dev-dependencies]
