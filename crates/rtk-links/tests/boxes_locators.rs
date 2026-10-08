@@ -129,6 +129,8 @@ fn l1_l2_nested_age_and_signed_provenance() {
 
 #[test]
 fn passphrase_floor_and_hostile_cost_fail_before_stretching() {
+    let (_, _, cert, provenance, fragment) = fixture();
+    let identity: age::x25519::Identity = fragment.identity_text().parse().unwrap();
     let header = |m, t, p| {
         format!(
             "rtk-linkbox-pw/1 argon2id m={m} t={t} p={p} s={} ",
@@ -142,7 +144,24 @@ fn passphrase_floor_and_hostile_cost_fail_before_stretching() {
         (65536, 3, 0),
         (65536, 99999, 1),
     ] {
-        assert!(linkbox::parse_passphrase_header(header(m, t, p).trim_end().as_bytes()).is_err());
+        let line = header(m, t, p);
+        let refusal = linkbox::parse_passphrase_header(line.trim_end().as_bytes())
+            .unwrap_err()
+            .outcome();
+        let hostile = age::encrypt(
+            &identity.to_public(),
+            format!("{}\ninvalid inner file", line.trim_end()).as_bytes(),
+        )
+        .unwrap();
+        // The same cost refusal wins even before prompting for the missing factor or
+        // parsing the deliberately invalid inner age file.
+        assert_eq!(
+            linkbox::open(&hostile, &fragment, None, &cert, provenance.link)
+                .err()
+                .unwrap()
+                .outcome(),
+            refusal
+        );
     }
     assert!(linkbox::parse_passphrase_header(header(65536, 3, 1).trim_end().as_bytes()).is_ok());
 }
@@ -282,6 +301,10 @@ proptest::proptest! {
         let _ = OpenUrl::parse(&text);
         let _ = locator::parse(&text);
         let _ = linkbox::parse_passphrase_header(&bytes);
+        let (_, _, cert, provenance, fragment) = fixture();
+        let _ = linkbox::open(&bytes, &fragment, None, &cert, provenance.link);
+        let _ = rtk_links::dropbox::open_box(&bytes, &fragment, None, &cert, provenance.link);
+        let _ = rtk_links::ticket::open_box(&bytes, &fragment, None, &cert, provenance.link);
     }
     #[test]
     fn url_builder_only_names_the_random_id(id in proptest::prelude::any::<[u8;16]>()) {
