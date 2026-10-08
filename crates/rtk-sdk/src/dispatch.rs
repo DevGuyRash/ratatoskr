@@ -412,7 +412,6 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
         }
         ctx.tx.put(kind::CLAIM, &key, &claims)?;
         queue_receipt(ctx, receipt)?;
-        rtk_env::failpoint!("dispatch.after_record")?;
         Some(DispatchRecorded::attest(&validated))
     } else {
         let decision = copy.dispatch(
@@ -493,32 +492,31 @@ impl Endpoint {
     }
 
     /// Clear one specific message for reading (a render is a dispatch for view-once purposes).
+    /// A gate that settles the entry (burned, held) commits that state before refusing.
     pub async fn dispatch(&self, message: MessageRef) -> Result<Dispatched> {
         self.run_changed(move |ctx| {
             let mut entry =
                 inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            match entry.state {
-                InboxState::Pending | InboxState::InboxOnly => {}
-                InboxState::BurnedBeforeDelivery => {
-                    return Err(SdkError::Outcome(Outcome::BurnedBeforeDelivery));
-                }
-                InboxState::ViewConsumedUnconfirmed => {
-                    return Err(SdkError::Outcome(Outcome::ViewConsumedUnconfirmed));
-                }
-                InboxState::Held(ref outcome) => return Err(SdkError::Outcome(outcome.clone())),
-                InboxState::HistoryOnly => return Err(SdkError::Outcome(Outcome::BundleStale)),
-                InboxState::Dispatched(_) => {}
+            let refused = match entry.state {
+                InboxState::Pending | InboxState::InboxOnly | InboxState::Dispatched(_) => None,
+                InboxState::BurnedBeforeDelivery => Some(Outcome::BurnedBeforeDelivery),
+                InboxState::ViewConsumedUnconfirmed => Some(Outcome::ViewConsumedUnconfirmed),
+                InboxState::Held(ref outcome) => Some(outcome.clone()),
+                InboxState::HistoryOnly => Some(Outcome::BundleStale),
+            };
+            if let Some(outcome) = refused {
+                return Ok(Err(outcome));
             }
             match gate(ctx, &entry, true)? {
                 Gate::Dispatch(dispatched) => {
                     entry.state = InboxState::Dispatched(dispatched.level);
                     store_entry(ctx.tx, &entry)?;
-                    Ok(*dispatched)
+                    Ok(Ok(*dispatched))
                 }
                 Gate::Settled(state) => {
                     entry.state = state.clone();
                     store_entry(ctx.tx, &entry)?;
-                    Err(SdkError::Outcome(match state {
+                    Ok(Err(match state {
                         InboxState::BurnedBeforeDelivery => Outcome::BurnedBeforeDelivery,
                         InboxState::Held(outcome) => outcome,
                         _ => Outcome::NotVisible,
@@ -526,7 +524,8 @@ impl Endpoint {
                 }
             }
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Every inbox entry, oldest first.
