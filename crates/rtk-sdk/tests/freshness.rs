@@ -10,6 +10,52 @@ use rtk_types::DurationMs;
 use rtk_types::{HasOutcome, Outcome};
 
 #[tokio::test]
+async fn recovery_authority_needs_an_active_devices_signed_binding() {
+    use rtk_crypto::KeyStore;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 3504, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 3505, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let recovery = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(3506),
+        rtk_crypto::KeyClass::RecoverySigner,
+    );
+    let mut forged = alice.facts.clone();
+    forged.recovery_key = Some(recovery.verifying_key());
+    assert!(
+        bob.endpoint.record_principal(forged).await.is_err(),
+        "a supplied recovery public key is not authority"
+    );
+    let signer = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let rotation = rtk_proto::Signed::sign(
+        rtk_identity::RecoveryKeyRotation {
+            principal: alice.principal,
+            new_key: recovery.verifying_key(),
+            rotated_at: pki.now(),
+        },
+        &signer,
+    )
+    .unwrap();
+    bob.endpoint
+        .record_recovery_change(rotation, signer.verifying_key())
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .record_principal(alice.facts)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale,
+        "a later snapshot cannot erase the authenticated recovery change"
+    );
+}
+
+#[tokio::test]
 async fn forged_feeds_and_kt_lookups_are_refused() {
     let pki = common::system_pki();
     let alice = Member::enroll(&pki, 3502, PrincipalKind::Human).await;

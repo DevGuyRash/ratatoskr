@@ -62,6 +62,7 @@ mod facts;
 mod keys;
 mod ops;
 mod outbox;
+mod posture;
 mod read_claim;
 mod receive;
 mod recovery_evidence;
@@ -91,6 +92,7 @@ pub use error::{Result, SdkError};
 pub use evidence::EvidenceHead;
 pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
+    RecoveryChange,
 };
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use ops::{
@@ -98,6 +100,7 @@ pub use ops::{
     ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
 };
 pub use outbox::{Compose, OutboxId, OutboxStatus};
+pub use posture::{ControllerLocation, MemberPosture};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
 pub use recovery_evidence::{

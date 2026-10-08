@@ -120,6 +120,34 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
             .outcome(),
         Outcome::PolicyDenied
     );
+    let restricted = Member::enroll(pki, 3099, PrincipalKind::Human).await;
+    let mut posture = restricted
+        .endpoint
+        .posture(restricted.device)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    posture.generation = rtk_types::Generation(2);
+    posture.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+    for key in &mut posture.controllers {
+        key.separation = rtk_types::ControllerSeparation::Cc3;
+        key.on_agent_host = true;
+    }
+    restricted
+        .endpoint
+        .record_posture(Signed::sign(posture, &pki.root).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        restricted
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
     let incident = alice
         .endpoint
         .create_audited_space(pki.template(SpaceTemplate::Incident), bob.principal)

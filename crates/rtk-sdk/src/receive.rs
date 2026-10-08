@@ -480,6 +480,17 @@ pub(crate) fn authority(
         .authority
         .get(&sender.principal)
         .map_or(&defaults, |s| &s.statement.rules);
+    let declared = crate::posture::current(ctx.tx, sender.device, ctx.now)
+        .map_err(|e| e.outcome())?
+        .filter(|p| p.principal == sender.principal)
+        .map(|p| p.declaration);
+    if rules
+        .member
+        .as_ref()
+        .is_some_and(|expected| Some(expected) != declared.as_ref())
+    {
+        return Err(Outcome::PolicyDenied);
+    }
     let mut restrictions = rules.restrictions.clone();
     restrictions.authority_generation = record.policy.generation;
     let andon =
@@ -495,7 +506,7 @@ pub(crate) fn authority(
         token: Some(&verification),
         inherited: &rules.inherited,
         restrictions: &restrictions,
-        member: rules.member.as_ref(),
+        member: declared.as_ref(),
         space_minimums: Some(&rules.minimums),
         consent: None,
         revoked: rules.revoked,

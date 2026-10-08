@@ -455,6 +455,8 @@ impl Endpoint {
                     signer: identity.certificate_signer,
                 }],
                 recovery_key: None,
+                recovery_binding: None,
+                recovery_changes: Vec::new(),
                 kt: Vec::new(),
                 removals: Vec::new(),
             };
@@ -505,6 +507,28 @@ impl Endpoint {
                 signer,
             });
             facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+        })
+        .await
+    }
+
+    /// Add an active device's signed recovery-verifier change. Recovery authority is never
+    /// learned from an unauthenticated public-key field in a peer snapshot.
+    pub async fn record_recovery_change(
+        &self,
+        rotation: Signed<rtk_identity::RecoveryKeyRotation>,
+        signer: VerifyingKey,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let mut facts = facts::load(ctx.tx, rotation.statement.principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            facts.recovery_changes.push(crate::facts::RecoveryChange {
+                after_certificates: facts.chain.len(),
+                rotation,
+                signer,
+            });
+            facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
+            ctx.next_generation()?;
+            Ok(())
         })
         .await
     }

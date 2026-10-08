@@ -64,6 +64,17 @@ pub struct DeviceRemoval {
     pub signer: VerifyingKey,
 }
 
+/// An authenticated recovery-verifier rotation in the device-set history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryChange {
+    /// Number of certificates already admitted when this change was sequenced.
+    pub after_certificates: usize,
+    /// Active device signing key.
+    pub signer: VerifyingKey,
+    /// Device-signed recovery-key binding.
+    pub rotation: Signed<rtk_identity::RecoveryKeyRotation>,
+}
+
 /// What the endpoint knows, authenticated, about one principal: its credential, its
 /// device-set chain in order (the first entry a self-admitted first device), and KT inclusion
 /// evidence for its devices.
@@ -77,6 +88,11 @@ pub struct PrincipalFacts {
     pub chain: Vec<ChainEntry>,
     /// The principal's recovery signer, when the chain uses it.
     pub recovery_key: Option<VerifyingKey>,
+    /// Initial recovery key binding, signed by the first device. A bare public key is never
+    /// sufficient to authorize recovery admissions.
+    pub recovery_binding: Option<Signed<rtk_identity::RecoveryKeyRotation>>,
+    /// Subsequent authenticated rotations, retained in order.
+    pub recovery_changes: Vec<RecoveryChange>,
     /// KT inclusion evidence per device, from the KT client.
     pub kt: Vec<KtProof>,
     /// Append-only device removal transitions; they cannot disappear in a later snapshot.
@@ -106,28 +122,64 @@ impl PrincipalFacts {
             .chain
             .split_first()
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        let mut set =
-            DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?;
-        let mut removals = self.removals.iter().peekable();
-        for (index, entry) in rest.iter().enumerate() {
-            while removals
-                .peek()
-                .is_some_and(|r| r.after_certificates == index + 1)
+        let mut set = DeviceSet::from_initial(first.certificate.clone(), &first.signer, None)?;
+        match (&self.recovery_key, &self.recovery_binding) {
+            (None, None) => {}
+            (Some(key), Some(binding))
+                if binding.statement.new_key == *key && binding.statement.rotated_at <= now =>
             {
-                let removal = removals
+                set.rotate_recovery_key(binding.clone(), &first.signer)?;
+            }
+            _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
+        }
+        let mut changes: Vec<_> = self
+            .removals
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    r.after_certificates,
+                    r.removal.statement.removed_at,
+                    false,
+                    i,
+                )
+            })
+            .chain(self.recovery_changes.iter().enumerate().map(|(i, r)| {
+                (
+                    r.after_certificates,
+                    r.rotation.statement.rotated_at,
+                    true,
+                    i,
+                )
+            }))
+            .collect();
+        changes.sort_by_key(|(position, at, _, _)| (*position, *at));
+        if changes
+            .iter()
+            .any(|(position, at, _, _)| *position == 0 || *position > self.chain.len() || *at > now)
+            || changes
+                .windows(2)
+                .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1)
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        let mut changes = changes.into_iter().peekable();
+        for position in 1..=self.chain.len() {
+            while changes.peek().is_some_and(|change| change.0 == position) {
+                let (_, _, recovery, index) = changes
                     .next()
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-                set.remove(removal.removal.clone(), &removal.signer)?;
+                if recovery {
+                    let rotation = &self.recovery_changes[index];
+                    set.rotate_recovery_key(rotation.rotation.clone(), &rotation.signer)?;
+                } else {
+                    let removal = &self.removals[index];
+                    set.remove(removal.removal.clone(), &removal.signer)?;
+                }
             }
-            set.admit_certificate(entry.certificate.clone(), &entry.signer, now)?;
-        }
-        for removal in removals {
-            if removal.after_certificates != self.chain.len()
-                || removal.removal.statement.removed_at > now
-            {
-                return Err(SdkError::Outcome(Outcome::Malformed));
+            if let Some(entry) = rest.get(position - 1) {
+                set.admit_certificate(entry.certificate.clone(), &entry.signer, now)?;
             }
-            set.remove(removal.removal.clone(), &removal.signer)?;
         }
         if set.principal() != self.principal() {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
@@ -276,7 +328,11 @@ pub(crate) fn record(
     now: Timestamp,
     mut facts: PrincipalFacts,
 ) -> Result<()> {
-    if facts.kt.len() > 4096 || facts.chain.len() > 4096 || facts.removals.len() > 4096 {
+    if facts.kt.len() > 4096
+        || facts.chain.len() > 4096
+        || facts.removals.len() > 4096
+        || facts.recovery_changes.len() > 4096
+    {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     let root = trust.root(facts.credential.statement.org)?;
@@ -315,6 +371,36 @@ pub(crate) fn record(
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     if let Some(old) = load(tx, credential.principal_id)? {
+        let last_change = old
+            .removals
+            .iter()
+            .map(|r| r.removal.statement.removed_at)
+            .chain(
+                old.recovery_changes
+                    .iter()
+                    .map(|r| r.rotation.statement.rotated_at),
+            )
+            .max();
+        if facts.removals.iter().skip(old.removals.len()).any(|r| {
+            r.after_certificates < old.chain.len()
+                || last_change.is_some_and(|at| r.removal.statement.removed_at <= at)
+        }) || facts
+            .recovery_changes
+            .iter()
+            .skip(old.recovery_changes.len())
+            .any(|r| {
+                r.after_certificates < old.chain.len()
+                    || last_change.is_some_and(|at| r.rotation.statement.rotated_at <= at)
+            })
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if old.recovery_key != facts.recovery_key
+            || old.recovery_binding != facts.recovery_binding
+            || !facts.recovery_changes.starts_with(&old.recovery_changes)
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         if !facts.removals.starts_with(&old.removals) {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }

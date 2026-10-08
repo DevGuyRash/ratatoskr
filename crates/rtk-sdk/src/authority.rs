@@ -115,6 +115,25 @@ impl Endpoint {
             {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
+            if record.policy.kind == crate::SpaceKind::Group {
+                let granted = rules
+                    .rights
+                    .clone()
+                    .unwrap_or_else(|| record.policy.rights_of(principal));
+                for member in crate::space::roster(ctx, space)?
+                    .iter()
+                    .filter(|m| m.principal == principal)
+                {
+                    crate::posture::floor(
+                        ctx.tx,
+                        ctx.now,
+                        &record.policy.policy,
+                        principal,
+                        member.device,
+                        &granted,
+                    )?;
+                }
+            }
             let snapshot = Signed::sign(
                 AuthoritySnapshot {
                     space,

@@ -72,6 +72,8 @@ impl RawDevice {
                 signer: signer.verifying_key().unwrap(),
             }],
             recovery_key: None,
+            recovery_binding: None,
+            recovery_changes: Vec::new(),
             kt: vec![pki.kt(certificate.statement.clone())],
             removals: Vec::new(),
         };

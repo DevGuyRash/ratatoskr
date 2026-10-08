@@ -60,6 +60,44 @@ pub struct Pki {
 }
 
 impl Pki {
+    pub async fn install_posture(&self, endpoint: &Endpoint) {
+        let identity = endpoint.identity().await.unwrap();
+        let controllers = identity
+            .credential
+            .statement
+            .controller_set
+            .as_ref()
+            .unwrap()
+            .keys()
+            .iter()
+            .map(|key| rtk_sdk::ControllerLocation {
+                key: key.clone(),
+                separation: rtk_types::ControllerSeparation::Cc1,
+                on_agent_host: false,
+            })
+            .collect();
+        endpoint
+            .record_posture(
+                Signed::sign(
+                    rtk_sdk::MemberPosture {
+                        principal: identity.credential.statement.principal_id,
+                        device: endpoint.device(),
+                        generation: Generation(1),
+                        at: self.now(),
+                        expires: identity.credential.statement.expiry,
+                        declaration: rtk_policy::MemberDeclaration {
+                            controller_separation: rtk_types::ControllerSeparation::Cc1,
+                            ..Default::default()
+                        },
+                        controllers,
+                    },
+                    &self.root,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         let mut rng = SeededRng::from_u64(4242);
         let org = OrgId::from_bytes([7; 16]);
@@ -422,7 +460,7 @@ impl Member {
                 kind,
                 org: pki.org,
                 handle: None,
-                controller_set: None,
+                controller_set: Some(controllers(principal)),
                 issued_at: Timestamp::from_millis(now.as_millis() - 1_000),
                 expiry: now.saturating_add(DurationMs::from_days(30)),
             },
@@ -446,10 +484,13 @@ impl Member {
                 signer: endpoint.device_key(),
             }],
             recovery_key: None,
+            recovery_binding: None,
+            recovery_changes: Vec::new(),
             kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
             removals: Vec::new(),
         };
         endpoint.record_principal(facts.clone()).await.unwrap();
+        pki.install_posture(&endpoint).await;
         configure_default_consent(pki, &endpoint, principal).await;
         endpoint.apply_feeds(feeds).await.unwrap();
         let device = endpoint.device();
@@ -509,6 +550,7 @@ impl Member {
             .unwrap();
         self.endpoint.record_principal(facts.clone()).await.unwrap();
         self.facts = facts.clone();
+        pki.install_posture(&endpoint).await;
         configure_default_consent(pki, &endpoint, self.principal).await;
         endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
         let device = endpoint.device();
@@ -707,6 +749,26 @@ fn rand16(rng: &mut SeededRng) -> [u8; 16] {
 pub async fn introduce(a: &Member, b: &Member) {
     a.endpoint.record_principal(b.facts.clone()).await.unwrap();
     b.endpoint.record_principal(a.facts.clone()).await.unwrap();
+    a.endpoint
+        .record_posture(b.endpoint.posture(b.device).await.unwrap().unwrap())
+        .await
+        .unwrap();
+    b.endpoint
+        .record_posture(a.endpoint.posture(a.device).await.unwrap().unwrap())
+        .await
+        .unwrap();
+}
+
+pub fn controllers(principal: PrincipalId) -> rtk_proto::ControllerSet {
+    let mut rng = SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
+    let keys = (0..2)
+        .map(|_| {
+            rtk_proto::KeyMaterial::Ed25519(
+                SigningKey::generate(&mut rng, KeyClass::Controller).verifying_key(),
+            )
+        })
+        .collect();
+    rtk_proto::ControllerSet::new(1, keys, 1, 2).unwrap()
 }
 
 pub const WAIT: Duration = Duration::from_secs(20);

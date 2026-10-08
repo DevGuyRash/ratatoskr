@@ -1248,6 +1248,16 @@ fn plan_space(
     };
     for principal in principals {
         let granted = expected_rights(&policy, principal);
+        if kind == SpaceKind::Group && principal == me {
+            crate::posture::floor(
+                ctx.tx,
+                ctx.now,
+                &policy.policy,
+                me,
+                ctx.inner.device,
+                &granted,
+            )?;
+        }
         policy.rights.insert(principal, granted);
     }
     let statement = Signed::sign(
@@ -1497,6 +1507,16 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
     )?;
     if !statement.policy.holds(statement.inviter, "invite") {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    if statement.policy.kind == SpaceKind::Group {
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &statement.policy.policy,
+            statement.inviter,
+            statement.inviter_device,
+            &rights(&["invite"]),
+        )?;
     }
     Ok(())
 }
@@ -1769,6 +1789,16 @@ pub(crate) fn check_admission(
     };
     if !record.policy.holds(committer.principal, right) {
         return Err(Outcome::PolicyDenied.into());
+    }
+    if record.policy.kind == SpaceKind::Group {
+        crate::posture::floor(
+            tx,
+            now,
+            &record.policy.policy,
+            committer.principal,
+            committer.device,
+            &rights(&[right]),
+        )?;
     }
     let join_consent = rtk_identity::VerifiedJoinConsent::verify(
         consent,
