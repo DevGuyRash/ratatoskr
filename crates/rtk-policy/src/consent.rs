@@ -827,10 +827,10 @@ pub fn merge_narrowings(
         let left_rule = &left.rules[left_index];
         let right_rule = &right.rules[right_index];
         if same_key(left_rule, right_rule) {
-            rules.push(merge_rule(&left_rule, &right_rule)?);
-        } else if narrowing_candidate(&left_rule, &right_rule) {
+            rules.push(merge_rule(left_rule, right_rule)?);
+        } else if narrowing_candidate(left_rule, right_rule) {
             rules.push(right_rule.clone());
-        } else if narrowing_candidate(&right_rule, &left_rule) {
+        } else if narrowing_candidate(right_rule, left_rule) {
             rules.push(left_rule.clone());
         } else {
             // Incomparable conditions cannot be expressed as one subject in this vocabulary.
@@ -894,8 +894,8 @@ fn append_leftover_rule(
     let restricted_allow = base.rules.iter().any(|old| {
         same_key(old, rule)
             && narrowing_candidate(old, rule)
-            && (ceiling_widens(old.ceiling(), rule.ceiling()) == false
-                && expiry_widens(old.expiry(), rule.expiry()) == false
+            && (!ceiling_widens(old.ceiling(), rule.ceiling())
+                && !expiry_widens(old.expiry(), rule.expiry())
                 && (rule.ceiling().is_some() || expiry_shorter(old.expiry(), rule.expiry())))
     });
     if restricted_allow {
