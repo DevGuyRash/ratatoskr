@@ -611,40 +611,58 @@ fn profile_provenance_placement_and_retention_cannot_be_downgraded() {
 
 #[tokio::test]
 async fn ack_deadline_never_claims_an_unfinished_durable_accept() {
-    struct Slow(AtomicBool);
-    impl DurableAccept for Slow {
-        async fn accept(&self, event: VerifiedIngest) -> Result<Acceptance> {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            self.0.store(true, Ordering::SeqCst);
-            Ok(Acceptance {
-                key: event.dedup_key(),
-                duplicate: false,
-            })
+    rtk_testkit::with_paused_time(async {
+        struct Slow {
+            entered: tokio::sync::Notify,
+            finished: AtomicBool,
         }
-    }
-    let store = Slow(AtomicBool::new(false));
-    let compute = common::driver::compute();
-    let reg = registration(
-        profile(),
-        member(),
-        TrustedKey::Ed25519(common::key().verifying_key()),
-    );
-    let b = body();
-    let started = std::time::Instant::now();
-    let error = receive(
-        &reg,
-        &signed(&b).await,
-        Zeroizing::new(b),
-        common::now(),
-        &NoMac,
-        &store,
-        &compute,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.outcome(), Outcome::TimedOut);
-    assert!(!store.0.load(Ordering::SeqCst));
-    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        impl DurableAccept for Slow {
+            async fn accept(&self, event: VerifiedIngest) -> Result<Acceptance> {
+                self.entered.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                self.finished.store(true, Ordering::SeqCst);
+                Ok(Acceptance {
+                    key: event.dedup_key(),
+                    duplicate: false,
+                })
+            }
+        }
+        let store = Slow {
+            entered: tokio::sync::Notify::new(),
+            finished: AtomicBool::new(false),
+        };
+        let compute = common::driver::compute();
+        let reg = registration(
+            profile(),
+            member(),
+            TrustedKey::Ed25519(common::key().verifying_key()),
+        );
+        let b = body();
+        let headers = signed(&b).await;
+        let started = tokio::time::Instant::now();
+        let receiving = receive(
+            &reg,
+            &headers,
+            Zeroizing::new(b),
+            common::now(),
+            &NoMac,
+            &store,
+            &compute,
+        );
+        tokio::pin!(receiving);
+        tokio::select! {
+            _ = &mut receiving => panic!("receive ended before durable acceptance began"),
+            _ = store.entered.notified() => {}
+        }
+        tokio::time::advance(std::time::Duration::from_millis(2_999)).await;
+        rtk_testkit::assert_pending(&mut receiving).await;
+        tokio::time::advance(std::time::Duration::from_millis(2)).await;
+        let error = receiving.await.unwrap_err();
+        assert_eq!(error.outcome(), Outcome::TimedOut);
+        assert!(!store.finished.load(Ordering::SeqCst));
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(3_001));
+    })
+    .await;
 }
 
 #[tokio::test]
