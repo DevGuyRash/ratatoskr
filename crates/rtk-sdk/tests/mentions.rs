@@ -155,6 +155,8 @@ where
         start: 0,
         end: 9,
     });
+    compose.wake = rtk_types::WakeLevel::Normal;
+    compose.wake_targets.insert(bob.principal);
     let id = alice.endpoint.send(compose).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     let message = alice.endpoint.sent_ref(id).await.unwrap();
@@ -169,6 +171,11 @@ where
             .unwrap()
             .unwrap()
             .mentioned
+    );
+    assert_eq!(
+        bob.endpoint.dispatch(message).await.unwrap().level,
+        rtk_types::WakeLevel::None,
+        "a role mention has no claimant and cannot create a multicast wake"
     );
     a.close().await;
     b.close().await;

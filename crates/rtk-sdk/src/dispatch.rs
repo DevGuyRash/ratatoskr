@@ -612,7 +612,30 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
     // the wake-cycle detector and the per-sender and per-recipient wake budgets.
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let rights = wake_rights(&record, entry.sender);
-    let consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
+    let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
+    if !record.policy.holds(entry.sender, "wake:multicast")
+        && validated
+            .body()
+            .mentions
+            .iter()
+            .any(|m| matches!(m.target, rtk_proto::MentionTarget::Role { .. }))
+    {
+        let group = validated.body().mentions.iter().any(|m| matches!(&m.target, rtk_proto::MentionTarget::Role { role, .. } if role == crate::mention::ALL_MEMBERS_ROLE));
+        let claim = crate::request::load(
+            ctx.tx,
+            record.space,
+            header.parent_request.unwrap_or(header.request_id),
+        )?
+        .and_then(|request| request.claim);
+        if group
+            || !claim.is_some_and(|claim| {
+                claim.principal == me
+                    && claim.at.saturating_add(crate::effect::CLAIM_LEASE) > ctx.now
+            })
+        {
+            consent_ceiling = WakeLevel::None;
+        }
+    }
     let mut wake = ctx
         .inner
         .wake
