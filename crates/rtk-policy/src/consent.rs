@@ -857,8 +857,8 @@ pub fn combine_executor_results(results: &[ConsentResult]) -> Result<(), PolicyE
 /// Invalid narrowings return `policy-denied` before merge pairing. Valid rules have no stable
 /// identity: ambiguous or incomplete merge pairings, unmatched non-denies, or incomparable
 /// replacements return `cas-conflict` so the caller can re-narrow against one base.
-/// Repairing a greedy pairing dead end is limited to 64 rules in each manifest being paired;
-/// larger dead ends return `cas-conflict` without lookahead. Complete greedy pairings are uncapped.
+/// Repairing greedy pairing dead ends is limited to the work of one 64-by-64 group of candidate
+/// pairs; unrelated rules never count toward the limit.
 pub fn merge_narrowings(
     base: &ConsentManifest,
     left: &ConsentManifest,
@@ -955,7 +955,7 @@ pub fn merge_narrowings(
 /// rest can still be paired; only a greedy dead end pays for the coverage lookahead.
 fn side_pairing(base: &ConsentManifest, side: &ConsentManifest) -> Option<Vec<usize>> {
     let mut used = vec![false; side.rules.len()];
-    let greedy: Option<Vec<usize>> = base
+    let greedy: Vec<Option<usize>> = base
         .rules
         .iter()
         .map(|old| {
@@ -964,19 +964,74 @@ fn side_pairing(base: &ConsentManifest, side: &ConsentManifest) -> Option<Vec<us
             Some(index)
         })
         .collect();
-    if greedy.is_some() {
-        return greedy;
+    if greedy.iter().all(Option::is_some) {
+        return greedy.into_iter().collect();
     }
-    // Repeated coverage lookahead is expensive on crafted dead ends. Bound both dimensions,
-    // including added denies, without imposing a size limit on ordinary greedy merges.
+    // Rules pair only inside a connected group of candidate pairs, and groups are independent,
+    // so the lookahead repairs only groups whose greedy pairing misses a base rule or an allow
+    // or ask. Elsewhere the greedy choice is already the lookahead's choice.
+    let offset = base.rules.len();
+    let mut parent: Vec<usize> = (0..offset + side.rules.len()).collect();
+    fn root(parent: &mut [usize], mut node: usize) -> usize {
+        while parent[node] != node {
+            parent[node] = parent[parent[node]];
+            node = parent[node];
+        }
+        node
+    }
+    for (o, old) in base.rules.iter().enumerate() {
+        for (n, new) in side.rules.iter().enumerate() {
+            if narrowing_candidate(old, new) {
+                let (a, b) = (root(&mut parent, o), root(&mut parent, offset + n));
+                parent[a] = b;
+            }
+        }
+    }
+    let group: Vec<usize> = (0..parent.len())
+        .map(|node| root(&mut parent, node))
+        .collect();
+    let mut broken = vec![false; parent.len()];
+    for (o, choice) in greedy.iter().enumerate() {
+        broken[group[o]] |= choice.is_none();
+    }
+    for (n, rule) in side.rules.iter().enumerate() {
+        broken[group[offset + n]] |= !used[n] && rule.decision() != ConsentDecision::Deny;
+    }
+    // The lookahead costs about (base rules x side rules)^2 coverage steps per repaired group.
+    // Bound the total to one group of 64 rules a side: unrelated rules and complete groups are
+    // free, so only crafted or unusually dense dead ends return `cas-conflict`.
     const MAX_LOOKAHEAD_RULES: usize = 64;
-    if base.rules.len() > MAX_LOOKAHEAD_RULES || side.rules.len() > MAX_LOOKAHEAD_RULES {
+    let mut sizes = vec![(0usize, 0usize); parent.len()];
+    for node in 0..parent.len() {
+        if node < offset {
+            sizes[group[node]].0 += 1;
+        } else {
+            sizes[group[node]].1 += 1;
+        }
+    }
+    let work = (0..parent.len())
+        .filter(|&g| broken[g])
+        .fold(0usize, |total, g| {
+            let pairs = sizes[g].0.saturating_mul(sizes[g].1);
+            total.saturating_add(pairs.saturating_mul(pairs))
+        });
+    if work > (MAX_LOOKAHEAD_RULES * MAX_LOOKAHEAD_RULES).pow(2) {
         return None;
     }
     let mut used = vec![false; side.rules.len()];
+    for (o, choice) in greedy.iter().enumerate() {
+        if let (false, Some(index)) = (broken[group[o]], choice) {
+            used[*index] = true;
+        }
+    }
     let mut pairs = Vec::with_capacity(base.rules.len());
     for (position, old) in base.rules.iter().enumerate() {
-        let rest: Vec<usize> = (position + 1..base.rules.len()).collect();
+        let g = group[position];
+        if !broken[g] {
+            pairs.push(greedy[position]?);
+            continue;
+        }
+        let rest: Vec<usize> = (position + 1..offset).filter(|&o| group[o] == g).collect();
         let mut candidates: Vec<usize> = (0..side.rules.len())
             .filter(|&index| !used[index] && narrowing_candidate(old, &side.rules[index]))
             .collect();
@@ -990,7 +1045,7 @@ fn side_pairing(base: &ConsentManifest, side: &ConsentManifest) -> Option<Vec<us
         });
         let chosen = candidates.into_iter().find(|&chosen| {
             let free: Vec<usize> = (0..side.rules.len())
-                .filter(|&index| index != chosen && !used[index])
+                .filter(|&index| index != chosen && !used[index] && group[offset + index] == g)
                 .collect();
             let free_non_deny: Vec<usize> = (0..free.len())
                 .filter(|&k| side.rules[free[k]].decision() != ConsentDecision::Deny)

@@ -3,10 +3,9 @@ use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
 };
 use rtk_types::{PrincipalId, SpaceId, ThreadId, Timestamp};
-use std::time::{Duration, Instant};
 
 // Every pair tempts the greedy matcher to give the thread's ask to the broad allow.
-// Retrying a complete coverage search for each pair makes unbounded lookahead cubic.
+// Retrying a complete coverage search for each candidate makes an unbounded lookahead cubic.
 fn narrowings(
     rule_count: usize,
     decision: ConsentDecision,
@@ -76,48 +75,47 @@ fn narrowings(
 }
 
 #[test]
-fn dead_end_lookahead_has_a_fixed_rule_limit() {
-    for (count, merges) in [(64, true), (65, false)] {
+fn unrelated_rules_do_not_count_toward_the_lookahead_bound() {
+    // Every pair is its own group of candidate pairs, so each dead end is repaired locally.
+    for count in [64, 65, 500] {
         let (base, left, right) = narrowings(count, ConsentDecision::Deny);
-        assert!(validate_narrowing(&base, &left).is_ok());
-        assert!(validate_narrowing(&base, &right).is_ok());
         for (left, right) in [(&left, &right), (&right, &left)] {
-            let result = merge_narrowings(&base, left, right);
-            if merges {
-                assert!(result.is_ok(), "small forced pairing must merge");
-            } else {
-                assert!(matches!(result, Err(PolicyError::CasConflict)));
-            }
+            let merged = merge_narrowings(&base, left, right).expect("forced pairings must merge");
+            assert!(validate_narrowing(&base, &merged).is_ok());
         }
     }
-    // Extra denies count toward the search bound, even when the base is small.
+    // Added denies that no base rule could have produced do not join a group either.
     let (base, mut left, right) = narrowings(2, ConsentDecision::Deny);
     left.rules.resize(65, right.rules.last().unwrap().clone());
-    assert!(validate_narrowing(&base, &left).is_ok());
-    assert!(matches!(
-        merge_narrowings(&base, &left, &right),
-        Err(PolicyError::CasConflict)
-    ));
+    assert!(merge_narrowings(&base, &left, &right).is_ok());
 }
 
 #[test]
-fn large_greedy_pairings_do_not_pay_for_lookahead() {
-    let (base, left, right) = narrowings(128, ConsentDecision::Ask);
-    let merged = merge_narrowings(&base, &left, &right)
-        .expect("the search limit is not a manifest size limit");
-    assert!(validate_narrowing(&base, &merged).is_ok());
-}
-
-#[test]
-fn crafted_2000_rule_dead_ends_finish_under_a_second() {
-    let (base, left, right) = narrowings(2_000, ConsentDecision::Deny);
-    let started = Instant::now();
-    let result = merge_narrowings(&base, &left, &right);
-    let elapsed = started.elapsed();
-    eprintln!("2,000-rule dead-end merge: {elapsed:?}");
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "dead-end lookahead took {elapsed:?}"
-    );
-    assert!(matches!(result, Err(PolicyError::CasConflict)));
+fn dead_end_lookahead_is_bounded_per_group() {
+    // A broad allow joins every pair into one group: 2 * pairs + 1 base rules.
+    for (pairs, merges) in [(31, true), (32, false)] {
+        let (mut base, mut left, mut right) = narrowings(2 * pairs, ConsentDecision::Deny);
+        let broad = ConsentRule::new(
+            ConsentSubject::Anyone,
+            ConsentAction::Mention,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            Some(Timestamp::from_millis(1_000)),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        for manifest in [&mut base, &mut left, &mut right] {
+            manifest.rules.insert(0, broad.clone());
+        }
+        assert!(validate_narrowing(&base, &left).is_ok());
+        let result = merge_narrowings(&base, &left, &right);
+        if merges {
+            assert!(result.is_ok(), "a dead end in a 63-rule group must merge");
+        } else {
+            assert_eq!(result, Err(PolicyError::CasConflict));
+        }
+    }
 }

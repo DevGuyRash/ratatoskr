@@ -324,3 +324,119 @@ fn thread_ask_to_deny_and_space_allow_to_deny_merge() {
         "kind 2 + kind 2 on different rules must merge"
     );
 }
+
+// ---- Large manifests: only the connected group of a dead end counts toward the lookahead bound ---
+
+/// `count` unrelated per-space rules: a principal present in many spaces.
+fn per_space_rules(count: u8) -> Vec<ConsentRule> {
+    (0..count)
+        .map(|n| {
+            let space = SpaceId::from_bytes([n, 0xA5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x5A]);
+            r(Anyone, Observation, Allow, None, Space(space), Some(5_000))
+        })
+        .collect()
+}
+
+/// The revocation beside a thread ask in a 65-rule manifest merges in either order.
+#[test]
+fn revocation_beside_a_thread_ask_merges_in_a_65_rule_manifest() {
+    let space_allow = r(Anyone, Mention, Allow, None, Space(s(1)), Some(1_000));
+    let thread_ask = r(Anyone, Mention, Ask, None, Thread(s(1), th(1)), Some(500));
+    let revoked = r(Anyone, Mention, Deny, None, Space(s(1)), Some(1_000));
+    let mut rules = vec![space_allow, thread_ask];
+    rules.extend(per_space_rules(63));
+    let base = m(1, None, rules.clone());
+    let mut left = rules.clone();
+    left[0] = revoked.clone();
+    rules.push(unrelated_deny(7));
+    let (left, right) = (m(2, Some(1), left), m(2, Some(1), rules));
+    assert!(validate_narrowing(&base, &left).is_ok() && validate_narrowing(&base, &right).is_ok());
+    for (a, b) in [(&left, &right), (&right, &left)] {
+        let merged = merge_narrowings(&base, a, b).expect("invariant 62 has no size limit");
+        assert!(merged.rules.contains(&revoked) && merged.rules.contains(&unrelated_deny(7)));
+    }
+}
+
+/// Acceptance 46 in a 67-rule manifest whose wake allow has a stricter, shorter same-key sibling;
+/// one device lists the unchanged sibling before the edited rule (rule order means nothing).
+#[test]
+fn acceptance_46_with_a_reordered_side_in_a_large_manifest() {
+    let temporary_deny = r(Anyone, Wake, Deny, None, Global, Some(120));
+    let interrupt = r(
+        Anyone,
+        Wake,
+        Allow,
+        Some(WakeLevel::Interrupt),
+        Global,
+        Some(760),
+    );
+    let quiet = r(
+        Anyone,
+        Wake,
+        Allow,
+        Some(WakeLevel::None),
+        Global,
+        Some(380),
+    );
+    let lowered = |level| r(Anyone, Wake, Allow, Some(level), Global, Some(760));
+    let padding = per_space_rules(64);
+    let base = m(
+        1,
+        None,
+        [
+            vec![temporary_deny.clone(), interrupt, quiet.clone()],
+            padding.clone(),
+        ]
+        .concat(),
+    );
+    let left = m(
+        2,
+        Some(1),
+        [
+            vec![
+                lowered(WakeLevel::Normal),
+                quiet.clone(),
+                temporary_deny.clone(),
+            ],
+            padding.clone(),
+            vec![unrelated_deny(1)],
+        ]
+        .concat(),
+    );
+    let right = m(
+        2,
+        Some(1),
+        [
+            vec![unrelated_deny(2), quiet.clone(), lowered(WakeLevel::None)],
+            vec![temporary_deny],
+            padding,
+        ]
+        .concat(),
+    );
+    assert!(validate_narrowing(&base, &left).is_ok() && validate_narrowing(&base, &right).is_ok());
+    for (a, b) in [(&left, &right), (&right, &left)] {
+        let merged = merge_narrowings(&base, a, b).expect("acceptance 46 has no size limit");
+        assert!(merged.rules.contains(&lowered(WakeLevel::None)) && merged.rules.contains(&quiet));
+        assert!(
+            merged.rules.contains(&unrelated_deny(1)) && merged.rules.contains(&unrelated_deny(2))
+        );
+    }
+}
+
+/// A revocation plus 63 blocked senders in one narrowing (66 rules on that side) merges.
+#[test]
+fn revocation_with_a_bulk_block_merges() {
+    let space_allow = r(Anyone, Mention, Allow, None, Space(s(1)), Some(1_000));
+    let thread_ask = r(Anyone, Mention, Ask, None, Thread(s(1), th(1)), Some(500));
+    let base = m(1, None, vec![space_allow, thread_ask.clone()]);
+    let mut left = vec![
+        r(Anyone, Mention, Deny, None, Space(s(1)), Some(1_000)),
+        thread_ask,
+    ];
+    left.extend((10..73).map(unrelated_deny));
+    let mut right = base.rules.clone();
+    right.push(unrelated_deny(7));
+    let (left, right) = (m(2, Some(1), left), m(2, Some(1), right));
+    assert!(validate_narrowing(&base, &left).is_ok() && validate_narrowing(&base, &right).is_ok());
+    assert!(merge_narrowings(&base, &left, &right).is_ok());
+}
