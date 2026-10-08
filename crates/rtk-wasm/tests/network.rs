@@ -394,10 +394,18 @@ async fn origin_private_address_and_external_budgets_fail_closed() {
         let healthy = ExtensionInstance::install(
             RegistrationId::from_bytes([6; 16]),
             compiled(&*host, manifest([]), &module(&[], "i32.const 19")),
-            isolated_placement(), Budgets::default(), HostServices::default(),
-        ).unwrap();
-        assert_eq!(healthy.invoke(scope(), InvocationInput::Empty).unwrap().value, 19);
-
+            isolated_placement(),
+            Budgets::default(),
+            HostServices::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            healthy
+                .invoke(scope(), InvocationInput::Empty)
+                .unwrap()
+                .value,
+            19
+        );
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
