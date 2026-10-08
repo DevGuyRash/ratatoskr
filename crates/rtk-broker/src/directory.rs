@@ -1,38 +1,56 @@
-//! The directory of deliberately listed spaces (§13.1, §13.9).
+//! The directory of deliberately listed spaces and principals (§13.1, §13.9).
 //!
 //! Nothing is listed by default: a space appears only while its broker-enforced policy says
 //! Listed, which takes the `list` right and a sequenced policy generation that carries the
-//! signed card. Search covers card fields only, never message content (T-DIR-7), and the
-//! directory answers nothing else about what exists: unlisted and private spaces are absent
-//! from every result.
+//! signed card; a principal appears only after it published its own card, which lists it by a
+//! visibility change committed journal-first. Search covers card fields only, never message
+//! content (T-DIR-7), and the directory answers nothing else about what exists: unlisted and
+//! private spaces and principals are absent from every result. A principal's entry carries only
+//! the wake tier class of its declared availability, never a live state (§13.1).
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use rtk_proto::{Card, Signed};
-use rtk_types::SpaceId;
+use rtk_proto::{Card, CardSubject, Signed};
 
 /// The most cards one search returns.
 pub const MAX_RESULTS: usize = 50;
 
-/// Listed cards, by space.
+/// The order cards are kept in: spaces, then principals, each by ID.
+fn order(subject: CardSubject) -> (u8, [u8; 16]) {
+    match subject {
+        CardSubject::Space(space) => (0, *space.as_bytes()),
+        CardSubject::Principal(principal) => (1, *principal.as_bytes()),
+    }
+}
+
+/// Listed cards, by subject.
 #[derive(Default)]
 pub struct Directory {
-    cards: RwLock<BTreeMap<SpaceId, Signed<Card>>>,
+    cards: RwLock<BTreeMap<(u8, [u8; 16]), Signed<Card>>>,
 }
 
 impl Directory {
-    /// Record a space's current card: present when Listed, absent otherwise.
-    pub fn set(&self, space: SpaceId, card: Option<Signed<Card>>) {
+    /// Record a subject's current card: present when Listed, absent otherwise.
+    pub fn set(&self, subject: CardSubject, card: Option<Signed<Card>>) {
         let mut cards = self.cards.write().unwrap_or_else(|e| e.into_inner());
         match card {
             Some(card) => {
-                cards.insert(space, card);
+                cards.insert(order(subject), card);
             }
             None => {
-                cards.remove(&space);
+                cards.remove(&order(subject));
             }
         }
+    }
+
+    /// The card listed for `subject`, if any.
+    pub fn get(&self, subject: CardSubject) -> Option<Signed<Card>> {
+        self.cards
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&order(subject))
+            .cloned()
     }
 
     /// Listed cards whose fields contain `query` (case-insensitive). An empty query matches

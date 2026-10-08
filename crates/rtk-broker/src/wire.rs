@@ -68,6 +68,12 @@ pub mod ops {
     pub const AUTHORITY_ACK: &str = "authority.ack";
     /// [`PushRegister`](super::PushRegister).
     pub const PUSH_REGISTER: &str = "push.register";
+    /// [`CardPublish`](super::CardPublish).
+    pub const CARD_PUBLISH: &str = "authority.card-publish";
+    /// [`CardUnlist`](super::CardUnlist).
+    pub const CARD_UNLIST: &str = "authority.card-unlist";
+    /// [`CardAck`](super::CardAck).
+    pub const CARD_ACK: &str = "authority.card-ack";
 }
 
 /// The capability authority submissions travel under.
@@ -231,6 +237,31 @@ pub struct ConsentFilterSubmit {
     pub projection: rtk_proto::ConsentManifest,
 }
 
+/// Publish or update the caller's own directory card (§13.1). The first publication lists the
+/// principal: a visibility change committed journal-first (§13.9). Later publications update
+/// the card; a change of its declared availability is accepted at most once an hour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPublish {
+    /// The card, signed by the caller's device, its subject the caller's principal.
+    pub card: Signed<rtk_proto::Card>,
+}
+
+/// Unlist the caller's principal: its card leaves the directory for future searches (§13.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardUnlist {
+    /// The card version unlisted (the latest published).
+    pub version: u64,
+}
+
+/// A card publication or unlisting took effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardAck {
+    /// The card version now in force (for an unlisting, the version removed).
+    pub version: u64,
+    /// The authority-journal position of the visibility change, when there was one.
+    pub position: Option<u64>,
+}
+
 /// The authority event committed: durable in the independent authority journal and applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityAck {
@@ -286,6 +317,9 @@ frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
+frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
+frame_body!(CardUnlist, AUTHORITY_CAP, ops::CARD_UNLIST);
+frame_body!(CardAck, AUTHORITY_CAP, ops::CARD_ACK);
 
 /// A pinned org: its root and the identity-authority key certificates principals' credentials
 /// are verified with. Configured as RCE files.

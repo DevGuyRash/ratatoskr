@@ -281,7 +281,7 @@ async fn push_worker<P, J>(
     }
 }
 
-/// Re-list every Listed space from the applied authority journal.
+/// Re-list every Listed space and principal from the applied authority journal.
 async fn rebuild_directory<P, J>(shared: &Arc<Shared<P, J>>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -291,6 +291,17 @@ where
         return;
     };
     for scope in scopes {
+        if let Scope::Principal(principal) = scope {
+            if let Ok((Discoverability::Listed, Some(stored))) =
+                crate::authority::principal_listing(shared, principal).await
+            {
+                shared.directory.set(
+                    rtk_proto::CardSubject::Principal(principal),
+                    Some(stored.card),
+                );
+            }
+            continue;
+        }
         let Scope::Space(space) = scope else { continue };
         let Ok(Some(bytes)) = shared.journals.authority_state(scope, policy_key()).await else {
             continue;
@@ -298,7 +309,9 @@ where
         if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes)
             && policy.visibility == Discoverability::Listed
         {
-            shared.directory.set(space, policy.card);
+            shared
+                .directory
+                .set(rtk_proto::CardSubject::Space(space), policy.card);
         }
     }
 }

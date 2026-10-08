@@ -546,6 +546,16 @@ pub(crate) fn consent_filter_key() -> rtk_proto::DedupKey {
     state_key("consent-filter", &[])
 }
 
+/// The state key of a principal's visibility (in the principal's scope).
+pub(crate) fn visibility_key() -> rtk_proto::DedupKey {
+    state_key("visibility", &[])
+}
+
+/// The state key of a principal's directory card (in the principal's scope).
+pub(crate) fn card_key() -> rtk_proto::DedupKey {
+    state_key("card", &[])
+}
+
 /// The state key of a burn record.
 pub(crate) fn burn_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
     state_key("burn", &seq.0.to_be_bytes())
@@ -648,6 +658,9 @@ fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> A
             } => {
                 tx.put(consent_filter_key(), store_encode(&(*version, filter))?)
                     .await
+            }
+            AuthorityEvent::VisibilityChange { visibility, .. } => {
+                tx.put(visibility_key(), store_encode(visibility)?).await
             }
             AuthorityEvent::LinkEnded { link, end, .. } => {
                 tx.put(state_key("link-ended", link.as_bytes()), store_encode(end)?)
