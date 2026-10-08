@@ -16,6 +16,7 @@ pty = ["dep:portable-pty"]
 rtk-codec.workspace = true
 rtk-crypto.workspace = true
 rtk-types.workspace = true
+rtk-proto.workspace = true
 rtk-wake.workspace = true
 serde.workspace = true
 serde_json.workspace = true

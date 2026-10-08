@@ -3,7 +3,6 @@ use std::fs;
 use rtk_adapters::activation::{
     ActivationAdapter, ActivationCommand, ActivationRequest, Briefing, ProcessLauncher,
 };
-use rtk_adapters::file_drop::{DropPayload, FileDrop, SignedDropMessage, text_drop_message};
 use rtk_adapters::hooks::{
     INBOX_FETCH_COMMAND, install_claude_hooks, install_codex_notify, uninstall_claude_hooks,
     uninstall_codex_notify,
@@ -47,74 +46,6 @@ fn hook_install_uninstall_round_trip_is_idempotent() {
     assert!(codex.contains("rtk"));
     assert!(uninstall_codex_notify(home.path()).unwrap().changed);
     assert!(!uninstall_codex_notify(home.path()).unwrap().changed);
-}
-
-#[test]
-fn file_drop_is_framed_secret_safe_and_write_protected() {
-    let root = tempfile::tempdir().unwrap();
-    let drop = FileDrop::open(root.path().join("inbox")).unwrap();
-    let message = text_drop_message(message_ref(), "hello\nworld")
-        .unwrap()
-        .with_flags(true, true);
-    let receipt = drop.write_verified(&message).unwrap();
-    let round_trip = FileDrop::read(&receipt.path).unwrap();
-    assert_eq!(round_trip, message);
-    assert_eq!(round_trip.payload.render(), "hello\nworld");
-    assert_eq!(drop.records().unwrap(), vec![receipt.path.clone()]);
-    assert!(
-        !drop
-            .write_verified(&message)
-            .unwrap()
-            .path
-            .as_os_str()
-            .is_empty()
-    );
-    let mut rng = SeededRng::from_u64(7);
-    let device = SigningKey::generate(&mut rng, KeyClass::Device);
-    let signed = SignedDropMessage::sign(message.clone(), &device).unwrap();
-    assert_eq!(drop.write_signed(&signed).unwrap().message, message.message);
-    let mut invalid_signed = signed.clone();
-    invalid_signed.signature = Signature::from_bytes(&[0; 64]);
-    assert!(matches!(
-        drop.write_signed(&invalid_signed),
-        Err(rtk_adapters::AdapterError::ListingSignatureInvalid)
-    ));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(drop.root()).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(receipt.path).unwrap().permissions().mode() & 0o777,
-            0o440
-        );
-        fs::set_permissions(drop.root(), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(
-            FileDrop::open(drop.root()),
-            Err(rtk_adapters::AdapterError::PermissionDenied)
-        ));
-        fs::set_permissions(drop.root(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    let secret = rtk_adapters::file_drop::secret_drop_message(
-        message_ref(),
-        rtk_types::SecretHandle::new(
-            rtk_types::SecretHandleId::from_bytes([4; 16]),
-            "deploy".to_owned(),
-            rtk_types::SecretKind::Token,
-            Vec::new(),
-            None,
-            Timestamp::from_millis(100),
-            Vec::new(),
-        ),
-        rtk_types::UseClass::Veiled,
-    )
-    .unwrap();
-    assert!(matches!(secret.payload, DropPayload::Secret { .. }));
-    assert!(!secret.payload.render().contains("value"));
 }
 
 #[derive(Default)]

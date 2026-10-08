@@ -3886,6 +3886,7 @@ dependencies = [
  "proptest",
  "rtk-codec",
  "rtk-crypto",
+ "rtk-proto",
  "rtk-types",
  "rtk-wake",
  "serde",
