@@ -189,6 +189,19 @@ async fn r5_older_custodian_certificate_cannot_roll_back() {
         );
     }
     a.publish_custodian(new.clone()).await.unwrap();
+    // The refused and idempotent replays leave all three remaining publication slots intact.
+    for _ in 0..3 {
+        f.clock.advance(DurationMs::from_millis(1));
+        let fresh = custodian(&mut f, device, &key);
+        a.publish_custodian(fresh).await.unwrap();
+    }
+    f.clock.advance(DurationMs::from_millis(1));
+    let excess = custodian(&mut f, device, &key);
+    assert_eq!(
+        a.publish_custodian(excess).await.unwrap_err().outcome(),
+        Outcome::Overloaded
+    );
+
     let id = DeviceId::from_bytes([90; 16]);
     let (cert, proof, _) = admission(&mut f, principal, device, &key, id);
     a.add_device(cert, proof).await.unwrap();

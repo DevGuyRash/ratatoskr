@@ -36,7 +36,8 @@ async fn device_writes_are_bounded_and_replays_do_not_append() {
         a.publish_custodian(certificate.clone()).await.unwrap();
     }
     assert_eq!(a.journal_head().await.unwrap(), head);
-    for _ in 0..3 {
+    // Enrollment consumes no publication allowance; five publications fit this window.
+    for _ in 0..4 {
         f.clock.advance(DurationMs::from_millis(1));
         let changed = Signed::sign(
             CustodianKeyCertificate {
