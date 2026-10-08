@@ -1,0 +1,510 @@
+use crate::{
+    Error, Result,
+    error::{denied, missing},
+    persistence::{Database, Transaction, key},
+};
+use rtk_crypto::{ComputePool, KeyClass, KeyStore, Rng, StatementClass, VerifyingKey};
+use rtk_identity::{
+    EnrollmentMode, EnrollmentProof, EnrollmentTicket, EnrollmentTicketId, EnrollmentToken,
+    IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
+};
+use rtk_proto::{
+    Admitter, ControllerSet, DeviceCertificate, PrincipalCredential, PrincipalKind, Signed,
+    Statement,
+};
+use rtk_store::{JournalApplier, JournalStore, SequencerLease};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, Outcome, PrincipalId, Timestamp,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{collections::BTreeSet, sync::Arc};
+
+/// Root-certified namespace and the exact operator keys authorized to manage this authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgConfiguration {
+    pub org: OrgId,
+    pub namespace: String,
+    pub operators: Vec<VerifyingKey>,
+    pub authority: IdentityAuthorityKeyCertificate,
+}
+impl Statement for OrgConfiguration {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.configuration", KeyClass::OrgRoot)
+    }
+}
+
+/// A scoped, expiring operator authorization. The action is covered by the signature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorCommand<T> {
+    pub org: OrgId,
+    pub signer: VerifyingKey,
+    pub nonce: [u8; 16],
+    pub issued_at: Timestamp,
+    pub expiry: Timestamp,
+    pub action: T,
+}
+impl<T: Serialize> Statement for OperatorCommand<T> {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.operator-command", KeyClass::Controller)
+    }
+}
+
+/// Immutable ticket-bound credential fields reviewed by the admitting party.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentPlan {
+    pub principal: PrincipalId,
+    pub kind: PrincipalKind,
+    pub controllers: ControllerSet,
+    pub client_class: ClientClass,
+    pub key_custody: KeyCustody,
+    pub credential_expiry: Timestamp,
+    pub recovery_key: Option<VerifyingKey>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueTicket {
+    pub plan: EnrollmentPlan,
+    pub mode: EnrollmentMode,
+    pub lifetime: DurationMs,
+}
+/// The token intentionally has no Debug or serialization; transports must handle it as a secret.
+pub struct IssuedTicket {
+    pub ticket: EnrollmentTicket,
+    pub token: EnrollmentToken,
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TicketRecord {
+    pub ticket: EnrollmentTicket,
+    pub plan: EnrollmentPlan,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentResult {
+    pub credential: Signed<PrincipalCredential>,
+    pub certificate: Signed<DeviceCertificate>,
+    pub admitted_by_label: Option<String>,
+}
+/// Authoritative state, retaining signed admission evidence and revocation tombstones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalRecord {
+    pub enrollment: EnrollmentResult,
+    pub recovery_key: Option<VerifyingKey>,
+    pub revoked: bool,
+    pub revoked_devices: BTreeSet<DeviceId>,
+    pub reissued_from: Option<PrincipalId>,
+    pub high_risk_withheld_until: Option<Timestamp>,
+}
+
+/// One org authority. Storage types are the repository's existing backend seam.
+pub struct Authority<P, J, K> {
+    pub(crate) db: Database<P, J>,
+    pub(crate) config: OrgConfiguration,
+    pub(crate) root: OrgRoot,
+    pub(crate) keys: Arc<K>,
+    pub(crate) authority_key: String,
+    pub(crate) clock: Arc<dyn rtk_env::Clock>,
+    pub(crate) compute: Arc<ComputePool>,
+    pub(crate) verifier_guard: tokio::sync::Mutex<()>,
+}
+impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
+    /// Startup replays committed work before serving. The caller must have granted `lease` in
+    /// the journal; this handler never elects itself. Root signatures bind the DNS namespace.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open(
+        primary: Arc<P>,
+        journal: Arc<J>,
+        lease: SequencerLease,
+        configuration: Signed<OrgConfiguration>,
+        root: OrgRoot,
+        keys: Arc<K>,
+        authority_key: String,
+        clock: Arc<dyn rtk_env::Clock>,
+        compute: Arc<ComputePool>,
+    ) -> Result<Self> {
+        configuration.verify(&root.key())?;
+        let config = configuration.statement;
+        config.authority.verify(&root, clock.now())?;
+        if config.org != root.org()
+            || config.authority.org != config.org
+            || config.operators.is_empty()
+        {
+            return Err(denied());
+        }
+        let normalized =
+            rtk_identity::normalize_handle(&format!("namespace@{}", config.namespace))?;
+        if normalized.org != config.namespace {
+            return Err(denied());
+        }
+        let store = keys.clone();
+        let name = authority_key.clone();
+        let signer = compute
+            .submit(move || store.signing_key(&name))?
+            .await??
+            .ok_or_else(missing)?;
+        if signer.class() != KeyClass::IdentityAuthority
+            || signer.verifying_key() != config.authority.key
+        {
+            return Err(denied());
+        }
+        let db = Database::open(primary, journal, config.org, lease).await?;
+        let configuration_key = key("configuration", &())?;
+        let mut tx = db.begin().await?;
+        match db.read::<OrgConfiguration>(configuration_key).await? {
+            Some(old) if old != config => return Err(denied()),
+            Some(_) => (),
+            None => {
+                tx.changes
+                    .push(db.change(configuration_key, &config).await?);
+                db.commit(tx).await?;
+            }
+        }
+        Ok(Self {
+            db,
+            config,
+            root,
+            keys,
+            authority_key,
+            clock,
+            compute,
+            verifier_guard: tokio::sync::Mutex::new(()),
+        })
+    }
+    pub fn configuration(&self) -> &OrgConfiguration {
+        &self.config
+    }
+    pub fn journal_qualification(&self) -> rtk_store::Qualification {
+        self.db.journal.qualification()
+    }
+    pub async fn journal_head(&self) -> Result<rtk_store::JournalHead> {
+        Ok(self.db.journal.head(self.db.scope).await?)
+    }
+    pub(crate) async fn sign<T: Statement + Send + 'static>(&self, value: T) -> Result<Signed<T>> {
+        self.config.authority.verify(&self.root, self.clock.now())?;
+        let keys = self.keys.clone();
+        let name = self.authority_key.clone();
+        self.compute
+            .submit(move || {
+                let signing = keys.signing_key(&name)?.ok_or_else(missing)?;
+                Ok(Signed::sign(value, &signing)?)
+            })?
+            .await?
+    }
+    pub(crate) async fn operator<T: Serialize + DeserializeOwned + Clone + Send + 'static>(
+        &self,
+        command: &Signed<OperatorCommand<T>>,
+        tx: &mut Transaction,
+    ) -> Result<T> {
+        let c = &command.statement;
+        let now = self.clock.now();
+        if c.org != self.config.org
+            || !self.config.operators.contains(&c.signer)
+            || c.issued_at > now
+            || c.expiry <= now
+            || c.expiry <= c.issued_at
+            || c.expiry.saturating_since(c.issued_at) > DurationMs::from_hours(1)
+        {
+            return Err(denied());
+        }
+        let owned = command.clone();
+        self.compute
+            .submit(move || owned.verify(&owned.statement.signer).map(|_| ()))?
+            .await??;
+        let nonce = key("operator-nonce", &(c.signer, c.nonce))?;
+        if self.db.raw(nonce).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        tx.changes.push(
+            self.db
+                .change(
+                    nonce,
+                    &rtk_proto::tagged_digest("operator-command", command)?,
+                )
+                .await?,
+        );
+        Ok(c.action.clone())
+    }
+    pub(crate) fn validate_plan(&self, plan: &EnrollmentPlan) -> Result<()> {
+        if plan.credential_expiry <= self.clock.now()
+            || plan.credential_expiry > self.config.authority.expiry
+        {
+            return Err(denied());
+        }
+        let unique = plan
+            .controllers
+            .keys()
+            .iter()
+            .map(|k| k.id())
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        if unique.len() != plan.controllers.keys().len() {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    pub async fn issue_ticket(
+        &self,
+        command: Signed<OperatorCommand<IssueTicket>>,
+        rng: &mut dyn Rng,
+    ) -> Result<IssuedTicket> {
+        let mut tx = self.db.begin().await?;
+        let request = self.operator(&command, &mut tx).await?;
+        if !matches!(
+            request.mode,
+            EnrollmentMode::AgentTicket
+                | EnrollmentMode::OrgManaged
+                | EnrollmentMode::HumanFirstDevice
+        ) {
+            return Err(denied());
+        }
+        self.validate_plan(&request.plan)?;
+        if request.mode == EnrollmentMode::OrgManaged
+            && !matches!(
+                request.plan.kind,
+                PrincipalKind::Agent | PrincipalKind::Service
+            )
+        {
+            return Err(denied());
+        }
+        let (ticket, token) = EnrollmentTicket::issue(
+            TicketIssuer::Org(self.config.org),
+            self.config.org,
+            Some(request.plan.principal),
+            request.mode,
+            self.clock.now(),
+            request.lifetime,
+            rng,
+        )?;
+        let record = TicketRecord {
+            ticket,
+            plan: request.plan,
+        };
+        let record_key = key("ticket", &record.ticket.id)?;
+        if self.db.raw(record_key).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        tx.changes.push(self.db.change(record_key, &record).await?);
+        self.db.commit(tx).await?;
+        Ok(IssuedTicket {
+            ticket: record.ticket,
+            token,
+        })
+    }
+    /// Redeems PoP once. Org enrollment signs with the certified authority; ordinary tickets
+    /// carry an admitting device's certificate. A human's first device must self-sign.
+    pub async fn enroll(
+        &self,
+        id: EnrollmentTicketId,
+        token: EnrollmentToken,
+        proof: EnrollmentProof,
+        certificate: Option<Signed<DeviceCertificate>>,
+    ) -> Result<EnrollmentResult> {
+        let mut tx = self.db.begin().await?;
+        let mut record: TicketRecord = self
+            .db
+            .read(key("ticket", &id)?)
+            .await?
+            .ok_or_else(missing)?;
+        if record.ticket.mode == EnrollmentMode::DeviceCode {
+            return Err(denied());
+        }
+        self.validate_plan(&record.plan)?;
+        let now = self.clock.now();
+        let (record_back, claim) = self
+            .compute
+            .submit(move || {
+                let claim = record.ticket.redeem(&token, &proof, now)?;
+                Ok::<_, Error>((record, claim))
+            })?
+            .await??;
+        record = record_back;
+        let certificate = if record.ticket.mode == EnrollmentMode::OrgManaged {
+            let cert = record.ticket.certificate_template(
+                &claim,
+                record.plan.principal,
+                record.plan.client_class,
+                record.plan.key_custody.clone(),
+                now,
+                None,
+            )?;
+            let signed = self.sign(cert).await?;
+            rtk_identity::DeviceSet::from_initial_org(
+                signed.clone(),
+                &self.config.authority,
+                &self.root,
+                now,
+                record.plan.kind,
+                record.plan.recovery_key,
+            )?;
+            signed
+        } else {
+            let cert = certificate.ok_or_else(missing)?;
+            let signer = match cert.statement.admitted_by {
+                Admitter::Device(d)
+                    if d == claim.device && record.plan.kind == PrincipalKind::Human =>
+                {
+                    claim.device_key
+                }
+                Admitter::Device(d) => self.active_device(d).await?,
+                _ => return Err(denied()),
+            };
+            cert.verify(&signer)?;
+            self.check_certificate(
+                &cert.statement,
+                &record.plan,
+                claim.device,
+                claim.device_key,
+                now,
+            )?;
+            cert
+        };
+        let result = self
+            .record_enrollment(&record.plan, certificate, &mut tx)
+            .await?;
+        tx.changes
+            .push(self.db.change(key("ticket", &id)?, &record).await?);
+        self.db.commit(tx).await?;
+        Ok(result)
+    }
+    pub(crate) fn check_certificate(
+        &self,
+        cert: &DeviceCertificate,
+        plan: &EnrollmentPlan,
+        device: DeviceId,
+        public_key: VerifyingKey,
+        now: Timestamp,
+    ) -> Result<()> {
+        if cert.principal != plan.principal
+            || cert.device != device
+            || cert.device_key != public_key
+            || cert.client_class != plan.client_class
+            || cert.key_custody != plan.key_custody
+            || cert.issued_at > now
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    pub(crate) async fn record_enrollment(
+        &self,
+        plan: &EnrollmentPlan,
+        certificate: Signed<DeviceCertificate>,
+        tx: &mut Transaction,
+    ) -> Result<EnrollmentResult> {
+        let pk = key("principal", &plan.principal)?;
+        let dk = key("device", &certificate.statement.device)?;
+        let public_key = key("device-public-key", &certificate.statement.device_key)?;
+        if self.db.raw(pk).await?.is_some()
+            || self.db.raw(dk).await?.is_some()
+            || self.db.raw(public_key).await?.is_some()
+        {
+            return Err(Error::Refused(Outcome::DeviceDuplicate));
+        }
+        let credential = self
+            .sign(PrincipalCredential {
+                principal_id: plan.principal,
+                kind: plan.kind,
+                org: self.config.org,
+                handle: None,
+                controller_set: Some(plan.controllers.clone()),
+                issued_at: self.clock.now(),
+                expiry: plan.credential_expiry,
+            })
+            .await?;
+        rtk_identity::verify_principal_credential(
+            &credential,
+            &self.config.authority,
+            &self.root,
+            self.clock.now(),
+        )?;
+        let result = EnrollmentResult {
+            admitted_by_label: matches!(
+                certificate.statement.admitted_by,
+                Admitter::OrgEnrollment(_)
+            )
+            .then(|| format!("admitted by {} enrollment", self.config.namespace)),
+            credential,
+            certificate,
+        };
+        let mut record = PrincipalRecord {
+            enrollment: result.clone(),
+            recovery_key: plan.recovery_key,
+            revoked: false,
+            revoked_devices: BTreeSet::new(),
+            reissued_from: None,
+            high_risk_withheld_until: None,
+        };
+        if let Some(notice) = self
+            .db
+            .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
+            .await?
+        {
+            if notice.vetoed {
+                return Err(denied());
+            }
+            record.reissued_from = Some(notice.old);
+            record.high_risk_withheld_until = Some(notice.objection_until);
+        }
+        self.stage_kt(
+            tx,
+            vec![(
+                rtk_kt::LookupIdentifier::Principal(plan.principal),
+                crate::transparency::entry(&record),
+            )],
+        )
+        .await?;
+        tx.changes.push(self.db.change(pk, &record).await?);
+        tx.changes.push(self.db.change(dk, &plan.principal).await?);
+        tx.changes
+            .push(self.db.change(public_key, &plan.principal).await?);
+        Ok(result)
+    }
+    pub async fn principal(&self, principal: PrincipalId) -> Result<PrincipalRecord> {
+        self.db.sync().await?;
+        self.db
+            .read(key("principal", &principal)?)
+            .await?
+            .ok_or_else(missing)
+    }
+    pub(crate) async fn active_device(&self, device: DeviceId) -> Result<VerifyingKey> {
+        let principal: PrincipalId = self
+            .db
+            .read(key("device", &device)?)
+            .await?
+            .ok_or_else(missing)?;
+        let record: PrincipalRecord = self
+            .db
+            .read(key("principal", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        if record.revoked
+            || record.revoked_devices.contains(&device)
+            || self.clock.now() >= record.enrollment.credential.statement.expiry
+        {
+            return Err(missing());
+        }
+        Ok(record.enrollment.certificate.statement.device_key)
+    }
+    pub async fn authenticate_device(
+        &self,
+        device: DeviceId,
+        challenge: &[u8],
+        signature: &rtk_crypto::Signature,
+    ) -> Result<PrincipalId> {
+        self.db.sync().await?;
+        let public = self.active_device(device).await?;
+        public.verify(DEVICE_AUTHENTICATION, &challenge, signature)?;
+        self.db
+            .read(key("device", &device)?)
+            .await?
+            .ok_or_else(missing)
+    }
+    /// Cursor feed: consumers apply canonical authority events idempotently and persist position.
+    pub async fn revocation_feed(
+        &self,
+        from: u64,
+        max: usize,
+    ) -> Result<Vec<(u64, rtk_proto::AuthorityEvent)>> {
+        self.db.feed(from, max).await
+    }
+}
+pub const DEVICE_AUTHENTICATION: StatementClass = StatementClass::new(
+    "ratatoskr.authority.device-authentication",
+    KeyClass::Device,
+);

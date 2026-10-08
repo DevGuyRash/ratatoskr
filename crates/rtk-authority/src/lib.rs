@@ -1,4 +1,23 @@
-//! Services: identity authority, org approval service, verifier.
+//! Identity authority service for §4, §7.6, §7.11, §12.9 and decisions A3/F1/F4.
 //!
-//! PRD: §4, §7.11, F1, F4.
+//! Handlers persist through `rtk-store`'s journal-first protocol on SQLite or PostgreSQL.
+//! The caller supplies the org's certified authority key, keystore, clock and bounded compute
+//! pool. HTTP routing belongs to the broker/daemon. Ratatoskr security compositions remain
+//! `unreviewed`; local journals and operator-run verifier deployments carry explicit labels.
 #![forbid(unsafe_code)]
+mod error;
+mod persistence;
+pub use error::{Error, Result};
+
+mod authority;
+pub use authority::*;
+mod device_code;
+pub use device_code::*;
+mod transparency;
+pub use transparency::STORAGE_KEY;
+mod handles;
+pub use handles::{
+    ControllerHandleRequest, Forward, ForwardRequest, HandleAction, HandleEvent, Resolution,
+};
+mod revocation;
+pub use revocation::*;

@@ -1,0 +1,418 @@
+//! F4 namespace records. Reservations stay private; permanent retirements remain provable in KT.
+use crate::{
+    Authority, Error, OperatorCommand, PrincipalRecord, Result,
+    error::{denied, missing},
+    persistence::{Transaction, key},
+};
+use rtk_crypto::{KeyClass, KeyStore, Signature, StatementClass, VerifyingKey};
+use rtk_identity::{Handle, normalize_handle};
+use rtk_kt::{HandleBinding, HandleStatus, KtAttribute, KtEntry, LookupIdentifier};
+use rtk_proto::{KeyMaterial, Signed, Statement};
+use rtk_store::{JournalApplier, JournalStore};
+use rtk_types::{DurationMs, Outcome, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HandleAction {
+    Reserve {
+        handle: String,
+    },
+    ReleaseReservation {
+        handle: String,
+    },
+    Issue {
+        principal: PrincipalId,
+        handle: String,
+    },
+    Rename {
+        principal: PrincipalId,
+        new_handle: String,
+    },
+    Retire {
+        principal: PrincipalId,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forward {
+    pub principal: PrincipalId,
+    pub org: String,
+    pub until: Timestamp,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    NotFound,
+    Principal(PrincipalId),
+    Retired { forward: Option<Forward> },
+}
+impl Resolution {
+    pub fn outcome(&self) -> Option<Outcome> {
+        matches!(self, Self::Retired { .. }).then_some(Outcome::HandleRetired)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HandleRecord {
+    pub name: Handle,
+    pub binding: Option<HandleBinding>,
+    pub forward: Option<Forward>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleEvent {
+    pub principal: PrincipalId,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub organization_initiated: bool,
+    pub at: Timestamp,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardRequest {
+    pub principal: PrincipalId,
+    pub old_handle: String,
+    pub target: Forward,
+    pub issued_at: Timestamp,
+}
+impl Statement for ForwardRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.handle-forward", KeyClass::Controller)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerHandleRequest {
+    pub principal: PrincipalId,
+    pub action: HandleAction,
+    pub expiry: Timestamp,
+}
+impl Statement for ControllerHandleRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.handle-request", KeyClass::Controller)
+    }
+}
+
+impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
+    fn own_handle(&self, raw: &str) -> Result<Handle> {
+        let name = normalize_handle(raw)?;
+        if name.org != self.config.namespace {
+            return Err(denied());
+        }
+        Ok(name)
+    }
+    pub(crate) async fn controller_signatures<T: Statement>(
+        &self,
+        principal: PrincipalId,
+        statement: &T,
+        signatures: &[(VerifyingKey, Signature)],
+    ) -> Result<()> {
+        let record: PrincipalRecord = self
+            .db
+            .read(key("principal", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let set = record
+            .enrollment
+            .credential
+            .statement
+            .controller_set
+            .as_ref()
+            .ok_or_else(missing)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for (public, signature) in signatures {
+            if set.keys().contains(&KeyMaterial::Ed25519(*public)) {
+                public.verify(statement.statement_class(), statement, signature)?;
+                seen.insert(public.to_bytes());
+            }
+        }
+        if seen.len() < usize::from(set.use_threshold()) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    pub async fn manage_handle(
+        &self,
+        command: Signed<OperatorCommand<HandleAction>>,
+    ) -> Result<Option<HandleEvent>> {
+        let mut tx = self.db.begin().await?;
+        let action = self.operator(&command, &mut tx).await?;
+        let event = self.handle_action(action, true, &mut tx).await?;
+        self.db.commit(tx).await?;
+        Ok(event)
+    }
+    pub async fn request_handle(
+        &self,
+        request: ControllerHandleRequest,
+        signatures: Vec<(VerifyingKey, Signature)>,
+    ) -> Result<HandleEvent> {
+        let mut tx = self.db.begin().await?;
+        if request.expiry <= self.clock.now() {
+            return Err(denied());
+        }
+        self.controller_signatures(request.principal, &request, &signatures)
+            .await?;
+        let principal = match request.action {
+            HandleAction::Issue { principal, .. }
+            | HandleAction::Rename { principal, .. }
+            | HandleAction::Retire { principal } => principal,
+            _ => return Err(denied()),
+        };
+        if principal != request.principal {
+            return Err(denied());
+        }
+        let event = self
+            .handle_action(request.action, false, &mut tx)
+            .await?
+            .ok_or_else(missing)?;
+        self.db.commit(tx).await?;
+        Ok(event)
+    }
+    async fn handle_action(
+        &self,
+        action: HandleAction,
+        org_initiated: bool,
+        tx: &mut Transaction,
+    ) -> Result<Option<HandleEvent>> {
+        if let HandleAction::Reserve { handle } | HandleAction::ReleaseReservation { handle } =
+            &action
+        {
+            let name = self.own_handle(handle)?;
+            let hk = key("handle", &name.as_str())?;
+            let sk = key("skeleton", &name.skeleton)?;
+            if matches!(action, HandleAction::ReleaseReservation { .. }) {
+                let record: HandleRecord = self.db.read(hk).await?.ok_or_else(missing)?;
+                if record.binding.is_some() {
+                    return Err(denied());
+                }
+                for k in [hk, sk] {
+                    tx.changes.push(crate::persistence::Change {
+                        key: k,
+                        before: self.db.raw(k).await?,
+                        after: None,
+                    });
+                }
+            } else {
+                if self.db.raw(sk).await?.is_some() {
+                    return Err(Error::Refused(Outcome::HandleUnavailable));
+                }
+                tx.changes.push(self.db.change(sk, &name.as_str()).await?);
+                tx.changes.push(
+                    self.db
+                        .change(
+                            hk,
+                            &HandleRecord {
+                                name,
+                                binding: None,
+                                forward: None,
+                            },
+                        )
+                        .await?,
+                );
+            }
+            return Ok(None);
+        }
+        let (principal, new, rename) = match action {
+            HandleAction::Issue { principal, handle } => (principal, Some(handle), false),
+            HandleAction::Rename {
+                principal,
+                new_handle,
+            } => (principal, Some(new_handle), true),
+            HandleAction::Retire { principal } => (principal, None, true),
+            _ => return Err(denied()),
+        };
+        let pk = key("principal", &principal)?;
+        let mut record: PrincipalRecord = self.db.read(pk).await?.ok_or_else(missing)?;
+        if record.revoked {
+            return Err(missing());
+        }
+        let old = record.enrollment.credential.statement.handle.clone();
+        if old.is_some() && !rename {
+            return Err(Error::Refused(Outcome::HandleUnavailable));
+        }
+        let mut entry = self.kt_entry(&record).await?;
+        let mut identifiers = vec![];
+        if let Some(old) = &old {
+            self.retire_handle(old, tx, &mut entry).await?;
+            identifiers.push(LookupIdentifier::Handle(old.clone()));
+        }
+        let new = if let Some(new) = new {
+            let name = self.own_handle(&new)?;
+            let sk = key("skeleton", &name.skeleton)?;
+            if self.db.raw(sk).await?.is_some() {
+                return Err(Error::Refused(Outcome::HandleUnavailable));
+            }
+            let normalized = name.as_str();
+            let position: u64 = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
+            let binding = HandleBinding {
+                handle: normalized.clone(),
+                principal,
+                status: HandleStatus::Active,
+                kt_position: position + 1,
+                forward_until: None,
+            };
+            tx.changes.push(self.db.change(sk, &normalized).await?);
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("handle", &normalized)?,
+                        &HandleRecord {
+                            name,
+                            binding: Some(binding.clone()),
+                            forward: None,
+                        },
+                    )
+                    .await?,
+            );
+            entry.attributes.push(KtAttribute::Handle(binding));
+            identifiers.push(LookupIdentifier::Handle(normalized.clone()));
+            Some(normalized)
+        } else {
+            None
+        };
+        let mut credential = record.enrollment.credential.statement.clone();
+        credential.handle = new.clone();
+        record.enrollment.credential = self.sign(credential).await?;
+        entry.credentials = vec![record.enrollment.credential.statement.clone()];
+        tx.changes.push(self.db.change(pk, &record).await?);
+        identifiers.push(LookupIdentifier::Principal(principal));
+        self.stage_kt(
+            tx,
+            identifiers
+                .into_iter()
+                .map(|i| (i, entry.clone()))
+                .collect(),
+        )
+        .await?;
+        let event = HandleEvent {
+            principal,
+            old,
+            new,
+            organization_initiated: org_initiated,
+            at: self.clock.now(),
+        };
+        tx.changes.push(
+            self.db
+                .change(
+                    key("handle-event", &(principal, &event.old, &event.new))?,
+                    &event,
+                )
+                .await?,
+        );
+        Ok(Some(event))
+    }
+    pub(crate) async fn kt_entry(&self, record: &PrincipalRecord) -> Result<KtEntry> {
+        Ok(self
+            .db
+            .read(key(
+                "kt-principal",
+                &record.enrollment.credential.statement.principal_id,
+            )?)
+            .await?
+            .unwrap_or_else(|| crate::transparency::entry(record)))
+    }
+    pub(crate) async fn retire_handle(
+        &self,
+        raw: &str,
+        tx: &mut Transaction,
+        entry: &mut KtEntry,
+    ) -> Result<()> {
+        let hk = key("handle", raw)?;
+        let mut record: HandleRecord = self.db.read(hk).await?.ok_or_else(missing)?;
+        let binding = record.binding.as_mut().ok_or_else(missing)?;
+        binding.status = HandleStatus::Retired;
+        binding.forward_until = None;
+        record.forward = None;
+        for attr in &mut entry.attributes {
+            if let KtAttribute::Handle(b) = attr {
+                if b.handle == raw {
+                    b.status = HandleStatus::Retired;
+                    b.forward_until = None;
+                }
+            }
+        }
+        tx.changes.push(self.db.change(hk, &record).await?);
+        Ok(())
+    }
+    pub async fn publish_forward(
+        &self,
+        request: ForwardRequest,
+        signatures: Vec<(VerifyingKey, Signature)>,
+    ) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let now = self.clock.now();
+        self.controller_signatures(request.principal, &request, &signatures)
+            .await?;
+        if request.issued_at > now
+            || request.target.until <= now
+            || request.target.until.saturating_since(request.issued_at) > DurationMs::from_days(90)
+        {
+            return Err(denied());
+        }
+        self.own_handle(&request.old_handle)?;
+        if normalize_handle(&format!("forward@{}", request.target.org))?.org != request.target.org {
+            return Err(denied());
+        }
+        let hk = key("handle", &request.old_handle)?;
+        let mut record: HandleRecord = self.db.read(hk).await?.ok_or_else(missing)?;
+        let binding = record.binding.as_mut().ok_or_else(missing)?;
+        if binding.principal != request.principal || binding.status != HandleStatus::Retired {
+            return Err(denied());
+        }
+        binding.forward_until = Some(request.target.until);
+        record.forward = Some(request.target);
+        let principal: PrincipalRecord = self
+            .db
+            .read(key("principal", &request.principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let mut entry = self.kt_entry(&principal).await?;
+        for a in &mut entry.attributes {
+            if let KtAttribute::Handle(b) = a {
+                if b.handle == request.old_handle {
+                    b.forward_until = binding.forward_until;
+                }
+            }
+        }
+        tx.changes.push(self.db.change(hk, &record).await?);
+        self.stage_kt(
+            &mut tx,
+            vec![
+                (
+                    LookupIdentifier::Principal(request.principal),
+                    entry.clone(),
+                ),
+                (LookupIdentifier::Handle(request.old_handle), entry),
+            ],
+        )
+        .await?;
+        self.db.commit(tx).await
+    }
+    /// Caller quotas are persisted and consumed even for invalid/reserved/unissued probes.
+    pub async fn resolve_handle(&self, caller: PrincipalId, raw: &str) -> Result<Resolution> {
+        let mut tx = self.db.begin().await?;
+        let now = self.clock.now();
+        let rk = key("handle-probes", &caller)?;
+        let mut rate: (Timestamp, u32) = self.db.read(rk).await?.unwrap_or((now, 0));
+        if now.saturating_since(rate.0) >= DurationMs::from_millis(60_000) {
+            rate = (now, 0);
+        }
+        if rate.1 >= 60 {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        rate.1 += 1;
+        tx.changes.push(self.db.change(rk, &rate).await?);
+        self.db.commit(tx).await?;
+        let Ok(name) = self.own_handle(raw) else {
+            return Ok(Resolution::NotFound);
+        };
+        let Some(record) = self
+            .db
+            .read::<HandleRecord>(key("handle", &name.as_str())?)
+            .await?
+        else {
+            return Ok(Resolution::NotFound);
+        };
+        Ok(match record.binding {
+            None => Resolution::NotFound,
+            Some(b) if b.status == HandleStatus::Active => Resolution::Principal(b.principal),
+            Some(_) => Resolution::Retired {
+                forward: record.forward.filter(|f| f.until > now),
+            },
+        })
+    }
+}
