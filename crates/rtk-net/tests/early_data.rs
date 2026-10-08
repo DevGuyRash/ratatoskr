@@ -17,9 +17,10 @@ async fn real_early_data_is_rejected_and_never_reaches_the_application() {
     let issuer = Arc::new(issuer);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.root.clone()).unwrap();
-    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
+    let mut client = rustls::ClientConfig::builder_with_details(
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        production.time_provider.clone(),
+    )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
     .with_root_certificates(roots)
