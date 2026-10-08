@@ -4,27 +4,25 @@ use crate::{
     error::missing,
     persistence::{Transaction, key},
 };
-use rtk_crypto::{HpkeEnvelope, KeyStore, X25519Public};
+use rtk_crypto::KeyStore;
+#[cfg(feature = "opaque")]
+use rtk_crypto::{HpkeEnvelope, X25519Public};
 use rtk_kt::{
     CheckpointNote, KtEntry, KtError, LogHead, LogStore, LookupIdentifier, LookupResult,
     TransparencyLog, TransparencySigningKey, VrfKey,
 };
 use rtk_store::{JournalApplier, JournalStore};
-use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "opaque")]
 use zeroize::Zeroizing;
 
 /// The assembler must provision this X25519 key in the service's keystore. It seals OPAQUE
 /// setup/records and the dedicated KT keys; ciphertext alone is written to the journal.
 pub const STORAGE_KEY: &str = "rtk-authority.storage";
-#[derive(Clone, Serialize, Deserialize)]
-struct KtKeys {
-    vrf: HpkeEnvelope,
-    log: HpkeEnvelope,
-}
-#[derive(Clone)]
+const LEAF_PAGE: u64 = 128;
 struct BufferedLeaves {
-    leaves: Vec<Vec<u8>>,
+    initial: Mutex<Vec<Vec<u8>>>,
+    length: u64,
     appended: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 impl LogStore for BufferedLeaves {
@@ -33,8 +31,9 @@ impl LogStore for BufferedLeaves {
         _: &str,
         visit: &mut dyn FnMut(&[u8]) -> std::result::Result<(), KtError>,
     ) -> std::result::Result<(), KtError> {
-        for l in &self.leaves {
-            visit(l)?;
+        let leaves = std::mem::take(&mut *self.initial.lock().map_err(|_| KtError::Storage)?);
+        for leaf in leaves {
+            visit(&leaf)?;
         }
         Ok(())
     }
@@ -44,13 +43,45 @@ impl LogStore for BufferedLeaves {
         position: u64,
         leaf: &[u8],
     ) -> std::result::Result<(), KtError> {
-        let mut appended = self.appended.lock().map_err(|_| KtError::Storage)?;
-        if position != (self.leaves.len() + appended.len()) as u64 + 1 {
+        if self.length.checked_add(1) != Some(position) {
             return Err(KtError::StorageConflict);
         }
-        appended.push(leaf.to_vec());
+        self.appended
+            .lock()
+            .map_err(|_| KtError::Storage)?
+            .push(leaf.to_vec());
+        self.length = position;
         Ok(())
     }
+}
+pub(crate) struct CachedLog {
+    log: TransparencyLog<BufferedLeaves>,
+    appended: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+fn cached<'a>(
+    slot: &'a mut Option<CachedLog>,
+    head: &LogHead,
+    leaves: Option<Vec<Vec<u8>>>,
+    vrf: &[u8; 32],
+) -> Result<&'a mut CachedLog> {
+    if slot.as_ref().is_none_or(|c| c.log.head() != *head) {
+        let initial = leaves.ok_or(Error::Refused(rtk_types::Outcome::CasConflict))?;
+        let appended = Arc::new(Mutex::new(Vec::new()));
+        let log = TransparencyLog::open(
+            head.origin.clone(),
+            VrfKey::from_secret(vrf),
+            BufferedLeaves {
+                length: initial.len() as u64,
+                initial: Mutex::new(initial),
+                appended: appended.clone(),
+            },
+        )?;
+        if log.head() != *head {
+            return Err(Error::Refused(rtk_types::Outcome::PolicyInputStale));
+        }
+        *slot = Some(CachedLog { log, appended });
+    }
+    slot.as_mut().ok_or_else(missing)
 }
 pub(crate) fn entry(record: &PrincipalRecord) -> KtEntry {
     KtEntry {
@@ -77,6 +108,7 @@ pub(crate) fn entry(record: &PrincipalRecord) -> KtEntry {
     }
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
+    #[cfg(feature = "opaque")]
     pub(crate) async fn storage_public(&self) -> Result<X25519Public> {
         let keys = self.keys.clone();
         self.compute
@@ -87,6 +119,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await??
             .ok_or_else(missing)
     }
+    #[cfg(feature = "opaque")]
     pub(crate) async fn seal(
         &self,
         context: Vec<u8>,
@@ -100,6 +133,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .map_err(Error::from)
     }
+    #[cfg(feature = "opaque")]
     pub(crate) async fn unseal(
         &self,
         context: Vec<u8>,
@@ -118,57 +152,46 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             })?
             .await?
     }
-    async fn kt_material(
-        &self,
-        tx: &mut Transaction,
-    ) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)> {
-        let k = key("kt-keys", &())?;
-        let stored: Option<KtKeys> = self.db.read(k).await?;
-        let stored = match stored {
-            Some(s) => s,
-            None => {
-                let (a, b) = self
-                    .compute
-                    .submit(|| {
-                        use rtk_crypto::rand_core::RngCore;
-                        let mut a = Zeroizing::new(vec![0; 32]);
-                        let mut b = Zeroizing::new(vec![0; 32]);
-                        rtk_crypto::OsRng.fill_bytes(&mut a);
-                        rtk_crypto::OsRng.fill_bytes(&mut b);
-                        (a, b)
-                    })?
-                    .await?;
-                let s = KtKeys {
-                    vrf: self.seal(b"kt-vrf".to_vec(), a).await?,
-                    log: self.seal(b"kt-log".to_vec(), b).await?,
-                };
-                tx.changes.push(self.db.change(k, &s).await?);
-                s
-            }
-        };
-        let a = self.unseal(b"kt-vrf".to_vec(), stored.vrf).await?;
-        let b = self.unseal(b"kt-log".to_vec(), stored.log).await?;
-        let mut av = Zeroizing::new([0; 32]);
-        let mut bv = Zeroizing::new([0; 32]);
-        if a.len() != 32 || b.len() != 32 {
-            return Err(Error::Refused(rtk_types::Outcome::Malformed));
+    // Cache contents are speculative until their head matches the durable checkpoint. Failed
+    // appends, cancellation and another writer therefore invalidate the cache automatically.
+    async fn kt_snapshot(&self) -> Result<(LogHead, Option<Vec<Vec<u8>>>)> {
+        let head = self
+            .db
+            .read::<CheckpointNote>(key("kt-head", &())?)
+            .await?
+            .map(|note| note.head().clone())
+            .unwrap_or(LogHead::empty(format!(
+                "rtk.{}/kt/1",
+                self.config.namespace
+            ))?);
+        let cache = self.kt_cache.clone();
+        let expected = head.clone();
+        let current = self
+            .compute
+            .submit(move || -> Result<bool> {
+                Ok(cache
+                    .lock()
+                    .map_err(|_| missing())?
+                    .as_ref()
+                    .is_some_and(|c| c.log.head() == expected))
+            })?
+            .await??;
+        if current {
+            return Ok((head, None));
         }
-        av.copy_from_slice(&a);
-        bv.copy_from_slice(&b);
-        Ok((av, bv))
-    }
-    async fn leaves(&self) -> Result<Vec<Vec<u8>>> {
-        let count: u64 = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
         let mut leaves = Vec::new();
-        for i in 1..=count {
-            leaves.push(
-                self.db
-                    .read(key("kt-leaf", &i)?)
-                    .await?
-                    .ok_or_else(missing)?,
-            );
+        for page in 0..head.size.div_ceil(LEAF_PAGE) {
+            let stored: Vec<Vec<u8>> = self
+                .db
+                .read(key("kt-leaves-page", &page)?)
+                .await?
+                .ok_or_else(missing)?;
+            let remaining = usize::try_from(head.size)
+                .map_err(|_| missing())?
+                .saturating_sub(leaves.len());
+            leaves.extend(stored.into_iter().take(remaining));
         }
-        Ok(leaves)
+        Ok((head, Some(leaves)))
     }
     pub(crate) async fn stage_kt(
         &self,
@@ -184,48 +207,69 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 );
             }
         }
-        let (vrf, log) = self.kt_material(tx).await?;
-        let leaves = self.leaves().await?;
-        let count = leaves.len() as u64;
-        let origin = format!("rtk.{}/kt/1", self.config.namespace);
+        let (head, leaves) = self.kt_snapshot().await?;
+        let count = head.size;
         let now = self.clock.now();
+        if count > 0
+            && self
+                .db
+                .read::<rtk_types::Timestamp>(key("kt-at", &count)?)
+                .await?
+                .is_none_or(|last| now < last)
+        {
+            return Err(Error::Refused(rtk_types::Outcome::PolicyInputStale));
+        }
+        let cache = self.kt_cache.clone();
+        let (vrf, log_seed) = self.kt_seeds.clone();
         let (new_leaves, checkpoint) = self
             .compute
             .submit(move || -> Result<_> {
-                let appended = Arc::new(Mutex::new(Vec::new()));
-                let mut kt = TransparencyLog::open(
-                    origin.clone(),
-                    VrfKey::from_secret(&vrf),
-                    BufferedLeaves {
-                        leaves,
-                        appended: appended.clone(),
-                    },
-                )?;
+                let mut slot = cache.lock().map_err(|_| missing())?;
+                let cached = cached(&mut slot, &head, leaves, &vrf)?;
                 for (id, entry) in updates {
-                    kt.append(id, entry, now)?;
+                    cached.log.append(id, entry, now)?;
                 }
-                let signer =
-                    TransparencySigningKey::from_seed(origin, rtk_kt::NoteRole::Log, &log)?;
-                let checkpoint = CheckpointNote::sign(kt.head(), &signer)?;
-                let output = appended.lock().map_err(|_| missing())?.clone();
+                let signer = TransparencySigningKey::from_seed(
+                    head.origin,
+                    rtk_kt::NoteRole::Log,
+                    &log_seed,
+                )?;
+                let checkpoint = CheckpointNote::sign(cached.log.head(), &signer)?;
+                let output = std::mem::take(&mut *cached.appended.lock().map_err(|_| missing())?);
                 Ok((output, checkpoint))
             })?
             .await??;
+        let mut pages = std::collections::BTreeMap::<u64, Vec<Vec<u8>>>::new();
         for (i, bytes) in new_leaves.iter().enumerate() {
+            let index = count + i as u64;
+            let page = index / LEAF_PAGE;
+            if !pages.contains_key(&page) {
+                pages.insert(
+                    page,
+                    self.db
+                        .read(key("kt-leaves-page", &page)?)
+                        .await?
+                        .unwrap_or_default(),
+                );
+            }
+            let buffer = pages.get_mut(&page).ok_or_else(missing)?;
+            if buffer.len() as u64 != index % LEAF_PAGE {
+                return Err(Error::Refused(rtk_types::Outcome::CasConflict));
+            }
+            buffer.push(bytes.clone());
+            tx.changes
+                .push(self.db.change(key("kt-at", &(index + 1))?, &now).await?);
+        }
+        for (page, leaves) in pages {
             tx.changes.push(
                 self.db
-                    .change(key("kt-at", &(count + i as u64 + 1))?, &now)
-                    .await?,
-            );
-            tx.changes.push(
-                self.db
-                    .change(key("kt-leaf", &(count + i as u64 + 1))?, bytes)
+                    .change(key("kt-leaves-page", &page)?, &leaves)
                     .await?,
             );
         }
         tx.changes.push(
             self.db
-                .change(key("kt-count", &())?, &(count + new_leaves.len() as u64))
+                .change(key("kt-count", &())?, &checkpoint.head().size)
                 .await?,
         );
         tx.changes
@@ -239,40 +283,41 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     }
     pub(crate) async fn kt_position_after(&self, time: rtk_types::Timestamp) -> Result<u64> {
         let count: u64 = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
-        for position in 1..=count {
+        let mut low = 1;
+        let mut high = count
+            .checked_add(1)
+            .ok_or(Error::Refused(rtk_types::Outcome::Fenced))?;
+        while low < high {
+            let middle = low + (high - low) / 2;
             let at: rtk_types::Timestamp = self
                 .db
-                .read(key("kt-at", &position)?)
+                .read(key("kt-at", &middle)?)
                 .await?
                 .ok_or_else(missing)?;
             if at > time {
-                return Ok(position);
+                high = middle;
+            } else {
+                low = middle + 1;
             }
         }
-        count
-            .checked_add(1)
-            .ok_or(Error::Refused(rtk_types::Outcome::Fenced))
+        Ok(low)
+    }
+    /// Root-certified public pins are also available in the signed org configuration.
+    pub fn kt_verification_keys(&self) -> (rtk_kt::VrfPublicKey, rtk_kt::TransparencyPublicKey) {
+        (self.config.kt_vrf, self.config.kt_log.clone())
     }
     /// Exact VRF lookup; no list/prefix API is provided. Broker bindings apply caller quotas.
     pub async fn kt_lookup(&self, identifier: LookupIdentifier) -> Result<LookupResult> {
-        let mut tx = self.db.begin().await?;
-        if self.db.raw(key("kt-keys", &())?).await?.is_none() {
-            return Ok(LookupResult::NotFound);
-        }
-        let (vrf, _) = self.kt_material(&mut tx).await?;
-        let leaves = self.leaves().await?;
-        let origin = format!("rtk.{}/kt/1", self.config.namespace);
+        self.db.sync().await?;
+        let (head, leaves) = self.kt_snapshot().await?;
+        let cache = self.kt_cache.clone();
+        let vrf = self.kt_seeds.0.clone();
         self.compute
             .submit(move || {
-                let kt = TransparencyLog::open(
-                    origin,
-                    VrfKey::from_secret(&vrf),
-                    BufferedLeaves {
-                        leaves,
-                        appended: Arc::new(Mutex::new(vec![])),
-                    },
-                )?;
-                Ok(kt.lookup(identifier)?)
+                let mut slot = cache.lock().map_err(|_| missing())?;
+                Ok(cached(&mut slot, &head, leaves, &vrf)?
+                    .log
+                    .lookup(identifier)?)
             })?
             .await?
     }
@@ -281,21 +326,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.read(key("kt-head", &())?).await
     }
     pub async fn kt_consistency(&self, old: LogHead) -> Result<Vec<u8>> {
-        let mut tx = self.db.begin().await?;
-        let (vrf, _) = self.kt_material(&mut tx).await?;
-        let leaves = self.leaves().await?;
-        let origin = format!("rtk.{}/kt/1", self.config.namespace);
+        self.db.sync().await?;
+        let (head, leaves) = self.kt_snapshot().await?;
+        let cache = self.kt_cache.clone();
+        let vrf = self.kt_seeds.0.clone();
         self.compute
             .submit(move || {
-                let kt = TransparencyLog::open(
-                    origin,
-                    VrfKey::from_secret(&vrf),
-                    BufferedLeaves {
-                        leaves,
-                        appended: Arc::new(Mutex::new(vec![])),
-                    },
-                )?;
-                Ok(kt.consistency_proof(&old)?)
+                let mut slot = cache.lock().map_err(|_| missing())?;
+                Ok(cached(&mut slot, &head, leaves, &vrf)?
+                    .log
+                    .consistency_proof(&old)?)
             })?
             .await?
     }

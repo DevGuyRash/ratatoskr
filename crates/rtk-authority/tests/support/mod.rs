@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 pub mod pg_tls;
 use rtk_authority::*;
+use rtk_crypto::rand_core::RngCore;
 use rtk_crypto::*;
 use rtk_env::{Clock, ManualClock};
 use rtk_identity::*;
@@ -20,6 +21,7 @@ pub struct Fixture {
     pub compute: Arc<ComputePool>,
     pub rng: SeededRng,
     pub nonce: u8,
+    pub kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
     pub controllers: std::collections::BTreeMap<PrincipalId, Vec<SigningKey>>,
     pub recovery: std::collections::BTreeMap<PrincipalId, RecoveryCode>,
 }
@@ -36,9 +38,23 @@ impl Fixture {
             .unwrap();
         let org = OrgId::from_bytes([1; 16]);
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
+        let mut vrf_seed = zeroize::Zeroizing::new([0; 32]);
+        let mut log_seed = zeroize::Zeroizing::new([0; 32]);
+        rng.fill_bytes(vrf_seed.as_mut());
+        rng.fill_bytes(log_seed.as_mut());
+        let kt_vrf = rtk_kt::VrfKey::from_secret(&vrf_seed).public_key();
+        let kt_log = rtk_kt::TransparencySigningKey::from_seed(
+            "rtk.example.org/kt/1",
+            rtk_kt::NoteRole::Log,
+            &log_seed,
+        )
+        .unwrap()
+        .public_key();
         let config = Signed::sign(
             OrgConfiguration {
                 version: 1,
+                kt_vrf,
+                kt_log,
                 org,
                 namespace: "example.org".into(),
                 operators: vec![operator.verifying_key()],
@@ -73,6 +89,7 @@ impl Fixture {
             ),
             rng,
             nonce: 0,
+            kt_seeds: (vrf_seed, log_seed),
             controllers: Default::default(),
             recovery: Default::default(),
         }
@@ -100,6 +117,7 @@ impl Fixture {
             "authority".into(),
             self.clock.clone(),
             self.compute.clone(),
+            self.kt_seeds.clone(),
         )
         .await
         .unwrap()

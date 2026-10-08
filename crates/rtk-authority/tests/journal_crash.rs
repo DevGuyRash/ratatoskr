@@ -19,6 +19,26 @@ async fn crash<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         },
         compromised_since: None,
     });
+    let before = a.kt_checkpoint().await.unwrap().unwrap();
+    rtk_env::failpoints::set("journal.before_append", rtk_env::failpoints::Action::Error);
+    let failed = a.revoke(command.clone()).await;
+    rtk_env::failpoints::remove("journal.before_append");
+    assert!(failed.is_err());
+    let rtk_kt::LookupResult::Found(found) = a
+        .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
+        .await
+        .unwrap()
+    else {
+        panic!("missing principal")
+    };
+    assert_eq!(&found.head, before.head());
+    assert_eq!(
+        rtk_kt::verify_lookup(&found, a.kt_verification_keys().0)
+            .unwrap()
+            .devices
+            .len(),
+        1
+    );
     rtk_env::failpoints::set("journal.after_append", rtk_env::failpoints::Action::Error);
     let result = a.revoke(command).await;
     rtk_env::failpoints::remove("journal.after_append");

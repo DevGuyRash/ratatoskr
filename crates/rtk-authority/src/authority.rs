@@ -32,6 +32,8 @@ pub struct OrgConfiguration {
     /// Number of distinct configured operators attesting the out-of-band re-identification.
     pub reidentification_threshold: u8,
     pub authority: IdentityAuthorityKeyCertificate,
+    pub kt_vrf: rtk_kt::VrfPublicKey,
+    pub kt_log: rtk_kt::TransparencyPublicKey,
 }
 impl Statement for OrgConfiguration {
     fn statement_class(&self) -> StatementClass {
@@ -213,6 +215,7 @@ impl Statement for AuthorityFeedRequest {
 pub struct Authority<P, J, K> {
     pub(crate) db: Database<P, J>,
     pub(crate) config: OrgConfiguration,
+    configuration_signature: rtk_crypto::Signature,
     pub(crate) root: OrgRoot,
     pub(crate) keys: Arc<K>,
     pub(crate) authority_key: String,
@@ -221,6 +224,8 @@ pub struct Authority<P, J, K> {
     pub(crate) pending_devices:
         tokio::sync::Mutex<std::collections::BTreeMap<[u8; 16], crate::device_code::PendingDevice>>,
     pub(crate) rates: tokio::sync::Mutex<std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>>,
+    pub(crate) kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
+    pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
     pub(crate) verifier_guard: tokio::sync::Mutex<()>,
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -237,8 +242,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         authority_key: String,
         clock: Arc<dyn rtk_env::Clock>,
         compute: Arc<ComputePool>,
+        kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
     ) -> Result<Self> {
         configuration.verify(&root.key())?;
+        let configuration_signature = configuration.signature;
         let config = configuration.statement;
         config.authority.verify(&root, clock.now())?;
         if config.org != root.org()
@@ -271,6 +278,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
+        let vrf = rtk_kt::VrfKey::from_secret(&kt_seeds.0).public_key();
+        let log = rtk_kt::TransparencySigningKey::from_seed(
+            format!("rtk.{}/kt/1", config.namespace),
+            rtk_kt::NoteRole::Log,
+            &kt_seeds.1,
+        )?
+        .public_key();
+        if vrf != config.kt_vrf || log != config.kt_log {
+            return Err(denied());
+        }
         let db = Database::open(primary, journal, config.org, lease).await?;
         let configuration_key = key("configuration", &())?;
         let mut tx = db.begin().await?;
@@ -279,6 +296,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 if config.version <= old.version
                     || old.org != config.org
                     || old.namespace != config.namespace
+                    || old.kt_vrf != config.kt_vrf
+                    || old.kt_log != config.kt_log
                     || config.authority.issued_at < old.authority.issued_at
                 {
                     return Err(denied());
@@ -297,11 +316,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         Ok(Self {
             db,
             config,
+            configuration_signature,
             root,
             keys,
             authority_key,
             clock,
             compute,
+            kt_seeds,
+            kt_cache: Arc::new(std::sync::Mutex::new(None)),
             verifier_guard: tokio::sync::Mutex::new(()),
             rates: tokio::sync::Mutex::new(Default::default()),
             pending_devices: tokio::sync::Mutex::new(Default::default()),
@@ -309,6 +331,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     }
     pub fn configuration(&self) -> &OrgConfiguration {
         &self.config
+    }
+    pub fn signed_configuration(&self) -> Signed<OrgConfiguration> {
+        Signed {
+            statement: self.config.clone(),
+            signature: self.configuration_signature.clone(),
+        }
     }
     pub fn journal_qualification(&self) -> rtk_store::Qualification {
         self.db.journal.qualification()

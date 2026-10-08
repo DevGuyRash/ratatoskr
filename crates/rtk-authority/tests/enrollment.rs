@@ -244,12 +244,24 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         .unwrap()
         .unwrap();
     assert_eq!(result, polled);
-    assert!(matches!(
-        a.kt_lookup(rtk_kt::LookupIdentifier::Principal(plan.principal))
-            .await
-            .unwrap(),
-        rtk_kt::LookupResult::Found(_)
-    ));
+    let rtk_kt::LookupResult::Found(found) = a
+        .kt_lookup(rtk_kt::LookupIdentifier::Principal(plan.principal))
+        .await
+        .unwrap()
+    else {
+        panic!("missing principal")
+    };
+    let (vrf, log) = a.kt_verification_keys();
+    assert_eq!(
+        rtk_kt::verify_lookup(&found, vrf).unwrap().principal,
+        plan.principal
+    );
+    a.kt_checkpoint()
+        .await
+        .unwrap()
+        .unwrap()
+        .verify_log_signature(&log)
+        .unwrap();
     let (managed, _) = f.enroll(&a, 4, PrincipalKind::Agent).await;
     assert_eq!(
         managed.admitted_by_label.as_deref(),
