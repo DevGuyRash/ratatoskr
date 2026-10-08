@@ -252,8 +252,16 @@ mod server {
                 .db
                 .read(key("opaque-record", &(principal, purpose))?)
                 .await?;
-            self.rate_limit(key("opaque-guesses", &(principal, purpose))?, 5)
-                .await?;
+            self.rate_limit(
+                if stored.is_some() {
+                    crate::authority::RateTable::OpaqueKnown
+                } else {
+                    crate::authority::RateTable::OpaqueUnknown
+                },
+                key("opaque-guesses", &(principal, purpose))?,
+                5,
+            )
+            .await?;
             let envelope: HpkeEnvelope = self
                 .db
                 .read(key("opaque-setup", &())?)

@@ -277,7 +277,11 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let plan = f.plan(3, PrincipalKind::Agent);
     let before_code = a.journal_head().await.unwrap();
     let code = a
-        .begin_device_code(plan.principal, &mut f.rng)
+        .begin_device_code(
+            human.credential.statement.principal_id,
+            plan.principal,
+            &mut f.rng,
+        )
         .await
         .unwrap();
     let agent = SigningKey::generate(&mut f.rng, KeyClass::Device);
@@ -643,7 +647,7 @@ async fn parent_ticket_requires_parent_admission_and_new_key_possession() {
 }
 
 #[tokio::test]
-async fn device_code_quota_is_per_principal_and_pending_memory_is_bounded() {
+async fn device_code_pending_capacity_is_per_authenticated_requester() {
     let mut f = Fixture::new();
     let a = f
         .open(
@@ -651,35 +655,48 @@ async fn device_code_quota_is_per_principal_and_pending_memory_is_bounded() {
             Arc::new(SqliteJournalStore::in_memory().unwrap()),
         )
         .await;
+    let (attacker, _) = f.enroll(&a, 10, PrincipalKind::Human).await;
+    let attacker = attacker.credential.statement.principal_id;
+    let (human, key) = f.enroll(&a, 11, PrincipalKind::Human).await;
+    let challenge = b"broker session challenge".as_slice();
+    let signature = key.sign(DEVICE_AUTHENTICATION, &challenge).unwrap();
+    let requester = a
+        .authenticate_device(human.certificate.statement.device, challenge, &signature)
+        .await
+        .unwrap();
     let before = a.journal_head().await.unwrap();
-    let principal = PrincipalId::from_bytes([42; 16]);
-    for _ in 0..5 {
-        a.begin_device_code(principal, &mut f.rng).await.unwrap();
+    for n in 0..256u16 {
+        let mut target = [0xAB; 16];
+        target[..2].copy_from_slice(&n.to_be_bytes());
+        let result = a
+            .begin_device_code(attacker, PrincipalId::from_bytes(target), &mut f.rng)
+            .await;
+        if n < 5 {
+            result.unwrap();
+        } else {
+            assert_eq!(result.err().unwrap().outcome(), Outcome::Overloaded);
+        }
     }
+    let target = PrincipalId::from_bytes([42; 16]);
+    a.begin_device_code(requester, target, &mut f.rng)
+        .await
+        .unwrap();
+    f.clock.advance(DurationMs::from_millis(540_000));
+    // The attacker's five pending slots survive the rate window, but affect only it.
     assert_eq!(
-        a.begin_device_code(principal, &mut f.rng)
+        a.begin_device_code(attacker, target, &mut f.rng)
             .await
             .err()
             .unwrap()
             .outcome(),
         Outcome::Overloaded
     );
-    for n in 0..251u16 {
-        let mut id = [0; 16];
-        id[..2].copy_from_slice(&n.to_be_bytes());
-        a.begin_device_code(PrincipalId::from_bytes(id), &mut f.rng)
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        a.begin_device_code(PrincipalId::from_bytes([43; 16]), &mut f.rng)
-            .await
-            .err()
-            .unwrap()
-            .outcome(),
-        Outcome::Overloaded
-    );
+    a.begin_device_code(requester, target, &mut f.rng)
+        .await
+        .unwrap();
+    f.clock.advance(DurationMs::from_millis(60_000));
+    a.begin_device_code(attacker, target, &mut f.rng)
+        .await
+        .unwrap();
     assert_eq!(a.journal_head().await.unwrap(), before);
-    f.clock.advance(DEVICE_CODE_LIFETIME);
-    a.begin_device_code(principal, &mut f.rng).await.unwrap();
 }

@@ -27,6 +27,7 @@ pub struct DeviceCode {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PendingDevice {
     ticket: EnrollmentTicket,
+    requester: PrincipalId,
     code_digest: [u8; 32],
     proved: Option<(DeviceId, VerifyingKey)>,
     proposal: Option<Proposal>,
@@ -60,14 +61,26 @@ impl DeviceCodeDecision {
     }
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
+    /// `requester` comes from the broker's authenticated session (e.g. the result of
+    /// authenticate_device), never from request-body data. The enrolling target is
+    /// separate: changing it must not buy another caller's quota or pending slots.
     pub async fn begin_device_code(
         &self,
+        requester: PrincipalId,
         principal: PrincipalId,
         rng: &mut dyn Rng,
     ) -> Result<DeviceCode> {
-        self.rate_limit(key("device-code-begins", &principal)?, 5)
-            .await?;
         self.db.sync().await?;
+        let caller = self.principal(requester).await?;
+        if caller.revoked || self.clock.now() >= caller.enrollment.credential.statement.expiry {
+            return Err(missing());
+        }
+        self.rate_limit(
+            crate::authority::RateTable::DeviceCode,
+            key("device-code-begins", &requester)?,
+            5,
+        )
+        .await?;
         if self.db.raw(key("reissue", &principal)?).await?.is_some() {
             return Err(denied());
         }
@@ -87,7 +100,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let ticket_copy = crate::persistence::decode(&encode(&ticket)?)?;
         let mut pending = self.pending_devices.lock().await;
         pending.retain(|_, entry| entry.ticket.expiry > self.clock.now());
-        if pending.len() >= 256 {
+        if pending
+            .values()
+            .filter(|entry| entry.requester == requester)
+            .count()
+            >= 5
+        {
             return Err(Error::Refused(Outcome::Overloaded));
         }
         if pending.contains_key(&ticket.id.0)
@@ -101,6 +119,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             ticket.id.0,
             PendingDevice {
                 ticket: ticket_copy,
+                requester,
                 code_digest,
                 proved: None,
                 proposal: None,
@@ -158,7 +177,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         // Authenticated per-human probing bound. A failed probe still consumes its allowance.
-        self.rate_limit(key("code-probes", &principal)?, 5).await?;
+        self.rate_limit(
+            crate::authority::RateTable::CodeProbe,
+            key("code-probes", &principal)?,
+            5,
+        )
+        .await?;
         let plan = &selection.statement.plan;
         self.validate_plan(plan)?;
         if plan.kind != PrincipalKind::Agent {
@@ -260,7 +284,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(ceremony_error());
         }
         self.validate_plan(&decision.plan)?;
-        self.rate_limit(key("device-kt-writes", &owner)?, 5).await?;
+        self.rate_limit(
+            crate::authority::RateTable::DeviceKt,
+            key("device-kt-writes", &owner)?,
+            5,
+        )
+        .await?;
         let result = self
             .record_enrollment(&decision.plan, certificate, pending.ticket.id, &mut tx)
             .await?;

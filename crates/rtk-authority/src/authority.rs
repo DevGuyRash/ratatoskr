@@ -223,6 +223,19 @@ impl Statement for AuthorityFeedRequest {
     }
 }
 
+// Each operation has independent bounded capacity. Unknown OPAQUE accounts must
+// never allocate in a registered principal's table.
+#[derive(Clone, Copy)]
+pub(crate) enum RateTable {
+    DeviceCode,
+    CodeProbe,
+    Handle,
+    DeviceKt,
+    #[cfg(feature = "opaque")]
+    OpaqueKnown,
+    #[cfg(feature = "opaque")]
+    OpaqueUnknown,
+}
 /// One org authority. Storage types are the repository's existing backend seam.
 pub struct Authority<P, J, K> {
     pub(crate) db: Database<P, J>,
@@ -236,7 +249,8 @@ pub struct Authority<P, J, K> {
     pub(crate) compute: Arc<ComputePool>,
     pub(crate) pending_devices:
         tokio::sync::Mutex<std::collections::BTreeMap<[u8; 16], crate::device_code::PendingDevice>>,
-    pub(crate) rates: tokio::sync::Mutex<std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>>,
+    pub(crate) rates:
+        [tokio::sync::Mutex<std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>>; 6],
     pub(crate) kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
     pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
     pub(crate) kt_guard: Arc<tokio::sync::Mutex<()>>,
@@ -379,7 +393,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             kt_cache: Arc::new(std::sync::Mutex::new(None)),
             kt_guard: Arc::new(tokio::sync::Mutex::new(())),
             verifier_guard: tokio::sync::Mutex::new(()),
-            rates: tokio::sync::Mutex::new(Default::default()),
+            rates: std::array::from_fn(|_| tokio::sync::Mutex::new(Default::default())),
             pending_devices: tokio::sync::Mutex::new(Default::default()),
         })
     }
@@ -1048,18 +1062,21 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         self.db.notifications(r.from, r.max).await
     }
-    pub(crate) async fn rate_limit(&self, bucket: rtk_store::DedupKey, limit: u32) -> Result<()> {
+    pub(crate) async fn rate_limit(
+        &self,
+        table: RateTable,
+        bucket: rtk_store::DedupKey,
+        limit: u32,
+    ) -> Result<()> {
         let now = self.clock.now();
-        let mut rates = self.rates.lock().await;
-        rates
-            .retain(|_, (since, _)| now.saturating_since(*since) < DurationMs::from_millis(60_000));
+        let mut rates = self.rates[table as usize].lock().await;
+        rates.retain(|_, (since, _)| {
+            *since <= now && now.saturating_since(*since) < DurationMs::from_millis(60_000)
+        });
         if !rates.contains_key(&bucket.0) && rates.len() >= 4096 {
             return Err(Error::Refused(Outcome::Overloaded));
         }
-        let (since, count) = rates.entry(bucket.0).or_insert((now, 0));
-        if now < *since {
-            return Err(Error::Refused(Outcome::PolicyInputStale));
-        }
+        let (_, count) = rates.entry(bucket.0).or_insert((now, 0));
         if *count >= limit {
             return Err(Error::Refused(Outcome::Overloaded));
         }
@@ -1098,7 +1115,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if entry.custodian_keys.iter().any(|old| old == c) {
             return Ok(());
         }
-        self.rate_limit(key("device-kt-writes", &principal)?, 5)
+        self.rate_limit(RateTable::DeviceKt, key("device-kt-writes", &principal)?, 5)
             .await?;
         entry.custodian_keys.retain(|old| old.device != c.device);
         entry.custodian_keys.push(c.clone());
@@ -1156,8 +1173,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(dk).await?.is_some() || self.db.raw(kk).await?.is_some() {
             return Err(Error::Refused(Outcome::DeviceDuplicate));
         }
-        self.rate_limit(key("device-kt-writes", &c.principal)?, 5)
-            .await?;
+        self.rate_limit(
+            RateTable::DeviceKt,
+            key("device-kt-writes", &c.principal)?,
+            5,
+        )
+        .await?;
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
         record.devices.push(certificate.clone());

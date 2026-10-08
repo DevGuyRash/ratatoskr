@@ -420,7 +420,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(key("principal", &caller)?).await?.is_none() {
             return Ok(Resolution::NotFound);
         }
-        self.rate_limit(key("handle-probes", &caller)?, 60).await?;
+        self.rate_limit(
+            crate::authority::RateTable::Handle,
+            key("handle-probes", &caller)?,
+            60,
+        )
+        .await?;
         let Ok(name) = self.own_handle(raw) else {
             return Ok(Resolution::NotFound);
         };
