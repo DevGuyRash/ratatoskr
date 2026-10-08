@@ -234,7 +234,7 @@ fn bundle_exports_preserve_numbering_and_qr_imports_are_bounded() {
     );
     let import = operation("bundle.import").unwrap();
     for count in [1, 256] {
-        let args = json!({"uploads":vec!["01".repeat(16);count]});
+        let args = json!({"uploads":(0..count).map(|id| format!("{id:032x}")).collect::<Vec<_>>()});
         import
             .decode_request(&serde_json::to_vec(&args).unwrap())
             .unwrap();
@@ -268,6 +268,62 @@ fn bundle_exports_preserve_numbering_and_qr_imports_are_bounded() {
             }
         );
     }
+}
+
+#[test]
+fn bundle_import_dtos_enforce_bounds_and_unique_uploads() {
+    use rtk_api::{Request, dto::BundleImportRequest};
+    use rtk_types::{HasOutcome, Outcome, Param};
+    let spec = operation("bundle.import").unwrap();
+    let validator = jsonschema::validator_for(&spec.request_schema()).unwrap();
+    for count in [0, 1, 256, 257, 1000] {
+        let args = json!({"uploads":(0..count).map(|id| format!("{id:032x}")).collect::<Vec<_>>()});
+        let valid = (1..=256).contains(&count);
+        assert_eq!(
+            serde_json::from_value::<BundleImportRequest>(args.clone()).is_ok(),
+            valid,
+            "{count}"
+        );
+        let envelope = json!({"operation":"bundle.import","arguments":args});
+        assert_eq!(
+            serde_json::from_value::<Request>(envelope.clone()).is_ok(),
+            valid,
+            "{count}"
+        );
+        assert_eq!(validator.is_valid(&args), valid, "{count}");
+        if !valid {
+            for error in [
+                spec.decode_request(&serde_json::to_vec(&args).unwrap())
+                    .unwrap_err(),
+                Request::from_json(&serde_json::to_vec(&envelope).unwrap()).unwrap_err(),
+            ] {
+                assert_eq!(
+                    error.outcome(),
+                    Outcome::BoundViolated {
+                        parameter: Param::BundleMaxQrParts
+                    }
+                );
+                assert_eq!(rtk_api::outcomes::exit_code(&error.outcome()), 2);
+            }
+        }
+    }
+    let args = json!({"uploads":["01".repeat(16),"01".repeat(16)]});
+    assert!(serde_json::from_value::<BundleImportRequest>(args.clone()).is_err());
+    assert!(!validator.is_valid(&args));
+    assert_eq!(
+        spec.decode_request(&serde_json::to_vec(&args).unwrap())
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
+    let envelope = json!({"operation":"bundle.import","arguments":args});
+    assert!(serde_json::from_value::<Request>(envelope.clone()).is_err());
+    assert_eq!(
+        Request::from_json(&serde_json::to_vec(&envelope).unwrap())
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
 }
 
 #[test]

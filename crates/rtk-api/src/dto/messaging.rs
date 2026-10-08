@@ -614,8 +614,21 @@ pub struct BundleExportRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundleImportRequest {
-    #[schemars(length(min = 1, max = 256))]
+    #[serde(deserialize_with = "bundle_uploads")]
+    #[schemars(length(min = 1, max = 256), extend("uniqueItems" = true))]
     pub uploads: Vec<TransferId>,
+}
+
+fn bundle_uploads<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<TransferId>, D::Error> {
+    let uploads = Vec::<TransferId>::deserialize(d)?;
+    if !(1..=rtk_types::defaults::BUNDLE_MAX_QR_PARTS as usize).contains(&uploads.len()) {
+        return Err(serde::de::Error::custom("invalid bundle upload count"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if uploads.iter().any(|id| !seen.insert(id.0)) {
+        return Err(serde::de::Error::custom("duplicate bundle upload"));
+    }
+    Ok(uploads)
 }
 
 /// Bundle progress and exact per-item outcomes, including stale history.

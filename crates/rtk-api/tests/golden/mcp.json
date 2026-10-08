@@ -10065,7 +10065,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/8:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -14312,7 +14312,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/4:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -15242,7 +15242,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/4:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",
@@ -17895,7 +17895,8 @@
               },
               "maxItems": 256,
               "minItems": 1,
-              "type": "array"
+              "type": "array",
+              "uniqueItems": true
             }
           },
           "required": [
@@ -17909,7 +17910,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.import/2:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.import/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.\nThe executor uses staging receipt times for the ten-minute reassembly timeout and\nvalidates part metadata, byte/item limits and completeness before applying anything.",
@@ -17920,7 +17921,8 @@
           },
           "maxItems": 256,
           "minItems": 1,
-          "type": "array"
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "required": [

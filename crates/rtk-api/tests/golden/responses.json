@@ -206,7 +206,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bundle.import/2"
+    "schema": "cli.json.bundle.import/3"
   },
   "burn": {
     "operation": "burn",
@@ -7848,7 +7848,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/8"
+    "schema": "cli.json.preflight/9"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -8291,7 +8291,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/4"
+    "schema": "cli.json.secret.put/5"
   },
   "secret.relay": {
     "operation": "secret.relay",
@@ -8301,7 +8301,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.relay/4"
+    "schema": "cli.json.secret.relay/5"
   },
   "secret.reserve": {
     "operation": "secret.reserve",

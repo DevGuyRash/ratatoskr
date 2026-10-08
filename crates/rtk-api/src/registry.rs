@@ -318,9 +318,41 @@ impl OperationSpec {
     /// Decode untrusted arguments, checking framing size, closed DTO fields and native IDs.
     pub fn decode_request(&self, bytes: &[u8]) -> Result<Request, ApiError> {
         bounded(bytes)?;
-        let request = (self.decode)(bytes)?;
-        request.check_bounds()?;
-        Ok(request)
+        (self.decode)(bytes).or_else(|error| {
+            if let Ok(arguments) = decode::<Value>(bytes) {
+                self.check_bounds(&arguments)?;
+            }
+            Err(error)
+        })
+    }
+    /// Preserve exact bound outcomes when DTO deserialization rejects a request.
+    fn check_bounds(&self, arguments: &Value) -> Result<(), ApiError> {
+        if self.id == OperationId::BundleImport
+            && let Some(uploads) = arguments.get("uploads").and_then(Value::as_array)
+            && !(1..=rtk_types::defaults::BUNDLE_MAX_QR_PARTS as usize).contains(&uploads.len())
+        {
+            return Err(ApiError::new(ErrorKind::BoundViolated(
+                rtk_types::Param::BundleMaxQrParts,
+            )));
+        }
+        let policy = match self.id {
+            OperationId::SecretPut => &arguments["metadata"]["policy"],
+            OperationId::SecretRelay => &arguments["relay"]["narrowing"],
+            OperationId::Preflight if arguments["action"]["operation"] == "secret.put" => {
+                &arguments["action"]["arguments"]["metadata"]["policy"]
+            }
+            _ => return Ok(()),
+        };
+        if policy
+            .get("q_l")
+            .and_then(Value::as_u64)
+            .is_some_and(|bits| bits > u64::from(rtk_types::defaults::Q_L_CAP_BITS))
+        {
+            return Err(ApiError::new(ErrorKind::BoundViolated(
+                rtk_types::Param::QL,
+            )));
+        }
+        Ok(())
     }
     /// Check a complete server/CLI/MCP response against the same typed contract.
     pub fn validate_response(&self, bytes: &[u8]) -> Result<(), ApiError> {
@@ -395,16 +427,14 @@ macro_rules! catalogue {
         impl Request {
             pub fn operation(&self) -> OperationId { match self { $(Self::$name(_) => OperationId::$name,)+ } }
             pub fn from_json(bytes: &[u8]) -> Result<Self,ApiError> {
-                let request: Self = decode(bytes)?;
-                request.check_bounds()?;
-                Ok(request)
-            }
-            fn check_bounds(&self) -> Result<(), ApiError> {
-                if let Self::BundleImport(args) = self
-                    && !(1..=rtk_types::defaults::BUNDLE_MAX_QR_PARTS as usize).contains(&args.uploads.len()) {
-                    return Err(ApiError::new(ErrorKind::BoundViolated(rtk_types::Param::BundleMaxQrParts)));
-                }
-                Ok(())
+                decode(bytes).or_else(|error| {
+                    if let Ok(envelope) = decode::<Value>(bytes)
+                        && let Some(id) = envelope.get("operation").and_then(Value::as_str).and_then(|id| id.parse::<OperationId>().ok())
+                        && let Some(arguments) = envelope.get("arguments") {
+                        id.spec().check_bounds(arguments)?;
+                    }
+                    Err(error)
+                })
             }
             /// Encode only the operation's arguments, checking the transport contract.
             pub fn arguments_json(&self) -> Result<Vec<u8>,ApiError> {
@@ -516,7 +546,7 @@ catalogue! {
     ReactionSend: "reaction.send", 1, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 1, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 2, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    Preflight: "preflight", 8, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Preflight: "preflight", 9, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 2, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 1, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 1, RoleRequest => RoleView, Read, false, "Read a role and version.";
@@ -552,11 +582,11 @@ catalogue! {
     StateWrite: "state.write", 1, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
     StateHistory: "state.history", 1, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 1, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
-    SecretPut: "secret.put", 4, SecretPutRequest => SecretIngestPlan, Secret, false, "Prepare metadata-only ingestion; stream the value directly to the custodian.";
+    SecretPut: "secret.put", 5, SecretPutRequest => SecretIngestPlan, Secret, false, "Prepare metadata-only ingestion; stream the value directly to the custodian.";
     SecretList: "secret.list", 1, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
     SecretGet: "secret.get", 1, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 1, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";
-    SecretRelay: "secret.relay", 4, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
+    SecretRelay: "secret.relay", 5, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
     SecretReserve: "secret.reserve", 1, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
     SecretPolicy: "secret.policy", 1, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 1, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
@@ -591,7 +621,7 @@ catalogue! {
     BlobRead: "blob.read", 2, BlobReadRequest => AttachmentChunk, Read, false, "Read a bounded range of the caller's staged export; an ID is never authority across callers.";
     BlobRemove: "blob.remove", 2, BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";
     BundleExport: "bundle.export", 2, BundleExportRequest => Vec<BlobStatus>, Bundle, false, "Export signed bundles in bundle-number order, or encoded QR parts in sequence/part order, as caller-owned transfers.";
-    BundleImport: "bundle.import", 2, BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
+    BundleImport: "bundle.import", 3, BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
     NoticePost: "notice.post", 1, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
     NoticeList: "notice.list", 1, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
     Andon: "andon", 1, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";

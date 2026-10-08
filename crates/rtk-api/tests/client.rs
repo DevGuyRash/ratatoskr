@@ -120,6 +120,62 @@ fn page_reply() -> Response<InboxPage> {
 }
 
 #[tokio::test]
+async fn decode_time_bounds_are_reported_in_http_200_envelopes() {
+    let (mut server, listener) = Server::new();
+    server.tasks.spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let service = service_fn(|request: hyper::Request<Incoming>| async move {
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let error = ops::BundleImport::spec().decode_request(&body).unwrap_err();
+            let response =
+                ops::BundleImport::response(Reply::refused(error.outcome()).unwrap()).unwrap();
+            Ok::<_, Infallible>(
+                hyper::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(
+                        serde_json::to_vec(&response).unwrap(),
+                    )))
+                    .unwrap(),
+            )
+        });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(socket), service)
+            .await
+            .unwrap();
+    });
+    // Send raw invalid arguments: the typed client correctly refuses them locally.
+    let mut socket = UnixStream::connect(&server.path).await.unwrap();
+    let body = br#"{"uploads":[]}"#;
+    let head = format!(
+        "POST /v1/operations/bundle.import HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(body).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(DEADLINE, socket.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(bytes.starts_with(b"HTTP/1.1 200"));
+    let offset = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let response: Response<BundleResult> = serde_json::from_slice(&bytes[offset..]).unwrap();
+    assert_eq!(
+        response.reply.outcome(),
+        Some(&Outcome::BoundViolated {
+            parameter: rtk_types::Param::BundleMaxQrParts
+        })
+    );
+    assert_eq!(response.reply.exit_code(), 2);
+    assert_eq!(
+        json!(response)["reply"]["outcome"],
+        "bound-violated:bundle-max-qr-parts"
+    );
+    server.finish().await;
+}
+
+#[tokio::test]
 async fn hyper_server_round_trips_typed_requests() {
     let (mut server, listener) = Server::new();
     let requests = Arc::new(Mutex::new(Vec::new()));

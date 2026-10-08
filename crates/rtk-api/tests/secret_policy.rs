@@ -178,6 +178,30 @@ fn lifetime_leakage_ceiling_is_at_most_48_bits() {
 }
 
 #[test]
+fn leakage_bound_rejections_keep_the_exact_outcome() {
+    use rtk_types::{HasOutcome, Outcome, Param};
+    let mut policy = policy();
+    policy["q_l"] = json!(49);
+    for (id, args) in inputs(policy) {
+        let spec = operation(id).unwrap();
+        let envelope = json!({"operation":id,"arguments":args});
+        for error in [
+            spec.decode_request(&serde_json::to_vec(&args).unwrap())
+                .unwrap_err(),
+            Request::from_json(&serde_json::to_vec(&envelope).unwrap()).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.outcome(),
+                Outcome::BoundViolated {
+                    parameter: Param::QL
+                }
+            );
+            assert_eq!(error.outcome().to_string(), "bound-violated:Q_L");
+        }
+    }
+}
+
+#[test]
 fn bound_parameters_use_closed_rules_instead_of_json_schema() {
     for rule in [
         json!({"pattern":".*"}),
