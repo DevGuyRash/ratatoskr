@@ -1,7 +1,7 @@
 //! Deterministic rehearsal models and trace checking for PRD §15.4, §19 and §21.2–21.4.
 //!
-//! [`canonical_scenario`] runs the executor-crash and broker-restore matrix for one
-//! [`StoreModel`]. [`run_seeds`] samples finite fault schedules on SQLite using bounded,
+//! [`canonical_scenario`] runs the executor-crash and broker-restore matrix on SQLite.
+//! [`run_seeds`] samples finite fault schedules using bounded,
 //! joined threads. [`Report`] and [`CaseReport`] retain seeds, schedules, criteria, typed
 //! outcomes and replayable observations; passing simulations have `rehearsed` evidence only.
 //!
@@ -31,7 +31,6 @@ pub use scenario::{
     RestoreVariant, RunFailure, canonical_scenario, canonical_scenario_with_seed, check_case_trace,
     run_case, run_seeds,
 };
-pub use store::StoreModel;
 
 mod canonical;
 pub mod registry;

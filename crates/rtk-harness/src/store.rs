@@ -22,14 +22,6 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StoreModel {
-    Sqlite,
-}
-impl StoreModel {
-    pub const ALL: [Self; 1] = [Self::Sqlite];
-}
-
 /// An injected stop, not an OS crash. `DuringApply` discards the entire derived transaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommitFault {
@@ -328,7 +320,6 @@ fn apply_entry<'a, T: ApplyTxn>(
 }
 impl SqliteHarnessStore {
     pub fn new(
-        _model: StoreModel,
         authority_scope: Scope,
         evidence_scope: Scope,
         lease: SequencerLease,

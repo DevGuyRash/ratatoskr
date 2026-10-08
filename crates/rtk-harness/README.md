@@ -4,8 +4,8 @@
 
 ## Running and replaying
 
-- `canonical_scenario(StoreModel) -> Report` runs the 56 valid combinations of PB1–PB5, E3 stance, provider behavior and restore state. Both intact and lost-evidence restore variants start after an acknowledged attempt and an actual E3 effect. PB2 with at-most-once is tested without restore because that crash intentionally leaves the call unmade and the work uncertain.
-- `canonical_scenario_with_seed(StoreModel, u64)` selects reproducible fixture material and network ordering. `run_case(StoreModel, seed, FaultSchedule) -> Result<CaseReport, Error>` replays an exact saved schedule. An incompatible restore starting point returns `malformed`.
+- `canonical_scenario() -> Report` runs the 56 valid combinations of PB1–PB5, E3 stance, provider behavior and restore state. Both intact and lost-evidence restore variants start after an acknowledged attempt and an actual E3 effect. PB2 with at-most-once is tested without restore because that crash intentionally leaves the call unmade and the work uncertain.
+- `canonical_scenario_with_seed(u64)` selects reproducible fixture material and network ordering. `run_case(seed, FaultSchedule) -> Result<CaseReport, Error>` replays an exact saved schedule. An incompatible restore starting point returns `malformed`.
 - `run_seeds(seeds) -> Result<Vec<Report>, Error>` runs one sampled schedule per seed on SQLite. It joins every worker, caps concurrency at the available CPUs or 32, and preserves input seed order. A worker failure returns a typed error; invariant failures remain in each report with their trace and captures.
 - `check_trace(records, &ReplaySecrets) -> Result<TraceCheck, Error>` checks canonical inputs, input digests, machine/schema identity, and decisions by running the machines again. The first divergence names its record index. `check_case_trace(&CaseReport)` reconstructs private fixture material from the case seed and checks the recorded inputs; it does not replace them with a freshly generated trace.
 
@@ -25,7 +25,7 @@ The secret, custodian, broker, SDK and explain owners are stubs in this checkout
 
 ## Coverage and evidence
 
-`scenario_registry()` contains the permanent 101 H-* IDs. `run_scenarios(seed, model)` returns checks and missing prerequisites for every ID. `Coverage::Rehearsed` requires executable coverage without a listed prerequisite gap; the `evidence` field is rehearsed only if the checks passed. Presence in the registry alone is never a passing test. Catalogue integration tests compare the registry directly with spec 16.
+`scenario_registry()` contains the permanent 101 H-* IDs. `run_scenarios(seed)` returns checks and missing prerequisites for every ID. `Coverage::Rehearsed` requires executable coverage without a listed prerequisite gap; the `evidence` field is rehearsed only if the checks passed. Presence in the registry alone is never a passing test. Catalogue integration tests compare the registry directly with spec 16.
 
 `coverage::covering_array` constructs bounded pairwise plans from registered capability parameter classes. `combination_report(build_hash, seed)` produces an unsigned `rtk-labels::EvidenceManifest`, records only the two journal capabilities actually exercised together, and leaves the remaining pairs and all 21 not-yet-executed named groups uncovered. A covering-array row is a plan, not evidence of execution.
 

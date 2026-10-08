@@ -19,7 +19,7 @@ pub fn scenario_registry() -> &'static [&'static str] {
     SCENARIO_IDS
 }
 
-use crate::{Error, StoreModel};
+use crate::Error;
 use rtk_types::EvidenceStatus;
 use serde::{Deserialize, Serialize};
 /// Missing prerequisites are coverage gaps, not product capability gates or passing tests.
@@ -39,10 +39,9 @@ pub struct ScenarioResult {
 }
 /// Executes supported permanent regressions and names every unexecuted part. In particular,
 /// an ID's presence in the catalogue never promotes it to a passing rehearsal.
-pub fn run_scenarios(seed: u64, backend: StoreModel) -> Result<Vec<ScenarioResult>, Error> {
+pub fn run_scenarios(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
     let mut results = crate::suite::run(seed)?;
     let canonical = crate::run_case(
-        backend,
         seed,
         crate::FaultSchedule {
             boundary: crate::PersistenceBoundary::Pb3,

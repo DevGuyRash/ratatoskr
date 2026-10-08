@@ -49,7 +49,7 @@ fn stub_owners_cannot_gain_evidence_from_a_harness_model() {
             .capability_id();
         assert!(!report.observed_capabilities.contains(&id), "{name}");
     }
-    let canonical = rtk_harness::canonical_scenario(rtk_harness::StoreModel::Sqlite);
+    let canonical = rtk_harness::canonical_scenario();
     assert_eq!(
         canonical.evidence,
         rtk_types::EvidenceStatus::ImplementedUnproven

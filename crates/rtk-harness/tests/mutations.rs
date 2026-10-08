@@ -1,7 +1,7 @@
 //! Run with `cargo test -p rtk-harness --features mutation-tests --test mutations`.
 //! Changes machine/driver source in a disposable copy, never criteria or recorded answers.
 #![cfg(feature = "mutation-tests")]
-use rtk_harness::{CaseReport, StoreModel, canonical_scenario, run_case};
+use rtk_harness::{CaseReport, canonical_scenario, run_case};
 use std::{fs, path::Path, process::Command};
 
 struct Mutation {
@@ -252,7 +252,7 @@ const MUTATIONS: &[Mutation] = &[
 
 #[test]
 fn mutation_probe() {
-    let report = canonical_scenario(StoreModel::Sqlite);
+    let report = canonical_scenario();
     let expected = std::env::var("RTK_EXPECT_MUTATION").unwrap_or_else(|_| "baseline".into());
     if expected == "baseline" {
         assert!(report.passed, "baseline machine runs failed");
@@ -289,7 +289,7 @@ fn mutation_probe() {
     let saved = std::env::var_os("RTK_MUTATION_CASE").expect("isolated failed-case path");
     fs::write(&saved, serde_json::to_vec(failure).unwrap()).unwrap();
     let saved: CaseReport = serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
-    let replayed = run_case(StoreModel::Sqlite, saved.seed, saved.schedule).unwrap();
+    let replayed = run_case(saved.seed, saved.schedule).unwrap();
     assert!(!replayed.passed());
     assert_eq!(saved, replayed);
     eprintln!(

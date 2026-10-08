@@ -26,78 +26,74 @@ fn revocation() -> AuthorityEvent {
 }
 #[test]
 fn every_journal_crash_replays_only_committed_revocations() {
-    for model in StoreModel::ALL {
-        for fault in [
-            CommitFault::BeforeAppend,
-            CommitFault::AfterAppend,
-            CommitFault::DuringApply,
-            CommitFault::AfterApply,
-        ] {
-            let (authority, evidence) = scopes();
-            let mut store = new_store(model, authority, evidence);
-            assert!(
-                store
-                    .commit_authority(lease(), &revocation(), fault)
-                    .is_err()
-            );
-            assert!(!store.serving());
-            let committed = fault != CommitFault::BeforeAppend;
-            assert_eq!(
-                store.journal(JournalKind::Authority).entries.len(),
-                usize::from(committed)
-            );
-            let input = store
-                .restore_input(None, None, Timestamp::UNIX_EPOCH)
-                .unwrap();
-            assert_eq!(store.restart(&input).unwrap(), RestoreDecision::Serve);
-            assert_eq!(store.revocations().unwrap().len(), usize::from(committed));
+    for fault in [
+        CommitFault::BeforeAppend,
+        CommitFault::AfterAppend,
+        CommitFault::DuringApply,
+        CommitFault::AfterApply,
+    ] {
+        let (authority, evidence) = scopes();
+        let mut store = new_store(authority, evidence);
+        assert!(
             store
-                .commit_authority(lease(), &revocation(), CommitFault::None)
-                .unwrap();
-            store
-                .commit_authority(lease(), &revocation(), CommitFault::None)
-                .unwrap();
-            assert_eq!(store.revocations().unwrap(), vec![RevocationId([2; 16])]);
-        }
+                .commit_authority(lease(), &revocation(), fault)
+                .is_err()
+        );
+        assert!(!store.serving());
+        let committed = fault != CommitFault::BeforeAppend;
+        assert_eq!(
+            store.journal(JournalKind::Authority).entries.len(),
+            usize::from(committed)
+        );
+        let input = store
+            .restore_input(None, None, Timestamp::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(store.restart(&input).unwrap(), RestoreDecision::Serve);
+        assert_eq!(store.revocations().unwrap().len(), usize::from(committed));
+        store
+            .commit_authority(lease(), &revocation(), CommitFault::None)
+            .unwrap();
+        store
+            .commit_authority(lease(), &revocation(), CommitFault::None)
+            .unwrap();
+        assert_eq!(store.revocations().unwrap(), vec![RevocationId([2; 16])]);
     }
 }
 #[test]
 fn restore_refuses_unavailable_truncated_gapped_and_local_journals() {
-    for model in StoreModel::ALL {
-        let (authority, evidence) = scopes();
-        let mut store = new_store(model, authority, evidence);
-        let backup = store.backup().unwrap();
-        let head = store
-            .commit_authority(lease(), &revocation(), CommitFault::None)
-            .unwrap();
-        let full = store.journal(JournalKind::Authority).clone();
-        for problem in 0..4 {
-            store.load_backup(&backup).unwrap();
-            let mut image = full.clone();
-            match problem {
-                0 => image.available = false,
-                1 => {
-                    image.entries.clear();
-                    image.head = JournalHead::genesis(authority);
-                }
-                2 => image.entries.clear(),
-                _ => image.qualification = rtk_store::Qualification::LocalOnly,
+    let (authority, evidence) = scopes();
+    let mut store = new_store(authority, evidence);
+    let backup = store.backup().unwrap();
+    let head = store
+        .commit_authority(lease(), &revocation(), CommitFault::None)
+        .unwrap();
+    let full = store.journal(JournalKind::Authority).clone();
+    for problem in 0..4 {
+        store.load_backup(&backup).unwrap();
+        let mut image = full.clone();
+        match problem {
+            0 => image.available = false,
+            1 => {
+                image.entries.clear();
+                image.head = JournalHead::genesis(authority);
             }
-            store.set_journal(JournalKind::Authority, image).unwrap();
-            let input = store
-                .restore_input(Some(head), None, Timestamp::UNIX_EPOCH)
-                .unwrap();
-            assert!(matches!(
-                store.restart(&input).unwrap(),
-                RestoreDecision::FailClosed { .. }
-            ));
-            assert!(!store.serving());
-            assert!(
-                store
-                    .commit_authority(lease(), &revocation(), CommitFault::None)
-                    .is_err()
-            );
+            2 => image.entries.clear(),
+            _ => image.qualification = rtk_store::Qualification::LocalOnly,
         }
+        store.set_journal(JournalKind::Authority, image).unwrap();
+        let input = store
+            .restore_input(Some(head), None, Timestamp::UNIX_EPOCH)
+            .unwrap();
+        assert!(matches!(
+            store.restart(&input).unwrap(),
+            RestoreDecision::FailClosed { .. }
+        ));
+        assert!(!store.serving());
+        assert!(
+            store
+                .commit_authority(lease(), &revocation(), CommitFault::None)
+                .is_err()
+        );
     }
 }
 #[test]
@@ -265,7 +261,7 @@ fn network_faults_are_finite_reproducible_and_never_silent() {
 #[test]
 fn evidence_commit_rejects_an_unadmitted_signature_before_append() {
     let (authority, evidence) = scopes();
-    let mut store = new_store(StoreModel::Sqlite, authority, evidence);
+    let mut store = new_store(authority, evidence);
     let now = Timestamp::from_millis(1);
     let request = RequestId::from_bytes([31; 16]);
     let claim = store
@@ -305,8 +301,8 @@ fn evidence_commit_rejects_an_unadmitted_signature_before_append() {
     assert!(store.journal(JournalKind::Evidence).entries.is_empty());
 }
 
-fn new_store(model: StoreModel, authority: Scope, evidence: Scope) -> SqliteHarnessStore {
-    let store = SqliteHarnessStore::new(model, authority, evidence, lease(), d(1)).unwrap();
+fn new_store(authority: Scope, evidence: Scope) -> SqliteHarnessStore {
+    let store = SqliteHarnessStore::new(authority, evidence, lease(), d(1)).unwrap();
     let signer = SigningKey::generate(&mut SeededRng::from_u64(11), KeyClass::Device);
     store.admit(d(1), signer.verifying_key()).unwrap();
     store
@@ -342,7 +338,7 @@ fn signed_attempt(claim: rtk_delivery::Claim, class: EffectClass) -> EvidenceEve
 fn gap_marked_request_cannot_append_after_service_resumes() {
     for class in [EffectClass::E2, EffectClass::E3] {
         let (a, e) = scopes();
-        let mut store = new_store(StoreModel::Sqlite, a, e);
+        let mut store = new_store(a, e);
         let now = Timestamp::from_millis(1);
         let request = RequestId::from_bytes([81; 16]);
         let claim = store
@@ -380,7 +376,7 @@ fn gap_marked_request_cannot_append_after_service_resumes() {
 fn closed_claim_cannot_append_a_new_attempt() {
     for class in [EffectClass::E2, EffectClass::E3] {
         let (a, e) = scopes();
-        let mut store = new_store(StoreModel::Sqlite, a, e);
+        let mut store = new_store(a, e);
         let now = Timestamp::from_millis(1);
         let request = RequestId::from_bytes([81; 16]);
         let claim = store
@@ -413,7 +409,7 @@ fn closed_claim_cannot_append_a_new_attempt() {
 #[test]
 fn replay_refuses_a_journal_suffix_from_a_different_primary_history() {
     let (a, e) = scopes();
-    let mut store = new_store(StoreModel::Sqlite, a, e);
+    let mut store = new_store(a, e);
     store
         .commit_authority(lease(), &revocation(), CommitFault::None)
         .unwrap();
@@ -471,7 +467,7 @@ fn every_evidence_crash_replays_the_signed_attempt_atomically() {
         CommitFault::AfterApply,
     ] {
         let (a, e) = scopes();
-        let mut store = new_store(StoreModel::Sqlite, a, e);
+        let mut store = new_store(a, e);
         let signer = SigningKey::generate(&mut SeededRng::from_u64(11), KeyClass::Device);
         let now = Timestamp::from_millis(1);
         let request = RequestId::from_bytes([41; 16]);
@@ -550,7 +546,7 @@ fn every_evidence_crash_replays_the_signed_attempt_atomically() {
 fn ciphertext_and_authority_share_space_without_confusing_journal_domains() {
     let space = SpaceId::from_bytes([1; 16]);
     let scope = Scope::Space(space);
-    let mut store = new_store(StoreModel::Sqlite, scope, scope);
+    let mut store = new_store(scope, scope);
     let event = AuthorityEvent::PolicyGeneration {
         space,
         generation: Generation(2),
@@ -594,7 +590,7 @@ fn ciphertext_and_authority_share_space_without_confusing_journal_domains() {
 #[test]
 fn admitted_reconciler_uses_the_real_store_verification_key_format() {
     let (a, e) = scopes();
-    let mut store = new_store(StoreModel::Sqlite, a, e);
+    let mut store = new_store(a, e);
     let signer = SigningKey::generate(&mut SeededRng::from_u64(11), KeyClass::Device);
     let now = Timestamp::from_millis(1);
     let request = RequestId::from_bytes([61; 16]);
@@ -631,7 +627,7 @@ fn admitted_reconciler_uses_the_real_store_verification_key_format() {
 #[test]
 fn journal_replay_prevents_reusing_a_post_backup_claim_generation() {
     let (a, e) = scopes();
-    let mut store = new_store(StoreModel::Sqlite, a, e);
+    let mut store = new_store(a, e);
     let replacement = SigningKey::generate(&mut SeededRng::from_u64(12), KeyClass::Device);
     store.admit(d(2), replacement.verifying_key()).unwrap();
     let request = RequestId::from_bytes([71; 16]);

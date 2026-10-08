@@ -1,6 +1,6 @@
 use rtk_harness::{
-    ExternalFake, FaultSchedule, PersistenceBoundary, RestoreVariant, StoreModel,
-    canonical_scenario, check_case_trace, run_case, run_seeds, scenario_registry,
+    ExternalFake, FaultSchedule, PersistenceBoundary, RestoreVariant, canonical_scenario,
+    check_case_trace, run_case, run_seeds, scenario_registry,
 };
 use rtk_types::{E3Stance, EvidenceStatus, HasOutcome, Outcome};
 
@@ -12,7 +12,6 @@ fn confirmed_e3_outcomes_survive_completion_and_recovery() {
         PersistenceBoundary::Pb5,
     ] {
         let case = run_case(
-            StoreModel::Sqlite,
             0,
             FaultSchedule {
                 boundary,
@@ -37,7 +36,6 @@ fn confirmed_e3_outcomes_survive_completion_and_recovery() {
 #[test]
 fn at_least_once_lost_response_is_counted_before_retry() {
     let case = run_case(
-        StoreModel::Sqlite,
         2,
         FaultSchedule {
             stance: E3Stance::AtLeastOnce,
@@ -63,7 +61,6 @@ fn at_least_once_lost_response_is_counted_before_retry() {
 #[test]
 fn fault_criteria_read_persisted_requests_results_and_restored_dedup() {
     let case = run_case(
-        StoreModel::Sqlite,
         3,
         FaultSchedule {
             boundary: PersistenceBoundary::Pb3,
@@ -104,7 +101,7 @@ fn fault_criteria_read_persisted_requests_results_and_restored_dedup() {
 }
 #[test]
 fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
-    let sqlite = canonical_scenario(StoreModel::Sqlite);
+    let sqlite = canonical_scenario();
     for c in sqlite.cases.iter().filter(|c| !c.passed()) {
         eprintln!(
             "{:?}: {:?}",
@@ -168,13 +165,10 @@ fn restore_cases_require_a_completed_external_call_and_keep_attempt_copies() {
         ..FaultSchedule::for_seed(0)
     };
     assert_eq!(
-        run_case(StoreModel::Sqlite, 0, schedule)
-            .unwrap_err()
-            .outcome(),
+        run_case(0, schedule).unwrap_err().outcome(),
         Outcome::Malformed
     );
     let case = run_case(
-        StoreModel::Sqlite,
         0,
         FaultSchedule {
             boundary: PersistenceBoundary::Pb3,
@@ -194,15 +188,15 @@ fn restore_cases_require_a_completed_external_call_and_keep_attempt_copies() {
 #[test]
 fn seed_replay_preserves_full_faulted_transcript_and_detects_divergence() {
     let spec = FaultSchedule::for_seed(127);
-    let a = run_case(StoreModel::Sqlite, u64::MAX, spec).unwrap();
+    let a = run_case(u64::MAX, spec).unwrap();
     assert!(a.passed(), "{:?}", a.criteria);
-    let b = run_case(StoreModel::Sqlite, u64::MAX, spec).unwrap();
+    let b = run_case(u64::MAX, spec).unwrap();
     assert_eq!(a, b);
     let mut changed = a.clone();
     let last = changed.trace.last_mut().unwrap();
     last.decision.push(0);
     assert!(check_case_trace(&changed).is_err());
-    assert_eq!(a, run_case(StoreModel::Sqlite, u64::MAX, spec).unwrap());
+    assert_eq!(a, run_case(u64::MAX, spec).unwrap());
 }
 #[test]
 fn thousands_of_parallel_seeds_are_reproducible_and_joined() {
@@ -267,7 +261,6 @@ fn canonical_criteria_observe_recovery_fences_and_machine_accounting() {
         RestoreVariant::EvidenceJournalLost,
     ] {
         let case = run_case(
-            StoreModel::Sqlite,
             9,
             FaultSchedule {
                 boundary: PersistenceBoundary::Pb3,
@@ -303,7 +296,6 @@ fn canonical_criteria_observe_recovery_fences_and_machine_accounting() {
 #[test]
 fn machine_fences_and_regressed_records_are_observable_criteria() {
     let case = run_case(
-        StoreModel::Sqlite,
         4,
         FaultSchedule {
             boundary: PersistenceBoundary::Pb3,
@@ -331,7 +323,6 @@ fn machine_fences_and_regressed_records_are_observable_criteria() {
 fn a_single_lost_request_is_retried_among_delivered_and_duplicated_peers() {
     use rtk_harness::network::{NetworkEvent, NetworkFaults};
     let case = run_case(
-        StoreModel::Sqlite,
         18,
         FaultSchedule {
             network: NetworkFaults::ALL,

@@ -1,6 +1,6 @@
 //! §23.3 finite pairwise coverage, using rtk-labels' capability and parameter registries.
 //! Planned rows never count as execution. Only successful scenario observations mark pairs.
-use crate::{Error, FaultSchedule, StoreModel, run_case};
+use crate::{Error, FaultSchedule, run_case};
 use rtk_labels::evidence::EvidenceManifest;
 use rtk_types::{CapabilityId, EvidenceStatus, Outcome};
 use serde::{Deserialize, Serialize};
@@ -125,10 +125,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         stance: rtk_types::E3Stance::AtMostOnce,
         network: crate::network::NetworkFaults::ALL,
     };
-    let cases = StoreModel::ALL
-        .into_iter()
-        .map(|model| run_case(model, seed, schedule))
-        .collect::<Result<Vec<_>, _>>()?;
+    let case = run_case(seed, schedule)?;
     let observed_capabilities: BTreeSet<_> = [
         (
             "journal.evidence",
@@ -137,11 +134,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         ("journal.authority.first", "authority journal PB-B"),
     ]
     .into_iter()
-    .filter(|(_, criterion)| {
-        cases
-            .iter()
-            .all(|case| case.passed() && case.criteria.get(*criterion) == Some(&true))
-    })
+    .filter(|(_, criterion)| case.passed() && case.criteria.get(*criterion) == Some(&true))
     .map(|(name, _)| {
         rtk_types::capabilities::lookup(name)
             .map(|d| d.capability_id())

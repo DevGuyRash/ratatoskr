@@ -4,7 +4,7 @@ use crate::{
     Error,
     network::{Network, NetworkEvent, NetworkFaults, Packet},
     scenario::*,
-    store::{Backup, CommitFault, SqliteHarnessStore, StoreModel},
+    store::{Backup, CommitFault, SqliteHarnessStore},
     trace::{
         Binding, Checks, ClaimInput, Contract, Decision, EffectInput, Input, ReplaySecrets,
         SequencerInput, StoredSend, TraceDriver, WakeInput, trace_digest,
@@ -154,7 +154,6 @@ struct World {
     external: [External; 2],
     captures: Vec<Capture>,
     criteria: BTreeMap<String, bool>,
-    packets: BTreeMap<RequestId, Result<(), Outcome>>,
     terminal: [String; 2],
     reconciler: [bool; 2],
     same_key: [bool; 2],
@@ -168,11 +167,10 @@ struct World {
     broker_regressed: bool,
 }
 impl World {
-    fn new(backend: StoreModel, seed: u64, schedule: FaultSchedule) -> Result<Self, Error> {
+    fn new(seed: u64, schedule: FaultSchedule) -> Result<Self, Error> {
         let mut rng = SeededRng::from_u64(seed);
         let fixtures = Fixtures::new(&mut rng)?;
         let store = SqliteHarnessStore::new(
-            backend,
             fixtures.revocation.scope(),
             Scope::Space(fixtures.space),
             fixtures.lease,
@@ -192,7 +190,6 @@ impl World {
             external: std::array::from_fn(|_| External::default()),
             captures: vec![],
             criteria: BTreeMap::new(),
-            packets: BTreeMap::new(),
             terminal: std::array::from_fn(|_| String::new()),
             reconciler: [false; 2],
             same_key: [true; 2],
@@ -379,8 +376,9 @@ impl World {
         }
         let events = network.finish(&self.clock);
         for request in requests {
-            let outcome = Network::outcome(&events, request).ok_or(Error::Malformed)?;
-            self.packets.insert(request, outcome);
+            if Network::outcome(&events, request).is_none() {
+                return Err(Error::Malformed);
+            }
         }
         self.capture("network", &events)?;
         Ok(events
@@ -1008,13 +1006,7 @@ impl World {
         };
         Ok(())
     }
-    fn recover(
-        &mut self,
-        index: usize,
-        actor: usize,
-        complete: bool,
-        _restoring: bool,
-    ) -> Result<(), Error> {
+    fn recover(&mut self, index: usize, actor: usize, complete: bool) -> Result<(), Error> {
         self.initialize_effect(index)?;
         let e = &self.fixtures.effects[index];
         let effect_id = e.id;
@@ -1336,7 +1328,7 @@ impl World {
         }
         self.detect_regression()?;
         for index in 0..2 {
-            self.recover(index, if complete { 1 } else { 0 }, complete, true)?;
+            self.recover(index, if complete { 1 } else { 0 }, complete)?;
         }
         self.check(
             "E3 never executes again after broker restore",
@@ -1766,7 +1758,7 @@ impl World {
             matches!(fenced, Err(Error::Refused(Outcome::Fenced))),
         );
         for i in 0..2 {
-            self.recover(i, 1, true, false)?;
+            self.recover(i, 1, true)?;
         }
         self.results(1, true)?;
         let e2 = self.external[0].effects.len();
@@ -1894,15 +1886,11 @@ fn unknown(gap: bool) -> Outcome {
         reason: gap.then_some(UnknownReason::EvidenceGap),
     }
 }
-pub(crate) fn run(
-    backend: StoreModel,
-    seed: u64,
-    schedule: FaultSchedule,
-) -> Result<CaseReport, Error> {
+pub(crate) fn run(seed: u64, schedule: FaultSchedule) -> Result<CaseReport, Error> {
     if !schedule.valid_restore_point() {
         return Err(Error::Malformed);
     }
-    let mut world = World::new(backend, seed, schedule)?;
+    let mut world = World::new(seed, schedule)?;
     if let Err(error) = world.execute() {
         world.check("driver completed every transition", false);
         world.capture("driver-failure", &error.to_string())?;
