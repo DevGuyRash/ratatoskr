@@ -49,7 +49,8 @@ pub struct LedgerEntry {
     final_at: Option<Timestamp>,
     revoked_at: Option<Timestamp>,
     last_at: Timestamp,
-    generation: Generation,
+    /// Retained only while authorized, to fence the start under the same policy.
+    policy_generation: Option<Generation>,
     resolution: Option<Resolution>,
 }
 
@@ -136,6 +137,7 @@ impl LedgerEntry {
     fn apply_outcome(&mut self, r: &OutcomeRecord) -> Result<DisclosureState, Error> {
         let next = self.outcome_state(r)?;
         self.state = next;
+        self.policy_generation = None;
         self.last_at = r.time;
         if next != DisclosureState::Possible {
             self.final_at = Some(r.time);
@@ -361,7 +363,7 @@ impl DisclosureLedger {
                 final_at: None,
                 revoked_at: None,
                 last_at: authorized.authorized_at,
-                generation: authorized.policy_generation,
+                policy_generation: Some(authorized.policy_generation),
                 resolution: None,
             },
         );
@@ -403,7 +405,7 @@ impl DisclosureLedger {
                         final_at: None,
                         revoked_at: None,
                         last_at: attempt.time,
-                        generation: attempt.claim_generation,
+                        policy_generation: None,
                         resolution: None,
                     },
                 );
@@ -447,7 +449,7 @@ impl DisclosureLedger {
             .ok_or_else(|| Error::new(Outcome::NotFound, "ledger entry"))?;
         history.check_disclosure(entry.intent.host_operated, generation)?;
         if entry.state != DisclosureState::Authorized
-            || generation != entry.generation
+            || Some(generation) != entry.policy_generation
             || now < entry.last_at
         {
             return Err(Error::new(
@@ -462,6 +464,7 @@ impl DisclosureLedger {
             ));
         }
         entry.state = DisclosureState::Possible;
+        entry.policy_generation = None;
         entry.last_at = now;
         if entry.intent.host_operated {
             history.mark(ExposureMark {

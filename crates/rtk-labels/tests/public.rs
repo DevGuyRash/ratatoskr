@@ -2061,6 +2061,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
     let event = disclosure_event(&key, 206, space, DisclosurePath::Webhook, true);
     let a = event.record().statement.clone();
     let id = event.disclosure().unwrap().statement.ledger_id;
+    let policy_generation = Generation(a.claim_generation.0 + 1);
     let mut input = base_input();
     input.host_readable_exports_enabled = true;
     let mut history = LabelHistory::new();
@@ -2070,7 +2071,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                 epoch: Epoch(1),
                 seq: Seq(1),
             },
-            Generation(1),
+            policy_generation,
             &input,
             a.time,
         )
@@ -2081,7 +2082,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
             event.clone(),
             &key.verifying_key(),
             &history,
-            Generation(1),
+            policy_generation,
             a.time,
             None,
         )
@@ -2094,7 +2095,16 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
         },
     )
     .unwrap();
-    live.start(id, &mut history, Generation(1), a.time).unwrap();
+    let before = live.clone();
+    assert_eq!(
+        live.start(id, &mut history, a.claim_generation, a.time)
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::Fenced
+    );
+    assert_eq!(live, before);
+    live.start(id, &mut history, policy_generation, a.time)
+        .unwrap();
     let mut replayed = DisclosureLedger::new(space);
     replayed
         .replay(EvidenceEvent::Attempt(Box::new(event)), Seq(1))
