@@ -534,11 +534,7 @@ pub fn default_consent(
     let own_org_or_listed = sender_is_own_org || listed_org_role;
     match action {
         ConsentAction::Contact => {
-            if world.via_bridge || world.unknown_sender || world.sender.is_none() {
-                ConsentResult::Deny {
-                    revealed_rule: None,
-                }
-            } else if agent {
+            if world.via_bridge || world.unknown_sender || world.sender.is_none() || agent {
                 ConsentResult::Deny {
                     revealed_rule: None,
                 }

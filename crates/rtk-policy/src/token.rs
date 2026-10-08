@@ -615,15 +615,15 @@ fn validate_attenuation(
     claims: &CapabilityClaims,
     attenuation: &Attenuation,
 ) -> Result<(), PolicyError> {
-    if let Some(rights) = &attenuation.rights {
-        if !rights.iter().all(|candidate| {
+    if let Some(rights) = &attenuation.rights
+        && !rights.iter().all(|candidate| {
             claims
                 .rights
                 .iter()
                 .any(|granted| contains_right(granted, candidate))
-        }) {
-            return Err(PolicyError::PolicyDenied);
-        }
+        })
+    {
+        return Err(PolicyError::PolicyDenied);
     }
     for scope in &attenuation.scopes {
         validate_scope(scope)?;
