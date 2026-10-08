@@ -3906,6 +3906,15 @@ version = "0.1.0"
 [[package]]
 name = "rtk-delivery"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-proto",
+ "rtk-types",
+ "serde",
+ "serde_bytes",
+]
 
 [[package]]
 name = "rtk-e2e"
