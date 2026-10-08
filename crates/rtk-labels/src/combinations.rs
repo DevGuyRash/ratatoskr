@@ -1,7 +1,7 @@
 //! The finite §23.3 combination registry. IDs are stable protocol identifiers; descriptions are
 //! copied from the governing specification and are deliberately plain data.
 use crate::{Error, labels::LabelDecision};
-use rtk_types::{CapabilityId, Outcome, Param, RuleId};
+use rtk_types::{CapabilityId, DurationMs, Outcome, Param, RuleId, Timestamp, defaults::Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,6 +455,26 @@ pub const LABEL_REDUCING: &[Rule] = &[
 /// violation by name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigFacts {
+    pub capability_token_lifetime: Option<DurationMs>,
+    pub token_sensitive_rights: bool,
+    pub attempt_acknowledged: bool,
+    pub evidence_journal_independent_durable: bool,
+    pub authority_acknowledged_or_applied: bool,
+    pub authority_journal_independent_durable: bool,
+    pub s2_delivery: bool,
+    pub secret_use_policy_present: bool,
+    pub secret_use_expiry: Option<Timestamp>,
+    pub contained_use_to_agent: bool,
+    pub reveal_equivalent_acknowledged: bool,
+    pub contained_use_has_rate: bool,
+    pub link_present: bool,
+    pub link_expiry: Option<Timestamp>,
+    pub link_grants_ceiling_right: bool,
+    pub join_link_present: bool,
+    pub join_approve_on_redeem: bool,
+    pub direct_solo_or_bridged_pair: bool,
+    pub egress_webhook_or_bridge_export: bool,
+    pub view_once_or_after_n_reads: bool,
     pub host_confidential: bool,
     pub admission_host_independent: bool,
     pub present_host_satisfiable_member: bool,
@@ -507,13 +527,35 @@ pub struct ConfigFacts {
 /// Rules whose inputs belong to a later owner. They remain visible in the registry but cannot be
 /// asserted through this crate's validator until that owner supplies a typed snapshot.
 pub const DELEGATED_PROHIBITED: &[&str] = &[
-    "PC-09", "PC-10", "PC-11", "PC-12", "PC-15", "PC-16", "PC-17", "PC-18", "PC-19", "PC-20",
-    "PC-23", "PC-24", "PC-25", "PC-26", "PC-31", "PC-32", "PC-35", "PC-36", "PC-37", "PC-38",
-    "PC-39", "PC-40", "PC-41", "PC-42", "PC-43", "PC-44", "PC-45", "PC-46", "PC-47", "PC-48",
-    "PC-49", "PC-50", "PC-51", "PC-52", "PC-53", "PC-54", "PC-55", "PC-56", "PC-57", "PC-58",
-    "PC-59", "PC-60", "PC-61", "PC-62", "PC-63", "PC-64", "PC-65", "PC-66", "PC-67", "PC-68",
-    "PC-69", "PC-70", "PC-71", "PC-72", "PC-73", "PC-74", "PC-76", "PC-77", "PC-79", "PC-81",
-    "PC-82", "PC-83",
+    // Producer ownership follows ARCHITECTURE §2; citations name the governing spec rule.
+    // rtk-retention: spec 08 §8.3/8.4/8.5 and §6.7/6.10 (retention and derivatives).
+    "PC-10", "PC-11", "PC-12", "PC-24", "PC-25", "PC-40",
+    // rtk-delivery / rtk-store: spec 09 §10.3 and spec 15 §19 (effect and store evidence).
+    "PC-15", "PC-18", "PC-19", "PC-20", "PC-77",
+    // rtk-wasm: spec 12 §16.3 (broker extension capabilities).
+    "PC-23", // rtk-identity / rtk-mls: spec 02 §4.3/4.11 and spec 10 §12.9.
+    "PC-26", "PC-31", "PC-32", "PC-57", "PC-58",
+    // rtk-policy: spec 10 §12.9 and spec 04 §6.15 (consent and templates).
+    "PC-35", "PC-81", "PC-82",
+    // rtk-bridges / rtk-delivery: spec 14 §17.6 (platform payloads and identity).
+    "PC-36", "PC-37", "PC-39", "PC-66", "PC-67",
+    // rtk-custodian / rtk-sdk: spec 07 §7.11 (value-bearing runtime boundaries).
+    "PC-38", "PC-44", "PC-48",
+    // rtk-secrets: spec 06/07 §7.11 (policies, adapter review, and budgets).
+    "PC-42", "PC-46", "PC-47",
+    // rtk-links / rtk-broker: spec 11 §6.12, §13.1/13.4/13.7/13.9/13.10.
+    "PC-49", "PC-50", "PC-51", "PC-52", "PC-53", "PC-54", "PC-55", "PC-60", "PC-62", "PC-63",
+    "PC-64", "PC-83",
+    // rtk-identity / rtk-proto: spec 02 §4.8/4.11 (authentication).
+    "PC-56",
+    // rtk-sdk / rtkd-core: spec 15 §20.1 and spec 14 §17.5 (ceremonies/platform classes).
+    "PC-68", "PC-69", "PC-72", // rtk-calls: spec 04 §6.14 (media key custody).
+    "PC-70", // rtk-broker: spec 14 §17.2 (transparent-only feeds).
+    "PC-71", // rtk-webhooks: spec 13 §17.3 (outbound and inbound payloads).
+    "PC-73", "PC-74",
+    // rtk-net: spec 13 §17.3 (resolved destination network policy).
+    "PC-76", // rtk-proto / rtk-sdk: spec 03 §5.1 (bundle parsing and freshness).
+    "PC-79",
 ];
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CombinationReport {
@@ -538,8 +580,18 @@ fn triggered(id: &str, f: &ConfigFacts) -> bool {
         "PC-06" => f.clears_history_or_mark,
         "PC-07" => f.operator_raises_label,
         "PC-08" => f.bound_violated,
+        "PC-09" => f.capability_token_lifetime.is_some_and(|lifetime| {
+            let parameter = if f.token_sensitive_rights {
+                Param::CapabilityTokenLifetimeSensitive
+            } else {
+                Param::CapabilityTokenLifetime
+            };
+            parameter.check(Value::Duration(lifetime)).is_err()
+        }),
         "PC-13" => f.long_term_without_hybrid,
         "PC-14" => f.e3_ambiguous_retry,
+        "PC-16" => f.attempt_acknowledged && !f.evidence_journal_independent_durable,
+        "PC-17" => f.authority_acknowledged_or_applied && !f.authority_journal_independent_durable,
         "PC-21" => f.tier_c_interrupt,
         "PC-22" => f.sender_privacy_requested,
         "PC-27" => f.direct_space_third_principal || f.direct_space_bridge,
@@ -548,6 +600,20 @@ fn triggered(id: &str, f: &ConfigFacts) -> bool {
         "PC-30" => f.consent_loosened_by_agent,
         "PC-33" => f.stale_projection_export,
         "PC-34" => f.unopted_bridge_message,
+        "PC-41" => f.s2_delivery && f.s2_recipient_unsupported,
+        "PC-43" => f.secret_use_policy_present && f.secret_use_expiry.is_none(),
+        "PC-45" => {
+            f.contained_secret_use
+                && (!f.contained_use_has_rate
+                    || (f.contained_use_to_agent && !f.reveal_equivalent_acknowledged))
+        }
+        "PC-59" => f.link_present && (f.link_expiry.is_none() || f.link_grants_ceiling_right),
+        "PC-61" => {
+            f.join_link_present
+                && (f.direct_solo_or_bridged_pair
+                    || (f.host_confidential && !f.join_approve_on_redeem))
+        }
+        "PC-65" => f.egress_webhook_or_bridge_export && f.view_once_or_after_n_reads,
         "PC-75" => f.host_confidential_ingest,
         "PC-78" => f.mutable_reference_approved,
         "PC-80" => f.no_journal_reachability,
@@ -588,8 +654,14 @@ fn outcome_for(rule: &Rule, facts: &ConfigFacts) -> Outcome {
             || Outcome::ProhibitedCombination { rule: rid(rule.id) },
             |parameter| Outcome::BoundViolated { parameter },
         ),
-        "PC-10" => Outcome::BurnConflictsRetentionFloor,
-        "PC-12" => Outcome::BurnConflictsAcceptanceContract,
+        "PC-09" => Outcome::BoundViolated {
+            parameter: if facts.token_sensitive_rights {
+                Param::CapabilityTokenLifetimeSensitive
+            } else {
+                Param::CapabilityTokenLifetime
+            },
+        },
+        "PC-41" => Outcome::UnsupportedForRecipient,
         "PC-13" => facts.unsupported_requirement.clone().map_or_else(
             || Outcome::ProhibitedCombination { rule: rid(rule.id) },
             |id| Outcome::UnsupportedRequirement { id },
@@ -636,12 +708,18 @@ pub fn apply_reductions(label: &mut LabelDecision, facts: &ConfigFacts) {
         .iter()
         .filter(|r| reduction_triggered(r.id, facts))
     {
-        if reduction.id == "LR-05"
-            && label.label == rtk_types::ConfidentialityLabel::HostConfidential
+        if matches!(
+            reduction.id,
+            "LR-01" | "LR-02" | "LR-03" | "LR-04" | "LR-05" | "LR-14" | "LR-18"
+        ) && label.label == rtk_types::ConfidentialityLabel::HostConfidential
         {
             label.label = rtk_types::ConfidentialityLabel::Sealed;
         } else if reduction.id == "LR-07"
-            && label.label > rtk_types::ConfidentialityLabel::OpenSealed
+            && matches!(
+                label.label,
+                rtk_types::ConfidentialityLabel::HostConfidential
+                    | rtk_types::ConfidentialityLabel::Sealed
+            )
         {
             label.label = rtk_types::ConfidentialityLabel::OpenSealed;
         }

@@ -4,7 +4,7 @@
 //! [`inventory`] separates MLS membership from signed declarations; [`ledger`] consumes
 //! journal acknowledgments before allowing disclosures and plans day-cohort shredding.
 //! [`guarantees`] describes assurance and bound availability; [`evidence`] binds claims to
-//! build/configuration evidence; [`combinations`] evaluates all PC/LR rules; [`ux`] returns
+//! build/configuration evidence; [`combinations`] evaluates owned PC/LR predicates and names delegated rules; [`ux`] returns
 //! the eighteen security answers as data. [`catalog`] contains the normative trust catalogs.
 //!
 //! No function reads time, performs I/O, or draws randomness. Drivers supply verified
