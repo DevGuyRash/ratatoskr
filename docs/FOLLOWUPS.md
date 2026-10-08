@@ -83,3 +83,64 @@ Source review: `.git/verify-final-w3-rtk-secrets.md` (r3), with the surviving-mu
 - **N4** (`machine.rs`, carry/reset authority): document that drivers obtain `carry_counts` only from the creator-signed rotation and default to reset, or bind the decision into the signed budget policy and read it there.
 - **N5** (`README.md`, refused rotation): state that a refused rotation makes the handle unusable until a corrected signed policy or authorized reset is applied; a driver holding a newer generation must not continue admitting uses under the older one.
 - **N6** (`tests/use_paths.rs`, later carried rotations): extend relay-transfer and restored-state tests with another carried rotation that raises the count; assert that transferred allowance stays debited, restored/exported slices stay zero, and the shared-state total still includes discarded slices' recorded spend (surviving mutants R09, R10 and R21).
+
+## rtk-store and rtk-store-pg
+
+Source review: `.git/verify-final-c-store.md` (r2). These are the accepted N9–N12 follow-ups, not integration blockers.
+
+- **N9** (`rtk-store/src/object_journal.rs`, orphan dedup lookup): pass the dedup index's recorded position into `committed_dedup` as a traversal floor, so an orphan at the head of a long journal does not scan to genesis twice; add a request-counting orphan retry test that demonstrates constant cost.
+- **N10** (`rtk-store/src/object_journal.rs`, head repair): `load_head` can conditionally PUT a repaired head from read paths and fence an in-flight holder once. Restrict repair to holder operations (`advance_generation`, `append_cas`) or document that readers require head-object write access.
+- **N11** (`rtk-store/src/object_journal.rs`, head ETag): return an optional ETag from `save_head` and require it only where repair needs it; a successful LocalOnly PUT whose caller discards the tag currently reports `CommitUnknown` when the response omits it.
+- **N12** (`rtk-store/tests/object_journal.rs`, `rtk-store/tests/dedup_lookup.rs`, `rtk-store-pg/tests/dedup_lookup.rs`): compare fresh-append request counts at two journal lengths instead of asserting the literal total 15. The 4,000 durable SQLite/PostgreSQL appends can remain; their fsync cost under saturated storage is environmental and does not justify changing testkit defaults.
+
+## rtk-links
+
+Source reviews: `.git/review-c-labels.md` and `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
+
+- **Disclosure receipts** (`machine.rs`, `serving.rs` and the creation driver): carry the `LinkId` alongside each disclosure intent, bind authorization with `AuthorizedIntent::for_exported_object(ExportedObjectId::Link(link))`, and restore it with `replay_for_exported_object`; otherwise `DisclosureLedger::observe` cannot record the emitted `LinkRedeemed` receipt and returns `not-found`.
+- **HTTPS origins** (`machine.rs`): check `Protocol::Https` wherever an HTTPS-only origin is intended. `Destination::parse` and `Origin::parse` also accept `smtp://` and `imap://` (as well as the previously accepted non-HTTPS schemes).
+
+## rtk-authority
+
+Source review: `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
+
+- **HTTPS monitor sources** (`monitor.rs`): explicitly check `Protocol::Https` for HTTPS-only status sources now that `Destination::parse` also accepts `smtp://` and `imap://`.
+
+## rtk-broker
+
+Source review: `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
+
+- **APNs push** (`push.rs`): dispatch through `Network::send_http2` with ALPN `h2` and the APNs authorization, topic and push-type headers. Replace the stale “egress client has no HTTP/2” refusal rationale and add a conforming APNs HTTP/2 sink beside the FCM fixture.
+
+## Remaining test timing budgets
+
+Source: the test-robustness worker's original audit, preserved in `.git/worktrees/fix-test-robustness/codex-fix-last.md`; `.git/worktrees/fix-test-robustness/fix-report.md` now contains the later U1–U3 fix report. `.git/verify-final-fix-test-robustness.md` confirms the audit. The following budgets were outside that worker's assigned crates. Review them in their owners without weakening the behavior they prove; these are risks, not observed failures in this integration.
+
+| Location | Budget and risk assessment |
+|---|---|
+| `rtk-crypto/passphrases.rs:121,134` | 500 ms rejection budget; high risk of false failures from CPU scheduling. |
+| `rtk-crypto/pool.rs:104` | 10 s channel watchdog; moderate risk under worker starvation. |
+| `rtk-env/failpoints.rs:123,125` | 60 ms minimum sleep assertion; low load sensitivity because it has no upper bound. |
+| `rtk-ipc/ipc.rs:99,172,293,438` | 100 ms accept/EOF checks, 1 s disconnect check, and handshake deadline plus 1 s; high scheduling sensitivity for the short bounds. |
+| `rtk-store/sqlite_writer.rs:42` | 2 s reader-response watchdog; scheduling or storage stalls can cause false failures. |
+| `rtk-store/common/cancellation.rs:40,81` | 3 s notification watchdogs; event ordering is explicit, but readiness remains load-sensitive. |
+| `rtk-store/common/commit_races.rs:141` | 5 s for concurrent durable operations; high fsync/scheduling sensitivity. |
+| `rtk-store/common/process_fence.rs:90`; `rtk-store/crash.rs:60` | 20 s and 10 s child-progress watchdogs; moderate process-start/storage sensitivity. |
+| `rtk-store-pg/topology.rs:115,121` | 200 ms negative commit window and 10 s recovery bound; an unscheduled commit can satisfy the negative assertion, and slow recovery can fail the upper bound. |
+| `rtk-store-pg/transaction_cleanup.rs:31` | 2 s outer timeout with a 1 s PostgreSQL lock timeout; high sensitivity to delayed rollback/lock cleanup. |
+| `rtk-adapters/pty_runtime/mod.rs:72,86,209` | 5 s connection/read waits and a less-than-2 s drop assertion; process scheduling can cause false failures. |
+| `rtk-adapters/pty_safety.rs:20` | 3 s adversarial matcher budget; CPU contention can resemble an algorithmic regression. |
+| `rtk-adapters/activation.rs:306,395,399` | 5 s child exit, less-than-1 s polling, and 2 s completion bounds; the short bounds are scheduling-sensitive. |
+| `rtk-net/transports.rs:471,482` | Exact five-second equality with paused time; low host sensitivity, but susceptible to timer-rounding assumptions. |
+| `rtk-net/transports.rs:513,518,531,533` | Real I/O followed by 12 s + 8 s advances and a 20–21 s assertion; mixed-clock setup and automatic advancement can distort the budget. |
+| `rtk-net/transports.rs:736` | 3 s advance before resuming real time for address fallback; remaining connection time can race scheduling. |
+| `rtk-net/transports.rs:1004` | Advance exactly five seconds, then poll once; high risk from millisecond rounding and timer-driver progress. |
+| `rtk-net/transports.rs:1114,1124` | 10 s lifetime probe and exact 60 s idle-budget advance; rounding/automatic-advance assumptions remain. |
+| `rtk-net/acme.rs:247` | Advance exactly the five-second renewal budget while using real I/O; rounding and automatic advancement remain risks. |
+| `rtk-net/common/mod.rs:175` | 10 s task-join watchdog; moderate scheduling sensitivity. |
+| `rtk-wasm/lifecycle.rs:247,259,273,706` | 40 ms invocation budget checked against a 2 s wall bound, plus 2 s readiness waits; CPU/worker contention can cause false failures. |
+| `rtk-wasm/process.rs:108,164,236,446,451,471,478` | 3 s socket reads, 2–10 s process waits, 100 ms collection, and a 40 ms negative shutdown window; short response bounds and unobserved shutdown progress are high risk. |
+| `rtk-wasm/common/mod.rs:171,183` | 10 s supervision and 30 s child shutdown bounds; moderate process/scheduling sensitivity. |
+| `rtk-calls/processes.rs:42,58,154,190,239,257` | 3/5/10 s readiness, socket, and shutdown waits, some polling real sleeps; moderate scheduling sensitivity. |
+
+The calls transport, denial and media tests use `Instant::now()` as a base for explicit simulated instants; deterministic `ManualClock.advance` inputs and label-state advances are excluded from this list. Locations refer to each crate’s `tests/` directory and the worker’s audited line numbers.
