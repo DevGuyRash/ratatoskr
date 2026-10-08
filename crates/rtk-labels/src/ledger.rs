@@ -915,7 +915,13 @@ pub struct ExportedObjects {
 impl ExportedObjects {
     pub fn render(&self) -> String {
         fn noun(name: &str, n: usize) -> String {
-            format!("{name}{}", if n == 1 { "" } else { "s" })
+            if n == 1 {
+                name.into()
+            } else if let Some(stem) = name.strip_suffix('y') {
+                format!("{stem}ies")
+            } else {
+                format!("{name}s")
+            }
         }
         let mut live: Vec<_> = self.live.iter().filter(|(_, n)| **n > 0).collect();
         live.sort_by_key(|(name, _)| match name.as_str() {

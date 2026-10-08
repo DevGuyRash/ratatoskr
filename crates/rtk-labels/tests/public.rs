@@ -3136,6 +3136,57 @@ fn exported_objects_use_the_prd_example_wording() {
 }
 
 #[test]
+fn exported_objects_pluralize_unbound_deliveries_and_keep_bound_objects_distinct() {
+    let mut rng = SeededRng::from_u64(407);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([7; 16]);
+    let mut ledger = DisclosureLedger::new(space);
+    let mut history = LabelHistory::new();
+    for (number, path) in [
+        (1, DisclosurePath::Bridge("slack".into())),
+        (2, DisclosurePath::Bridge("slack".into())),
+        (3, DisclosurePath::Webhook),
+        (4, DisclosurePath::Webhook),
+    ] {
+        ledger
+            .replay(
+                rtk_proto::EvidenceEvent::Attempt(Box::new(disclosure_event(
+                    &key, number, space, path, false,
+                ))),
+                Seq(u64::from(number)),
+                &mut history,
+            )
+            .unwrap();
+    }
+    for (number, path, object) in [
+        (
+            5,
+            DisclosurePath::Bridge("slack".into()),
+            ledger::ExportedObjectId::Registration(rtk_types::RegistrationId::from_bytes([5; 16])),
+        ),
+        (
+            6,
+            DisclosurePath::Webhook,
+            ledger::ExportedObjectId::Registration(rtk_types::RegistrationId::from_bytes([6; 16])),
+        ),
+    ] {
+        ledger
+            .replay_for_exported_object(
+                disclosure_event(&key, number, space, path, false),
+                object,
+                Seq(u64::from(number)),
+                &mut history,
+            )
+            .unwrap();
+    }
+    let rendered = ledger.exported_objects(Timestamp::from_millis(2_000)).render();
+    assert!(rendered.contains("2 bridge deliveries"), "{rendered}");
+    assert!(rendered.contains("2 webhook deliveries"), "{rendered}");
+    assert!(rendered.contains("1 bridge registration"), "{rendered}");
+    assert!(rendered.contains("1 live egress webhook"), "{rendered}");
+}
+
+#[test]
 fn removing_a_host_service_requires_a_new_epoch_to_regain_host_confidential() {
     let mut input = base_input();
     input.plaintext_services.push(Destination {
