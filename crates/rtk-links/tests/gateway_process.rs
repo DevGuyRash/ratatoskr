@@ -127,20 +127,21 @@ async fn separate_gateway_endpoint() {
     .unwrap();
     let clock = rtk_env::ManualClock::new(NOW.saturating_add(DurationMs::from_millis(1)));
     for turn in 0..2 {
-        let body = Zeroizing::new(b"gateway-only content".to_vec());
-        let lid = LedgerId::from_bytes([130 + turn; 16]);
-        let event = GatewayRead::disclosure_event(
-            &declaration,
-            &body,
-            lid,
-            attempt(130 + turn),
-            &effect_key(),
-            &signer(),
-        )
-        .unwrap();
-        let ledger = ledger_from_event(event);
-        let read =
-            GatewayRead::authorized(&declaration, &ledger, lid, body, &effect_key(), NOW).unwrap();
+        let prepare_read = || async {
+            let body = Zeroizing::new(b"gateway-only content".to_vec());
+            let lid = LedgerId::from_bytes([130 + turn; 16]);
+            let event = GatewayRead::disclosure_event(
+                &declaration,
+                &body,
+                lid,
+                attempt(130 + turn),
+                &effect_key(),
+                &signer(),
+            )
+            .unwrap();
+            let ledger = ledger_from_event(event);
+            GatewayRead::authorized(&declaration, &ledger, lid, body, &effect_key(), NOW)
+        };
         let request = ServeRequest {
             link: id(120),
             method: Method::Get,
@@ -152,7 +153,7 @@ async fn separate_gateway_endpoint() {
             .serve(
                 request,
                 ready_facts(&facts()),
-                Some(&read),
+                prepare_read,
                 &clock,
                 &pool(),
                 |claim| async {

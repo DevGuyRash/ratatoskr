@@ -447,15 +447,16 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         )
         .is_err()
     );
-    let read = GatewayRead::authorized(
-        &declaration,
-        &ledger,
-        lid,
-        Zeroizing::new(body.to_vec()),
-        &effect_key(),
-        NOW,
-    )
-    .unwrap();
+    let read = || async {
+        GatewayRead::authorized(
+            &declaration,
+            &ledger,
+            lid,
+            Zeroizing::new(body.to_vec()),
+            &effect_key(),
+            NOW,
+        )
+    };
     for denied in [0, 1, 2, 3] {
         let mut stale = facts();
         match denied {
@@ -472,7 +473,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
                 .serve(
                     rq,
                     ready_facts(&stale),
-                    Some(&read),
+                    &read,
                     &clock,
                     &broker.compute,
                     &authorize
@@ -511,7 +512,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .serve(
                 rq,
                 ready_facts(&f),
-                Some(&read),
+                &read,
                 &clock,
                 &broker.compute,
                 &authorize
@@ -530,7 +531,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .serve(
                 again,
                 ready_facts(&f),
-                Some(&read),
+                &read,
                 &clock,
                 &broker.compute,
                 &authorize

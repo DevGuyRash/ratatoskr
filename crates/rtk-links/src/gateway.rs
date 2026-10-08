@@ -65,12 +65,13 @@ impl GatewayStore {
     /// `authorize` transports a device-signed ReadRequest to the broker and returns its
     /// signed permit. It receives neither plaintext nor the reader's Authorization header.
     /// The gateway evaluates its own current delegate/burn/consent facts before this call.
+    /// `prepare_read` journals the disclosure and resolves plaintext only after authentication.
     #[allow(clippy::too_many_arguments)]
-    pub async fn serve<F, Fut>(
+    pub async fn serve<F, Fut, ReadFuture>(
         &self,
         request: ServeRequest<'_>,
         facts: impl std::future::Future<Output = Result<ActionFacts>>,
-        read: Option<&GatewayRead>,
+        prepare_read: impl FnOnce() -> ReadFuture,
         clock: &dyn rtk_env::Clock,
         compute: &ComputePool,
         authorize: F,
@@ -78,6 +79,7 @@ impl GatewayStore {
     where
         F: FnOnce(ReadRequest) -> Fut,
         Fut: std::future::Future<Output = Result<Signed<ReadPermit>>>,
+        ReadFuture: std::future::Future<Output = Result<GatewayRead>>,
     {
         let result = uniform(async {
             let facts = facts.await?;
@@ -93,13 +95,13 @@ impl GatewayStore {
             }
             self.row
                 .authorize_header(request.authorization, Some(self.principal))?;
-            let read = read
-                .filter(|r| {
-                    r.link == request.link
-                        && r.space == self.row.declaration().space
-                        && r.expiry > now
-                })
-                .ok_or_else(Error::hidden)?;
+            let read = prepare_read().await?;
+            if read.link != request.link
+                || read.space != self.row.declaration().space
+                || read.expiry <= clock.now()
+            {
+                return Err(Error::hidden());
+            }
             let scope = self.row.declaration().scope.clone();
             let scope_digest = compute.submit(move || scope.digest())?.await??;
             if scope_digest != read.scope_digest {
@@ -118,24 +120,27 @@ impl GatewayStore {
             let key = rtk_codec::to_vec(&("gateway-read", read.link, read.ledger))?;
             // Reserve once locally before contacting the broker. Ambiguous calls never
             // release plaintext or re-use a disclosure intent after a restart.
-            compute
-                .submit(move || {
-                    private.with_txn(|tx| {
-                        let changed = tx
-                            .execute(
-                                "INSERT OR IGNORE INTO endpoint_kv(key, value) VALUES (?1, ?2)",
-                                [&key[..], &[][..]],
-                            )
-                            .map_err(|e| rtk_store::StoreError::Backend(e.to_string()))?;
-                        if changed != 1 {
-                            return Err(rtk_store::StoreError::Refused(
-                                rtk_types::Outcome::NotFound,
-                            ));
-                        }
-                        Ok(())
-                    })
-                })?
-                .await??;
+            tokio::task::spawn_blocking(move || {
+                private.with_txn(|tx| {
+                    let changed = tx
+                        .execute(
+                            "INSERT OR IGNORE INTO endpoint_kv(key, value) VALUES (?1, ?2)",
+                            [&key[..], &[][..]],
+                        )
+                        .map_err(|e| rtk_store::StoreError::Backend(e.to_string()))?;
+                    if changed != 1 {
+                        return Err(rtk_store::StoreError::Refused(rtk_types::Outcome::NotFound));
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|_| {
+                Error::new(
+                    rtk_types::Outcome::JournalUnavailable,
+                    "gateway reservation worker",
+                )
+            })??;
             let permit = authorize(claim.clone()).await?;
             let broker_key = self.broker_key;
             let issued = compute

@@ -254,7 +254,11 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
                     .serve(
                         request,
                         ready_facts(&facts()),
-                        gateway_read.as_ref(),
+                        || async {
+                            Ok(gateway_read
+                                .take()
+                                .expect("one successful gateway retrieval"))
+                        },
                         server_clock.as_ref(),
                         &broker.compute,
                         |claim| async {
