@@ -137,6 +137,7 @@ pub fn snapshot() -> PolicySnapshot {
             exported_objects: rtk_labels::ledger::ExportedObjects {
                 live: BTreeMap::new(),
                 historical: BTreeMap::new(),
+                revoked: BTreeMap::new(),
                 host_readable_disclosures: 0,
             },
         },
