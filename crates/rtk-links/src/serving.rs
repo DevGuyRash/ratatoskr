@@ -222,10 +222,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         request: ServeRequest<'_>,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
-        gateway_read: Option<&GatewayRead>,
     ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
         let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-        let result = self.serve_inner(request, facts, broker, gateway_read).await;
+        let result = self.serve_inner(request, facts, broker).await;
         tokio::time::sleep_until(release).await;
         match result {
             Err(error) if error.outcome() == Outcome::NotFound => Ok(pages::not_found()),
@@ -237,7 +236,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         request: ServeRequest<'_>,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
-        gateway_read: Option<&GatewayRead>,
     ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
         if !facts.rate_allowed {
             return Err(Error::new(Outcome::Overloaded, "link rate limit"));
@@ -277,34 +275,24 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         // Authentication already passed on the small projection above. The same storage
         // fence protects that projection and this row throughout the response transaction.
-        let body = if row.declaration.level == LinkLevel::L3 {
-            let read = gateway_read
-                .filter(|r| r.link == request.link && r.expiry > now && r.space == self.space)
-                .ok_or_else(|| {
-                    Error::new(Outcome::JournalUnavailable, "gateway read needs disclosure")
-                })?;
-            let key = DedupKey(rtk_proto::tagged_digest(
-                "ratatoskr.gateway.read/1",
-                &read.ledger,
-            )?);
-            if tx.get_sequenced(StateTable::Receipts, key).await?.is_some() {
-                return Err(Error::denied());
-            }
-            tx.put_sequenced(StateTable::Receipts, key, encode(&(request.link, now))?)
-                .await?;
-            read.body.clone()
-        } else {
-            {
-                let ciphertext = tx
-                    .get(box_key(request.link))
-                    .await?
-                    .ok_or_else(Error::hidden)?;
-                if row.ciphertext_digest != Some(rtk_crypto::sha256(&ciphertext)) {
+        // This is the broker surface. L3 plaintext exists only in GatewayStore.
+        if row.declaration.level == LinkLevel::L3 {
+            return Err(Error::hidden());
+        }
+        let ciphertext = tx
+            .get(box_key(request.link))
+            .await?
+            .ok_or_else(Error::hidden)?;
+        let expected = row.ciphertext_digest;
+        let body = broker
+            .compute
+            .submit(move || {
+                if expected != Some(rtk_crypto::sha256(&ciphertext)) {
                     return Err(Error::malformed());
                 }
-                Zeroizing::new(ciphertext)
-            }
-        };
+                Ok::<_, Error>(Zeroizing::new(ciphertext))
+            })?
+            .await??;
         if request.method == Method::Post && !descriptor_acquisition {
             row.redeem(request.ip, facts, now)?;
             record_receipt(&mut tx, &row, request.ip, now, broker).await?;
@@ -331,6 +319,74 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             },
             body.to_vec(),
         ))
+    }
+    /// Liveness/consumption authorization for a separately authenticated gateway. The frame
+    /// and response contain no bearer value or plaintext. A new call is required on every read.
+    pub async fn authorize_gateway(
+        &self,
+        signed: Signed<crate::gateway::ReadRequest>,
+        certificate: rtk_proto::DeviceCertificate,
+        facts: &ActionFacts,
+        broker: &BrokerSigner<'_>,
+    ) -> Result<Signed<crate::gateway::ReadPermit>> {
+        let (request, principal) = broker
+            .compute
+            .submit(move || {
+                signed.verify(&certificate.device_key)?;
+                Ok::<_, Error>((signed.statement, certificate.principal))
+            })?
+            .await??;
+        let mut tx = self.current().await?;
+        let now = self.clock.now();
+        let mut row: LinkRecord = decode(
+            &tx.get_sequenced(StateTable::Registers, row_key(request.link))
+                .await?
+                .ok_or_else(Error::hidden)?,
+        )?;
+        row.check(facts, now)?;
+        let d = row.declaration.clone();
+        let scope_digest = broker.compute.submit(move || d.scope.digest())?.await??;
+        if request.space != self.space
+            || request.expiry <= now
+            || request.expiry > row.declaration.expiry
+            || request.scope_digest != scope_digest
+            || row.declaration.level != LinkLevel::L3
+            || row.declaration.verb != LinkVerb::View
+            || row
+                .declaration
+                .gateway
+                .as_ref()
+                .is_none_or(|g| g.principal != principal)
+            || (request.method == Method::Get && row.declaration.mode == RetrievalMode::Once)
+        {
+            return Err(Error::hidden());
+        }
+        let key = DedupKey(rtk_proto::tagged_digest(
+            "ratatoskr.gateway.read/1",
+            &request.ledger,
+        )?);
+        if tx.get_sequenced(StateTable::Receipts, key).await?.is_some() {
+            return Err(Error::hidden());
+        }
+        tx.put_sequenced(StateTable::Receipts, key, encode(&(request.link, now))?)
+            .await?;
+        if request.method == Method::Post {
+            row.redeem(request.ip, facts, now)?;
+            record_receipt(&mut tx, &row, request.ip, now, broker).await?;
+            tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
+                .await?;
+            tx.put(gate_key(request.link), encode(&row.serving_gate())?)
+                .await?;
+        } else {
+            observe_fetch(&mut tx, request.link, request.ip).await?;
+        }
+        let key = broker.key.clone();
+        let permit = broker
+            .compute
+            .submit(move || Signed::sign(crate::gateway::ReadPermit { request, at: now }, &key))?
+            .await??;
+        tx.commit().await?;
+        Ok(permit)
     }
     /// Permission is the broker's current authenticated creator/right-holder/admin decision.
     pub async fn revoke(&self, id: LinkId, allowed: bool, expired: bool) -> Result<()> {
@@ -651,7 +707,7 @@ fn fetch_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.fetch-count/1", id)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Method {
     Get,
     Post,
@@ -669,11 +725,12 @@ pub struct BrokerSigner<'a> {
     pub compute: Arc<ComputePool>,
 }
 pub struct GatewayRead {
-    link: LinkId,
-    space: SpaceId,
-    expiry: Timestamp,
-    body: Zeroizing<Vec<u8>>,
-    ledger: LedgerId,
+    pub(crate) link: LinkId,
+    pub(crate) space: SpaceId,
+    pub(crate) expiry: Timestamp,
+    pub(crate) body: Zeroizing<Vec<u8>>,
+    pub(crate) ledger: LedgerId,
+    pub(crate) scope_digest: [u8; 32],
 }
 impl GatewayRead {
     /// Call after the gateway's current authority, burn and author-consent checks and after
@@ -722,6 +779,7 @@ impl GatewayRead {
                 .min(entry.intent().expiry.ok_or_else(Error::denied)?),
             body,
             ledger: id,
+            scope_digest: declaration.scope.digest()?,
         })
     }
     /// Use a distinct ledger ID for every read. The commitment binds both the immutable
@@ -771,7 +829,7 @@ impl GatewayRead {
         )?)
     }
 }
-fn instructions(row: &LinkRecord) -> http::Response<Zeroizing<Vec<u8>>> {
+pub(crate) fn instructions(row: &LinkRecord) -> http::Response<Zeroizing<Vec<u8>>> {
     pages::Instructions {
         level: row.declaration.level,
         verb: row.declaration.verb,

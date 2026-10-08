@@ -50,6 +50,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
     let plaintext = b"the exact creation-time snapshot";
     let mut urls = Vec::new();
     let mut gateway_read = None;
+    let mut gateway_store = None;
     let mut authorization = None;
     for (n, level) in [
         (101, LinkLevel::L0),
@@ -69,6 +70,9 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
         let plan = prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
         let declaration = plan.declaration().clone();
         let ledger = ledger_for(&plan, n);
+        let event = plan
+            .disclosure_event(attempt(n), &effect_key(), &signer())
+            .unwrap();
         let live = plan.activate(&ledger, &effect_key(), NOW).unwrap();
         let fragment = Fragment::generate(origin.clone());
         let public = PublicLinkUrl::new(origin.clone(), id(n)).unwrap();
@@ -112,16 +116,30 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
         };
         let credential = (level == LinkLevel::L3)
             .then(|| GatewayCredential::generate(&mut SeededRng::from_u64(99)));
-        store
-            .create(
-                NewLink::new(
-                    live,
-                    boxed,
-                    credential.as_ref().map(GatewayCredential::verifier),
+        let frame = NewLink::new(
+            live,
+            boxed,
+            credential.as_ref().map(GatewayCredential::verifier),
+        )
+        .unwrap()
+        .into_request(vec![1], event, &signer())
+        .unwrap();
+        if level == LinkLevel::L3 {
+            let (copy, _) =
+                wire::CreateRequest::verify(frame.clone(), &cert, &ledger, NOW).unwrap();
+            let broker_key = SigningKey::generate(&mut SeededRng::from_u64(90), KeyClass::Broker);
+            gateway_store = Some(
+                gateway::GatewayStore::new(
+                    EndpointStore::in_memory().unwrap(),
+                    copy,
+                    PrincipalId::from_bytes([4; 16]),
+                    broker_key.verifying_key(),
                 )
                 .unwrap(),
-                vec![1],
-            )
+            );
+        }
+        store
+            .create_request(frame, cert.clone(), ledger.clone(), &pool())
             .await
             .unwrap();
         if let Some(credential) = credential {
@@ -225,10 +243,40 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
                 gateway: Some(PrincipalId::from_bytes([4; 16])),
                 ip: IpClass::Public,
             };
-            let response = store
-                .serve(request, &facts(), &broker, gateway_read.as_ref())
-                .await
-                .unwrap();
+            let response = if parsed.id() == id(104) {
+                let cert = rtk_proto::DeviceCertificate {
+                    principal: PrincipalId::from_bytes([4; 16]),
+                    ..certificate()
+                };
+                gateway_store
+                    .as_ref()
+                    .unwrap()
+                    .serve(
+                        request,
+                        &facts(),
+                        gateway_read.as_ref(),
+                        server_clock.as_ref(),
+                        &broker.compute,
+                        |claim| async {
+                            let encoded = rtk_codec::to_vec(
+                                &rtk_proto::Signed::sign(claim, &signer()).unwrap(),
+                            )
+                            .unwrap();
+                            store
+                                .authorize_gateway(
+                                    rtk_codec::from_slice(&encoded).unwrap(),
+                                    cert,
+                                    &facts(),
+                                    &broker,
+                                )
+                                .await
+                        },
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                store.serve(request, &facts(), &broker).await.unwrap()
+            };
             let hs: Vec<_> = response
                 .headers()
                 .iter()

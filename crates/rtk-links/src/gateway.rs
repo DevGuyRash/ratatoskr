@@ -1,0 +1,166 @@
+//! Separate endpoint-side L3 serving. Its private store and plaintext never enter LinkStore.
+use crate::{Error, LinkLevel, Result, machine::*, pages, serving::*};
+use rtk_crypto::{ComputePool, KeyClass, StatementClass, VerifyingKey};
+use rtk_proto::{LedgerId, Signed, Statement};
+use rtk_types::{LinkId, PrincipalId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadRequest {
+    pub link: LinkId,
+    pub space: SpaceId,
+    pub scope_digest: [u8; 32],
+    pub ledger: LedgerId,
+    pub expiry: Timestamp,
+    pub method: Method,
+    pub ip: IpClass,
+}
+impl Statement for ReadRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.gateway.read-request/1", KeyClass::Device)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadPermit {
+    pub request: ReadRequest,
+    pub at: Timestamp,
+}
+impl Statement for ReadPermit {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.gateway.read-permit/1", KeyClass::Broker)
+    }
+}
+pub struct GatewayStore {
+    private: rtk_store::EndpointStore,
+    row: LinkRecord,
+    principal: PrincipalId,
+    broker_key: VerifyingKey,
+}
+impl GatewayStore {
+    /// Install a verified creation frame at the named gateway. Persist the signed frame in
+    /// endpoint storage for reload; the broker cannot deserialize its way into this constructor.
+    pub fn new(
+        private: rtk_store::EndpointStore,
+        link: NewLink,
+        principal: PrincipalId,
+        broker_key: VerifyingKey,
+    ) -> Result<Self> {
+        if link.declaration().level != LinkLevel::L3
+            || link
+                .declaration()
+                .gateway
+                .as_ref()
+                .is_none_or(|g| g.principal != principal)
+        {
+            return Err(Error::denied());
+        }
+        Ok(Self {
+            private,
+            row: link.into_record(),
+            principal,
+            broker_key,
+        })
+    }
+    /// `authorize` transports a device-signed ReadRequest to the broker and returns its
+    /// signed permit. It receives neither plaintext nor the reader's Authorization header.
+    /// The gateway evaluates its own current delegate/burn/consent facts before this call.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn serve<F, Fut>(
+        &self,
+        request: ServeRequest<'_>,
+        facts: &ActionFacts,
+        read: Option<&GatewayRead>,
+        clock: &dyn rtk_env::Clock,
+        compute: &ComputePool,
+        authorize: F,
+    ) -> Result<http::Response<Zeroizing<Vec<u8>>>>
+    where
+        F: FnOnce(ReadRequest) -> Fut,
+        Fut: std::future::Future<Output = Result<Signed<ReadPermit>>>,
+    {
+        let result = async {
+            let now = clock.now();
+            if request.link != self.row.declaration().link {
+                return Err(Error::hidden());
+            }
+            self.row.check(facts, now)?;
+            if request.method == Method::Get
+                && self.row.declaration().mode == crate::RetrievalMode::Once
+            {
+                return Ok(instructions(&self.row));
+            }
+            self.row
+                .authorize_header(request.authorization, Some(self.principal))?;
+            let read = read
+                .filter(|r| {
+                    r.link == request.link
+                        && r.space == self.row.declaration().space
+                        && r.expiry > now
+                })
+                .ok_or_else(Error::hidden)?;
+            let scope = self.row.declaration().scope.clone();
+            let scope_digest = compute.submit(move || scope.digest())?.await??;
+            if scope_digest != read.scope_digest {
+                return Err(Error::hidden());
+            }
+            let claim = ReadRequest {
+                link: request.link,
+                space: read.space,
+                scope_digest,
+                ledger: read.ledger,
+                expiry: read.expiry,
+                method: request.method,
+                ip: request.ip,
+            };
+            let private = self.private.clone();
+            let key = rtk_codec::to_vec(&("gateway-read", read.link, read.ledger))?;
+            // Reserve once locally before contacting the broker. Ambiguous calls never
+            // release plaintext or re-use a disclosure intent after a restart.
+            compute
+                .submit(move || {
+                    private.with_txn(|tx| {
+                        let changed = tx
+                            .execute(
+                                "INSERT OR IGNORE INTO endpoint_kv(key, value) VALUES (?1, ?2)",
+                                [&key[..], &[][..]],
+                            )
+                            .map_err(|e| rtk_store::StoreError::Backend(e.to_string()))?;
+                        if changed != 1 {
+                            return Err(rtk_store::StoreError::Refused(
+                                rtk_types::Outcome::NotFound,
+                            ));
+                        }
+                        Ok(())
+                    })
+                })?
+                .await??;
+            let permit = authorize(claim.clone()).await?;
+            let broker_key = self.broker_key;
+            let issued = compute
+                .submit(move || {
+                    let p = permit.verify(&broker_key)?;
+                    if p.request != claim {
+                        return Err(Error::hidden());
+                    }
+                    Ok::<_, Error>(p.at)
+                })?
+                .await??;
+            if issued < now || issued > clock.now() || read.expiry <= clock.now() {
+                return Err(Error::hidden());
+            }
+            Ok(pages::response(
+                200,
+                "text/plain; charset=utf-8",
+                read.body.to_vec(),
+            ))
+        }
+        .await;
+        match result {
+            Err(e) if rtk_types::HasOutcome::outcome(&e) == rtk_types::Outcome::NotFound => {
+                Ok(pages::not_found())
+            }
+            other => other,
+        }
+    }
+}

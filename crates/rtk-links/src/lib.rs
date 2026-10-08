@@ -11,6 +11,7 @@ pub mod client;
 pub mod discovery;
 pub mod dropbox;
 mod error;
+pub mod gateway;
 pub mod linkbox;
 pub mod locator;
 pub mod machine;

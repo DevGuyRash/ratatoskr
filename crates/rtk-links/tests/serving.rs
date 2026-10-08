@@ -89,7 +89,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     assert!(
         store
-            .serve(request_for_child(), &f, &broker, None)
+            .serve(request_for_child(), &f, &broker)
             .await
             .unwrap()
             .body()
@@ -120,7 +120,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     assert_eq!(
         store
-            .serve(request_for_child(), &f, &broker, None)
+            .serve(request_for_child(), &f, &broker)
             .await
             .unwrap()
             .status(),
@@ -154,7 +154,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .unwrap();
     assert_eq!(
         store
-            .serve(request(18, Method::Get, 1), &f, &broker, None)
+            .serve(request(18, Method::Get, 1), &f, &broker)
             .await
             .unwrap()
             .body()
@@ -168,7 +168,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .unwrap();
     for method in [Method::Get, Method::Post] {
         let response = store
-            .serve(request(1, method, 1), &f, &broker, None)
+            .serve(request(1, method, 1), &f, &broker)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -184,7 +184,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         drop(before);
         for _ in 0..2 {
             let get = request(n, Method::Get, 1);
-            let response = store.serve(get, &f, &broker, None).await.unwrap();
+            let response = store.serve(get, &f, &broker).await.unwrap();
             assert_eq!(response.status(), 200);
             assert!(response.body().starts_with(b"age-encryption.org/v1\n"));
         }
@@ -193,11 +193,11 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         assert_eq!(r.redemptions(), 0);
         store.revoke(id(n), true, false).await.unwrap();
         let missing = store
-            .serve(request(250, Method::Get, 1), &f, &broker, None)
+            .serve(request(250, Method::Get, 1), &f, &broker)
             .await
             .unwrap();
         let revoked = store
-            .serve(request(n, Method::Get, 1), &f, &broker, None)
+            .serve(request(n, Method::Get, 1), &f, &broker)
             .await
             .unwrap();
         assert_eq!(missing.status(), revoked.status());
@@ -210,7 +210,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .unwrap();
     for _ in 0..3 {
         let response = store
-            .serve(request(4, Method::Get, 1), &f, &broker, None)
+            .serve(request(4, Method::Get, 1), &f, &broker)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -218,8 +218,8 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     }
     let bare_post = request(4, Method::Post, 1);
     let (a, b) = tokio::join!(
-        store.serve(bare_post, &f, &broker, None),
-        store.serve(request(4, Method::Post, 2), &f, &broker, None)
+        store.serve(bare_post, &f, &broker),
+        store.serve(request(4, Method::Post, 2), &f, &broker)
     );
     let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
     statuses.sort();
@@ -241,7 +241,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         };
         assert_eq!(
             store
-                .serve(request(5, Method::Get, 1), &bad, &broker, None)
+                .serve(request(5, Method::Get, 1), &bad, &broker)
                 .await
                 .unwrap()
                 .status(),
@@ -253,7 +253,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     for n in [5, 250] {
         assert_eq!(
             store
-                .serve(request(n, Method::Get, 1), &limited, &broker, None)
+                .serve(request(n, Method::Get, 1), &limited, &broker)
                 .await
                 .err()
                 .unwrap()
@@ -282,7 +282,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         }
         assert_eq!(
             store
-                .serve(request(n, Method::Get, 1), &invalid, &broker, None)
+                .serve(request(n, Method::Get, 1), &invalid, &broker)
                 .await
                 .unwrap()
                 .status(),
@@ -291,7 +291,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         assert!(store.revoke_invalidated(id(n), &invalid).await.unwrap());
         assert_eq!(
             store
-                .serve(request(n, Method::Get, 1), &f, &broker, None)
+                .serve(request(n, Method::Get, 1), &f, &broker)
                 .await
                 .unwrap()
                 .status(),
@@ -301,15 +301,31 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     // L3 is header-only and requires a separate ledgered disclosure for every response.
     let (r, credential) = row(6, LinkLevel::L3, RetrievalMode::Once);
     let declaration = r.declaration().clone();
+    let gateway = gateway::GatewayStore::new(
+        EndpointStore::in_memory().unwrap(),
+        row(6, LinkLevel::L3, RetrievalMode::Once).0,
+        PrincipalId::from_bytes([4; 16]),
+        broker.key.verifying_key(),
+    )
+    .unwrap();
+    let gateway_certificate = rtk_proto::DeviceCertificate {
+        principal: PrincipalId::from_bytes([4; 16]),
+        ..certificate()
+    };
+    let authorize = |claim| {
+        store.authorize_gateway(
+            rtk_proto::Signed::sign(claim, &signer()).unwrap(),
+            gateway_certificate.clone(),
+            &f,
+            &broker,
+        )
+    };
     store.create(r, vec![1]).await.unwrap();
     let r0 = request(6, Method::Get, 1);
-    assert_eq!(
-        store.serve(r0, &f, &broker, None).await.unwrap().status(),
-        200
-    );
+    assert_eq!(store.serve(r0, &f, &broker).await.unwrap().status(), 200);
     assert_eq!(
         store
-            .serve(request(6, Method::Post, 1), &f, &broker, None)
+            .serve(request(6, Method::Post, 1), &f, &broker)
             .await
             .unwrap()
             .status(),
@@ -381,20 +397,40 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         rq.authorization = Some(&authorization);
         rq.gateway = declaration.gateway.as_ref().map(|g| g.principal);
         assert_eq!(
-            store
-                .serve(rq, &stale, &broker, Some(&read))
+            gateway
+                .serve(rq, &stale, Some(&read), &clock, &broker.compute, &authorize)
                 .await
                 .unwrap()
                 .status(),
             404
         );
     }
+    let foreign_claim = gateway::ReadRequest {
+        link: id(6),
+        space: space(),
+        scope_digest: declaration.scope.digest().unwrap(),
+        ledger: lid,
+        expiry: declaration.expiry,
+        method: Method::Post,
+        ip: IpClass::Public,
+    };
+    assert!(
+        store
+            .authorize_gateway(
+                rtk_proto::Signed::sign(foreign_claim, &signer()).unwrap(),
+                certificate(),
+                &f,
+                &broker
+            )
+            .await
+            .is_err()
+    );
     let mut rq = request(6, Method::Post, 1);
     rq.authorization = Some(&authorization);
     rq.gateway = declaration.gateway.as_ref().map(|g| g.principal);
     assert_eq!(
-        store
-            .serve(rq, &f, &broker, Some(&read))
+        gateway
+            .serve(rq, &f, Some(&read), &clock, &broker.compute, &authorize)
             .await
             .unwrap()
             .body()
@@ -405,8 +441,8 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     again.authorization = Some(&authorization);
     again.gateway = declaration.gateway.as_ref().map(|g| g.principal);
     assert_eq!(
-        store
-            .serve(again, &f, &broker, Some(&read))
+        gateway
+            .serve(again, &f, Some(&read), &clock, &broker.compute, &authorize)
             .await
             .unwrap()
             .status(),
@@ -432,7 +468,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     assert_eq!(
         store
-            .serve(request(8, Method::Get, 1), &f, &broker, None)
+            .serve(request(8, Method::Get, 1), &f, &broker)
             .await
             .unwrap()
             .status(),
@@ -449,13 +485,13 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .unwrap();
     let (rev, post) = tokio::join!(
         store.revoke(id(9), true, false),
-        store.serve(request(9, Method::Post, 1), &f, &broker, None)
+        store.serve(request(9, Method::Post, 1), &f, &broker)
     );
     rev.unwrap();
     assert!([200, 404].contains(&post.unwrap().status().as_u16()));
     assert_eq!(
         store
-            .serve(request(9, Method::Post, 2), &f, &broker, None)
+            .serve(request(9, Method::Post, 2), &f, &broker)
             .await
             .unwrap()
             .status(),
@@ -465,7 +501,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     clock.set(NOW.saturating_add(DurationMs::from_days(8)));
     for n in [4, 5, 250] {
         let response = store
-            .serve(request(n, Method::Get, 1), &f, &broker, None)
+            .serve(request(n, Method::Get, 1), &f, &broker)
             .await
             .unwrap();
         assert_eq!(response.status(), 404);
@@ -550,7 +586,7 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
                 Method::Get
             };
             let ciphertext = store
-                .serve(request(n, acquisition, 1), &facts(), broker, None)
+                .serve(request(n, acquisition, 1), &facts(), broker)
                 .await
                 .unwrap()
                 .into_body();

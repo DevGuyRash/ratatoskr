@@ -691,7 +691,6 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 },
                 &facts(),
                 &broker,
-                None,
             )
             .await
             .unwrap();
