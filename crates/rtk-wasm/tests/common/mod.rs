@@ -52,10 +52,14 @@ pub fn compiled(host: &dyn ExtensionHost, m: Manifest, wat: &str) -> CompiledExt
     };
     let wasm = wat::parse_str(text).unwrap();
     let pin = rtk_crypto::sha256(&wasm);
-    let placement = ISOLATED.get().copied().map(Placement::Isolated).unwrap_or_else(|| match m.side {
-        Side::Broker => Placement::Broker,
-        Side::Endpoint => Placement::Endpoint,
-    });
+    let placement = ISOLATED
+        .get()
+        .copied()
+        .map(Placement::Isolated)
+        .unwrap_or_else(|| match m.side {
+            Side::Broker => Placement::Broker,
+            Side::Endpoint => Placement::Endpoint,
+        });
     let p = ExtensionPackage::sign(m, wasm, &key).unwrap();
     host.compile(&p, &key.verifying_key(), pin, placement)
         .unwrap()
@@ -88,7 +92,6 @@ pub fn grant_set(
     let s = scope();
     let caps: BTreeSet<_> = caps.into_iter().collect();
     let a = GrantAuthority {
-        issuer: s.principal,
         space: s.space,
         principal: s.principal,
         operations: [s.operation.clone()].into(),
@@ -132,27 +135,61 @@ pub static ISOLATED: std::sync::OnceLock<IsolatedProcess> = std::sync::OnceLock:
 #[cfg(target_os = "linux")]
 pub async fn isolate_test(name: &str) -> bool {
     let tokens = rtk_ipc::TokenRegistry::new();
-    let token = tokens.mint(&mut rtk_crypto::SeededRng::from_seed([93; 32])).unwrap();
+    let token = tokens
+        .mint(&mut rtk_crypto::SeededRng::from_seed([93; 32]))
+        .unwrap();
     if let Some(path) = std::env::var_os("RTK_ISOLATED_TEST_SOCKET") {
         let stream = rtk_ipc::connect_unix(path, &token).await.unwrap();
-        ISOLATED.set(IsolatedProcess::from_authenticated_supervisor(&stream).unwrap()).unwrap();
+        ISOLATED
+            .set(IsolatedProcess::from_authenticated_supervisor(&stream).unwrap())
+            .unwrap();
         // Keep this authenticated supervisor link alive for the child's test lifetime.
-        static SUPERVISOR: std::sync::OnceLock<rtk_ipc::AuthenticatedUnixStream> = std::sync::OnceLock::new();
+        static SUPERVISOR: std::sync::OnceLock<rtk_ipc::AuthenticatedUnixStream> =
+            std::sync::OnceLock::new();
         assert!(SUPERVISOR.set(stream).is_ok());
         return true;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("supervisor.sock");
-    let listener = rtk_ipc::UnixIpcListener::bind(&path, rtk_ipc::PeerAuthorization::new(nix::unistd::geteuid().as_raw(), tokens)).await.unwrap();
+    let listener = rtk_ipc::UnixIpcListener::bind(
+        &path,
+        rtk_ipc::PeerAuthorization::new(nix::unistd::geteuid().as_raw(), tokens),
+    )
+    .await
+    .unwrap();
     let child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env("RTK_ISOLATED_TEST_SOCKET", &path)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-        .kill_on_drop(true).spawn().unwrap();
-    let supervisor = tokio::time::timeout(std::time::Duration::from_secs(10), async { listener.accept().await.unwrap().authenticate().await.unwrap() }).await.unwrap();
-    let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output()).await.unwrap().unwrap();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let supervisor = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        listener
+            .accept()
+            .await
+            .unwrap()
+            .authenticate()
+            .await
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
     drop(supervisor);
-    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     false
 }
-pub fn isolated_placement() -> Placement { Placement::Isolated(*ISOLATED.get().expect("test runs in confined child")) }
+pub fn isolated_placement() -> Placement {
+    Placement::Isolated(*ISOLATED.get().expect("test runs in confined child"))
+}

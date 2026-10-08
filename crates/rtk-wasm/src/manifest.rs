@@ -206,7 +206,8 @@ impl Manifest {
         Ok(())
     }
     pub fn has_egress(&self) -> bool {
-        (self.capabilities.contains(&Capability::Plaintext) && self.capabilities.contains(&Capability::Output))
+        (self.capabilities.contains(&Capability::Plaintext)
+            && self.capabilities.contains(&Capability::Output))
             || !self.output_destinations.is_empty()
             || !self.log_destinations.is_empty()
             || self
@@ -264,7 +265,6 @@ impl ExtensionPackage {
 /// Do not construct these from extension-controlled input. Installing code supplies none.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GrantAuthority {
-    pub issuer: PrincipalId,
     pub space: SpaceId,
     pub principal: PrincipalId,
     pub operations: BTreeSet<ExtensionKind>,
@@ -284,6 +284,10 @@ pub struct Grant {
     pub expires_at: Timestamp,
 }
 impl GrantAuthority {
+    /// Check scope, membership and expiry of an already authenticated policy decision.
+    /// The assembler/rtk-policy must verify the issuing principal's matching grant
+    /// right before this call or the authenticated supervisor's IPC Grant command.
+    /// This record is not a credential and performs no issuer authentication.
     pub fn authorize(&self, grant: &Grant, now: Timestamp) -> Result<()> {
         if self.space != grant.space
             || self.principal != grant.principal
