@@ -227,8 +227,28 @@ where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         self.require_not_fail_closed()?;
-        if matches!(event, EvidenceEvent::Attempt(_)) && self.mode() != ServingMode::Serving {
-            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        if let EvidenceEvent::Attempt(attempt) = event {
+            // A request marked by restore stays `outcome-unknown: evidence-gap` until a
+            // reconciler resolves it; no executor re-executes it (§10.3).
+            let request = attempt.record().statement.request_id;
+            if self
+                .primary
+                .state(
+                    JournalKind::Evidence,
+                    Scope::Space(space),
+                    evidence_gap_id(request),
+                )
+                .await?
+                .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                }));
+            }
+            if self.mode() != ServingMode::Serving {
+                // An evidence journal that cannot be shown complete takes no new attempts.
+                return Err(BrokerError::refused(Outcome::JournalUnavailable));
+            }
         }
         self.ensure_registered(JournalKind::Evidence, Scope::Space(space))
             .await?;
