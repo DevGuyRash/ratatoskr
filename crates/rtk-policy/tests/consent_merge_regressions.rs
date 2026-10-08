@@ -321,17 +321,19 @@ fn different_base_expiries_with_the_same_key_are_ambiguous() {
     let left = manifest(2, vec![make(100), make(50)]);
     let right = manifest(2, vec![make(50), make(200)]);
     let third = manifest(2, vec![make(100), make(100)]);
-    // Guessing identities here can yield expiry 50 in one association order and 100 in another.
-    // These are valid individual narrowings, but their edits need an unambiguous base to merge.
+    // `left` can be read as shortening either rule, so merging it would guess an identity.
+    // `right` and `third` each have one possible pairing, so they merge rule by rule.
     for side in [&left, &right, &third] {
         assert!(validate_narrowing(&base, side).is_ok());
     }
-    for (left, right) in [(&left, &right), (&right, &left), (&right, &third)] {
+    for (left, right) in [(&left, &right), (&right, &left), (&left, &third)] {
         assert_eq!(
             merge_narrowings(&base, left, right),
             Err(PolicyError::CasConflict)
         );
     }
+    let merged = merge_narrowings(&base, &right, &third).unwrap();
+    assert!(merged.rules.contains(&make(50)) && merged.rules.contains(&make(100)));
 }
 
 #[test]

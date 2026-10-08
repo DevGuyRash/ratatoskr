@@ -5,6 +5,9 @@ use rtk_proto::{
 };
 use rtk_types::{PrincipalId, SpaceId, Timestamp, WakeLevel};
 
+#[path = "consent_properties/liveness.rs"]
+mod liveness;
+
 fn manifest(version: u64, rules: Vec<ConsentRule>) -> ConsentManifest {
     ConsentManifest {
         principal: PrincipalId::from_bytes([9; 16]),
@@ -410,6 +413,8 @@ proptest! {
                 }
                 Err(error) => {
                     prop_assert_eq!(error, PolicyError::CasConflict);
+                    prop_assert!(liveness::forced_elementwise_merge(&base, left, right).is_none(),
+                        "forced, combinable narrowings must merge: base={:?} left={:?} right={:?}", base, left, right);
                     Ok(None)
                 }
             }
