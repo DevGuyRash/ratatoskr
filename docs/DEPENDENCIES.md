@@ -247,7 +247,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** `age-core` alone plus first-party recipient code (smaller tree, but the recipient and passphrase handling is the security-relevant part); a custom box format (breaks the R2 reach contract).
 - **Attack surface:** privileged position — parses boxes fetched from the internet and derives keys from passphrases (hostile scrypt work factors must be refused before use, H-LNK-3); unsafe/native — none in its own source; reachable code — header parsing, STREAM decryption; publishers — 122 crates beneath it, including the localization stack (`i18n-embed`, `fluent`) that the library always pulls; maintenance — active; ownership — str4d (rage).
 - **Features:** `default-features = false`; none (its defaults are empty).
-- **Integration:** age 0.11.5's unavoidable localization dependencies introduce `rustc-hash` 1.1.0 beside 2.1.3 and build-time `toml` 0.5.11 beside 0.9.12. The webhook worktree has not weakened the root duplicate-version policy; these two exact-version exceptions require integration by the owner of `deny.toml` before the build can merge.
+- **Integration:** age 0.11.5's unavoidable localization dependencies introduce `rustc-hash` 1.1.0 beside 2.1.3 and build-time `toml` 0.5.11 beside 0.9.12. `deny.toml` records these two exact-version exceptions with their age/i18n-embed cause; additional versions still fail the duplicate-version policy.
 
 ### `pgp`
 
