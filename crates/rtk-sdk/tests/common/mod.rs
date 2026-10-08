@@ -438,6 +438,9 @@ impl Member {
                         rule(ConsentAction::Admission),
                         rule(ConsentAction::Dispatch),
                         rule(ConsentAction::Wake),
+                        rule(ConsentAction::Secrets),
+                        rule(ConsentAction::Mention),
+                        rule(ConsentAction::ReplyNotification),
                     ],
                     issued_at: now,
                 }),
@@ -494,7 +497,13 @@ impl Member {
             .unwrap()
         };
         let mut all = rules;
-        for action in keep {
+        // Allowances these narrowings never touch are kept as they were.
+        let untouched = [
+            ConsentAction::Secrets,
+            ConsentAction::Mention,
+            ConsentAction::ReplyNotification,
+        ];
+        for action in keep.iter().chain(untouched.iter()) {
             all.push(allow(*action));
         }
         self.endpoint
@@ -515,6 +524,36 @@ impl Member {
     /// A copy of the endpoint database as it is on disk (a disk snapshot or backup).
     pub fn snapshot(&self) -> Vec<u8> {
         std::fs::read(&self.db).unwrap()
+    }
+
+    /// A snapshot of the endpoint database together with a copy of its key store as it is now
+    /// (a whole-machine snapshot: the key store's counter goes back with the database).
+    pub fn snapshot_with_keystore(&self) -> (Vec<u8>, Arc<MemoryKeyStore>) {
+        use rtk_crypto::KeyStore;
+        let copy = MemoryKeyStore::new();
+        for name in [rtk_sdk::DEVICE_KEY] {
+            if let Some(key) = self.keystore.signing_key(name).unwrap() {
+                copy.put_signing_key(name, &key).unwrap();
+            }
+        }
+        if let Some(key) = self.keystore.agreement_key(rtk_sdk::WRAP_KEY).unwrap() {
+            copy.put_agreement_key(rtk_sdk::WRAP_KEY, &key).unwrap();
+        }
+        while copy.state_counter() < self.keystore.state_counter() {
+            copy.advance_state_counter().unwrap();
+        }
+        (self.snapshot(), Arc::new(copy))
+    }
+
+    /// Restore a whole-machine snapshot: the database and the key store go back together.
+    pub async fn restore_with_keystore(
+        &mut self,
+        pki: &Pki,
+        snapshot: &[u8],
+        keystore: Arc<MemoryKeyStore>,
+    ) {
+        self.keystore = keystore;
+        self.restore(pki, snapshot).await;
     }
 
     /// Restore a disk snapshot under the same key store (whose monotonic counter moved on) and

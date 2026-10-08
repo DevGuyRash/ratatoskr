@@ -30,6 +30,7 @@ pub struct RawDevice {
     known: Vec<DeviceCertificate>,
     kp: Option<(Vec<u8>, Signed<JoinConsent>)>,
     chain_link: rtk_proto::ChainLink,
+    chain_position: u64,
 }
 
 impl RawDevice {
@@ -92,6 +93,7 @@ impl RawDevice {
             supported,
             kp: None,
             chain_link: rtk_proto::ChainLink::GENESIS,
+            chain_position: 0,
         }
     }
 
@@ -199,7 +201,8 @@ impl RawDevice {
             &body.encode().unwrap(),
         );
         let signed: SignedHeader = self.signer.sign_statement(header).unwrap();
-        self.chain_link = self.chain_link.next(1, &signed).unwrap();
+        self.chain_position += 1;
+        self.chain_link = self.chain_link.next(self.chain_position, &signed).unwrap();
         let header_for_mls = signed.clone();
         let mls = self.with(pki, |p, v, signer| {
             Group::from_space(space)

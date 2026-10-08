@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use rtk_mls::{Group, Processed};
+use rtk_mls::Group;
 use rtk_policy::{
     Boundary, CapabilityToken, ConsentResult, InheritedConstraints, MandatoryRestrictions,
     OperationRequest, verify_capability,
@@ -58,6 +58,10 @@ pub(crate) enum MessageStatus {
     Burned,
     /// Accepted from a stale bundle as history only.
     HistoryOnly,
+    /// Its header only: the message was not addressed to this endpoint (§6.3 audience).
+    NotAddressed,
+    /// Its header only: the message was addressed here but its content was not delivered.
+    Withheld,
 }
 
 /// One message this endpoint holds. The padded body plaintext is in the secret column.
@@ -75,6 +79,8 @@ pub(crate) struct MessageRecord {
     pub received_at: Timestamp,
     /// The later message that superseded this one (an edit).
     pub superseded_by: Option<Seq>,
+    /// For a refused message, the pipeline step that refused it (§6.4), kept for explain.
+    pub refused_at: Option<u8>,
 }
 
 impl MessageRecord {
@@ -109,18 +115,21 @@ pub(crate) fn device_receipt(
     Ok(Signed::sign(receipt, ctx.inner.keys.signing())?)
 }
 
-/// A step failed: record the denial row and report it to the sender.
+/// A step failed: record the denial row (with the step, for explain) and report it to the
+/// sender. The caller queues the report durably with the rest of the item's effects.
+#[allow(clippy::too_many_arguments)]
 fn deny(
     ctx: &Ctx<'_>,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
     mls: &[u8],
     sender: PrincipalId,
+    step: u8,
     outcome: Outcome,
     receipts: Vec<Signed<Receipt>>,
 ) -> Result<DeliveryReport> {
     let message = annotation.statement.message_ref();
-    tracing::info!(target: "rtk_sdk", outcome = %outcome, "refused a delivered message before injection");
+    tracing::info!(target: "rtk_sdk", outcome = %outcome, step, "refused a delivered message before injection");
     ctx.tx.put(
         kind::MESSAGE,
         &seq_key(message.space, message.seq),
@@ -133,6 +142,7 @@ fn deny(
             status: MessageStatus::Denied(outcome.clone()),
             received_at: ctx.now,
             superseded_by: None,
+            refused_at: Some(step),
         },
     )?;
     Ok(DeliveryReport {
@@ -142,20 +152,55 @@ fn deny(
     })
 }
 
-/// Steps 2–5 for an opened message (§6.4). Each step's evidence is produced only by its check.
+/// Queue an item's receipts and denial for the broker in the item's own transaction, so a
+/// connection lost after processing never loses them (they are sent and deleted by the session).
+pub(crate) fn queue_report(ctx: &mut Ctx<'_>, report: &DeliveryReport) -> Result<()> {
+    for receipt in &report.receipts {
+        crate::dispatch::queue_receipt(ctx, receipt.clone())?;
+    }
+    if let Some(denial) = &report.denial {
+        queue_denial(ctx.tx, denial.message, denial.outcome.clone())?;
+    }
+    Ok(())
+}
+
+/// Queue a typed denial to a message's sender (once per message).
+pub(crate) fn queue_denial(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -> Result<()> {
+    let key = seq_key(message.space, message.seq);
+    if tx.exists(kind::DENIAL_SENT, &key)? {
+        return Ok(());
+    }
+    tx.put(kind::DENIAL_SENT, &key, &())?;
+    tx.put(kind::DENIAL_OUT, &key, &Denial { message, outcome })
+}
+
+/// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
 pub(crate) fn validate_opened(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     opened: Opened,
     sender: &DeviceCertificate,
 ) -> std::result::Result<ValidatedMessage, Outcome> {
+    validate_steps(ctx, record, opened, sender).map_err(|(_, outcome)| outcome)
+}
+
+/// Steps 2–5 for an opened message (§6.4), naming the step that refused. Each step's evidence
+/// is produced only by its check.
+fn validate_steps(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    opened: Opened,
+    sender: &DeviceCertificate,
+) -> std::result::Result<ValidatedMessage, (u8, Outcome)> {
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
     facts::check_certificate(ctx.tx, ctx.now, &ctx.inner.trust, sender)
-        .map_err(|_| Outcome::NotAdmitted)?;
+        .map_err(|_| (2, Outcome::NotAdmitted))?;
     let admission = AdmissionChecked::attest(&opened);
-    // Step 3: header honesty, including the quote-class rule against a held target.
+    // Step 3: header honesty, including the quote rules: a quote names a target in this space
+    // and carries its excerpt's own digest, and never weakens the target's class.
     let header = opened.header().statement.clone();
+    check_quote(record, &opened).map_err(|outcome| (3, outcome))?;
     let registry = match &opened.body().payload {
         Payload::Request(request) => {
             let descriptor = ctx.inner.registry.resolve(&request.op);
@@ -166,37 +211,77 @@ pub(crate) fn validate_opened(
         }
         _ => None,
     };
-    let weakens = quote_weakens_target(ctx, record, &opened).map_err(|e| e.outcome())?;
-    let honesty = HeaderHonest::check(&opened, registry, weakens).map_err(|e| e.outcome())?;
-    // Step 4: for a request, the capability token, ancestry and hop limit, and the budget.
+    let weakens = quote_weakens_target(ctx, record, &opened).map_err(|e| (3, e.outcome()))?;
+    let honesty = HeaderHonest::check(&opened, registry, weakens).map_err(|e| (3, e.outcome()))?;
+    // Step 4: for a request, the capability token, ancestry and hop limit, and the budget; for
+    // a result, its lineage and the claim's fence.
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
-            check_request(ctx, record, &header, sender, payload)?;
+            check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
-            // A result closes its request only through its lineage and the claim's fence.
             crate::request::check_result(
                 ctx.tx,
                 &header,
                 payload,
                 opened.annotation().statement.message_ref(),
-            )?;
-            RequestChecked::not_a_request(&opened).map_err(|e| e.outcome())?
+            )
+            .map_err(|o| (4, o))?;
+            RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?
         }
-        _ => RequestChecked::not_a_request(&opened).map_err(|e| e.outcome())?,
+        _ => RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?,
     };
-    // Step 5: the recipient's consent (§12.9). Requests are dispatch actions; mentions and
-    // wakes are applied by the dispatch gates.
-    if let Payload::Request(payload) = &opened.body().payload {
-        let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
-            .map_err(|e| e.outcome())?;
-        if !result.is_allow() {
-            return Err(Outcome::DeclinedByRecipientPolicy);
+    // Step 5: the recipient's consent (§12.9). Requests are dispatch actions; secrets need the
+    // recipient's consent to receive them; mentions and wakes are decided by the dispatch gates.
+    match &opened.body().payload {
+        Payload::Request(payload) => {
+            let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
+                .map_err(|e| (5, e.outcome()))?;
+            if !result.is_allow() {
+                return Err((5, Outcome::DeclinedByRecipientPolicy));
+            }
         }
+        Payload::Secret(_) => {
+            let result = crate::consent::decide(
+                ctx,
+                rtk_proto::ConsentAction::Secrets,
+                record,
+                sender.principal,
+                Some(header.thread),
+            )
+            .map_err(|e| (5, e.outcome()))?;
+            if !result.is_allow() {
+                return Err((5, Outcome::DeclinedByRecipientPolicy));
+            }
+        }
+        _ => {}
     }
     let consent = ConsentApplied::attest(&opened);
-    ValidatedMessage::new(opened, admission, honesty, request, consent).map_err(|e| e.outcome())
+    ValidatedMessage::new(opened, admission, honesty, request, consent)
+        .map_err(|e| (5, e.outcome()))
+}
+
+/// Step 3's quote shape (§6.7): a quote rides on a reply to a message of the same space, and its
+/// digest is its own excerpt's (redaction markers are keyed by it).
+fn check_quote(record: &SpaceRecord, opened: &Opened) -> std::result::Result<(), Outcome> {
+    let body = opened.body();
+    if let Some(target) = body.reply_to
+        && target.space != record.space
+    {
+        return Err(Outcome::HeaderMismatch);
+    }
+    if let Some(quote) = &body.quote {
+        if body.reply_to.is_none() {
+            return Err(Outcome::HeaderMismatch);
+        }
+        let digest =
+            rtk_retention::derivatives::excerpt_digest(&quote.excerpt).map_err(|e| e.outcome())?;
+        if digest != quote.excerpt_digest {
+            return Err(Outcome::QuoteNotInTarget);
+        }
+    }
+    Ok(())
 }
 
 fn dispatch_consent(
@@ -426,16 +511,31 @@ pub(crate) enum Taken {
     /// Applied, followed by any held items it unblocked; the item's own report comes first
     /// (none for an acceptance).
     Applied(Vec<DeliveryReport>),
-    /// Held until the earlier items arrive.
+    /// Held until the earlier items arrive, or waiting at the cursor for an input it needs.
     Held,
     /// Already applied.
     Already,
 }
 
+/// What applying the next item did.
+enum Step {
+    /// Applied; the cursor moved past it.
+    Applied,
+    /// It waits at the cursor for an input it needs (identity facts for a commit, or the
+    /// commit's content); the cursor stays before it and every later item waits too.
+    Waiting,
+}
+
+/// What processing one delivery produced.
+enum Processed {
+    Done(DeliveryReport),
+    Wait,
+}
+
 /// Take one sequenced item. Everything that depends on order (MLS epochs, registers, edits,
-/// the resume cursor) is applied strictly in sequence order: the next item is applied, an
-/// item past a gap is held until the gap closes, and an item at or below the cursor was
-/// already applied. The cursor only ever names a prefix of the log this endpoint holds.
+/// sender chains, the resume cursor) is applied strictly in sequence order: the next item is
+/// applied, an item past a gap is held until the gap closes, and an item at or below the cursor
+/// was already applied. The cursor only ever names a prefix of the log this endpoint holds.
 pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
     let statement = item.annotation().verify(&ctx.inner.trust.broker)?.clone();
     let Some(record) = space::find(ctx.tx, statement.space)? else {
@@ -446,37 +546,90 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         // position are sequencer equivocation: detected here, not prevented (§18.5, §7.7).
         if let Some(held) = message(ctx.tx, statement.space, statement.seq)?
             && held.annotation.statement.header_digest != statement.header_digest
-            && record.state != SpaceState::Contradicted
         {
-            tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
-            ctx.tx.put(
-                kind::EQUIVOCATION,
-                &seq_key(statement.space, statement.seq),
-                &(held.annotation.clone(), item.annotation().clone()),
-            )?;
-            space::contradict(ctx, statement.space)?;
+            equivocation(ctx, &held.annotation, item.annotation())?;
         }
         return Ok(Taken::Already);
     }
-    let key = seq_key(statement.space, statement.seq);
-    if statement.seq.0 > record.cursor.0.saturating_add(1) {
-        if statement.seq.0 - record.cursor.0 <= MAX_AHEAD {
-            ctx.tx.put(kind::AHEAD, &key, &item)?;
-        }
+    if statement.seq.0 - record.cursor.0 > MAX_AHEAD {
         return Ok(Taken::Held);
     }
+    buffer(ctx, &statement, &item)?;
     let mut reports = Vec::new();
-    apply(ctx, item, &mut reports)?;
-    loop {
-        let record = space::load(ctx.tx, statement.space)?;
-        let key = seq_key(statement.space, Seq(record.cursor.0.saturating_add(1)));
-        let Some(next) = ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? else {
-            break;
-        };
-        ctx.tx.delete(kind::AHEAD, &key)?;
-        apply(ctx, next, &mut reports)?;
+    if drain(ctx, statement.space, &mut reports)? {
+        Ok(Taken::Applied(reports))
+    } else {
+        Ok(Taken::Held)
     }
-    Ok(Taken::Applied(reports))
+}
+
+/// Two broker-signed items for one position: keep both as evidence, contradict the space.
+fn equivocation(
+    ctx: &mut Ctx<'_>,
+    first: &SignedAnnotation,
+    second: &SignedAnnotation,
+) -> Result<()> {
+    let statement = &first.statement;
+    let record = space::load(ctx.tx, statement.space)?;
+    if record.state == SpaceState::Contradicted {
+        return Ok(());
+    }
+    tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
+    ctx.tx.put(
+        kind::EQUIVOCATION,
+        &seq_key(statement.space, statement.seq),
+        &(first.clone(), second.clone()),
+    )?;
+    space::contradict_with(ctx, statement.space, "broker-signed-sequence-conflict")
+}
+
+/// Hold an item at its position until the cursor reaches it. A different item already held at
+/// that position is equivocation evidence: the first is kept, both are preserved (§18.5).
+fn buffer(
+    ctx: &mut Ctx<'_>,
+    statement: &rtk_proto::DeliveryAnnotation,
+    item: &Sequenced,
+) -> Result<()> {
+    let key = seq_key(statement.space, statement.seq);
+    match ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? {
+        Some(existing) => {
+            if existing.annotation().statement.header_digest != statement.header_digest {
+                let first = existing.annotation().clone();
+                equivocation(ctx, &first, item.annotation())?;
+            }
+            Ok(())
+        }
+        None => ctx.tx.put(kind::AHEAD, &key, item),
+    }
+}
+
+/// Apply every held item from the cursor on, in order, until a gap or an item that must wait.
+/// Returns whether anything was applied.
+fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -> Result<bool> {
+    let mut applied = false;
+    loop {
+        let record = space::load(ctx.tx, space)?;
+        let key = seq_key(space, Seq(record.cursor.0.saturating_add(1)));
+        let Some(next) = ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? else {
+            return Ok(applied);
+        };
+        match apply(ctx, next, reports)? {
+            Step::Applied => {
+                ctx.tx.delete(kind::AHEAD, &key)?;
+                applied = true;
+            }
+            Step::Waiting => return Ok(applied),
+        }
+    }
+}
+
+/// Retry every item waiting at a cursor for an input that may now be here (identity facts, a
+/// committer's admission, a fresh KT view).
+pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
+    for record in space::all(ctx.tx)? {
+        drain(ctx, record.space, &mut Vec::new())?;
+    }
+    Ok(())
 }
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
@@ -493,8 +646,8 @@ pub(crate) fn item_error(error: &SdkError) -> bool {
     )
 }
 
-/// Apply the next item and move the cursor past it.
-fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) -> Result<()> {
+/// Apply the next item and move the cursor past it, or leave it waiting.
+fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) -> Result<Step> {
     let statement = item.annotation().statement.clone();
     let message = statement.message_ref();
     match item {
@@ -502,17 +655,23 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
-            ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             let history_only = freshness == Some(Outcome::BundleStale);
-            match process_delivery(ctx, *deliver, history_only) {
-                Ok(report) => {
+            ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
+            let report = match process_delivery(ctx, *deliver, history_only) {
+                Ok(Processed::Done(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
                     // The delivery's MLS state, history and cursor commit together or not at all.
                     rtk_env::failpoint!("endpoint.apply_delivery")?;
                     if report.denial.is_none() {
                         hold_as(ctx, message, freshness.as_ref())?;
                     }
-                    reports.push(report);
+                    report
+                }
+                Ok(Processed::Wait) => {
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
+                    return Ok(Step::Waiting);
                 }
                 Err(error) if item_error(&error) => {
                     // A delivery that cannot be processed at all is refused like any other
@@ -522,15 +681,16 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
                     let sender = facts::principal_of(ctx.tx, header.statement.sender_device)
                         .unwrap_or(PrincipalId::from_bytes([0; 16]));
-                    reports.push(deny(
+                    deny(
                         ctx,
                         &annotation,
                         &header,
                         &mls,
                         sender,
+                        1,
                         error.outcome(),
                         Vec::new(),
-                    )?);
+                    )?
                 }
                 Err(error) => {
                     ctx.tx
@@ -538,7 +698,10 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
                     return Err(error);
                 }
-            }
+            };
+            queue_report(ctx, &report)?;
+            reports.push(report);
+            follow_chain(ctx, &annotation, &header)?;
         }
         Sequenced::Accepted { id, annotation } => {
             if let Some(entry) = outbox::load(ctx.tx, id)? {
@@ -548,7 +711,37 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     }
     let mut record = space::load(ctx.tx, statement.space)?;
     record.cursor = record.cursor.max(statement.seq);
-    space::store(ctx.tx, &record)
+    space::store(ctx.tx, &record)?;
+    Ok(Step::Applied)
+}
+
+/// Follow the sender chain of another device across an item whose header is authentic: signed
+/// by its sender's certified device key, whatever became of its content (§8.6).
+fn follow_chain(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+) -> Result<()> {
+    let sender = header.statement.sender_device;
+    if sender == ctx.inner.device {
+        return Ok(());
+    }
+    let record = space::load(ctx.tx, header.statement.space)?;
+    if record.state == SpaceState::Rejoining {
+        // The Welcome that readmits this device carries every chain head.
+        return Ok(());
+    }
+    let Some(principal) = facts::principal_of(ctx.tx, sender) else {
+        return Ok(());
+    };
+    let Ok(key) = facts::device_key(ctx.tx, ctx.now, principal, sender) else {
+        return Ok(());
+    };
+    if header.verify(&key).is_err() {
+        // Not the sender's header: nothing of its chain is learned from it.
+        return Ok(());
+    }
+    crate::chain::append(ctx, annotation.statement.seq, header)
 }
 
 /// A bundle item's freshness decides how its inbox entry is held (§5.1).
@@ -560,20 +753,15 @@ fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> R
     };
     if let Some(mut entry) = crate::dispatch::inbox_entry(ctx.tx, message)? {
         entry.state = state;
-        ctx.tx
-            .put(kind::INBOX, &seq_key(message.space, message.seq), &entry)?;
+        crate::dispatch::store_entry(ctx.tx, &entry)?;
     }
     Ok(())
 }
 
 /// Process the next delivery: check that the annotation names this header, fence an older
-/// sequencer generation, and route it as this device's own message, a commit, or an
-/// application message through steps 1–5.
-fn process_delivery(
-    ctx: &mut Ctx<'_>,
-    deliver: Deliver,
-    history_only: bool,
-) -> Result<DeliveryReport> {
+/// sequencer generation, and route it as this device's own message, a header-only item, a
+/// commit, or an application message through steps 1–5.
+fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> Result<Processed> {
     let annotation = deliver.annotation.clone();
     let header = deliver.header.clone();
     let statement = annotation.statement.clone();
@@ -589,27 +777,104 @@ fn process_delivery(
         receipts: Vec::new(),
         denial: None,
     };
+    if header.statement.sender_device == ctx.inner.device {
+        own_delivery(ctx, &record, &annotation, &header)?;
+        return Ok(Processed::Done(quiet));
+    }
     if record.state == SpaceState::Rejoining {
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
-        return Ok(quiet);
+        return Ok(Processed::Done(quiet));
     }
-    if header.statement.sender_device == ctx.inner.device {
-        own_delivery(ctx, &annotation, &header)?;
-        return Ok(quiet);
+    if deliver.mls.is_empty() {
+        return header_only(ctx, &record, &annotation, &header);
     }
     foreign_delivery(ctx, &record, deliver, history_only)
 }
 
+/// An item delivered as its header alone (§6.3, §8.5): a message not addressed to this
+/// endpoint, one burned before it could be delivered, or one the broker withheld. Its
+/// authenticated header still moves the cursor and the sender's chain, so later items are never
+/// blocked by what this endpoint was not meant to receive. A membership change cannot be taken
+/// without its content: it waits for it.
+fn header_only(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+) -> Result<Processed> {
+    let message = annotation.statement.message_ref();
+    if header.statement.op_class == OpClass::Membership {
+        return Ok(Processed::Wait);
+    }
+    let device = header.statement.sender_device;
+    let sender =
+        facts::principal_of(ctx.tx, device).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    header.verify(&facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    let me = ctx.principal()?;
+    let status = if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
+        MessageStatus::Burned
+    } else if !crate::ops::addressed(ctx.tx, record, &header.statement, me)? {
+        MessageStatus::NotAddressed
+    } else {
+        tracing::warn!(target: "rtk_sdk", "an addressed message arrived without its content");
+        MessageStatus::Withheld
+    };
+    ctx.tx.put(
+        kind::MESSAGE,
+        &seq_key(message.space, message.seq),
+        &MessageRecord {
+            annotation: annotation.clone(),
+            header: header.clone(),
+            mls: Vec::new(),
+            sender,
+            sender_certificate: None,
+            status,
+            received_at: ctx.now,
+            superseded_by: None,
+            refused_at: None,
+        },
+    )?;
+    Ok(Processed::Done(DeliveryReport {
+        message,
+        receipts: Vec::new(),
+        denial: None,
+    }))
+}
+
 /// This device's own message came back (a redelivery after a lost acceptance, or catch-up):
-/// complete the outbox entry it belongs to.
+/// complete the outbox entry it belongs to. A message this device sent that its outbox does not
+/// know proves this endpoint's state is older than what it already sent (restored from a
+/// snapshot, or copied): it takes the safe-rejoin path (§4.6). Either way this device's own
+/// chain follows its own authenticated headers, so after a restore it continues from the last
+/// one the space saw.
 fn own_delivery(
     ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
 ) -> Result<()> {
+    header.verify(&ctx.inner.keys.verifying_key())?;
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
-    if let Some(entry) = outbox::load(ctx.tx, id)? {
-        accept_entry(ctx, entry, annotation.clone())?;
+    match outbox::load(ctx.tx, id)? {
+        Some(entry) if record.state != SpaceState::Rejoining => {
+            accept_entry(ctx, entry, annotation.clone())?;
+        }
+        Some(_) => {}
+        None if record.state != SpaceState::Rejoining => {
+            tracing::warn!(target: "rtk_sdk", "a message this device sent is unknown here: restored state");
+            crate::rejoin::restored_by_evidence(ctx)?;
+        }
+        None => {}
+    }
+    let mut record = space::load(ctx.tx, record.space)?;
+    if header.statement.prev_link == record.chain_link {
+        let position = record
+            .chain_position
+            .checked_add(1)
+            .ok_or(SdkError::Invalid("sender chain overflow"))?;
+        record.chain_link = record.chain_link.next(position, header)?;
+        record.chain_position = position;
+        space::store(ctx.tx, &record)?;
     }
     Ok(())
 }
@@ -670,6 +935,7 @@ pub(crate) fn accept_entry(
                     status: MessageStatus::Commit,
                     received_at: ctx.now,
                     superseded_by: None,
+                    refused_at: None,
                 },
             )?;
         }
@@ -687,6 +953,7 @@ pub(crate) fn accept_entry(
                     status: MessageStatus::Own,
                     received_at: ctx.now,
                     superseded_by: None,
+                    refused_at: None,
                 },
                 body.as_deref().map(|b| b.as_slice()),
             )?;
@@ -752,7 +1019,7 @@ fn foreign_delivery(
     record: &SpaceRecord,
     deliver: Deliver,
     history_only: bool,
-) -> Result<DeliveryReport> {
+) -> Result<Processed> {
     let annotation = deliver.annotation.clone();
     let header = deliver.header.clone();
     let message = annotation.statement.message_ref();
@@ -770,7 +1037,7 @@ fn foreign_delivery(
         with_mls(ctx, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
-                Processed::Application(app) => {
+                rtk_mls::Processed::Application(app) => {
                     is_commit = Some(false);
                     if labeled_commit {
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
@@ -781,7 +1048,7 @@ fn foreign_delivery(
                         app.sender,
                     ))))
                 }
-                Processed::Commit(staged) => {
+                rtk_mls::Processed::Commit(staged) => {
                     // Authenticate the commit and run the admission checks; a rejected commit
                     // leaves the epoch where it was.
                     is_commit = Some(true);
@@ -812,29 +1079,45 @@ fn foreign_delivery(
                     status: MessageStatus::Commit,
                     received_at: ctx.now,
                     superseded_by: None,
+                    refused_at: None,
                 },
             )?;
-            return Ok(DeliveryReport {
+            return Ok(Processed::Done(DeliveryReport {
                 message,
                 receipts: Vec::new(),
                 denial: None,
-            });
+            }));
         }
         Err(error) => {
             let outcome = error.outcome();
+            let commit = is_commit.unwrap_or(labeled_commit);
+            // A commit whose admission inputs are not here yet (identity facts, a committer's
+            // admission, a fresh KT view) waits at the cursor instead of being skipped: the
+            // epoch must advance through it (spec 05 open question 3).
+            if commit && outcome == Outcome::PolicyInputStale {
+                tracing::info!(target: "rtk_sdk", "a commit waits for its admission inputs");
+                return Ok(Processed::Wait);
+            }
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
-            // device has already left, or one that waits for fresher policy, does not.
-            if is_commit.unwrap_or(labeled_commit)
-                && record.state == SpaceState::Active
-                && !matches!(outcome, Outcome::EpochStale | Outcome::PolicyInputStale)
-            {
-                space::contradict(ctx, space_id)?;
+            // device has already left does not.
+            if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
+                space::contradict_with(ctx, space_id, "invalid-commit")?;
             }
             // The header's device is unauthenticated until MLS verifies it; the denial row
             // names whoever the roster says holds it.
             let sender = facts::principal_of(ctx.tx, header.statement.sender_device)
                 .unwrap_or(PrincipalId::from_bytes([0; 16]));
-            return deny(ctx, &annotation, &header, &mls, sender, outcome, Vec::new());
+            let step = if commit { 2 } else { 1 };
+            return Ok(Processed::Done(deny(
+                ctx,
+                &annotation,
+                &header,
+                &mls,
+                sender,
+                step,
+                outcome,
+                Vec::new(),
+            )?));
         }
     };
     // Step 1: annotation and header signatures, the header bound to the ciphertext, the body
@@ -849,15 +1132,16 @@ fn foreign_delivery(
     ) {
         Ok(opened) => opened,
         Err(error) => {
-            return deny(
+            return Ok(Processed::Done(deny(
                 ctx,
                 &annotation,
                 &header,
                 &mls,
                 sender.principal,
+                1,
                 error.outcome(),
                 Vec::new(),
-            );
+            )?));
         }
     };
     let mut receipts = vec![device_receipt(
@@ -865,18 +1149,19 @@ fn foreign_delivery(
         ReceiptKind::DeliveredToEndpoint,
         message,
     )?];
-    let validated = match validate_opened(ctx, record, opened, &sender) {
+    let validated = match validate_steps(ctx, record, opened, &sender) {
         Ok(validated) => validated,
-        Err(outcome) => {
-            return deny(
+        Err((step, outcome)) => {
+            return Ok(Processed::Done(deny(
                 ctx,
                 &annotation,
                 &header,
                 &mls,
                 sender.principal,
+                step,
                 outcome,
                 receipts,
-            );
+            )?));
         }
     };
     receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
@@ -896,6 +1181,7 @@ fn foreign_delivery(
             },
             received_at: ctx.now,
             superseded_by: None,
+            refused_at: None,
         },
         Some(&plaintext),
     )?;
@@ -910,11 +1196,11 @@ fn foreign_delivery(
         history_only,
     )?;
     crate::dispatch::enqueue(ctx, record, &validated, sender.principal)?;
-    Ok(DeliveryReport {
+    Ok(Processed::Done(DeliveryReport {
         message,
         receipts,
         denial: None,
-    })
+    }))
 }
 
 /// Burn a held copy: its plaintext and every flag go; the metadata row stays for references
@@ -927,6 +1213,8 @@ pub(crate) fn burn_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
         record.status = MessageStatus::Burned;
         ctx.tx.put(kind::MESSAGE, &key, &record)?;
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+        // A burn is rollback-sensitive: a snapshot from before it is detected at startup.
+        ctx.next_generation()?;
         // The epoch keys it was sealed under go only when the epoch advances (§8.1).
         if let Some(mut space_record) = space::find(ctx.tx, space)?
             && space_record.is_operational()
@@ -976,6 +1264,10 @@ pub enum HistoryStatus {
     Burned,
     /// Held as history only.
     HistoryOnly,
+    /// Its header only: not addressed to this endpoint.
+    NotAddressed,
+    /// Its header only: addressed here, but its content was not delivered.
+    Withheld,
 }
 
 /// One entry of a space's history at this endpoint.
@@ -991,7 +1283,31 @@ pub struct HistoryEntry {
     pub status: HistoryStatus,
 }
 
+/// Why this endpoint refused a message before injection: the pipeline step and the typed
+/// outcome (§6.4, §21.1: explain names the step).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The step that refused it: 1 decrypt, signature and binding; 2 admission; 3 header honesty;
+    /// 4 request authority (or a result's lineage and fence); 5 consent.
+    pub step: u8,
+    /// The typed outcome.
+    pub outcome: Outcome,
+}
+
 impl Endpoint {
+    /// Why a message was refused before injection, if it was (§21.1 `rtk explain`).
+    pub async fn refusal(&self, message: MessageRef) -> Result<Option<Refusal>> {
+        self.run(move |ctx| {
+            Ok(self::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .and_then(|held| match (held.status, held.refused_at) {
+                    (MessageStatus::Denied(outcome), Some(step)) => Some(Refusal { step, outcome }),
+                    _ => None,
+                }))
+        })
+        .await
+    }
+
     /// This endpoint's history of a space, in sequence order: its own decrypted messages and
     /// the metadata rows of everything it refused or burned (§5.1).
     pub async fn history(&self, space: SpaceId) -> Result<Vec<HistoryEntry>> {
@@ -1011,6 +1327,8 @@ impl Endpoint {
                         MessageStatus::Commit => HistoryStatus::Commit,
                         MessageStatus::Burned => HistoryStatus::Burned,
                         MessageStatus::HistoryOnly => HistoryStatus::HistoryOnly,
+                        MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
+                        MessageStatus::Withheld => HistoryStatus::Withheld,
                     },
                 })
                 .collect())

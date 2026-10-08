@@ -461,8 +461,12 @@ impl Endpoint {
     /// chain from KT, with KT inclusion evidence for its devices). The chain is append-only: a
     /// shorter or diverging chain than the one recorded is refused.
     pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
-        self.run(move |ctx| facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts))
-            .await
+        self.run_changed(move |ctx| {
+            facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
+            // A commit waiting for these facts can be taken now.
+            crate::receive::retry_waiting(ctx)
+        })
+        .await
     }
 
     /// Record a broker- or authority-signed committer admission authorization (§4.3 check (c)):
@@ -471,15 +475,21 @@ impl Endpoint {
         &self,
         admission: Signed<rtk_identity::CommitterAdmission>,
     ) -> Result<()> {
-        self.run(move |ctx| facts::record_committer_admission(ctx, admission))
-            .await
+        self.run_changed(move |ctx| {
+            facts::record_committer_admission(ctx, admission)?;
+            crate::receive::retry_waiting(ctx)
+        })
+        .await
     }
 
     /// Apply authority feed heads (revocations, burns, KT) obtained from an authoritative
     /// source. Heads never move backwards.
     pub async fn apply_feeds(&self, feeds: crate::facts::AuthorityFeeds) -> Result<()> {
-        self.run_changed(move |ctx| facts::apply_feeds(ctx, feeds))
-            .await
+        self.run_changed(move |ctx| {
+            facts::apply_feeds(ctx, feeds)?;
+            crate::receive::retry_waiting(ctx)
+        })
+        .await
     }
 
     /// Apply a space's burn feed from this endpoint's cursor and the broker-signed head that

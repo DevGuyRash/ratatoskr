@@ -347,6 +347,28 @@ pub(crate) fn apply_sequenced(
     Ok(None)
 }
 
+/// Whether this endpoint's principal is in a message's audience (§6.3): named in an explicit
+/// audience, or subscribed to the message's thread.
+pub(crate) fn addressed(
+    tx: &Tx<'_>,
+    record: &SpaceRecord,
+    header: &rtk_proto::PublicHeader,
+    me: PrincipalId,
+) -> Result<bool> {
+    Ok(match &header.audience {
+        Audience::Principals(principals) => principals.contains(&me),
+        Audience::ThreadSubscribers => subscribed(tx, record.space, header.thread)?,
+    })
+}
+
+/// Whether this endpoint subscribes to a thread. Every member subscribes to every thread until
+/// it unsubscribes (§6.1: a thread is a subscription scope, not a read boundary).
+pub(crate) fn subscribed(tx: &Tx<'_>, space: SpaceId, thread: ThreadId) -> Result<bool> {
+    Ok(tx
+        .get::<bool>(kind::THREAD_SUBSCRIPTION, &space::thread_key(space, thread))?
+        .unwrap_or(true))
+}
+
 /// The approval statement this endpoint signs for `request` (§6.9). Requires `approval:sign`.
 fn approval_statement(
     ctx: &Ctx<'_>,

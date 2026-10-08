@@ -98,18 +98,21 @@ fn export(
     let held: Vec<(Vec<u8>, receive::MessageRecord)> =
         ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
     for (_, message) in held {
-        // Refused items travel too (the importer validates every item itself); burned ones
-        // do not, and leave a gap the broker fills.
-        if message.annotation.statement.seq <= after
-            || message.status == MessageStatus::Burned
-            || message.mls.is_empty()
-        {
+        if message.annotation.statement.seq <= after {
             continue;
         }
+        // Refused items travel too (the importer validates every item itself). A burned
+        // message, or one this endpoint held only as a header, travels as its authenticated
+        // header alone: no content, but the importer's cursor and sender chains move past it.
+        let mls = if message.status == MessageStatus::Burned {
+            Vec::new()
+        } else {
+            message.mls
+        };
         items.push(BundleItem::Sequenced(Deliver {
             annotation: message.annotation,
             header: message.header,
-            mls: message.mls,
+            mls,
         }));
     }
     // Sends written while offline travel as outbound items addressed to the sequencer.

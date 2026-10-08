@@ -581,10 +581,14 @@ pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
 /// After a burn, commit a self-update so the epoch whose keys sealed the burned message ends
 /// and those keys are erased (§8.1). Waits while another commit of this device is pending.
 fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    let mut record = space::load(ctx.tx, space)?;
+    let record = space::load(ctx.tx, space)?;
     if !record.erasure_pending || record.pending_commit.is_some() || !record.is_operational() {
         return Ok(());
     }
+    // Everything queued before the update is linked into the sender chain before it, so the
+    // send order is the chain order.
+    prepare_space(ctx, space)?;
+    let mut record = space::load(ctx.tx, space)?;
     record.erasure_pending = false;
     let header = commit_header(ctx, &mut record)?;
     let signer = ctx.inner.keys.mls();
@@ -596,7 +600,9 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     space::store(ctx.tx, &record)
 }
 
-/// The next frames to send: prepared, unaccepted entries in FIFO order across spaces.
+/// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
+/// in one space go one at a time in their sender-chain order, so a refusal never strands a
+/// later message whose `prev_link` names a message that was never sequenced (§8.6).
 pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId, SendMessage)>> {
     let mut out = Vec::new();
     for space in space::all(ctx.tx)? {
@@ -606,28 +612,70 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
         if !record.is_operational() {
             continue;
         }
-        for entry in entries(ctx.tx, space.space)? {
-            if let EntryState::Prepared {
-                header,
-                mls,
-                generation,
-            } = entry.state
-            {
-                out.push((
-                    entry.id,
-                    SendMessage {
-                        header,
-                        mls,
-                        device_generation: generation,
-                    },
-                ));
-                if out.len() >= limit {
-                    return Ok(out);
-                }
+        let next = entries(ctx.tx, space.space)?.into_iter().find(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Queued | EntryState::Prepared { .. }
+            )
+        });
+        if let Some(OutboxEntry {
+            id,
+            state:
+                EntryState::Prepared {
+                    header,
+                    mls,
+                    generation,
+                },
+            ..
+        }) = next
+        {
+            out.push((
+                id,
+                SendMessage {
+                    header,
+                    mls,
+                    device_generation: generation,
+                },
+            ));
+            if out.len() >= limit {
+                return Ok(out);
             }
         }
     }
     Ok(out)
+}
+
+/// The broker finally refused a prepared entry (§8.6): it was never sequenced, so this device's
+/// sender chain steps back over it, and every later prepared entry is linked again behind the
+/// last sequenced one. A later commit cannot be relinked (its MLS commit binds its header): it is
+/// discarded and its operation fails `epoch-stale`, to be made again.
+pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result<()> {
+    let EntryState::Prepared { header, .. } = &refused.state else {
+        return Ok(());
+    };
+    let mut record = space::load(ctx.tx, refused.space)?;
+    record.chain_link = header.statement.prev_link;
+    record.chain_position = record.chain_position.saturating_sub(1);
+    let mut later = Vec::new();
+    for entry in entries(ctx.tx, refused.space)? {
+        if entry.order > refused.order && matches!(entry.state, EntryState::Prepared { .. }) {
+            later.push(entry);
+        }
+    }
+    for mut entry in later {
+        record.chain_position = record.chain_position.saturating_sub(1);
+        match entry.kind {
+            EntryKind::Message => entry.state = EntryState::Queued,
+            EntryKind::Commit(_) => {
+                space::store(ctx.tx, &record)?;
+                space::commit_refused(ctx, &entry)?;
+                record = space::load(ctx.tx, refused.space)?;
+                entry.state = EntryState::Failed(Outcome::EpochStale);
+            }
+        }
+        store(ctx.tx, &entry)?;
+    }
+    space::store(ctx.tx, &record)
 }
 
 impl Endpoint {

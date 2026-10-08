@@ -96,7 +96,7 @@ pub(crate) fn inbox_entry(tx: &Tx<'_>, message: MessageRef) -> Result<Option<Inb
     tx.get(kind::INBOX, &seq_key(message.space, message.seq))
 }
 
-fn store_entry(tx: &Tx<'_>, entry: &InboxEntry) -> Result<()> {
+pub(crate) fn store_entry(tx: &Tx<'_>, entry: &InboxEntry) -> Result<()> {
     tx.put(
         kind::INBOX,
         &seq_key(entry.message.space, entry.message.seq),
@@ -355,7 +355,13 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
         Err(Outcome::TargetBurned | Outcome::NotVisible) => {
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
-        Err(outcome) => return Ok(Gate::Settled(InboxState::Held(outcome))),
+        Err(Outcome::BundleStale) => return Ok(Gate::Settled(InboxState::HistoryOnly)),
+        Err(outcome) => {
+            // Authority or consent that held at delivery no longer holds at dispatch: the
+            // message is not injected, and its sender is told why (§6.4).
+            receive::queue_denial(ctx.tx, entry.message, outcome.clone())?;
+            return Ok(Gate::Settled(InboxState::Held(outcome)));
+        }
     };
     let me = ctx.principal()?;
     let message = entry.message;
@@ -455,6 +461,9 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
         let receipt = receive::device_receipt(ctx, ReceiptKind::DispatchAttempted, message)?;
         let roster = roster(ctx.tx, ctx.now)?;
         let permit = claims.record_attempt(&receipt, &roster)?;
+        // A recorded view is rollback-sensitive state: the monotonic generation moves with it,
+        // so a snapshot restored from before it is detected at startup (§4.6).
+        ctx.next_generation()?;
         let decision = copy.dispatch(
             &envelope,
             &header.burn_class,

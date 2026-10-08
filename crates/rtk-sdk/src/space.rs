@@ -350,6 +350,9 @@ pub struct Welcome {
     pub commit: rtk_proto::SignedAnnotation,
     /// The committer's signed header of the Add commit.
     pub commit_header: rtk_proto::SignedHeader,
+    /// The committer's signed checkpoint at the commit: every sender chain head the newcomer
+    /// continues from, with the epoch authenticator of the epoch it joins (§9.1).
+    pub checkpoint: Signed<rtk_proto::Checkpoint>,
     /// The MLS Welcome.
     #[serde(with = "serde_bytes")]
     pub welcome: Vec<u8>,
@@ -1125,9 +1128,11 @@ pub(crate) fn check_admission(
     let committer_entry = committer_facts
         .entry(committer.device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    // The broker's or authority's authorization of this committer may not have reached this
+    // endpoint yet: a missing input, not a refusal (the commit waits for it).
     let authorization =
         facts::committer_admission(tx, record.space, candidate.principal, committer.device)?
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let join_consent = rtk_identity::VerifiedJoinConsent::verify(
         consent,
         candidate,
@@ -1368,7 +1373,22 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
     }
     ctx.tx
         .delete(kind::JOIN, &pending.consent.statement.key_package_ref.0)?;
+    // Every sender chain continues from the committer's checkpoint at the commit; a device in
+    // the roster without a head there has not sent yet and starts at genesis.
+    crate::chain::accept_checkpoint(ctx, &welcome.checkpoint, &inviter_key, space, commit_seq)?;
     let roster = roster_devices(ctx, space)?;
+    for device in &roster {
+        if *device != ctx.inner.device {
+            crate::chain::start(ctx.tx, space, *device)?;
+        }
+    }
+    let own_head = welcome
+        .checkpoint
+        .statement
+        .chain_heads
+        .iter()
+        .find(|head| head.sender == ctx.inner.device)
+        .copied();
     let previous = find(ctx.tx, space)?;
     let record = SpaceRecord {
         space,
@@ -1378,10 +1398,17 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
         main_thread: statement.main_thread,
         cursor: commit_seq,
         joined_at: commit_seq,
-        chain_position: previous.as_ref().map_or(0, |p| p.chain_position),
-        chain_link: previous
-            .as_ref()
-            .map_or(rtk_proto::ChainLink::GENESIS, |p| p.chain_link),
+        // A rejoining device continues its own chain from wherever the space last saw it.
+        chain_position: own_head
+            .map(|head| head.position)
+            .max(previous.as_ref().map(|p| p.chain_position))
+            .unwrap_or(0),
+        chain_link: match (own_head, previous.as_ref()) {
+            (Some(head), Some(p)) if head.position >= p.chain_position => head.link,
+            (_, Some(p)) => p.chain_link,
+            (Some(head), None) => head.link,
+            (None, None) => rtk_proto::ChainLink::GENESIS,
+        },
         pending_commit: None,
         issuer: previous.and_then(|p| p.issuer),
         membership_generation: 0,
@@ -1439,6 +1466,17 @@ pub(crate) fn commit_accepted(
                 .rights
                 .entry(*candidate)
                 .or_insert_with(|| rights(MEMBER_RIGHTS));
+            for device in roster_devices(ctx, space)? {
+                if device != me.device {
+                    crate::chain::start(ctx.tx, space, device)?;
+                }
+            }
+            let own = rtk_proto::ChainHead {
+                sender: me.device,
+                position: record.chain_position,
+                link: record.chain_link,
+            };
+            let checkpoint = crate::chain::checkpoint(ctx, space, seq, own)?;
             ctx.tx.put(
                 kind::WELCOME,
                 &entry.id.0,
@@ -1446,6 +1484,7 @@ pub(crate) fn commit_accepted(
                     invitation: (**invitation).clone(),
                     commit: annotation.clone(),
                     commit_header: header.clone(),
+                    checkpoint,
                     welcome: welcome.clone(),
                 },
             )?;
@@ -1536,6 +1575,8 @@ pub(crate) fn record_commit(
                 .rights
                 .entry(added.certificate.principal)
                 .or_insert_with(|| rights(MEMBER_RIGHTS));
+            // Its chain starts here (a re-added device continues its own).
+            crate::chain::start(ctx.tx, space, added.certificate.device)?;
         }
     }
     let me = ctx.inner.device;

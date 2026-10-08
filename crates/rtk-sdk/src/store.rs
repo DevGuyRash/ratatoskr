@@ -87,6 +87,10 @@ pub(crate) mod kind {
     pub const CONTRADICTION: &str = "contradiction";
     pub const REGISTER_INDEX: &str = "register-index";
     pub const SEQ_GENERATION: &str = "seq-generation";
+    pub const SENDER_CHAIN: &str = "sender-chain";
+    pub const CHAIN_EVIDENCE: &str = "chain-evidence";
+    pub const DENIAL_SENT: &str = "denial-sent";
+    pub const THREAD_SUBSCRIPTION: &str = "thread-subscription";
 }
 
 /// `space ‖ seq` as an order-preserving key.

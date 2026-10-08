@@ -46,8 +46,10 @@
 mod approval;
 mod bundle;
 mod ceremony;
+mod chain;
 mod client;
 mod conformance;
+mod consent;
 mod dispatch;
 mod effect;
 mod endpoint;
@@ -84,7 +86,7 @@ pub use ops::{
     ReminderId, ReplyState, RequestSpec,
 };
 pub use outbox::{Compose, OutboxId, OutboxStatus};
-pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus};
+pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
 pub use rejoin::{RejoinState, StartupState};
 pub use space::{
     DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges, PendingAdmission,

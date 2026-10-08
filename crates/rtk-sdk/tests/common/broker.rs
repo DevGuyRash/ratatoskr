@@ -55,8 +55,22 @@ struct SpaceLog {
 
 struct SessionHandle {
     device: DeviceId,
+    principal: rtk_types::PrincipalId,
     outbound: mpsc::Sender<Frame>,
     spaces: BTreeSet<SpaceId>,
+}
+
+/// What a session of `principal` receives of `deliver`: everything when the message's audience
+/// includes it, its authenticated header alone otherwise (§6.3 audience routing).
+fn routed(deliver: &Deliver, principal: rtk_types::PrincipalId) -> Deliver {
+    match &deliver.header.statement.audience {
+        rtk_proto::Audience::Principals(audience) if !audience.contains(&principal) => Deliver {
+            annotation: deliver.annotation.clone(),
+            header: deliver.header.clone(),
+            mls: Vec::new(),
+        },
+        _ => deliver.clone(),
+    }
 }
 
 #[derive(Default)]
@@ -283,6 +297,7 @@ where
             return Ok(());
         }
         let device = hello.device;
+        let principal = prove.certificate.statement.principal;
         self.register_device(device, device_key);
         transport
             .send(Frame::wrap(
@@ -299,6 +314,7 @@ where
             number,
             SessionHandle {
                 device,
+                principal,
                 outbound,
                 spaces: BTreeSet::new(),
             },
@@ -371,10 +387,18 @@ where
                     .read_space_from(cursor.space, Seq(cursor.after.0 + 1), 100_000)
                     .await
                     .unwrap_or_default();
+                let principal = {
+                    let state = self.inner.state.lock().await;
+                    state.sessions.get(&session).map(|handle| handle.principal)
+                };
                 let mut through = cursor.after;
                 for item in items {
                     let deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).ok()?;
                     through = item.seq;
+                    let deliver = match principal {
+                        Some(principal) => routed(&deliver, principal),
+                        None => deliver,
+                    };
                     out.push(Frame::wrap(0, &deliver).ok()?);
                 }
                 let head = self
@@ -767,7 +791,8 @@ where
         self.inner.accepted.fetch_add(1, Ordering::SeqCst);
         for (number, handle) in &state.sessions {
             if Some(*number) != session && handle.spaces.contains(&header.space) {
-                let _ = handle.outbound.try_send(Frame::wrap(0, &deliver).unwrap());
+                let routed = routed(&deliver, handle.principal);
+                let _ = handle.outbound.try_send(Frame::wrap(0, &routed).unwrap());
             }
         }
         let receipt = self.accepted_receipt(&deliver, now);

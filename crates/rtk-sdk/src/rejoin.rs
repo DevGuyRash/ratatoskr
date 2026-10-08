@@ -116,11 +116,63 @@ pub(crate) fn startup(
     }
 }
 
+/// The broker showed this endpoint a message its own device signed that its state does not
+/// know: its database is older than what it already sent (restored from a snapshot together
+/// with its key store, or copied). Whatever the key store's counter says, this is a restore
+/// (§4.6 rule 91): discard MLS state, rejoin every space, and start no E2/E3 work until resync.
+pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
+    let state = rejoin_state(ctx.tx)?;
+    if state.resync_pending && state.detected_at.is_some() {
+        return Ok(());
+    }
+    discard_restored_state(ctx.tx)?;
+    let mut local: LocalDevice = ctx
+        .tx
+        .get(kind::SINGLETON, LOCAL)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    local.generation = local
+        .generation
+        .max(ctx.inner.keystore.state_counter())
+        .saturating_add(1);
+    ctx.tx.put(kind::SINGLETON, LOCAL, &local)?;
+    ctx.advanced.set(Some(local.generation));
+    ctx.tx.put(
+        kind::SINGLETON,
+        REJOIN,
+        &RejoinState {
+            detected_at: Some(ctx.now),
+            resync_pending: true,
+        },
+    )?;
+    *ctx.inner
+        .startup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = StartupState::Restored;
+    Ok(())
+}
+
 /// Zeroize restored MLS state (never decrypt with, send from, or merge it), mark every space
 /// rejoining, and return prepared outbox entries to the queue so nothing sealed under the old
 /// ratchet is ever sent.
 fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     tx.discard_mls_state()?;
+    // A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
+    // viewed after the snapshot: none of them is ever dispatched again (§8.4).
+    let entries: Vec<(Vec<u8>, crate::dispatch::InboxEntry)> = tx.scan(kind::INBOX, &[])?;
+    for (key, mut entry) in entries {
+        let per_principal = crate::receive::message(tx, entry.message.space, entry.message.seq)?
+            .is_some_and(|held| held.header.statement.burn_class.is_per_principal());
+        if per_principal
+            && !matches!(
+                entry.state,
+                crate::dispatch::InboxState::BurnedBeforeDelivery
+            )
+        {
+            entry.state = crate::dispatch::InboxState::ViewConsumedUnconfirmed;
+            tx.put(kind::INBOX, &key, &entry)?;
+            tx.clear_secret(kind::MESSAGE, &key)?;
+        }
+    }
     // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
     facts::put_marks(tx, &facts::Marks::default())?;
     tx.delete_prefix(kind::SEQ_GENERATION, &[])?;
