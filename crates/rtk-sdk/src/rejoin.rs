@@ -120,6 +120,8 @@ pub(crate) fn startup(
 /// ratchet is ever sent.
 fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     tx.discard_mls_state()?;
+    // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
+    facts::put_marks(tx, &facts::Marks::default())?;
     for mut record in space::all(tx)? {
         if matches!(record.state, SpaceState::Active | SpaceState::Contradicted) {
             record.state = SpaceState::Rejoining;

@@ -431,7 +431,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
 /// endpoint's storage or runtime (the transaction rolls back and the item comes again).
-fn item_error(error: &SdkError) -> bool {
+pub(crate) fn item_error(error: &SdkError) -> bool {
     !matches!(
         error,
         SdkError::Store(_)
@@ -456,6 +456,8 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             match process_delivery(ctx, deliver) {
                 Ok(report) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
+                    // The delivery's MLS state, history and cursor commit together or not at all.
+                    rtk_env::failpoint!("endpoint.apply_delivery")?;
                     if report.denial.is_none() {
                         hold_as(ctx, message, freshness.as_ref())?;
                     }
@@ -526,18 +528,7 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver) -> Result<DeliveryRepor
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
     let record = space::load(ctx.tx, statement.space)?;
-    // A sequenced item from an older sequencer generation than this space has seen is fenced.
-    let mut marks = facts::marks(ctx.tx)?;
-    if let Some(high) = marks.sequencer_generation {
-        rtk_delivery::accept_generation(high, statement.generation)
-            .map_err(|e| SdkError::Outcome(e.outcome()))?;
-    }
-    marks.sequencer_generation = Some(
-        marks
-            .sequencer_generation
-            .map_or(statement.generation, |g| g.max(statement.generation)),
-    );
-    facts::put_marks(ctx.tx, &marks)?;
+    observe_generation(ctx.tx, statement.generation)?;
     let quiet = DeliveryReport {
         message,
         receipts: Vec::new(),
@@ -568,6 +559,22 @@ fn own_delivery(
     Ok(())
 }
 
+/// A sequenced item from an older sequencer generation than this endpoint has seen is fenced;
+/// a newer one raises the sequencer-generation high-water mark (§18.2, §5.1).
+fn observe_generation(tx: &Tx<'_>, generation: rtk_types::Generation) -> Result<()> {
+    let mut marks = facts::marks(tx)?;
+    if let Some(high) = marks.sequencer_generation {
+        rtk_delivery::accept_generation(high, generation)
+            .map_err(|e| SdkError::Outcome(e.outcome()))?;
+    }
+    marks.sequencer_generation = Some(
+        marks
+            .sequencer_generation
+            .map_or(generation, |g| g.max(generation)),
+    );
+    facts::put_marks(tx, &marks)
+}
+
 /// Record the broker's acceptance of an outbox entry: the message joins the history, a commit
 /// is merged, a register write is resolved. Idempotent.
 pub(crate) fn accept_entry(
@@ -586,6 +593,7 @@ pub(crate) fn accept_entry(
     if statement.header_digest != header.digest()? || statement.space != entry.space {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
+    observe_generation(ctx.tx, statement.generation)?;
     let message = statement.message_ref();
     let identity = ctx.identity()?;
     let mls = match &entry.state {

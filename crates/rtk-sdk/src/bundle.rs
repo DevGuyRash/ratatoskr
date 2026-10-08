@@ -38,20 +38,15 @@ pub struct BundleImport {
 pub struct ImportedItem {
     /// Its index in the bundle.
     pub index: usize,
-    /// None when applied now; `Some` with the typed reason otherwise. An item a previous
-    /// import already applied is reported as applied and changes nothing.
+    /// None when applied; `Some` with the typed reason otherwise. An item a previous import
+    /// already processed is reported as it was then and changes nothing.
     pub outcome: Option<Outcome>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+/// One processed item: applied (`None`) or why not.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Progress {
-    outcome: Option<ProgressOutcome>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-enum ProgressOutcome {
-    Skipped,
-    Refused,
+    outcome: Option<Outcome>,
 }
 
 fn progress_key(bundle: &[u8; 32], index: usize) -> Vec<u8> {
@@ -261,74 +256,49 @@ impl Endpoint {
     }
 
     /// Import a bundle file (§5.1): verify it, compare its stamp with this endpoint's marks, and
-    /// apply each item exactly once through the validation pipeline, recording each in the
-    /// durable progress table before the next (failpoint `import.after_item` follows each
-    /// item's commit). Oversized input is refused before anything is applied.
+    /// apply each item exactly once through the validation pipeline. Each item is applied in its
+    /// own transaction together with its row in the durable progress table, so a crash resumes
+    /// at the first unrecorded item and a repeated import changes nothing (failpoint
+    /// `import.after_item` follows each item's commit). Oversized input is refused before
+    /// anything is applied.
     pub async fn import_bundle(&self, bytes: Vec<u8>) -> Result<BundleImport> {
-        let (count, id, freshness) = self
+        let (items, id, freshness) = self
             .run(move |ctx| {
                 let (bundle, id, freshness) = open(ctx, &bytes)?;
-                let count = bundle.items().len();
-                ctx.tx
-                    .put_with_secret(kind::IMPORT, &id, &(count as u64), Some(&bytes))?;
-                Ok((count, id, freshness))
+                Ok((bundle.items().to_vec(), id, freshness))
             })
             .await?;
-        let mut items = Vec::with_capacity(count);
-        for index in 0..count {
+        let mut report = Vec::with_capacity(items.len());
+        for (index, item) in items.into_iter().enumerate() {
             let freshness = freshness.clone();
             let outcome = self
                 .run_changed(move |ctx| {
                     let key = progress_key(&id, index);
                     if let Some(progress) = ctx.tx.get::<Progress>(kind::IMPORT_PROGRESS, &key)? {
-                        return Ok(progress.outcome.map(|_| Outcome::Unknown));
+                        return Ok(progress.outcome);
                     }
-                    let bytes = ctx
-                        .tx
-                        .get_secret(kind::IMPORT, &id)?
-                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                    let bundle = UnverifiedBundle::decode(&bytes)?;
-                    let exporter_key = if bundle.exporter() == ctx.inner.device {
-                        ctx.inner.keys.verifying_key()
-                    } else {
-                        let principal = facts::principal_of(ctx.tx, bundle.exporter())
-                            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                        facts::device_key(ctx.tx, ctx.now, principal, bundle.exporter())?
-                    };
-                    let bundle = bundle.verify(&exporter_key)?;
-                    let item = bundle
-                        .items()
-                        .get(index)
-                        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-                    let outcome = match apply_item(ctx, item, freshness.as_ref()) {
+                    let outcome = match apply_item(ctx, &item, freshness.as_ref()) {
                         Ok(outcome) => outcome,
-                        Err(error) => Some(error.outcome()),
+                        Err(error) if receive::item_error(&error) => Some(error.outcome()),
+                        Err(error) => return Err(error),
                     };
                     ctx.tx.put(
                         kind::IMPORT_PROGRESS,
                         &key,
                         &Progress {
-                            outcome: outcome.as_ref().map(|o| match o {
-                                Outcome::CapabilityAbsent => ProgressOutcome::Skipped,
-                                _ => ProgressOutcome::Refused,
-                            }),
+                            outcome: outcome.clone(),
                         },
                     )?;
                     Ok(outcome)
                 })
                 .await?;
             rtk_env::failpoint!("import.after_item")?;
-            items.push(ImportedItem { index, outcome });
+            report.push(ImportedItem { index, outcome });
         }
-        self.run(move |ctx| {
-            ctx.tx.clear_secret(kind::IMPORT, &id)?;
-            Ok(())
-        })
-        .await?;
         Ok(BundleImport {
             bundle: id,
             freshness,
-            items,
+            items: report,
         })
     }
 

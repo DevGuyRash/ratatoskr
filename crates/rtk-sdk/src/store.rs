@@ -74,7 +74,6 @@ pub(crate) mod kind {
     pub const PROGRESS: &str = "progress";
     pub const LOCATOR_KEY: &str = "locator-key";
     pub const AUTO_REPLY: &str = "auto-reply";
-    pub const IMPORT: &str = "import";
     pub const IMPORT_PROGRESS: &str = "import-progress";
 }
 
