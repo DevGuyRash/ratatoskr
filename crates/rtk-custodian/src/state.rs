@@ -110,6 +110,8 @@ pub struct CellAttestationRecord {
 pub(crate) struct AttemptBinding {
     pub handle: SecretHandleId,
     pub use_name: String,
+    /// The principal whose cell made the use; only it resumes the binding.
+    pub caller: PrincipalId,
     pub class: ExternalClass,
     /// The latest journaled attempt that presented this key.
     pub attempt: AttemptId,

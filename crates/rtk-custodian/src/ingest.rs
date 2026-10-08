@@ -180,7 +180,10 @@ impl Custodian {
         let stored = self
             .transact(|txn, _| {
                 if let Some(binding) = txn.attempt(&spec.ext_key.0).cloned() {
-                    if binding.handle != handle || binding.request != digest {
+                    if binding.handle != handle
+                        || binding.request != digest
+                        || binding.caller != creator.principal
+                    {
                         return Err(Error::policy("external key is bound to another creation"));
                     }
                     match binding.stage {
@@ -201,6 +204,7 @@ impl Custodian {
                     crate::state::AttemptBinding {
                         handle,
                         use_name: "exchange".to_owned(),
+                        caller: creator.principal,
                         class: rtk_proto::ExternalClass::E3,
                         attempt: spec.attempt_id,
                         request: digest,

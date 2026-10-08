@@ -357,61 +357,6 @@ impl Custodian {
             if txn.registry().version(record.version).is_some() {
                 txn.registry().usable(record.version, now)?;
             }
-            // E2/E3: a use already bound to this effect's key resumes; it never spends again.
-            if let Some(bound) = bound(request)
-                && let Some(mut binding) = txn.attempt(&bound.key).cloned()
-            {
-                if binding.handle != request.handle
-                    || binding.use_name != request.use_name
-                    || binding.request != digest
-                {
-                    return Err(Error::denied("external key is bound to another use"));
-                }
-                // The new passport still proves the caller; it consumes its own nonce.
-                let attestation = attestation(cell, now);
-                let mut book = txn.passports().clone();
-                book.redeem(
-                    &call.passport,
-                    &attestation,
-                    cell.principal,
-                    request.request_id,
-                    now,
-                )?;
-                *txn.passports_mut() = book;
-                binding.attempt = bound.attempt;
-                let answer = match &binding.stage {
-                    AttemptStage::Done {
-                        output,
-                        echo_detected,
-                    } => Some(UseAnswer {
-                        result: UseResult::Done {
-                            output: output.clone(),
-                            echo_detected: *echo_detected,
-                            ledger_ordinal: ordinal(binding.stamp),
-                        },
-                        ledger: None,
-                        reserve: None,
-                    }),
-                    AttemptStage::FailedDefinite { outcome } => {
-                        Some(refused(outcome.clone(), None))
-                    }
-                    AttemptStage::OutcomeUnknown => {
-                        Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
-                    }
-                    AttemptStage::Calling if binding.class == ExternalClass::E3 => {
-                        binding.stage = AttemptStage::OutcomeUnknown;
-                        Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
-                    }
-                    AttemptStage::Calling | AttemptStage::Journaled | AttemptStage::RetryReady => {
-                        None
-                    }
-                };
-                txn.put_attempt(bound.key, binding.clone());
-                return Ok(match answer {
-                    Some(answer) => Admitted::Answer(answer),
-                    None => Admitted::Resume(bound, binding),
-                });
-            }
             let attestation = attestation(cell, now);
             let preflighted = txn.preflight(&passport_key).cloned();
             let mut scratch = PassportBook::default();
@@ -462,6 +407,52 @@ impl Custodian {
                 return Err(Error::denied("token names another policy"));
             }
             let policy = verified.policy();
+            // E2/E3: a use already bound to this effect's key resumes; it never spends again.
+            // The caller proved itself with a fresh passport and a current token above.
+            if let Some(bound) = bound(request)
+                && let Some(mut binding) = txn.attempt(&bound.key).cloned()
+            {
+                if binding.handle != request.handle
+                    || binding.use_name != request.use_name
+                    || binding.request != digest
+                    || binding.caller != cell.principal
+                {
+                    return Err(Error::denied("external key is bound to another use"));
+                }
+                binding.attempt = bound.attempt;
+                let answer = match &binding.stage {
+                    AttemptStage::Done {
+                        output,
+                        echo_detected,
+                    } => Some(UseAnswer {
+                        result: UseResult::Done {
+                            output: output.clone(),
+                            echo_detected: *echo_detected,
+                            ledger_ordinal: ordinal(binding.stamp),
+                        },
+                        ledger: None,
+                        reserve: None,
+                    }),
+                    AttemptStage::FailedDefinite { outcome } => {
+                        Some(refused(outcome.clone(), None))
+                    }
+                    AttemptStage::OutcomeUnknown => {
+                        Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
+                    }
+                    AttemptStage::Calling if binding.class == ExternalClass::E3 => {
+                        binding.stage = AttemptStage::OutcomeUnknown;
+                        Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
+                    }
+                    AttemptStage::Calling | AttemptStage::Journaled | AttemptStage::RetryReady => {
+                        None
+                    }
+                };
+                txn.put_attempt(bound.key, binding.clone());
+                return Ok(match answer {
+                    Some(answer) => Admitted::Answer(answer),
+                    None => Admitted::Resume(bound, binding),
+                });
+            }
             let reflection = txn.reflection().clone();
             let twin = record.twin.and_then(|_| txn.twin(&request.handle).cloned());
             let adapter_admission = prepared.adapter.as_ref().map(|adapter| {
@@ -563,6 +554,7 @@ impl Custodian {
                             AttemptBinding {
                                 handle: request.handle,
                                 use_name: request.use_name.clone(),
+                                caller: cell.principal,
                                 class,
                                 attempt: bound.attempt,
                                 request: digest,
