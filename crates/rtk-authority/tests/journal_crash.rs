@@ -42,7 +42,10 @@ async fn crash<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     rtk_env::failpoints::set("journal.after_append", rtk_env::failpoints::Action::Error);
     let result = a.revoke(command).await;
     rtk_env::failpoints::remove("journal.after_append");
-    assert_eq!(result.unwrap_err().outcome(), Outcome::JournalUnavailable);
+    assert_eq!(
+        result.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
     drop(a);
     let a = f.open(p, j).await;
     let signature = dk
