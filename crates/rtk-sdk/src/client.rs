@@ -553,25 +553,43 @@ async fn flush<T: FrameTransport>(
     session.send(frames).await
 }
 
+/// Report queued receipts and typed denials, deleting them once the session has sent them; a
+/// session lost before that reports them again on the next one.
 async fn flush_receipts<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
 ) -> Result<()> {
-    let receipts = endpoint
-        .run(|ctx| {
-            let taken = crate::dispatch::take_receipts(ctx.tx, 64)?;
-            for (key, _) in &taken {
-                ctx.tx.delete(kind::RECEIPT_OUT, key)?;
-            }
-            Ok(taken.into_iter().map(|(_, r)| r).collect::<Vec<_>>())
-        })
+    let (receipts, denials) = endpoint
+        .run(|ctx| crate::dispatch::pending_reports(ctx.tx, 64))
         .await?;
-    if receipts.is_empty() {
+    if receipts.is_empty() && denials.is_empty() {
         return Ok(());
     }
-    let corr = session.corr();
-    session
-        .send(vec![Frame::wrap(corr, &Receipts { receipts })?])
+    let mut frames = Vec::new();
+    if !receipts.is_empty() {
+        let corr = session.corr();
+        frames.push(Frame::wrap(
+            corr,
+            &Receipts {
+                receipts: receipts.iter().map(|(_, r)| r.clone()).collect(),
+            },
+        )?);
+    }
+    for (_, denial) in &denials {
+        let corr = session.corr();
+        frames.push(Frame::wrap(corr, denial)?);
+    }
+    session.send(frames).await?;
+    endpoint
+        .run(move |ctx| {
+            for (key, _) in &receipts {
+                ctx.tx.delete(kind::RECEIPT_OUT, key)?;
+            }
+            for (key, _) in &denials {
+                ctx.tx.delete(kind::DENIAL_OUT, key)?;
+            }
+            Ok(())
+        })
         .await
 }
 

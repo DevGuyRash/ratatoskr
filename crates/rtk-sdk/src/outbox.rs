@@ -578,10 +578,29 @@ pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     store(ctx.tx, &entry)
 }
 
+/// After a burn, commit a self-update so the epoch whose keys sealed the burned message ends
+/// and those keys are erased (§8.1). Waits while another commit of this device is pending.
+fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let mut record = space::load(ctx.tx, space)?;
+    if !record.erasure_pending || record.pending_commit.is_some() || !record.is_operational() {
+        return Ok(());
+    }
+    record.erasure_pending = false;
+    let header = commit_header(ctx, &mut record)?;
+    let signer = ctx.inner.keys.mls();
+    let commit = with_mls(ctx, |p, v| {
+        Ok(Group::from_space(space).self_update(p, signer, &header, v)?)
+    })?;
+    let id = queue_commit(ctx, space, header, commit, space::CommitPurpose::Update)?;
+    record.pending_commit = Some(id);
+    space::store(ctx.tx, &record)
+}
+
 /// The next frames to send: prepared, unaccepted entries in FIFO order across spaces.
 pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId, SendMessage)>> {
     let mut out = Vec::new();
     for space in space::all(ctx.tx)? {
+        erase(ctx, space.space)?;
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
         if !record.is_operational() {

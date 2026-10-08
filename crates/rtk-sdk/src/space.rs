@@ -188,6 +188,9 @@ pub(crate) struct SpaceRecord {
     /// When the membership last grew: the unacknowledged growth's ceremony proposal dates from
     /// it.
     pub grown_at: Option<Timestamp>,
+    /// A message burned here was encrypted under epoch keys this device may still hold: the next
+    /// prepare commits a self-update so the epoch advances and those keys are erased (§8.1).
+    pub erasure_pending: bool,
     /// The newest invitation used to admit this device, for its policy.
     pub invitation: Option<Signed<Invitation>>,
 }
@@ -242,6 +245,9 @@ pub(crate) enum CommitPurpose {
     },
     /// Removes a device.
     Remove { device: DeviceId },
+    /// A self-update that advances the epoch, so the keys of a burned message's epoch are
+    /// erased (§8.1, §7.4).
+    Update,
 }
 
 /// An invitation into a space, signed by the inviting device (§4.3): what the invitee's
@@ -817,6 +823,7 @@ fn create_space(ctx: &mut Ctx<'_>, template: TemplateDocument, kind: SpaceKind) 
         acknowledged_generation: 0,
         acknowledged_devices: BTreeSet::from([ctx.inner.device]),
         grown_at: None,
+        erasure_pending: false,
         invitation: None,
     };
     store(ctx.tx, &record)?;
@@ -1307,6 +1314,7 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
         acknowledged_generation: 0,
         acknowledged_devices: roster,
         grown_at: None,
+        erasure_pending: false,
         invitation: Some(invitation),
     };
     store(ctx.tx, &record)?;
@@ -1328,7 +1336,7 @@ pub(crate) fn commit_accepted(
     let me = identity.certificate.statement.clone();
     let consents: Vec<Signed<JoinConsent>> = match &**purpose {
         CommitPurpose::Add { consent, .. } => vec![(**consent).clone()],
-        CommitPurpose::Remove { .. } => Vec::new(),
+        CommitPurpose::Remove { .. } | CommitPurpose::Update => Vec::new(),
     };
     let signer = ctx.inner.keys.mls();
     let space = entry.space;
@@ -1370,8 +1378,15 @@ pub(crate) fn commit_accepted(
                 record.state = SpaceState::Removed;
             }
         }
+        CommitPurpose::Update => {}
     }
-    store(ctx.tx, &record)
+    store(ctx.tx, &record)?;
+    if matches!(&**purpose, CommitPurpose::Add { .. }) {
+        // The newcomer gets the space's current locator key, so locators made from now on
+        // resolve for it too (§6.12).
+        crate::ops::redistribute_locator_key(ctx, space)?;
+    }
+    Ok(())
 }
 
 /// The broker refused this device's commit: discard the pending commit; the operation fails.

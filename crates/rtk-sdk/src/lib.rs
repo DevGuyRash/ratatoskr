@@ -61,9 +61,12 @@ pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
 pub use facts::{AuthorityFeeds, ChainEntry, PrincipalFacts};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
-pub use ops::{ApprovalRequest, MentionResult, Quoted, RegisterValue, ReplyState, RequestSpec};
+pub use ops::{
+    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
+    ReminderId, ReplyState, RequestSpec,
+};
 pub use outbox::{Compose, OutboxId, OutboxStatus};
-pub use receive::{DeliveryReport, HistoryEntry, HistoryStatus};
+pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus};
 pub use rejoin::{RejoinState, StartupState};
 pub use space::{
     Invitation, JoinDecision, JoinOffer, MembershipChanges, PendingAdmission, SpaceInfo, SpaceKind,

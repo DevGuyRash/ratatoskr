@@ -12,11 +12,11 @@ use rtk_crypto::{AeadKey, AeadNonce, EffectKey};
 use rtk_delivery::Register;
 use rtk_policy::AgentConsentPolicy;
 use rtk_proto::{
-    Approval, ApprovalDecision, ApprovalRequestPayload, ApprovalScope, Audience, CapabilityRef,
-    ConsentManifest, ControlPayload, Excerpt, Locator, LocatorKeyId, LocatorKind, LocatorTarget,
-    Mention, MentionTarget, Payload, ProgressPayload, Quote, Reaction, ReactionToken,
-    RegisterWrite, RequestPayload, ResultPayload, ResultStatus, SealedBody, Signed,
-    SignedAnnotation, SignedHeader, StateChange, TextPayload,
+    Approval, ApprovalDecision, ApprovalRequestPayload, ApprovalScope, Audience, BurnRequest,
+    CapabilityRef, ConsentManifest, ControlPayload, DefectReport, Excerpt, Locator, LocatorKeyId,
+    LocatorKind, LocatorTarget, Mention, MentionTarget, NoticePayload, Payload, ProgressPayload,
+    Quote, Reaction, ReactionToken, RegisterWrite, RequestPayload, ResultPayload, ResultStatus,
+    SealedBody, Signed, SignedAnnotation, SignedHeader, StateChange, TextPayload,
 };
 use rtk_types::{
     Generation, HasOutcome, Kind, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
@@ -292,6 +292,37 @@ pub(crate) fn apply_sequenced(
             key.extend_from_slice(sender.as_bytes());
             ctx.tx.put(kind::REACTION, &key, &reaction.token)?;
         }
+        Payload::Notice(notice) => {
+            match notice.supersedes {
+                // A cancellation: only by the notice's author or a holder of `space:admin`.
+                Some(target) if target.space == record.space => {
+                    let key = seq_key(target.space, target.seq);
+                    if let Some(mut pinned) = ctx.tx.get::<NoticeRecord>(kind::NOTICE, &key)?
+                        && pinned.message == target
+                        && (pinned.author == sender || record.policy.holds(sender, "space:admin"))
+                    {
+                        pinned.cancelled = true;
+                        ctx.tx.put(kind::NOTICE, &key, &pinned)?;
+                    }
+                }
+                Some(_) => {}
+                None if record.policy.holds(sender, "notice:post") => {
+                    ctx.tx.put(
+                        kind::NOTICE,
+                        &seq_key(record.space, message.seq),
+                        &NoticeRecord {
+                            message,
+                            author: sender,
+                            text: notice.text.clone(),
+                            scope: notice.scope.clone(),
+                            expiry: notice.expiry,
+                            cancelled: false,
+                        },
+                    )?;
+                }
+                None => {}
+            }
+        }
         Payload::Progress(progress) => {
             ctx.tx.put(
                 kind::PROGRESS,
@@ -530,8 +561,8 @@ impl Endpoint {
         .await
     }
 
-    /// Resolve mentions against the roster at the current epoch (§6.8): a principal outside
-    /// it is `mention-unresolved`.
+    /// Resolve a mention against the roster at the current epoch (§6.8): a principal outside
+    /// it is `mention-unresolved`, plain text that never notifies and never admits.
     pub async fn resolve_mention(
         &self,
         space: SpaceId,
@@ -545,30 +576,35 @@ impl Endpoint {
         })
     }
 
-    /// Send text that mentions principals at the given byte ranges. Mentions are sealed; a
-    /// mention of a principal outside the roster is refused as `mention-unresolved` and the
-    /// same refusal covers every cause (§6.8).
+    /// Send text that mentions principals at the given byte ranges (§6.8). Mentions are sealed
+    /// in the body and resolved against the roster at this epoch; one that does not resolve
+    /// stays plain text and its result is `mention-unresolved`, the same result whatever the
+    /// cause. A mention never grants wake.
     pub async fn send_mentions(
         &self,
         space: SpaceId,
         thread: ThreadId,
         text: String,
         mentions: Vec<(PrincipalId, u32, u32)>,
-    ) -> Result<OutboxId> {
+    ) -> Result<(OutboxId, Vec<MentionResult>)> {
         let info = self.space_info(space).await?;
         let mut sealed = Vec::new();
+        let mut results = Vec::new();
         for (principal, start, end) in mentions {
-            if !info.members.contains(&principal)
-                || start > end
-                || usize::try_from(end).map_or(true, |end| end > text.len())
-            {
-                return Err(SdkError::Outcome(Outcome::MentionUnresolved));
+            let in_text = start <= end && usize::try_from(end).is_ok_and(|end| end <= text.len());
+            if !in_text {
+                return Err(SdkError::Outcome(Outcome::Malformed));
             }
-            sealed.push(Mention {
-                target: MentionTarget::Principal(principal),
-                start,
-                end,
-            });
+            if info.members.contains(&principal) {
+                sealed.push(Mention {
+                    target: MentionTarget::Principal(principal),
+                    start,
+                    end,
+                });
+                results.push(MentionResult::Valid);
+            } else {
+                results.push(MentionResult::Unresolved);
+            }
         }
         let mut compose = Compose::new(
             space,
@@ -579,7 +615,7 @@ impl Endpoint {
             }),
         );
         compose.mentions = sealed;
-        self.send(compose).await
+        Ok((self.send(compose).await?, results))
     }
 
     /// Send a typed request (§6.4): the registry's classes go in the header, a fresh 256-bit
@@ -888,23 +924,7 @@ impl Endpoint {
             let record = space::load(ctx.tx, message.space)?;
             let (id, key) = match current_locator_key(ctx.tx, message.space)? {
                 Some(found) => found,
-                None => {
-                    let id = LocatorKeyId(ctx.random());
-                    let key: [u8; 32] = ctx.random();
-                    record_locator_key(ctx.tx, message.space, &rtk_codec::to_vec(&(id, key))?)?;
-                    outbox::queue(
-                        ctx,
-                        Compose::new(
-                            message.space,
-                            record.main_thread,
-                            Payload::Control(ControlPayload::Domain {
-                                name: LOCATOR_KEY_CONTROL.into(),
-                                body: rtk_codec::to_vec(&(id, key))?,
-                            }),
-                        ),
-                    )?;
-                    (id, Zeroizing::new(key.to_vec()))
-                }
+                None => new_locator_key(ctx, &record)?,
             };
             let target = LocatorTarget {
                 space: message.space,
@@ -933,12 +953,314 @@ impl Endpoint {
         .await
     }
 
-    /// Resolve a locator locally (§6.12): `resolved`, `superseded`, `target-burned`,
-    /// `target-mismatch`, or the uniform `not-visible`. It never wakes, fetches, consumes or
-    /// authorizes anything.
-    pub async fn resolve_locator(&self, locator: String) -> Result<MessageRef> {
+    /// Resolve a locator locally (§6.12): `resolved`, `superseded` (open the latest version,
+    /// marked edited), or the refusals `target-burned`, `target-mismatch` and the uniform
+    /// `not-visible`. It never wakes, fetches, consumes or authorizes anything.
+    pub async fn resolve_locator(&self, locator: String) -> Result<LocatorResolution> {
         self.run(move |ctx| resolve_locator(ctx, &locator)).await
     }
+
+    /// Rotate a space's locator key (§6.12): requires `space:admin`. New locators use the new
+    /// key; members keep every key the space has had, so old locators still resolve.
+    pub async fn rotate_locator_key(&self, space: SpaceId) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "space:admin") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            new_locator_key(ctx, &record)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Post a notice (§14.7), the specified derivation behind a pin (§6.10): scoped, expiring,
+    /// retained like any notice and burned with its class. Requires `notice:post`.
+    pub async fn post_notice(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        text: String,
+        scope: String,
+        expiry: Timestamp,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "notice:post") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    thread,
+                    Payload::Notice(NoticePayload {
+                        text,
+                        scope,
+                        expiry,
+                        supersedes: None,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// Unpin: cancel a notice. Only its author or a holder of `space:admin` can (§6.10).
+    pub async fn cancel_notice(&self, notice: MessageRef, thread: ThreadId) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, notice.space)?;
+            let me = ctx.principal()?;
+            let pinned = ctx
+                .tx
+                .get::<NoticeRecord>(kind::NOTICE, &seq_key(notice.space, notice.seq))?
+                .filter(|pinned| pinned.message == notice)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if pinned.author != me && !record.policy.holds(me, "space:admin") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    notice.space,
+                    thread,
+                    Payload::Notice(NoticePayload {
+                        text: String::new(),
+                        scope: pinned.scope,
+                        expiry: ctx.now,
+                        supersedes: Some(notice),
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// The notices in force in a space: not expired, not cancelled, not burned.
+    pub async fn notices(&self, space: SpaceId) -> Result<Vec<NoticeView>> {
+        self.run(move |ctx| {
+            let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
+            let mut active = Vec::new();
+            for (_, notice) in all {
+                let burned = receive::message(ctx.tx, space, notice.message.seq)?
+                    .is_none_or(|held| held.status == MessageStatus::Burned);
+                if !notice.cancelled && notice.expiry > ctx.now && !burned {
+                    active.push(NoticeView {
+                        message: notice.message,
+                        author: notice.author,
+                        text: notice.text,
+                        scope: notice.scope,
+                        expiry: notice.expiry,
+                    });
+                }
+            }
+            Ok(active)
+        })
+        .await
+    }
+
+    /// Delete a message: an author-initiated burn (§6.10, §8.4). The author holds `burn` on its
+    /// own messages; others need `burn` in the space. The signed request goes to the space's
+    /// sequencer, which decides the burn and publishes it in the burn feed; every endpoint,
+    /// this one included, deletes its copy when it applies the feed.
+    pub async fn request_burn(&self, message: MessageRef) -> Result<Signed<BurnRequest>> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, message.space)?;
+            let held = receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let me = ctx.principal()?;
+            if held.sender != me && !record.policy.holds(me, "burn") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            Ok(Signed::sign(
+                BurnRequest {
+                    target: message,
+                    requester: ctx.inner.device,
+                    requested_at: ctx.now,
+                },
+                ctx.inner.keys.signing(),
+            )?)
+        })
+        .await
+    }
+
+    /// Send a `defect-report` (§11.8) to the principal that owns the target, woken at normal.
+    pub async fn report_defect(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        owner: PrincipalId,
+        report: DefectReport,
+    ) -> Result<OutboxId> {
+        let mut compose = Compose::new(space, thread, Payload::DefectReport(report));
+        compose.audience = Audience::Principals(BTreeSet::from([owner]));
+        compose.wake = WakeLevel::Normal;
+        compose.wake_targets = BTreeSet::from([owner]);
+        self.send(compose).await
+    }
+
+    /// Set an endpoint-local reminder (§6.10): stored and fired on this endpoint only, never
+    /// failed over to another device, and gone with this device.
+    pub async fn set_reminder(&self, at: Timestamp, note: String) -> Result<ReminderId> {
+        self.run(move |ctx| {
+            let id = ReminderId(ctx.random());
+            ctx.tx.put(
+                kind::REMINDER,
+                &id.0,
+                &ReminderRecord {
+                    at,
+                    note,
+                    fired_at: None,
+                },
+            )?;
+            Ok(id)
+        })
+        .await
+    }
+
+    /// Fire every reminder that is due. One that came due while the endpoint was not running
+    /// fires at the next check, marked `late`.
+    pub async fn due_reminders(&self) -> Result<Vec<Reminder>> {
+        self.run(|ctx| {
+            let all: Vec<(Vec<u8>, ReminderRecord)> = ctx.tx.scan(kind::REMINDER, &[])?;
+            let mut due = Vec::new();
+            for (key, mut record) in all {
+                if record.fired_at.is_some() || record.at > ctx.now {
+                    continue;
+                }
+                record.fired_at = Some(ctx.now);
+                ctx.tx.put(kind::REMINDER, &key, &record)?;
+                let id: [u8; 16] = key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| SdkError::Invalid("reminder id"))?;
+                due.push(Reminder {
+                    id: ReminderId(id),
+                    at: record.at,
+                    late: ctx.now.saturating_since(record.at) > REMINDER_LATE,
+                    note: record.note,
+                });
+            }
+            Ok(due)
+        })
+        .await
+    }
+}
+
+/// How late a reminder may fire and still be on time.
+const REMINDER_LATE: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
+
+/// An endpoint-local reminder's ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReminderId(pub [u8; 16]);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReminderRecord {
+    at: Timestamp,
+    note: String,
+    fired_at: Option<Timestamp>,
+}
+
+/// A reminder that fired.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reminder {
+    /// Its ID.
+    pub id: ReminderId,
+    /// When it was due.
+    pub at: Timestamp,
+    /// What it says.
+    pub note: String,
+    /// Whether it fired late (the endpoint was not running when it came due).
+    pub late: bool,
+}
+
+/// A notice as members hold it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NoticeRecord {
+    message: MessageRef,
+    author: PrincipalId,
+    text: String,
+    scope: String,
+    expiry: Timestamp,
+    cancelled: bool,
+}
+
+/// A notice in force.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeView {
+    /// The notice message.
+    pub message: MessageRef,
+    /// Its author.
+    pub author: PrincipalId,
+    /// The notice.
+    pub text: String,
+    /// Where it applies.
+    pub scope: String,
+    /// When it expires.
+    pub expiry: Timestamp,
+}
+
+/// How a locator resolved (§6.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocatorResolution {
+    /// The holder can see the target and the digest matches: open it in place.
+    Resolved(MessageRef),
+    /// The target was edited: open the latest version, marked as edited.
+    Superseded {
+        /// The located message.
+        original: MessageRef,
+        /// The latest version's sequence number.
+        latest: Seq,
+    },
+}
+
+/// Create and distribute a new locator key for a space; members keep every key it has had.
+fn new_locator_key(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+) -> Result<(LocatorKeyId, Zeroizing<Vec<u8>>)> {
+    let id = LocatorKeyId(ctx.random());
+    let key: Zeroizing<[u8; 32]> = Zeroizing::new(ctx.random());
+    let body = Zeroizing::new(rtk_codec::to_vec(&(id, *key))?);
+    record_locator_key(ctx.tx, record.space, &body)?;
+    outbox::queue(
+        ctx,
+        Compose::new(
+            record.space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: LOCATOR_KEY_CONTROL.into(),
+                body: body.to_vec(),
+            }),
+        ),
+    )?;
+    Ok((id, Zeroizing::new(key.to_vec())))
+}
+
+/// After an admission, send the current locator key again so the newcomer holds it (§6.12).
+pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some((id, key)) = current_locator_key(ctx.tx, space)? else {
+        return Ok(());
+    };
+    let record = space::load(ctx.tx, space)?;
+    let key: [u8; 32] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| SdkError::Invalid("locator key"))?;
+    let body = Zeroizing::new(rtk_codec::to_vec(&(id, key))?);
+    outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: LOCATOR_KEY_CONTROL.into(),
+                body: body.to_vec(),
+            }),
+        ),
+    )?;
+    Ok(())
 }
 
 fn current_locator_key(
@@ -979,7 +1301,7 @@ fn decode_locator(text: &str) -> Option<Locator> {
     .ok()
 }
 
-fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<MessageRef> {
+fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
     let locator = decode_locator(text).ok_or_else(not_visible)?;
     // Find the key by ID in any space this endpoint is a member of.
@@ -1013,7 +1335,13 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<MessageRef> {
     if held.reference().header_digest != target.header_digest {
         return Err(SdkError::Outcome(Outcome::TargetMismatch));
     }
-    Ok(held.reference())
+    Ok(match held.superseded_by {
+        Some(latest) => LocatorResolution::Superseded {
+            original: held.reference(),
+            latest,
+        },
+        None => LocatorResolution::Resolved(held.reference()),
+    })
 }
 
 fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState> {

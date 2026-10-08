@@ -75,6 +75,9 @@ pub(crate) mod kind {
     pub const LOCATOR_KEY: &str = "locator-key";
     pub const AUTO_REPLY: &str = "auto-reply";
     pub const IMPORT_PROGRESS: &str = "import-progress";
+    pub const DENIAL_OUT: &str = "denial-out";
+    pub const NOTICE: &str = "notice";
+    pub const REMINDER: &str = "reminder";
 }
 
 /// `space ‖ seq` as an order-preserving key.

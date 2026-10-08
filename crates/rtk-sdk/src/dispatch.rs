@@ -713,8 +713,32 @@ pub(crate) fn recover_claims(tx: &Tx<'_>) -> Result<()> {
             if let Some(mut entry) = tx.get::<InboxEntry>(kind::INBOX, &key)? {
                 entry.state = InboxState::ViewConsumedUnconfirmed;
                 store_entry(tx, &entry)?;
+                // The sender learns that its content may not have reached anyone and may
+                // send it again (§8.4).
+                tx.put(
+                    kind::DENIAL_OUT,
+                    &key,
+                    &rtk_proto::Denial {
+                        message: entry.message,
+                        outcome: Outcome::ViewConsumedUnconfirmed,
+                    },
+                )?;
             }
         }
     }
     Ok(())
+}
+
+/// Receipts and typed denials waiting to be reported to the broker, oldest first. They are
+/// deleted only after the session has sent them.
+pub(crate) fn pending_reports(
+    tx: &Tx<'_>,
+    limit: usize,
+) -> Result<(
+    Vec<(Vec<u8>, Signed<rtk_proto::Receipt>)>,
+    Vec<(Vec<u8>, rtk_proto::Denial)>,
+)> {
+    let mut denials: Vec<(Vec<u8>, rtk_proto::Denial)> = tx.scan(kind::DENIAL_OUT, &[])?;
+    denials.truncate(limit);
+    Ok((take_receipts(tx, limit)?, denials))
 }

@@ -888,13 +888,34 @@ fn foreign_delivery(
 /// (§8.5, §8.10).
 pub(crate) fn burn_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
-    if let Some(mut record) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
+    if let Some(mut record) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?
+        && record.status != MessageStatus::Burned
+    {
         record.status = MessageStatus::Burned;
         ctx.tx.put(kind::MESSAGE, &key, &record)?;
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+        // The epoch keys it was sealed under go only when the epoch advances (§8.1).
+        if let Some(mut space_record) = space::find(ctx.tx, space)?
+            && space_record.is_operational()
+        {
+            space_record.erasure_pending = true;
+            space::store(ctx.tx, &space_record)?;
+        }
     }
     crate::dispatch::burn_entry(ctx, space, seq)?;
     Ok(())
+}
+
+/// Where a burned message's cryptographic erasure stands at this endpoint (§8.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Erasure {
+    /// Not burned here.
+    Held,
+    /// Burned: plaintext, flags and index entries are gone, but the epoch it was sealed under
+    /// is still current, so its epoch keys may remain until the forced update lands.
+    Burned,
+    /// Burned, and the epoch has advanced past the one it was sealed under: erased.
+    Erased,
 }
 
 /// A verified global burn of a message applies to every local copy.
@@ -960,6 +981,31 @@ impl Endpoint {
                     },
                 })
                 .collect())
+        })
+        .await
+    }
+
+    /// The cryptographic erasure of a message at this endpoint: reported erased only once the
+    /// epoch has advanced past the one it was sealed under (§8.1).
+    pub async fn erasure(&self, message: MessageRef) -> Result<Erasure> {
+        self.run(move |ctx| {
+            let held = self::message(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if held.status != MessageStatus::Burned {
+                return Ok(Erasure::Held);
+            }
+            let sealed_in = held.annotation.statement.epoch;
+            let current = with_mls(ctx, |p, v| {
+                Ok(Group::from_space(message.space)
+                    .info(p, v)
+                    .ok()
+                    .filter(|snapshot| snapshot.active)
+                    .map(|snapshot| snapshot.epoch))
+            })?;
+            Ok(match current {
+                Some(epoch) if epoch <= sealed_in => Erasure::Burned,
+                _ => Erasure::Erased,
+            })
         })
         .await
     }
