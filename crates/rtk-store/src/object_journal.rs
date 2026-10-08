@@ -181,7 +181,9 @@ where
             self.retention_days
                 .map(|days| {
                     time::OffsetDateTime::now_utc()
-                        .checked_add(time::Duration::days(days as i64))
+                        .replace_nanosecond(0)
+                        .map_err(|e| StoreError::Invalid(e.to_string()))?
+                        .checked_add(time::Duration::days(days as i64) + time::Duration::seconds(1))
                         .ok_or_else(|| StoreError::Invalid("object retention date overflow".into()))
                 })
                 .transpose()?
