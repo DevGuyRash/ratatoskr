@@ -11,6 +11,7 @@ pub const WEBHOOK_ID_HEADER: &str = "webhook-id";
 pub const WEBHOOK_TIMESTAMP_HEADER: &str = "webhook-timestamp";
 pub const WEBHOOK_SIGNATURE_HEADER: &str = "webhook-signature";
 pub const MAX_SIGNATURE_HEADER: usize = 16 * 1024;
+pub const MAX_SIGNATURE_ENTRIES: usize = 8;
 
 /// Narrow protocol grammar accepted by the custodian's bound verification adapter.
 #[derive(Clone, Copy)]
@@ -251,7 +252,7 @@ impl SignedWebhookHeaders {
         compute: &rtk_crypto::ComputePool,
         attempt: Option<rtk_delivery::CallPermit>,
     ) -> Result<Self> {
-        if keys.is_empty() || keys.len() > 16 {
+        if keys.is_empty() || keys.len() > MAX_SIGNATURE_ENTRIES {
             return Err(Error::malformed("signing key count"));
         }
         let timestamp = (now.as_millis() / 1000).to_string();
@@ -302,6 +303,9 @@ pub struct VerifiedWebhook {
 pub fn parse_signature_header(header: &str) -> Result<Vec<(SigningMode, Vec<u8>)>> {
     if header.is_empty() || header.len() > MAX_SIGNATURE_HEADER {
         return Err(Error::malformed("signature header length"));
+    }
+    if header.split(' ').filter(|entry| !entry.is_empty()).count() > MAX_SIGNATURE_ENTRIES {
+        return Err(Error::malformed("signature entry count"));
     }
     Ok(header
         .split(' ')

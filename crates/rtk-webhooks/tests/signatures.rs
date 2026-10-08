@@ -376,3 +376,21 @@ async fn signing_size_limit_precedes_the_custodian_call() {
         }
     );
 }
+
+#[tokio::test]
+async fn signature_entry_limit_precedes_crypto() {
+    let forged = format!("v1,{}", data_encoding::BASE64.encode(&[0; 32]));
+    let error = verify(
+        "event",
+        "1614265330",
+        &vec![forged; 9].join(" "),
+        b"body",
+        &[TrustedKey::CompatHmac(SecretHandleId::from_bytes([1; 16]))],
+        now(),
+        &NoMac,
+        &common::compute(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.outcome(), rtk_types::Outcome::Malformed);
+}
