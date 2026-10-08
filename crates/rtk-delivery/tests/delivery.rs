@@ -407,7 +407,13 @@ fn budget_reservations_price_limits_ambiguity_and_slices() {
     let other = root.delegate_slice(budget(3), 40, 1).unwrap();
     assert!(root.delegate_slice(budget(4), 1, 1).is_err());
     child.reserve(a(1), effect(1), cost, Ok(()), t(1)).unwrap();
-    assert!(child.reserve(a(2), effect(2), cost, Ok(()), t(1)).is_err());
+    assert_eq!(
+        child
+            .reserve(a(2), effect(2), cost, Ok(()), t(1))
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
     child.settle_ambiguous(a(1)).unwrap();
     assert_eq!(child.headroom(), 21);
     assert!(root.rebalance(&mut child, 20).is_err());
@@ -492,6 +498,51 @@ fn locked_storage_projections_restore_dedup_scheduling_and_claim_generations() {
         .acquire(d(1), t(3), DurationMs::from_secs(1))
         .unwrap();
     assert_eq!(lease.claim_generation, Generation(13));
+}
+
+#[test]
+fn budget_concurrency_slot_is_reusable_after_settlement() {
+    let cost = defensible_maximum(
+        CostInput {
+            max_input: Some(0),
+            max_output: Some(1),
+            provider_output_cap: true,
+            tool_cost: Some(0),
+        },
+        Some(PriceTable {
+            version: Generation(1),
+            input_price: 0,
+            output_price: 10,
+        }),
+        BudgetMode::Strict,
+    )
+    .unwrap()
+    .unwrap();
+    let mut ledger = BudgetLedger::new(
+        budget(1),
+        BudgetMode::Strict,
+        CredentialControl::Controlled,
+        100,
+        1,
+    );
+    ledger.reserve(a(1), effect(1), cost, Ok(()), t(1)).unwrap();
+    assert_eq!(ledger.headroom(), 90);
+    assert_eq!(
+        ledger
+            .reserve(a(2), effect(2), cost, Ok(()), t(2))
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    ledger.settle(a(1), 10).unwrap();
+    assert_eq!(
+        ledger
+            .reserve(a(2), effect(2), cost, Ok(()), t(3))
+            .unwrap()
+            .state,
+        ReservationState::Reserved
+    );
+    assert_eq!(ledger.headroom(), 80);
 }
 
 #[test]

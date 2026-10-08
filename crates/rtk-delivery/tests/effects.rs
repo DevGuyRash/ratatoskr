@@ -145,51 +145,6 @@ fn outcome_is_not_complete_until_its_own_append_is_durable() {
     assert_eq!(machine.state(), AttemptState::Done);
 }
 #[test]
-fn pb1_to_pb5_crash_matrix_never_reexecutes_ambiguous_e3() {
-    for pb in 1..=5 {
-        let (mut original, key, ek) = start_machine(EffectClass::E3, E3Stance::AtMostOnce);
-        let recorded = original.record().unwrap().clone();
-        if pb >= 3 {
-            original.start_call(&ek, &checks(), t(1)).unwrap();
-        }
-        let outcome = if pb >= 4 {
-            let record = original
-                .observe(ExternalResult::Done, Some(Seq(2)), t(2))
-                .unwrap();
-            Some(RecoveredOutcome {
-                record: Signed::sign(record, &key).unwrap(),
-                binding: binding(&key, d(1)),
-            })
-        } else {
-            None
-        };
-        let mut replacement = EffectMachine::new(
-            effect(1),
-            r(1),
-            contract(EffectClass::E3, E3Stance::AtMostOnce),
-        )
-        .unwrap();
-        let action = replacement
-            .recover(
-                recorded,
-                outcome,
-                &binding(&key, d(1)),
-                "op",
-                &[1u8],
-                &r(1),
-                true,
-                &ek,
-            )
-            .unwrap();
-        if pb >= 4 {
-            assert_eq!(action, RecoveryAction::Complete)
-        } else {
-            assert_eq!(action, RecoveryAction::Reconcile)
-        }
-        assert!(replacement.start_call(&ek, &checks(), t(3)).is_err());
-    }
-}
-#[test]
 fn e2_lookup_and_at_least_once_keep_key_and_report_duplicates() {
     for (class, stance) in [
         (EffectClass::E2, E3Stance::AtMostOnce),

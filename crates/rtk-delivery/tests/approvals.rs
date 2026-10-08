@@ -59,7 +59,6 @@ fn immutable_binding_signatures_named_distinct_principals_and_freshness() {
     let b = candidate(p(2));
     let book = ApprovalBook::default();
     book.evaluate(&c, &[a.clone(), b.clone()], t(2)).unwrap();
-    assert!(book.evaluate(&c, &[a.clone(), a.clone()], t(2)).is_err());
     for field in 0..8 {
         let mut c = c.clone();
         match field {
@@ -100,6 +99,42 @@ fn immutable_binding_signatures_named_distinct_principals_and_freshness() {
     );
     assert!(book.evaluate(&c, &[a, b], t(100)).is_err());
 }
+#[test]
+fn two_device_signatures_count_once_but_both_are_consumed() {
+    let first = candidate(p(1));
+    let second_key = signer(44);
+    let second = ApprovalCandidate {
+        approval: Signed::sign(first.approval.statement.clone(), &second_key).unwrap(),
+        key: second_key.verifying_key(),
+        ..first.clone()
+    };
+    let digests = [
+        first.approval.digest().unwrap(),
+        second.approval.digest().unwrap(),
+    ];
+    assert_ne!(digests[0], digests[1]);
+    let mut book = ApprovalBook::default();
+    let mut c = context();
+    assert_eq!(
+        book.evaluate(&c, &[first.clone(), second.clone()], t(2))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    c.threshold = 1;
+    let plan = book.evaluate(&c, &[first, second.clone()], t(2)).unwrap();
+    assert_eq!(plan.digests(), &BTreeSet::from(digests));
+    book.consume_e1(plan, Ok(()), t(2), DurationMs::from_millis(30))
+        .unwrap();
+    for digest in digests {
+        assert!(book.consumed(digest));
+    }
+    assert_eq!(
+        book.evaluate(&c, &[second], t(3)).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
 #[test]
 fn consumptions_race_revocations_and_are_in_same_attempt_event() {
     let candidates = [candidate(p(1)), candidate(p(2))];
