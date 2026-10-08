@@ -1,0 +1,264 @@
+mod support;
+use rtk_authority::*;
+use rtk_crypto::*;
+use rtk_env::Clock;
+use rtk_proto::*;
+use rtk_store::{JournalApplier, JournalStore, SqliteJournalStore, SqlitePrimaryStore};
+use rtk_types::*;
+use std::sync::Arc;
+use support::Fixture;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
+    let mut f = Fixture::new();
+    let a = f.open(p.clone(), j.clone()).await;
+    let controller = SigningKey::generate(&mut f.rng, KeyClass::Controller);
+    let external = SigningKey::generate(&mut f.rng, KeyClass::Controller);
+    let material = KeyMaterial::Ed25519(external.verifying_key());
+    let id = material.id().unwrap();
+    let set = ControllerSet::new(
+        1,
+        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let mut plan = f.plan(2, PrincipalKind::Human);
+    plan.controllers = set.clone();
+    let principal = plan.principal;
+    let ticket = a
+        .issue_ticket(
+            f.command(IssueTicket {
+                plan: plan.clone(),
+                mode: rtk_identity::EnrollmentMode::HumanFirstDevice,
+                lifetime: DurationMs::from_hours(1),
+            }),
+            &mut f.rng,
+        )
+        .await
+        .unwrap();
+    let device = DeviceId::from_bytes([2; 16]);
+    let dk = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let pop =
+        rtk_identity::EnrollmentProof::sign(&ticket.ticket, &ticket.token, device, &dk).unwrap();
+    let cert = Signed::sign(
+        DeviceCertificate {
+            device,
+            principal,
+            device_key: dk.verifying_key(),
+            client_class: plan.client_class,
+            key_custody: plan.key_custody,
+            admitted_by: Admitter::Device(device),
+            issued_at: f.clock.now(),
+        },
+        &dk,
+    )
+    .unwrap();
+    a.enroll(ticket.ticket.id, ticket.token, pop, Some(cert))
+        .await
+        .unwrap();
+    let now = f.clock.now();
+    let expiry = now.saturating_add(DurationMs::from_days(90));
+    let attestation = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        material.clone(),
+        now,
+        expiry,
+        &controller,
+        &external,
+        None,
+    )
+    .unwrap();
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                role: BindingRole::Controller,
+                key: material.clone(),
+                validity_start: now,
+                expiry,
+                status_sources: vec![],
+            }),
+            signed_at: now,
+        },
+        &[&controller],
+    )
+    .unwrap();
+    let binding = rtk_identity::ExternalRoleBinding::new_verified_ed25519(
+        principal,
+        BindingRole::Controller,
+        attestation,
+        &set,
+        &authorization,
+        &external.verifying_key(),
+        now,
+        now,
+        now,
+        DurationMs::from_hours(1),
+        None,
+    )
+    .unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let cert = ca.issue_localhost();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = rtk_net::Destination::parse(&format!(
+        "https://127.0.0.1:{}/status",
+        listener.local_addr().unwrap().port()
+    ))
+    .unwrap();
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy
+        .allowed_ports
+        .insert((destination.protocol(), destination.port()));
+    policy
+        .internal_destinations
+        .push(rtk_net::InternalDestination {
+            origin: destination.origin().clone(),
+            addresses: ["127.0.0.1".parse().unwrap()].into(),
+        });
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
+        None,
+        None,
+        Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+            1_791_000_000_000,
+        ))),
+    )
+    .unwrap();
+    let network = rtk_net::Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls);
+    let body = b"published key status document";
+    let sink = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()))
+            .accept(socket)
+            .await
+            .unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            header.push(stream.read_u8().await.unwrap());
+            assert!(header.len() < 8192);
+        }
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(body).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let registration = MonitorRegistration::new(
+        principal,
+        material,
+        vec![StatusSource::PublishedDocument {
+            url: format!("{}/status", destination.origin().as_str()),
+        }],
+    );
+    let mut authorized = authorization.statement.clone();
+    if let ControllerStatementBody::RoleBinding(body) = &mut authorized.body {
+        body.status_sources = vec![format!("{}/status", destination.origin().as_str())];
+    }
+    let authorized = SignedControllerStatement::sign_ed25519(authorized, &[&controller]).unwrap();
+    a.monitor_binding(f.command(registration), binding, authorized)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.external_status(principal, id)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "external-status-stale"
+    );
+    let watermark = a.poll_external_key(principal, id, &network).await.unwrap();
+    watermark.verify(&f.config.statement.authority.key).unwrap();
+    assert!(watermark.statement.advisory_only);
+    assert_eq!(watermark.statement.sources, vec![sha256(body)]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), sink)
+        .await
+        .unwrap()
+        .unwrap();
+    // A second call before the due time uses the persisted successful poll, without dialing.
+    assert_eq!(
+        a.poll_external_key(principal, id, &network).await.unwrap(),
+        watermark
+    );
+    drop(a);
+    let a = f.open(p, j).await;
+    assert_eq!(a.external_status(principal, id).await.unwrap(), watermark);
+    f.clock
+        .advance(DurationMs::from_hours(24).saturating_add(DurationMs::from_millis(1)));
+    assert_eq!(
+        a.external_status(principal, id)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "external-status-stale"
+    );
+    assert!(a.poll_external_key(principal, id, &network).await.is_err());
+    assert!(a.external_status(principal, id).await.is_err());
+    a.revoke(f.command(Revoke {
+        id: RevocationId::from_bytes([7; 16]),
+        target: RevocationTarget::ExternalBinding { principal, key: id },
+        compromised_since: Some(now),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        a.external_status(principal, id)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+}
+#[tokio::test]
+async fn sqlite_poll_signed_high_water_staleness_and_revocation() {
+    monitor(
+        Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+        Arc::new(SqliteJournalStore::in_memory().unwrap()),
+    )
+    .await;
+}
+#[tokio::test]
+async fn postgres_poll_signed_high_water_staleness_and_revocation() {
+    let mut pg = rtk_testkit::PgCluster::start().await.unwrap();
+    let db = pg.create_database().await;
+    let tls = support::pg_tls::TlsPools::configure(&mut pg).await;
+    let p = Arc::new(
+        rtk_store_pg::PostgresPrimaryStore::from_pool(tls.pool(pg.config(&db), 4))
+            .await
+            .unwrap(),
+    );
+    let j = Arc::new(
+        rtk_store_pg::PostgresJournalStore::from_pool(tls.pool(pg.config(&db), 4), p.as_ref())
+            .await
+            .unwrap(),
+    );
+    monitor(p, j).await;
+}
+#[test]
+fn polling_bound_and_clock_regression() {
+    let now = Timestamp::from_millis(1000);
+    assert!(poll_schedule(now, None, now, DurationMs::from_days(7)).is_ok());
+    assert_eq!(
+        poll_schedule(now, None, now, DurationMs::from_days(8))
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::ExternalKeyStatusPolling
+        }
+    );
+    assert!(
+        poll_schedule(
+            now,
+            Some(Timestamp::from_millis(1001)),
+            now,
+            DurationMs::from_hours(24)
+        )
+        .is_err()
+    );
+}

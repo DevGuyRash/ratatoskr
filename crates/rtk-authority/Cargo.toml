@@ -24,11 +24,12 @@ thiserror.workspace = true
 zeroize.workspace = true
 tokio.workspace = true
 http.workspace = true
+pgp = { workspace = true, optional = true }
 
 [features]
 default = []
 opaque = ["rtk-crypto/opaque"]
-openpgp = ["rtk-crypto/openpgp"]
+openpgp = ["rtk-crypto/openpgp", "dep:pgp"]
 
 [dev-dependencies]
 rustls.workspace = true
