@@ -131,7 +131,7 @@ fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
     }
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
-    let out = m.response(None, None, t(2)).unwrap();
+    let out = m.response(None, Some(Seq(2)), t(2)).unwrap();
     let event = m
         .record_outcome(
             Signed::sign(out, &key).unwrap(),
@@ -200,6 +200,7 @@ fn received_status_proves_the_call_started_without_a_byte_callback() {
             .recover(
                 attempt,
                 Some(RecoveredOutcome {
+                    pre_call_failure: false,
                     record,
                     binding: binding(&key, d(1)),
                 }),
@@ -244,7 +245,7 @@ fn received_status_without_details_cannot_become_a_pre_call_failure() {
 fn response_without_start_does_not_wedge_a_journaled_retry() {
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
-    let outcome = m.response(None, None, t(2)).unwrap();
+    let outcome = m.response(None, Some(Seq(2)), t(2)).unwrap();
     let event = m
         .record_outcome(
             Signed::sign(outcome, &key).unwrap(),
@@ -285,7 +286,7 @@ fn response_without_start_does_not_wedge_a_journaled_retry() {
     for withhold in [false, true] {
         let mut retry = m.clone();
         let outcome = if withhold {
-            retry.withhold(Outcome::PolicyDenied, t(5)).unwrap()
+            retry.withhold(Outcome::PolicyDenied, Seq(5), t(5)).unwrap()
         } else {
             let permit = retry.start(&ek, &checks(), t(5)).unwrap();
             assert_eq!(permit.attempt_id, a(2));
@@ -401,7 +402,7 @@ fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
             m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
                 .unwrap();
         }
-        let record = m.withhold(Outcome::PolicyInputStale, now).unwrap();
+        let record = m.withhold(Outcome::PolicyInputStale, Seq(5), now).unwrap();
         let event = m
             .record_outcome(
                 Signed::sign(record, &key).unwrap(),
@@ -509,7 +510,7 @@ fn dead_letter_reconciliation_exposes_terminal_results() {
 fn outbound_retry_exposes_failures_and_next_attempt() {
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtLeastOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
-    let outcome = m.response(None, None, t(2)).unwrap();
+    let outcome = m.response(None, Some(Seq(2)), t(2)).unwrap();
     let event = m
         .record_outcome(
             Signed::sign(outcome, &key).unwrap(),

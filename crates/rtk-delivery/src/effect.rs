@@ -197,6 +197,9 @@ pub enum LookupResult {
 /// Authenticated signer binding of an outcome recorded by the original or a replacement executor.
 #[derive(Clone, Debug)]
 pub struct RecoveredOutcome {
+    /// Read from the authenticated sealed details referenced by `record.details_seq`.
+    /// Never infer this from a missing response or missing journal record.
+    pub pre_call_failure: bool,
     pub record: Signed<OutcomeRecord>,
     pub binding: SignerBinding,
 }
@@ -480,8 +483,8 @@ impl EffectMachine {
         Ok(permit)
     }
     /// PB5: return the coarse record for the driver to sign. Details are already sealed and
-    /// sequenced. Only a pre-call failure omits details; recovery uses that distinction for
-    /// failed-definite outcomes. Completion waits for the outcome's durable acknowledgement.
+    /// sequenced, including pre-call failures. Recovery reads the pre-call distinction from
+    /// those sealed details. Completion waits for the outcome's durable acknowledgement.
     pub fn observe(
         &mut self,
         result: ExternalResult,
@@ -491,10 +494,8 @@ impl EffectMachine {
         if self.state != AttemptState::Calling {
             return Err(DeliveryError::Invalid("call is not in flight"));
         }
-        if (result == ExternalResult::PreCallFailure) != details.is_none() {
-            return Err(DeliveryError::Invalid(
-                "only pre-call failures omit sealed outcome details",
-            ));
+        if details.is_none() {
+            return Err(DeliveryError::Invalid("outcome requires sealed details"));
         }
         let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
         let status = match result {
@@ -593,6 +594,13 @@ impl EffectMachine {
             return Ok(RecoveryAction::Contradicted);
         }
         if let Some(ref o) = outcome {
+            o.record
+                .statement
+                .validate()
+                .map_err(|e| DeliveryError::from(e.outcome()))?;
+            if o.pre_call_failure && o.record.statement.status != OutcomeStatus::FailedDefinite {
+                return Err(Outcome::HeaderMismatch.into());
+            }
             let signed_outcome = o;
             let o = o
                 .record
@@ -634,10 +642,9 @@ impl EffectMachine {
                     return Ok(RecoveryAction::Complete);
                 }
                 OutcomeStatus::FailedDefinite => {
-                    // A pre-call failure has no sealed provider details. It is still a
-                    // failed-definite record, but remains retryable; a definite provider refusal
-                    // carries its sealed response sequence and is terminal.
-                    if o.record.statement.details_seq.is_none() {
+                    // The sealed details distinguish a retryable pre-call failure from a
+                    // terminal provider refusal; both have a details sequence.
+                    if o.pre_call_failure {
                         self.state = AttemptState::RetryReady;
                         return Ok(RecoveryAction::RetrySameKey);
                     }
@@ -764,7 +771,12 @@ impl EffectMachine {
 
     /// Record that policy withheld a journaled attempt before any byte left the executor. The
     /// returned outcome must still be appended through the normal durable outcome boundary.
-    pub fn withhold(&mut self, _reason: Outcome, now: Timestamp) -> Result<OutcomeRecord> {
+    pub fn withhold(
+        &mut self,
+        _reason: Outcome,
+        details: Seq,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
         if self.state != AttemptState::Journaled {
             return Err(DeliveryError::Invalid("attempt is not journaled"));
         }
@@ -779,7 +791,7 @@ impl EffectMachine {
             executor: r.executor,
             time: now,
             status: OutcomeStatus::FailedDefinite,
-            details_seq: None,
+            details_seq: Some(details),
             disclosure_state: r.disclosure_ref.map(|_| DisclosureState::Rejected),
         };
         self.expected_outcome = Some(record.clone());

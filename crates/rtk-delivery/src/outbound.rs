@@ -433,22 +433,21 @@ impl OutboundMachine {
                 _ => ExternalResult::Ambiguous,
             }
         };
-        let record = self.effect.observe(
-            result,
-            (result != ExternalResult::PreCallFailure)
-                .then_some(details)
-                .flatten(),
-            now,
-        )?;
+        let record = self.effect.observe(result, details, now)?;
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }
 
-    pub fn withhold(&mut self, reason: Outcome, now: Timestamp) -> Result<OutcomeRecord> {
+    pub fn withhold(
+        &mut self,
+        reason: Outcome,
+        details: Seq,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
         if self.state != OutboundState::Journaled {
             return Err(Outcome::PolicyDenied.into());
         }
-        let record = self.effect.withhold(reason, now)?;
+        let record = self.effect.withhold(reason, details, now)?;
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }

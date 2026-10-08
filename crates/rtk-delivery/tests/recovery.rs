@@ -89,6 +89,7 @@ fn pb1_to_pb5_recovery_uses_only_durable_evidence_for_each_effect_contract() {
             });
             let outcome = journal.iter().find_map(|event| match event {
                 EvidenceEvent::Outcome(record) => Some(RecoveredOutcome {
+                    pre_call_failure: false,
                     record: record.clone(),
                     binding: binding(&key, d(1)),
                 }),
@@ -370,7 +371,7 @@ fn withheld_attempt_retries_only_after_its_outcome_is_durable_and_policy_recover
     );
     let record = Signed::sign(
         machine
-            .withhold(Outcome::BurnedBeforeDelivery, t(2))
+            .withhold(Outcome::BurnedBeforeDelivery, Seq(2), t(2))
             .unwrap(),
         &key,
     )
@@ -388,6 +389,7 @@ fn withheld_attempt_retries_only_after_its_outcome_is_durable_and_policy_recover
             .recover(
                 attempt_record,
                 Some(RecoveredOutcome {
+                    pre_call_failure: true,
                     record,
                     binding: binding(&key, d(1))
                 }),

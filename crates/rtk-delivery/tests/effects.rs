@@ -426,12 +426,8 @@ fn pre_call_and_definite_failure_records_recover_the_same_live_state() {
         let (mut live, key, ek) = start_machine(EffectClass::E3, E3Stance::AtMostOnce);
         let attempt = live.record().unwrap().clone();
         live.start_call(&ek, &checks(), t(1)).unwrap();
-        let details = (result != ExternalResult::PreCallFailure).then_some(Seq(2));
-        let invalid_details = if details.is_some() {
-            None
-        } else {
-            Some(Seq(2))
-        };
+        let details = Some(Seq(2));
+        let invalid_details = None;
         assert_eq!(
             live.observe(result, invalid_details, t(2))
                 .unwrap_err()
@@ -440,6 +436,9 @@ fn pre_call_and_definite_failure_records_recover_the_same_live_state() {
         );
         assert_eq!(live.state(), AttemptState::Calling);
         let outcome = Signed::sign(live.observe(result, details, t(2)).unwrap(), &key).unwrap();
+        outcome.statement.validate().unwrap();
+        let _: Signed<rtk_proto::OutcomeRecord> =
+            rtk_codec::from_slice(&rtk_codec::to_vec(&outcome).unwrap()).unwrap();
         let event = live
             .record_outcome(outcome.clone(), &binding(&key, d(1)), &checks(), t(2))
             .unwrap();
@@ -450,6 +449,7 @@ fn pre_call_and_definite_failure_records_recover_the_same_live_state() {
             .recover(
                 attempt,
                 Some(RecoveredOutcome {
+                    pre_call_failure: result == ExternalResult::PreCallFailure,
                     record: outcome,
                     binding: binding(&key, d(1)),
                 }),
@@ -571,6 +571,7 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
             .recover(
                 record,
                 Some(RecoveredOutcome {
+                    pre_call_failure: false,
                     record: signed,
                     binding: binding(&replacement_key, d(2))
                 }),
