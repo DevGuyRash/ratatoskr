@@ -82,7 +82,22 @@ fn host_call(
                 .and_then(wasmi::Extern::into_func)
                 .ok_or_else(|| wasmi::Error::host(Error::Invalid(Invalid::Abi)))?;
             let func = func.typed::<(), i32>(&caller)?;
-            func.call(&mut caller, ()).map(i64::from)
+            let mut call = func.call_resumable(&mut caller, ())?;
+            loop {
+                match call {
+                    TypedResumableCall::Finished(value) => return Ok(i64::from(value)),
+                    TypedResumableCall::HostTrap(trap) => return Err(wasmi::Error::host(classify(trap.host_error()))),
+                    TypedResumableCall::OutOfFuel(pause) => {
+                        caller.data_mut().check().map_err(wasmi::Error::host)?;
+                        let remaining = caller.get_fuel()?;
+                        caller.data_mut().meter.refund(MeterAxis::Fuel, remaining);
+                        caller.set_fuel(0)?;
+                        let grant = caller.data_mut().meter.fuel_grant(SLICE, pause.required_fuel()).map_err(wasmi::Error::host)?;
+                        caller.set_fuel(grant)?;
+                        call = pause.resume(&mut caller)?;
+                    }
+                }
+            }
         })();
         caller.data_mut().reentry_end();
         return result;

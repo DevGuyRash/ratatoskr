@@ -583,3 +583,20 @@ fn grants_scale_prune_expiry_and_preserve_request_binding() {
         Outcome::CapabilityAbsent
     );
 }
+
+#[test]
+fn reentrant_callback_can_use_more_than_one_fuel_slice() {
+    for host in runtimes() {
+        let mut manifest = manifest([Capability::Resources]);
+        manifest.reentrant = true;
+        let w = r#"(module (import "rtk" "reenter" (func $r (param i64 i64 i64) (result i64)))
+        (func (export "callback") (result i32) (local $n i32)
+            i32.const 60000 local.set $n
+            (loop $loop local.get $n i32.const 1 i32.sub local.tee $n br_if $loop)
+            i32.const 17)
+        (func (export "run") (result i32) i64.const 0 i64.const 0 i64.const 0 call $r i32.wrap_i64))"#;
+        let inst = install(&*host, manifest, w, Budgets::default());
+        authorize(&inst, [Capability::Resources]);
+        assert_eq!(inst.invoke(scope(), InvocationInput::Empty).unwrap().value, 17);
+    }
+}
