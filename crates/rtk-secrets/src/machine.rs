@@ -303,7 +303,11 @@ impl UseState {
         }
         check_freshness(as_of, now, policy.revocation_freshness)
     }
-    /// All validation precedes counter mutation. On any refusal no count or leakage is spent.
+    /// All validation precedes local mutation. Refusal leaves this state and ledger unchanged.
+    /// For sequenced budgets, first call with `register: None`; only
+    /// `secret-budget-unreachable` permits the driver to reserve at the spend register.
+    /// Then call again with the same verified passport and the durable winner. A winner
+    /// already spent at the external register is never refunded by a local refusal.
     /// Exact failure outcomes should also be recorded in the sealed use ledger by the driver.
     pub fn admit(
         &mut self,
@@ -766,6 +770,9 @@ impl UseState {
         self.record_s3();
         Ok(())
     }
+    /// For a sequenced parent, preflight with `register: None` before reserving the
+    /// transferred count. Only `secret-budget-unreachable` permits the register write;
+    /// retry this decision with its durable winner and persist before emitting the child.
     pub fn relay(
         &mut self,
         parent: &VerifiedPolicy<'_>,

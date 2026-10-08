@@ -262,7 +262,10 @@ impl SpendRegister {
     pub fn next_slot(&self) -> u64 {
         self.next_slot
     }
-    /// The spend-register's conditional write. Run at its single sequenced authority.
+    /// The spend-register's conditional write. Run at its single sequenced authority,
+    /// only after `admit` or `relay` with no winner returns `secret-budget-unreachable`.
+    /// Every other preflight refusal stops before this write; successful writes spend
+    /// the allowance even if a later change prevents the custodian from using it.
     pub fn reserve(
         &mut self,
         custodian: CustodianId,

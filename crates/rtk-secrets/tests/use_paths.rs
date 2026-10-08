@@ -955,6 +955,128 @@ fn sequenced_last_slot_is_shared_across_independent_custodian_states() {
 }
 
 #[test]
+fn sequenced_admission_preflights_before_writing_the_register() {
+    let mut p = policy();
+    p.budget = BudgetPolicy {
+        mode: BudgetMode::Sequenced,
+        count: Some(2),
+        slices: vec![],
+    };
+    p.uses[0].effect = EffectClass::E2;
+    p.uses[0].charged = true;
+    p.uses[0].rate.as_mut().unwrap().count = 1;
+    let mut rng = SeededRng::from_u64(81);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let credential = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let verified = credential
+        .verify(issuer.root().unwrap(), &verification(&key))
+        .unwrap();
+    let mut req = request(&p, &key, 1).statement;
+    req.effect = UseEffect::Journaled {
+        class: ExternalClass::E2,
+        attempt_id: AttemptId::from_bytes([1; 16]),
+        ext_key: ExtKey([1; 32]),
+    };
+    let req = Signed::sign(req, &key).unwrap();
+    let mut book = PassportBook::default();
+    let passport = book
+        .redeem(
+            &req,
+            &attestation(&key),
+            principal(2),
+            req.statement.request_id,
+            now(),
+        )
+        .unwrap();
+    let d = destination();
+    let wrong = Destination::Origin {
+        origin: "https://other.example.test".into(),
+        identity_pin: [9; 32],
+    };
+    let a = adapter();
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    let mut register = SpendRegister::new(&p).unwrap();
+    let before = rtk_codec::to_vec(&state).unwrap();
+    let before_ledger = l.clone();
+    for gate in 0..3 {
+        let mut c = context(&d, &a);
+        c.operation_effect = EffectClass::E2;
+        let expected = match gate {
+            0 => {
+                c.destination = &wrong;
+                Outcome::SecretUseDenied { reason: None }
+            }
+            1 => {
+                c.authority_allowed = false;
+                Outcome::PolicyDenied
+            }
+            _ => {
+                c.journal_acknowledged = false;
+                Outcome::JournalUnavailable
+            }
+        };
+        assert_eq!(
+            state
+                .admit(&verified, &passport, &c, &mut l, now())
+                .unwrap_err()
+                .outcome(),
+            expected
+        );
+        assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+        assert_eq!(l, before_ledger);
+        assert_eq!(register.remaining(), 2);
+    }
+    let mut c = context(&d, &a);
+    c.operation_effect = EffectClass::E2;
+    assert_eq!(
+        state
+            .admit(&verified, &passport, &c, &mut l, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetUnreachable
+    );
+    assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+    assert_eq!(l, before_ledger);
+    // Keep the same verified passport across the preflight and winning write.
+    let won = register
+        .reserve(
+            c.custodian,
+            use_count_command(&req.statement).unwrap(),
+            None,
+            Seq(1),
+            1,
+            true,
+        )
+        .unwrap();
+    c.register = Some(&won);
+    state
+        .admit(&verified, &passport, &c, &mut l, now())
+        .unwrap();
+    assert_eq!(register.remaining(), 1);
+    assert_eq!(l.reserved_factor(), 2);
+    c.register = None;
+    c.release = ReleaseId([2; 16]);
+    assert_eq!(
+        run(&p, &mut state, &mut l, &c, 2, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretUseDenied { reason: None }
+    );
+    assert_eq!(register.remaining(), 1);
+    assert_eq!(l.reserved_factor(), 2);
+}
+
+#[test]
 fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child() {
     let mut p = policy();
     p.budget = BudgetPolicy {
@@ -1014,6 +1136,21 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
     };
     let mut state = UseState::new(&p, now()).unwrap();
     let mut l = ledger();
+    let mut register = SpendRegister::new(&p).unwrap();
+    let before = rtk_codec::to_vec(&state).unwrap();
+    input.consent = false;
+    assert_eq!(
+        state
+            .relay(&verified, &child, &input, &mut l, now())
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+    assert_eq!(l, ledger());
+    assert_eq!(register.remaining(), 3);
+    input.consent = true;
     assert_eq!(
         state
             .relay(&verified, &child, &input, &mut l, now())
@@ -1022,8 +1159,8 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
             .outcome(),
         Outcome::SecretBudgetUnreachable
     );
+    assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
     assert_eq!(l.slice_cap(SliceId([1; 16])), Some(48));
-    let mut register = SpendRegister::new(&p).unwrap();
     let won = register
         .reserve(
             input.source_custodian,
