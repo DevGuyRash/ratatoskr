@@ -264,3 +264,38 @@ async fn session_expiry_while_signing_is_queued_prevents_member_delivery() {
     );
     assert!(f.origin.sink.deliveries().is_empty());
 }
+
+#[test]
+fn sink_reclamation_preserves_active_requests_rate_windows_and_open_breakers() {
+    use rtk_webhooks::workers::Workers;
+    let mut limits = worker_limits();
+    limits.max_sinks = 1;
+    limits.requests_per_minute = 1;
+    limits.breaker_failures = 1;
+    limits.breaker_cooldown = DurationMs::from_mins(2);
+    let a = rtk_types::RegistrationId::from_bytes([1; 16]);
+    let b = rtk_types::RegistrationId::from_bytes([2; 16]);
+    let now = common::now();
+    let later = now.saturating_add(DurationMs::from_mins(1));
+    let workers = Workers::new(limits).unwrap();
+    let active = workers.acquire(a, principal(), now).unwrap();
+    assert!(workers.acquire(b, principal(), later).is_err());
+    active.complete(true, now);
+    assert!(workers.acquire(b, principal(), now).is_err());
+    assert!(workers.acquire(a, principal(), now).is_err());
+    workers
+        .acquire(b, principal(), later)
+        .unwrap()
+        .complete(false, later);
+    let closed = later.saturating_add(limits.breaker_cooldown);
+    assert!(
+        workers
+            .acquire(
+                a,
+                principal(),
+                later.saturating_add(DurationMs::from_mins(1))
+            )
+            .is_err()
+    );
+    assert!(workers.acquire(a, principal(), closed).is_ok());
+}

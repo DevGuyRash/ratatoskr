@@ -70,7 +70,16 @@ impl Workers {
             return Err(Error::overloaded("webhook worker limit"));
         }
         if !state.sinks.contains_key(&sink) && state.sinks.len() >= self.limits.max_sinks {
-            return Err(Error::overloaded("webhook sink limit"));
+            // Preserve live reservations, rate windows and open breakers. Idle registrations
+            // need no slot forever, including registrations removed from the authority store.
+            state.sinks.retain(|_, entry| {
+                entry.active > 0
+                    || entry.open_until.is_some_and(|until| now < until)
+                    || now.saturating_since(entry.window) < DurationMs::from_mins(1)
+            });
+            if state.sinks.len() >= self.limits.max_sinks {
+                return Err(Error::overloaded("webhook sink limit"));
+            }
         }
         let entry = state.sinks.entry(sink).or_default();
         if now < entry.window {

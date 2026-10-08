@@ -156,6 +156,36 @@ async fn approval_discloses_compat_forgeability_and_human_expiry() {
 }
 
 #[tokio::test]
+async fn removed_registrations_release_worker_slots_after_the_rate_window() {
+    // Verifier P4: challenge/remove churn must not fill a lifetime sink table.
+    let f = Fixture::new().await;
+    for n in 1..=worker_limits().max_sinks as u8 {
+        let mut reg = f.registration(registration::Kind::Ping, n).await;
+        reg.remove(&f.host).await.unwrap();
+    }
+    f.clock.advance(DurationMs::from_mins(1));
+    let reg = f.registration(registration::Kind::Ping, 11).await;
+    let mut signing = keys();
+    let mut job = f.job(&reg, 11, &mut signing).await;
+    assert_eq!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &signing,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rtk_crypto::SeededRng::from_u64(1),
+            )
+            .await
+            .unwrap(),
+        Dispatch::Finished(OutboundState::Acknowledged)
+    );
+    assert_eq!(f.origin.sink.deliveries().len(), 1);
+}
+
+#[tokio::test]
 async fn removed_and_expired_registrations_release_quota() {
     let f = Fixture::new().await;
     let reg = f.registration(registration::Kind::Ping, 1).await;
