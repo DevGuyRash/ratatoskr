@@ -1609,12 +1609,40 @@ fn custodian_rotation_requires_the_authenticated_device_certificate() {
         ..old.clone()
     };
     let rotation = CustodianKeyRotation {
-        old: Signed::sign(old, &device_key).unwrap(),
+        old: Signed::sign(old.clone(), &device_key).unwrap(),
         new: Signed::sign(new, &new_device_key).unwrap(),
         device_certificate: signed_device_certificate,
         spent_counters: vec![1, 3, 5],
     };
     assert_eq!(rotation.apply(&set).unwrap(), vec![1, 3, 5]);
+
+    let mut backdated = rotation.clone();
+    backdated.new = Signed::sign(
+        CustodianKeyCertificate {
+            custodian_key: rtk_crypto::X25519Public::from_bytes([9; 32]),
+            issued_at: Timestamp::from_millis(1),
+            ..old.clone()
+        },
+        &device_key,
+    )
+    .unwrap();
+    assert_eq!(backdated.apply(&set), Err(IdentityError::SignatureInvalid));
+
+    let unrelated = SigningKey::generate(&mut rng, KeyClass::Device);
+    let mut unrelated_signature = rotation.clone();
+    unrelated_signature.new = Signed::sign(
+        CustodianKeyCertificate {
+            custodian_key: rtk_crypto::X25519Public::from_bytes([10; 32]),
+            ..old.clone()
+        },
+        &unrelated,
+    )
+    .unwrap();
+    assert_eq!(
+        unrelated_signature.apply(&set),
+        Err(IdentityError::SignatureInvalid)
+    );
+
     let mut forged = rotation.clone();
     forged.device_certificate.signature = Signature::from_bytes(&[0; 64]);
     assert!(forged.apply(&set).is_err());

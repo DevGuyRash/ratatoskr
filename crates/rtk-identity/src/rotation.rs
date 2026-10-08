@@ -112,9 +112,6 @@ impl CustodianKeyRotation {
         let old_key = device_set
             .device_key_at(device_id, self.old.statement.issued_at)
             .ok_or(IdentityError::NotAdmitted)?;
-        let new_key = device_set
-            .device_key_at(device_id, self.new.statement.issued_at)
-            .ok_or(IdentityError::NotAdmitted)?;
         let old = crate::core::verify_custodian_key_certificate_with_key(
             &self.old,
             device_certificate.device,
@@ -123,7 +120,7 @@ impl CustodianKeyRotation {
         let new = crate::core::verify_custodian_key_certificate_with_key(
             &self.new,
             device_certificate.device,
-            &new_key,
+            &current_key,
         )?;
         if old.device != new.device || old.custodian_key == new.custodian_key {
             return Err(IdentityError::PolicyDenied);
