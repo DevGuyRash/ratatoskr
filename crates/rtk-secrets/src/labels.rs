@@ -98,6 +98,9 @@ pub struct HandlePanel {
 }
 #[derive(Default)]
 pub struct HandleEvidence<'a> {
+    /// Current adapter evidence keyed by policy use name. Supply this for bound uses so
+    /// reflection quarantine and twin fallback replace the original admission claim.
+    pub adapters: Option<&'a std::collections::BTreeMap<String, crate::machine::AdapterAdmission>>,
     /// Select the custodian's last-known slice balance; None shows the complete snapshot.
     pub custodian: Option<crate::CustodianId>,
     pub recovery: Option<&'a crate::registry::Recovery>,
@@ -159,7 +162,22 @@ pub fn handle_panel(
             version.origin, version.importer
         ));
     }
-    if let Some(bound) = evidence.twin_bound {
+    let current_class = |u: &crate::policy::UseClause| {
+        evidence
+            .adapters
+            .and_then(|a| a.get(&u.name))
+            .map_or(u.class, |a| a.effective_class(u.class))
+    };
+    if let Some(bound) = evidence.twin_bound
+        && !colluding
+        && p.uses.iter().any(|u| {
+            current_class(u) == UseClass::Mediated(MraClass::Mra2)
+                && evidence
+                    .adapters
+                    .and_then(|a| a.get(&u.name))
+                    .is_some_and(|a| a.reviewed && !a.quarantined)
+        })
+    {
         labels.push(format!(
             "worst admissible compared field p_f = {}",
             bound.probability()
@@ -175,8 +193,40 @@ pub fn handle_panel(
         labels.push("acknowledged: same-host-custody".into());
     }
     for u in &p.uses {
-        labels.push(opacity(u.class, l.cap(), colluding));
-        if u.class == UseClass::Mediated(MraClass::Mra3) && !u.charged && !p.require_charged {
+        let class = current_class(u);
+        let adapter = evidence.adapters.and_then(|a| a.get(&u.name));
+        let charged = u.charged
+            || p.require_charged
+            || p.high_value && class == UseClass::Mediated(MraClass::Mra3);
+        if matches!(u.form, crate::policy::UseForm::Bound { .. }) && adapter.is_none() {
+            labels.push(format!(
+                "{}: Unavailable: current adapter evidence missing",
+                u.name
+            ));
+        } else if adapter.is_some_and(|a| a.quarantined) {
+            labels.push(format!(
+                "{}: Unavailable: adapter quarantined (orp-reflection-detected)",
+                u.name
+            ));
+        } else if adapter.is_some_and(|a| !a.reviewed)
+            && class != UseClass::Mediated(MraClass::Mra4)
+        {
+            labels.push(format!("{}: Unavailable: adapter unreviewed", u.name));
+        } else if class == UseClass::Veiled && !l.guarantee_available() {
+            labels.push("never given to your agent; charged-channel guarantee unavailable".into());
+        } else if charged && class == UseClass::Mediated(MraClass::Mra3) && !colluding {
+            labels.push(if l.guarantee_available() {
+                opacity(UseClass::Veiled, l.cap(), false)
+            } else {
+                "never given to your agent; charged-channel guarantee unavailable".into()
+            });
+        } else {
+            labels.push(opacity(class, l.cap(), colluding));
+        }
+        if class == UseClass::Mediated(MraClass::Mra3)
+            && !charged
+            && adapter.is_some_and(|a| !a.quarantined && a.reviewed)
+        {
             labels.push(MRA3_CONDITION.into());
         }
         if !matches!(
@@ -226,7 +276,7 @@ pub fn handle_panel(
             .iter()
             .map(|u| HandleUse {
                 name: u.name.clone(),
-                class: u.class,
+                class: current_class(u),
                 enforcement,
             })
             .collect(),

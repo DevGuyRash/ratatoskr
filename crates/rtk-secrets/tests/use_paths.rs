@@ -547,6 +547,16 @@ fn unreviewed_adapter_requires_explicit_mra4_and_floor_evidence_cannot_be_suppre
         )
         .is_err()
     );
+    a.reviewed = true;
+    a.quarantined = true;
+    let c = context(&d, &a);
+    let mut state = UseState::new(&p, now()).unwrap();
+    let denied = run(&p, &mut state, &mut ledger(), &c, 1, now()).unwrap_err();
+    assert_eq!(denied.outcome(), Outcome::SecretUseDenied { reason: None });
+    assert_eq!(denied.reason, "orp-reflection-detected");
+    assert_eq!(state.counts().remaining(c.custodian), Some(100));
+    a.quarantined = false;
+    a.reviewed = false;
     p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
     p.acknowledgments.reveal_equivalent = true;
     let g = grant(&p, ControllerGrantKind::PassThrough);

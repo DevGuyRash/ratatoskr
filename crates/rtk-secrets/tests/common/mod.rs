@@ -88,6 +88,7 @@ pub fn ledger() -> ledger::LeakageLedger {
 pub fn adapter() -> AdapterAdmission {
     AdapterAdmission {
         reviewed: true,
+        quarantined: false,
         grammar_valid: true,
         parameters_safe: true,
         safe_idempotent_read: true,

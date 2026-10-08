@@ -222,6 +222,7 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
     let p = policy();
     let state = machine::UseState::new(&p, now()).unwrap();
     let path = recipient_path();
+    let adapters = std::collections::BTreeMap::from([(p.uses[0].name.clone(), adapter())]);
     let panel = handle_panel(
         "ak1".into(),
         &p,
@@ -232,7 +233,10 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
         path.enforcement,
         &operator_guarantee(0, 0, None),
         false,
-        &HandleEvidence::default(),
+        &HandleEvidence {
+            adapters: Some(&adapters),
+            ..Default::default()
+        },
     );
     assert_eq!(panel.evidence, EvidenceStatus::Unreviewed);
     assert!(panel.handle.labels().iter().any(|s| s == MRA3_CONDITION));
@@ -372,4 +376,112 @@ fn normative_opacity_panel_strings_are_exact_for_every_class() {
         opacity(UseClass::Mediated(MraClass::Mra5), 48, true),
         "the destination holds the value."
     );
+}
+
+#[test]
+fn withdrawn_lineage_never_displays_the_old_charged_channel_guarantee() {
+    let mut p = policy();
+    p.uses[0].class = UseClass::Veiled;
+    p.uses[0].form = policy::UseForm::Veiled {
+        form: policy::ContainedForm::Env,
+    };
+    p.uses[0].destination = policy::Destination::Executable {
+        digest: [3; 32],
+        arguments: vec![],
+    };
+    let state = machine::UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(10).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    l.revise_entropy_down(85).unwrap();
+    let path = recipient_path();
+    let panel = handle_panel(
+        "ak1".into(),
+        &p,
+        &state,
+        &l,
+        custody::CarryMode::S2Bound,
+        path.custody,
+        path.enforcement,
+        &operator_guarantee(1, 1, None),
+        false,
+        &HandleEvidence::default(),
+    );
+    assert!(
+        panel
+            .handle
+            .labels()
+            .iter()
+            .any(|s| s == "Unavailable: actual recovery bound 2^(10 − 85)")
+    );
+    assert!(
+        !panel
+            .handle
+            .labels()
+            .iter()
+            .any(|s| s.contains("it can learn at most")),
+        "a withdrawn bound must not coexist with a positive quantitative claim"
+    );
+}
+
+#[test]
+fn handle_panel_uses_current_twin_and_adapter_quarantine_evidence() {
+    let mut p = policy();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra2);
+    p.uses[0].twin = Some(VersionId([2; 16]));
+    let state = machine::UseState::new(&p, now()).unwrap();
+    let l = ledger();
+    let path = recipient_path();
+    let mut a = adapter();
+    a.twin_available = true;
+    for status in 0..4 {
+        a.persistent_twin_mismatch = status >= 1;
+        a.quarantined = status == 2;
+        let adapters = std::collections::BTreeMap::from([(p.uses[0].name.clone(), a.clone())]);
+        let evidence = HandleEvidence {
+            adapters: (status != 3).then_some(&adapters),
+            twin_bound: Some(&twin::CollisionBound::NearUniform { bits: 1 }),
+            ..Default::default()
+        };
+        let panel = handle_panel(
+            "ak1".into(),
+            &p,
+            &state,
+            &l,
+            custody::CarryMode::S2Bound,
+            path.custody,
+            path.enforcement,
+            &operator_guarantee(1, 1, None),
+            false,
+            &evidence,
+        );
+        let labels = panel.handle.labels();
+        assert_eq!(labels.iter().any(|s| s == TWIN_GATED), status == 0);
+        assert_eq!(
+            labels
+                .iter()
+                .any(|s| s.starts_with("worst admissible compared field p_f")),
+            status == 0
+        );
+        assert_eq!(labels.iter().any(|s| s == MRA3_CONDITION), status == 1);
+        if status == 1 || status == 2 {
+            assert_eq!(
+                panel.handle.uses()[0].class,
+                UseClass::Mediated(MraClass::Mra3)
+            );
+        }
+        if status == 2 {
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s.contains("adapter quarantined (orp-reflection-detected)"))
+            );
+        }
+    }
 }

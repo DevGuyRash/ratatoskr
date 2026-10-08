@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
 pub struct AdapterAdmission {
     pub reviewed: bool,
+    /// Current anchored adapter-wide reflection quarantine.
+    pub quarantined: bool,
     pub grammar_valid: bool,
     pub parameters_safe: bool,
     pub safe_idempotent_read: bool,
@@ -33,6 +35,22 @@ pub struct AdapterAdmission {
     pub compares_every_call: bool,
     pub issuer_expiring_credentials: bool,
     pub whole_value_candidate: bool,
+}
+impl AdapterAdmission {
+    /// The current class after twin availability, coverage and persistent-mismatch checks.
+    /// The handle and admission path use the same rule; this never upgrades an admission.
+    pub fn effective_class(&self, admitted: UseClass) -> UseClass {
+        if admitted == UseClass::Mediated(MraClass::Mra2)
+            && (!self.safe_idempotent_read
+                || !self.twin_available
+                || !self.compares_every_call
+                || self.persistent_twin_mismatch)
+        {
+            UseClass::Mediated(MraClass::Mra3)
+        } else {
+            admitted
+        }
+    }
 }
 /// Actual credential placement and request selected by the sidecar for a contained use.
 /// The method and path are taken from the normalized outgoing request, never copied from
@@ -285,6 +303,9 @@ impl UseState {
                 let a = context
                     .adapter
                     .ok_or_else(|| Error::denied("adapter absent"))?;
+                if a.quarantined {
+                    return Err(Error::denied("orp-reflection-detected"));
+                }
                 if (!a.reviewed && class != UseClass::Mediated(MraClass::Mra4))
                     || !a.grammar_valid
                     || !a.parameters_safe
@@ -297,14 +318,7 @@ impl UseState {
                 {
                     return Err(Error::denied("raw cryptographic oracle is not MRA-1"));
                 }
-                if class == UseClass::Mediated(MraClass::Mra2)
-                    && (!a.safe_idempotent_read
-                        || !a.twin_available
-                        || !a.compares_every_call
-                        || a.persistent_twin_mismatch)
-                {
-                    class = UseClass::Mediated(MraClass::Mra3);
-                }
+                class = a.effective_class(class);
                 if p.high_value && !a.key_bound {
                     if a.safe_idempotent_read
                         && a.issuer_can_mint_twin
