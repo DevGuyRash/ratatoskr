@@ -190,6 +190,10 @@ impl AdmittedUse {
 pub struct UseState {
     handle: SecretHandleId,
     generation: Generation,
+    /// The newest generation this custodian has been handed, applied or not. A newer
+    /// generation that could not be applied leaves the handle unusable: custodians use the
+    /// newest generation they hold, so the older one is never admitted again.
+    held: Generation,
     revoked: bool,
     burned: bool,
     counts: CountBudget,
@@ -213,6 +217,7 @@ impl UseState {
         Ok(Self {
             handle: policy.handle,
             generation: policy.generation,
+            held: policy.generation,
             revoked: false,
             write_residual: false,
             burned: false,
@@ -285,38 +290,53 @@ impl UseState {
     pub fn burn(&mut self) {
         self.burned = true;
     }
-    /// Count carry applies the new signed budget minus prior spending. Budget-mode
-    /// changes and reassigned slices require a reset. Sequenced carry is refused because
-    /// this custodian cannot rebind the authoritative spend register to a new policy.
-    pub fn rotate_policy(
-        &mut self,
-        policy: &UsePolicy,
-        carry_counts: bool,
-        now: Timestamp,
-    ) -> Result<()> {
+    /// The newest generation handed to this custodian. When it is newer than
+    /// [`UseState::generation`], a rotation was refused and every use is refused with
+    /// `epoch-stale` until the creator signs a newer generation that applies.
+    pub fn held_generation(&self) -> Generation {
+        self.held
+    }
+    /// The generation whose policy admits uses.
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+    /// Rotate to a newer creator-signed generation. Pass only a policy whose creator
+    /// signature and envelope binding the driver has verified: a refused rotation of an
+    /// authentic newer generation still records it as held, which makes the handle unusable
+    /// (`epoch-stale`) until a newer generation applies; the counts stay unchanged.
+    ///
+    /// Whether counts carry is the signed `budget.carry` field, never a caller flag. A carry
+    /// applies the new signed budget minus the recorded spending (see `BudgetPolicy::carry`).
+    /// Budget-mode changes, reassigned slices and spending beyond the signed basis are
+    /// refused with `policy-denied`; sequenced carry never validates because this custodian
+    /// cannot rebind the authoritative spend register to a new policy digest.
+    pub fn rotate_policy(&mut self, policy: &UsePolicy, now: Timestamp) -> Result<()> {
+        if policy.handle != self.handle || policy.generation <= self.held {
+            return Err(Outcome::EpochStale.into());
+        }
+        let result = self.apply_rotation(policy, now);
+        if result.is_err() {
+            self.held = policy.generation;
+        }
+        result
+    }
+    fn apply_rotation(&mut self, policy: &UsePolicy, now: Timestamp) -> Result<()> {
         policy.validate(now)?;
         if self.revoked || self.burned {
             return Err(Error::denied("revoked or burned handle cannot rotate"));
         }
-        if policy.handle != self.handle || policy.generation <= self.generation {
-            return Err(Outcome::EpochStale.into());
-        }
-        let replacement = if carry_counts {
-            self.counts.carry_into(
-                &policy.budget,
-                policy.recipients.iter().map(|r| r.custodian).collect(),
-            )?
+        let recipients = policy.recipients.iter().map(|r| r.custodian).collect();
+        let replacement = if policy.budget.carry.is_some() {
+            self.counts.carry_into(&policy.budget, recipients)?
         } else {
-            CountBudget::new(
-                &policy.budget,
-                policy.recipients.iter().map(|r| r.custodian).collect(),
-            )?
+            CountBudget::new(&policy.budget, recipients)?
         };
         self.counts = replacement;
         self.sequenced_remaining = (policy.budget.mode == BudgetMode::Sequenced)
             .then_some(policy.budget.count)
             .flatten();
         self.generation = policy.generation;
+        self.held = policy.generation;
         self.write_residual = false;
         self.rotate_at_source |= policy
             .uses
@@ -327,7 +347,10 @@ impl UseState {
         Ok(())
     }
     fn live(&self, policy: &UsePolicy, now: Timestamp, as_of: Timestamp) -> Result<()> {
-        if policy.handle != self.handle || policy.generation != self.generation {
+        if policy.handle != self.handle
+            || policy.generation != self.generation
+            || self.held != self.generation
+        {
             return Err(Outcome::EpochStale.into());
         }
         if self.revoked || self.burned || now >= policy.expires {
