@@ -1,0 +1,297 @@
+//! Authenticated identity facts and authority-feed heads the endpoint holds (§4.1, §4.3, §5.1,
+//! §8.5). These are the endpoint's inputs from services built elsewhere: device-set chains and
+//! KT inclusion evidence (served by KT through the broker), committer-admission authorizations
+//! (signed by the broker or authority), and the revocation, burn and KT feed heads. Every input
+//! is verified before it is recorded, and no head ever moves backwards.
+
+use std::collections::BTreeSet;
+
+use rtk_crypto::VerifyingKey;
+use rtk_identity::{
+    CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence,
+};
+use rtk_proto::{BurnNotice, DeviceCertificate, FeedHead, KtTreeHead, PrincipalCredential, Signed};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::{Ctx, TrustAnchors};
+use crate::error::{Result, SdkError};
+use crate::store::{Tx, kind, seq_key};
+
+/// One entry of a principal's append-only device-set chain: a signed certificate and the key
+/// that signed it (the admitting device or the recovery signer).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainEntry {
+    /// The signed certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The admitting key.
+    pub signer: VerifyingKey,
+}
+
+/// What the endpoint knows, authenticated, about one principal: its credential, its
+/// device-set chain in order (the first entry a self-admitted first device), and KT inclusion
+/// evidence for its devices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalFacts {
+    /// The principal credential.
+    pub credential: Signed<PrincipalCredential>,
+    /// The identity-authority key that issued it, certified by a pinned root.
+    pub authority: IdentityAuthorityKeyCertificate,
+    /// The device-set chain.
+    pub chain: Vec<ChainEntry>,
+    /// The principal's recovery signer, when the chain uses it.
+    pub recovery_key: Option<VerifyingKey>,
+    /// KT inclusion evidence per device, from the KT client.
+    pub kt: Vec<KtAdmissionEvidence>,
+}
+
+impl PrincipalFacts {
+    /// The principal.
+    pub fn principal(&self) -> PrincipalId {
+        self.credential.statement.principal_id
+    }
+
+    /// Rebuild the authenticated device set, verifying every signature in the chain.
+    pub(crate) fn device_set(&self, now: Timestamp) -> Result<DeviceSet> {
+        let (first, rest) = self
+            .chain
+            .split_first()
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        let mut set =
+            DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?;
+        for entry in rest {
+            set.admit_certificate(entry.certificate.clone(), &entry.signer, now)?;
+        }
+        if set.principal() != self.principal() {
+            return Err(SdkError::Outcome(Outcome::NotAdmitted));
+        }
+        Ok(set)
+    }
+
+    /// The chain entry that certifies `device`.
+    pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
+        self.chain
+            .iter()
+            .rev()
+            .find(|entry| entry.certificate.statement.device == device)
+    }
+
+    /// The newest KT evidence for `device`.
+    pub(crate) fn kt_evidence(&self, device: DeviceId) -> Option<&KtAdmissionEvidence> {
+        self.kt
+            .iter()
+            .filter(|evidence| evidence.device == device)
+            .max_by_key(|evidence| evidence.head_at)
+    }
+}
+
+/// Authority-feed heads from an authoritative source (the broker or the identity authority):
+/// the revocation feed (with the revocation identifiers of capability tokens it revoked), the
+/// burn feed (with its global burn notices) and the KT head. Each head names when it was
+/// authoritative; a decision with a head older than its freshness bound fails closed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityFeeds {
+    /// The revocation-feed head and when it was current.
+    pub revocation_head: Option<(FeedHead, Timestamp)>,
+    /// Revocation identifiers of revoked capability tokens.
+    pub revoked_tokens: Vec<Vec<u8>>,
+    /// The burn-feed head and when it was current.
+    pub burn_head: Option<(FeedHead, Timestamp)>,
+    /// Global burn notices up to that head.
+    pub burns: Vec<BurnNotice>,
+    /// The KT head.
+    pub kt_head: Option<KtTreeHead>,
+}
+
+/// The endpoint's recorded feed state: its high-water marks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Marks {
+    pub revocation: Option<(FeedHead, Timestamp)>,
+    pub revoked: BTreeSet<Vec<u8>>,
+    pub burn: Option<(FeedHead, Timestamp)>,
+    pub kt: Option<KtTreeHead>,
+    /// The highest sequencer generation seen in a verified annotation.
+    pub sequencer_generation: Option<rtk_types::Generation>,
+}
+
+const MARKS: &[u8] = b"marks";
+
+pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
+    Ok(tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default())
+}
+
+pub(crate) fn put_marks(tx: &Tx<'_>, marks: &Marks) -> Result<()> {
+    tx.put(kind::SINGLETON, MARKS, marks)
+}
+
+pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<PrincipalFacts>> {
+    tx.get(kind::PEER, principal.as_bytes())
+}
+
+/// Verify and record `facts`, refusing a chain that does not extend the recorded one.
+pub(crate) fn record(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    mut facts: PrincipalFacts,
+) -> Result<()> {
+    let root = trust.root(facts.credential.statement.org)?;
+    let credential =
+        rtk_identity::verify_principal_credential(&facts.credential, &facts.authority, root, now)?;
+    facts.device_set(now)?;
+    if facts
+        .chain
+        .iter()
+        .any(|entry| entry.certificate.statement.principal != credential.principal_id)
+    {
+        return Err(SdkError::Outcome(Outcome::NotAdmitted));
+    }
+    if facts.kt.len() > 4096 || facts.chain.len() > 4096 {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    if let Some(old) = load(tx, credential.principal_id)? {
+        if facts.chain.len() < old.chain.len() || facts.chain[..old.chain.len()] != old.chain[..] {
+            tracing::warn!(target: "rtk_sdk", "refused a device-set chain that does not extend the recorded one");
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        for evidence in old.kt {
+            if !facts.kt.contains(&evidence) {
+                facts.kt.push(evidence);
+            }
+        }
+    }
+    tx.put(kind::PEER, credential.principal_id.as_bytes(), &facts)
+}
+
+/// The certificate check MLS asks applications to run (§4.3 check (a)): the certificate is
+/// the recorded, active certificate of its device in its principal's authenticated chain.
+pub(crate) fn check_certificate(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    _trust: &TrustAnchors,
+    cert: &DeviceCertificate,
+) -> std::result::Result<(), rtk_mls::Error> {
+    let Ok(Some(facts)) = load(tx, cert.principal) else {
+        return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
+    };
+    let set = facts
+        .device_set(now)
+        .map_err(|_| rtk_mls::Error::Credential)?;
+    match set.device(cert.device) {
+        Some(device)
+            if device.is_active()
+                && device.certificate() == cert
+                && device.current_key() == cert.device_key =>
+        {
+            Ok(())
+        }
+        _ => Err(rtk_mls::Error::Credential),
+    }
+}
+
+/// The verifying key of an active device, from the recorded chain.
+pub(crate) fn device_key(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<VerifyingKey> {
+    let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let set = facts.device_set(now)?;
+    set.device(device)
+        .filter(|device| device.is_active())
+        .map(|device| device.current_key())
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
+}
+
+/// The principal a device belongs to, from the recorded chains.
+pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Option<PrincipalId> {
+    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[]).ok()?;
+    records.into_iter().find_map(|(_, facts)| {
+        facts
+            .entry(device)
+            .map(|entry| entry.certificate.statement.principal)
+    })
+}
+
+fn admission_key(space: SpaceId, candidate: PrincipalId, committer: DeviceId) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(candidate.as_bytes());
+    key.extend_from_slice(committer.as_bytes());
+    key
+}
+
+pub(crate) fn record_committer_admission(
+    ctx: &Ctx<'_>,
+    admission: Signed<CommitterAdmission>,
+) -> Result<()> {
+    let statement = admission.verify(&ctx.inner.trust.broker)?;
+    let key = admission_key(
+        statement.space,
+        statement.candidate_principal,
+        statement.committer,
+    );
+    ctx.tx.put(kind::ADMISSION, &key, &admission)
+}
+
+pub(crate) fn committer_admission(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    candidate: PrincipalId,
+    committer: DeviceId,
+) -> Result<Option<Signed<CommitterAdmission>>> {
+    tx.get(kind::ADMISSION, &admission_key(space, candidate, committer))
+}
+
+/// A head may advance or stay; a lower position is a rollback and the same position with
+/// another hash is a fork. Both are refused.
+fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Result<()> {
+    if let Some((old, at)) = old {
+        if new.0.position < old.position || new.1 < at {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        if new.0.position == old.position && new.0.hash != old.hash {
+            tracing::warn!(target: "rtk_sdk", "authority feed head forked; refused");
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_feeds(ctx: &Ctx<'_>, feeds: AuthorityFeeds) -> Result<()> {
+    let mut marks = marks(ctx.tx)?;
+    if let Some(head) = feeds.revocation_head {
+        advance(marks.revocation, head)?;
+        marks.revocation = Some(head);
+    } else if !feeds.revoked_tokens.is_empty() {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    marks.revoked.extend(feeds.revoked_tokens);
+    if let Some(head) = feeds.burn_head {
+        advance(marks.burn, head)?;
+        marks.burn = Some(head);
+    } else if !feeds.burns.is_empty() {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    if let Some(kt) = feeds.kt_head {
+        if let Some(old) = marks.kt
+            && (kt.tree_size < old.tree_size
+                || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
+        {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        marks.kt = Some(kt);
+    }
+    put_marks(ctx.tx, &marks)?;
+    for notice in feeds.burns {
+        crate::receive::apply_burn_notice(ctx, &notice)?;
+        ctx.tx
+            .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
+    }
+    Ok(())
+}
+
+/// The global burn notice for a message, if the burn feed carried one.
+pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<BurnNotice>> {
+    tx.get(kind::BURN, &seq_key(space, seq))
+}

@@ -1,0 +1,621 @@
+//! The offline outbox (§5, §5.1): every send is durably queued first, prepared (header signed,
+//! body sealed under MLS) when its space has no pending commit, and retried with the same
+//! idempotency key until the broker accepts it, so reconnecting never duplicates a send.
+//!
+//! The idempotency key is drawn when the message is composed and doubles as the outbox ID; the
+//! broker deduplicates on `(sender device, space, request, key)` (§10.1). A prepared header is
+//! never re-signed: a retry resends the same header, and an `epoch-stale` refusal re-encrypts the
+//! same header under the current epoch.
+
+use std::collections::BTreeSet;
+
+use rtk_crypto::{ContentCommitment, EffectKey, FrankingKey};
+use rtk_mls::Group;
+use rtk_proto::{
+    AncestryDigest, Audience, BudgetClaim, CapabilityRef, DerivativePolicy, HeaderBurnClass,
+    IdempotencyKey, Locator, Mention, Payload, PublicHeader, Quote, SealedBody, SendMessage,
+    Signed, SignedAnnotation, SignedHeader, SizeBucket, StateChange,
+};
+use rtk_types::{
+    EffectClass, Generation, Kind, MessageRef, OpClass, Outcome, PrincipalId, RequestId, Seq,
+    SpaceId, ThreadId, Timestamp, WakeLevel,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::endpoint::{Ctx, Endpoint, with_mls};
+use crate::error::{Result, SdkError};
+use crate::space::{self, SpaceRecord};
+use crate::store::{Tx, kind};
+
+/// An outbox entry's ID; it is also the send's idempotency key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OutboxId(pub [u8; 16]);
+
+impl OutboxId {
+    pub(crate) fn key(&self) -> IdempotencyKey {
+        IdempotencyKey(self.0)
+    }
+}
+
+/// Where an outbox entry stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutboxStatus {
+    /// Durably queued, not yet prepared or not yet accepted (`durably-queued`).
+    Queued,
+    /// Accepted and sequenced by the broker.
+    Accepted {
+        /// The sequence number the broker assigned.
+        seq: Seq,
+    },
+    /// A typed refusal that retrying the same send cannot fix.
+    Failed(Outcome),
+}
+
+/// A message to send. Everything sealed (reply, quote, mentions, locators, payload) stays in
+/// the sealed body; the header carries only what the broker enforces or routes on (§6.3).
+pub struct Compose {
+    /// The space.
+    pub space: SpaceId,
+    /// The thread.
+    pub thread: ThreadId,
+    /// The typed content.
+    pub payload: Payload,
+    /// The replied-to message (same space only).
+    pub reply_to: Option<MessageRef>,
+    /// A quote of the replied-to message.
+    pub quote: Option<Quote>,
+    /// The claimed reply-chain length.
+    pub reply_depth: u32,
+    /// Mentions with their text ranges.
+    pub mentions: Vec<Mention>,
+    /// Locators carried as references.
+    pub refs: Vec<Locator>,
+    /// The author's derivative restriction.
+    pub derivative_policy: DerivativePolicy,
+    /// Who receives it.
+    pub audience: Audience,
+    /// The wake level asked for and whom to wake.
+    pub wake: WakeLevel,
+    /// The principals to wake (a subset of the audience; empty when `wake` is `none`).
+    pub wake_targets: BTreeSet<PrincipalId>,
+    /// Burn triggers; `None` takes the space default.
+    pub burn: Option<HeaderBurnClass>,
+    /// The request lineage and authority, for typed requests and their results.
+    pub request: Option<RequestHeader>,
+    /// A claim or request-state transition, with its fencing generation.
+    pub state_change: Option<(StateChange, Generation)>,
+    /// The budget claimed.
+    pub budget_claim: Option<BudgetClaim>,
+}
+
+impl Compose {
+    /// A plain message of `payload` in `thread`.
+    pub fn new(space: SpaceId, thread: ThreadId, payload: Payload) -> Self {
+        Compose {
+            space,
+            thread,
+            payload,
+            reply_to: None,
+            quote: None,
+            reply_depth: 0,
+            mentions: Vec::new(),
+            refs: Vec::new(),
+            derivative_policy: DerivativePolicy::default(),
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+            burn: None,
+            request: None,
+            state_change: None,
+            budget_claim: None,
+        }
+    }
+}
+
+/// The request identity, lineage and authority a request-related message carries.
+pub struct RequestHeader {
+    /// The request.
+    pub request_id: RequestId,
+    /// Its parent; none for a root request.
+    pub parent: Option<(RequestId, AncestryDigest, u32)>,
+    /// The coarse operation class the registry gives the operation.
+    pub op_class: OpClass,
+    /// The effect class (requests only).
+    pub effect_class: Option<EffectClass>,
+    /// The capability token authorizing it.
+    pub capability: Option<CapabilityRef>,
+    /// The request's `effect_key`, for E2/E3 operations.
+    pub effect_key: Option<EffectKey>,
+}
+
+/// The header fields fixed when a message is composed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SendMeta {
+    pub thread: ThreadId,
+    pub kind: Kind,
+    pub op_class: OpClass,
+    pub request_id: RequestId,
+    pub parent_request: Option<RequestId>,
+    pub ancestry_digest: AncestryDigest,
+    pub hop_count: u32,
+    pub claimed_state_change: Option<StateChange>,
+    pub claim_generation: Generation,
+    pub audience: Audience,
+    pub wake_requested: WakeLevel,
+    pub wake_targets: BTreeSet<PrincipalId>,
+    pub budget_claim: Option<BudgetClaim>,
+    pub burn_class: HeaderBurnClass,
+    pub effect_class: Option<EffectClass>,
+    pub capability_ref: Option<CapabilityRef>,
+}
+
+/// What an outbox entry carries besides its body.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum EntryKind {
+    /// An application message.
+    Message,
+    /// An MLS commit, prepared when it was created; merged when the broker accepts it.
+    Commit(Box<space::CommitPurpose>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum EntryState {
+    Queued,
+    Prepared {
+        header: SignedHeader,
+        #[serde(with = "serde_bytes")]
+        mls: Vec<u8>,
+        generation: u64,
+    },
+    Accepted {
+        seq: Seq,
+        annotation: SignedAnnotation,
+        header: SignedHeader,
+    },
+    Failed(Outcome),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct OutboxEntry {
+    pub id: OutboxId,
+    pub space: SpaceId,
+    pub order: u64,
+    pub created_at: Timestamp,
+    pub meta: SendMeta,
+    pub kind: EntryKind,
+    pub state: EntryState,
+}
+
+impl OutboxEntry {
+    pub fn status(&self) -> OutboxStatus {
+        match &self.state {
+            EntryState::Queued | EntryState::Prepared { .. } => OutboxStatus::Queued,
+            EntryState::Accepted { seq, .. } => OutboxStatus::Accepted { seq: *seq },
+            EntryState::Failed(outcome) => OutboxStatus::Failed(outcome.clone()),
+        }
+    }
+}
+
+fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(&order.to_be_bytes());
+    key
+}
+
+pub(crate) fn load(tx: &Tx<'_>, id: OutboxId) -> Result<Option<OutboxEntry>> {
+    let Some(key) = tx.get::<Vec<u8>>(kind::OUTBOX_ID, &id.0)? else {
+        return Ok(None);
+    };
+    tx.get(kind::OUTBOX, &key)
+}
+
+pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
+    let key = entry_key(entry.space, entry.order);
+    tx.put(kind::OUTBOX, &key, entry)?;
+    tx.put(kind::OUTBOX_ID, &entry.id.0, &key)
+}
+
+pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    tx.get_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))
+}
+
+/// Every outbox entry of `space` in FIFO order.
+pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
+    Ok(tx
+        .scan::<OutboxEntry>(kind::OUTBOX, space.as_bytes())?
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect())
+}
+
+fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
+    Ok(tx
+        .last::<OutboxEntry>(kind::OUTBOX, space.as_bytes())?
+        .map_or(1, |(_, entry)| entry.order.saturating_add(1)))
+}
+
+/// Queue a composed message. The body is sealed into the outbox's secret column; nothing is
+/// encrypted to the group until the entry is prepared.
+pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
+    let record = space::load(ctx.tx, compose.space)?;
+    space::require_sendable(&record)?;
+    if compose.wake == WakeLevel::None && !compose.wake_targets.is_empty() {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    let id = OutboxId(ctx.random());
+    let franking = FrankingKey::generate(&mut *ctx.rng);
+    let mut request = compose.request;
+    let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
+    let kind = compose.payload.kind();
+    let mut body = SealedBody::new(compose.payload, franking);
+    body.reply_to = compose.reply_to;
+    body.quote = compose.quote;
+    body.reply_depth = compose.reply_depth;
+    body.mentions = compose.mentions;
+    body.refs = compose.refs;
+    body.derivative_policy = compose.derivative_policy;
+    body.effect_key = effect_key;
+    let (_, plaintext) = body.to_plaintext(&[])?;
+    let (
+        request_id,
+        parent_request,
+        ancestry_digest,
+        hop_count,
+        op_class,
+        effect_class,
+        capability,
+    ) = match request {
+        Some(request) => {
+            let (parent, ancestry, hops) = match request.parent {
+                None => (
+                    None,
+                    AncestryDigest::root(&compose.space, &request.request_id),
+                    0,
+                ),
+                Some((parent, digest, hops)) => (
+                    Some(parent),
+                    AncestryDigest::child(&digest, &request.request_id),
+                    hops.checked_add(1)
+                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+                ),
+            };
+            (
+                request.request_id,
+                parent,
+                ancestry,
+                hops,
+                request.op_class,
+                request.effect_class,
+                request.capability,
+            )
+        }
+        None => {
+            let request_id = RequestId::from_bytes(ctx.random());
+            (
+                request_id,
+                None,
+                AncestryDigest::root(&compose.space, &request_id),
+                0,
+                default_op_class(kind.clone()),
+                None,
+                None,
+            )
+        }
+    };
+    let (claimed_state_change, claim_generation) = match compose.state_change {
+        Some((change, generation)) => (Some(change), generation),
+        None => (None, Generation(0)),
+    };
+    let meta = SendMeta {
+        thread: compose.thread,
+        kind,
+        op_class,
+        request_id,
+        parent_request,
+        ancestry_digest,
+        hop_count,
+        claimed_state_change,
+        claim_generation,
+        audience: compose.audience,
+        wake_requested: compose.wake,
+        wake_targets: compose.wake_targets,
+        budget_claim: compose.budget_claim,
+        burn_class: compose
+            .burn
+            .unwrap_or_else(|| record.policy.default_burn.clone()),
+        effect_class,
+        capability_ref: capability,
+    };
+    let entry = OutboxEntry {
+        id,
+        space: compose.space,
+        order: next_order(ctx.tx, compose.space)?,
+        created_at: ctx.now,
+        meta,
+        kind: EntryKind::Message,
+        state: EntryState::Queued,
+    };
+    store(ctx.tx, &entry)?;
+    ctx.tx.put_with_secret(
+        kind::OUTBOX,
+        &entry_key(entry.space, entry.order),
+        &entry,
+        Some(&plaintext),
+    )?;
+    rtk_env::failpoint!("outbox.after_enqueue")?;
+    Ok(id)
+}
+
+/// The op class a non-request message carries in its header.
+fn default_op_class(kind: Kind) -> OpClass {
+    match kind {
+        Kind::Control | Kind::Interrupt => OpClass::Control,
+        Kind::Reaction | Kind::Progress | Kind::Receipt | Kind::Checkpoint => OpClass::Inform,
+        _ => OpClass::Inform,
+    }
+}
+
+/// Queue an already prepared commit after everything queued before it.
+pub(crate) fn queue_commit(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    header: SignedHeader,
+    mls: Vec<u8>,
+    purpose: space::CommitPurpose,
+) -> Result<OutboxId> {
+    let id = OutboxId(header.statement.idempotency_key.0);
+    let generation = ctx.next_generation()?;
+    let meta = SendMeta {
+        thread: header.statement.thread,
+        kind: header.statement.kind.clone(),
+        op_class: header.statement.op_class,
+        request_id: header.statement.request_id,
+        parent_request: None,
+        ancestry_digest: header.statement.ancestry_digest,
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: Generation(0),
+        audience: header.statement.audience.clone(),
+        wake_requested: WakeLevel::None,
+        wake_targets: BTreeSet::new(),
+        budget_claim: None,
+        burn_class: header.statement.burn_class.clone(),
+        effect_class: None,
+        capability_ref: None,
+    };
+    let entry = OutboxEntry {
+        id,
+        space,
+        order: next_order(ctx.tx, space)?,
+        created_at: ctx.now,
+        meta,
+        kind: EntryKind::Commit(Box::new(purpose)),
+        state: EntryState::Prepared {
+            header,
+            mls,
+            generation,
+        },
+    };
+    store(ctx.tx, &entry)?;
+    Ok(id)
+}
+
+/// The header of a control message that carries no sealed body: an MLS commit (§7.4). Its
+/// AAD binds it to the commit like any other header.
+pub(crate) fn commit_header(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Result<SignedHeader> {
+    let request_id = RequestId::from_bytes(ctx.random());
+    let header = PublicHeader {
+        space: record.space,
+        thread: record.main_thread,
+        sender_device: ctx.inner.device,
+        kind: Kind::Control,
+        op_class: OpClass::Membership,
+        request_id,
+        parent_request: None,
+        ancestry_digest: AncestryDigest::root(&record.space, &request_id),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: Generation(0),
+        size_bucket: SizeBucket(0),
+        audience: Audience::ThreadSubscribers,
+        wake_requested: WakeLevel::None,
+        wake_targets: BTreeSet::new(),
+        budget_claim: None,
+        burn_class: HeaderBurnClass::default(),
+        retention_class: record.policy.retention_class(),
+        effect_class: None,
+        idempotency_key: IdempotencyKey(ctx.random()),
+        content_commitment: ContentCommitment([0; 32]),
+        policy_generation: record.policy.generation,
+        capability_ref: None,
+        prev_link: record.chain_link,
+    };
+    sign_and_link(ctx, record, header)
+}
+
+fn sign_and_link(
+    ctx: &Ctx<'_>,
+    record: &mut SpaceRecord,
+    header: PublicHeader,
+) -> Result<SignedHeader> {
+    let signed = Signed::sign(header, ctx.inner.keys.signing())?;
+    let position = record
+        .chain_position
+        .checked_add(1)
+        .ok_or(SdkError::Invalid("sender chain overflow"))?;
+    record.chain_link = record.chain_link.next(position, &signed)?;
+    record.chain_position = position;
+    Ok(signed)
+}
+
+/// Prepare every queued entry of `space` that can be prepared now: none while a commit of this
+/// device is pending, so nothing is sealed under an epoch about to end.
+pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let mut record = space::load(ctx.tx, space)?;
+    if record.pending_commit.is_some() || !record.is_operational() {
+        return Ok(());
+    }
+    for mut entry in entries(ctx.tx, space)? {
+        if !matches!(entry.state, EntryState::Queued) {
+            continue;
+        }
+        if record.pending_commit.is_some() {
+            break;
+        }
+        let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
+        let body = SealedBody::from_plaintext(&plaintext)?;
+        let (bucket, padded) = body.to_plaintext(&record.policy.buckets)?;
+        let encoded = body.encode()?;
+        let meta = &entry.meta;
+        let mut header = PublicHeader {
+            space,
+            thread: meta.thread,
+            sender_device: ctx.inner.device,
+            kind: meta.kind.clone(),
+            op_class: meta.op_class,
+            request_id: meta.request_id,
+            parent_request: meta.parent_request,
+            ancestry_digest: meta.ancestry_digest,
+            hop_count: meta.hop_count,
+            claimed_state_change: meta.claimed_state_change,
+            claim_generation: meta.claim_generation,
+            size_bucket: bucket,
+            audience: meta.audience.clone(),
+            wake_requested: meta.wake_requested,
+            wake_targets: meta.wake_targets.clone(),
+            budget_claim: meta.budget_claim.clone(),
+            burn_class: meta.burn_class.clone(),
+            retention_class: record.policy.retention_class(),
+            effect_class: meta.effect_class,
+            idempotency_key: entry.id.key(),
+            content_commitment: ContentCommitment([0; 32]),
+            policy_generation: record.policy.generation,
+            capability_ref: meta.capability_ref.clone(),
+            prev_link: record.chain_link,
+        };
+        header.content_commitment =
+            rtk_crypto::commit(&body.franking_key, &header.commitment_input()?, &encoded);
+        let signed = sign_and_link(ctx, &mut record, header)?;
+        let mls = encrypt(ctx, space, &signed, &padded)?;
+        let generation = ctx.next_generation()?;
+        entry.state = EntryState::Prepared {
+            header: signed,
+            mls,
+            generation,
+        };
+        store(ctx.tx, &entry)?;
+    }
+    space::store(ctx.tx, &record)?;
+    Ok(())
+}
+
+fn encrypt(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    header: &SignedHeader,
+    padded: &[u8],
+) -> Result<Vec<u8>> {
+    let group = Group::from_space(space);
+    let signer = ctx.inner.keys.mls();
+    with_mls(ctx, |p, v| Ok(group.encrypt(p, signer, header, padded, v)?))
+}
+
+/// Re-encrypt a prepared entry under the current epoch, keeping its header (after
+/// `epoch-stale`).
+pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
+    let mut entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let EntryState::Prepared {
+        header, generation, ..
+    } = entry.state.clone()
+    else {
+        return Ok(());
+    };
+    if matches!(entry.kind, EntryKind::Commit(_)) {
+        return Ok(());
+    }
+    let record = space::load(ctx.tx, entry.space)?;
+    let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
+    let body = SealedBody::from_plaintext(&plaintext)?;
+    let (_, padded) = body.to_plaintext(&record.policy.buckets)?;
+    let mls = encrypt(ctx, entry.space, &header, &padded)?;
+    entry.state = EntryState::Prepared {
+        header,
+        mls,
+        generation,
+    };
+    store(ctx.tx, &entry)
+}
+
+/// The next frames to send: prepared, unaccepted entries in FIFO order across spaces.
+pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId, SendMessage)>> {
+    let mut out = Vec::new();
+    for space in space::all(ctx.tx)? {
+        prepare_space(ctx, space.space)?;
+        let record = space::load(ctx.tx, space.space)?;
+        if !record.is_operational() {
+            continue;
+        }
+        for entry in entries(ctx.tx, space.space)? {
+            if let EntryState::Prepared {
+                header,
+                mls,
+                generation,
+            } = entry.state
+            {
+                out.push((
+                    entry.id,
+                    SendMessage {
+                        header,
+                        mls,
+                        device_generation: generation,
+                    },
+                ));
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl Endpoint {
+    /// Queue a message. It is `durably-queued` when this returns; a connected
+    /// [`BrokerClient`](crate::BrokerClient) sends it.
+    pub async fn send(&self, compose: Compose) -> Result<OutboxId> {
+        self.run_changed(move |ctx| queue(ctx, compose)).await
+    }
+
+    /// Where an outbox entry stands.
+    pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
+        self.run(move |ctx| {
+            Ok(load(ctx.tx, id)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?
+                .status())
+        })
+        .await
+    }
+
+    /// The sequenced reference of an accepted outbox entry.
+    pub async fn sent_ref(&self, id: OutboxId) -> Result<MessageRef> {
+        self.run(move |ctx| {
+            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            match entry.state {
+                EntryState::Accepted { annotation, .. } => Ok(annotation.statement.message_ref()),
+                EntryState::Failed(outcome) => Err(SdkError::Outcome(outcome)),
+                _ => Err(SdkError::Outcome(Outcome::DurablyQueued)),
+            }
+        })
+        .await
+    }
+}
+
+/// Validate a composed request's E2/E3 key presence the way recipients will (§6.3).
+pub(crate) fn check_effect_key(effect_class: Option<EffectClass>, key: bool) -> Result<()> {
+    let external = matches!(effect_class, Some(EffectClass::E2 | EffectClass::E3));
+    if external != key {
+        return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+    }
+    Ok(())
+}

@@ -1,0 +1,121 @@
+//! The one error type of the endpoint library. Every variant maps to exactly one typed outcome
+//! (§6.5, P8); diagnostics name the failing rule and never carry content, keys or tokens.
+
+use rtk_types::{HasOutcome, Outcome};
+
+/// Why an endpoint operation was refused or did not complete.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SdkError {
+    /// A typed refusal or uncertainty, reported exactly as the PRD names it.
+    #[error("{0}")]
+    Outcome(Outcome),
+    /// Endpoint storage failed; the transaction rolled back.
+    #[error("endpoint storage: {0}")]
+    Store(#[from] rtk_store::StoreError),
+    /// An MLS refusal; the caller's transaction rolled back and the group state was reloaded.
+    #[error("mls: {0}")]
+    Mls(#[from] rtk_mls::Error),
+    /// A wire structure was refused.
+    #[error("protocol: {0}")]
+    Proto(#[from] rtk_proto::ProtoError),
+    /// The broker transport failed.
+    #[error("transport: {0}")]
+    Transport(#[from] rtk_proto::TransportError),
+    /// An identity decision refused.
+    #[error("identity: {0}")]
+    Identity(#[from] rtk_identity::IdentityError),
+    /// A policy decision refused.
+    #[error("policy: {0}")]
+    Policy(#[from] rtk_policy::PolicyError),
+    /// A delivery or effect decision refused.
+    #[error("delivery: {0}")]
+    Delivery(#[from] rtk_delivery::DeliveryError),
+    /// A retention or burn decision refused.
+    #[error("retention: {0}")]
+    Retention(#[from] rtk_retention::Error),
+    /// A cryptographic check failed.
+    #[error("crypto: {0}")]
+    Crypto(#[from] rtk_crypto::CryptoError),
+    /// The device key store failed.
+    #[error("key store: {0}")]
+    KeyStore(#[from] rtk_crypto::KeyStoreError),
+    /// The compute pool refused or lost a job.
+    #[error("compute pool: {0}")]
+    Pool(#[from] rtk_crypto::PoolError),
+    /// An outbound network operation failed.
+    #[error("network: {0}")]
+    Net(#[from] rtk_net::Error),
+    /// A wake decision refused.
+    #[error("wake: {0}")]
+    Wake(rtk_wake::WakeError),
+    /// An encoding failed or stored bytes did not decode.
+    #[error("encoding: {0}")]
+    Codec(#[from] rtk_codec::Error),
+    /// A configured failpoint fired at a persistence boundary.
+    #[error("failpoint {0} fired")]
+    Failpoint(String),
+    /// A local invariant failed; the static text names it.
+    #[error("invalid: {0}")]
+    Invalid(&'static str),
+}
+
+impl SdkError {
+    /// A typed refusal.
+    pub fn outcome_error(outcome: Outcome) -> Self {
+        SdkError::Outcome(outcome)
+    }
+}
+
+impl From<Outcome> for SdkError {
+    fn from(outcome: Outcome) -> Self {
+        SdkError::Outcome(outcome)
+    }
+}
+
+impl From<rtk_wake::WakeError> for SdkError {
+    fn from(error: rtk_wake::WakeError) -> Self {
+        SdkError::Wake(error)
+    }
+}
+
+impl From<rtk_env::FailpointError> for SdkError {
+    fn from(error: rtk_env::FailpointError) -> Self {
+        SdkError::Failpoint(error.name().to_owned())
+    }
+}
+
+impl From<rusqlite::Error> for SdkError {
+    fn from(error: rusqlite::Error) -> Self {
+        SdkError::Store(rtk_store::StoreError::Backend(error.to_string()))
+    }
+}
+
+impl HasOutcome for SdkError {
+    /// The outcome a caller reports. A failpoint is a simulated crash and reports `failed`:
+    /// nothing after it ran.
+    fn outcome(&self) -> Outcome {
+        match self {
+            SdkError::Outcome(outcome) => outcome.clone(),
+            SdkError::Store(error) => error.outcome(),
+            SdkError::Mls(error) => error.outcome(),
+            SdkError::Proto(error) => error.outcome(),
+            SdkError::Transport(error) => error.outcome(),
+            SdkError::Identity(error) => error.outcome(),
+            SdkError::Policy(error) => error.outcome(),
+            SdkError::Delivery(error) => error.outcome(),
+            SdkError::Retention(error) => error.outcome(),
+            SdkError::Crypto(error) => error.outcome(),
+            SdkError::KeyStore(error) => error.outcome(),
+            SdkError::Pool(error) => error.outcome(),
+            SdkError::Net(error) => error.outcome(),
+            SdkError::Wake(error) => error.outcome(),
+            SdkError::Codec(error) => error.outcome(),
+            SdkError::Failpoint(_) => Outcome::Failed,
+            SdkError::Invalid(_) => Outcome::Malformed,
+        }
+    }
+}
+
+/// The result alias used across the library.
+pub type Result<T, E = SdkError> = std::result::Result<T, E>;

@@ -4789,6 +4789,36 @@ dependencies = [
 [[package]]
 name = "rtk-sdk"
 version = "0.1.0"
+dependencies = [
+ "futures",
+ "http",
+ "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-delivery",
+ "rtk-env",
+ "rtk-identity",
+ "rtk-mls",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-retention",
+ "rtk-store",
+ "rtk-testkit",
+ "rtk-types",
+ "rtk-wake",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_bytes",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-secrets"
