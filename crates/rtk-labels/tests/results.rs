@@ -316,6 +316,25 @@ proptest! {
             prop_assert_eq!(parsed.artifact_hash(), &rtk_crypto::sha256(&bytes));
         }
     }
+
+    #[test]
+    fn signed_manifest_mutations_never_panic_or_verify(index in 0usize..65_536, change in 1u8..=255) {
+        let mut rng = SeededRng::from_u64(503);
+        let key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+        let mut manifest = EvidenceManifest::new([1; 32], "sqlite");
+        sign(&mut manifest, &key);
+        let mut bytes = rtk_codec::to_vec(&manifest).unwrap();
+        let index = index % bytes.len();
+        bytes[index] ^= change;
+        let accepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rtk_codec::from_slice::<EvidenceManifest>(&bytes)
+                .ok()
+                .and_then(|decoded| decoded.verify(&key.verifying_key(), &[1; 32], "sqlite").ok())
+                .is_some()
+        }));
+        prop_assert!(accepted.is_ok());
+        prop_assert!(!accepted.unwrap());
+    }
 }
 
 #[test]
