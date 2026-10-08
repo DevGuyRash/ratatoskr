@@ -252,3 +252,24 @@ async fn moving_behind_a_group_copies_every_acknowledged_write() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].ciphertext, vec![1]);
 }
+
+#[tokio::test]
+async fn missing_relocation_destination_is_never_recreated_as_empty_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("source.db");
+    let to = dir.path().join("target.db");
+    let source = SqlitePrimaryStore::open(&from).unwrap();
+    let target = SqlitePrimaryStore::open(&to).unwrap();
+    let space = SpaceId::from_bytes([1; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    source
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    source.move_space_to(&target, space, lease).await.unwrap();
+    drop(target);
+    std::fs::remove_file(&to).unwrap();
+    let router = SqliteShardRouter::new(vec![source]).unwrap();
+    assert!(router.route(space).await.is_err());
+    assert!(!to.exists());
+}

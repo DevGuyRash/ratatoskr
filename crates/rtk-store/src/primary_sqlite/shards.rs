@@ -47,9 +47,33 @@ impl SqliteShardRouter {
                 continue;
             }
             let location = path.clone();
-            let next = tokio::task::spawn_blocking(move || SqlitePrimaryStore::open(location))
-                .await
-                .map_err(|e| StoreError::Backend(e.to_string()))??;
+            let next = tokio::task::spawn_blocking(move || {
+                let database = Database::open_existing(&location, migrate)?;
+                Ok::<_, StoreError>(SqlitePrimaryStore {
+                    database,
+                    path: Some(location),
+                    weights: Arc::default(),
+                })
+            })
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))??;
+            next.database
+                .read(move |db| {
+                    let recorded: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM space_moves WHERE space_id=?1)",
+                            [space.as_bytes()],
+                            |r| r.get(0),
+                        )
+                        .map_err(sqlite_error)?;
+                    if !recorded {
+                        return Err(StoreError::Invalid(
+                            "relocation destination has lost its space state".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+                .await?;
             opened.insert(path, next.clone());
             shard = next;
         }

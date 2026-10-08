@@ -72,6 +72,21 @@ impl Database {
             None => Connection::open_in_memory(),
         }
         .map_err(error)?;
+        Self::from_connection(path, connection, migrate)
+    }
+    pub fn open_existing(
+        path: &Path,
+        migrate: fn(&Connection) -> StoreResult<()>,
+    ) -> StoreResult<Self> {
+        let connection =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
+        Self::from_connection(Some(path), connection, migrate)
+    }
+    fn from_connection(
+        path: Option<&Path>,
+        connection: Connection,
+        migrate: fn(&Connection) -> StoreResult<()>,
+    ) -> StoreResult<Self> {
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(error)?;
