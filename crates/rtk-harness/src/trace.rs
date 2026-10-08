@@ -502,7 +502,10 @@ impl Machines {
                         let result = match refusal {
                             None => JournalResult::DurableApplied,
                             Some(Outcome::Fenced) => JournalResult::Fenced,
-                            Some(Outcome::JournalUnavailable) => JournalResult::Unavailable,
+                            Some(
+                                Outcome::JournalUnavailable
+                                | Outcome::OutcomeUnknown { reason: None },
+                            ) => JournalResult::Unavailable,
                             _ => return Err(Error::Malformed),
                         };
                         Decision::State(m.journal_result(*dedup, result)?)
