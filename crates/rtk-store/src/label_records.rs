@@ -1,7 +1,7 @@
 //! Permanent §3.5 history. The label layer owns the RCE payload; storage preserves its order
-//! and bytes. Appends that must survive broker restore use `ApplyTxn::put_sequenced` from the
-//! journal apply handler; `SequencedTxn::put` is for ordinary local sequencing and has no journal
-//! progress of its own. Replay uses the same key and bytes.
+//! and bytes. Broker label-history and exposure appends must use `ApplyTxn::put_sequenced`
+//! inside the journal apply handler so the record and journal progress commit together.
+//! `SequencedTxn::put` alone cannot satisfy broker restore. Replay uses the same key and bytes.
 use crate::{DedupKey, PrimaryStore, StateTable, StoreResult};
 use rtk_types::SpaceId;
 use std::future::Future;
