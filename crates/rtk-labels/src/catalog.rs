@@ -434,7 +434,16 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
             _ => return Err(Error::invalid("unregistered bridge mode")),
         },
         DisclosurePath::Notify(event)
-            if ["activity", "digest", "mention", "reply"].contains(&event.as_str()) =>
+            if [
+                "new-message",
+                "new-member",
+                "request",
+                "decision-pending",
+                "digest",
+                "mention",
+                "reply",
+            ]
+            .contains(&event.as_str()) =>
         {
             ExposureKind::Notify
         }

@@ -2490,3 +2490,24 @@ fn exported_objects_count_actual_live_expired_revoked_and_rejected_entries() {
     assert_eq!(objects.historical["sealed link"], 2);
     assert!(objects.render().contains("2 expired sealed links"));
 }
+
+#[test]
+fn notify_ledger_paths_accept_the_closed_notice_event_set() {
+    for event in [
+        "new-message",
+        "new-member",
+        "request",
+        "decision-pending",
+        "digest",
+        "mention",
+        "reply",
+    ] {
+        assert_eq!(
+            rtk_labels::catalog::path_for(&DisclosurePath::Notify(event.into()))
+                .unwrap()
+                .kind,
+            rtk_labels::catalog::ExposureKind::Notify
+        );
+    }
+    assert!(rtk_labels::catalog::path_for(&DisclosurePath::Notify("activity".into())).is_err());
+}
