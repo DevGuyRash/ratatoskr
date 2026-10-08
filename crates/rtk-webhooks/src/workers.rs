@@ -1,8 +1,7 @@
 //! A bounded webhook pool, separate from the sequencer's work. No waiting queue or detached
 //! tasks: callers get `overloaded` and leave work in their durable outbox until a later tick.
 use crate::{Error, Result};
-use rtk_net::Origin;
-use rtk_types::{DurationMs, PrincipalId, Timestamp};
+use rtk_types::{DurationMs, PrincipalId, RegistrationId, Timestamp};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -29,7 +28,7 @@ struct Sink {
 #[derive(Default)]
 struct State {
     active: usize,
-    sinks: BTreeMap<Origin, Sink>,
+    sinks: BTreeMap<RegistrationId, Sink>,
     registrants: BTreeMap<PrincipalId, usize>,
 }
 #[derive(Clone)]
@@ -56,7 +55,7 @@ impl Workers {
     }
     pub fn acquire(
         &self,
-        sink: &Origin,
+        sink: RegistrationId,
         registrant: PrincipalId,
         now: Timestamp,
     ) -> Result<Permit> {
@@ -70,10 +69,10 @@ impl Workers {
         {
             return Err(Error::overloaded("webhook worker limit"));
         }
-        if !state.sinks.contains_key(sink) && state.sinks.len() >= self.limits.max_sinks {
+        if !state.sinks.contains_key(&sink) && state.sinks.len() >= self.limits.max_sinks {
             return Err(Error::overloaded("webhook sink limit"));
         }
-        let entry = state.sinks.entry(sink.clone()).or_default();
+        let entry = state.sinks.entry(sink).or_default();
         if now < entry.window {
             return Err(Error::policy("clock regressed"));
         }
@@ -97,49 +96,24 @@ impl Workers {
         *state.registrants.entry(registrant).or_default() += 1;
         Ok(Permit {
             pool: self.clone(),
-            sink: sink.clone(),
+            sink: sink,
             registrant,
-            started: now,
             completed: false,
         })
     }
-    pub fn breaker_open(&self, sink: &Origin, now: Timestamp) -> Result<bool> {
-        let state = self
-            .inner
-            .lock()
-            .map_err(|_| Error::overloaded("webhook pool unavailable"))?;
-        Ok(state
-            .sinks
-            .get(sink)
-            .is_some_and(|s| s.open_until.is_some_and(|until| now < until)))
-    }
-    /// Remove an idle sink only when its registrations have been removed. A live breaker cannot
-    /// be reset by a registrant making another registration for the same origin.
-    pub fn forget_removed_sink(&self, sink: &Origin) -> Result<()> {
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| Error::overloaded("webhook pool unavailable"))?;
-        if state.sinks.get(sink).is_some_and(|s| s.active != 0) {
-            return Err(Error::overloaded("sink in flight"));
-        }
-        state.sinks.remove(sink);
-        Ok(())
-    }
 }
-/// A worker reservation. Cancellation releases it and counts a conservative breaker failure.
+/// A worker reservation. Cancellation releases capacity without changing sink health.
 pub struct Permit {
     pool: Workers,
-    sink: Origin,
+    sink: RegistrationId,
     registrant: PrincipalId,
-    started: Timestamp,
     completed: bool,
 }
 impl Permit {
     pub fn complete(mut self, healthy: bool, now: Timestamp) {
-        self.finish(healthy, now);
+        self.finish(Some(healthy), now);
     }
-    fn finish(&mut self, healthy: bool, now: Timestamp) {
+    fn finish(&mut self, healthy: Option<bool>, now: Timestamp) {
         if self.completed {
             return;
         }
@@ -154,10 +128,10 @@ impl Permit {
             }
             if let Some(entry) = state.sinks.get_mut(&self.sink) {
                 entry.active = entry.active.saturating_sub(1);
-                if healthy {
+                if healthy == Some(true) {
                     entry.failures = 0;
                     entry.open_until = None;
-                } else {
+                } else if healthy == Some(false) {
                     entry.failures = entry.failures.saturating_add(1);
                     if entry.failures >= self.pool.limits.breaker_failures {
                         entry.open_until =
@@ -170,6 +144,29 @@ impl Permit {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.finish(false, self.started);
+        self.finish(None, Timestamp::from_millis(0));
+    }
+}
+
+pub(crate) fn sink_health(
+    response: &core::result::Result<rtk_net::HttpResponse, rtk_net::Error>,
+) -> Option<bool> {
+    match response {
+        Ok(response) => Some(response.status.is_success()),
+        Err(error) => error
+            .response_status
+            .map(|s| (200..300).contains(&s))
+            .or_else(|| {
+                use rtk_net::ErrorKind;
+                matches!(
+                    error.kind,
+                    ErrorKind::Dns
+                        | ErrorKind::Connect
+                        | ErrorKind::Tls
+                        | ErrorKind::Deadline
+                        | ErrorKind::Transport
+                )
+                .then_some(false)
+            }),
     }
 }

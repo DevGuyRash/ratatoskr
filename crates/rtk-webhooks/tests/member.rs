@@ -163,25 +163,33 @@ async fn own_member_frames_are_identical_to_wss_and_cursor_controls_retry() {
 fn worker_limits_and_cancellation_keep_sink_failure_isolated() {
     use rtk_webhooks::workers::Workers;
     let workers = Workers::new(worker_limits()).unwrap();
-    let a = rtk_net::Origin::parse("https://a.example").unwrap();
-    let b = rtk_net::Origin::parse("https://b.example").unwrap();
-    let one = workers.acquire(&a, principal(), common::now()).unwrap();
-    let two = workers.acquire(&a, principal(), common::now()).unwrap();
-    assert!(workers.acquire(&a, principal(), common::now()).is_err());
-    let other = workers.acquire(&b, principal(), common::now()).unwrap();
+    let a = rtk_types::RegistrationId::from_bytes([1; 16]);
+    let b = rtk_types::RegistrationId::from_bytes([2; 16]);
+    let one = workers.acquire(a, principal(), common::now()).unwrap();
+    let two = workers.acquire(a, principal(), common::now()).unwrap();
+    assert!(workers.acquire(a, principal(), common::now()).is_err());
+    let other = workers.acquire(b, principal(), common::now()).unwrap();
     drop(one);
     drop(two);
-    assert!(workers.breaker_open(&a, common::now()).unwrap());
+    workers
+        .acquire(a, principal(), common::now())
+        .unwrap()
+        .complete(false, common::now());
+    workers
+        .acquire(a, principal(), common::now())
+        .unwrap()
+        .complete(false, common::now());
+    assert!(workers.acquire(a, principal(), common::now()).is_err());
     other.complete(true, common::now());
     workers
-        .acquire(&b, principal(), common::now())
+        .acquire(b, principal(), common::now())
         .unwrap()
         .complete(true, common::now());
     let later = common::now().saturating_add(DurationMs::from_mins(1));
-    let probe = workers.acquire(&a, principal(), later).unwrap();
-    assert!(workers.acquire(&a, principal(), later).is_err());
+    let probe = workers.acquire(a, principal(), later).unwrap();
+    assert!(workers.acquire(a, principal(), later).is_err());
     probe.complete(true, later);
-    assert!(!workers.breaker_open(&a, later).unwrap());
+    assert!(workers.acquire(a, principal(), later).is_ok());
 }
 
 #[tokio::test]

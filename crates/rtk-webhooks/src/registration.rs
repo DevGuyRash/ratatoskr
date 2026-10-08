@@ -358,7 +358,7 @@ impl Registration {
             return Err(Error::signature("challenge expired"));
         }
         let destination = https(&challenge.url())?;
-        let permit = workers.acquire(destination.origin(), self.config.registrant, now)?;
+        let permit = workers.acquire(self.config.id, self.config.registrant, now)?;
         let response = network
             .send(
                 HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
@@ -367,7 +367,9 @@ impl Registration {
             )
             .await;
         let now = clock.now();
-        permit.complete(response.as_ref().is_ok_and(|r| r.status.is_success()), now);
+        if let Some(healthy) = crate::workers::sink_health(&response) {
+            permit.complete(healthy, now);
+        }
         let response = response?;
         if !response.status.is_success() || response.body.as_slice() != challenge.token.as_bytes() {
             return Err(Error::signature("origin challenge failed"));

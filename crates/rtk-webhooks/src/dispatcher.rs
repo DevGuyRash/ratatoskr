@@ -344,7 +344,7 @@ impl Dispatcher {
         let destination = crate::registration::https(&registration.config().sink_url)?;
         let reserved = if matches!(decision, AuthorizationDecision::Authorized) {
             Some(self.workers.acquire(
-                destination.origin(),
+                registration.config().id,
                 registration.config().registrant,
                 now,
             )?)
@@ -584,10 +584,13 @@ impl Dispatcher {
         if observation.first_byte_written {
             job.machine.first_byte_written(now)?;
         }
-        permit.complete(
-            observation.status.is_some_and(|s| (200..300).contains(&s)),
-            now,
-        );
+        if let Some(status) = observation.status {
+            permit.complete((200..300).contains(&status), now);
+        } else if observation.first_byte_written
+            || observation.refusal == Some(Outcome::TargetUnavailable)
+        {
+            permit.complete(false, now);
+        }
         job.pending_outcome = Some(PendingOutcome {
             observation,
             withheld: false,
@@ -911,7 +914,7 @@ impl Dispatcher {
         };
         let destination = crate::registration::https(lookup_url)?;
         let permit = self.workers.acquire(
-            destination.origin(),
+            registration.config().id,
             registration.config().registrant,
             self.clock.now(),
         )?;
@@ -929,10 +932,9 @@ impl Dispatcher {
             .network
             .send(request, Limits::webhook(), SendProgress::default())
             .await;
-        permit.complete(
-            response.as_ref().is_ok_and(|r| r.status.is_success()),
-            self.clock.now(),
-        );
+        if let Some(healthy) = crate::workers::sink_health(&response) {
+            permit.complete(healthy, self.clock.now());
+        }
         let result = match &response {
             Ok(response) if response.status.is_success() => {
                 let body: serde_json::Value = serde_json::from_slice(&response.body)

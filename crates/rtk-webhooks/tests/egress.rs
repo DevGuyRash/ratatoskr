@@ -18,6 +18,53 @@ fn keys() -> SigningKeys {
 }
 
 #[tokio::test]
+async fn another_registrations_failed_challenges_do_not_trip_this_sink() {
+    let f = Fixture::new().await;
+    let victim = f.registration(registration::Kind::Egress, 1).await;
+    let mut bad = registration::Registration::propose(
+        config(&f.origin.url, registration::Kind::Egress, 2),
+        checks(),
+        &f.dispatcher.network,
+        f.clock.now(),
+    )
+    .await
+    .unwrap();
+    bad.publish(&f.host, f.clock.now()).await.unwrap();
+    bad.challenge(
+        &f.executor.signer,
+        &mut rtk_crypto::SeededRng::from_u64(1),
+        f.clock.now(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert!(
+            bad.verify_challenge(
+                &f.dispatcher.network,
+                &f.dispatcher.workers,
+                f.clock.as_ref()
+            )
+            .await
+            .is_err()
+        );
+    }
+    let mut signing = keys();
+    let mut job = f.job(&victim, 1, &mut signing).await;
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &victim,
+            &signing,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rtk_crypto::SeededRng::from_u64(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+}
+
+#[tokio::test]
 async fn short_e2_window_is_registered_as_e3_at_most_once() {
     let f = Fixture::new().await;
     let mut cfg = config(&f.origin.url, registration::Kind::Egress, 1);

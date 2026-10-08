@@ -165,7 +165,7 @@ impl MemberDelivery {
             "content-type",
             http::HeaderValue::from_static("application/vnd.ratatoskr.rce"),
         );
-        let permit = workers.acquire(destination.origin(), self.binding.principal, now)?;
+        let permit = workers.acquire(registration.config().id, self.binding.principal, now)?;
         let limits = Limits {
             request_bytes: rtk_proto::MAX_FRAME_LEN,
             ..Limits::webhook()
@@ -175,7 +175,9 @@ impl MemberDelivery {
             || result
                 .as_ref()
                 .is_err_and(|e| e.response_status.is_some_and(|s| (200..300).contains(&s)));
-        permit.complete(received, clock.now());
+        if let Some(healthy) = crate::workers::sink_health(&result) {
+            permit.complete(healthy, clock.now());
+        }
         Ok(if received {
             MemberStatus::Received
         } else {
