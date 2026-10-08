@@ -13,11 +13,13 @@
 //! Execution, including authorization and all domain decisions, belongs to the daemon.
 #![forbid(unsafe_code)]
 
+mod documents;
 pub mod dto;
 mod error;
 pub mod outcomes;
 mod registry;
 mod schema;
+pub use documents::{McpAnnotations, McpTool, mcp_tools, openapi};
 pub use error::{ApiError, ErrorKind};
 pub use registry::{
     Operation, OperationId, OperationSpec, Request, StreamOperation, operation, operations, ops,
