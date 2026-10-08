@@ -62,6 +62,7 @@ mod facts;
 mod keys;
 mod ops;
 mod outbox;
+mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod rejoin;
@@ -96,6 +97,7 @@ pub use ops::{
     ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
 };
 pub use outbox::{Compose, OutboxId, OutboxStatus};
+pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
 pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,

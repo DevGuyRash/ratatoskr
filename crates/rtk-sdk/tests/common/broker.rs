@@ -262,6 +262,94 @@ where
         endpoint.finish_evidence_replay(proof, None).await.unwrap();
     }
 
+    /// Serialize the principal's read counter in the actual primary backend before returning
+    /// the grant. A lost grant consumes an attempt; no other device can reuse its ordinal.
+    pub async fn read_claim(
+        &self,
+        request: rtk_sdk::ReadClaimRequest,
+    ) -> rtk_sdk::Result<Signed<rtk_sdk::ReadClaimGrant>> {
+        let Issuer::Device(device) = request.receipt.statement.issuer() else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let ReceiptSubject::Message(message) = *request.receipt.statement.subject() else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let key = *self
+            .inner
+            .keys
+            .lock()
+            .unwrap()
+            .get(&device)
+            .ok_or(Outcome::NotAdmitted)?;
+        request.receipt.verify(&key)?;
+        let principal = self
+            .inner
+            .state
+            .lock()
+            .await
+            .sessions
+            .values()
+            .find(|s| s.device == device)
+            .map(|s| s.principal)
+            .ok_or(Outcome::NotAdmitted)?;
+        if principal != request.principal {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let items = self
+            .inner
+            .primary
+            .read_space_from(message.space, message.seq, 1)
+            .await?;
+        let deliver: Deliver =
+            rtk_codec::from_slice(&items.first().ok_or(Outcome::NotFound)?.ciphertext)?;
+        if deliver.annotation.statement.message_ref() != message {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let id = DedupKey(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+            "read-claim",
+            message,
+            principal,
+        ))?));
+        let mut tx = self
+            .inner
+            .primary
+            .sequenced(message.space, self.lease())
+            .await?;
+        let mut claims: rtk_retention::copy::ReadClaims =
+            match tx.get(rtk_store::StateTable::Receipts, id).await? {
+                Some(bytes) => rtk_codec::from_slice(&bytes)?,
+                None => rtk_retention::copy::ReadClaims::new(
+                    message,
+                    principal,
+                    &deliver.header.statement.burn_class,
+                )?,
+            };
+        claims.recover_unconfirmed(); // consumed ordinals stay consumed even if the device vanished
+        claims.claim(device)?;
+        let prior = claims.clone();
+        let roster = [(
+            device,
+            rtk_retention::integrity::DeviceAuthority { principal, key },
+        )]
+        .into_iter()
+        .collect();
+        claims.record_attempt(&request.receipt, &roster)?;
+        tx.put(
+            rtk_store::StateTable::Receipts,
+            id,
+            rtk_codec::to_vec(&claims)?,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Signed::sign(
+            rtk_sdk::ReadClaimGrant {
+                prior,
+                receipt: request.receipt,
+            },
+            &self.inner.key,
+        )?)
+    }
+
     /// Sequence a raw send as if a session of `device` had submitted it (a hostile or
     /// non-SDK sender). Returns the broker's answer.
     pub async fn sequence_raw(&self, device: DeviceId, send: SendMessage) -> Frame {

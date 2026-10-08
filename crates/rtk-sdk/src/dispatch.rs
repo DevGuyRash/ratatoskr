@@ -669,22 +669,34 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
     // The per-principal view claim (§8.4): the one permitted attempt is recorded durably, with
     // its signed `dispatch-attempted` receipt, in this transaction, before anything is returned.
     let recorded = if validated.requires_dispatch_record() {
-        // More than one device of this principal holds it: only the device that obtains the
-        // broker's principal-wide claim may dispatch it (§8.4 rule 26). That claim service is
-        // not in this build, so it fails closed instead of letting each device view it once.
-        if ctx.tx.exists(kind::CO_DEVICES, &key)? {
+        let grant = crate::read_claim::take(ctx, message)?;
+        // Several devices share one counter. Only a broker's durably recorded grant can
+        // produce this device's permit; missing coordination remains fail-closed.
+        if ctx.tx.exists(kind::CO_DEVICES, &key)? && grant.is_none() {
             return Ok(Gate::Settled(InboxState::Held(Outcome::CapabilityAbsent)));
         }
-        let mut claims: ReadClaims = match ctx.tx.get(kind::CLAIM, &key)? {
-            Some(claims) => claims,
-            None => ReadClaims::new(message, me, &header.burn_class)?,
+        let (mut claims, receipt) = match grant {
+            Some(grant) => (grant.prior, grant.receipt),
+            None => {
+                let mut claims: ReadClaims = match ctx.tx.get(kind::CLAIM, &key)? {
+                    Some(claims) => claims,
+                    None => ReadClaims::new(message, me, &header.burn_class)?,
+                };
+                if claims.consumed() {
+                    receive::burn_copy(ctx, message.space, message.seq)?;
+                    return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
+                }
+                claims.claim(ctx.inner.device)?;
+                (
+                    claims,
+                    receive::device_receipt(ctx, ReceiptKind::DispatchAttempted, message)?,
+                )
+            }
         };
         if claims.consumed() {
             receive::burn_copy(ctx, message.space, message.seq)?;
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
-        claims.claim(ctx.inner.device)?;
-        let receipt = receive::device_receipt(ctx, ReceiptKind::DispatchAttempted, message)?;
         let roster = roster(ctx.tx, ctx.now)?;
         let permit = claims.record_attempt(&receipt, &roster)?;
         // A recorded view is rollback-sensitive state: the monotonic generation moves with it,
@@ -1133,6 +1145,7 @@ impl SealedBodyView {
 /// At startup: an attempt recorded but never confirmed is `view-consumed-unconfirmed` and is
 /// never re-injected (§8.4).
 pub(crate) fn recover_claims(tx: &Tx<'_>) -> Result<()> {
+    crate::read_claim::recover(tx)?;
     let claims: Vec<(Vec<u8>, ReadClaims)> = tx.scan(kind::CLAIM, &[])?;
     for (key, mut claim) in claims {
         if claim.recover_unconfirmed().is_some() {
