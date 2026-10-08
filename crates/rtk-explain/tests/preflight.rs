@@ -344,7 +344,6 @@ fn published_wake_and_notification_gates_match_dispatch_composition() {
                     a.recipients.get_mut(&principal(2)).unwrap().flags = NotificationFlags {
                         mentioned: true,
                         replied_to: true,
-                        ..Default::default()
                     };
                     let (decision, ceiling) = match result {
                         ConsentResult::Allow { ceiling } => (ConsentDecision::Allow, ceiling),
@@ -453,7 +452,6 @@ fn published_wake_and_notification_gates_match_dispatch_composition() {
                         NotificationFlags {
                             mentioned: mention_allowed,
                             replied_to: reply_allowed,
-                            ..Default::default()
                         },
                     );
                     assert_eq!(recipient.wake.as_ref(), Some(&grant));
