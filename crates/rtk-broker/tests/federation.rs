@@ -32,6 +32,7 @@ on_both! {
     a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
     broker_processes_federate_from_their_configuration => configured_processes;
     the_peer_listener_bounds_its_connections => peer_listener_bound;
+    a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
 }
 
 /// Two brokers: A (the world's, homing `env.org`, hosting `a.example`) and B (homing its own
@@ -145,6 +146,78 @@ async fn peer_listener_bound(env: Env) {
     }
     assert!(a.running.peered(fake.id), "the live link is unaffected");
     drop(fake);
+    a.stop().await;
+}
+
+/// A question to a peer (here a handle lookup through the peer hosting its domain) waits for
+/// the answer only while the link that carried it is up: when a peer that left it unanswered
+/// drops the link, the asker gets the uniform not-found at once, not after the answer
+/// deadline.
+async fn unanswered_question(env: Env) {
+    let ca = PeerCa::new();
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let f_org = Org::new(false);
+    let key = FakePeer::key_below(a_site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [f_org.id].into(),
+        handle_domains: ["f.example".to_owned()].into(),
+    };
+    let a = a_site
+        .start(
+            &env,
+            vec![pin],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), f_org.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let mut fake = FakePeer::connect(&a_site, &ca, &cert, key, None).await;
+    wait_peered(&a, fake.id).await;
+
+    let https = Https::new(a.addr, &env.ca);
+    let baseline = https
+        .request(
+            "POST",
+            "/v1/kt/lookup",
+            rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(
+                rtk_types::PrincipalId::from_bytes(random16()),
+            ))
+            .unwrap(),
+            &[],
+        )
+        .await;
+    let asked = tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
+        let reply = https
+            .request(
+                "POST",
+                "/v1/kt/lookup",
+                rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle("eve@f.example".into()))
+                    .unwrap(),
+                &[],
+            )
+            .await;
+        (reply, started.elapsed())
+    });
+    let question = fake.recv(WAIT).await;
+    assert!(
+        matches!(question, Some(PeerMessage::Lookup { .. })),
+        "the lookup reached the hosting peer: {question:?}"
+    );
+    drop(fake);
+    let (reply, waited) = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
+    assert_eq!(reply.status, 404);
+    assert_eq!(reply.body, baseline.body, "the uniform not-found");
+    assert!(
+        waited < Duration::from_secs(10),
+        "the asker stopped waiting with the link, after {waited:?}"
+    );
     a.stop().await;
 }
 

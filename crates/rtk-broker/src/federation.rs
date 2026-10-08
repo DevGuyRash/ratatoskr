@@ -82,6 +82,9 @@ const ROUTES: usize = 65_536;
 const MAX_MESSAGE: usize = 8 << 20;
 /// Requests, locate queries and lookups one link runs at once.
 const IN_FLIGHT: usize = 256;
+/// Questions this broker waits on answers to at once, across its links; past it a question is
+/// not asked (the caller gets no answer at once).
+const PENDING: usize = 4_096;
 
 /// The statement class of a peer hello, signed with the broker key.
 pub const PEER_HELLO: StatementClass =
@@ -342,7 +345,10 @@ pub(crate) struct Federation {
     links: Mutex<BTreeMap<BrokerId, Link>>,
     link_epoch: AtomicU64,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<PeerMessage>>>,
+    /// The questions waiting for an answer, with the peer asked. An entry leaves when its
+    /// answer arrives, when its asker stops waiting (whatever the reason), or when the link to
+    /// that peer goes down.
+    pending: Mutex<HashMap<u64, (BrokerId, oneshot::Sender<PeerMessage>)>>,
     routes: Mutex<HashMap<SpaceId, BrokerId>>,
     /// Proxied sessions of peer-homed devices, by peer and device.
     proxied: Mutex<HashMap<(BrokerId, DeviceId), Proxied>>,
@@ -500,7 +506,9 @@ impl Federation {
         }
     }
 
-    /// Ask `peer` and wait for the answer.
+    /// Ask `peer` and wait for the answer: within one deadline for queueing the question and
+    /// waiting for its answer, `None` when there is no answer by then, the link goes down, or
+    /// too many questions are already waiting.
     async fn ask(
         &self,
         peer: BrokerId,
@@ -508,27 +516,31 @@ impl Federation {
     ) -> Option<PeerMessage> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, reply);
-        let answered = if self.send(peer, build(id)).await {
-            tokio::time::timeout(ANSWER_WAIT, answer)
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            None
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.len() >= PENDING {
+                return None;
+            }
+            pending.insert(id, (peer, reply));
+        }
+        // Forget the question however this ends, including when the asker is cancelled.
+        let _forget = Forget {
+            federation: self,
+            id,
         };
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        answered
+        tokio::time::timeout(ANSWER_WAIT, async {
+            if !self.send(peer, build(id)).await {
+                return None;
+            }
+            answer.await.ok()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     fn answer(&self, id: u64, message: PeerMessage) {
-        if let Some(reply) = self
+        if let Some((_, reply)) = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -687,6 +699,22 @@ impl Federation {
                 tracing::warn!("federation priority lane full; revocation resent on reconnect");
             }
         }
+    }
+}
+
+/// Removes a question from the pending table when its asker stops waiting.
+struct Forget<'a> {
+    federation: &'a Federation,
+    id: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.federation
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -1158,6 +1186,12 @@ where
         let mut links = federation.links.lock().unwrap_or_else(|e| e.into_inner());
         if links.get(&peer).is_some_and(|link| link.epoch == epoch) {
             links.remove(&peer);
+            // No answer can come over a link that is gone: its askers stop waiting now.
+            federation
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, (asked, _)| *asked != peer);
         }
     }
     let ended: Vec<Proxied> = {
