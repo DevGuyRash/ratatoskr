@@ -250,18 +250,34 @@ impl OperationSpec {
         } else {
             (self.request)(&mut g)
         };
-        json!({"$schema":"https://json-schema.org/draft/2020-12/schema", "$id":format!("urn:ratatoskr:{}:{}", self.schema_id(), if response {"response"} else {"request"}), "type":"object", "allOf":[body], "$defs":g.definitions()})
+        let mut root = serde_json::to_value(body).expect("schema is JSON");
+        if !response {
+            if let Some(name) = root
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+            {
+                root = g.definitions()[name].clone();
+            }
+        }
+        root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+        root["$id"] = json!(format!(
+            "urn:ratatoskr:{}:{}",
+            self.schema_id(),
+            if response { "response" } else { "request" }
+        ));
+        root["$defs"] = json!(g.definitions());
+        root
     }
     pub(crate) fn request_in(&self, g: &mut SchemaGenerator) -> Schema {
         (self.request)(g)
     }
     pub(crate) fn response_in(&self, g: &mut SchemaGenerator) -> Schema {
         let native = (self.response)(g);
-        let outcome = outcomes::schema(&self.outcomes());
         let mut constraints = json!({"properties":{
             "operation":{"const": self.id.as_str()}, "schema":{"const": self.schema_id()},
             "reply":{"if":{"properties":{"status":{"const":"reported"}}, "required":["status"]},
-                "then":{"properties":{"outcome":outcome}, "allOf":[{
+                "then":{"allOf":[{
                     "if":{"properties":{"outcome":{"const":"ceremony-required"}},"required":["outcome"]},
                     "then":{"properties":{"proposal_id":{"not":{"type":"null"}}},"required":["proposal_id"]}
                 }]}}

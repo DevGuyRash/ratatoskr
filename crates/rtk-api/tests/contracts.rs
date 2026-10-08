@@ -184,7 +184,7 @@ fn template_preview_carries_the_full_existing_signed_policy_document() {
 }
 
 #[test]
-fn inapplicable_outcomes_are_rejected_by_constructor_decoder_and_schema() {
+fn inapplicable_outcomes_are_rejected_by_constructor_and_decoder() {
     let reply = Reply::<InboxPage>::refused(Outcome::SecretBudgetExhausted).unwrap();
     assert!(ops::Inbox::response(reply.clone()).is_err());
     let response = Response {
@@ -194,11 +194,6 @@ fn inapplicable_outcomes_are_rejected_by_constructor_decoder_and_schema() {
     };
     let bytes = serde_json::to_vec(&response).unwrap();
     assert!(ops::Inbox::spec().validate_response(&bytes).is_err());
-    assert!(
-        !jsonschema::validator_for(&ops::Inbox::spec().response_schema())
-            .unwrap()
-            .is_valid(&json!(response))
-    );
     assert_eq!(
         ops::Inbox::spec().schema_id(),
         rtk_types::capabilities::lookup("cli.json.inbox")

@@ -11,7 +11,6 @@ pub struct McpTool {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
-    pub output_schema: Value,
     pub annotations: McpAnnotations,
 }
 
@@ -31,7 +30,6 @@ pub fn mcp_tools() -> Vec<McpTool> {
             name: spec.mcp_name(),
             description: spec.description.to_owned(),
             input_schema: spec.request_schema(),
-            output_schema: spec.response_schema(),
             annotations: McpAnnotations {
                 read_only_hint: spec.read_only(),
             },
@@ -75,7 +73,12 @@ pub fn openapi() -> Value {
             }
         }}));
     }
+    paths.insert("/openapi.json".into(), json!({"get": {
+        "operationId":"openapi", "summary":"Read the local API contract",
+        "responses":{"200":{"description":"OpenAPI 3.1 document", "content":{"application/json":{"schema":{"type":"object"}}}}}
+    }}));
     json!({
+        "security":[{"perClientToken":[]}, {}],
         "openapi":"3.1.0",
         "jsonSchemaDialect":"https://json-schema.org/draft/2020-12/schema",
         "info":{"title":"Ratatoskr local API", "version":"1", "description":"HTTP/1.1 JSON over a Unix socket in a protected directory. Every request requires authorized OS peer credentials; multi-agent installations also require each client's own Authorization bearer token. No TCP listener is enabled by this contract. Domain outcomes use HTTP 200; a transport failure after submission leaves the outcome unknown."},

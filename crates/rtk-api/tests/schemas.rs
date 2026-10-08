@@ -33,14 +33,16 @@ fn every_operation_has_the_same_http_mcp_and_json_contract() {
     let api = openapi();
     let tools = mcp_tools();
     assert_eq!(api["openapi"], "3.1.0");
-    assert_eq!(api["paths"].as_object().unwrap().len(), operations().len());
+    assert_eq!(
+        api["paths"].as_object().unwrap().len(),
+        operations().len() + 1
+    );
     assert_eq!(tools.len(), operations().len());
     let mut names = BTreeSet::new();
     for (spec, tool) in operations().iter().zip(tools) {
         assert_eq!(rtk_api::operation_for_tool(&tool.name).unwrap().id, spec.id);
         assert!(names.insert(tool.name));
         assert_eq!(tool.input_schema, spec.request_schema());
-        assert_eq!(tool.output_schema, spec.response_schema());
         let route = &api["paths"][spec.path()]["post"];
         assert_eq!(route["operationId"], spec.id.as_str());
         assert_eq!(route["x-rtk-json-capability"], json!(spec.schema_id()));
@@ -51,7 +53,7 @@ fn every_operation_has_the_same_http_mcp_and_json_contract() {
         };
         assert!(route["responses"]["200"]["content"].get(mime).is_some());
         jsonschema::validator_for(&tool.input_schema).unwrap();
-        let validator = jsonschema::validator_for(&tool.output_schema).unwrap();
+        let validator = jsonschema::validator_for(&spec.response_schema()).unwrap();
         // Every documented refusal must be representable on every surface.
         for family in spec.outcomes() {
             for outcome in family.examples() {
@@ -84,4 +86,32 @@ fn schemas_match_real_dtos_and_reject_wrong_ids_or_ceremony() {
     assert!(validator.is_valid(&reply));
     reply["operation"] = json!("inbox");
     assert!(!validator.is_valid(&reply));
+}
+
+#[test]
+fn mcp_exposes_root_parameters_without_repeated_output_schemas() {
+    let tools = mcp_tools();
+    let ack = tools.iter().find(|t| t.name == "ack").unwrap();
+    assert!(ack.input_schema["properties"].get("message").is_some());
+    for tool in &tools {
+        assert!(
+            serde_json::to_value(tool)
+                .unwrap()
+                .get("outputSchema")
+                .is_none()
+        );
+    }
+    assert!(serde_json::to_vec(&tools).unwrap().len() < 600_000);
+}
+
+#[test]
+fn openapi_is_valid_against_the_official_31_document_schema() {
+    // OpenAPI Initiative schema, pinned by $id in the fixture; no network resolution.
+    let schema: Value = serde_json::from_str(include_str!("golden/openapi-meta.json")).unwrap();
+    let api = openapi();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let errors: Vec<_> = validator.iter_errors(&api).map(|e| e.to_string()).collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert_eq!(api["security"], json!([{"perClientToken":[]}, {}]));
+    assert!(api["paths"]["/openapi.json"]["get"].is_object());
 }

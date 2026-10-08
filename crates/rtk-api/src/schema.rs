@@ -85,7 +85,7 @@ macro_rules! integers {
 integers!(Seq, Generation, Timestamp, DurationMs);
 impl WireSchema for CapabilityId {
     fn schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type":"string", "minLength":1, "maxLength":128, "pattern":"^[a-z](?:[a-z0-9_/-]|\\.(?!\\.))*[a-z0-9]$|^[a-z]$"})
+        json_schema!({"type":"string", "minLength":1, "maxLength":128, "pattern":"^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$"})
     }
 }
 impl WireSchema for Outcome {
