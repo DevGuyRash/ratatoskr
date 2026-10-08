@@ -178,6 +178,16 @@ pub(crate) fn with_mls<T>(
     ctx: &mut Ctx<'_>,
     apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    with_mls_read(ctx, apply)
+}
+
+/// Inspect public group state while startup comparison is pending. Callers must not encrypt,
+/// decrypt, or merge through this path.
+pub(crate) fn with_mls_read<T>(
+    ctx: &mut Ctx<'_>,
+    apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
     let tx = ctx.tx;
     let now = ctx.now;
     let inner = ctx.inner;

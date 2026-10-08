@@ -832,6 +832,9 @@ fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> R
 /// sequencer generation, and route it as this device's own message, a header-only item, a
 /// commit, or an application message through steps 1–5.
 fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> Result<Processed> {
+    if crate::recovery_evidence::require_ready(ctx).is_err() {
+        return Ok(Processed::Wait);
+    }
     let annotation = deliver.annotation.clone();
     let header = deliver.header.clone();
     let statement = annotation.statement.clone();

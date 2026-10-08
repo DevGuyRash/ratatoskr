@@ -62,6 +62,7 @@ mod keys;
 mod ops;
 mod outbox;
 mod receive;
+mod recovery_evidence;
 mod rejoin;
 mod request;
 mod space;
@@ -94,6 +95,9 @@ pub use ops::{
 };
 pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
+pub use recovery_evidence::{
+    DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
+};
 pub use rejoin::{RejoinState, StartupState};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,

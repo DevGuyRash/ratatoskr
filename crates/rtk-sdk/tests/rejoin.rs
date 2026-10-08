@@ -12,6 +12,217 @@ use rtk_proto::{DispatchPayload, HeaderBurnClass, Payload, PrincipalKind, TextPa
 use rtk_sdk::{BrokerClient, Compose, InboxState, SdkError, SpaceState, StartupState};
 use rtk_types::{BurnClass, BurnTrigger, HasOutcome, Outcome};
 
+#[tokio::test]
+async fn startup_process_child() {
+    let Some(dir) = std::env::var_os("RTK_SDK_STARTUP_PROBE") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let machine = rtk_crypto::MachineId::detect().unwrap();
+    let unlock = rtk_crypto::MachineKey::load_or_create(&dir.join("machine-key")).unwrap();
+    let keys = rtk_crypto::FileKeyStore::open(
+        &dir.join("keys"),
+        rtk_crypto::Unlock::MachineKey(&unlock),
+        &machine,
+    )
+    .unwrap();
+    let pki = common::system_pki();
+    let mut config = pki.config(std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new()), 3972);
+    config.keystore = std::sync::Arc::new(keys);
+    let endpoint = rtk_sdk::Endpoint::open(
+        rtk_store::EndpointStore::open(dir.join("restored.db")).unwrap(),
+        config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(endpoint.startup_state(), StartupState::Synchronizing);
+    assert_eq!(
+        endpoint
+            .require_fresh_authority()
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let challenge = endpoint.startup_challenge().await.unwrap();
+    let evidence = rtk_proto::Signed::sign(
+        rtk_sdk::StartupEvidence {
+            device: endpoint.device(),
+            nonce: challenge.nonce,
+            generation: challenge.local.statement.generation + 1,
+            at: pki.now(),
+            epochs: challenge
+                .local
+                .statement
+                .epochs
+                .into_iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space,
+                    epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint
+            .synchronize_startup(evidence, Vec::new())
+            .await
+            .unwrap(),
+        StartupState::Restored
+    );
+    for space in endpoint.spaces().await.unwrap() {
+        let info = endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, SpaceState::Rejoining);
+        assert!(info.devices.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_new_process_rejects_a_whole_machine_snapshot_before_using_its_ratchet() {
+    use rtk_crypto::KeyStore;
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 3971, PrincipalKind::Human).await;
+    member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let unlock = rtk_crypto::MachineKey::load_or_create(&dir.path().join("machine-key")).unwrap();
+    {
+        let keys = rtk_crypto::FileKeyStore::create(
+            &dir.path().join("keys"),
+            rtk_crypto::Unlock::MachineKey(&unlock),
+            rtk_crypto::Argon2Params::default(),
+            &rtk_crypto::MachineId::detect().unwrap(),
+        )
+        .unwrap();
+        keys.put_signing_key(
+            rtk_sdk::DEVICE_KEY,
+            &member
+                .keystore
+                .signing_key(rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        keys.put_agreement_key(
+            rtk_sdk::WRAP_KEY,
+            &member
+                .keystore
+                .agreement_key(rtk_sdk::WRAP_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        while keys.state_counter() < member.keystore.state_counter() {
+            keys.advance_state_counter().unwrap();
+        }
+    }
+    std::fs::write(dir.path().join("restored.db"), member.snapshot()).unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "startup_process_child", "--nocapture"])
+        .env("RTK_SDK_STARTUP_PROBE", dir.path())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(WAIT, child.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn a_reopened_database_needs_fresh_signed_evidence_before_mls_can_run() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 3901, PrincipalKind::Human).await;
+    let _space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let recorded = member.endpoint.device_state().await.unwrap().statement;
+    let endpoint = rtk_sdk::Endpoint::open(
+        rtk_store::EndpointStore::open(&member.db).unwrap(),
+        pki.config(member.keystore.clone(), 3902),
+    )
+    .await
+    .unwrap();
+    assert_eq!(endpoint.startup_state(), StartupState::Synchronizing);
+    assert_eq!(
+        endpoint
+            .require_fresh_authority()
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert!(
+        endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                rtk_sdk::SpaceKind::Solo
+            )
+            .await
+            .is_err(),
+        "uncompared state must never advance a ratchet"
+    );
+    let challenge = endpoint.startup_challenge().await.unwrap();
+    let evidence = rtk_proto::Signed::sign(
+        rtk_sdk::StartupEvidence {
+            device: recorded.device,
+            nonce: challenge.nonce,
+            generation: recorded.generation,
+            at: pki.now(),
+            epochs: recorded
+                .epochs
+                .iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space: *space,
+                    epoch: *epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint
+            .synchronize_startup(evidence.clone(), Vec::new())
+            .await
+            .unwrap(),
+        StartupState::Normal
+    );
+    assert!(
+        endpoint
+            .synchronize_startup(evidence, Vec::new())
+            .await
+            .is_err(),
+        "a startup response is single-use"
+    );
+    endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
     let pki = common::system_pki();
@@ -126,9 +337,9 @@ async fn a_whole_machine_restore_is_caught_by_the_endpoints_own_messages() {
     b.wait_accepted(id, WAIT).await.unwrap();
     b.close().await;
 
-    // Both come back: the counter agrees with the database, so startup sees nothing.
+    // Both come back: authenticated broker evidence catches the rollback before MLS is used.
     bob.restore_with_keystore(&pki, &snapshot, keystore).await;
-    assert_eq!(bob.endpoint.startup_state(), StartupState::Normal);
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
     // The broker shows Bob his own message, which his state does not know: a restore.
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();

@@ -1332,7 +1332,7 @@ fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
     let snapshot = if record.state == SpaceState::Rejoining {
         None
     } else {
-        with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v).ok()))?
+        crate::endpoint::with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v).ok()))?
     };
     let (epoch, roster) = match snapshot {
         Some(snapshot) => (snapshot.epoch, snapshot.members),

@@ -795,6 +795,7 @@ enum Pass {
 /// the pass ends after gating [`DISPATCH_BATCH`] entries. Automation skips, without consuming,
 /// the entries of a space whose automation is paused, the whole space at once.
 fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
+    crate::recovery_evidence::require_ready(ctx)?;
     let mut gated = 0;
     loop {
         let page: Vec<(Vec<u8>, ())> =
@@ -868,6 +869,7 @@ impl Endpoint {
     /// A gate that settles the entry (burned, held) commits that state before refusing.
     pub async fn dispatch(&self, message: MessageRef) -> Result<Dispatched> {
         self.run_changed(move |ctx| {
+            crate::recovery_evidence::require_ready(ctx)?;
             let mut entry =
                 inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             // An agent reading a message is automation: a warning in the space pauses it
@@ -934,6 +936,7 @@ impl Endpoint {
         args: Vec<u8>,
     ) -> Result<()> {
         self.run(move |ctx| {
+            crate::recovery_evidence::require_ready(ctx)?;
             let record = space::load(ctx.tx, executing.space)?;
             // A warning pauses automation; a stop-execution andon interrupts running work at its
             // next tool call (§20, §14.5).

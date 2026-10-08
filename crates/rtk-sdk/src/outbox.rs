@@ -576,6 +576,9 @@ fn sign_and_link(
 /// Prepare every queued entry of `space` that can be prepared now: none while a commit of this
 /// device is pending, so nothing is sealed under an epoch about to end.
 pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if crate::recovery_evidence::require_ready(ctx).is_err() {
+        return Ok(());
+    }
     let mut record = space::load(ctx.tx, space)?;
     if record.pending_commit.is_some() || !record.is_operational() {
         return Ok(());
@@ -714,6 +717,9 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
 pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId, SendMessage)>> {
+    if crate::recovery_evidence::require_ready(ctx).is_err() {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     for space in space::all(ctx.tx)? {
         erase(ctx, space.space)?;

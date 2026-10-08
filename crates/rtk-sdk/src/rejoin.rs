@@ -26,6 +26,8 @@ pub enum StartupState {
     NotEnrolled,
     /// Normal operation.
     Normal,
+    /// A reopened database awaits authenticated broker and peer generation evidence.
+    Synchronizing,
     /// The database was restored: MLS state was discarded, every space is rejoining, and no
     /// E2/E3 attempt or secret use starts until resynchronization completes.
     Restored,
@@ -91,7 +93,7 @@ pub(crate) fn startup(
         SafeRejoinDecision::Normal | SafeRejoinDecision::BrokerRegressed => {
             crate::dispatch::recover_claims(tx)?;
             facts::resume_burn_feeds(tx)?;
-            Ok(StartupState::Normal)
+            Ok(StartupState::Synchronizing)
         }
         SafeRejoinDecision::Restored | SafeRejoinDecision::ReadmissionRequired => {
             tracing::warn!(target: "rtk_sdk", "restored endpoint detected; discarding MLS state");

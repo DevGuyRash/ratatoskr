@@ -549,6 +549,7 @@ impl EffectRunner {
         let decided = self
             .endpoint
             .run(move |ctx| {
+                crate::recovery_evidence::require_ready(ctx)?;
                 let record = space::load(ctx.tx, message.space)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
                 let authority = crate::dispatch::revalidate(ctx, &record, message).map(|_| ());

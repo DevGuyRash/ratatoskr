@@ -151,7 +151,10 @@ impl Endpoint {
     /// Apply the stale-authority gate before a service starts an effect, uses a secret, or
     /// creates an exposure. Service adapters call it again at the actual action boundary.
     pub async fn require_fresh_authority(&self) -> Result<()> {
-        self.run(|ctx| crate::facts::require_fresh_authority(ctx.tx, ctx.now))
-            .await
+        self.run(|ctx| {
+            crate::recovery_evidence::require_ready(ctx)?;
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)
+        })
+        .await
     }
 }
