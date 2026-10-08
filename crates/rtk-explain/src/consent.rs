@@ -24,10 +24,45 @@ impl PublishedRules {
         }
     }
 
-    /// The publication-safe view used by `rtk consent ls` and `rtk explain consent`.
+    /// The publication-safe view used by `rtk explain consent`.
     pub fn manifest(&self) -> Option<&ConsentManifest> {
         self.manifest.as_ref()
     }
+}
+
+/// One live standing allowance in the owner's private manifest (§12.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StandingAllowance {
+    pub rule: rtk_proto::ConsentRule,
+    /// Role and org audiences may grow as membership changes without a manifest edit.
+    pub grows_with_membership: bool,
+    /// Age is measured from this manifest version's signed issuance time.
+    pub older_than_30_days: bool,
+}
+
+/// Owner-authorized `consent ls`; unlike preflight, this accepts the private manifest.
+/// Lists every unexpired allow, including allowances currently masked by an ask or deny.
+/// The current rule vocabulary has only expiry, not time-based widening predicates; expiry
+/// cannot enlarge the allowed set (expired denials/ceilings remain ask in the policy evaluator).
+/// World-dependent audience growth over time is flagged by `grows_with_membership`.
+pub fn list(manifest: &ConsentManifest, now: Timestamp) -> Vec<StandingAllowance> {
+    manifest
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.decision() == rtk_proto::ConsentDecision::Allow
+                && rule.expiry().is_some_and(|expiry| now <= expiry)
+        })
+        .map(|rule| StandingAllowance {
+            rule: rule.clone(),
+            grows_with_membership: matches!(
+                rule.subject(),
+                rtk_proto::ConsentSubject::Role { .. } | rtk_proto::ConsentSubject::Org(_)
+            ),
+            older_than_30_days: now.saturating_since(manifest.issued_at)
+                > rtk_types::DurationMs::from_days(30),
+        })
+        .collect()
 }
 
 /// Calls exactly the public policy evaluator, including published defaults and `Unknown`.

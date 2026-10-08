@@ -90,3 +90,132 @@ fn published_ask_is_a_ceremony_hold_and_private_consent_stays_unknown() {
     assert!(report.recipients[0].consent_decision.is_none());
     assert_eq!(report.recipients[0].consent_outcome, Some(Outcome::Unknown));
 }
+
+#[test]
+fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
+    use rtk_proto::*;
+    use rtk_types::*;
+    let issued_at = Timestamp::UNIX_EPOCH;
+    let space = SpaceId::from_bytes([1; 16]);
+    let rule = |subject, decision, expiry| {
+        ConsentRule::new(
+            subject,
+            ConsentAction::Contact,
+            decision,
+            None,
+            ConsentScope::Global,
+            expiry,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let expires = issued_at.saturating_add(DurationMs::from_days(60));
+    let manifest = ConsentManifest {
+        principal: principal(2),
+        version: 1,
+        base_version: None,
+        issued_at,
+        rules: vec![
+            rule(
+                ConsentSubject::Role {
+                    space,
+                    role: "responders".into(),
+                },
+                ConsentDecision::Allow,
+                Some(expires),
+            ),
+            rule(
+                ConsentSubject::Principal(principal(3)),
+                ConsentDecision::Allow,
+                Some(expires),
+            ),
+            rule(
+                ConsentSubject::Org(OrgId::from_bytes([1; 16])),
+                ConsentDecision::Allow,
+                Some(expires),
+            ),
+            rule(
+                ConsentSubject::Principal(principal(4)),
+                ConsentDecision::Deny,
+                None,
+            ),
+            rule(
+                ConsentSubject::Anyone,
+                ConsentDecision::Allow,
+                Some(issued_at),
+            ),
+        ],
+    };
+    let at_30 = issued_at.saturating_add(DurationMs::from_days(30));
+    let allowances = list(&manifest, at_30);
+    assert_eq!(allowances.len(), 3);
+    assert_eq!(
+        allowances
+            .iter()
+            .map(|a| a.rule.clone())
+            .collect::<Vec<_>>(),
+        manifest.rules[..3]
+    );
+    assert_eq!(
+        allowances
+            .iter()
+            .map(|a| a.grows_with_membership)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert!(allowances.iter().all(|a| !a.older_than_30_days));
+    assert!(
+        list(&manifest, at_30.saturating_add(DurationMs::from_millis(1)))
+            .iter()
+            .all(|a| a.older_than_30_days)
+    );
+    assert_eq!(list(&manifest, expires).len(), 3);
+    assert!(
+        list(
+            &manifest,
+            expires.saturating_add(DurationMs::from_millis(1))
+        )
+        .is_empty()
+    );
+    let mut world = ConsentWorld {
+        sender: Some(principal(1)),
+        ..Default::default()
+    };
+    let before = rtk_policy::evaluate_private_consent(
+        at_30,
+        Some(&manifest),
+        ConsentAction::Contact,
+        &world,
+        PrincipalKind::Human,
+        None,
+    );
+    assert!(!before.is_allow());
+    world.sender_roles.insert((space, "responders".into()));
+    assert!(
+        rtk_policy::evaluate_private_consent(
+            at_30,
+            Some(&manifest),
+            ConsentAction::Contact,
+            &world,
+            PrincipalKind::Human,
+            None
+        )
+        .is_allow()
+    );
+    assert!(
+        ConsentRule::new(
+            ConsentSubject::Anyone,
+            ConsentAction::Contact,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None
+        )
+        .is_err()
+    );
+}
