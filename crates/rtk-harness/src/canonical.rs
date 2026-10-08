@@ -1505,12 +1505,13 @@ impl World {
         let Decision::OutcomeRecord(outcome) = observed else {
             return Err(Error::Malformed);
         };
-        let mut fenced = valid;
+        let signed = Signed::sign(outcome, &self.fixtures.actors[1].key)?;
+        let mut fenced = valid.clone();
         fenced.claim.claim_generation = Generation(fenced.claim.claim_generation.0 + 1);
         let answer = self.effect(
             index,
             EffectInput::RecordOutcome {
-                record: Signed::sign(outcome, &self.fixtures.actors[1].key)?,
+                record: signed.clone(),
                 binding: self.fixtures.actors[1].binding(),
                 checks: fenced,
             },
@@ -1519,6 +1520,54 @@ impl World {
             "stale executor cannot record outcome",
             matches!(answer, Decision::Refused(Outcome::Fenced)),
         );
+        if self.schedule.stance == E3Stance::AtLeastOnce {
+            let pending = Self::event(self.effect(
+                index,
+                EffectInput::RecordOutcome {
+                    record: signed,
+                    binding: self.fixtures.actors[1].binding(),
+                    checks: valid.clone(),
+                },
+            )?)?;
+            let answer = self.effect(
+                index,
+                EffectInput::Journal {
+                    dedup: pending.dedup_key()?,
+                    refusal: None,
+                },
+            )?;
+            self.check(
+                "at-least-once lost response counts a possible duplicate",
+                matches!(answer, Decision::State(AttemptState::RetryReady))
+                    && self
+                        .driver
+                        .effect(self.fixtures.effects[index].id)
+                        .ok_or(Error::Malformed)?
+                        .duplicate_count()
+                        == 1,
+            );
+            let event = self.new_attempt(index, 1, &valid)?;
+            let retry = Self::event(self.effect(
+                index,
+                EffectInput::Prepare {
+                    event,
+                    binding: self.fixtures.actors[1].binding(),
+                    checks: valid.clone(),
+                },
+            )?)?;
+            self.effect(
+                index,
+                EffectInput::Journal {
+                    dedup: retry.dedup_key()?,
+                    refusal: None,
+                },
+            )?;
+            let answer = self.effect(index, EffectInput::Start { checks: valid })?;
+            self.check(
+                "at-least-once lost response retries with the same key",
+                matches!(answer, Decision::Permit { key, .. } if partitioned_external.calls.as_slice() == [key]),
+            );
+        }
         self.effect(
             index,
             EffectInput::Init {

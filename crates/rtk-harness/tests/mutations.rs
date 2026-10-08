@@ -17,6 +17,14 @@ const RESTORE: &str = "crates/rtk-store/src/restore.rs";
 const APPLY: &str = "crates/rtk-store/src/apply.rs";
 const MUTATIONS: &[Mutation] = &[
     Mutation {
+        name: "M3b",
+        path: EFFECT,
+        function: "pub fn journal_result",
+        from: "self.possible_duplicates = self.possible_duplicates.saturating_add(1);",
+        to: "let _ = self.possible_duplicates;",
+        criterion: "at-least-once lost response counts a possible duplicate",
+    },
+    Mutation {
         name: "S2",
         path: APPLY,
         function: "async fn apply_to_head",

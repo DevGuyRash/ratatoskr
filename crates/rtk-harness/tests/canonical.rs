@@ -33,6 +33,32 @@ fn confirmed_e3_outcomes_survive_completion_and_recovery() {
         assert!(case.passed(), "{:?}", case.criteria);
     }
 }
+
+#[test]
+fn at_least_once_lost_response_is_counted_before_retry() {
+    let case = run_case(
+        StoreModel::Sqlite,
+        2,
+        FaultSchedule {
+            stance: E3Stance::AtLeastOnce,
+            restore: RestoreVariant::None,
+            ..FaultSchedule::for_seed(2)
+        },
+    )
+    .unwrap();
+    for name in [
+        "at-least-once lost response counts a possible duplicate",
+        "at-least-once lost response retries with the same key",
+    ] {
+        assert_eq!(
+            case.criteria.get(name),
+            Some(&true),
+            "{name}: {:?}",
+            case.criteria
+        );
+    }
+    assert!(case.passed(), "{:?}", case.criteria);
+}
 #[test]
 fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
     let sqlite = canonical_scenario(StoreModel::Sqlite);
