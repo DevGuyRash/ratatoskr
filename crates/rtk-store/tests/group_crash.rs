@@ -12,9 +12,13 @@ async fn group_crash_child() {
     };
     let store = SqlitePrimaryStore::open(path).unwrap();
     let space = SpaceId::from_bytes([1; 16]);
-    let blocker = store.sequenced(space, lease()).await.unwrap();
+    let mut blocker = store.sequenced(space, lease()).await.unwrap();
+    blocker
+        .append_ciphertext(DedupKey([2; 32]), vec![2])
+        .await
+        .unwrap();
     let mut jobs = tokio::task::JoinSet::new();
-    for n in 2..=10u8 {
+    for n in 3..=11u8 {
         let store = store.clone();
         let mut job = Box::pin(async move {
             let mut tx = store.sequenced(space, lease()).await.unwrap();
@@ -37,6 +41,7 @@ async fn group_crash_child() {
         jobs.spawn(job);
     }
     blocker.commit().await.unwrap();
+    eprintln!("child observed durable write 2");
     if let Some(job) = jobs.join_next().await {
         job.unwrap();
     }
@@ -72,11 +77,13 @@ async fn crash_mid_group_keeps_every_acknowledged_write_and_retries_once() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("sqlite.before_group_commit"));
     assert!(!stderr.contains("an uncommitted batch must never acknowledge"));
+    assert!(stderr.contains("child observed durable write 2"));
     let store = SqlitePrimaryStore::open(&path).unwrap();
     let rows = store.read_space_from(space, Seq(0), 100).await.unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].ciphertext, vec![1]);
-    for n in 1..=10u8 {
+    assert_eq!(rows[1].ciphertext, vec![2]);
+    for n in 1..=11u8 {
         let mut tx = store.sequenced(space, lease()).await.unwrap();
         assert_eq!(
             tx.append_ciphertext(DedupKey([n; 32]), vec![n])
@@ -93,6 +100,6 @@ async fn crash_mid_group_keeps_every_acknowledged_write_and_retries_once() {
             .await
             .unwrap()
             .len(),
-        10
+        11
     );
 }
