@@ -495,3 +495,81 @@ fn added_denies_do_not_consume_the_match_for_a_rewritten_allow() {
         }
     }
 }
+
+// spec 10 acceptance 46 on a distinct-key base, both orders.
+#[test]
+fn acceptance_46_combines_the_minimum_ceiling_and_both_denies() {
+    let base = manifest(
+        1,
+        None,
+        vec![rule(
+            Anyone,
+            Wake,
+            Allow,
+            Some(WakeLevel::Interrupt),
+            Global,
+            Some(1000),
+            false,
+        )],
+    );
+    let d1 = rule(
+        Principal(principal(1)),
+        Contact,
+        Deny,
+        None,
+        Global,
+        None,
+        false,
+    );
+    let d2 = rule(
+        Principal(principal(2)),
+        Contact,
+        Deny,
+        None,
+        Global,
+        None,
+        false,
+    );
+    let left = manifest(
+        2,
+        Some(1),
+        vec![
+            rule(
+                Anyone,
+                Wake,
+                Allow,
+                Some(WakeLevel::Normal),
+                Global,
+                Some(1000),
+                false,
+            ),
+            d1.clone(),
+        ],
+    );
+    let right = manifest(
+        2,
+        Some(1),
+        vec![
+            rule(
+                Anyone,
+                Wake,
+                Allow,
+                Some(WakeLevel::None),
+                Global,
+                Some(1000),
+                false,
+            ),
+            d2.clone(),
+        ],
+    );
+    for (a, b) in [(&left, &right), (&right, &left)] {
+        let merged = merge_narrowings(&base, a, b).unwrap();
+        assert!(merged.rules.contains(&d1) && merged.rules.contains(&d2));
+        assert_eq!(
+            evaluate(&merged, 1, Wake, &ConsentWorld::default()),
+            ConsentResult::Allow {
+                ceiling: Some(WakeLevel::None)
+            }
+        );
+    }
+}

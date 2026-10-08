@@ -245,7 +245,7 @@ fn mutation(base: &ConsentManifest, choices: &[u8]) -> ConsentManifest {
             .enumerate()
             .map(|(i, r)| {
                 let c = choices.get(i).copied().unwrap_or(0);
-                ConsentRule::new(
+                let candidate = ConsentRule::new(
                     if c % 7 == 4 {
                         subject(c / 7)
                     } else {
@@ -274,7 +274,17 @@ fn mutation(base: &ConsentManifest, choices: &[u8]) -> ConsentManifest {
                     None,
                     None,
                 )
-                .unwrap()
+                .unwrap();
+                if validate_narrowing(
+                    &manifest(1, vec![r.clone()]),
+                    &manifest(2, vec![candidate.clone()]),
+                )
+                .is_ok()
+                {
+                    candidate
+                } else {
+                    r.clone()
+                }
             })
             .collect(),
     );
@@ -298,6 +308,10 @@ fn mutation(base: &ConsentManifest, choices: &[u8]) -> ConsentManifest {
             )
             .unwrap(),
         );
+    }
+    for index in (1..narrowed.rules.len()).rev() {
+        let choice = usize::from(choices.get(index).copied().unwrap_or(0));
+        narrowed.rules.swap(index, choice % (index + 1));
     }
     narrowed
 }
@@ -371,15 +385,17 @@ proptest! {
     #[test]
     fn generated_merges_are_subsets_and_form_a_semilattice(rules in prop::collection::vec(generated_rule(), 1..6), a in prop::collection::vec(any::<u8>(), 6), b in prop::collection::vec(any::<u8>(), 6), c in prop::collection::vec(any::<u8>(), 6)) {
         let base = manifest(1, rules);
-        let unchanged = manifest(2, base.rules.clone());
-        let valid = |choices: &[u8]| { let candidate = mutation(&base, choices); if validate_narrowing(&base, &candidate).is_ok() { candidate } else { unchanged.clone() } };
-        let (left, right, third) = (valid(&a), valid(&b), valid(&c));
+        let (left, right, third) = (mutation(&base, &a), mutation(&base, &b), mutation(&base, &c));
+        // A collection of individually valid rewrites can still have an ambiguous mapping.
+        // Generate another case rather than replacing all its useful mutations with no-ops.
+        prop_assume!([&left, &right, &third].iter().all(|side| validate_narrowing(&base, side).is_ok()));
         // Identity-less manifests make merging partial: ambiguous matches must return CAS,
         // not an allowance or a fabricated bottom manifest. Check every successful merge's
         // subset contract; algebraic equality applies whenever both expressions are defined.
         let checked_merge = |left: &ConsentManifest, right: &ConsentManifest| {
             match merge_narrowings(&base, left, right) {
                 Ok(merged) => {
+                    prop_assert!(validate_narrowing(&base, &merged).is_ok(), "merged narrowing is invalid: base={:?} merged={:?}", base, merged);
                     let results = evaluations(&merged);
                     prop_assert!(subset(&results, &evaluations(left)) && subset(&results, &evaluations(right)), "base={:?} left={:?} right={:?} merged={:?}", base, left, right, merged);
                     Ok(Some(merged))
@@ -397,10 +413,9 @@ proptest! {
             prop_assert_eq!(evaluations(merged), evaluations(&reverse));
         }
         for side in [&left, &right, &third] {
-            if let Some(idem) = checked_merge(side, side)? {
-                let results = evaluations(&idem);
-                prop_assert!(subset(&evaluations(side), &results), "idempotence: {:?}", side);
-            }
+            let idem = checked_merge(side, side)?;
+            prop_assert!(idem.is_some(), "accepted narrowing must merge with itself: {:?}", side);
+            prop_assert_eq!(evaluations(side), evaluations(&idem.unwrap()));
         }
         let assoc_left = match merged {
             Some(merged) => checked_merge(&merged, &third)?,
@@ -413,7 +428,7 @@ proptest! {
         if let (Some(assoc_left), Some(assoc_right)) = (assoc_left, assoc_right) {
             let assoc_left = evaluations(&assoc_left);
             let assoc_right = evaluations(&assoc_right);
-            prop_assert!(subset(&assoc_left, &assoc_right) && subset(&assoc_right, &assoc_left), "associativity: {:?}, {:?}, {:?}", left, right, third);
+            prop_assert_eq!(assoc_left, assoc_right, "associativity: {:?}, {:?}, {:?}", left, right, third);
         }
     }
 
