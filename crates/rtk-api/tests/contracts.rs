@@ -37,24 +37,49 @@ fn command_families_and_excluded_primitives() {
 
 #[test]
 fn exit_table_is_total_unambiguous_and_round_trips() {
-    let mut families = BTreeSet::new();
+    let validator =
+        jsonschema::validator_for(&serde_json::to_value(outcomes::schema()).unwrap()).unwrap();
     let mut spellings = BTreeSet::new();
-    let schema = serde_json::to_value(outcomes::schema(&outcomes::OutcomeFamily::ALL)).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    for (family, code, examples) in outcomes::exit_code_table() {
-        assert!(families.insert(family));
-        assert!(!examples.is_empty());
-        for outcome in examples {
-            assert_eq!(outcomes::family(&outcome), Some(family));
-            assert_eq!(outcomes::exit_code(&outcome), code);
-            assert!(spellings.insert(outcome.to_string()));
-            assert_eq!(outcome.to_string().parse::<Outcome>().unwrap(), outcome);
-            let value = serde_json::to_value(&outcome).unwrap();
-            assert!(validator.is_valid(&value), "{outcome}");
-            assert_eq!(serde_json::from_value::<Outcome>(value).unwrap(), outcome);
-        }
+    for (outcome, code) in outcomes::exit_code_table() {
+        assert_eq!(outcomes::exit_code(&outcome), code);
+        assert!(spellings.insert(outcome.to_string()));
+        assert_eq!(outcome.to_string().parse::<Outcome>().unwrap(), outcome);
+        assert!(validator.is_valid(&json!(outcome)));
     }
-    assert_eq!(families.len(), outcomes::OutcomeFamily::ALL.len());
+    // Outcome is non_exhaustive and exports no variant catalogue. Pin the owner source's
+    // declaration, independently of this crate's samples, so added variants fail this test.
+    let owner = include_str!("../../rtk-types/src/outcome.rs");
+    let declaration = owner
+        .split("pub enum Outcome {")
+        .nth(1)
+        .unwrap()
+        .split("const BOUND_VIOLATED")
+        .next()
+        .unwrap();
+    let variants = declaration
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            line.chars().next().is_some_and(char::is_uppercase)
+                && (line.contains("=>") || line.contains(" {"))
+        })
+        .count();
+    let covered: std::collections::HashSet<_> = outcomes::samples()
+        .iter()
+        .map(std::mem::discriminant)
+        .collect();
+    assert_eq!(
+        covered.len(),
+        variants,
+        "new native Outcome variant needs a code and sample"
+    );
+    for line in declaration.lines().filter(|line| line.contains("=>")) {
+        let spelling = line.split('"').nth(1).unwrap();
+        assert!(
+            spellings.contains(spelling),
+            "missing native outcome {spelling}"
+        );
+    }
     for unknown in [
         Outcome::Unknown,
         Outcome::TimedOut,
@@ -159,7 +184,7 @@ fn read_operations_can_report_transport_uncertainty_without_rewriting_it() {
 
 #[test]
 fn parameterized_outcome_schemas_accept_every_registered_capability_and_short_segments() {
-    let schema = serde_json::to_value(outcomes::schema(&outcomes::OutcomeFamily::ALL)).unwrap();
+    let schema = serde_json::to_value(outcomes::schema()).unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
     let mut ids: Vec<_> = rtk_types::capabilities::all()
         .map(|c| c.capability_id())

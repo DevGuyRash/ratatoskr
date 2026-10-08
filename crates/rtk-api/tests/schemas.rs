@@ -55,18 +55,19 @@ fn every_operation_has_the_same_http_mcp_and_json_contract() {
         jsonschema::validator_for(&tool.input_schema).unwrap();
         let validator = jsonschema::validator_for(&spec.response_schema()).unwrap();
         // Every documented refusal must be representable on every surface.
-        for family in spec.outcomes() {
-            for outcome in family.examples() {
-                let envelope = json!({"operation":spec.id, "schema":spec.schema_id(), "reply":{
-                    "status":"reported", "outcome":outcome, "result":null,
-                    "proposal_id": if outcome == Outcome::CeremonyRequired { json!(rtk_types::ProposalId::from_bytes([1;16])) } else { Value::Null },
-                    "reason": spec.build_refusal_reason(),
-                    "retry_after": if outcome == Outcome::Overloaded { json!(1000) } else { Value::Null }
-                }});
-                assert!(validator.is_valid(&envelope), "{}: {}", spec.id, outcome);
-                spec.validate_response(&serde_json::to_vec(&envelope).unwrap())
-                    .unwrap();
-            }
+        for outcome in rtk_api::outcomes::samples()
+            .into_iter()
+            .filter(|o| spec.allows(o))
+        {
+            let envelope = json!({"operation":spec.id, "schema":spec.schema_id(), "reply":{
+                "status":"reported", "outcome":outcome, "result":null,
+                "proposal_id": if outcome == Outcome::CeremonyRequired { json!(rtk_types::ProposalId::from_bytes([1;16])) } else { Value::Null },
+                "reason": spec.build_refusal_reason(),
+                "retry_after": if outcome == Outcome::Overloaded { json!(1000) } else { Value::Null }
+            }});
+            assert!(validator.is_valid(&envelope), "{}: {}", spec.id, outcome);
+            spec.validate_response(&serde_json::to_vec(&envelope).unwrap())
+                .unwrap();
         }
     }
 }

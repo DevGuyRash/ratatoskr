@@ -89,7 +89,7 @@ impl WireSchema for CapabilityId {
 impl WireSchema for Outcome {
     const NAME: &'static str = "Outcome";
     fn schema(_: &mut SchemaGenerator) -> Schema {
-        crate::outcomes::schema(&crate::outcomes::OutcomeFamily::ALL)
+        crate::outcomes::schema()
     }
 }
 impl WireSchema for UseClass {

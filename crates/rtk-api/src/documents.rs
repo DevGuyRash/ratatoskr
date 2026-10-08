@@ -60,7 +60,7 @@ pub fn openapi() -> Value {
             "operationId": spec.id.as_str(),
             "summary": spec.description,
             "x-rtk-json-capability": spec.schema_id(),
-            "x-rtk-outcome-families": spec.outcomes(),
+            "x-rtk-outcome-families": spec.outcomes().iter().map(crate::outcomes::family).collect::<Vec<_>>(),
             "x-rtk-build-refusal": spec.build_refusal(),
             "x-rtk-peer-credentials-required": true,
             "requestBody": {"required":true, "content":{"application/json":{"schema":request}}},

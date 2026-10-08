@@ -1,8 +1,5 @@
-use crate::{
-    ApiError, ErrorKind,
-    dto::*,
-    outcomes::{self, OutcomeFamily as F},
-};
+use crate::{ApiError, ErrorKind, dto::*, outcomes};
+use rtk_types::Outcome as F;
 use rtk_types::{CapabilityId, Outcome};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -56,16 +53,22 @@ impl Profile {
             F::PolicyInputStale,
             F::PolicyStaleSyncRequired,
             F::CapabilityAbsent,
-            F::CapabilityWithdrawn,
-            F::UnsupportedRequirement,
+            F::CapabilityWithdrawn {
+                id: "core".parse().expect("static capability id"),
+            },
+            F::UnsupportedRequirement {
+                id: "core".parse().expect("static capability id"),
+            },
             F::UnsupportedRequirementUnqualified,
             F::UnsupportedForReachClass,
-            F::BoundViolated,
+            F::BoundViolated {
+                parameter: rtk_types::Param::QL,
+            },
             F::Overloaded,
             F::TargetUnavailable,
             F::NotFound,
             F::TimedOut,
-            F::OutcomeUnknown,
+            F::OutcomeUnknown { reason: None },
         ];
         if !matches!(self, Self::Read | Self::Gated) {
             result.extend([
@@ -73,9 +76,11 @@ impl Profile {
                 F::SeparationRequired,
                 F::JournalUnavailable,
                 F::Fenced,
-                F::OutcomeUnknown,
+                F::OutcomeUnknown { reason: None },
                 F::TimedOut,
-                F::ProhibitedCombination,
+                F::ProhibitedCombination {
+                    rule: "PC-01".parse().expect("static rule id"),
+                },
                 F::SignatureInvalid,
                 F::NotAdmitted,
             ]);
@@ -99,8 +104,8 @@ impl Profile {
                 F::DurablyQueued,
                 F::BudgetDenied,
                 F::BudgetUnboundable,
-                F::WakeDenied,
-                F::WakeDowngraded,
+                F::WakeDenied { reason: None },
+                F::WakeDowngraded { reason: None },
                 F::DeclinedByRecipientPolicy,
                 F::BurnedBeforeDelivery,
                 F::ExpiredUndelivered,
@@ -130,11 +135,13 @@ impl Profile {
                     F::ExpiredUnmet,
                     F::Fired,
                     F::Withheld,
-                    F::ExtensionBudgetExceeded,
+                    F::ExtensionBudgetExceeded {
+                        axis: rtk_types::MeterAxis::Fuel,
+                    },
                 ]);
             }
             Self::Secret => result.extend([
-                F::SecretUseDenied,
+                F::SecretUseDenied { reason: None },
                 F::SecretBudgetExhausted,
                 F::SecretBudgetUnreachable,
                 F::UnsupportedForRecipient,
@@ -182,8 +189,8 @@ impl Profile {
             Self::State => result.extend([F::CasConflict, F::NotVisible, F::DependencyMissing]),
             Self::Gated => result = vec![F::CapabilityAbsent],
         }
-        result.sort();
-        result.dedup();
+        result.sort_by_key(ToString::to_string);
+        result.dedup_by(|a, b| outcomes::same_family(a, b));
         result
     }
 }
@@ -243,12 +250,14 @@ impl OperationSpec {
         if self.id == StateWrite {
             result.push(F::EpochStale);
         }
-        result.sort();
-        result.dedup();
+        result.sort_by_key(ToString::to_string);
+        result.dedup_by(|a, b| outcomes::same_family(a, b));
         result
     }
     pub fn allows(&self, outcome: &Outcome) -> bool {
-        outcomes::family(outcome).is_some_and(|family| self.outcomes().contains(&family))
+        self.outcomes()
+            .iter()
+            .any(|allowed| outcomes::same_family(allowed, outcome))
     }
     /// D1 pairing is unavailable; a missing media review record only affects call assurance.
     pub fn build_refusal_reason(&self) -> Option<&'static str> {

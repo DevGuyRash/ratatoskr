@@ -1,606 +1,594 @@
 [
   [
-    "UnregisteredTarget",
-    4,
-    [
-      "unregistered-target"
-    ]
+    "unregistered-target",
+    4
   ],
   [
-    "TargetUnavailable",
-    4,
-    [
-      "target-unavailable"
-    ]
+    "target-unavailable",
+    4
   ],
   [
-    "DurablyQueued",
-    8,
-    [
-      "durably-queued"
-    ]
+    "durably-queued",
+    8
   ],
   [
-    "PolicyDenied",
-    3,
-    [
-      "policy-denied"
-    ]
+    "policy-denied",
+    3
   ],
   [
-    "PolicyInputStale",
-    8,
-    [
-      "policy-input-stale"
-    ]
+    "policy-input-stale",
+    8
   ],
   [
-    "BudgetDenied",
-    3,
-    [
-      "budget-denied"
-    ]
+    "budget-denied",
+    3
   ],
   [
-    "BudgetUnboundable",
-    3,
-    [
-      "budget-unboundable"
-    ]
+    "budget-unboundable",
+    3
   ],
   [
-    "DeclinedByRecipientPolicy",
-    3,
-    [
-      "declined-by-recipient-policy"
-    ]
+    "declined-by-recipient-policy",
+    3
   ],
   [
-    "DeclinedByExecutor",
-    3,
-    [
-      "declined-by-executor"
-    ]
+    "declined-by-executor",
+    3
   ],
   [
-    "NoWillingExecutor",
-    3,
-    [
-      "no-willing-executor"
-    ]
+    "no-willing-executor",
+    3
   ],
   [
-    "BurnedBeforeDelivery",
-    10,
-    [
-      "burned-before-delivery"
-    ]
+    "burned-before-delivery",
+    10
   ],
   [
-    "ExpiredUndelivered",
-    10,
-    [
-      "expired-undelivered"
-    ]
+    "expired-undelivered",
+    10
   ],
   [
-    "ExpiredUnacknowledged",
-    10,
-    [
-      "expired-unacknowledged"
-    ]
+    "expired-unacknowledged",
+    10
   ],
   [
-    "EpochStale",
-    5,
-    [
-      "epoch-stale"
-    ]
+    "epoch-stale",
+    5
   ],
   [
-    "UnsupportedRequirementUnqualified",
-    4,
-    [
-      "unsupported-requirement"
-    ]
+    "unsupported-requirement",
+    4
   ],
   [
-    "UnsupportedForRecipient",
-    3,
-    [
-      "unsupported-for-recipient"
-    ]
+    "unsupported-for-recipient",
+    3
   ],
   [
-    "UnsupportedForReachClass",
-    3,
-    [
-      "unsupported-for-reach-class"
-    ]
+    "unsupported-for-reach-class",
+    3
   ],
   [
-    "CapabilityAbsent",
-    4,
-    [
-      "capability-absent"
-    ]
+    "capability-absent",
+    4
   ],
   [
-    "Overloaded",
-    8,
-    [
-      "overloaded"
-    ]
+    "overloaded",
+    8
   ],
   [
-    "JournalUnavailable",
-    4,
-    [
-      "journal-unavailable"
-    ]
+    "journal-unavailable",
+    4
   ],
   [
-    "Fenced",
-    5,
-    [
-      "fenced"
-    ]
+    "fenced",
+    5
   ],
   [
-    "SecretBudgetExhausted",
-    3,
-    [
-      "secret-budget-exhausted"
-    ]
+    "secret-budget-exhausted",
+    3
   ],
   [
-    "SecretBudgetUnreachable",
-    4,
-    [
-      "secret-budget-unreachable"
-    ]
+    "secret-budget-unreachable",
+    4
   ],
   [
-    "CasConflict",
-    5,
-    [
-      "cas-conflict"
-    ]
+    "cas-conflict",
+    5
   ],
   [
-    "NotAdmitted",
-    3,
-    [
-      "not-admitted"
-    ]
+    "not-admitted",
+    3
   ],
   [
-    "NotVisible",
-    3,
-    [
-      "not-visible"
-    ]
+    "not-visible",
+    3
   ],
   [
-    "CeremonyRequired",
-    7,
-    [
-      "ceremony-required"
-    ]
+    "ceremony-required",
+    7
   ],
   [
-    "TimedOut",
-    6,
-    [
-      "timed-out (state unknown)"
-    ]
+    "timed-out (state unknown)",
+    6
   ],
   [
-    "Unknown",
-    6,
-    [
-      "unknown"
-    ]
+    "unknown",
+    6
   ],
   [
-    "Failed",
-    1,
-    [
-      "failed"
-    ]
+    "failed",
+    1
   ],
   [
-    "BundleStale",
-    5,
-    [
-      "bundle-stale"
-    ]
+    "bundle-stale",
+    5
   ],
   [
-    "OfflineStale",
-    8,
-    [
-      "offline-stale"
-    ]
+    "offline-stale",
+    8
   ],
   [
-    "Fired",
-    0,
-    [
-      "fired"
-    ]
+    "fired",
+    0
   ],
   [
-    "ExpiredUnmet",
-    10,
-    [
-      "expired-unmet"
-    ]
+    "expired-unmet",
+    10
   ],
   [
-    "Withheld",
-    8,
-    [
-      "withheld"
-    ]
+    "withheld",
+    8
   ],
   [
-    "DependencyMissing",
-    4,
-    [
-      "dependency-missing"
-    ]
+    "dependency-missing",
+    4
   ],
   [
-    "DependencyBurned",
-    4,
-    [
-      "dependency-burned"
-    ]
+    "dependency-burned",
+    4
   ],
   [
-    "BurnConflictsRetentionFloor",
-    3,
-    [
-      "burn-conflicts-retention-floor"
-    ]
+    "burn-conflicts-retention-floor",
+    3
   ],
   [
-    "BurnConflictsAcceptanceContract",
-    3,
-    [
-      "burn-conflicts-acceptance-contract"
-    ]
+    "burn-conflicts-acceptance-contract",
+    3
   ],
   [
-    "ViewConsumedUnconfirmed",
-    6,
-    [
-      "view-consumed-unconfirmed"
-    ]
+    "view-consumed-unconfirmed",
+    6
   ],
   [
-    "QuoteWeakensClass",
-    3,
-    [
-      "quote-weakens-class"
-    ]
+    "quote-weakens-class",
+    3
   ],
   [
-    "QuoteNotInTarget",
-    2,
-    [
-      "quote-not-in-target"
-    ]
+    "quote-not-in-target",
+    2
   ],
   [
-    "QuoteDeniedByAuthor",
-    3,
-    [
-      "quote-denied-by-author"
-    ]
+    "quote-denied-by-author",
+    3
   ],
   [
-    "QuoteHiddenSyncRequired",
-    8,
-    [
-      "quote-hidden: sync-required"
-    ]
+    "quote-hidden: sync-required",
+    8
   ],
   [
-    "MentionUnresolved",
-    9,
-    [
-      "mention-unresolved"
-    ]
+    "mention-unresolved",
+    9
   ],
   [
-    "NotNotifiedRecipientPolicy",
-    9,
-    [
-      "not-notified: recipient-policy"
-    ]
+    "not-notified: recipient-policy",
+    9
   ],
   [
-    "ValidNotDelivered",
-    9,
-    [
-      "valid, not delivered"
-    ]
+    "valid, not delivered",
+    9
   ],
   [
-    "TargetBurned",
-    10,
-    [
-      "target-burned"
-    ]
+    "target-burned",
+    10
   ],
   [
-    "TargetMismatch",
-    2,
-    [
-      "target-mismatch"
-    ]
+    "target-mismatch",
+    2
   ],
   [
-    "PolicyStaleSyncRequired",
-    8,
-    [
-      "policy-stale: sync required"
-    ]
+    "policy-stale: sync required",
+    8
   ],
   [
-    "LeavePending",
-    8,
-    [
-      "leave-pending"
-    ]
+    "leave-pending",
+    8
   ],
   [
-    "SeparationRequired",
-    3,
-    [
-      "separation-required"
-    ]
+    "separation-required",
+    3
   ],
   [
-    "HandleUnavailable",
-    4,
-    [
-      "handle-unavailable"
-    ]
+    "handle-unavailable",
+    4
   ],
   [
-    "HandleRetired",
-    4,
-    [
-      "handle-retired"
-    ]
+    "handle-retired",
+    4
   ],
   [
-    "DeviceDuplicate",
-    5,
-    [
-      "device-duplicate"
-    ]
+    "device-duplicate",
+    5
   ],
   [
-    "BrokerRecordRegressed",
-    5,
-    [
-      "broker-record-regressed"
-    ]
+    "broker-record-regressed",
+    5
   ],
   [
-    "CellWouldSeal",
-    3,
-    [
-      "cell-would-seal"
-    ]
+    "cell-would-seal",
+    3
   ],
   [
-    "SecretBudgetZeroVeiledRefused",
-    3,
-    [
-      "secret-budget-zero-veiled-refused"
-    ]
+    "secret-budget-zero-veiled-refused",
+    3
   ],
   [
-    "TwinNotDistinct",
-    3,
-    [
-      "twin-not-distinct"
-    ]
+    "twin-not-distinct",
+    3
   ],
   [
-    "TwinNotIndependent",
-    3,
-    [
-      "twin-not-independent"
-    ]
+    "twin-not-independent",
+    3
   ],
   [
-    "DecryptFailed",
-    1,
-    [
-      "decrypt-failed"
-    ]
+    "decrypt-failed",
+    1
   ],
   [
-    "ImportedPendingActivation",
-    8,
-    [
-      "imported, pending-activation"
-    ]
+    "imported, pending-activation",
+    8
   ],
   [
-    "IssuanceAborted",
-    1,
-    [
-      "issuance-aborted"
-    ]
+    "issuance-aborted",
+    1
   ],
   [
-    "NotFound",
-    3,
-    [
-      "not-found"
-    ]
-  ],
-  [
-    "Malformed",
-    2,
-    [
-      "malformed"
-    ]
-  ],
-  [
-    "SignatureInvalid",
-    2,
-    [
-      "signature-invalid"
-    ]
-  ],
-  [
-    "HeaderMismatch",
-    2,
-    [
-      "header-mismatch"
-    ]
-  ],
-  [
-    "WakeDenied",
-    9,
-    [
-      "wake-denied",
-      "wake-denied: no-right",
-      "wake-denied: rate-limit",
-      "wake-denied: recipient-policy"
-    ]
-  ],
-  [
-    "WakeDowngraded",
-    9,
-    [
-      "wake-downgraded",
-      "wake-downgraded: no-right",
-      "wake-downgraded: rate-limit",
-      "wake-downgraded: recipient-policy"
-    ]
-  ],
-  [
-    "BoundViolated",
-    2,
-    [
-      "bound-violated:kt-max-staleness",
-      "bound-violated:kt-witness-k",
-      "bound-violated:kt-witness-n",
-      "bound-violated:capability-token-lifetime",
-      "bound-violated:capability-token-lifetime-sensitive",
-      "bound-violated:revocation-feed-freshness",
-      "bound-violated:consent-freshness",
-      "bound-violated:burn-sync-max-staleness",
-      "bound-violated:dedup-retention",
-      "bound-violated:controller-objection-window",
-      "bound-violated:external-key-role-binding-lifetime",
-      "bound-violated:external-key-status-polling",
-      "bound-violated:passphrase-entropy",
-      "bound-violated:argon2id-memory",
-      "bound-violated:argon2id-passes",
-      "bound-violated:secret-use-rate",
-      "bound-violated:airlock-window",
-      "bound-violated:backup-retention",
-      "bound-violated:twin-gate-reissue",
-      "bound-violated:twin-comparison-coverage",
-      "bound-violated:unevidenced-live-values-per-slot",
-      "bound-violated:orp-monitor-cadence",
-      "bound-violated:M",
-      "bound-violated:N_try",
-      "bound-violated:N_import",
-      "bound-violated:v-quorum",
-      "bound-violated:Q_L",
-      "bound-violated:gate-minted-authority-lifetime",
-      "bound-violated:burn-ceiling",
-      "bound-violated:dispute-window",
-      "bound-violated:acceptance-deadline",
-      "bound-violated:ledger-detail-retention",
-      "bound-violated:link-l0-lifetime",
-      "bound-violated:link-l1-lifetime",
-      "bound-violated:link-l2-lifetime",
-      "bound-violated:link-l3-lifetime",
-      "bound-violated:ticket-lifetime",
-      "bound-violated:max-auto-reply-depth",
-      "bound-violated:unverified-depth-auto-replies",
-      "bound-violated:webhook-attempt-deadline",
-      "bound-violated:webhook-connect-deadline",
-      "bound-violated:ingest-ack-deadline",
-      "bound-violated:retry-backoff-base",
-      "bound-violated:retry-backoff-cap",
-      "bound-violated:retry-horizon",
-      "bound-violated:redrive-window",
-      "bound-violated:signature-freshness",
-      "bound-violated:response-body-read-max",
-      "bound-violated:ping-max-size",
-      "bound-violated:egress-event-max-size",
-      "bound-violated:ingest-body-max-size",
-      "bound-violated:sink-url-max-length",
-      "bound-violated:challenge-reverify-interval",
-      "bound-violated:challenge-reverify-lead",
-      "bound-violated:bundle-max-size",
-      "bound-violated:bundle-max-items",
-      "bound-violated:bundle-max-qr-parts",
-      "bound-violated:bundle-reassembly-timeout"
-    ]
-  ],
-  [
-    "UnsupportedRequirement",
-    4,
-    [
-      "unsupported-requirement:cli.json.inbox"
-    ]
-  ],
-  [
-    "SecretUseDenied",
-    3,
-    [
-      "secret-use-denied",
-      "secret-use-denied: outside adapter"
-    ]
-  ],
-  [
-    "OutcomeUnknown",
-    6,
-    [
-      "outcome-unknown",
-      "outcome-unknown: evidence-gap"
-    ]
-  ],
-  [
-    "CapabilityWithdrawn",
-    4,
-    [
-      "capability-withdrawn:secret.s2"
-    ]
-  ],
-  [
-    "ProhibitedCombination",
-    3,
-    [
-      "prohibited-combination:PC-01"
-    ]
-  ],
-  [
-    "ExtensionBudgetExceeded",
-    11,
-    [
-      "extension-budget-exceeded:fuel",
-      "extension-budget-exceeded:wall-clock",
-      "extension-budget-exceeded:linear-memory",
-      "extension-budget-exceeded:host-allocation",
-      "extension-budget-exceeded:handles",
-      "extension-budget-exceeded:output",
-      "extension-budget-exceeded:concurrency",
-      "extension-budget-exceeded:external-requests"
-    ]
+    "not-found",
+    3
+  ],
+  [
+    "malformed",
+    2
+  ],
+  [
+    "signature-invalid",
+    2
+  ],
+  [
+    "header-mismatch",
+    2
+  ],
+  [
+    "wake-denied",
+    9
+  ],
+  [
+    "wake-denied: no-right",
+    9
+  ],
+  [
+    "wake-denied: rate-limit",
+    9
+  ],
+  [
+    "wake-denied: recipient-policy",
+    9
+  ],
+  [
+    "wake-downgraded",
+    9
+  ],
+  [
+    "wake-downgraded: no-right",
+    9
+  ],
+  [
+    "wake-downgraded: rate-limit",
+    9
+  ],
+  [
+    "wake-downgraded: recipient-policy",
+    9
+  ],
+  [
+    "secret-use-denied",
+    3
+  ],
+  [
+    "secret-use-denied: outside adapter",
+    3
+  ],
+  [
+    "outcome-unknown",
+    6
+  ],
+  [
+    "outcome-unknown: evidence-gap",
+    6
+  ],
+  [
+    "bound-violated:kt-max-staleness",
+    2
+  ],
+  [
+    "bound-violated:kt-witness-k",
+    2
+  ],
+  [
+    "bound-violated:kt-witness-n",
+    2
+  ],
+  [
+    "bound-violated:capability-token-lifetime",
+    2
+  ],
+  [
+    "bound-violated:capability-token-lifetime-sensitive",
+    2
+  ],
+  [
+    "bound-violated:revocation-feed-freshness",
+    2
+  ],
+  [
+    "bound-violated:consent-freshness",
+    2
+  ],
+  [
+    "bound-violated:burn-sync-max-staleness",
+    2
+  ],
+  [
+    "bound-violated:dedup-retention",
+    2
+  ],
+  [
+    "bound-violated:controller-objection-window",
+    2
+  ],
+  [
+    "bound-violated:external-key-role-binding-lifetime",
+    2
+  ],
+  [
+    "bound-violated:external-key-status-polling",
+    2
+  ],
+  [
+    "bound-violated:passphrase-entropy",
+    2
+  ],
+  [
+    "bound-violated:argon2id-memory",
+    2
+  ],
+  [
+    "bound-violated:argon2id-passes",
+    2
+  ],
+  [
+    "bound-violated:secret-use-rate",
+    2
+  ],
+  [
+    "bound-violated:airlock-window",
+    2
+  ],
+  [
+    "bound-violated:backup-retention",
+    2
+  ],
+  [
+    "bound-violated:twin-gate-reissue",
+    2
+  ],
+  [
+    "bound-violated:twin-comparison-coverage",
+    2
+  ],
+  [
+    "bound-violated:unevidenced-live-values-per-slot",
+    2
+  ],
+  [
+    "bound-violated:orp-monitor-cadence",
+    2
+  ],
+  [
+    "bound-violated:M",
+    2
+  ],
+  [
+    "bound-violated:N_try",
+    2
+  ],
+  [
+    "bound-violated:N_import",
+    2
+  ],
+  [
+    "bound-violated:v-quorum",
+    2
+  ],
+  [
+    "bound-violated:Q_L",
+    2
+  ],
+  [
+    "bound-violated:gate-minted-authority-lifetime",
+    2
+  ],
+  [
+    "bound-violated:burn-ceiling",
+    2
+  ],
+  [
+    "bound-violated:dispute-window",
+    2
+  ],
+  [
+    "bound-violated:acceptance-deadline",
+    2
+  ],
+  [
+    "bound-violated:ledger-detail-retention",
+    2
+  ],
+  [
+    "bound-violated:link-l0-lifetime",
+    2
+  ],
+  [
+    "bound-violated:link-l1-lifetime",
+    2
+  ],
+  [
+    "bound-violated:link-l2-lifetime",
+    2
+  ],
+  [
+    "bound-violated:link-l3-lifetime",
+    2
+  ],
+  [
+    "bound-violated:ticket-lifetime",
+    2
+  ],
+  [
+    "bound-violated:max-auto-reply-depth",
+    2
+  ],
+  [
+    "bound-violated:unverified-depth-auto-replies",
+    2
+  ],
+  [
+    "bound-violated:webhook-attempt-deadline",
+    2
+  ],
+  [
+    "bound-violated:webhook-connect-deadline",
+    2
+  ],
+  [
+    "bound-violated:ingest-ack-deadline",
+    2
+  ],
+  [
+    "bound-violated:retry-backoff-base",
+    2
+  ],
+  [
+    "bound-violated:retry-backoff-cap",
+    2
+  ],
+  [
+    "bound-violated:retry-horizon",
+    2
+  ],
+  [
+    "bound-violated:redrive-window",
+    2
+  ],
+  [
+    "bound-violated:signature-freshness",
+    2
+  ],
+  [
+    "bound-violated:response-body-read-max",
+    2
+  ],
+  [
+    "bound-violated:ping-max-size",
+    2
+  ],
+  [
+    "bound-violated:egress-event-max-size",
+    2
+  ],
+  [
+    "bound-violated:ingest-body-max-size",
+    2
+  ],
+  [
+    "bound-violated:sink-url-max-length",
+    2
+  ],
+  [
+    "bound-violated:challenge-reverify-interval",
+    2
+  ],
+  [
+    "bound-violated:challenge-reverify-lead",
+    2
+  ],
+  [
+    "bound-violated:bundle-max-size",
+    2
+  ],
+  [
+    "bound-violated:bundle-max-items",
+    2
+  ],
+  [
+    "bound-violated:bundle-max-qr-parts",
+    2
+  ],
+  [
+    "bound-violated:bundle-reassembly-timeout",
+    2
+  ],
+  [
+    "extension-budget-exceeded:fuel",
+    11
+  ],
+  [
+    "extension-budget-exceeded:wall-clock",
+    11
+  ],
+  [
+    "extension-budget-exceeded:linear-memory",
+    11
+  ],
+  [
+    "extension-budget-exceeded:host-allocation",
+    11
+  ],
+  [
+    "extension-budget-exceeded:handles",
+    11
+  ],
+  [
+    "extension-budget-exceeded:output",
+    11
+  ],
+  [
+    "extension-budget-exceeded:concurrency",
+    11
+  ],
+  [
+    "extension-budget-exceeded:external-requests",
+    11
+  ],
+  [
+    "unsupported-requirement:cli.json.inbox",
+    4
+  ],
+  [
+    "capability-withdrawn:secret.s2",
+    4
+  ],
+  [
+    "prohibited-combination:PC-01",
+    3
   ]
 ]
