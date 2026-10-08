@@ -91,7 +91,7 @@ pub struct EndpointAdmissionPolicy {
     /// Approved requests bind the candidate and its exact KeyPackage, not just its name.
     pub approved_joins: BTreeSet<(PrincipalId, [u8; 32])>,
     /// Results of the declared auto-admit rule for the committer, candidate and KeyPackage.
-    /// This path can authorize an external commit; ordinary invite/admit paths need a member.
+    /// External commits are limited to verified devices of the candidate's own principal.
     pub auto_admit: BTreeSet<(rtk_types::DeviceId, PrincipalId, [u8; 32])>,
 }
 
@@ -113,9 +113,11 @@ impl EndpointAdmissionPolicy {
         }
         let candidate = (claim.candidate_principal, package.0);
         if claim.right == AdmissionRight::AutoAdmit {
-            return self
-                .auto_admit
-                .contains(&(claim.committer, candidate.0, candidate.1));
+            return (self.members.get(&claim.committer) == Some(&claim.committer_principal)
+                || claim.committer_principal == claim.candidate_principal)
+                && self
+                    .auto_admit
+                    .contains(&(claim.committer, candidate.0, candidate.1));
         }
         if self.members.get(&claim.committer) != Some(&claim.committer_principal) {
             return false;

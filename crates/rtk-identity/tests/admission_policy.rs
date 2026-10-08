@@ -156,6 +156,11 @@ fn admit_and_auto_admit_require_exact_local_approval_and_current_membership() {
         .insert((claim.committer, claim.candidate_principal, package.0));
     assert!(policy.permits(&claim, package, 7));
     policy.members.clear();
+    assert!(!policy.permits(&claim, package, 7));
+    claim.candidate_principal = claim.committer_principal;
+    policy
+        .auto_admit
+        .insert((claim.committer, claim.candidate_principal, package.0));
     assert!(policy.permits(&claim, package, 7));
     claim.committer = DeviceId::from_bytes([99; 16]);
     assert!(!policy.permits(&claim, package, 7));
@@ -310,4 +315,46 @@ fn sealing_requires_the_exact_certified_key_at_a_fresh_independent_head() {
     let mut wrong_device = device.statement.clone();
     wrong_device.device = DeviceId::from_bytes([9; 16]);
     assert!(verify_custodian_key_certificate(&certificate, &wrong_device).is_err());
+}
+
+#[test]
+fn invitation_and_admission_need_membership_in_the_same_policy_space() {
+    use rtk_types::{HasOutcome, Timestamp};
+    for right in [
+        AdmissionRight::Invite,
+        AdmissionRight::Admit,
+        AdmissionRight::AutoAdmit,
+    ] {
+        for foreign_space in [false, true] {
+            let (mut request, mut policy, key) = admission_fixture();
+            request.committer.statement.right = right;
+            request.committer = Signed::sign(request.committer.statement, &key).unwrap();
+            let claim = &request.committer.statement;
+            policy
+                .approved_joins
+                .insert((claim.candidate_principal, request.key_package_ref.0));
+            policy.auto_admit.insert((
+                claim.committer,
+                claim.candidate_principal,
+                request.key_package_ref.0,
+            ));
+            assert!(validate_add_commit(&request, &policy, Timestamp::from_millis(3)).is_ok());
+            if foreign_space {
+                policy.space = SpaceId::from_bytes([99; 16]);
+            } else {
+                policy.members.clear();
+            }
+            let before = (request.clone(), policy.clone());
+            let error =
+                validate_add_commit(&request, &policy, Timestamp::from_millis(3)).unwrap_err();
+            assert_eq!(
+                error,
+                IdentityError::AdmissionRejected {
+                    check: AdmissionCheck::CommitterRight
+                }
+            );
+            assert_eq!(error.outcome().to_string(), "not-admitted");
+            assert_eq!((request, policy), before);
+        }
+    }
 }
