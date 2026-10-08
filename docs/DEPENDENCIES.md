@@ -19,6 +19,22 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 ## Serialization, errors, logging
 
+### `sfv`
+
+- **Version · license:** 0.16.0 · `MIT OR Apache-2.0`
+- **Why:** parses and re-serializes RFC 9421 `Signature-Input` and `Signature` structured fields without accepting a second, subtly different HTTP signature grammar.
+- **Alternatives considered:** a hand-written structured-field parser (rejected: RFC 9651 escaping and parameter rules are easy to get wrong); `httpsig` (rejected in `docs/notes/webhooks.md` because it uses a second Ed25519 implementation and reads the wall clock).
+- **Attack surface:** parses attacker-controlled signature headers; the first-party verifier bounds header length and rejects unsupported component parameters before using parsed values; pure Rust, no native code; small maintained parser; ownership: `sfv` contributors.
+- **Features:** `default-features = false`; `parsed-types` for owned `Dictionary`, `List` and `InnerList` values.
+
+### `time`
+
+- **Version · license:** 0.3.55 · `MIT OR Apache-2.0`
+- **Why:** formats and parses CloudEvents RFC 3339 timestamps while keeping the injected `rtk_types::Timestamp` as the only source of current time.
+- **Alternatives considered:** `chrono` (larger dependency surface); hand-written RFC 3339 parsing (rejected: standards-compliant offsets and fractional seconds need a maintained parser).
+- **Attack surface:** parses untrusted timestamp strings under the CloudEvents field-size bound; pure Rust with no network or native code; actively maintained; ownership: time-rs project.
+- **Features:** `default-features = false`; `formatting`, `parsing`.
+
 ### `serde`
 
 - **Version · license:** 1.0.229 · `MIT OR Apache-2.0`
