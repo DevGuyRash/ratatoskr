@@ -703,11 +703,76 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     {
         uniform(async {
             let facts = facts.await?;
-            self.deposit_inner(request, deposit, screen, credential, &facts, broker)
+            self.deposit_inner(request, deposit, screen, credential, &facts, broker, None)
                 .await
         })
         .await
     }
+    /// Gateway device-authenticated L3 posts carry no reader bearer. The broker checks the
+    /// named gateway, ciphertext digest, liveness and replay ID before contacting the receiver.
+    pub async fn deposit_gateway<F>(
+        &self,
+        signed: Signed<crate::gateway::PostRequest>,
+        certificate: rtk_proto::DeviceCertificate,
+        deposit: &crate::dropbox::Deposit,
+        screen: impl FnOnce(Declaration, crate::dropbox::Deposit) -> F,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
+        broker: &BrokerSigner<'_>,
+    ) -> Result<Signed<crate::gateway::PostPermit>>
+    where
+        F: std::future::Future<
+                Output = Result<(
+                    crate::dropbox::ScreenedDeposit,
+                    rtk_proto::DeviceCertificate,
+                )>,
+            >,
+    {
+        uniform(async {
+            let facts = facts.await?;
+            let (claim, principal) = broker
+                .compute
+                .submit(move || {
+                    signed.verify(&certificate.device_key)?;
+                    Ok::<_, Error>((signed.statement, certificate.principal))
+                })?
+                .await??;
+            let request = ServeRequest {
+                link: claim.link,
+                method: Method::Post,
+                authorization: None,
+                gateway: None,
+                ip: claim.ip,
+            };
+            let redemption = self
+                .deposit_inner(
+                    request,
+                    deposit,
+                    screen,
+                    None,
+                    &facts,
+                    broker,
+                    Some((&claim, principal)),
+                )
+                .await?;
+            let at = self.clock.now();
+            let key = broker.key.clone();
+            Ok(broker
+                .compute
+                .submit(move || {
+                    Signed::sign(
+                        crate::gateway::PostPermit {
+                            request: claim,
+                            redemption,
+                            at,
+                        },
+                        &key,
+                    )
+                })?
+                .await??)
+        })
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
     async fn deposit_inner<F>(
         &self,
         request: ServeRequest<'_>,
@@ -716,6 +781,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         credential: Option<&crate::dropbox::DepositCredential>,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
+        gateway: Option<(&crate::gateway::PostRequest, PrincipalId)>,
     ) -> Result<u32>
     where
         F: std::future::Future<
@@ -742,7 +808,36 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if row.declaration.verb != LinkVerb::Post {
             return Err(Error::hidden());
         }
-        row.authorize_header(request.authorization, request.gateway)?;
+        if row.declaration.level == LinkLevel::L3 {
+            let (claim, principal) = gateway.ok_or_else(Error::hidden)?;
+            if claim.space != self.space
+                || claim.expiry <= now
+                || claim.expiry > row.declaration.expiry
+                || row
+                    .declaration
+                    .gateway
+                    .as_ref()
+                    .is_none_or(|g| g.principal != principal)
+            {
+                return Err(Error::hidden());
+            }
+            let encrypted = deposit.clone();
+            let digest = broker.compute.submit(move || encrypted.digest())?.await??;
+            if digest != claim.deposit_digest {
+                return Err(Error::hidden());
+            }
+            let key = DedupKey(rtk_proto::tagged_digest(
+                "ratatoskr.gateway.post/1",
+                &(principal, claim.request),
+            )?);
+            if tx.get_sequenced(StateTable::Receipts, key).await?.is_some() {
+                return Err(Error::hidden());
+            }
+            tx.put_sequenced(StateTable::Receipts, key, encode(&(claim.link, now))?)
+                .await?;
+        } else if gateway.is_some() {
+            return Err(Error::hidden());
+        }
         if matches!(row.declaration.level, LinkLevel::L1 | LinkLevel::L2)
             && row
                 .credential_hash

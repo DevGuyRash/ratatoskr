@@ -8,6 +8,15 @@ use rtk_types::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+fn post_link() -> (NewLink, GatewayCredential) {
+    let credential = GatewayCredential::generate(&mut SeededRng::from_u64(121));
+    let (live, _) = activate(spec(121, LinkLevel::L3, LinkVerb::Post));
+    (
+        NewLink::new(live, None, Some(credential.verifier())).unwrap(),
+        credential,
+    )
+}
+
 async fn send(stream: &mut tokio::net::UnixStream, bytes: &[u8]) {
     stream
         .write_u32(bytes.len().try_into().unwrap())
@@ -55,6 +64,7 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
         )
         .await
         .unwrap();
+    store.create(post_link().0, vec![1]).await.unwrap();
     let key = SigningKey::generate(&mut SeededRng::from_u64(3), KeyClass::Broker);
     let broker = BrokerSigner {
         id: lease.holder,
@@ -99,6 +109,33 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
         assert_eq!(result.is_ok(), turn == 0);
         send(&mut stream, &rtk_codec::to_vec(&result).unwrap()).await;
     }
+    for turn in 0..2 {
+        let bytes = receive(&mut stream).await;
+        assert!(
+            !bytes
+                .windows(b"gateway-only deposit".len())
+                .any(|w| w == b"gateway-only deposit")
+        );
+        let (request, deposit): (Signed<PostRequest>, dropbox::Deposit) =
+            rtk_codec::from_slice(&bytes).unwrap();
+        if turn == 1 {
+            store.revoke(id(121), true, false).await.unwrap();
+        }
+        let result = store
+            .deposit_gateway(
+                request,
+                gateway_cert.clone(),
+                &deposit,
+                |d, deposit| async move { Ok(screened_deposit(&d, &deposit)) },
+                ready_facts(&facts()),
+                &broker,
+            )
+            .await
+            .map_err(|e| e.outcome());
+        assert_eq!(result.is_ok(), turn == 0);
+        send(&mut stream, &rtk_codec::to_vec(&result).unwrap()).await;
+    }
+    assert!(store.deposit_outbox(id(121), 1).await.unwrap().is_some());
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
             .await
@@ -177,6 +214,54 @@ async fn separate_gateway_endpoint() {
             assert_eq!(response.body().as_slice(), b"gateway-only content");
         } else {
             assert_eq!(response.status(), 404);
+        }
+    }
+    let (link, credential) = post_link();
+    let declaration = link.declaration().clone();
+    let authorization = credential.authorization();
+    let gateway = GatewayStore::new(
+        EndpointStore::in_memory().unwrap(),
+        link,
+        PrincipalId::from_bytes([4; 16]),
+        key.verifying_key(),
+    )
+    .unwrap();
+    let deposit = dropbox::Deposit::seal_external(&declaration, b"gateway-only deposit").unwrap();
+    for turn in 0..2 {
+        let request = ServeRequest {
+            link: id(121),
+            method: Method::Post,
+            authorization: Some(&authorization),
+            gateway: None,
+            ip: IpClass::Public,
+        };
+        let response = gateway
+            .deposit(
+                request,
+                RequestId::from_bytes([140 + turn; 16]),
+                &deposit,
+                ready_facts(&facts()),
+                &clock,
+                &pool(),
+                |claim| async {
+                    let frame = Signed::sign(claim, &signer()).unwrap();
+                    let bytes = rtk_codec::to_vec(&(frame, &deposit)).unwrap();
+                    assert!(
+                        !bytes
+                            .windows(authorization.len())
+                            .any(|w| w == authorization.as_bytes())
+                    );
+                    send(&mut stream, &bytes).await;
+                    let result: std::result::Result<Signed<PostPermit>, Outcome> =
+                        rtk_codec::from_slice(&receive(&mut stream).await).unwrap();
+                    result.map_err(|o| Error::new(o, "broker deposit"))
+                },
+            )
+            .await;
+        if turn == 0 {
+            assert_eq!(response.unwrap(), 1);
+        } else {
+            assert_eq!(response.unwrap_err().outcome(), Outcome::NotFound);
         }
     }
 }

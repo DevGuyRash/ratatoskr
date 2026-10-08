@@ -644,7 +644,7 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
         spec.receiver.as_mut().unwrap().secret = level == LinkLevel::L2;
         spec.mode = Some(mode);
         spec.uses = Some(if mode == RetrievalMode::Once { 1 } else { 2 });
-        let (live, _) = activate(spec);
+        let (live, _) = activate(spec.clone());
         let d = live.declaration().clone();
         let credential = (level == LinkLevel::L3)
             .then(|| GatewayCredential::generate(&mut SeededRng::from_u64(77)));
@@ -752,16 +752,145 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
         };
         store.create(new, vec![1]).await.unwrap();
         let deposit = Deposit::seal_external(&d, b"gateway deposit").unwrap();
-        deposit_checks(
-            store,
-            broker,
-            n,
-            &d,
-            &deposit,
-            None,
-            authorization.as_ref().map(|a| a.as_str()),
+        let credential = credential.unwrap();
+        let authorization = authorization.unwrap();
+        let gateway = gateway::GatewayStore::new(
+            EndpointStore::in_memory().unwrap(),
+            NewLink::new(activate(spec).0, None, Some(credential.verifier())).unwrap(),
+            d.gateway.as_ref().unwrap().principal,
+            broker.key.verifying_key(),
         )
-        .await;
+        .unwrap();
+        let gateway_cert = rtk_proto::DeviceCertificate {
+            principal: d.gateway.as_ref().unwrap().principal,
+            ..certificate.clone()
+        };
+        let rq = |authorization| ServeRequest {
+            link: d.link,
+            method: Method::Post,
+            authorization,
+            gateway: None,
+            ip: IpClass::Public,
+        };
+        assert!(
+            store
+                .deposit(
+                    rq(Some(&authorization)),
+                    &deposit,
+                    |_, _| async { panic!("L3 bearer reached broker receiver") },
+                    None,
+                    ready_facts(&facts()),
+                    broker
+                )
+                .await
+                .is_err()
+        );
+        let screens = std::cell::Cell::new(0);
+        let screen = |declaration, deposit| {
+            screens.set(screens.get() + 1);
+            std::future::ready(Ok(screened_deposit(&declaration, &deposit)))
+        };
+        let authorize = |claim| {
+            let bytes =
+                rtk_codec::to_vec(&rtk_proto::Signed::sign(claim, &signer()).unwrap()).unwrap();
+            for private in [authorization.as_bytes(), &b"gateway deposit"[..]] {
+                assert!(!bytes.windows(private.len()).any(|w| w == private));
+            }
+            store.deposit_gateway(
+                rtk_codec::from_slice(&bytes).unwrap(),
+                gateway_cert.clone(),
+                &deposit,
+                &screen,
+                ready_facts(&facts()),
+                broker,
+            )
+        };
+        let request_id = RequestId::from_bytes([n; 16]);
+        let wrong = GatewayCredential::generate(&mut SeededRng::from_u64(999)).authorization();
+        for header in [None, Some(wrong.as_str())] {
+            assert_eq!(
+                gateway
+                    .deposit(
+                        rq(header),
+                        request_id,
+                        &deposit,
+                        ready_facts(&facts()),
+                        store.clock,
+                        &broker.compute,
+                        &authorize
+                    )
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::NotFound
+            );
+        }
+        assert_eq!(screens.get(), 0);
+        let claim = gateway::PostRequest {
+            request: request_id,
+            link: d.link,
+            space: d.space,
+            deposit_digest: deposit.digest().unwrap(),
+            expiry: d.expiry,
+            ip: IpClass::Public,
+        };
+        assert!(
+            store
+                .deposit_gateway(
+                    rtk_proto::Signed::sign(claim.clone(), &signer()).unwrap(),
+                    certificate.clone(),
+                    &deposit,
+                    &screen,
+                    ready_facts(&facts()),
+                    broker
+                )
+                .await
+                .is_err()
+        );
+        let mut wrong_digest = claim.clone();
+        wrong_digest.deposit_digest[0] ^= 1;
+        assert!(authorize(wrong_digest).await.is_err());
+        assert_eq!(screens.get(), 0);
+        assert_eq!(
+            gateway
+                .deposit(
+                    rq(Some(&authorization)),
+                    request_id,
+                    &deposit,
+                    ready_facts(&facts()),
+                    store.clock,
+                    &broker.compute,
+                    &authorize
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(authorize(claim).await.is_err());
+        assert_eq!(screens.get(), 1);
+        let saved: dropbox::ScreenedDeposit =
+            rtk_codec::from_slice(&store.deposit_outbox(d.link, 1).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(
+            saved.receipt.statement.deposit_digest,
+            deposit.digest().unwrap()
+        );
+        store.revoke(d.link, true, false).await.unwrap();
+        assert!(
+            gateway
+                .deposit(
+                    rq(Some(&authorization)),
+                    RequestId::from_bytes([n + 1; 16]),
+                    &deposit,
+                    ready_facts(&facts()),
+                    store.clock,
+                    &broker.compute,
+                    &authorize
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(screens.get(), 1);
     }
 }
 

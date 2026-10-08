@@ -31,6 +31,33 @@ impl Statement for ReadPermit {
         StatementClass::new("ratatoskr.gateway.read-permit/1", KeyClass::Broker)
     }
 }
+
+/// Gateway-authenticated deposit claim. Only receiver-encrypted ciphertext accompanies it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostRequest {
+    pub request: rtk_types::RequestId,
+    pub link: LinkId,
+    pub space: SpaceId,
+    pub deposit_digest: [u8; 32],
+    pub expiry: Timestamp,
+    pub ip: IpClass,
+}
+impl Statement for PostRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.gateway.post-request/1", KeyClass::Device)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostPermit {
+    pub request: PostRequest,
+    pub redemption: u32,
+    pub at: Timestamp,
+}
+impl Statement for PostPermit {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.gateway.post-permit/1", KeyClass::Broker)
+    }
+}
 pub struct GatewayStore {
     private: rtk_store::EndpointStore,
     row: LinkRecord,
@@ -61,6 +88,68 @@ impl GatewayStore {
             principal,
             broker_key,
         })
+    }
+    /// Authenticate an R1 post locally, then send the signed claim and encrypted deposit
+    /// to `LinkStore::deposit_gateway`. Keep `id` stable on retries; it is consumed once.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn deposit<F, Fut>(
+        &self,
+        request: ServeRequest<'_>,
+        id: rtk_types::RequestId,
+        deposit: &crate::dropbox::Deposit,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
+        clock: &dyn rtk_env::Clock,
+        compute: &ComputePool,
+        authorize: F,
+    ) -> Result<u32>
+    where
+        F: FnOnce(PostRequest) -> Fut,
+        Fut: std::future::Future<Output = Result<Signed<PostPermit>>>,
+    {
+        uniform(async {
+            let facts = facts.await?;
+            let d = self.row.declaration();
+            if request.link != d.link
+                || request.method != Method::Post
+                || d.verb != crate::LinkVerb::Post
+            {
+                return Err(Error::hidden());
+            }
+            self.row.check(&facts, clock.now())?;
+            self.row
+                .authorize_header(request.authorization, Some(self.principal))?;
+            let declaration = d.clone();
+            let deposit = deposit.clone();
+            let digest = compute
+                .submit(move || {
+                    deposit.check(&declaration)?;
+                    deposit.digest()
+                })?
+                .await??;
+            let claim = PostRequest {
+                request: id,
+                link: d.link,
+                space: d.space,
+                deposit_digest: digest,
+                expiry: d.expiry,
+                ip: request.ip,
+            };
+            let permit = authorize(claim.clone()).await?;
+            let key = self.broker_key;
+            compute
+                .submit(move || {
+                    let permit = permit.verify(&key)?;
+                    if permit.request != claim
+                        || permit.at >= claim.expiry
+                        || permit.redemption == 0
+                    {
+                        return Err(Error::hidden());
+                    }
+                    Ok(permit.redemption)
+                })?
+                .await?
+        })
+        .await
     }
     /// `authorize` transports a device-signed ReadRequest to the broker and returns its
     /// signed permit. It receives neither plaintext nor the reader's Authorization header.
