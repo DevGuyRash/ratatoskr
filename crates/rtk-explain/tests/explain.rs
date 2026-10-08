@@ -396,6 +396,93 @@ fn request_reports_effect_stance_journal_gap_wake_and_burn_authorization() {
         assert!(json.contains(field), "missing {field}: {json}");
     }
 }
+
+#[test]
+fn requests_show_budget_settlement_and_authority_for_each_delegation() {
+    use rtk_delivery::*;
+    let mut budget = BudgetLedger::new(
+        BudgetId([1; 16]),
+        BudgetMode::Strict,
+        CredentialControl::Controlled,
+        100,
+        1,
+    );
+    let maximum = defensible_maximum(
+        CostInput {
+            max_input: Some(0),
+            max_output: Some(10),
+            provider_output_cap: true,
+            tool_cost: Some(0),
+        },
+        Some(PriceTable {
+            version: Generation(1),
+            input_price: 1,
+            output_price: 1,
+        }),
+        BudgetMode::Strict,
+    )
+    .unwrap()
+    .unwrap();
+    let attempt = attempt().record;
+    budget
+        .reserve(
+            attempt.attempt_id,
+            attempt.effect_id,
+            maximum,
+            Ok(()),
+            now(),
+        )
+        .unwrap();
+    let settled = budget.settle(attempt.attempt_id, 4).unwrap();
+    let mut trace = trace();
+    trace.reservations.push(settled.clone());
+    for (parent, delegate, version, generation) in [(1, 2, 3, 5), (2, 3, 7, 9)] {
+        let role = rtk_policy::RoleDocument::unsigned(
+            "operator",
+            version,
+            Default::default(),
+            Default::default(),
+            Some(message().space),
+            Generation(generation),
+            Some(principal(parent)),
+            "delegation",
+        )
+        .unwrap();
+        trace.delegations.push(DelegationTrace::from_role(
+            principal(parent),
+            principal(delegate),
+            &role,
+        ));
+    }
+    let report = assemble(
+        SnapshotId([1; 32]),
+        now(),
+        Visibility::Object,
+        &Item::Request(RequestReport {
+            id: attempt.request_id,
+            state: RequestState::Submitted,
+            final_outcome: None,
+        }),
+        &trace,
+    )
+    .unwrap();
+    assert_eq!(report.trace().reservations, vec![settled]);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["trace"]["reservations"][0]["maximum"]["amount"], 10);
+    assert_eq!(json["trace"]["reservations"][0]["settled"], 4);
+    assert_eq!(json["trace"]["reservations"][0]["state"], "Settled");
+    for (i, version, generation) in [(0, 3, 5), (1, 7, 9)] {
+        assert_eq!(json["trace"]["delegations"][i]["role_version"], version);
+        assert_eq!(
+            json["trace"]["delegations"][i]["authority_generation"],
+            generation
+        );
+    }
+    assert_eq!(
+        report.trace().delegations[0].delegate,
+        report.trace().delegations[1].parent
+    );
+}
 #[test]
 fn revocation_scope_and_controller_objection_window_are_retained() {
     let revocation = revocation();
@@ -660,85 +747,115 @@ fn visibility_and_opaque_failures_are_uniform() {
 }
 #[test]
 fn secret_and_private_authority_bytes_never_enter_reports() {
-    let canary = "canary value that must never be disclosed";
-    let event = AuthorityEvent::RoleDowngrade {
-        space: message().space,
-        role: canary.into(),
-        version: 7,
-        document: canary.as_bytes().to_vec(),
-    };
-    assert!(serde_json::to_string(&event).unwrap().contains(canary));
-    let mut t = trace();
-    t.authority.push(AuthorityTrace::from_event(
-        &event,
-        Seq(12),
-        Generation(3),
-        now(),
-    ));
-    let raw = UseResult::Done {
-        output: canary.as_bytes().to_vec(),
-        echo_detected: true,
-        ledger_ordinal: 2,
-    };
-    let mut s = secret();
-    s.uses[0].outcome = UseOutcome::from_result(&raw);
-    s.echoes = EchoRecord::from_result(&raw, now(), None)
-        .into_iter()
-        .collect();
-    let report = assemble(
-        SnapshotId([1; 32]),
-        now(),
-        Visibility::Object,
-        &Item::Secret(Box::new(s)),
-        &t,
-    )
-    .unwrap();
-    let json = serde_json::to_string(&report).unwrap();
-    assert!(!json.contains(canary));
-    assert!(
-        !rtk_explain::diagram::mermaid(&report)
-            .unwrap()
-            .contains(canary)
-    );
-    assert!(!format!("{report:?}").contains(canary));
-    assert!(
-        !rtk_codec::to_vec(&report)
-            .unwrap()
-            .windows(canary.len())
-            .any(|w| w == canary.as_bytes())
-    );
-    assert_eq!(
-        UseOutcome::from_result(&UseResult::Refused(Outcome::SecretBudgetExhausted)),
-        UseOutcome::Reported(Outcome::SecretBudgetExhausted)
-    );
-    assert!(json.contains("reveal-equivalent if your agent tries."));
-    for field in [
-        "containment",
-        "opacity",
-        "use_policy_and_pinning",
-        "budget_guarantee",
-        "transferred_uses",
-        "import-from-device",
-        "echoes",
-    ] {
-        assert!(json.contains(field));
+    let encodings = [
+        "canary value that must never be disclosed",
+        "Y2FuYXJ5IHZhbHVlIHRoYXQgbXVzdCBuZXZlciBiZSBkaXNjbG9zZWQ=",
+        "63616e6172792076616c75652074686174206d757374206e6576657220626520646973636c6f736564",
+        "canary%20value%20that%20must%20never%20be%20disclosed",
+    ];
+    for canary in encodings {
+        let event = AuthorityEvent::RoleDowngrade {
+            space: message().space,
+            role: canary.into(),
+            version: 7,
+            document: canary.as_bytes().to_vec(),
+        };
+        assert!(serde_json::to_string(&event).unwrap().contains(canary));
+        let mut t = trace();
+        t.authority.push(AuthorityTrace::from_event(
+            &event,
+            Seq(12),
+            Generation(3),
+            now(),
+        ));
+        let raw = UseResult::Done {
+            output: canary.as_bytes().to_vec(),
+            echo_detected: true,
+            ledger_ordinal: 2,
+        };
+        let mut s = secret();
+        s.uses[0].outcome = UseOutcome::from_result(&raw);
+        s.echoes = EchoRecord::from_result(&raw, now(), None)
+            .into_iter()
+            .collect();
+        let report = assemble(
+            SnapshotId([1; 32]),
+            now(),
+            Visibility::Object,
+            &Item::Secret(Box::new(s)),
+            &t,
+        )
+        .unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        let diagram = rtk_explain::diagram::mermaid(&report).unwrap();
+        let debug = format!("{report:?}");
+        let rce = rtk_codec::to_vec(&report).unwrap();
+        for encoding in encodings {
+            assert!(!json.contains(encoding));
+            assert!(!debug.contains(encoding));
+            assert!(!diagram.contains(encoding));
+            assert!(
+                !rce.windows(encoding.len())
+                    .any(|w| w == encoding.as_bytes())
+            );
+            let escaped: String = encoding
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || " _-.".contains(ch) {
+                        ch.to_string()
+                    } else {
+                        format!("#{};", u32::from(ch))
+                    }
+                })
+                .collect();
+            assert!(!diagram.contains(&escaped));
+        }
+        assert_eq!(
+            UseOutcome::from_result(&UseResult::Refused(Outcome::SecretBudgetExhausted)),
+            UseOutcome::Reported(Outcome::SecretBudgetExhausted)
+        );
+        assert!(json.contains("reveal-equivalent if your agent tries."));
+        for field in [
+            "containment",
+            "opacity",
+            "use_policy_and_pinning",
+            "budget_guarantee",
+            "transferred_uses",
+            "import-from-device",
+            "echoes",
+        ] {
+            assert!(json.contains(field));
+        }
     }
 }
 #[test]
 fn bound_explanation_names_unavailable_guarantee_without_a_weaker_label() {
+    assert!(
+        Param::KtMaxStaleness
+            .check(rtk_types::defaults::Value::Duration(
+                DurationMs::from_hours(48)
+            ))
+            .is_err()
+    );
     let b = BoundReport::evaluate(
-        Some(Param::VQuorum),
-        &rtk_labels::Bounds::violated([Param::VQuorum]),
+        Some(Param::KtMaxStaleness),
+        &rtk_labels::Bounds::violated([Param::KtMaxStaleness]),
         &BTreeMap::new(),
     );
     assert!(!b.guarantees.is_empty());
+    let ids: std::collections::BTreeSet<_> = b
+        .guarantees
+        .iter()
+        .map(|g| g.as_ref().unwrap().record.id.as_str())
+        .collect();
+    assert_eq!(ids, ["host-confidentiality", "admission"].into());
     for guarantee in b.guarantees {
         let guarantee = guarantee.unwrap();
         assert!(guarantee.label().is_none());
         assert_eq!(
             guarantee.unavailable.unwrap().outcome,
             Some(Outcome::BoundViolated {
-                parameter: Param::VQuorum
+                parameter: Param::KtMaxStaleness
             })
         );
     }

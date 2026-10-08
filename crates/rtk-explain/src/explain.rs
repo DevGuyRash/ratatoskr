@@ -242,10 +242,40 @@ pub struct Trace {
     pub reservations: Vec<rtk_delivery::Reservation>,
     pub attempts: Vec<AttemptTrace>,
     pub authority: Vec<AuthorityTrace>,
+    /// In chain order, retaining the authority in force for each delegation (§12.2).
+    pub delegations: Vec<DelegationTrace>,
     pub burns: Vec<BurnTrace>,
     pub authority_generation: Option<Generation>,
     pub role_version: Option<Generation>,
     pub labels: Option<LabelTrace>,
+}
+
+/// Metadata from the authenticated role governing one link in a delegation chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DelegationTrace {
+    pub parent: PrincipalId,
+    pub delegate: PrincipalId,
+    pub space: Option<SpaceId>,
+    pub role: String,
+    pub role_version: u64,
+    pub authority_generation: Generation,
+}
+impl DelegationTrace {
+    /// Gathering verifies the role document; diagnostic projection omits its other contents.
+    pub fn from_role(
+        parent: PrincipalId,
+        delegate: PrincipalId,
+        role: &rtk_policy::RoleDocument,
+    ) -> Self {
+        Self {
+            parent,
+            delegate,
+            space: role.space,
+            role: role.role_id.clone(),
+            role_version: role.version,
+            authority_generation: role.authority_generation,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
