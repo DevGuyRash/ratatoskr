@@ -319,3 +319,31 @@ fn structured_prose_kinds_reach_files_and_quoted_terminal_frames() {
         assert!(frame.contains("untrusted sender-device="));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn retargeting_an_ancestor_alias_does_not_move_the_open_inbox() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let other = dir.path().join("other");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&other).unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&first, &alias).unwrap();
+    let drop = FileDrop::open(alias.join("inbox")).unwrap();
+    FileDrop::open(other.join("inbox")).unwrap();
+    fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+    let written = drop
+        .write(
+            &common::text("original inbox", WakeLevel::None),
+            NotificationFlags::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        written.path.parent().unwrap().canonicalize().unwrap(),
+        first.join("inbox").canonicalize().unwrap()
+    );
+    assert_eq!(fs::read_dir(other.join("inbox")).unwrap().count(), 0);
+}

@@ -65,8 +65,11 @@ impl FileDrop {
         {
             return Err(AdapterError::PermissionDenied);
         }
-        let parent = root.parent().ok_or(AdapterError::PermissionDenied)?;
-        ensure_ancestors_protected(parent)?;
+        let parent = fs::canonicalize(root.parent().ok_or(AdapterError::PermissionDenied)?)?;
+        ensure_ancestors_protected(&parent)?;
+        // Keep the resolved parent for later I/O, so changing an accepted ancestor alias cannot
+        // redirect an open inbox. The final component still must not be a symlink.
+        let root = parent.join(root.file_name().ok_or(AdapterError::PermissionDenied)?);
         match fs::symlink_metadata(&root) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
