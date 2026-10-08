@@ -558,6 +558,42 @@ impl Env {
         }
     }
 
+    /// A query returning two integer columns, with `$1`-style parameters.
+    pub async fn query_pairs(&self, db: Db, sql: &str, params: &[SqlParam]) -> Vec<(i64, i64)> {
+        match self.backend {
+            Backend::Sqlite => {
+                let conn = rusqlite::Connection::open(self.path(Self::sqlite_file(db))).unwrap();
+                let mut statement = conn.prepare(sql).unwrap();
+                statement
+                    .query_map(rusqlite::params_from_iter(sqlite_values(params)), |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            }
+            Backend::Postgres => {
+                let client = self
+                    .pg
+                    .as_ref()
+                    .unwrap()
+                    .cluster
+                    .connect(&self.pg_db(db))
+                    .await;
+                let boxed = pg_values(params);
+                let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                    boxed.iter().map(|value| value.as_ref() as _).collect();
+                client
+                    .query(sql, &refs)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| (row.get(0), row.get(1)))
+                    .collect()
+            }
+        }
+    }
+
     /// A statement with `$1`-style parameters; the rows it changed.
     pub async fn execute(&self, db: Db, sql: &str, params: &[SqlParam]) -> u64 {
         match self.backend {

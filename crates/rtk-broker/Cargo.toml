@@ -71,5 +71,9 @@ required-features = ["postgres"]
 name = "journals"
 required-features = ["postgres"]
 
+[[test]]
+name = "fencing"
+required-features = ["postgres"]
+
 [lints]
 workspace = true
