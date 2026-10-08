@@ -265,6 +265,8 @@ pub struct Member {
     pub facts: PrincipalFacts,
     pub keystore: Arc<MemoryKeyStore>,
     pub dir: tempfile::TempDir,
+    /// The endpoint database file in use.
+    pub db: std::path::PathBuf,
     pub seed: u64,
 }
 
@@ -285,7 +287,8 @@ impl Member {
     ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
-        let store = EndpointStore::open(dir.path().join("endpoint.db")).unwrap();
+        let db = dir.path().join("endpoint.db");
+        let store = EndpointStore::open(&db).unwrap();
         let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
             .await
             .unwrap();
@@ -390,6 +393,7 @@ impl Member {
             facts,
             keystore,
             dir,
+            db,
             seed,
         }
     }
@@ -397,11 +401,27 @@ impl Member {
     /// Reopen this member's endpoint from its database and key store (a restart). Each run of
     /// the process draws a fresh random stream, as `OsRng` does.
     pub async fn reopen(&mut self, pki: &Pki) {
-        let store = EndpointStore::open(self.dir.path().join("endpoint.db")).unwrap();
+        let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         self.endpoint = Endpoint::open(store, pki.config(self.keystore.clone(), self.seed))
             .await
             .unwrap();
+    }
+}
+
+impl Member {
+    /// A copy of the endpoint database as it is on disk (a disk snapshot or backup).
+    pub fn snapshot(&self) -> Vec<u8> {
+        std::fs::read(&self.db).unwrap()
+    }
+
+    /// Restore a disk snapshot under the same key store (whose monotonic counter moved on) and
+    /// start the endpoint from it.
+    pub async fn restore(&mut self, pki: &Pki, snapshot: &[u8]) {
+        let restored = self.dir.path().join(format!("restored-{}.db", self.seed));
+        std::fs::write(&restored, snapshot).unwrap();
+        self.db = restored;
+        self.reopen(pki).await;
     }
 }
 
