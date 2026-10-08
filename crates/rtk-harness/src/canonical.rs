@@ -604,10 +604,24 @@ impl World {
             self.acquire(request, 0)?;
         }
         self.capture("request-delivery-order", &(requests, order))?;
+        let stored: Vec<_> = self
+            .store
+            .messages()?
+            .into_iter()
+            .map(|m| m.ciphertext)
+            .collect();
+        let expected = requests
+            .iter()
+            .map(|r| rtk_codec::to_vec(&("sealed work", r)))
+            .collect::<Result<Vec<_>, _>>()?;
         self.check(
             "request batch delivered exactly once per endpoint",
-            seen == BTreeSet::from(requests),
+            stored.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|body| stored.iter().filter(|s| *s == body).count() == 1),
         );
+        self.capture("persisted-request-batch", &stored)?;
         Ok(())
     }
     fn restore_input(&self) -> Result<crate::store::RestoreInput, Error> {
@@ -665,11 +679,20 @@ impl World {
         let result = self
             .store
             .commit_authority(self.store.lease(), &event, fault);
-        self.check(
-            "authority crash stops service",
-            fault == CommitFault::None || !self.store.serving(),
-        );
         if fault != CommitFault::None {
+            let request = RequestId::from_bytes(draw(&mut self.rng));
+            let denied = self.store.acquire_claim(
+                request,
+                self.fixtures.actors[0].device,
+                EffectClass::E1,
+                self.clock.now(),
+                LEASE,
+            );
+            self.check(
+                "authority crash stops service",
+                matches!(denied, Err(Error::Refused(Outcome::JournalUnavailable)))
+                    && self.store.current_claim(request)?.is_none(),
+            );
             self.check("broker fault injected", result.is_err());
             self.restart(self.restore_input()?)?;
         }
@@ -746,6 +769,7 @@ impl World {
         if !self.evidence_fault_used && self.schedule.broker != CommitFault::None {
             self.evidence_fault_used = true;
             let fault = self.schedule.broker;
+            let before = self.state(index)?;
             let failed = self.store.commit_evidence(
                 self.store.lease(),
                 &event,
@@ -753,9 +777,17 @@ impl World {
                 self.clock.now(),
                 fault,
             );
+            let answer = self.effect(
+                index,
+                EffectInput::Journal {
+                    dedup: event.dedup_key()?,
+                    refusal: failed.as_ref().err().map(HasOutcome::outcome),
+                },
+            )?;
             self.check(
                 "evidence journal fault stops acknowledgment",
-                failed.is_err(),
+                matches!(answer, Decision::Refused(Outcome::JournalUnavailable))
+                    && self.state(index)? == before,
             );
             self.restart(self.restore_input()?)?;
             let dedup = event.dedup_key()?;
@@ -788,6 +820,7 @@ impl World {
         // start while its matching DurableApplied result has not arrived.
         if !self.retry_faults_used && self.schedule.network.drop {
             self.retry_faults_used = true;
+            let before = self.state(index)?;
             let lost = self.route(
                 rtk_codec::to_vec(&head)?,
                 self.fixtures.broker_device,
@@ -797,17 +830,17 @@ impl World {
                     ..Default::default()
                 },
             )?;
-            self.check("dropped ack is not success", lost == 0);
             let denied = self.effect(
                 index,
                 EffectInput::Journal {
                     dedup: event.dedup_key()?,
-                    refusal: Some(Outcome::JournalUnavailable),
+                    refusal: (lost == 0).then_some(Outcome::JournalUnavailable),
                 },
             )?;
             self.check(
-                "journal-unavailable preserved",
-                matches!(denied, Decision::Refused(Outcome::JournalUnavailable)),
+                "dropped ack is not success",
+                matches!(denied, Decision::Refused(Outcome::JournalUnavailable))
+                    && self.state(index)? == before,
             );
             let no_call = self.effect(
                 index,
@@ -1639,6 +1672,20 @@ impl World {
         let first = self.store.e1(e1_key, c, self.clock.now())?;
         self.check("E1 first commit is atomic", first);
         let backup = self.store.backup()?;
+        // Write beyond the snapshot, then restore and retry the original E1 key. This checks
+        // both real rollback and persistence of the dedup row, not just a copied count.
+        let rollback_key = DedupKey(rtk_crypto::sha256(b"canonical.backup-rollback-probe"));
+        self.store.e1(rollback_key, c, self.clock.now())?;
+        let restore = self.restore_input()?;
+        self.store.load_backup(&backup)?;
+        self.restart(restore)?;
+        let retried = self.store.e1(e1_key, c, self.clock.now())?;
+        let restored_count = self.store.e1_count()?;
+        self.check(
+            "E1 survives modeled broker backup",
+            !retried && restored_count == 1,
+        );
+        self.capture("restored-e1-retry", &(retried, restored_count))?;
         let labels = crate::suite::label_input(self.clock.now());
         let label = self.decision(Input::Labels(labels))?;
         self.check(
@@ -1766,19 +1813,30 @@ impl World {
                         1
                     },
         );
-        self.check(
-            "external duplicates counted and reported",
-            self.criteria
-                .get("machine duplicate counters account for external effects")
-                == Some(&true),
-        );
+        let results: Vec<(EffectId, String, u64, u64)> = self
+            .store
+            .messages()?
+            .iter()
+            .filter_map(|m| rtk_codec::from_slice(&m.ciphertext).ok())
+            .collect();
+        for index in 0..2 {
+            let id = self.fixtures.effects[index].id;
+            let machine = self.driver.effect(id).ok_or(Error::Malformed)?;
+            let observed = machine.observed_duplicate_count();
+            let possible = machine.duplicate_count();
+            self.check(
+                "external duplicates counted and reported",
+                results.iter().any(|r| r.0 == id)
+                    && results
+                        .iter()
+                        .filter(|r| r.0 == id)
+                        .all(|r| r.1 == self.terminal[index] && r.2 == observed && r.3 == possible),
+            );
+        }
+        self.capture("persisted-effect-results", &results)?;
         self.revocation()?;
         self.fence_probes()?;
         self.broker_restore(&backup)?;
-        self.check(
-            "E1 survives modeled broker backup",
-            self.store.e1_count()? == 1,
-        );
         self.check("no message lost silently", self.messages_accounted()?);
         self.opacity()?;
         self.capture(

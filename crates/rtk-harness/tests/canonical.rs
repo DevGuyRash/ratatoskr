@@ -59,6 +59,49 @@ fn at_least_once_lost_response_is_counted_before_retry() {
     }
     assert!(case.passed(), "{:?}", case.criteria);
 }
+
+#[test]
+fn fault_criteria_read_persisted_requests_results_and_restored_dedup() {
+    let case = run_case(
+        StoreModel::Sqlite,
+        3,
+        FaultSchedule {
+            boundary: PersistenceBoundary::Pb3,
+            stance: E3Stance::AtLeastOnce,
+            external: ExternalFake::NonConforming,
+            restore: RestoreVariant::JournalsIntact,
+            broker: rtk_harness::store::CommitFault::AfterApply,
+            network: rtk_harness::network::NetworkFaults::ALL,
+        },
+    )
+    .unwrap();
+    for name in [
+        "authority crash stops service",
+        "dropped ack is not success",
+        "request batch delivered exactly once per endpoint",
+        "external duplicates counted and reported",
+        "E1 survives modeled broker backup",
+        "evidence journal fault stops acknowledgment",
+    ] {
+        assert_eq!(
+            case.criteria.get(name),
+            Some(&true),
+            "{name}: {:?}",
+            case.criteria
+        );
+    }
+    for sink in [
+        "persisted-request-batch",
+        "persisted-effect-results",
+        "restored-e1-retry",
+    ] {
+        assert!(
+            case.captures.iter().any(|c| c.sink == sink),
+            "missing {sink}"
+        );
+    }
+    assert!(case.passed(), "{:?}", case.criteria);
+}
 #[test]
 fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
     let sqlite = canonical_scenario(StoreModel::Sqlite);

@@ -1,5 +1,5 @@
 //! Run with `cargo test -p rtk-harness --features mutation-tests --test mutations`.
-//! This test-only seam changes real machine source in a disposable copy, never harness answers.
+//! Changes machine/driver source in a disposable copy, never criteria or recorded answers.
 #![cfg(feature = "mutation-tests")]
 use rtk_harness::{CaseReport, StoreModel, canonical_scenario, run_case};
 use std::{fs, path::Path, process::Command};
@@ -16,6 +16,54 @@ const EFFECT: &str = "crates/rtk-delivery/src/effect.rs";
 const RESTORE: &str = "crates/rtk-store/src/restore.rs";
 const APPLY: &str = "crates/rtk-store/src/apply.rs";
 const MUTATIONS: &[Mutation] = &[
+    Mutation {
+        name: "R1-authority",
+        path: "crates/rtk-harness/src/store.rs",
+        function: "fn ensure_serving",
+        from: "if self.serving {",
+        to: "if true {",
+        criterion: "authority crash stops service",
+    },
+    Mutation {
+        name: "R1-dropped-ack",
+        path: "crates/rtk-harness/src/network.rs",
+        function: "pub fn send",
+        from: "if faults.drop {",
+        to: "if false && faults.drop {",
+        criterion: "dropped ack is not success",
+    },
+    Mutation {
+        name: "R1-request-batch",
+        path: "crates/rtk-harness/src/store.rs",
+        function: "pub fn send(",
+        from: ".append_ciphertext(key(&encode(&request.key())?), ciphertext)",
+        to: ".append_ciphertext(key(&encode(&request.key())?), Vec::new())",
+        criterion: "request batch delivered exactly once per endpoint",
+    },
+    Mutation {
+        name: "R1-result-counters",
+        path: "crates/rtk-harness/src/canonical.rs",
+        function: "fn results",
+        from: "self.observed[index],",
+        to: "0_u64,",
+        criterion: "external duplicates counted and reported",
+    },
+    Mutation {
+        name: "R1-backup",
+        path: "crates/rtk-harness/src/store.rs",
+        function: "pub fn load_backup",
+        from: "rusqlite::Connection::open(self.directory.path().join(\"primary.db\"))\n            .map_err(storage_io)?\n            .restore(\n                \"main\",\n                backup.file.path(),\n                None::<fn(rusqlite::backup::Progress)>,\n            )\n            .map_err(storage_io)?;",
+        to: "let _ = backup;",
+        criterion: "E1 survives modeled broker backup",
+    },
+    Mutation {
+        name: "R1-afterapply",
+        path: EFFECT,
+        function: "pub fn journal_result",
+        from: "JournalResult::Unavailable => return Err(Outcome::JournalUnavailable.into()),",
+        to: "JournalResult::Unavailable => {},",
+        criterion: "evidence journal fault stops acknowledgment",
+    },
     Mutation {
         name: "M3b",
         path: EFFECT,
@@ -217,7 +265,11 @@ fn mutation_probe() {
     let failure = report
         .cases
         .iter()
-        .find(|c| c.criteria.get(mutation.criterion) == Some(&false))
+        .find(|c| {
+            c.criteria.get(mutation.criterion) == Some(&false)
+                && (mutation.name != "R1-afterapply"
+                    || c.schedule.broker == rtk_harness::store::CommitFault::AfterApply)
+        })
         .unwrap_or_else(|| {
             panic!(
                 "{} survived criterion '{}'; failed criteria: {:?}",
