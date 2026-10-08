@@ -13,6 +13,7 @@ use rtk_proto::{
 use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
+pub const APPROVAL_CEREMONY_LIFETIME: DurationMs = DurationMs::from_millis(600_000);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvisionApprovalKey {
@@ -60,7 +61,7 @@ impl ReviewedManifest {
             created_at: self.reviewed_at,
             expiry: self
                 .reviewed_at
-                .checked_add(DurationMs::from_millis(600_000))
+                .checked_add(APPROVAL_CEREMONY_LIFETIME)
                 .ok_or_else(denied)?,
         })
     }
@@ -101,7 +102,7 @@ pub fn approval_proposal(
         created_at: statement.signed_at,
         expiry: statement
             .signed_at
-            .checked_add(DurationMs::from_millis(600_000))
+            .checked_add(APPROVAL_CEREMONY_LIFETIME)
             .ok_or_else(denied)?,
     })
 }
@@ -411,8 +412,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?;
         }
         if statement.signed_at > self.clock.now()
-            || self.clock.now().saturating_since(statement.signed_at)
-                > DurationMs::from_millis(600_000)
+            || self.clock.now().saturating_since(statement.signed_at) > APPROVAL_CEREMONY_LIFETIME
         {
             return Err(denied());
         }

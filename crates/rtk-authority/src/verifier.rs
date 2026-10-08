@@ -207,7 +207,7 @@ pub fn verify_commit_quorum(
         })
         .count();
     if count < usize::from(config.quorum) {
-        return Err(Error::Refused(Outcome::PolicyInputStale));
+        return Err(Error::Refused(Outcome::PolicyDenied));
     }
     Ok(())
 }

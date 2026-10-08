@@ -134,7 +134,7 @@ async fn postgres_ticket_device_code_org_enrollment_restart() {
     enrollment(p, j).await;
 }
 #[tokio::test]
-async fn expired_ticket_wrong_proof_and_duplicate_device_are_refused() {
+async fn expired_enrollment_ticket_is_refused() {
     let mut f = Fixture::new();
     let a: Authority<_, _, MemoryKeyStore> = f
         .open(
@@ -168,16 +168,156 @@ async fn expired_ticket_wrong_proof_and_duplicate_device_are_refused() {
 }
 
 #[tokio::test]
+async fn wrong_possession_proof_does_not_consume_ticket_and_replay_is_refused() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let plan = f.plan(7, PrincipalKind::Agent);
+    let principal = plan.principal;
+    let issued = a
+        .issue_ticket(
+            f.command(IssueTicket {
+                plan,
+                mode: EnrollmentMode::OrgManaged,
+                lifetime: DurationMs::from_hours(1),
+            }),
+            &mut rtk_crypto::SeededRng::from_u64(441),
+        )
+        .await
+        .unwrap();
+    // Repeat the deterministic issuer RNG to model retransmission of the same bearer token.
+    let token = || {
+        rtk_identity::EnrollmentTicket::issue(
+            rtk_identity::TicketIssuer::Org(f.config.statement.org),
+            f.config.statement.org,
+            Some(principal),
+            EnrollmentMode::OrgManaged,
+            f.clock.now(),
+            DurationMs::from_hours(1),
+            &mut rtk_crypto::SeededRng::from_u64(441),
+        )
+        .unwrap()
+        .1
+    };
+    let key = SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(80), KeyClass::Device);
+    let device = DeviceId::from_bytes([7; 16]);
+    let proof = EnrollmentProof::sign(&issued.ticket, &issued.token, device, &key).unwrap();
+    let mut forged = proof.clone();
+    forged.device_key =
+        SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(81), KeyClass::Device)
+            .verifying_key();
+    assert!(
+        a.enroll(issued.ticket.id, issued.token, forged, None)
+            .await
+            .is_err()
+    );
+    a.enroll(issued.ticket.id, token(), proof.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.enroll(issued.ticket.id, token(), proof, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+}
+
+#[tokio::test]
 async fn root_authorized_rotation_fences_old_service_configuration() {
-    let mut f=Fixture::new();let p=Arc::new(SqlitePrimaryStore::in_memory().unwrap());let j=Arc::new(SqliteJournalStore::in_memory().unwrap());
-    let old=f.open(p.clone(),j.clone()).await;
-    let next=SigningKey::generate(&mut f.rng,KeyClass::IdentityAuthority);
-    rtk_crypto::KeyStore::put_signing_key(f.keys.as_ref(),"authority",&next).unwrap();
-    let mut config=f.config.statement.clone();config.version+=1;
-    config.authority=rtk_identity::IdentityAuthorityKeyCertificate::sign(config.org,next.verifying_key(),f.clock.now(),f.clock.now().saturating_add(DurationMs::from_days(365)),&f.root_signer).unwrap();
-    f.config=Signed::sign(config,&f.root_signer).unwrap();
-    let current=f.open(p,j).await;
-    let plan=f.plan(6,PrincipalKind::Agent);let command=f.command(IssueTicket {plan,mode:EnrollmentMode::OrgManaged,lifetime:DurationMs::from_hours(1)});
-    let error=old.issue_ticket(command.clone(),&mut f.rng).await.err().unwrap();assert_eq!(error.outcome(),Outcome::PolicyInputStale);
-    current.issue_ticket(command,&mut f.rng).await.unwrap();
+    let mut f = Fixture::new();
+    let p = Arc::new(SqlitePrimaryStore::in_memory().unwrap());
+    let j = Arc::new(SqliteJournalStore::in_memory().unwrap());
+    let old = f.open(p.clone(), j.clone()).await;
+    let next = SigningKey::generate(&mut f.rng, KeyClass::IdentityAuthority);
+    rtk_crypto::KeyStore::put_signing_key(f.keys.as_ref(), "authority", &next).unwrap();
+    let mut config = f.config.statement.clone();
+    config.version += 1;
+    config.authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        config.org,
+        next.verifying_key(),
+        f.clock.now(),
+        f.clock.now().saturating_add(DurationMs::from_days(365)),
+        &f.root_signer,
+    )
+    .unwrap();
+    f.config = Signed::sign(config, &f.root_signer).unwrap();
+    let current = f.open(p, j).await;
+    let plan = f.plan(6, PrincipalKind::Agent);
+    let command = f.command(IssueTicket {
+        plan,
+        mode: EnrollmentMode::OrgManaged,
+        lifetime: DurationMs::from_hours(1),
+    });
+    let error = old
+        .issue_ticket(command.clone(), &mut f.rng)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.outcome(), Outcome::PolicyInputStale);
+    current.issue_ticket(command, &mut f.rng).await.unwrap();
+}
+
+#[tokio::test]
+async fn parent_ticket_requires_parent_admission_and_new_key_possession() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (parent, parent_key) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let plan = f.plan(3, PrincipalKind::Agent);
+    let request = Signed::sign(
+        ParentTicketRequest {
+            parent: parent.credential.statement.principal_id,
+            device: parent.certificate.statement.device,
+            nonce: [1; 16],
+            expiry: f
+                .clock
+                .now()
+                .saturating_add(DurationMs::from_millis(60_000)),
+            request: IssueTicket {
+                plan: plan.clone(),
+                mode: EnrollmentMode::AgentTicket,
+                lifetime: DurationMs::from_hours(1),
+            },
+        },
+        &parent_key,
+    )
+    .unwrap();
+    let ticket = a
+        .issue_parent_ticket(request.clone(), &mut f.rng)
+        .await
+        .unwrap();
+    assert!(a.issue_parent_ticket(request, &mut f.rng).await.is_err());
+    let device = DeviceId::from_bytes([3; 16]);
+    let dk = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let proof = EnrollmentProof::sign(&ticket.ticket, &ticket.token, device, &dk).unwrap();
+    let cert = Signed::sign(
+        DeviceCertificate {
+            device,
+            principal: plan.principal,
+            device_key: dk.verifying_key(),
+            client_class: plan.client_class,
+            key_custody: plan.key_custody,
+            admitted_by: Admitter::Device(parent.certificate.statement.device),
+            issued_at: f.clock.now(),
+        },
+        &parent_key,
+    )
+    .unwrap();
+    let result = a
+        .enroll(ticket.ticket.id, ticket.token, proof, Some(cert))
+        .await
+        .unwrap();
+    result
+        .certificate
+        .verify(&parent_key.verifying_key())
+        .unwrap();
 }

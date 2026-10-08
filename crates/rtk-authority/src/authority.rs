@@ -68,6 +68,19 @@ pub struct IssueTicket {
     pub mode: EnrollmentMode,
     pub lifetime: DurationMs,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentTicketRequest {
+    pub parent: PrincipalId,
+    pub device: DeviceId,
+    pub nonce: [u8; 16],
+    pub expiry: Timestamp,
+    pub request: IssueTicket,
+}
+impl Statement for ParentTicketRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.parent-ticket", KeyClass::Device)
+    }
+}
 /// The token intentionally has no Debug or serialization; transports must handle it as a secret.
 pub struct IssuedTicket {
     pub ticket: EnrollmentTicket,
@@ -351,6 +364,57 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             token,
         })
     }
+    pub async fn issue_parent_ticket(
+        &self,
+        request: Signed<ParentTicketRequest>,
+        rng: &mut dyn Rng,
+    ) -> Result<IssuedTicket> {
+        let mut tx = self.db.begin().await?;
+        let r = &request.statement;
+        request.verify(&self.active_device(r.device).await?)?;
+        if self
+            .db
+            .read::<PrincipalId>(key("device", &r.device)?)
+            .await?
+            != Some(r.parent)
+            || r.expiry <= self.clock.now()
+            || r.expiry.saturating_since(self.clock.now()) > DurationMs::from_hours(1)
+            || r.request.mode != EnrollmentMode::AgentTicket
+            || r.request.plan.kind != PrincipalKind::Agent
+        {
+            return Err(denied());
+        }
+        self.require_high_risk_identity(r.parent).await?;
+        self.validate_plan(&r.request.plan)?;
+        let nonce = key("parent-ticket-nonce", &(r.parent, r.nonce))?;
+        if self.db.raw(nonce).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        let (ticket, token) = EnrollmentTicket::issue(
+            TicketIssuer::Principal(r.parent),
+            self.config.org,
+            Some(r.request.plan.principal),
+            EnrollmentMode::AgentTicket,
+            self.clock.now(),
+            r.request.lifetime,
+            rng,
+        )?;
+        let record = TicketRecord {
+            ticket,
+            plan: r.request.plan.clone(),
+        };
+        let tk = key("ticket", &record.ticket.id)?;
+        if self.db.raw(tk).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        tx.changes.push(self.db.change(tk, &record).await?);
+        tx.changes.push(self.db.change(nonce, &true).await?);
+        self.db.commit(tx).await?;
+        Ok(IssuedTicket {
+            ticket: record.ticket,
+            token,
+        })
+    }
     /// Redeems PoP once. Org enrollment signs with the certified authority; ordinary tickets
     /// carry an admitting device's certificate. A human's first device must self-sign.
     pub async fn enroll(
@@ -406,7 +470,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 {
                     claim.device_key
                 }
-                Admitter::Device(d) => self.active_device(d).await?,
+                Admitter::Device(d) => {
+                    if let TicketIssuer::Principal(parent) = record.ticket.issuer
+                        && self.db.read::<PrincipalId>(key("device", &d)?).await? != Some(parent)
+                    {
+                        return Err(denied());
+                    }
+                    self.active_device(d).await?
+                }
                 _ => return Err(denied()),
             };
             cert.verify(&signer)?;
@@ -587,6 +658,43 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     }
     pub async fn authority_feed(&self, from: u64, max: usize) -> Result<AuthorityFeed> {
         self.db.notifications(from, max).await
+    }
+    /// Publish the device-certified custodian key and class into the same KT state clients
+    /// use for sealing. The custodian secret never passes through this service.
+    pub async fn publish_custodian(
+        &self,
+        certificate: Signed<rtk_proto::CustodianKeyCertificate>,
+    ) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let c = &certificate.statement;
+        certificate.verify(&self.active_device(c.device).await?)?;
+        if c.issued_at > self.clock.now() {
+            return Err(denied());
+        }
+        let principal: PrincipalId = self
+            .db
+            .read(key("device", &c.device)?)
+            .await?
+            .ok_or_else(missing)?;
+        let record: PrincipalRecord = self
+            .db
+            .read(key("principal", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let mut entry = self.kt_entry(&record).await?;
+        entry.custodian_keys.retain(|old| old.device != c.device);
+        entry.custodian_keys.push(c.clone());
+        tx.changes.push(
+            self.db
+                .change(key("custodian-certificate", &c.device)?, &certificate)
+                .await?,
+        );
+        self.stage_kt(
+            &mut tx,
+            vec![(rtk_kt::LookupIdentifier::Principal(principal), entry)],
+        )
+        .await?;
+        self.db.commit(tx).await
     }
     /// Receives an authorized device-set admission. Native clients perform the off-broker
     /// linking ceremony; this boundary verifies both admitting signature and new-device PoP.

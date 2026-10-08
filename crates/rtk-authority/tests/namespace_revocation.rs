@@ -14,6 +14,18 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let a = f.open(p.clone(), j.clone()).await;
     let (user, device_key) = f.enroll(&a, 2, PrincipalKind::Human).await;
     let principal = user.credential.statement.principal_id;
+    let custodian = rtk_crypto::X25519Secret::generate(&mut f.rng);
+    let certificate = Signed::sign(
+        CustodianKeyCertificate {
+            device: user.certificate.statement.device,
+            custodian_key: custodian.public_key(),
+            custodian_class: CustodianClass::Sc2,
+            issued_at: f.clock.now(),
+        },
+        &device_key,
+    )
+    .unwrap();
+    a.publish_custodian(certificate).await.unwrap();
     let checkpoint = a.kt_checkpoint().await.unwrap();
     a.manage_handle(f.command(HandleAction::Reserve {
         handle: "root@example.org".into(),
