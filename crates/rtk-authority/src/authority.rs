@@ -27,6 +27,8 @@ pub struct OrgConfiguration {
     pub org: OrgId,
     pub namespace: String,
     pub operators: Vec<VerifyingKey>,
+    /// Number of distinct configured operators attesting the out-of-band re-identification.
+    pub reidentification_threshold: u8,
     pub authority: IdentityAuthorityKeyCertificate,
 }
 impl Statement for OrgConfiguration {
@@ -224,6 +226,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if config.org != root.org()
             || config.authority.org != config.org
             || config.operators.is_empty()
+            || config.reidentification_threshold == 0
+            || usize::from(config.reidentification_threshold)
+                > config
+                    .operators
+                    .iter()
+                    .map(|key| key.to_bytes())
+                    .collect::<BTreeSet<_>>()
+                    .len()
         {
             return Err(denied());
         }
@@ -388,6 +398,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         self.validate_plan(&request.plan)?;
+        if self
+            .db
+            .raw(key("reissue", &request.plan.principal)?)
+            .await?
+            .is_some()
+        {
+            return Err(denied());
+        }
         if request.mode == EnrollmentMode::HumanFirstDevice
             && (request.plan.controllers.is_some() || request.plan.recovery_key.is_some())
         {
@@ -452,6 +470,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         self.require_high_risk_identity(r.parent).await?;
         self.validate_plan(&r.request.plan)?;
+        if self
+            .db
+            .raw(key("reissue", &r.request.plan.principal)?)
+            .await?
+            .is_some()
+        {
+            return Err(denied());
+        }
         let nonce = key("parent-ticket-nonce", &(r.parent, r.nonce))?;
         if self.db.raw(nonce).await?.is_some() {
             return Err(Error::Refused(Outcome::CasConflict));
@@ -560,7 +586,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             cert
         };
         let result = self
-            .record_enrollment(&record.plan, certificate, &mut tx)
+            .record_enrollment(&record.plan, certificate, record.ticket.id, &mut tx)
             .await?;
         tx.changes
             .push(self.db.change(key("ticket", &id)?, &record).await?);
@@ -654,7 +680,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             Some(value.recovery_key),
         )?;
         let result = self
-            .record_enrollment(&plan, value.certificate.clone(), &mut tx)
+            .record_enrollment(&plan, value.certificate.clone(), record.ticket.id, &mut tx)
             .await?;
         tx.changes.push(
             self.db
@@ -687,6 +713,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         plan: &EnrollmentPlan,
         certificate: Signed<DeviceCertificate>,
+        ticket: EnrollmentTicketId,
         tx: &mut Transaction,
     ) -> Result<EnrollmentResult> {
         let pk = key("principal", &plan.principal)?;
@@ -747,7 +774,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
             .await?
         {
-            if notice.vetoed {
+            if notice.vetoed || notice.ticket != ticket {
                 return Err(denied());
             }
             record.reissued_from = Some(notice.old);

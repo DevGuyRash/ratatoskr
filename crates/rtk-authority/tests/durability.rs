@@ -65,6 +65,12 @@ async fn added_device_can_veto_reidentification_and_blocks_new_ticket() {
         .await;
     let (human, key) = f.enroll(&a, 2, PrincipalKind::Human).await;
     let principal = human.credential.statement.principal_id;
+    a.manage_handle(f.command(HandleAction::Issue {
+        principal,
+        handle: "survivor@example.org".into(),
+    }))
+    .await
+    .unwrap();
     let second = SigningKey::generate(&mut f.rng, KeyClass::Device);
     let device = DeviceId::from_bytes([3; 16]);
     let cert = Signed::sign(
@@ -90,17 +96,65 @@ async fn added_device_can_veto_reidentification_and_blocks_new_ticket() {
     .unwrap();
     a.add_device(cert, proof).await.unwrap();
     let plan = f.plan(4, PrincipalKind::Human);
-    let (ticket, notice) = a
-        .reidentify(
-            f.command(Reidentification {
-                old: principal,
-                replacement: plan,
-                procedure_evidence: [1; 32],
-            }),
+    let attack_plan = f.plan(4, PrincipalKind::Agent);
+    let stolen = a
+        .issue_parent_ticket(
+            Signed::sign(
+                ParentTicketRequest {
+                    parent: principal,
+                    device: human.certificate.statement.device,
+                    nonce: [50; 16],
+                    expiry: f.clock.now().saturating_add(DurationMs::from_hours(1)),
+                    request: IssueTicket {
+                        plan: attack_plan.clone(),
+                        mode: rtk_identity::EnrollmentMode::AgentTicket,
+                        lifetime: DurationMs::from_hours(1),
+                    },
+                },
+                &key,
+            )
+            .unwrap(),
             &mut f.rng,
         )
         .await
         .unwrap();
+    let (ticket, notice) = a
+        .reidentify(f.command(f.reidentification(principal, plan)), &mut f.rng)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.begin_device_code(attack_plan.clone(), &mut f.rng)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let impostor = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let rogue = DeviceId::from_bytes([6; 16]);
+    let proof =
+        rtk_identity::EnrollmentProof::sign(&stolen.ticket, &stolen.token, rogue, &impostor)
+            .unwrap();
+    let cert = Signed::sign(
+        DeviceCertificate {
+            device: rogue,
+            principal: notice.new,
+            device_key: impostor.verifying_key(),
+            client_class: attack_plan.client_class,
+            key_custody: attack_plan.key_custody,
+            admitted_by: Admitter::Device(human.certificate.statement.device),
+            issued_at: f.clock.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    assert_eq!(
+        a.enroll(stolen.ticket.id, stolen.token, proof, Some(cert))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     a.veto_reissue(
         Signed::sign(
             ReissueVeto {
@@ -115,6 +169,22 @@ async fn added_device_can_veto_reidentification_and_blocks_new_ticket() {
     .await
     .unwrap();
     assert!(a.reissue_notice(notice.new).await.unwrap().unwrap().vetoed);
+    let challenge = b"survived";
+    let signature = second
+        .sign(DEVICE_AUTHENTICATION, &challenge.as_slice())
+        .unwrap();
+    assert_eq!(
+        a.authenticate_device(device, challenge, &signature)
+            .await
+            .unwrap(),
+        principal
+    );
+    assert_eq!(
+        a.resolve_handle(principal, "survivor@example.org")
+            .await
+            .unwrap(),
+        rtk_authority::Resolution::Principal(principal)
+    );
     let newkey = SigningKey::generate(&mut f.rng, KeyClass::Device);
     let proof = rtk_identity::EnrollmentProof::sign(
         &ticket.ticket,
@@ -127,5 +197,48 @@ async fn added_device_can_veto_reidentification_and_blocks_new_ticket() {
         a.enroll(ticket.ticket.id, ticket.token, proof, None)
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn recovery_veto_preserves_identity_and_requires_procedure_attestations() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (human, _) = f.enroll(&a, 7, PrincipalKind::Human).await;
+    let old = human.credential.statement.principal_id;
+    let plan = f.plan(8, PrincipalKind::Human);
+    let mut request = f.reidentification(old, plan);
+    let evidence = std::mem::take(&mut request.procedure_evidence);
+    assert_eq!(
+        a.reidentify(f.command(request.clone()), &mut f.rng)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    request.procedure_evidence = evidence;
+    let (_, notice) = a.reidentify(f.command(request), &mut f.rng).await.unwrap();
+    let value = RecoveryReissueVeto {
+        old,
+        new: notice.new,
+    };
+    let signature = f.recovery[&old].sign(&value).unwrap();
+    a.veto_reissue_by_recovery(Signed {
+        statement: value,
+        signature,
+    })
+    .await
+    .unwrap();
+    assert!(!a.principal(old).await.unwrap().revoked);
+    f.clock.advance(DurationMs::from_hours(72));
+    assert_eq!(
+        a.finalize_reissue(notice.new).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
     );
 }

@@ -40,6 +40,7 @@ impl Fixture {
                 org,
                 namespace: "example.org".into(),
                 operators: vec![operator.verifying_key()],
+                reidentification_threshold: 1,
                 authority: IdentityAuthorityKeyCertificate::sign(
                     org,
                     authority.verifying_key(),
@@ -116,6 +117,29 @@ impl Fixture {
             &self.operator,
         )
         .unwrap()
+    }
+    pub fn reidentification(
+        &self,
+        old: PrincipalId,
+        replacement: EnrollmentPlan,
+    ) -> Reidentification {
+        let check = ReidentificationCheck {
+            operator: self.operator.verifying_key(),
+            old,
+            new: replacement.principal,
+            method: if replacement.kind == PrincipalKind::Human {
+                ReidentificationMethod::OutOfBandHumanCheck
+            } else {
+                ReidentificationMethod::AgentReenrollment
+            },
+            checked_at: self.clock.now(),
+            expiry: self.clock.now().saturating_add(DurationMs::from_hours(1)),
+        };
+        Reidentification {
+            old,
+            replacement,
+            procedure_evidence: vec![Signed::sign(check, &self.operator).unwrap()],
+        }
     }
     pub fn plan(&mut self, n: u8, kind: PrincipalKind) -> EnrollmentPlan {
         let controllers = (0..3)

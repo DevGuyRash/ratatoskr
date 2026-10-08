@@ -65,7 +65,7 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         a.resolve_handle(principal, "alice@example.org")
             .await
             .unwrap(),
-        Resolution::Principal(principal)
+        rtk_authority::Resolution::Principal(principal)
     );
     assert!(matches!(
         a.kt_lookup(rtk_kt::LookupIdentifier::Handle("alice@example.org".into()))
@@ -147,11 +147,7 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let replacement = f.plan(5, PrincipalKind::Human);
     let (ticket, notice) = a
         .reidentify(
-            f.command(Reidentification {
-                old: principal,
-                replacement: replacement.clone(),
-                procedure_evidence: [1; 32],
-            }),
+            f.command(f.reidentification(principal, replacement.clone())),
             &mut f.rng,
         )
         .await
@@ -162,7 +158,7 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         a.resolve_handle(principal, "alice-new@example.org")
             .await
             .unwrap(),
-        Resolution::Retired { forward: None }
+        Resolution::Principal(principal)
     );
     let key = SigningKey::generate(&mut f.rng, KeyClass::Device);
     let device = DeviceId::from_bytes([5; 16]);
@@ -194,6 +190,13 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     a.require_high_risk_identity(replacement.principal)
         .await
         .unwrap();
+    assert_eq!(
+        a.resolve_handle(replacement.principal, "alice-new@example.org")
+            .await
+            .unwrap(),
+        Resolution::Retired { forward: None }
+    );
+    assert!(a.principal(principal).await.unwrap().revoked);
 }
 #[tokio::test]
 async fn sqlite_namespace_confusables_retirement_and_revocation() {

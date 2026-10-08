@@ -71,6 +71,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         let mut tx = self.db.begin().await?;
+        if self
+            .db
+            .raw(key("reissue", &plan.principal)?)
+            .await?
+            .is_some()
+        {
+            return Err(denied());
+        }
         let (ticket, token) = EnrollmentTicket::issue(
             TicketIssuer::Org(self.config.org),
             self.config.org,
@@ -267,7 +275,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         self.validate_plan(&pending.plan)?;
         let result = self
-            .record_enrollment(&pending.plan, certificate, &mut tx)
+            .record_enrollment(&pending.plan, certificate, pending.ticket.id, &mut tx)
             .await?;
         pending.result = Some(result.clone());
         tx.changes

@@ -22,7 +22,30 @@ pub struct Revoke {
 pub struct Reidentification {
     pub old: PrincipalId,
     pub replacement: EnrollmentPlan,
-    pub procedure_evidence: [u8; 32],
+    pub procedure_evidence: Vec<Signed<ReidentificationCheck>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReidentificationMethod {
+    OutOfBandHumanCheck,
+    AgentReenrollment,
+}
+/// Each named operator attests the exact subject, successor and completed loss-case check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReidentificationCheck {
+    pub operator: rtk_crypto::VerifyingKey,
+    pub old: PrincipalId,
+    pub new: PrincipalId,
+    pub method: ReidentificationMethod,
+    pub checked_at: Timestamp,
+    pub expiry: Timestamp,
+}
+impl Statement for ReidentificationCheck {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.authority.reidentification-check",
+            KeyClass::Controller,
+        )
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReissueNotice {
@@ -31,6 +54,8 @@ pub struct ReissueNotice {
     pub at: Timestamp,
     pub objection_until: Timestamp,
     pub vetoed: bool,
+    pub finalized: bool,
+    pub ticket: rtk_identity::EnrollmentTicketId,
 }
 impl ReissueNotice {
     pub fn label(&self) -> &'static str {
@@ -155,7 +180,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         Ok(event)
     }
     /// A signed operator record attests completion of the org's out-of-band procedure. This
-    /// creates a new principal, retires the old handle, and never transfers spaces or rights.
+    /// starts the objection window; retirement occurs only when that window closes unvetoed.
     pub async fn reidentify(
         &self,
         command: Signed<OperatorCommand<Reidentification>>,
@@ -168,7 +193,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || (request.replacement.kind == rtk_proto::PrincipalKind::Human
                 && (request.replacement.controllers.is_some()
                     || request.replacement.recovery_key.is_some()))
-            || request.procedure_evidence == [0; 32]
             || self
                 .db
                 .raw(key("principal", &request.replacement.principal)?)
@@ -178,6 +202,64 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         let now = self.clock.now();
+        let old: PrincipalRecord = self
+            .db
+            .read(key("principal", &request.old)?)
+            .await?
+            .ok_or_else(missing)?;
+        if old.revoked
+            || old.enrollment.credential.statement.kind != request.replacement.kind
+            || self
+                .db
+                .raw(key("outgoing-reissue", &request.old)?)
+                .await?
+                .is_some()
+            || self
+                .db
+                .raw(key("reissue", &request.replacement.principal)?)
+                .await?
+                .is_some()
+        {
+            return Err(denied());
+        }
+        let mut operators = std::collections::BTreeSet::new();
+        for evidence in &request.procedure_evidence {
+            let e = evidence.verify(&evidence.statement.operator)?;
+            let method = if request.replacement.kind == rtk_proto::PrincipalKind::Human {
+                ReidentificationMethod::OutOfBandHumanCheck
+            } else {
+                ReidentificationMethod::AgentReenrollment
+            };
+            if !self.config.operators.contains(&e.operator)
+                || e.old != request.old
+                || e.new != request.replacement.principal
+                || e.method != method
+                || e.checked_at > now
+                || e.expiry <= now
+                || e.expiry <= e.checked_at
+                || e.expiry.saturating_since(e.checked_at) > rtk_types::DurationMs::from_hours(1)
+            {
+                return Err(denied());
+            }
+            operators.insert(e.operator.to_bytes());
+        }
+        if operators.len() < usize::from(self.config.reidentification_threshold) {
+            return Err(denied());
+        }
+        let mode = if request.replacement.kind == rtk_proto::PrincipalKind::Human {
+            EnrollmentMode::HumanFirstDevice
+        } else {
+            EnrollmentMode::OrgManaged
+        };
+        let (ticket, token) = EnrollmentTicket::issue(
+            TicketIssuer::Org(self.config.org),
+            self.config.org,
+            Some(request.replacement.principal),
+            mode,
+            now,
+            rtk_types::defaults::TICKET_LIFETIME,
+            rng,
+        )?;
         let notice = ReissueNotice {
             old: request.old,
             new: request.replacement.principal,
@@ -187,33 +269,22 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
             )?,
             vetoed: false,
+            finalized: false,
+            ticket: ticket.id,
         };
-        let digest = rtk_proto::tagged_digest("ratatoskr.authority.reidentify", &request)?;
-        let mut rid = [0; 16];
-        rid.copy_from_slice(&digest[..16]);
-        self.stage_revocation(
-            Revoke {
-                id: RevocationId::from_bytes(rid),
-                target: RevocationTarget::Principal(request.old),
-                compromised_since: None,
-            },
-            &mut tx,
-        )
-        .await?;
-        let mode = if request.replacement.kind == rtk_proto::PrincipalKind::Human {
-            EnrollmentMode::HumanFirstDevice
-        } else {
-            EnrollmentMode::OrgManaged
-        };
-        let (ticket, token) = EnrollmentTicket::issue(
-            TicketIssuer::Org(self.config.org),
-            self.config.org,
-            Some(notice.new),
-            mode,
-            now,
-            rtk_types::defaults::TICKET_LIFETIME,
-            rng,
-        )?;
+        tx.changes.push(
+            self.db
+                .change(
+                    key("reissue-evidence", &notice.new)?,
+                    &request.procedure_evidence,
+                )
+                .await?,
+        );
+        tx.changes.push(
+            self.db
+                .change(key("outgoing-reissue", &request.old)?, &notice.new)
+                .await?,
+        );
         let record = TicketRecord {
             ticket,
             plan: request.replacement,
@@ -258,6 +329,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .ok_or_else(missing)?;
         // Revocation by this re-identification must not erase surviving devices' veto power.
         if notice.old != request.old
+            || notice.vetoed
+            || notice.finalized
             || self.clock.now() >= notice.objection_until
             || old.revoked_devices.contains(&request.device)
             || !old
@@ -288,7 +361,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read(key("principal", &veto.statement.old)?)
             .await?
             .ok_or_else(missing)?;
-        if notice.old != veto.statement.old || self.clock.now() >= notice.objection_until {
+        if notice.old != veto.statement.old
+            || notice.vetoed
+            || notice.finalized
+            || self.clock.now() >= notice.objection_until
+        {
             return Err(denied());
         }
         veto.verify(&old.recovery_key.ok_or_else(missing)?)?;
@@ -300,6 +377,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         mut tx: Transaction,
     ) -> Result<()> {
         notice.vetoed = true;
+        let outgoing = key("outgoing-reissue", &notice.old)?;
+        tx.changes.push(crate::persistence::Change {
+            key: outgoing,
+            before: self.db.raw(outgoing).await?,
+            after: None,
+        });
         tx.changes.push(
             self.db
                 .change(key("reissue", &notice.new)?, &notice)
@@ -321,6 +404,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.commit(tx).await
     }
     pub async fn require_high_risk_identity(&self, principal: PrincipalId) -> Result<()> {
+        if let Some(notice) = self.reissue_notice(principal).await? {
+            if notice.vetoed {
+                return Err(denied());
+            }
+            if !notice.finalized && self.clock.now() >= notice.objection_until {
+                self.finalize_reissue(principal).await?;
+            }
+        }
         let record = self.principal(principal).await?;
         if record.revoked
             || self.clock.now() >= record.enrollment.credential.statement.expiry
@@ -331,6 +422,45 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         Ok(())
+    }
+    /// Safe to call on demand or at window close; the time and veto are checked under the journal fence.
+    pub async fn finalize_reissue(&self, principal: PrincipalId) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let mut notice: ReissueNotice = self
+            .db
+            .read(key("reissue", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        if notice.vetoed || self.clock.now() < notice.objection_until {
+            return Err(denied());
+        }
+        if notice.finalized {
+            return Ok(());
+        }
+        if self.db.raw(key("principal", &principal)?).await?.is_none() {
+            return Err(missing());
+        }
+        let digest = rtk_proto::tagged_digest(
+            "ratatoskr.authority.finalize-reissue",
+            &(notice.old, notice.new, notice.ticket),
+        )?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        self.stage_revocation(
+            Revoke {
+                id: RevocationId::from_bytes(id),
+                target: RevocationTarget::Principal(notice.old),
+                compromised_since: None,
+            },
+            &mut tx,
+        )
+        .await?;
+        notice.finalized = true;
+        tx.changes
+            .push(self.db.change(key("reissue", &principal)?, &notice).await?);
+        tx.notifications
+            .push(crate::AuthorityNotification::Reidentified(notice));
+        self.db.commit(tx).await
     }
 }
 fn entry_position(count: Option<u64>) -> Result<u64> {
