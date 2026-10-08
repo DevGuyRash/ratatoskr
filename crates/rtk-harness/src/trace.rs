@@ -1,5 +1,5 @@
-//! Versioned, content-free replay inputs for §15.4. Real drivers can record these DTOs with
-//! `rtk_env::TraceSink`. Effect keys and original arguments must be supplied separately from
+//! Harness-local replay inputs for §15.4 machine probes. Shipped drivers cannot depend on
+//! these dev-crate DTOs; see README for the shared-schema handoff. Private material comes from
 //! the authorized local request store through `ReplaySecrets`; they never enter TraceRecord.
 use crate::{
     Error, TraceFailure,
@@ -301,6 +301,42 @@ pub enum Decision {
         failures: Vec<(String, String)>,
         gaps: Vec<(RequestId, Outcome)>,
     },
+}
+
+/// Stable trace encoding; Debug formatting is never part of replay bytes.
+pub(crate) fn restore_result(decision: rtk_store::RestoreDecision) -> Decision {
+    match decision {
+        rtk_store::RestoreDecision::Serve => Decision::Restore {
+            serving: true,
+            failures: vec![],
+            gaps: vec![],
+        },
+        rtk_store::RestoreDecision::FailClosed {
+            failures,
+            evidence_gaps,
+        } => Decision::Restore {
+            serving: false,
+            failures: failures
+                .into_iter()
+                .map(|(kind, why)| {
+                    (
+                        kind.name().into(),
+                        match why {
+                            rtk_store::RestoreFailure::Unavailable => "unavailable",
+                            rtk_store::RestoreFailure::HashChainGap => "hash-chain-gap",
+                            rtk_store::RestoreFailure::BehindWitness => "behind-witness",
+                            rtk_store::RestoreFailure::LocalOnly => "local-only",
+                        }
+                        .into(),
+                    )
+                })
+                .collect(),
+            gaps: evidence_gaps
+                .into_iter()
+                .map(|g| (g.request_id, g.outcome))
+                .collect(),
+        },
+    }
 }
 
 // Type erasure here serves the real replay boundary: production prepare/recover accept arbitrary
@@ -674,27 +710,7 @@ impl Machines {
                 })?)
             }
             Input::Labels(i) => Decision::Label(rtk_labels::labels::evaluate(i, at)),
-            Input::Restore(i) => match restore_decision(i.as_ref())? {
-                rtk_store::RestoreDecision::Serve => Decision::Restore {
-                    serving: true,
-                    failures: vec![],
-                    gaps: vec![],
-                },
-                rtk_store::RestoreDecision::FailClosed {
-                    failures,
-                    evidence_gaps,
-                } => Decision::Restore {
-                    serving: false,
-                    failures: failures
-                        .into_iter()
-                        .map(|(kind, why)| (kind.name().into(), format!("{why:?}")))
-                        .collect(),
-                    gaps: evidence_gaps
-                        .into_iter()
-                        .map(|g| (g.request_id, g.outcome))
-                        .collect(),
-                },
-            },
+            Input::Restore(i) => restore_result(restore_decision(i.as_ref())?),
         })
     }
 }
@@ -713,8 +729,8 @@ fn lookup(v: Option<bool>) -> LookupResult {
     }
 }
 
-/// Small driver used by the model. Production drivers may instead record `Input` and the
-/// corresponding `Decision` directly at their existing machine call boundaries.
+/// Harness driver. These DTOs are not a production recording API; tier rules prohibit
+/// shipped broker/SDK dependencies on this crate.
 #[derive(Default)]
 pub struct TraceDriver {
     machines: Machines,

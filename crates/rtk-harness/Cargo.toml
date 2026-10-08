@@ -19,6 +19,12 @@ rtk-retention.workspace = true
 rtk-wake.workspace = true
 rtk-labels.workspace = true
 rtk-store.workspace = true
+rtk-kt.workspace = true
+ct-merkle.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
+tempfile.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
@@ -30,3 +36,7 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Explicitly runs isolated source mutations of the real dependency crates.
+mutation-tests = []

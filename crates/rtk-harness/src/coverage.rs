@@ -1,6 +1,6 @@
 //! §23.3 finite pairwise coverage, using rtk-labels' capability and parameter registries.
 //! Planned rows never count as execution. Only successful scenario observations mark pairs.
-use crate::{Error, FaultSchedule, StoreModel, run_case};
+use crate::{Error, FaultSchedule, run_case};
 use rtk_labels::evidence::EvidenceManifest;
 use rtk_types::{CapabilityId, EvidenceStatus, Outcome};
 use serde::{Deserialize, Serialize};
@@ -108,13 +108,13 @@ pub struct CombinationRun {
     pub planned_rows: Vec<Configuration>,
     pub observed_capabilities: BTreeSet<CapabilityId>,
 }
-/// Execute the available joint journal/budget/typed-outcome model and leave every other pair
+/// Execute the available joint real journal protocol and leave every other pair
 /// and all not-yet-executed named high-risk groups explicitly uncovered. The returned manifest
 /// is unsigned input to the build evidence publisher, never a release attestation.
 pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<CombinationRun, Error> {
     let mut manifest = EvidenceManifest::new(
         build_hash,
-        "rtk-harness: SQLite-like and PostgreSQL-like models; no runtime evidence",
+        "rtk-harness: real SQLite commit/replay with simulated journals and faults; PostgreSQL unproven",
     );
     let planned_rows = covering_array(&manifest.parameter_partitions)?;
     let schedule = FaultSchedule {
@@ -125,28 +125,16 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         stance: rtk_types::E3Stance::AtMostOnce,
         network: crate::network::NetworkFaults::ALL,
     };
-    let cases = StoreModel::ALL
-        .into_iter()
-        .map(|model| run_case(model, seed, schedule))
-        .collect::<Result<Vec<_>, _>>()?;
+    let case = run_case(seed, schedule)?;
     let observed_capabilities: BTreeSet<_> = [
         (
             "journal.evidence",
             "external calls have an applied journal record",
         ),
         ("journal.authority.first", "authority journal PB-B"),
-        (
-            "secret.budget.partitioned",
-            "slices never overspend across crashes and restore",
-        ),
-        ("core.typed-outcomes", "evidence gap reports exact outcomes"),
     ]
     .into_iter()
-    .filter(|(_, criterion)| {
-        cases
-            .iter()
-            .all(|case| case.passed() && case.criteria.get(*criterion) == Some(&true))
-    })
+    .filter(|(_, criterion)| case.passed() && case.criteria.get(*criterion) == Some(&true))
     .map(|(name, _)| {
         rtk_types::capabilities::lookup(name)
             .map(|d| d.capability_id())
@@ -157,7 +145,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         manifest.set_status(id, EvidenceStatus::Rehearsed)?;
     }
     for pair in &mut manifest.pairs {
-        // These four owners currently have exactly one declared class, exercised together
+        // These two capabilities currently have exactly one declared class, exercised together
         // above. A registry expansion must not inherit this evidence automatically.
         pair.covered = observed_capabilities.contains(&pair.first)
             && observed_capabilities.contains(&pair.second)

@@ -1,9 +1,5 @@
 //! Seeded §21.3 executions and a bounded, joined std-thread seed runner.
-use crate::{
-    Error, canonical,
-    network::NetworkFaults,
-    store::{CommitFault, StoreModel},
-};
+use crate::{Error, canonical, network::NetworkFaults, store::CommitFault};
 use rtk_env::TraceRecord;
 use rtk_types::{E3Stance, EffectClass, EffectId, EvidenceStatus, Outcome, RequestId};
 use serde::{Deserialize, Serialize};
@@ -118,8 +114,8 @@ pub struct CaseReport {
     pub criteria: BTreeMap<String, bool>,
     pub e1_commits: usize,
     pub effects: Vec<EffectReport>,
-    pub budget_total: u64,
-    pub budget_spent: u64,
+    /// Unexecuted whole-scenario obligations; these prevent full rehearsed evidence.
+    pub missing: Vec<String>,
     pub trace: Vec<TraceRecord>,
     pub captures: Vec<Capture>,
     pub trace_digest: [u8; 32],
@@ -139,24 +135,19 @@ pub struct RunFailure {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub seed: u64,
-    pub backend: StoreModel,
     pub evidence: EvidenceStatus,
     pub passed: bool,
     pub cases: Vec<CaseReport>,
     pub failures: Vec<RunFailure>,
     pub trace_digest: [u8; 32],
 }
-fn report(
-    backend: StoreModel,
-    seed: u64,
-    schedules: impl IntoIterator<Item = FaultSchedule>,
-) -> Report {
+fn report(seed: u64, schedules: impl IntoIterator<Item = FaultSchedule>) -> Report {
     use rtk_types::HasOutcome;
     let mut cases = Vec::new();
     let mut failures = Vec::new();
     let mut digest = rtk_crypto::sha256(b"rtk.canonical.report/1");
     for schedule in schedules {
-        match canonical::run(backend, seed, schedule) {
+        match canonical::run(seed, schedule) {
             Ok(case) => {
                 digest =
                     rtk_crypto::sha256(&[digest.as_slice(), case.trace_digest.as_slice()].concat());
@@ -173,8 +164,7 @@ fn report(
     let passed = failures.is_empty() && !cases.is_empty() && cases.iter().all(CaseReport::passed);
     Report {
         seed,
-        backend,
-        evidence: if passed {
+        evidence: if passed && cases.iter().all(|case| case.missing.is_empty()) {
             EvidenceStatus::Rehearsed
         } else {
             EvidenceStatus::ImplementedUnproven
@@ -187,11 +177,11 @@ fn report(
 }
 /// Boundary × stance × provider matrix, plus both restore variants whenever an E3 call occurred.
 /// PB2 at-most-once is rehearsed without restore: its surfaced lost work is the intended tradeoff.
-/// These are in-memory model results, never real database or runtime evidence.
-pub fn canonical_scenario(backend: StoreModel) -> Report {
-    canonical_scenario_with_seed(backend, 0)
+/// These runs exercise real SQLite transactions with simulated executor/network faults.
+pub fn canonical_scenario() -> Report {
+    canonical_scenario_with_seed(0)
 }
-pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
+pub fn canonical_scenario_with_seed(seed: u64) -> Report {
     let mut schedules = Vec::new();
     for boundary in PersistenceBoundary::ALL {
         for stance in [E3Stance::AtMostOnce, E3Stance::AtLeastOnce] {
@@ -206,8 +196,36 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
                         stance,
                         external,
                         restore,
-                        broker: CommitFault::AfterAppend,
-                        network: NetworkFaults::ALL,
+                        broker: [
+                            CommitFault::BeforeAppend,
+                            CommitFault::AfterAppend,
+                            CommitFault::DuringApply,
+                            CommitFault::AfterApply,
+                        ][schedules.len() % 4],
+                        network: [
+                            NetworkFaults::default(),
+                            NetworkFaults {
+                                delay: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults {
+                                drop: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults {
+                                reorder: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults {
+                                duplicate: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults {
+                                partition: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults::ALL,
+                        ][schedules.len() % 7],
                     };
                     if schedule.valid_restore_point() {
                         schedules.push(schedule);
@@ -216,15 +234,11 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
             }
         }
     }
-    report(backend, seed, schedules)
+    report(seed, schedules)
 }
 /// Execute one saved schedule, retaining all recorded inputs and observations.
-pub fn run_case(
-    backend: StoreModel,
-    seed: u64,
-    schedule: FaultSchedule,
-) -> Result<CaseReport, Error> {
-    canonical::run(backend, seed, schedule)
+pub fn run_case(seed: u64, schedule: FaultSchedule) -> Result<CaseReport, Error> {
+    canonical::run(seed, schedule)
 }
 /// Reconstruct only private fixture material from the saved seed, then replay recorded machine
 /// inputs (including changed/divergent decisions); this does not replace the trace with a new run.
@@ -233,7 +247,7 @@ pub fn check_case_trace(case: &CaseReport) -> Result<crate::TraceCheck, Error> {
 }
 
 /// Thousands of independent sampled schedules. Uses at most the available CPU count (capped at
-/// 32), joins every worker even on failure, and returns both model backends in input-seed order.
+/// 32), joins every worker even on failure, and returns SQLite runs in input-seed order.
 /// `canonical_scenario` separately runs the exhaustive boundary matrix.
 pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Error> {
     let seeds: Vec<_> = seeds.into_iter().collect();
@@ -259,13 +273,7 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
                         let Some(seed) = seeds.get(index).copied() else {
                             break;
                         };
-                        for backend in StoreModel::ALL {
-                            completed.push((
-                                index,
-                                backend as u8,
-                                report(backend, seed, [FaultSchedule::for_seed(seed)]),
-                            ));
-                        }
+                        completed.push((index, report(seed, [FaultSchedule::for_seed(seed)])));
                     }
                     completed
                 }) {
@@ -286,7 +294,7 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
         if failed {
             return Err(Error::Worker);
         }
-        completed.sort_by_key(|(index, backend, _)| (*index, *backend));
-        Ok(completed.into_iter().map(|(_, _, report)| report).collect())
+        completed.sort_by_key(|(index, _)| *index);
+        Ok(completed.into_iter().map(|(_, report)| report).collect())
     })
 }

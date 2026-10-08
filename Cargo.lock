@@ -4831,21 +4831,27 @@ version = "0.1.0"
 name = "rtk-harness"
 version = "0.1.0"
 dependencies = [
+ "ct-merkle",
  "data-encoding",
  "proptest",
  "rtk-codec",
  "rtk-crypto",
  "rtk-delivery",
  "rtk-env",
+ "rtk-kt",
  "rtk-labels",
  "rtk-proto",
  "rtk-retention",
  "rtk-store",
  "rtk-types",
  "rtk-wake",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "zeroize",
 ]
 

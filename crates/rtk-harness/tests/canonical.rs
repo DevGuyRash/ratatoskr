@@ -1,11 +1,120 @@
 use rtk_harness::{
-    ExternalFake, FaultSchedule, PersistenceBoundary, RestoreVariant, StoreModel,
-    canonical_scenario, check_case_trace, run_case, run_seeds, scenario_registry,
+    ExternalFake, FaultSchedule, PersistenceBoundary, RestoreVariant, canonical_scenario,
+    check_case_trace, run_case, run_seeds, scenario_registry,
 };
 use rtk_types::{E3Stance, EvidenceStatus, HasOutcome, Outcome};
+
 #[test]
-fn canonical_whole_path_matrix_drives_both_stores_and_all_crashes() {
-    let sqlite = canonical_scenario(StoreModel::Sqlite);
+fn confirmed_e3_outcomes_survive_completion_and_recovery() {
+    for boundary in [
+        PersistenceBoundary::Pb1,
+        PersistenceBoundary::Pb4,
+        PersistenceBoundary::Pb5,
+    ] {
+        for restore in [RestoreVariant::None, RestoreVariant::JournalsIntact] {
+            let case = run_case(
+                0,
+                FaultSchedule {
+                    boundary,
+                    stance: E3Stance::AtMostOnce,
+                    restore,
+                    ..FaultSchedule::for_seed(0)
+                },
+            )
+            .unwrap();
+            for name in [
+                "acknowledged done outcome has a done machine state",
+                "E3 confirmed outcome survives takeover",
+            ] {
+                assert_eq!(case.criteria.get(name), Some(&true), "{boundary:?}: {name}");
+            }
+            assert_eq!(case.effects[1].outcome, "confirmed-done");
+            assert!(!case.effects[1].handed_to_reconciler);
+            assert!(case.passed(), "{:?}", case.criteria);
+        }
+    }
+}
+
+#[test]
+fn at_least_once_lost_response_is_counted_before_retry() {
+    let case = run_case(
+        2,
+        FaultSchedule {
+            stance: E3Stance::AtLeastOnce,
+            restore: RestoreVariant::None,
+            ..FaultSchedule::for_seed(2)
+        },
+    )
+    .unwrap();
+    for name in [
+        "at-least-once lost response counts a possible duplicate",
+        "at-least-once lost response retries with the same key",
+    ] {
+        assert_eq!(
+            case.criteria.get(name),
+            Some(&true),
+            "{name}: {:?}",
+            case.criteria
+        );
+    }
+    assert!(case.passed(), "{:?}", case.criteria);
+}
+
+#[test]
+fn fault_criteria_read_persisted_requests_results_and_restored_dedup() {
+    let case = run_case(
+        3,
+        FaultSchedule {
+            boundary: PersistenceBoundary::Pb3,
+            stance: E3Stance::AtLeastOnce,
+            external: ExternalFake::NonConforming,
+            restore: RestoreVariant::JournalsIntact,
+            broker: rtk_harness::store::CommitFault::AfterApply,
+            network: rtk_harness::network::NetworkFaults::ALL,
+        },
+    )
+    .unwrap();
+    for name in [
+        "authority crash stops service",
+        "dropped ack is not success",
+        "request batch delivered exactly once per endpoint",
+        "external duplicates counted and reported",
+        "E1 survives modeled broker backup",
+        "evidence journal fault stops acknowledgment",
+    ] {
+        assert_eq!(
+            case.criteria.get(name),
+            Some(&true),
+            "{name}: {:?}",
+            case.criteria
+        );
+    }
+    for sink in [
+        "persisted-request-batch",
+        "persisted-effect-results",
+        "restored-e1-retry",
+    ] {
+        assert!(
+            case.captures.iter().any(|c| c.sink == sink),
+            "missing {sink}"
+        );
+    }
+    assert!(case.passed(), "{:?}", case.criteria);
+}
+#[test]
+fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
+    let sqlite = canonical_scenario();
+    for c in sqlite.cases.iter().filter(|c| !c.passed()) {
+        eprintln!(
+            "{:?}: {:?}",
+            c.schedule,
+            c.captures
+                .iter()
+                .filter(|c| c.sink == "driver-failure")
+                .map(|c| rtk_codec::from_slice::<String>(&c.bytes))
+                .collect::<Vec<_>>()
+        );
+    }
     assert!(
         sqlite.passed,
         "{:?}; failed criteria: {:?}",
@@ -16,15 +125,11 @@ fn canonical_whole_path_matrix_drives_both_stores_and_all_crashes() {
             .flat_map(|c| c.criteria.iter().filter(|(_, ok)| !**ok))
             .collect::<Vec<_>>()
     );
-    assert_eq!(sqlite.evidence, EvidenceStatus::Rehearsed);
+    assert_eq!(sqlite.evidence, EvidenceStatus::ImplementedUnproven);
+    assert!(sqlite.cases.iter().all(|c| !c.missing.is_empty()));
     assert_eq!(sqlite.cases.len(), 56);
-    let pg = canonical_scenario(StoreModel::PostgreSql);
-    assert!(pg.passed, "{:?}", pg.failures);
-    assert_eq!(sqlite.trace_digest, pg.trace_digest);
-    assert_eq!(sqlite.cases, pg.cases);
     for case in &sqlite.cases {
         assert_eq!(case.e1_commits, 1);
-        assert!(case.budget_spent <= case.budget_total);
         assert_eq!(
             case.effects[0].observed_duplicates,
             case.effects[0].external_effects.saturating_sub(1)
@@ -48,7 +153,6 @@ fn canonical_whole_path_matrix_drives_both_stores_and_all_crashes() {
             assert!(e3.handed_to_reconciler);
         }
         assert!(case.effects.iter().all(|e| e.same_ext_key));
-        assert!(case.captures.iter().any(|c| c.sink == "custodian-relay"));
         assert!(case.trace.iter().any(|r| r.machine == "delivery.effect"));
         check_case_trace(case).unwrap();
     }
@@ -63,13 +167,10 @@ fn restore_cases_require_a_completed_external_call_and_keep_attempt_copies() {
         ..FaultSchedule::for_seed(0)
     };
     assert_eq!(
-        run_case(StoreModel::Sqlite, 0, schedule)
-            .unwrap_err()
-            .outcome(),
+        run_case(0, schedule).unwrap_err().outcome(),
         Outcome::Malformed
     );
     let case = run_case(
-        StoreModel::Sqlite,
         0,
         FaultSchedule {
             boundary: PersistenceBoundary::Pb3,
@@ -89,20 +190,20 @@ fn restore_cases_require_a_completed_external_call_and_keep_attempt_copies() {
 #[test]
 fn seed_replay_preserves_full_faulted_transcript_and_detects_divergence() {
     let spec = FaultSchedule::for_seed(127);
-    let a = run_case(StoreModel::Sqlite, u64::MAX, spec).unwrap();
+    let a = run_case(u64::MAX, spec).unwrap();
     assert!(a.passed(), "{:?}", a.criteria);
-    let b = run_case(StoreModel::PostgreSql, u64::MAX, spec).unwrap();
+    let b = run_case(u64::MAX, spec).unwrap();
     assert_eq!(a, b);
     let mut changed = a.clone();
     let last = changed.trace.last_mut().unwrap();
     last.decision.push(0);
     assert!(check_case_trace(&changed).is_err());
-    assert_eq!(a, run_case(StoreModel::Sqlite, u64::MAX, spec).unwrap());
+    assert_eq!(a, run_case(u64::MAX, spec).unwrap());
 }
 #[test]
 fn thousands_of_parallel_seeds_are_reproducible_and_joined() {
     let reports = run_seeds(0..1024).unwrap();
-    assert_eq!(reports.len(), 2048);
+    assert_eq!(reports.len(), 1024);
     for report in &reports {
         assert!(
             report.passed,
@@ -115,7 +216,7 @@ fn thousands_of_parallel_seeds_are_reproducible_and_joined() {
     for seed in [0, 1, 7, 31, 63, 127, 255, 511, 1023] {
         let sequential = run_seeds([seed]).unwrap();
         assert_eq!(
-            &reports[seed as usize * 2..seed as usize * 2 + 2],
+            &reports[seed as usize..seed as usize + 1],
             sequential.as_slice()
         );
     }
@@ -153,4 +254,103 @@ fn catalogue_matches_every_normative_scenario_id() {
         scenario_registry().iter().map(|s| s.to_string()).collect();
     assert_eq!(expected, actual);
     assert_eq!(actual.len(), scenario_registry().len());
+}
+
+#[test]
+fn canonical_criteria_observe_recovery_fences_and_machine_accounting() {
+    for restore in [
+        RestoreVariant::JournalsIntact,
+        RestoreVariant::EvidenceJournalLost,
+    ] {
+        let case = run_case(
+            9,
+            FaultSchedule {
+                boundary: PersistenceBoundary::Pb3,
+                restore,
+                stance: E3Stance::AtMostOnce,
+                external: ExternalFake::Conforming,
+                ..FaultSchedule::for_seed(9)
+            },
+        )
+        .unwrap();
+        for name in [
+            "restore decision matches scheduled journal loss",
+            "machine duplicate counters account for external effects",
+            "E2 lookup precedes retry",
+            "current holder cannot restart ambiguous E3",
+        ] {
+            assert_eq!(
+                case.criteria.get(name),
+                Some(&true),
+                "{name}: {:?}",
+                case.criteria
+            );
+        }
+        if restore == RestoreVariant::EvidenceJournalLost {
+            assert_eq!(
+                case.criteria.get("evidence policy blocks fresh attempts"),
+                Some(&true)
+            );
+        }
+    }
+}
+
+#[test]
+fn machine_fences_and_regressed_records_are_observable_criteria() {
+    let case = run_case(
+        4,
+        FaultSchedule {
+            boundary: PersistenceBoundary::Pb3,
+            restore: RestoreVariant::JournalsIntact,
+            stance: E3Stance::AtMostOnce,
+            ..FaultSchedule::for_seed(4)
+        },
+    )
+    .unwrap();
+    for name in [
+        "stale executor cannot prepare",
+        "non-holder at current generation cannot prepare",
+        "stale executor cannot record outcome",
+        "expired executor cannot prepare",
+        "revoked executor cannot prepare",
+        "late partitioned call becomes outcome-unknown",
+        "broker regression blocks new effects",
+        "accepted messages survive or report broker-record-regressed",
+    ] {
+        assert_eq!(case.criteria.get(name), Some(&true), "{name}");
+    }
+}
+
+#[test]
+fn a_single_lost_request_is_retried_among_delivered_and_duplicated_peers() {
+    use rtk_harness::network::{NetworkEvent, NetworkFaults};
+    let case = run_case(
+        18,
+        FaultSchedule {
+            network: NetworkFaults::ALL,
+            restore: RestoreVariant::None,
+            ..FaultSchedule::for_seed(18)
+        },
+    )
+    .unwrap();
+    let first = case.captures.iter().find(|c| c.sink == "network").unwrap();
+    let events: Vec<NetworkEvent> = rtk_codec::from_slice(&first.bytes).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, NetworkEvent::Dropped(_)))
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, NetworkEvent::Delivered(_)))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, NetworkEvent::Duplicated(_)))
+    );
+    assert!(case.passed(), "{:?}", case.criteria);
 }

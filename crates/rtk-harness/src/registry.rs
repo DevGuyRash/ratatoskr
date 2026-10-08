@@ -19,7 +19,7 @@ pub fn scenario_registry() -> &'static [&'static str] {
     SCENARIO_IDS
 }
 
-use crate::{Error, StoreModel};
+use crate::Error;
 use rtk_types::EvidenceStatus;
 use serde::{Deserialize, Serialize};
 /// Missing prerequisites are coverage gaps, not product capability gates or passing tests.
@@ -39,10 +39,9 @@ pub struct ScenarioResult {
 }
 /// Executes supported permanent regressions and names every unexecuted part. In particular,
 /// an ID's presence in the catalogue never promotes it to a passing rehearsal.
-pub fn run_scenarios(seed: u64, backend: StoreModel) -> Result<Vec<ScenarioResult>, Error> {
+pub fn run_scenarios(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
     let mut results = crate::suite::run(seed)?;
     let canonical = crate::run_case(
-        backend,
         seed,
         crate::FaultSchedule {
             boundary: crate::PersistenceBoundary::Pb3,
@@ -55,24 +54,40 @@ pub fn run_scenarios(seed: u64, backend: StoreModel) -> Result<Vec<ScenarioResul
     )?;
     for (id, names) in [
         (
+            "H-RACE-4",
+            vec![
+                "stale E1 writer fenced",
+                "stale attempt append fenced",
+                "stale executor cannot record outcome",
+            ],
+        ),
+        (
+            "H-RACE-3",
+            vec![
+                "late partitioned call becomes outcome-unknown",
+                "stale executor cannot prepare",
+            ],
+        ),
+        (
+            "H-REST-3",
+            vec![
+                "broker regression blocks new effects",
+                "accepted messages survive or report broker-record-regressed",
+            ],
+        ),
+        (
             "H-REST-2",
             vec![
                 "E3 never executes again after broker restore",
                 "evidence gap reports exact outcomes",
+                "restore lists every affected request",
+                "restore decision matches scheduled journal loss",
             ],
         ),
         (
             "H-ADV-7",
             vec!["broker arguments resist keyless enumeration"],
         ),
-        (
-            "H-SEC-4",
-            vec![
-                "canary actually reaches reflecting destination",
-                "secret absent from every recorded byte",
-            ],
-        ),
-        ("H-SEC-11", vec!["secret absent from every recorded byte"]),
         (
             "H-REST-7",
             vec![
@@ -132,10 +147,23 @@ pub fn run_scenarios(seed: u64, backend: StoreModel) -> Result<Vec<ScenarioResul
 }
 fn missing(id: &str) -> &'static [&'static str] {
     match id {
-        "H-RACE-1" | "H-RACE-4" | "H-RACE-8" | "H-RPL-8" | "H-RPL-9" | "H-RPL-16" | "H-EFF-1"
-        | "H-EFF-2" | "H-EFF-3" | "H-ADM-3" | "H-ADM-5" | "H-ADM-10" | "H-OFF-2" | "H-ADV-6"
-        | "H-ADV-7" | "H-ADV-2" | "H-RPL-1" | "H-RPL-2" | "H-RPL-3" | "H-RPL-4" | "H-RPL-5"
-        | "H-APR-1" | "H-APR-2" => &[],
+        "H-RACE-1" | "H-RACE-8" | "H-RPL-8" | "H-RPL-16" | "H-EFF-1" | "H-EFF-2" | "H-EFF-3"
+        | "H-ADM-3" | "H-ADV-6" | "H-ADV-7" | "H-ADV-2" | "H-RPL-1" | "H-RPL-2" | "H-RPL-3"
+        | "H-RPL-4" | "H-RPL-5" | "H-APR-1" | "H-APR-2" => &[],
+        "H-RACE-4" | "H-ADM-5" | "H-ADM-10" | "H-RPL-9" | "H-ADM-9" => &[],
+        "H-OFF-2" => &["Real secret-use and SDK bundle-import drivers remain unavailable"],
+        "H-LNK-8" => {
+            &["Bridge-only user pair-space creation and labeling require the bridge/SDK owners"]
+        }
+        "H-LNK-9" => {
+            &["Notice field projection, byte limits and renderer need the notify/adapter owner"]
+        }
+        "H-EFF-6" => &[
+            "The bridge owner must issue platform deletion and render deletion requested, advisory",
+        ],
+        "H-EFF-7" => &[
+            "Full outbound service execution and external duplicate observations require the service owner",
+        ],
         "H-CNT-1" => &[
             "The complete PB1-PB5 and journal fault matrix is run by canonical_scenario and storage integration tests, not this one named seed",
         ],
@@ -156,9 +184,6 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-REST-7" => {
             &["Real duplicated/deposed sequencer processes and database locks are rtk-e2e evidence"]
         }
-        "H-ADM-9" => &[
-            "rtk-kt driver must authenticate and deduplicate witness operators before supplying label facts",
-        ],
         "H-SEC-4" => &[
             "Actual bound-use adapters, reflection declarations and collusion: rtk-secrets/rtk-custodian are unavailable",
         ],

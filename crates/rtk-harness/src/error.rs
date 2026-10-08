@@ -9,12 +9,6 @@ pub enum Error {
     Malformed,
     #[error("trace record {index}: {kind}")]
     Trace { index: usize, kind: TraceFailure },
-    #[error("seed {seed}, case {case}: invariant {invariant}")]
-    Invariant {
-        seed: u64,
-        case: usize,
-        invariant: &'static str,
-    },
     #[error("seed worker could not start or terminated unexpectedly")]
     Worker,
 }
@@ -37,7 +31,7 @@ impl HasOutcome for Error {
         match self {
             Self::Refused(o) => o.clone(),
             Self::Malformed | Self::Trace { .. } => Outcome::Malformed,
-            Self::Invariant { .. } | Self::Worker => Outcome::Failed,
+            Self::Worker => Outcome::Failed,
         }
     }
 }
@@ -61,6 +55,7 @@ domain_error!(
     rtk_proto::ProtoError,
     rtk_crypto::CryptoError,
     rtk_store::StoreError,
+    rtk_kt::KtError,
     rtk_labels::Error,
     rtk_retention::Error,
     rtk_wake::WakeError

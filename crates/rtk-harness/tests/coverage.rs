@@ -39,3 +39,19 @@ proptest! {
         for (i,(a,classes)) in axes.iter().enumerate(){for (b,other) in axes.iter().skip(i+1){for av in *classes{for bv in *other{prop_assert!(rows.iter().any(|row|row.get(*a)==Some(av)&&row.get(*b)==Some(bv)));}}}}
     }
 }
+
+#[test]
+fn stub_owners_cannot_gain_evidence_from_a_harness_model() {
+    let report = combination_report([9; 32], 3).unwrap();
+    for name in ["secret.budget.partitioned", "core.typed-outcomes"] {
+        let id = rtk_types::capabilities::lookup(name)
+            .unwrap()
+            .capability_id();
+        assert!(!report.observed_capabilities.contains(&id), "{name}");
+    }
+    let canonical = rtk_harness::canonical_scenario();
+    assert_eq!(
+        canonical.evidence,
+        rtk_types::EvidenceStatus::ImplementedUnproven
+    );
+}
