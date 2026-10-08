@@ -437,3 +437,90 @@ fn admission_checks_a_through_f_and_success_use_identity_evaluator() {
         assert_eq!(before, format!("{s:?}").into_bytes());
     }
 }
+
+#[test]
+fn registry_ceremony_separation_objection_and_stale_approval_gates_are_preserved() {
+    let mut s = snapshot();
+    let mut a = action();
+    a.operation = rtk_policy::OperationRequest::new("test.critical", vec![]);
+    a.operation.space = Some(SpaceId::from_bytes([1; 16]));
+    a.recipients.clear();
+    a.kind = ActionKind::Operation;
+    s.registry
+        .register(
+            rtk_policy::OperationDescriptor::new(
+                "test.critical",
+                "test/1",
+                [],
+                OpClass::Act,
+                EffectClass::E3,
+                E3Stance::AtMostOnce,
+                true,
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        evaluate(&s, &a).effect.approval,
+        Decision::Refused(Outcome::CeremonyRequired)
+    );
+    a.approval = Some(approval_input(&a));
+    s.authority.approval_profile.ceremony_completed = false;
+    assert_eq!(
+        evaluate(&s, &a).effect.approval,
+        Decision::Refused(Outcome::CeremonyRequired)
+    );
+    s.authority.approval_profile.separation = ControllerSeparation::Cc3;
+    assert_eq!(
+        evaluate(&s, &a).effect.approval,
+        Decision::Refused(Outcome::SeparationRequired)
+    );
+    s.authority.approval_profile.separation = ControllerSeparation::Cc2;
+    s.authority.approval_profile.ceremony_completed = true;
+    s.authority.approval_profile.controller_keys = 1;
+    let report = evaluate(&s, &a);
+    assert!(report.effect.approval_requirement.high_risk);
+    assert!(report.effect.ceremony_required);
+    assert_eq!(
+        report.effect.approval,
+        Decision::Refused(Outcome::PolicyDenied)
+    );
+    a.approval
+        .as_mut()
+        .unwrap()
+        .policy_context
+        .current_policy_generation = 2;
+    assert_eq!(
+        evaluate(&s, &a).effect.approval,
+        Decision::Refused(Outcome::PolicyInputStale)
+    );
+}
+
+proptest! {
+    #[test]
+    fn effect_class_and_stance_match_execution(class in 0u8..3, strong_internal in any::<bool>(), durable_keys in any::<bool>(), lookup in any::<bool>(), retention_days in 0u64..40, at_least_once in any::<bool>(), duplicate_tolerant in any::<bool>()) {
+        let mut s = snapshot();
+        let mut a = action();
+        a.operation = rtk_policy::OperationRequest::new("test.effect", vec![]);
+        a.recipients.clear();
+        a.kind = ActionKind::Operation;
+        let class = [EffectClass::E1, EffectClass::E2, EffectClass::E3][usize::from(class)];
+        let stance = if at_least_once { E3Stance::AtLeastOnce } else { E3Stance::AtMostOnce };
+        let mut descriptor = rtk_policy::OperationDescriptor::new("test.effect", "test/1", [], OpClass::Act, class, stance, false, false).unwrap();
+        descriptor.external_retention_window = Some(DurationMs::from_days(retention_days));
+        a.effect.internal_transaction_dedup_fence = strong_internal;
+        a.effect.durable_external_keys = durable_keys;
+        a.effect.external_lookup = lookup;
+        a.effect.duplicate_tolerant = duplicate_tolerant;
+        let mut execution_input = a.effect;
+        execution_input.class = Some(descriptor.effect_class);
+        execution_input.stance = descriptor.e3_stance;
+        execution_input.external_retention = descriptor.external_retention_window.unwrap();
+        let expected = classify_operation(Some(execution_input)).map_err(|e| e.outcome());
+        s.registry.register(descriptor).unwrap();
+        let report = evaluate(&s, &a);
+        prop_assert_eq!(&report.effect.classification, &expected);
+        prop_assert_eq!(report.decision, gate(expected.map(|_| ())));
+    }
+}
