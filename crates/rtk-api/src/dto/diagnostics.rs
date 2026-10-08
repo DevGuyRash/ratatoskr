@@ -21,14 +21,12 @@ pub struct ExplainResult {
     pub wake: Option<WakeTrace>,
     pub denials: Vec<DenialTrace>,
     pub budgets: Vec<BudgetTrace>,
-    pub attempts: Vec<Rce<rtk_proto::AttemptRecord>>,
+    #[serde(deserialize_with = "attempt_traces")]
+    pub attempts: Vec<AttemptTrace>,
     pub outcomes: Vec<Rce<rtk_proto::OutcomeRecord>>,
     pub authority: Vec<Rce<rtk_proto::JournalHead>>,
     pub burns: Vec<Rce<rtk_proto::Signed<rtk_proto::BurnNotice>>>,
-    #[schemars(with = "Option<Via<Generation>>")]
-    pub generation: Option<Generation>,
-    #[schemars(with = "Option<Via<Generation>>")]
-    pub role_version: Option<Generation>,
+    pub delegations: Vec<DelegationTrace>,
     pub registration: Option<RegistrationTrace>,
     pub secret: Option<SecretTrace>,
     pub controller: Option<ControllerTrace>,
@@ -357,4 +355,34 @@ pub enum PreflightAction {
     Template(TemplateApplyRequest),
     #[serde(rename = "request.submit")]
     Request(RequestSubmitRequest),
+}
+
+/// The stance actually chosen for this attempt, not inferred from its effect class.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AttemptTrace {
+    pub record: Rce<rtk_proto::AttemptRecord>,
+    #[schemars(with = "Option<Via<E3Stance>>")]
+    pub stance: Option<E3Stance>,
+}
+fn attempt_traces<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AttemptTrace>, D::Error> {
+    let traces = Vec::<AttemptTrace>::deserialize(d)?;
+    for trace in &traces {
+        let record = trace.record.decode().map_err(serde::de::Error::custom)?;
+        if (record.effect_class == EffectClass::E3) != trace.stance.is_some() {
+            return Err(serde::de::Error::custom(
+                "E3 attempts require a stance; other classes have none",
+            ));
+        }
+    }
+    Ok(traces)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationTrace {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Generation>")]
+    pub role_version: Generation,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
 }

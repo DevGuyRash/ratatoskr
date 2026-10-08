@@ -201,3 +201,27 @@ fn policy_and_discovery_inputs_preserve_the_spec_choices() {
         json!({"space":space,"thread":rtk_types::ThreadId::from_bytes([3;16]),"principal":principal}),
     );
 }
+
+#[test]
+fn explain_carries_attempt_stance_and_each_delegations_generations() {
+    let attempt = rtk_proto::AttemptRecord {
+        attempt_id: rtk_types::AttemptId::from_bytes([1; 16]),
+        effect_id: rtk_types::EffectId::from_bytes([2; 32]),
+        request_id: RequestId::from_bytes([3; 16]),
+        claim_generation: rtk_types::Generation(4),
+        effect_class: rtk_types::EffectClass::E3,
+        executor: rtk_types::DeviceId::from_bytes([5; 16]),
+        time: rtk_types::Timestamp::from_millis(100),
+        disclosure_ref: None,
+        args_commitment: rtk_proto::ArgsCommitment([6; 32]),
+    };
+    let result = json!({"target":{"kind":"request","id":attempt.request_id},"lifecycle":[],"wake":null,"denials":[],"budgets":[],
+        "attempts":[{"record":rtk_api::dto::Rce::new(&attempt).unwrap(),"stance":"at-most-once"}],"outcomes":[],"authority":[],"burns":[],
+        "delegations":[{"principal":PrincipalId::from_bytes([7;16]),"role_version":8,"generation":9},{"principal":PrincipalId::from_bytes([8;16]),"role_version":10,"generation":11}],
+        "registration":null,"secret":null,"controller":null,"revocation":null,"key":null,"bounds":[],"mermaid":null});
+    let decoded: rtk_api::dto::ExplainResult = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(json!(decoded), result);
+    let mut missing = result;
+    missing["attempts"][0]["stance"] = Value::Null;
+    assert!(serde_json::from_value::<rtk_api::dto::ExplainResult>(missing).is_err());
+}

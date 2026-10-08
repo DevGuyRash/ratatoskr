@@ -315,6 +315,28 @@
         "pattern": "^attempt:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
       },
+      "AttemptTrace": {
+        "description": "The stance actually chosen for this attempt, not inferred from its effect class.",
+        "properties": {
+          "record": {
+            "$ref": "#/components/schemas/Rce"
+          },
+          "stance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/E3Stance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "record"
+        ],
+        "type": "object"
+      },
       "BlobReadRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1341,6 +1363,25 @@
         ],
         "type": "object"
       },
+      "DelegationTrace": {
+        "properties": {
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "role_version": {
+            "$ref": "#/components/schemas/Generation"
+          }
+        },
+        "required": [
+          "principal",
+          "role_version",
+          "generation"
+        ],
+        "type": "object"
+      },
       "DenialTrace": {
         "additionalProperties": false,
         "description": "Reason is present only when the underlying consent rule permits disclosure.",
@@ -1965,7 +2006,7 @@
         "properties": {
           "attempts": {
             "items": {
-              "$ref": "#/components/schemas/Rce"
+              "$ref": "#/components/schemas/AttemptTrace"
             },
             "type": "array"
           },
@@ -2003,21 +2044,17 @@
               }
             ]
           },
+          "delegations": {
+            "items": {
+              "$ref": "#/components/schemas/DelegationTrace"
+            },
+            "type": "array"
+          },
           "denials": {
             "items": {
               "$ref": "#/components/schemas/DenialTrace"
             },
             "type": "array"
-          },
-          "generation": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Generation"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "key": {
             "anyOf": [
@@ -2067,16 +2104,6 @@
               }
             ]
           },
-          "role_version": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Generation"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "secret": {
             "anyOf": [
               {
@@ -2110,6 +2137,7 @@
           "outcomes",
           "authority",
           "burns",
+          "delegations",
           "bounds"
         ],
         "type": "object"
