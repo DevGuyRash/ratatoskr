@@ -177,3 +177,50 @@ fn arbitrary_frames_are_bounded_and_never_panic() {
         let _ = FileDrop::read(file.path());
     });
 }
+
+#[test]
+fn crash_temporary_files_do_not_permanently_fill_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    for n in 0..256 {
+        fs::write(dir.path().join(format!(".rtk-drop-crashed-{n}")), b"orphan").unwrap();
+    }
+    let result = drop.write(
+        &common::text("after restart", WakeLevel::None),
+        NotificationFlags::default(),
+    );
+    assert!(result.is_ok());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn retiring_a_copy_deletes_flags_and_returns_queue_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    let message = common::text("retire me", WakeLevel::None);
+    let written = drop
+        .write(
+            &message,
+            NotificationFlags {
+                mentioned: true,
+                replied_to: true,
+            },
+        )
+        .unwrap();
+    for n in 0..255 {
+        fs::write(dir.path().join(format!("other-{n}")), b"").unwrap();
+    }
+    let replacement = common::text("replacement", WakeLevel::None);
+    assert!(
+        drop.write(&replacement, NotificationFlags::default())
+            .is_err()
+    );
+    assert!(drop.remove(&written.message).unwrap());
+    assert!(!written.path.exists());
+    assert!(!drop.remove(&written.message).unwrap());
+    let new = drop
+        .write(&replacement, NotificationFlags::default())
+        .unwrap();
+    assert!(drop.remove(&new.message).unwrap());
+    assert!(drop.write(&message, NotificationFlags::default()).is_ok());
+}

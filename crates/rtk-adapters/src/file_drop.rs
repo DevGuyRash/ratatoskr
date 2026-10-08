@@ -109,6 +109,24 @@ impl FileDrop {
         let directory =
             nix::fcntl::Flock::lock(File::open(&self.root)?, nix::fcntl::FlockArg::LockExclusive)
                 .map_err(|(_, error)| AdapterError::Io(error.into()))?;
+        // All writers hold the directory lock before creating a temporary file, so any
+        // reserved temporary name visible now was orphaned by an earlier crash.
+        let mut cleaned = false;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".rtk-drop-"))
+            {
+                fs::remove_file(entry.path())?;
+                cleaned = true;
+            }
+        }
+        if cleaned {
+            #[cfg(unix)]
+            directory.sync_all()?;
+        }
         let record = DropContents {
             message: message.message().annotation().statement.message_ref(),
             sender: message.message().header().statement.sender_device,
@@ -165,6 +183,26 @@ impl FileDrop {
             message: record.message,
             path,
         })
+    }
+
+    /// Retires a local copy after acknowledgment/retention processing or burn. The endpoint
+    /// authorizes retirement; removing the file also removes its local flag presentation.
+    /// Repeating a retirement is a no-op. Space is available for later deliveries immediately.
+    pub fn remove(&self, message: &MessageRef) -> Result<bool, AdapterError> {
+        ensure_directory_protected(&self.root)?;
+        #[cfg(unix)]
+        let directory =
+            nix::fcntl::Flock::lock(File::open(&self.root)?, nix::fcntl::FlockArg::LockExclusive)
+                .map_err(|(_, error)| AdapterError::Io(error.into()))?;
+        match fs::remove_file(self.root.join(file_name(message))) {
+            Ok(()) => {
+                #[cfg(unix)]
+                directory.sync_all()?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Reads one framed file after checking the same record and size limits.
