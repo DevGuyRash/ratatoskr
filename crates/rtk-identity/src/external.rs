@@ -306,6 +306,8 @@ impl ExternalRoleBinding {
 
     /// Attaches public verification material; fingerprints and key expiry are checked against
     /// the already authorized binding. A certificate does not itself create a role.
+    ///
+    /// Refreshed material must still authorize the signer. A certificate that revokes it or drops its signing flag is refused, leaving the prior material attached. The SDK must submit any revocation found in a refresh to KT and apply it through [`Self::revoke_by_openpgp`] at its authenticated sequencing time, even when attachment fails. A dropped signing flag requires a Ratatoskr revocation to end the existing role before expiry (§4.11).
     pub fn attach_openpgp_certificate(&mut self, armored: &str) -> Result<(), IdentityError> {
         let certificate = rtk_crypto::OpenPgpCert::from_armored(armored)
             .map_err(|_| IdentityError::SignatureInvalid)?;

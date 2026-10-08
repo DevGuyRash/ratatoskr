@@ -1066,6 +1066,8 @@ impl ExternalRoleBinding {
     }
 
     /// Renews a passkey role using fresh assertions in both directions before expiry.
+    ///
+    /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
     #[allow(clippy::too_many_arguments)]
     pub fn renew_passkey(
         &mut self,
@@ -1376,6 +1378,8 @@ impl ExternalRoleBinding {
     }
 
     /// Re-signs both directions before the current binding expires.
+    ///
+    /// `now` must be the renewal's authenticated KT sequencing time, including during replay. Using the catch-up wall clock changes the start and expiry decisions across endpoints (§4.11).
     #[allow(clippy::too_many_arguments)]
     pub fn renew(
         &mut self,
