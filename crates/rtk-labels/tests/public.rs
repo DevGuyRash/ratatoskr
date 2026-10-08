@@ -1652,6 +1652,8 @@ fn security_answer_constructors_bind_questions_and_normative_text() {
                 bits_spent: 0,
                 bits_remaining: Some(48),
                 lifetime_cap: 48,
+                use_ledger: vec![],
+                recorded_echoes: vec![],
                 wording: secret,
             },
         ))
@@ -1762,14 +1764,20 @@ fn all_eighteen_security_answers_are_constructible() {
         ),
         (
             Ux3,
-            Answer::confidentiality(&label, &history, "declared".into(), &objects),
+            Answer::confidentiality(
+                &label,
+                &history,
+                "declared".into(),
+                &objects,
+                &rtk_labels::CryptographicMembershipInventory::new(Epoch(0), vec![]),
+            ),
         ),
         (
             Ux4,
             Answer::conversation(ConversationAnswer::direct("peer")),
         ),
         (Ux5, visibility(Visibility::Private)),
-        (Ux6, disclosure(vec!["sink".into()])),
+        (Ux6, disclosure(DisclosureAnswer::new(vec![], vec![]))),
         (
             Ux7,
             Answer::link(LinkAnswer {
@@ -1794,6 +1802,8 @@ fn all_eighteen_security_answers_are_constructible() {
                 bits_spent: 0,
                 bits_remaining: Some(48),
                 lifetime_cap: 48,
+                use_ledger: vec![],
+                recorded_echoes: vec![],
                 wording: SecretUseWording::KeyBound,
             })),
         ),
@@ -1820,12 +1830,7 @@ fn all_eighteen_security_answers_are_constructible() {
                 text: String::new(),
             }),
         ),
-        (
-            Ux12,
-            Answer::keys(KeyAnswer {
-                keys: vec!["recovery".into()],
-            }),
-        ),
+        (Ux12, Answer::keys(KeyAnswer { keys: vec![] })),
         (Ux13, verification(VerificationAnswer::Stale)),
         (
             Ux14,
@@ -3340,4 +3345,161 @@ fn history_uses_prd_epoch_range_thread_and_date_wording() {
         )),
         "{text}"
     );
+}
+
+#[test]
+fn security_answers_preserve_roster_disclosures_uses_echoes_and_key_bindings() {
+    use rtk_labels::ux::*;
+    let member = inventory::Member {
+        certificate: unsafe_cert(),
+        custodian_class: rtk_types::CustodianClass::Sc1,
+        admission: AdmissionProvenance::new(Epoch(3), "out-of-band invite".into(), true, false),
+    };
+    let roster = rtk_labels::CryptographicMembershipInventory::new(Epoch(3), vec![member.clone()]);
+    let input = base_input();
+    let label = labels::evaluate(&input, Timestamp::UNIX_EPOCH);
+    let mut rng = SeededRng::from_u64(405);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([1; 16]);
+    let mut ledger = DisclosureLedger::new(space);
+    let mut history = LabelHistory::new();
+    let event = disclosure_event(&key, 2, space, DisclosurePath::Webhook, false);
+    let id = event.disclosure().unwrap().statement.ledger_id;
+    ledger
+        .replay(
+            rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
+            Seq(1),
+            &mut history,
+        )
+        .unwrap();
+    let confidentiality = rtk_labels::SecurityAnswer::confidentiality(
+        &label,
+        &history,
+        "declared".into(),
+        &ledger.exported_objects(Timestamp::from_millis(1_000)),
+        &roster,
+    );
+    let rtk_labels::TypedAnswer::Confidentiality(c) = confidentiality.answer() else {
+        panic!("UX-3")
+    };
+    assert_eq!(c.roster.members[0], member);
+    assert_eq!(c.roster.epoch, Epoch(3));
+    let entry = ledger
+        .visible_entry(
+            id,
+            ledger::DisclosureAccess {
+                member: true,
+                object_visible: true,
+                inspect_disclosure: false,
+            },
+        )
+        .unwrap();
+    let disclosure = disclosure(DisclosureAnswer::new(
+        vec![entry],
+        ledger.broker_observation_views(),
+    ));
+    let rtk_labels::TypedAnswer::Disclosure(d) = disclosure.answer() else {
+        panic!("UX-6")
+    };
+    assert_eq!(d.endpoint_declarations[0].state, DisclosureState::Possible);
+    assert_eq!(
+        d.endpoint_declarations[0].intent.path,
+        DisclosurePath::Webhook
+    );
+    assert!(
+        d.limits
+            .contains("An empty ledger does not mean nothing was disclosed.")
+    );
+    let use_entry = SecretUseEntry {
+        attempt: Some(AttemptId::from_bytes([2; 16])),
+        at: Timestamp::from_millis(3_000),
+        use_name: "provider-read".into(),
+        destination: "provider".into(),
+        use_class: rtk_types::UseClass::Veiled,
+        enforcement: rtk_types::EnforcementClass::X2,
+        outcome: rtk_types::Outcome::PolicyDenied,
+        reveal_equivalent: false,
+        wording: SecretUseWording::Veiled { q_l: 48 },
+    };
+    let echo = SecretEcho {
+        attempt: use_entry.attempt,
+        at: use_entry.at,
+        adapter: "provider-read".into(),
+        destination: "provider".into(),
+        detection: EchoDetection::ReflectedFunction,
+    };
+    let secret = rtk_labels::SecurityAnswer::secret(SecretAnswer::from_input(SecretAnswerInput {
+        mode: "S2".into(),
+        use_class: "veiled".into(),
+        custodian_class: "SC-1".into(),
+        attestation: "attested".into(),
+        enforcement_paths: vec!["X2".into()],
+        bits_spent: 8,
+        bits_remaining: Some(40),
+        lifetime_cap: 48,
+        wording: SecretUseWording::Veiled { q_l: 48 },
+        use_ledger: vec![use_entry.clone()],
+        recorded_echoes: vec![echo.clone()],
+    }));
+    let rtk_labels::TypedAnswer::Secret(s) = secret.answer() else {
+        panic!("UX-8")
+    };
+    assert_eq!(s.use_ledger, [use_entry]);
+    assert_eq!(s.recorded_echoes, [echo]);
+    let mut attestation = IdentityAttestationView {
+        principal: member.certificate.principal,
+        principal_to_key: Some(AttestationDirection {
+            statement_digest: [1; 32],
+            verified: true,
+        }),
+        key_to_principal: None,
+    };
+    assert!(!attestation.two_way_verified());
+    attestation.key_to_principal = Some(AttestationDirection {
+        statement_digest: [2; 32],
+        verified: true,
+    });
+    assert!(attestation.two_way_verified());
+    let key_view = KeyMaterialView {
+        material: rtk_proto::KeyMaterial::Ed25519(key.verifying_key()),
+        roles: vec![
+            KeyRoleView {
+                role: KeyRole::Controller,
+                binding_expiry: Some(Timestamp::from_millis(10_000)),
+            },
+            KeyRoleView {
+                role: KeyRole::RecoverySigner,
+                binding_expiry: Some(Timestamp::from_millis(20_000)),
+            },
+        ],
+        external_status: ExternalKeyStatus::Stale {
+            last_checked_at: Timestamp::from_millis(100),
+        },
+        revocation: KeyRevocation::Revoked {
+            at: Timestamp::from_millis(500),
+            compromised_since: Some(Timestamp::from_millis(200)),
+        },
+        identity_attestations: vec![attestation],
+    };
+    let keys = rtk_labels::SecurityAnswer::keys(KeyAnswer {
+        keys: vec![key_view.clone()],
+    });
+    let rtk_labels::TypedAnswer::Keys(k) = keys.answer() else {
+        panic!("UX-12")
+    };
+    assert_eq!(k.keys[0], key_view);
+    for answer in [confidentiality, disclosure, secret, keys] {
+        let bytes = rtk_codec::to_vec(&answer).unwrap();
+        assert_eq!(
+            rtk_codec::from_slice::<rtk_labels::SecurityAnswer>(&bytes).unwrap(),
+            answer
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn untrusted_security_answer_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
+        let _ = rtk_codec::from_slice::<rtk_labels::SecurityAnswer>(&bytes);
+    }
 }
