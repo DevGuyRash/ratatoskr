@@ -768,17 +768,66 @@ pub fn validate_narrowing(old: &ConsentManifest, new: &ConsentManifest) -> Resul
     {
         return Err(PolicyError::NonMonotoneConsent);
     }
-    let mut used = vec![false; new.rules.len()];
-    for old_rule in &old.rules {
-        let index = side_rule_index(old_rule, new, &used).ok_or(PolicyError::NonMonotoneConsent)?;
-        used[index] = true;
+    // Rules have no identity, so accept when some one-to-one pairing exists in which every old
+    // rule has its own narrowed counterpart and every unpaired new rule is a deny. Both sides
+    // must be coverable (Mendelsohn-Dulmage), and the answer never depends on rule order.
+    let narrows = |old_index: usize, new_index: usize| {
+        narrowing_candidate(&old.rules[old_index], &new.rules[new_index])
+    };
+    let new_non_deny: Vec<usize> = (0..new.rules.len())
+        .filter(|&index| new.rules[index].decision() != ConsentDecision::Deny)
+        .collect();
+    let old_all: Vec<usize> = (0..old.rules.len()).collect();
+    if covers(&old_all, new.rules.len(), &narrows)
+        && covers(&new_non_deny, old.rules.len(), &|n, o| narrows(o, n))
+    {
+        Ok(())
+    } else {
+        Err(PolicyError::NonMonotoneConsent)
     }
-    for (used, rule) in used.iter().zip(&new.rules) {
-        if !used && rule.decision() != ConsentDecision::Deny {
-            return Err(PolicyError::NonMonotoneConsent);
+}
+
+/// Whether every node in `left` can get its own distinct node among `0..right_len`.
+fn covers(left: &[usize], right_len: usize, adjacent: &dyn Fn(usize, usize) -> bool) -> bool {
+    if left.len() > right_len {
+        return false;
+    }
+    let mut owner = vec![None; right_len];
+    let mut matched = vec![None; left.len()];
+    for start in 0..left.len() {
+        // Find an augmenting path without recursion: manifests do not bound the rule count.
+        let mut pending = vec![start];
+        let mut from = vec![None; right_len];
+        let mut cursor = 0;
+        let mut free = None;
+        'search: while cursor < pending.len() {
+            let node = pending[cursor];
+            cursor += 1;
+            for candidate in 0..right_len {
+                if from[candidate].is_some() || !adjacent(left[node], candidate) {
+                    continue;
+                }
+                from[candidate] = Some(node);
+                if let Some(holder) = owner[candidate] {
+                    pending.push(holder);
+                } else {
+                    free = Some(candidate);
+                    break 'search;
+                }
+            }
+        }
+        let Some(mut candidate) = free else {
+            return false;
+        };
+        while let Some(node) = from[candidate] {
+            owner[candidate] = Some(node);
+            let Some(previous) = matched[node].replace(candidate) else {
+                break;
+            };
+            candidate = previous;
         }
     }
-    Ok(())
+    true
 }
 
 /// Compare-and-set a controller-signed loosening against the manifest version it replaces.
@@ -805,8 +854,9 @@ pub fn combine_executor_results(results: &[ConsentResult]) -> Result<(), PolicyE
 }
 
 /// Merge concurrent narrowings from one base by taking the strictest value per rule.
-/// Rules have no stable identity: an incomplete one-to-one match, an unmatched non-deny, or
-/// incomparable replacements returns `cas-conflict` so the caller can re-narrow against one base.
+/// Invalid narrowings return `policy-denied` before merge pairing. Valid rules have no stable
+/// identity: ambiguous or incomplete merge pairings, unmatched non-denies, or incomparable
+/// replacements return `cas-conflict` so the caller can re-narrow against one base.
 pub fn merge_narrowings(
     base: &ConsentManifest,
     left: &ConsentManifest,
@@ -814,6 +864,14 @@ pub fn merge_narrowings(
 ) -> Result<ConsentManifest, PolicyError> {
     validate_narrowing(base, left)?;
     validate_narrowing(base, right)?;
+    if left.rules == right.rules {
+        // Idempotent: no pairing is needed to merge a narrowing with itself.
+        let mut merged = base.clone();
+        merged.version = left.version.max(right.version).saturating_add(1);
+        merged.base_version = Some(base.version);
+        merged.rules = left.rules.clone();
+        return Ok(merged);
+    }
     let mut rules = Vec::new();
     let mut left_used = vec![false; left.rules.len()];
     let mut right_used = vec![false; right.rules.len()];
@@ -836,10 +894,7 @@ pub fn merge_narrowings(
                         || narrowing_candidate(other, right_rule))
             })
         };
-        if left.rules != right.rules
-            && (left_rule != old || right_rule != old)
-            && could_narrow_another(true)
-        {
+        if (left_rule != old || right_rule != old) && could_narrow_another(true) {
             return Err(PolicyError::CasConflict);
         }
         if same_key(left_rule, right_rule) {

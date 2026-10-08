@@ -980,3 +980,61 @@ fn reference_manifest_with_a_temporary_org_block_still_merges_concurrent_narrowi
         "reference manifest + temporary org block: {merged:?}"
     );
 }
+
+// Spec 10 §3.8: allow-to-deny and narrower subjects remain valid beside overlapping rules.
+#[test]
+fn validation_does_not_depend_on_rule_order() {
+    let a = rule(Anyone, Contact, Allow, None, Global, Some(300), false);
+    let b = rule(
+        Principal(principal(1)),
+        Contact,
+        Allow,
+        None,
+        Global,
+        Some(300),
+        false,
+    );
+    let base = manifest(1, None, vec![a.clone(), b.clone()]);
+    let a2 = rule(
+        Principal(principal(2)),
+        Contact,
+        Allow,
+        None,
+        Global,
+        Some(300),
+        false,
+    );
+    assert!(validate_narrowing(&base, &manifest(2, Some(1), vec![a2.clone(), b.clone()])).is_ok());
+    assert!(
+        validate_narrowing(&base, &manifest(2, Some(1), vec![b.clone(), a2.clone()])).is_ok(),
+        "same rules, other order, rejected"
+    );
+}
+
+#[test]
+fn allow_to_deny_is_accepted_next_to_a_narrower_sibling() {
+    let broad = rule(Anyone, Mention, Allow, None, Global, Some(100), false);
+    let narrow = rule(
+        Anyone,
+        Mention,
+        Allow,
+        None,
+        Space(SpaceId::from_bytes([1; 16])),
+        Some(100),
+        false,
+    );
+    let base = manifest(1, None, vec![broad.clone(), narrow.clone()]);
+    let denied = rule(Anyone, Mention, Deny, None, Global, Some(100), false);
+    assert!(
+        validate_narrowing(&base, &manifest(2, Some(1), vec![denied, narrow])).is_ok(),
+        "allow -> deny rejected"
+    );
+}
+
+#[test]
+fn allow_to_deny_without_a_sibling() {
+    let broad = rule(Anyone, Mention, Allow, None, Global, Some(100), false);
+    let base = manifest(1, None, vec![broad]);
+    let denied = rule(Anyone, Mention, Deny, None, Global, Some(100), false);
+    assert!(validate_narrowing(&base, &manifest(2, Some(1), vec![denied])).is_ok());
+}

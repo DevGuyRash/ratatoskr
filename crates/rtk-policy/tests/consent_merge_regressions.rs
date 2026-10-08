@@ -204,7 +204,7 @@ fn merge_is_idempotent_for_rewritten_rules() {
 }
 
 #[test]
-fn incomplete_identity_mapping_is_rejected_by_validation() {
+fn reordered_narrowing_is_valid_and_merges_with_itself() {
     let make = |subject, scope| mention_rule(subject, scope, None, 100);
     let role = ConsentSubject::Role {
         space: space(1),
@@ -227,14 +227,11 @@ fn incomplete_identity_mapping_is_rejected_by_validation() {
             ),
         ],
     );
-    assert_eq!(
-        validate_narrowing(&base, &side),
-        Err(PolicyError::NonMonotoneConsent)
-    );
-    assert_eq!(
-        merge_narrowings(&base, &side, &side),
-        Err(PolicyError::NonMonotoneConsent)
-    );
+    assert!(validate_narrowing(&base, &side).is_ok());
+    let merged = merge_narrowings(&base, &side, &side).unwrap();
+    assert_eq!(merged.rules, side.rules);
+    assert_eq!(merged.base_version, Some(base.version));
+    assert_eq!(merged.version, side.version + 1);
 }
 
 #[test]
