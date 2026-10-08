@@ -51,6 +51,11 @@ pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) 
     })
 }
 
+/// Request-owned deposit reservations shared by one broker sequencer's store handles.
+/// Dropping a request releases its reservation; durable quota stays in the primary store.
+#[derive(Default)]
+pub struct PendingDeposits(Mutex<Vec<(SpaceId, LinkId, Weak<()>)>>);
+
 /// Current restore health is a required assembly input. Following backup restore it must come
 /// from `rtk_store::decide_restore`, not a user/configuration assertion.
 pub struct LinkStore<'a, P: JournalApplier, J> {
@@ -63,7 +68,7 @@ pub struct LinkStore<'a, P: JournalApplier, J> {
     /// Share one list across this broker sequencer's LinkStore handles. Weak tokens reserve
     /// in-flight quota without storage locks; dropping the request releases its token.
     /// Durable quota and replay checks still run under the fence on both sides of screening.
-    pub pending_deposits: &'a Mutex<Vec<(SpaceId, LinkId, Weak<()>)>>,
+    pub pending_deposits: &'a PendingDeposits,
     /// The broker's dispatcher for every authority category in this space, routing
     /// LinkEnded to apply_authority. A link-only deployment can pass apply_authority.
     pub apply:
@@ -793,7 +798,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .await?;
         let reservation = Arc::new(());
         {
-            let mut pending = self.pending_deposits.lock().map_err(|_| {
+            let mut pending = self.pending_deposits.0.lock().map_err(|_| {
                 Error::new(Outcome::JournalUnavailable, "deposit admission unavailable")
             })?;
             pending.retain(|(_, _, entry)| entry.strong_count() != 0);
