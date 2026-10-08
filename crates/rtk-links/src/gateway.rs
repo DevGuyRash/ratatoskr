@@ -69,7 +69,7 @@ impl GatewayStore {
     pub async fn serve<F, Fut>(
         &self,
         request: ServeRequest<'_>,
-        facts: &ActionFacts,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
         read: Option<&GatewayRead>,
         clock: &dyn rtk_env::Clock,
         compute: &ComputePool,
@@ -79,12 +79,13 @@ impl GatewayStore {
         F: FnOnce(ReadRequest) -> Fut,
         Fut: std::future::Future<Output = Result<Signed<ReadPermit>>>,
     {
-        let result = async {
+        let result = uniform(async {
+            let facts = facts.await?;
             let now = clock.now();
             if request.link != self.row.declaration().link {
                 return Err(Error::hidden());
             }
-            self.row.check(facts, now)?;
+            self.row.check(&facts, now)?;
             if request.method == Method::Get
                 && self.row.declaration().mode == crate::RetrievalMode::Once
             {
@@ -154,7 +155,7 @@ impl GatewayStore {
                 "text/plain; charset=utf-8",
                 read.body.to_vec(),
             ))
-        }
+        })
         .await;
         match result {
             Err(e) if rtk_types::HasOutcome::outcome(&e) == rtk_types::Outcome::NotFound => {

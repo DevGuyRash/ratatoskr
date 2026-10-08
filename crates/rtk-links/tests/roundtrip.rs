@@ -253,7 +253,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
                     .unwrap()
                     .serve(
                         request,
-                        &facts(),
+                        ready_facts(&facts()),
                         gateway_read.as_ref(),
                         server_clock.as_ref(),
                         &broker.compute,
@@ -266,7 +266,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
                                 .authorize_gateway(
                                     rtk_codec::from_slice(&encoded).unwrap(),
                                     cert,
-                                    &facts(),
+                                    ready_facts(&facts()),
                                     &broker,
                                 )
                                 .await
@@ -275,7 +275,10 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
                     .await
                     .unwrap()
             } else {
-                store.serve(request, &facts(), &broker).await.unwrap()
+                store
+                    .serve(request, ready_facts(&facts()), &broker)
+                    .await
+                    .unwrap()
             };
             let hs: Vec<_> = response
                 .headers()

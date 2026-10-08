@@ -89,7 +89,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     assert!(
         store
-            .serve(request_for_child(), &f, &broker)
+            .serve(request_for_child(), ready_facts(&f), &broker)
             .await
             .unwrap()
             .body()
@@ -120,7 +120,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     assert_eq!(
         store
-            .serve(request_for_child(), &f, &broker)
+            .serve(request_for_child(), ready_facts(&f), &broker)
             .await
             .unwrap()
             .status(),
@@ -154,7 +154,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .unwrap();
     assert_eq!(
         store
-            .serve(request(18, Method::Get, 1), &f, &broker)
+            .serve(request(18, Method::Get, 1), ready_facts(&f), &broker)
             .await
             .unwrap()
             .body()
@@ -168,7 +168,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .unwrap();
     for method in [Method::Get, Method::Post] {
         let response = store
-            .serve(request(1, method, 1), &f, &broker)
+            .serve(request(1, method, 1), ready_facts(&f), &broker)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -184,7 +184,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         drop(before);
         for _ in 0..2 {
             let get = request(n, Method::Get, 1);
-            let response = store.serve(get, &f, &broker).await.unwrap();
+            let response = store.serve(get, ready_facts(&f), &broker).await.unwrap();
             assert_eq!(response.status(), 200);
             assert!(response.body().starts_with(b"age-encryption.org/v1\n"));
         }
@@ -193,11 +193,11 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         assert_eq!(r.redemptions(), 0);
         store.revoke(id(n), true, false).await.unwrap();
         let missing = store
-            .serve(request(250, Method::Get, 1), &f, &broker)
+            .serve(request(250, Method::Get, 1), ready_facts(&f), &broker)
             .await
             .unwrap();
         let revoked = store
-            .serve(request(n, Method::Get, 1), &f, &broker)
+            .serve(request(n, Method::Get, 1), ready_facts(&f), &broker)
             .await
             .unwrap();
         assert_eq!(missing.status(), revoked.status());
@@ -210,7 +210,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .unwrap();
     for _ in 0..3 {
         let response = store
-            .serve(request(4, Method::Get, 1), &f, &broker)
+            .serve(request(4, Method::Get, 1), ready_facts(&f), &broker)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -218,8 +218,8 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     }
     let bare_post = request(4, Method::Post, 1);
     let (a, b) = tokio::join!(
-        store.serve(bare_post, &f, &broker),
-        store.serve(request(4, Method::Post, 2), &f, &broker)
+        store.serve(bare_post, ready_facts(&f), &broker),
+        store.serve(request(4, Method::Post, 2), ready_facts(&f), &broker)
     );
     let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
     statuses.sort();
@@ -241,7 +241,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         };
         assert_eq!(
             store
-                .serve(request(5, Method::Get, 1), &bad, &broker)
+                .serve(request(5, Method::Get, 1), ready_facts(&bad), &broker)
                 .await
                 .unwrap()
                 .status(),
@@ -253,7 +253,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     for n in [5, 250] {
         assert_eq!(
             store
-                .serve(request(n, Method::Get, 1), &limited, &broker)
+                .serve(request(n, Method::Get, 1), ready_facts(&limited), &broker)
                 .await
                 .err()
                 .unwrap()
@@ -282,7 +282,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         }
         assert_eq!(
             store
-                .serve(request(n, Method::Get, 1), &invalid, &broker)
+                .serve(request(n, Method::Get, 1), ready_facts(&invalid), &broker)
                 .await
                 .unwrap()
                 .status(),
@@ -291,7 +291,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         assert!(store.revoke_invalidated(id(n), &invalid).await.unwrap());
         assert_eq!(
             store
-                .serve(request(n, Method::Get, 1), &f, &broker)
+                .serve(request(n, Method::Get, 1), ready_facts(&f), &broker)
                 .await
                 .unwrap()
                 .status(),
@@ -316,16 +316,23 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         store.authorize_gateway(
             rtk_proto::Signed::sign(claim, &signer()).unwrap(),
             gateway_certificate.clone(),
-            &f,
+            ready_facts(&f),
             &broker,
         )
     };
     store.create(r, vec![1]).await.unwrap();
     let r0 = request(6, Method::Get, 1);
-    assert_eq!(store.serve(r0, &f, &broker).await.unwrap().status(), 200);
     assert_eq!(
         store
-            .serve(request(6, Method::Post, 1), &f, &broker)
+            .serve(r0, ready_facts(&f), &broker)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        store
+            .serve(request(6, Method::Post, 1), ready_facts(&f), &broker)
             .await
             .unwrap()
             .status(),
@@ -398,7 +405,14 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         rq.gateway = declaration.gateway.as_ref().map(|g| g.principal);
         assert_eq!(
             gateway
-                .serve(rq, &stale, Some(&read), &clock, &broker.compute, &authorize)
+                .serve(
+                    rq,
+                    ready_facts(&stale),
+                    Some(&read),
+                    &clock,
+                    &broker.compute,
+                    &authorize
+                )
                 .await
                 .unwrap()
                 .status(),
@@ -419,7 +433,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .authorize_gateway(
                 rtk_proto::Signed::sign(foreign_claim, &signer()).unwrap(),
                 certificate(),
-                &f,
+                ready_facts(&f),
                 &broker
             )
             .await
@@ -430,7 +444,14 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     rq.gateway = declaration.gateway.as_ref().map(|g| g.principal);
     assert_eq!(
         gateway
-            .serve(rq, &f, Some(&read), &clock, &broker.compute, &authorize)
+            .serve(
+                rq,
+                ready_facts(&f),
+                Some(&read),
+                &clock,
+                &broker.compute,
+                &authorize
+            )
             .await
             .unwrap()
             .body()
@@ -442,7 +463,14 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     again.gateway = declaration.gateway.as_ref().map(|g| g.principal);
     assert_eq!(
         gateway
-            .serve(again, &f, Some(&read), &clock, &broker.compute, &authorize)
+            .serve(
+                again,
+                ready_facts(&f),
+                Some(&read),
+                &clock,
+                &broker.compute,
+                &authorize
+            )
             .await
             .unwrap()
             .status(),
@@ -468,7 +496,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     assert_eq!(
         store
-            .serve(request(8, Method::Get, 1), &f, &broker)
+            .serve(request(8, Method::Get, 1), ready_facts(&f), &broker)
             .await
             .unwrap()
             .status(),
@@ -485,13 +513,13 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .unwrap();
     let (rev, post) = tokio::join!(
         store.revoke(id(9), true, false),
-        store.serve(request(9, Method::Post, 1), &f, &broker)
+        store.serve(request(9, Method::Post, 1), ready_facts(&f), &broker)
     );
     rev.unwrap();
     assert!([200, 404].contains(&post.unwrap().status().as_u16()));
     assert_eq!(
         store
-            .serve(request(9, Method::Post, 2), &f, &broker)
+            .serve(request(9, Method::Post, 2), ready_facts(&f), &broker)
             .await
             .unwrap()
             .status(),
@@ -501,7 +529,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     clock.set(NOW.saturating_add(DurationMs::from_days(8)));
     for n in [4, 5, 250] {
         let response = store
-            .serve(request(n, Method::Get, 1), &f, &broker)
+            .serve(request(n, Method::Get, 1), ready_facts(&f), &broker)
             .await
             .unwrap();
         assert_eq!(response.status(), 404);
@@ -586,7 +614,7 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
                 Method::Get
             };
             let ciphertext = store
-                .serve(request(n, acquisition, 1), &facts(), broker)
+                .serve(request(n, acquisition, 1), ready_facts(&facts()), broker)
                 .await
                 .unwrap()
                 .into_body();
@@ -638,7 +666,7 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
                             &deposit,
                             screen,
                             factor,
-                            &facts(),
+                            ready_facts(&facts()),
                             broker
                         )
                         .await
@@ -703,7 +731,14 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
         };
         assert_eq!(
             store
-                .deposit(request(1), deposit, screen(), credential, &f, broker)
+                .deposit(
+                    request(1),
+                    deposit,
+                    screen(),
+                    credential,
+                    ready_facts(&f),
+                    broker
+                )
                 .await
                 .unwrap_err()
                 .outcome(),
@@ -723,7 +758,7 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
                     deposit,
                     screen(),
                     credential,
-                    &facts(),
+                    ready_facts(&facts()),
                     broker
                 )
                 .await
@@ -751,7 +786,14 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
     }
     assert_eq!(
         store
-            .deposit(request(9), deposit, screen(), credential, &facts(), broker)
+            .deposit(
+                request(9),
+                deposit,
+                screen(),
+                credential,
+                ready_facts(&facts()),
+                broker
+            )
             .await
             .unwrap_err()
             .outcome(),

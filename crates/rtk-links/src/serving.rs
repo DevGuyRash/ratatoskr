@@ -220,12 +220,14 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     pub async fn serve(
         &self,
         request: ServeRequest<'_>,
-        facts: &ActionFacts,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
         broker: &BrokerSigner<'_>,
     ) -> Result<http::Response<Zeroizing<Vec<u8>>>> {
-        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-        let result = self.serve_inner(request, facts, broker).await;
-        tokio::time::sleep_until(release).await;
+        let result = uniform(async {
+            let facts = facts.await?;
+            self.serve_inner(request, &facts, broker).await
+        })
+        .await;
         match result {
             Err(error) if error.outcome() == Outcome::NotFound => Ok(pages::not_found()),
             other => other,
@@ -323,6 +325,20 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// Liveness/consumption authorization for a separately authenticated gateway. The frame
     /// and response contain no bearer value or plaintext. A new call is required on every read.
     pub async fn authorize_gateway(
+        &self,
+        signed: Signed<crate::gateway::ReadRequest>,
+        certificate: rtk_proto::DeviceCertificate,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
+        broker: &BrokerSigner<'_>,
+    ) -> Result<Signed<crate::gateway::ReadPermit>> {
+        uniform(async {
+            let facts = facts.await?;
+            self.authorize_gateway_inner(signed, certificate, &facts, broker)
+                .await
+        })
+        .await
+    }
+    async fn authorize_gateway_inner(
         &self,
         signed: Signed<crate::gateway::ReadRequest>,
         certificate: rtk_proto::DeviceCertificate,
@@ -520,6 +536,20 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         &self,
         signed: &Signed<crate::ticket::Redemption>,
         credential: &crate::ticket::TicketCredential,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
+        compute: &ComputePool,
+    ) -> Result<crate::ticket::PendingTicket> {
+        uniform(async {
+            let facts = facts.await?;
+            self.begin_ticket_inner(signed, credential, &facts, compute)
+                .await
+        })
+        .await
+    }
+    async fn begin_ticket_inner(
+        &self,
+        signed: &Signed<crate::ticket::Redemption>,
+        credential: &crate::ticket::TicketCredential,
         facts: &ActionFacts,
         compute: &ComputePool,
     ) -> Result<crate::ticket::PendingTicket> {
@@ -579,6 +609,21 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         signed: Signed<crate::wire::ConsumeTicket>,
         certificate: rtk_proto::DeviceCertificate,
         ip: IpClass,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
+        broker: &BrokerSigner<'_>,
+    ) -> Result<()> {
+        uniform(async {
+            let facts = facts.await?;
+            self.finish_ticket_inner(signed, certificate, ip, &facts, broker)
+                .await
+        })
+        .await
+    }
+    async fn finish_ticket_inner(
+        &self,
+        signed: Signed<crate::wire::ConsumeTicket>,
+        certificate: rtk_proto::DeviceCertificate,
+        ip: IpClass,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
     ) -> Result<()> {
@@ -629,6 +674,22 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// Atomically enqueue the receiving endpoint's screened, MLS-sealed message and consume
     /// the per-link quota. The endpoint's screen and current facts precede each deposit.
     pub async fn deposit(
+        &self,
+        request: ServeRequest<'_>,
+        deposit: &crate::dropbox::Deposit,
+        screened: crate::dropbox::ScreenedDeposit,
+        credential: Option<&crate::dropbox::DepositCredential>,
+        facts: impl std::future::Future<Output = Result<ActionFacts>>,
+        broker: &BrokerSigner<'_>,
+    ) -> Result<u32> {
+        uniform(async {
+            let facts = facts.await?;
+            self.deposit_inner(request, deposit, screened, credential, &facts, broker)
+                .await
+        })
+        .await
+    }
+    async fn deposit_inner(
         &self,
         request: ServeRequest<'_>,
         deposit: &crate::dropbox::Deposit,
@@ -902,4 +963,14 @@ fn box_key(id: LinkId) -> DedupKey {
 }
 fn gate_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.serving-gate/1", id)
+}
+
+/// Covers fact lookup, validation, storage and every hidden result with one response floor.
+pub(crate) async fn uniform<T>(
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
+    let result = operation.await;
+    tokio::time::sleep_until(release).await;
+    result
 }

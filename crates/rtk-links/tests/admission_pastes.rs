@@ -689,7 +689,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
 
                     ip: IpClass::Public,
                 },
-                &facts(),
+                ready_facts(&facts()),
                 &broker,
             )
             .await
@@ -732,7 +732,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         let wrong = ticket::TicketCredential::generate(&mut rng);
         assert!(
             store
-                .begin_ticket(&proof, &wrong, &facts(), &pool())
+                .begin_ticket(&proof, &wrong, ready_facts(&facts()), &pool())
                 .await
                 .is_err()
         );
@@ -747,19 +747,19 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             .unwrap();
             assert!(
                 store
-                    .begin_ticket(&no_package, &credential, &facts(), &pool())
+                    .begin_ticket(&no_package, &credential, ready_facts(&facts()), &pool())
                     .await
                     .is_err()
             );
         }
         let pending = store
-            .begin_ticket(&proof, &credential, &facts(), &pool())
+            .begin_ticket(&proof, &credential, ready_facts(&facts()), &pool())
             .await
             .unwrap();
         assert!(pending.ciphertext.starts_with(b"age-encryption.org"));
         assert_eq!(
             store
-                .begin_ticket(&proof, &credential, &facts(), &pool())
+                .begin_ticket(&proof, &credential, ready_facts(&facts()), &pool())
                 .await
                 .unwrap()
                 .redemption,
@@ -839,7 +839,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                     Signed::sign(wrong_scope, &signer()).unwrap(),
                     certificate(),
                     IpClass::Public,
-                    &facts(),
+                    ready_facts(&facts()),
                     &broker
                 )
                 .await
@@ -860,7 +860,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                     issued_at: NOW,
                 },
                 IpClass::Public,
-                &facts(),
+                ready_facts(&facts()),
                 &broker,
             )
             .await
@@ -871,7 +871,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         );
         assert!(
             store
-                .begin_ticket(&proof, &credential, &facts(), &pool())
+                .begin_ticket(&proof, &credential, ready_facts(&facts()), &pool())
                 .await
                 .is_err()
         );

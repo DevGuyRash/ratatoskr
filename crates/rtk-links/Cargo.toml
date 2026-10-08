@@ -40,6 +40,7 @@ argon2.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 tempfile.workspace = true
 rtk-testkit.workspace = true

@@ -1,0 +1,112 @@
+mod common;
+use common::*;
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_links::{machine::*, serving::*, *};
+use rtk_proto::{BrokerId, Signed};
+use rtk_store::*;
+use rtk_types::*;
+
+async fn hidden_facts() -> Result<ActionFacts> {
+    // Simulate a per-link authenticated projection lookup inside the response floor.
+    tokio::time::sleep(std::time::Duration::from_millis(7)).await;
+    Err(Error::new(Outcome::NotFound, "hidden link"))
+}
+fn assert_floor(start: tokio::time::Instant) {
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(25));
+}
+#[tokio::test(start_paused = true)]
+async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
+    let primary = SqlitePrimaryStore::in_memory().unwrap();
+    let journal = SqliteJournalStore::in_memory().unwrap();
+    let clock = rtk_env::ManualClock::new(NOW);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([3; 32]));
+    let store = LinkStore {
+        primary: &primary,
+        authority: &journal,
+        space: space(),
+        lease,
+        restore: &RestoreDecision::Serve,
+        clock: &clock,
+        apply: apply_authority::<<SqlitePrimaryStore as JournalApplier>::ApplyTxn>,
+    };
+    let key = SigningKey::generate(&mut SeededRng::from_u64(3), KeyClass::Broker);
+    let broker = BrokerSigner {
+        id: lease.holder,
+        key: &key,
+        compute: pool(),
+    };
+    let request = |method| ServeRequest {
+        link: id(90),
+        method,
+        authorization: None,
+        gateway: None,
+        ip: IpClass::Unknown,
+    };
+    for method in [Method::Get, Method::Post] {
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            store
+                .serve(request(method), hidden_facts(), &broker)
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_floor(start);
+    }
+    let redemption =
+        ticket::Redemption::sign(id(90), creator(), device(), None, &signer()).unwrap();
+    let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(90));
+    let start = tokio::time::Instant::now();
+    assert!(
+        store
+            .begin_ticket(&redemption, &credential, hidden_facts(), &pool())
+            .await
+            .is_err()
+    );
+    assert_floor(start);
+    let grant = Signed::sign(
+        wire::ConsumeTicket {
+            device: device(),
+            space: space(),
+            redemption: redemption.statement,
+            expiry: NOW,
+            declaration_digest: [0; 32],
+        },
+        &signer(),
+    )
+    .unwrap();
+    let start = tokio::time::Instant::now();
+    assert!(
+        store
+            .finish_ticket(
+                grant,
+                certificate(),
+                IpClass::Unknown,
+                hidden_facts(),
+                &broker
+            )
+            .await
+            .is_err()
+    );
+    assert_floor(start);
+    let (live, _) = activate(spec(90, LinkLevel::L1, LinkVerb::Post));
+    let d = live.declaration();
+    let deposit = dropbox::Deposit::seal_external(d, creator(), b"data").unwrap();
+    let screen = dropbox::ScreenedDeposit::accept(d, &deposit, true, None, vec![1], None).unwrap();
+    let start = tokio::time::Instant::now();
+    assert!(
+        store
+            .deposit(
+                request(Method::Post),
+                &deposit,
+                screen,
+                Some(&credential),
+                hidden_facts(),
+                &broker
+            )
+            .await
+            .is_err()
+    );
+    assert_floor(start);
+}

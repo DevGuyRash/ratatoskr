@@ -88,7 +88,12 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
             store.revoke(id(120), true, false).await.unwrap();
         }
         let result = store
-            .authorize_gateway(request, gateway_cert.clone(), &facts(), &broker)
+            .authorize_gateway(
+                request,
+                gateway_cert.clone(),
+                ready_facts(&facts()),
+                &broker,
+            )
             .await
             .map_err(|e| e.outcome());
         assert_eq!(result.is_ok(), turn == 0);
@@ -146,7 +151,7 @@ async fn separate_gateway_endpoint() {
         let response = gateway
             .serve(
                 request,
-                &facts(),
+                ready_facts(&facts()),
                 Some(&read),
                 &clock,
                 &pool(),

@@ -252,3 +252,7 @@ pub fn authority_for(spec: &CreateSpec) -> CreationAuthority {
         ..authority()
     }
 }
+
+pub fn ready_facts(facts: &ActionFacts) -> std::future::Ready<rtk_links::Result<ActionFacts>> {
+    std::future::ready(Ok(facts.clone()))
+}
