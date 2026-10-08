@@ -210,3 +210,53 @@ fn aborted_inflight_authority_stays_quarantined_and_passport_admission_is_single
     b.confirm_revoked(AuthorityHandleId([1; 32]), true).unwrap();
     assert!(!b.closure_open(id, now()).unwrap());
 }
+
+#[test]
+fn changed_policy_aborts_even_when_the_freshness_flag_is_fresh() {
+    let mut book = IssuanceBook::default();
+    start(&mut book, 1);
+    assert_eq!(
+        book.step(IssuanceId([1; 16]), "mint", PolicyStep::Fresh, [2; 32])
+            .unwrap(),
+        IssuanceAction::SealAndRevoke
+    );
+    assert!(
+        book.complete(IssuanceId([1; 16]), vec![handle(1)], &[], now())
+            .is_err()
+    );
+}
+
+#[test]
+fn af5_monitor_is_stale_after_its_bound_until_an_authenticated_diff() {
+    let mut monitor = AuthorityMonitor::new(DurationMs::from_mins(5), now()).unwrap();
+    let edge = now().saturating_add(DurationMs::from_mins(5));
+    monitor.ensure_current(edge).unwrap();
+    let late = edge.saturating_add(DurationMs::from_millis(1));
+    assert_eq!(
+        monitor.ensure_current(late).unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert!(monitor.diff(&BTreeSet::new(), false, late).is_err());
+    assert!(monitor.ensure_current(late).is_err());
+    monitor.diff(&BTreeSet::new(), true, late).unwrap();
+    monitor.ensure_current(late).unwrap();
+}
+
+#[test]
+fn completion_checks_actual_minted_expiry_against_intent_start() {
+    for expires in [
+        None,
+        Some(now()),
+        Some(now().saturating_add(DurationMs::from_days(2))),
+    ] {
+        let mut book = IssuanceBook::default();
+        start(&mut book, 1);
+        let id = IssuanceId([1; 16]);
+        book.step(id, "mint", PolicyStep::Fresh, [1; 32]).unwrap();
+        let mut emitted = handle(1);
+        emitted.issuer_expires = expires;
+        assert!(book.complete(id, vec![emitted], &[], now()).is_err());
+        assert!(!book.targets_closure(AuthorityHandleId([1; 32])));
+        book.complete(id, vec![handle(1)], &[], now()).unwrap();
+    }
+}
