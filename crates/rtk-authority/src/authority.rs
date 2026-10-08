@@ -218,6 +218,8 @@ pub struct Authority<P, J, K> {
     pub(crate) authority_key: String,
     pub(crate) clock: Arc<dyn rtk_env::Clock>,
     pub(crate) compute: Arc<ComputePool>,
+    pub(crate) pending_devices:
+        tokio::sync::Mutex<std::collections::BTreeMap<[u8; 16], crate::device_code::PendingDevice>>,
     pub(crate) rates: tokio::sync::Mutex<std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>>,
     pub(crate) verifier_guard: tokio::sync::Mutex<()>,
 }
@@ -302,6 +304,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             compute,
             verifier_guard: tokio::sync::Mutex::new(()),
             rates: tokio::sync::Mutex::new(Default::default()),
+            pending_devices: tokio::sync::Mutex::new(Default::default()),
         })
     }
     pub fn configuration(&self) -> &OrgConfiguration {

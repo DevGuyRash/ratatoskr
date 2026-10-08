@@ -20,7 +20,10 @@ async fn device_code_concurrent_proofs_have_one_winner() {
     let plan = f.plan(2, PrincipalKind::Agent);
     let mut first = SeededRng::from_u64(33);
     let mut copy = SeededRng::from_u64(33);
-    let code = a.begin_device_code(plan.clone(), &mut first).await.unwrap();
+    let code = a
+        .begin_device_code(plan.principal, &mut first)
+        .await
+        .unwrap();
     let (_, token) = rtk_identity::EnrollmentTicket::issue(
         rtk_identity::TicketIssuer::Org(f.config.statement.org),
         f.config.statement.org,
@@ -123,7 +126,7 @@ async fn added_device_can_veto_reidentification_and_blocks_new_ticket() {
         .await
         .unwrap();
     assert_eq!(
-        a.begin_device_code(attack_plan.clone(), &mut f.rng)
+        a.begin_device_code(attack_plan.principal, &mut f.rng)
             .await
             .err()
             .unwrap()
@@ -287,17 +290,19 @@ async fn read_quotas_do_not_contend_with_revocation_and_feed_is_private() {
     revoked.unwrap();
     assert_eq!(reads, Outcome::Overloaded);
     assert_eq!(a.journal_head().await.unwrap().position, start.position + 1);
+    let before_codes = a.journal_head().await.unwrap();
     for i in 0..5 {
-        a.begin_device_code(f.plan(40 + i, PrincipalKind::Agent), &mut f.rng)
+        a.begin_device_code(PrincipalId::from_bytes([40 + i; 16]), &mut f.rng)
             .await
             .unwrap();
     }
     assert_eq!(
-        a.begin_device_code(f.plan(49, PrincipalKind::Agent), &mut f.rng)
+        a.begin_device_code(PrincipalId::from_bytes([49; 16]), &mut f.rng)
             .await
             .err()
             .unwrap()
             .outcome(),
         Outcome::Overloaded
     );
+    assert_eq!(a.journal_head().await.unwrap(), before_codes);
 }

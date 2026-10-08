@@ -25,16 +25,18 @@ pub struct DeviceCode {
     pub user_code: String,
 }
 #[derive(Serialize, Deserialize)]
-struct PendingDevice {
+pub(crate) struct PendingDevice {
     ticket: EnrollmentTicket,
-    plan: EnrollmentPlan,
+    code_digest: [u8; 32],
     proved: Option<(DeviceId, VerifyingKey)>,
     proposal: Option<Proposal>,
     result: Option<EnrollmentResult>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeSelection {
-    pub code: String,
+    pub code_digest: [u8; 32],
+    /// Controller/custody policy supplied by the approving human, never by the headless caller.
+    pub plan: EnrollmentPlan,
     pub approver: DeviceId,
     pub expiry: Timestamp,
 }
@@ -52,38 +54,26 @@ pub struct DeviceCodeDecision {
 impl DeviceCodeDecision {
     pub fn render(&self) -> Result<String> {
         Ok(format!(
-            "Enroll agent {}. Device {}. Device key {:?}. Org-managed: no. Credential and controller digest {:?}. The approving human device signs this certificate.",
-            self.plan.principal,
-            self.certificate.device,
-            self.certificate.device_key.to_bytes(),
-            rtk_crypto::sha256(&encode(self)?)
+            "Enroll this agent. The following typed fields become its credential and device certificate. The controller and recovery keys must be held outside the agent's control. The approving human signs this certificate.\n{}",
+            serde_json::to_string_pretty(self).map_err(|_| Error::Refused(Outcome::Malformed))?
         ))
     }
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
     pub async fn begin_device_code(
         &self,
-        plan: EnrollmentPlan,
+        principal: PrincipalId,
         rng: &mut dyn Rng,
     ) -> Result<DeviceCode> {
         self.rate_limit(key("device-code-begins", &())?, 5).await?;
-        self.validate_plan(&plan)?;
-        if plan.kind != PrincipalKind::Agent {
-            return Err(denied());
-        }
-        let mut tx = self.db.begin().await?;
-        if self
-            .db
-            .raw(key("reissue", &plan.principal)?)
-            .await?
-            .is_some()
-        {
+        self.db.sync().await?;
+        if self.db.raw(key("reissue", &principal)?).await?.is_some() {
             return Err(denied());
         }
         let (ticket, token) = EnrollmentTicket::issue(
             TicketIssuer::Org(self.config.org),
             self.config.org,
-            Some(plan.principal),
+            Some(principal),
             EnrollmentMode::DeviceCode,
             self.clock.now(),
             DEVICE_CODE_LIFETIME,
@@ -92,26 +82,32 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut bytes = [0; 5];
         rng.fill_bytes(&mut bytes);
         let user_code: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
-        let code_key = key("device-code", &user_code)?;
-        if self.db.raw(code_key).await?.is_some() {
+        let code_digest = rtk_crypto::sha256(user_code.as_bytes());
+        let ticket_copy = crate::persistence::decode(&encode(&ticket)?)?;
+        let mut pending = self.pending_devices.lock().await;
+        pending.retain(|_, entry| entry.ticket.expiry > self.clock.now());
+        if pending.len() >= 256 {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        if pending.contains_key(&ticket.id.0)
+            || pending
+                .values()
+                .any(|entry| entry.code_digest == code_digest)
+        {
             return Err(Error::Refused(Outcome::CasConflict));
         }
-        tx.changes.push(self.db.change(code_key, &ticket.id).await?);
-        let pending = PendingDevice {
-            ticket,
-            plan,
-            proved: None,
-            proposal: None,
-            result: None,
-        };
-        tx.changes.push(
-            self.db
-                .change(key("rendezvous", &pending.ticket.id)?, &pending)
-                .await?,
+        pending.insert(
+            ticket.id.0,
+            PendingDevice {
+                ticket: ticket_copy,
+                code_digest,
+                proved: None,
+                proposal: None,
+                result: None,
+            },
         );
-        self.db.commit(tx).await?;
         Ok(DeviceCode {
-            ticket: pending.ticket,
+            ticket,
             token,
             user_code,
         })
@@ -122,24 +118,20 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         token: EnrollmentToken,
         proof: EnrollmentProof,
     ) -> Result<()> {
-        let mut tx = self.db.begin().await?;
-        let mut pending: PendingDevice = self
-            .db
-            .read(key("rendezvous", &id)?)
-            .await?
-            .ok_or_else(missing)?;
+        let mut pending = self.pending_devices.lock().await;
+        let pending = pending.get_mut(&id.0).ok_or_else(missing)?;
+        let mut ticket: EnrollmentTicket = crate::persistence::decode(&encode(&pending.ticket)?)?;
         let now = self.clock.now();
-        pending = self
+        let (ticket, claim) = self
             .compute
             .submit(move || {
-                let c = pending.ticket.redeem(&token, &proof, now)?;
-                pending.proved = Some((c.device, c.device_key));
-                Ok::<_, Error>(pending)
+                let claim = ticket.redeem(&token, &proof, now)?;
+                Ok::<_, Error>((ticket, claim))
             })?
             .await??;
-        tx.changes
-            .push(self.db.change(key("rendezvous", &id)?, &pending).await?);
-        self.db.commit(tx).await
+        pending.ticket = ticket;
+        pending.proved = Some((claim.device, claim.device_key));
+        Ok(())
     }
     pub async fn device_code_proposal(&self, selection: Signed<CodeSelection>) -> Result<Proposal> {
         self.db.sync().await?;
@@ -166,35 +158,42 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         // Authenticated per-human probing bound. A failed probe still consumes its allowance.
         self.rate_limit(key("code-probes", &principal)?, 5).await?;
-        let mut tx = self.db.begin().await?;
-        let id: EnrollmentTicketId = self
-            .db
-            .read(key("device-code", &selection.statement.code)?)
-            .await?
+        let plan = &selection.statement.plan;
+        self.validate_plan(plan)?;
+        if plan.kind != PrincipalKind::Agent {
+            return Err(denied());
+        }
+        let mut entries = self.pending_devices.lock().await;
+        let pending = entries
+            .values_mut()
+            .find(|entry| entry.code_digest == selection.statement.code_digest)
             .ok_or_else(missing)?;
-        let mut pending: PendingDevice = self
-            .db
-            .read(key("rendezvous", &id)?)
-            .await?
-            .ok_or_else(missing)?;
+        if pending.ticket.principal != Some(plan.principal) {
+            return Err(denied());
+        }
+        let id = pending.ticket.id;
         if pending.ticket.expiry <= now || pending.result.is_some() {
             return Err(missing());
         }
         let (device, device_key) = pending.proved.ok_or_else(missing)?;
-        if let Some(proposal) = pending.proposal {
+        if let Some(proposal) = &pending.proposal {
             if proposal.principal != principal {
                 return Err(denied());
             }
-            return Ok(proposal);
+            let decision: DeviceCodeDecision = crate::persistence::decode(&proposal.decision)?;
+            if decision.plan != *plan {
+                return Err(denied());
+            }
+            return Ok(proposal.clone());
         }
         let decision = DeviceCodeDecision {
-            plan: pending.plan.clone(),
+            plan: plan.clone(),
             certificate: DeviceCertificate {
                 device,
-                principal: pending.plan.principal,
+                principal: plan.principal,
                 device_key,
-                client_class: pending.plan.client_class,
-                key_custody: pending.plan.key_custody.clone(),
+                client_class: plan.client_class,
+                key_custody: plan.key_custody.clone(),
                 admitted_by: Admitter::Device(selection.statement.approver),
                 issued_at: now,
             },
@@ -205,16 +204,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         id_bytes.copy_from_slice(&digest[..16]);
         let proposal = Proposal {
             id: ProposalId::from_bytes(id_bytes),
-            class: CeremonyClass::FirstDeviceEnrollment,
+            class: CeremonyClass::ApproveOnRedeem,
             principal,
             decision: encode(&decision)?,
             created_at: now,
             expiry: pending.ticket.expiry,
         };
         pending.proposal = Some(proposal.clone());
-        tx.changes
-            .push(self.db.change(key("rendezvous", &id)?, &pending).await?);
-        self.db.commit(tx).await?;
         Ok(proposal)
     }
     /// An absent/API-only confirmation returns the exact refusal and the stored proposal ID.
@@ -225,11 +221,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         certificate: Option<Signed<DeviceCertificate>>,
     ) -> Result<EnrollmentResult> {
         let mut tx = self.db.begin().await?;
-        let mut pending: PendingDevice = self
-            .db
-            .read(key("rendezvous", &id)?)
-            .await?
-            .ok_or_else(missing)?;
+        let mut entries = self.pending_devices.lock().await;
+        let memory = entries.get_mut(&id.0).ok_or_else(missing)?;
+        let mut pending: PendingDevice = crate::persistence::decode(&encode(memory)?)?;
         let proposal = pending.proposal.as_ref().ok_or_else(missing)?;
         let ceremony_error = || Error::CeremonyRequired {
             proposal: proposal.id,
@@ -264,14 +258,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(ceremony_error());
         }
-        self.validate_plan(&pending.plan)?;
+        self.validate_plan(&decision.plan)?;
         let result = self
-            .record_enrollment(&pending.plan, certificate, pending.ticket.id, &mut tx)
+            .record_enrollment(&decision.plan, certificate, pending.ticket.id, &mut tx)
             .await?;
         pending.result = Some(result.clone());
         tx.changes
             .push(self.db.change(key("rendezvous", &id)?, &pending).await?);
         self.db.commit(tx).await?;
+        *memory = pending;
         Ok(result)
     }
     /// The pending device proves its key, never the short human code, to retrieve the result.
@@ -280,12 +275,20 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         proof: Signed<DeviceCodePoll>,
     ) -> Result<Option<EnrollmentResult>> {
         self.db.sync().await?;
-        let pending: PendingDevice = self
+        let pending: PendingDevice = match self
             .db
             .read(key("rendezvous", &proof.statement.ticket)?)
             .await?
-            .ok_or_else(missing)?;
-        if pending.ticket.expiry <= self.clock.now() {
+        {
+            Some(result) => result,
+            None => {
+                let entries = self.pending_devices.lock().await;
+                crate::persistence::decode(&encode(
+                    entries.get(&proof.statement.ticket.0).ok_or_else(missing)?,
+                )?)?
+            }
+        };
+        if pending.result.is_none() && pending.ticket.expiry <= self.clock.now() {
             return Err(missing());
         }
         let (_, public) = pending.proved.ok_or_else(missing)?;

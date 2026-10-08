@@ -161,7 +161,11 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let a = f.open(p.clone(), j.clone()).await;
     let (human, human_key) = f.enroll(&a, 2, PrincipalKind::Human).await;
     let plan = f.plan(3, PrincipalKind::Agent);
-    let code = a.begin_device_code(plan.clone(), &mut f.rng).await.unwrap();
+    let before_code = a.journal_head().await.unwrap();
+    let code = a
+        .begin_device_code(plan.principal, &mut f.rng)
+        .await
+        .unwrap();
     let agent = SigningKey::generate(&mut f.rng, KeyClass::Device);
     let proof = EnrollmentProof::sign(
         &code.ticket,
@@ -177,7 +181,8 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         .device_code_proposal(
             Signed::sign(
                 CodeSelection {
-                    code: code.user_code,
+                    code_digest: rtk_crypto::sha256(code.user_code.as_bytes()),
+                    plan: plan.clone(),
                     approver: human.certificate.statement.device,
                     expiry: f
                         .clock
@@ -196,6 +201,10 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         .unwrap_err();
     assert_eq!(err.outcome(), Outcome::CeremonyRequired);
     let decision: DeviceCodeDecision = rtk_codec::from_slice(&proposal.decision).unwrap();
+    assert_eq!(decision.plan, plan);
+    assert!(decision.render().unwrap().contains("controllers"));
+    assert!(decision.render().unwrap().contains("credential_expiry"));
+    assert_eq!(a.journal_head().await.unwrap(), before_code);
     let confirmation = Signed::sign(
         CeremonyConfirmation {
             proposal: proposal.id,
@@ -219,6 +228,8 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         .verify(&human_key.verifying_key())
         .unwrap();
     assert_eq!(result.credential.statement.principal_id, plan.principal);
+    assert_eq!(result.credential.statement.controller_set, plan.controllers);
+    f.clock.advance(DEVICE_CODE_LIFETIME);
     let polled = a
         .poll_device_code(
             Signed::sign(
