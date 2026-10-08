@@ -518,6 +518,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 self.clock.now(),
                 self.clock.now(),
                 rtk_types::defaults::KT_MAX_STALENESS,
+                None,
             )?;
             if count == 0 || (count == 1 && request.statement.verify_ed25519(&service_key)?) {
                 return Err(denied());

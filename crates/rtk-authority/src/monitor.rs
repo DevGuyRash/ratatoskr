@@ -215,6 +215,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     self.clock.now(),
                     self.clock.now(),
                     rtk_types::defaults::KT_MAX_STALENESS,
+                    None,
                 )? < usize::from(set.change_threshold())
                 {
                     return Err(denied());
