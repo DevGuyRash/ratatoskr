@@ -17,7 +17,7 @@ pub fn dispatch(payload: Payload, level: WakeLevel) -> DispatchableMessage {
     let (size_bucket, plaintext) = body.to_plaintext(&[]).unwrap();
     let space = SpaceId::from_bytes([1; 16]);
     let request_id = RequestId::from_bytes([3; 16]);
-    let header = PublicHeader {
+    let mut header = PublicHeader {
         space,
         thread: ThreadId::from_bytes([2; 16]),
         sender_device: DeviceId::from_bytes([4; 16]),
@@ -47,6 +47,11 @@ pub fn dispatch(payload: Payload, level: WakeLevel) -> DispatchableMessage {
         capability_ref: None,
         prev_link: ChainLink::GENESIS,
     };
+    header.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &header.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
     let signed = Signed::sign(header, &device).unwrap();
     let aad = signed.aad().unwrap();
     let annotation = Signed::sign(

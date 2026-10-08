@@ -73,3 +73,103 @@ fn secret_file_bytes_contain_only_the_handle() {
         format!("secret handle: {handle}")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn sidecar_ownership_read_group_and_ancestors_are_checked() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    let written = drop
+        .write(
+            &common::text("hi", WakeLevel::None),
+            NotificationFlags::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&written.path).unwrap().permissions().mode() & 0o777,
+        0o440
+    );
+    let link = dir.path().join("link");
+    symlink(dir.path(), &link).unwrap();
+    assert!(FileDrop::open(link).is_err());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        drop.write(
+            &common::text("blocked", WakeLevel::None),
+            NotificationFlags::default()
+        )
+        .is_err()
+    );
+    assert!(FileDrop::open(dir.path().join("child")).is_err());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(FileDrop::open("/").is_err());
+}
+
+#[test]
+fn reads_are_bounded_and_reject_non_regular_files() {
+    use rtk_adapters::AdapterError;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(FileDrop::read(dir.path()).is_err());
+    let path = dir.path().join("huge");
+    fs::File::create(&path).unwrap().set_len(1 << 32).unwrap();
+    assert!(matches!(
+        FileDrop::read(&path),
+        Err(AdapterError::RecordTooLarge)
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+        assert!(FileDrop::read(&link).is_err());
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        assert!(FileDrop::read(fifo).is_err());
+    }
+}
+
+#[test]
+fn duplicate_conflicts_stale_temps_and_capacity_fail_safely() {
+    use rtk_types::{HasOutcome, Outcome};
+    let dir = tempfile::tempdir().unwrap();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    let message = common::text("hello", WakeLevel::None);
+    fs::write(dir.path().join(".old.msg.tmp"), b"stale").unwrap();
+    let written = drop.write(&message, NotificationFlags::default()).unwrap();
+    let flags = NotificationFlags {
+        mentioned: true,
+        replied_to: true,
+    };
+    assert_eq!(
+        drop.write(&message, flags).unwrap_err().outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(
+        FileDrop::read(&written.path).unwrap().flags,
+        NotificationFlags::default()
+    );
+    for n in 0..254 {
+        fs::write(dir.path().join(format!("filler-{n}")), b"").unwrap();
+    }
+    let other = common::text("other", WakeLevel::None);
+    assert_eq!(
+        drop.write(&other, flags).unwrap_err().outcome(),
+        Outcome::Overloaded
+    );
+    assert_eq!(
+        drop.write(&message, NotificationFlags::default()).unwrap(),
+        written
+    );
+}
+
+#[test]
+fn arbitrary_frames_are_bounded_and_never_panic() {
+    use proptest::prelude::*;
+    proptest!(|(bytes in prop::collection::vec(any::<u8>(), 0..4096))| {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        let _ = FileDrop::read(file.path());
+    });
+}

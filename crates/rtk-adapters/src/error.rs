@@ -5,6 +5,9 @@ use rtk_types::{HasOutcome, Outcome, RuleId};
 /// Errors returned by the member adapter surfaces.
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {
+    /// This build lacks a required platform or qualification capability.
+    #[error("adapter capability is absent: {0}")]
+    CapabilityAbsent(&'static str),
     /// A local file operation failed.
     #[error("adapter I/O failed")]
     Io(#[source] io::Error),
@@ -94,6 +97,7 @@ pub enum TierCFallbackReason {
 impl HasOutcome for AdapterError {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::CapabilityAbsent(_) => Outcome::CapabilityAbsent,
             Self::Io(_) => Outcome::Failed,
             #[cfg(feature = "pty")]
             Self::Pty => Outcome::Failed,

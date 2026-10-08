@@ -1,7 +1,7 @@
 //! Tier F's sidecar-owned, write-protected file drop.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use rtk_proto::{DispatchPayload, DispatchableMessage, Payload};
@@ -14,6 +14,8 @@ use crate::AdapterError;
 const MAGIC: &[u8; 8] = b"RTKDROP\0";
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_FILES: usize = 256;
+const MAX_QUEUE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Local presentation stored in the drop. Reading this record does not verify a message;
 /// authenticity depends on the sidecar-owned directory and the writer's typestate input.
@@ -43,30 +45,42 @@ pub struct DropWritten {
     pub path: PathBuf,
 }
 
-/// A file-drop directory owned by the sidecar. Directory group and other write bits are refused
-/// on every operation, so an agent cannot plant an apparent inbox message.
-#[derive(Clone, Debug)]
+/// A sidecar-owned directory. Use 0750 with an agent read group and a separate agent UID;
+/// files are created 0600, then published 0440. Same-UID agents are outside this boundary:
+/// they can chmod or delete files. Ancestors must be trusted and not writable by other users
+/// (a root-owned sticky temporary directory is permitted). Non-Unix builds fail closed.
+#[derive(Debug)]
 pub struct FileDrop {
     root: PathBuf,
 }
 
 impl FileDrop {
-    /// Creates or opens a sidecar-owned directory with mode 0700 on Unix.
+    /// Opens a protected directory, or creates its final component as 0700. To share it with
+    /// an agent group, the operator provisions 0750 and the group before opening it.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, AdapterError> {
-        let root = root.as_ref().to_owned();
-        if root.exists() {
-            if !root.is_dir() {
-                return Err(AdapterError::PermissionDenied);
-            }
-            ensure_directory_protected(&root)?;
-        } else {
-            fs::create_dir_all(&root)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-            }
+        let root = std::path::absolute(root)?;
+        if root
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(AdapterError::PermissionDenied);
         }
+        let parent = root.parent().ok_or(AdapterError::PermissionDenied)?;
+        ensure_ancestors_protected(parent)?;
+        match fs::symlink_metadata(&root) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(&root)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        ensure_directory_protected(&root)?;
         Ok(Self { root })
     }
 
@@ -82,6 +96,11 @@ impl FileDrop {
         flags: NotificationFlags,
     ) -> Result<DropWritten, AdapterError> {
         ensure_directory_protected(&self.root)?;
+        // Serialize cooperating sidecar writers, including separately opened instances.
+        #[cfg(unix)]
+        let directory =
+            nix::fcntl::Flock::lock(File::open(&self.root)?, nix::fcntl::FlockArg::LockExclusive)
+                .map_err(|(_, error)| AdapterError::Io(error.into()))?;
         let record = DropContents {
             message: message.message().annotation().statement.message_ref(),
             sender: message.message().header().statement.sender_device,
@@ -107,7 +126,7 @@ impl FileDrop {
         framed.extend_from_slice(&payload);
         let name = file_name(&record.message);
         let path = self.root.join(name);
-        if path.exists() {
+        if fs::symlink_metadata(&path).is_ok() {
             let existing = Self::read(&path)?;
             if existing == record {
                 return Ok(DropWritten {
@@ -115,28 +134,26 @@ impl FileDrop {
                     path,
                 });
             }
-            return Err(AdapterError::PermissionDenied);
+            return Err(AdapterError::InvalidInput("conflicting file-drop record"));
         }
-        let temporary = self
-            .root
-            .join(format!(".{}.tmp", file_name(&record.message)));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(AdapterError::Io)?;
+        self.check_capacity(framed.len() as u64)?;
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".rtk-drop-")
+            .tempfile_in(&self.root)?;
+        temporary.write_all(&framed)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o440))?;
+            temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o440))?;
         }
-        let result = write_file(&mut file, &framed);
-        drop(file);
-        if let Err(error) = result {
-            let _ = fs::remove_file(&temporary);
-            return Err(AdapterError::Io(error));
-        }
-        fs::rename(&temporary, &path)?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist_noclobber(&path)
+            .map_err(|error| AdapterError::Io(error.error))?;
+        #[cfg(unix)]
+        directory.sync_all()?;
         Ok(DropWritten {
             message: record.message,
             path,
@@ -145,9 +162,26 @@ impl FileDrop {
 
     /// Reads one framed file after checking the same record and size limits.
     pub fn read(path: impl AsRef<Path>) -> Result<DropContents, AdapterError> {
-        let mut file = File::open(path)?;
+        let path = path.as_ref();
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(AdapterError::PermissionDenied);
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(
+                (nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits(),
+            );
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(AdapterError::PermissionDenied);
+        }
         let mut framed = Vec::new();
-        file.read_to_end(&mut framed)?;
+        file.take((MAGIC.len() + 4 + MAX_RECORD_BYTES + 1) as u64)
+            .read_to_end(&mut framed)?;
         if framed.len() > MAGIC.len() + 4 + MAX_RECORD_BYTES {
             return Err(AdapterError::RecordTooLarge);
         }
@@ -183,21 +217,32 @@ impl FileDrop {
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file()
+            if entry.file_type()?.is_file()
                 && path.extension().and_then(|extension| extension.to_str()) == Some("msg")
             {
+                if paths.len() >= MAX_FILES {
+                    return Err(AdapterError::Overloaded);
+                }
                 paths.push(path);
             }
         }
         paths.sort();
         Ok(paths)
     }
-}
 
-fn write_file(file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()
+    fn check_capacity(&self, incoming: u64) -> Result<(), AdapterError> {
+        let mut count = 0;
+        let mut bytes = incoming;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            count += 1;
+            bytes = bytes.saturating_add(entry.metadata()?.len());
+            if count >= MAX_FILES || bytes > MAX_QUEUE_BYTES {
+                return Err(AdapterError::Overloaded);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn file_name(message: &MessageRef) -> String {
@@ -221,11 +266,43 @@ fn ensure_directory_protected(root: &Path) -> Result<(), AdapterError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = fs::metadata(root)?;
-        let mode = metadata.mode();
-        if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
+        let metadata = fs::symlink_metadata(root)?;
+        if !metadata.is_dir()
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+            || metadata.mode() & 0o022 != 0
+            || metadata.mode() & 0o700 != 0o700
+        {
             return Err(AdapterError::PermissionDenied);
         }
+        ensure_ancestors_protected(root.parent().ok_or(AdapterError::PermissionDenied)?)
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Err(AdapterError::CapabilityAbsent("file-drop OS isolation"))
+    }
+}
+
+fn ensure_ancestors_protected(path: &Path) -> Result<(), AdapterError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = nix::unistd::geteuid().as_raw();
+        for ancestor in path.ancestors() {
+            let metadata = fs::symlink_metadata(ancestor)?;
+            let sticky_root = metadata.uid() == 0 && metadata.mode() & 0o1000 != 0;
+            if !metadata.is_dir()
+                || (metadata.uid() != owner && metadata.uid() != 0)
+                || (metadata.mode() & 0o022 != 0 && !sticky_root)
+            {
+                return Err(AdapterError::PermissionDenied);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(AdapterError::CapabilityAbsent("file-drop OS isolation"))
+    }
 }
