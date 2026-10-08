@@ -325,7 +325,11 @@ async fn push_worker<P, J>(
         };
         let Some(ping) = ping else { return };
         shared.push_queue.taken(ping.device);
-        if let Err(outcome) = shared.push.ping(ping).await {
+        let sent = tokio::select! {
+            sent = shared.push.ping(ping) => sent,
+            () = shared.cancel.cancelled() => return,
+        };
+        if let Err(outcome) = sent {
             tracing::debug!(device = %ping.device, %outcome, "push ping not sent");
         }
     }

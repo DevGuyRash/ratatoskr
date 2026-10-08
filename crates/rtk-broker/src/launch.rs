@@ -23,7 +23,7 @@ use crate::error::{BrokerError, BrokerResult};
 use crate::journal::{RestoreReport, ServingMode};
 use crate::keys::BrokerKeys;
 use crate::lease::Leases;
-use crate::push::ProviderPush;
+use crate::push::{FCM_ENDPOINT, Fcm, ProviderPush};
 use crate::wire::{TrustAnchor, decode};
 
 /// The KT checkpoint signer's key name.
@@ -295,9 +295,21 @@ where
             ));
         }
     };
+    let fcm = match &config.push.fcm_credentials {
+        Some(path) => {
+            let account = Zeroizing::new(read(&config.state_path(path))?);
+            Some(Fcm::new(
+                &account,
+                Fcm::network(clock.clone())?,
+                FCM_ENDPOINT,
+                clock.clone(),
+            )?)
+        }
+        None => None,
+    };
     let push = Arc::new(ProviderPush::new(
         config.push.apns_credentials.is_some(),
-        config.push.fcm_credentials.is_some(),
+        fcm,
     ));
     let broker = BrokerBuilder::new(
         primary,

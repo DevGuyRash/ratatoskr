@@ -6,21 +6,33 @@
 //! rate-limit pings locally. The broker sends a ping only for a granted wake to a device with no
 //! live session, and rate-limits pings per device.
 //!
-//! The provider transports need operator credentials (an APNs signing key, an FCM service
-//! account): without them, registration answers `capability-absent` and nothing is
-//! substituted. Real provider transports are exercised against conforming fakes (architecture
-//! §10); [`RecordingPush`] is that fake.
+//! The provider transports need operator credentials: without them, registration answers
+//! `capability-absent` and nothing is substituted. FCM runs over its HTTP v1 API as a service
+//! account ([`Fcm`]), through `rtk-net` like all egress, and is exercised against a conforming
+//! fake (architecture §10). APNs's provider API is HTTP/2-only (negotiated by ALPN `h2`), which
+//! `rtk-net`'s egress client does not speak, so APNs registrations answer `capability-absent`
+//! even with credentials configured. [`RecordingPush`] records pings for tests.
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::{HeaderValue, Method};
+use rtk_env::Clock;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde::Deserialize;
+use serde_json::json;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 use rtk_proto::BrokerId;
-use rtk_types::{DeviceId, Outcome, Timestamp};
+use rtk_types::{DeviceId, DurationMs, Outcome, Timestamp};
 
+use crate::error::{BrokerError, BrokerResult};
 use crate::wire::PushPlatform;
 
 /// The entire content of a push ping.
@@ -55,41 +67,322 @@ pub trait PushDispatcher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), Outcome>> + Send + '_>>;
 }
 
-/// APNs and FCM as configured. Without credentials every registration is `capability-absent`;
-/// this build has no provider transport, so configured credentials are reported the same way
-/// rather than accepted and silently dropped.
+/// The FCM HTTP v1 API's origin.
+pub const FCM_ENDPOINT: &str = "https://fcm.googleapis.com";
+/// The OAuth scope an FCM send needs.
+const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
+/// How long a requested access token lives.
+const TOKEN_LIFETIME_S: u64 = 3_600;
+/// An access token is replaced this long before it expires.
+const TOKEN_MARGIN: DurationMs = DurationMs::from_secs(60);
+/// The largest registration token kept.
+const MAX_REGISTRATION: usize = 4_096;
+
+/// The fields of a Google service account key the broker uses.
+#[derive(Deserialize)]
+struct ServiceAccount {
+    project_id: String,
+    private_key_id: String,
+    private_key: String,
+    client_email: String,
+    token_uri: String,
+}
+
+/// An OAuth token response.
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    expires_in: u64,
+}
+
+/// FCM over its HTTP v1 API, authenticated as a service account: each ping is a data message
+/// naming only the broker, sent through `rtk-net`. The OAuth access token comes from the service
+/// account's signed assertion (RFC 7523) and is reused until shortly before it expires; the
+/// RS256 signature runs on a one-thread compute pool of its own.
+pub struct Fcm {
+    project: String,
+    client_email: String,
+    key_id: String,
+    key: Arc<dyn rustls::sign::SigningKey>,
+    token_uri: String,
+    endpoint: String,
+    network: rtk_net::Network,
+    clock: Arc<dyn Clock>,
+    compute: rtk_crypto::ComputePool,
+    token: tokio::sync::Mutex<Option<(Zeroizing<String>, Timestamp)>>,
+}
+
+impl Fcm {
+    /// From a service account key (the JSON Google issues), sending through `network` to
+    /// `endpoint` ([`FCM_ENDPOINT`] in production).
+    pub fn new(
+        service_account: &[u8],
+        network: rtk_net::Network,
+        endpoint: &str,
+        clock: Arc<dyn Clock>,
+    ) -> BrokerResult<Self> {
+        let config = |what: &str| BrokerError::Config(format!("FCM service account: {what}"));
+        let account: ServiceAccount = serde_json::from_slice(service_account)
+            .map_err(|_| config("not a service account key"))?;
+        let pem = Zeroizing::new(account.private_key);
+        let der = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
+            .map_err(|_| config("the private key is not a PKCS#8 PEM key"))?;
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(der))
+            .map_err(|_| config("unusable private key"))?;
+        if key
+            .choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
+            .is_none()
+        {
+            return Err(config("the private key cannot sign RS256"));
+        }
+        for url in [account.token_uri.as_str(), endpoint] {
+            rtk_net::Destination::parse(url).map_err(|_| config("unusable URL"))?;
+        }
+        Ok(Self {
+            project: account.project_id,
+            client_email: account.client_email,
+            key_id: account.private_key_id,
+            key,
+            token_uri: account.token_uri,
+            endpoint: endpoint.trim_end_matches('/').to_owned(),
+            network,
+            clock,
+            compute: rtk_crypto::ComputePool::new(
+                NonZeroUsize::MIN,
+                NonZeroUsize::MIN.saturating_add(3),
+            )
+            .map_err(|_| config("no compute thread"))?,
+            token: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// The production network: public roots, the system resolver, the default egress policy.
+    pub fn network(clock: Arc<dyn Clock>) -> BrokerResult<rtk_net::Network> {
+        let unusable = |_| BrokerError::Config("FCM: no usable network".into());
+        let tls = rtk_net::tls::ClientTls::new(rtk_net::tls::TrustRoots::Public, None, None, clock)
+            .map_err(unusable)?;
+        let dns = rtk_net::SystemDns::new().map_err(unusable)?;
+        Ok(rtk_net::Network::new(
+            rtk_net::NetworkPolicy::default(),
+            Arc::new(dns),
+            tls,
+        ))
+    }
+
+    /// The signed assertion asking for an access token.
+    async fn assertion(&self, now: Timestamp) -> Result<String, Outcome> {
+        let encode = |value: &serde_json::Value| {
+            data_encoding::BASE64URL_NOPAD.encode(value.to_string().as_bytes())
+        };
+        let issued = now.as_millis() / 1_000;
+        let header = json!({ "alg": "RS256", "typ": "JWT", "kid": self.key_id });
+        let claims = json!({
+            "iss": self.client_email,
+            "scope": FCM_SCOPE,
+            "aud": self.token_uri,
+            "iat": issued,
+            "exp": issued + TOKEN_LIFETIME_S,
+        });
+        let input = format!("{}.{}", encode(&header), encode(&claims));
+        let key = self.key.clone();
+        let message = input.clone().into_bytes();
+        let signature = self
+            .compute
+            .submit(move || {
+                key.choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
+                    .and_then(|signer| signer.sign(&message).ok())
+            })
+            .map_err(|_| Outcome::Overloaded)?
+            .await
+            .map_err(|_| Outcome::Failed)?
+            .ok_or(Outcome::Failed)?;
+        Ok(format!(
+            "{input}.{}",
+            data_encoding::BASE64URL_NOPAD.encode(&signature)
+        ))
+    }
+
+    /// A current access token, requested when there is none or it is about to expire.
+    async fn access_token(&self) -> Result<Zeroizing<String>, Outcome> {
+        let mut cached = self.token.lock().await;
+        let now = self.clock.now();
+        if let Some((token, expires)) = cached.as_ref()
+            && now.saturating_add(TOKEN_MARGIN) < *expires
+        {
+            return Ok(token.clone());
+        }
+        let assertion = self.assertion(now).await?;
+        let body = format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
+        );
+        let response = self
+            .post(
+                &self.token_uri,
+                "application/x-www-form-urlencoded",
+                None,
+                body.into_bytes(),
+            )
+            .await?;
+        if !response.status.is_success() {
+            return Err(Outcome::TargetUnavailable);
+        }
+        let granted: TokenResponse =
+            serde_json::from_slice(&response.body).map_err(|_| Outcome::TargetUnavailable)?;
+        let token = Zeroizing::new(granted.access_token);
+        let expires = now.saturating_add(DurationMs::from_secs(granted.expires_in));
+        *cached = Some((token.clone(), expires));
+        Ok(token)
+    }
+
+    /// POST `body` to `url` through `rtk-net`.
+    async fn post(
+        &self,
+        url: &str,
+        content_type: &'static str,
+        bearer: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<rtk_net::HttpResponse, Outcome> {
+        let destination =
+            rtk_net::Destination::parse(url).map_err(|_| Outcome::TargetUnavailable)?;
+        let mut request =
+            rtk_net::HttpRequest::new(Method::POST, destination, Zeroizing::new(body));
+        request
+            .headers
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        if let Some(token) = bearer {
+            let value = Zeroizing::new(format!("Bearer {token}"));
+            let mut value =
+                HeaderValue::from_str(&value).map_err(|_| Outcome::TargetUnavailable)?;
+            value.set_sensitive(true);
+            request.headers.insert(AUTHORIZATION, value);
+        }
+        let limits = rtk_net::Limits {
+            request_bytes: 64 * 1_024,
+            response_bytes: 64 * 1_024,
+            ..rtk_net::Limits::default()
+        };
+        self.network
+            .send(request, limits, rtk_net::SendProgress::default())
+            .await
+            .map_err(|_| Outcome::TargetUnavailable)
+    }
+
+    /// Send a content-free ping to the device holding `registration`: `not-found` when FCM no
+    /// longer knows the registration, `target-unavailable` when FCM cannot be reached or
+    /// refuses.
+    async fn send(&self, registration: &[u8], broker: BrokerId) -> Result<(), Outcome> {
+        let token = self.access_token().await?;
+        let registration = std::str::from_utf8(registration).map_err(|_| Outcome::Malformed)?;
+        let message = json!({
+            "message": {
+                "token": registration,
+                "data": { "broker": data_encoding::HEXLOWER.encode(&broker.0) },
+                "android": { "priority": "HIGH" },
+            }
+        });
+        let url = format!(
+            "{}/v1/projects/{}/messages:send",
+            self.endpoint, self.project
+        );
+        let response = self
+            .post(
+                &url,
+                "application/json",
+                Some(&token),
+                message.to_string().into_bytes(),
+            )
+            .await?;
+        match response.status.as_u16() {
+            200 => Ok(()),
+            401 => {
+                // The token was revoked or expired early: the next ping asks for another.
+                *self.token.lock().await = None;
+                Err(Outcome::TargetUnavailable)
+            }
+            404 => Err(Outcome::NotFound),
+            _ => Err(Outcome::TargetUnavailable),
+        }
+    }
+}
+
+/// APNs and FCM as configured. Without credentials every registration is `capability-absent`.
+/// FCM pings go through [`Fcm`]; APNs registrations answer `capability-absent` even with
+/// credentials configured (this build's egress client has no HTTP/2), rather than being
+/// accepted and silently dropped.
 pub struct ProviderPush {
     apns: bool,
-    fcm: bool,
+    fcm: Option<Fcm>,
+    registrations: Mutex<BTreeMap<DeviceId, Zeroizing<Vec<u8>>>>,
 }
 
 impl ProviderPush {
-    /// From the configured credentials.
-    pub fn new(apns_configured: bool, fcm_configured: bool) -> Self {
+    /// From the configured credentials: whether APNs's are configured, and FCM's transport.
+    pub fn new(apns_configured: bool, fcm: Option<Fcm>) -> Self {
         Self {
             apns: apns_configured,
-            fcm: fcm_configured,
+            fcm,
+            registrations: Mutex::new(BTreeMap::new()),
         }
     }
 }
 
 impl PushDispatcher for ProviderPush {
-    fn register(&self, _: DeviceId, platform: PushPlatform, _: &[u8]) -> Result<(), Outcome> {
-        let configured = match platform {
-            PushPlatform::Apns => self.apns,
-            PushPlatform::Fcm => self.fcm,
-        };
-        if configured {
-            tracing::warn!(
-                ?platform,
-                "push credentials configured but no provider transport in this build"
-            );
+    fn register(
+        &self,
+        device: DeviceId,
+        platform: PushPlatform,
+        token: &[u8],
+    ) -> Result<(), Outcome> {
+        match platform {
+            PushPlatform::Fcm if self.fcm.is_some() => {
+                if token.is_empty() || token.len() > MAX_REGISTRATION {
+                    return Err(Outcome::Malformed);
+                }
+                self.registrations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(device, Zeroizing::new(token.to_vec()));
+                Ok(())
+            }
+            PushPlatform::Apns if self.apns => {
+                tracing::warn!(
+                    "APNs credentials configured, but APNs needs HTTP/2, which this build's egress client does not speak"
+                );
+                Err(Outcome::CapabilityAbsent)
+            }
+            PushPlatform::Apns | PushPlatform::Fcm => Err(Outcome::CapabilityAbsent),
         }
-        Err(Outcome::CapabilityAbsent)
     }
 
-    fn ping(&self, _: PushPing) -> Pin<Box<dyn Future<Output = Result<(), Outcome>> + Send + '_>> {
-        Box::pin(async { Err(Outcome::CapabilityAbsent) })
+    fn ping(
+        &self,
+        ping: PushPing,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Outcome>> + Send + '_>> {
+        Box::pin(async move {
+            let Some(fcm) = self
+                .fcm
+                .as_ref()
+                .filter(|_| ping.platform == PushPlatform::Fcm)
+            else {
+                return Err(Outcome::CapabilityAbsent);
+            };
+            let registration = self
+                .registrations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ping.device)
+                .cloned()
+                .ok_or(Outcome::CapabilityAbsent)?;
+            let sent = fcm.send(&registration, ping.broker).await;
+            if sent == Err(Outcome::NotFound) {
+                // FCM dropped the registration (the app was uninstalled): so does the broker.
+                self.registrations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&ping.device);
+            }
+            sent
+        })
     }
 }
 

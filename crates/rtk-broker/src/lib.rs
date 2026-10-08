@@ -80,7 +80,7 @@ pub use launch::{launch, operator_statement};
 pub use lease::Leases;
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
-pub use push::{ProviderPush, PushDispatcher, PushPing, RecordingPush};
+pub use push::{FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush};
 pub use router::{
     FrameService, FrameSink, LinkRequest, LinkResponse, LinkService, Router, ServiceRequest,
 };
