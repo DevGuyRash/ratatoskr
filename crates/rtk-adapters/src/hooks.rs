@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-use toml_edit::DocumentMut;
+use toml_edit::Document;
 
 use crate::AdapterError;
 
@@ -105,30 +105,53 @@ pub fn install_codex_notify(home: impl AsRef<Path>) -> Result<HookChange, Adapte
 /// Removes only the legacy Ratatoskr callback while preserving unrelated TOML formatting.
 pub fn uninstall_codex_notify(home: impl AsRef<Path>) -> Result<HookChange, AdapterError> {
     let path = home.as_ref().join(".codex/config.toml");
-    let mut config = read_toml(&path)?;
+    let config = read_toml(&path)?;
     let changed = is_our_notify(&config);
     if changed {
-        // Keep comments attached to the removed key as standalone document comments.
-        let prefix = config
+        // Use parser spans to remove only the owned assignment. Keeping the surrounding raw
+        // text preserves comments in place, including before later tables and at EOF.
+        let start = config
             .as_table()
             .key("notify")
-            .and_then(|key| key.leaf_decor().prefix())
-            .and_then(toml_edit::RawString::as_str)
-            .unwrap_or("");
-        let suffix = config
+            .and_then(toml_edit::Key::span)
+            .ok_or(AdapterError::InvalidConfiguration(
+                "Codex notify source span",
+            ))?
+            .start;
+        let end = config
             .get("notify")
-            .and_then(toml_edit::Item::as_value)
-            .and_then(|value| value.decor().suffix())
-            .and_then(toml_edit::RawString::as_str)
-            .unwrap_or("");
-        let comments = format!("{prefix}{suffix}\n");
-        config.remove("notify");
-        write_atomic(&path, format!("{comments}{config}").as_bytes())?;
+            .and_then(toml_edit::Item::span)
+            .ok_or(AdapterError::InvalidConfiguration(
+                "Codex notify source span",
+            ))?
+            .end;
+        let before = config
+            .raw()
+            .get(..start)
+            .ok_or(AdapterError::InvalidConfiguration(
+                "Codex notify source span",
+            ))?;
+        let after = config
+            .raw()
+            .get(end..)
+            .ok_or(AdapterError::InvalidConfiguration(
+                "Codex notify source span",
+            ))?
+            .trim_start_matches([' ', '\t']);
+        let after = if after.starts_with('#') {
+            after
+        } else {
+            after
+                .strip_prefix("\r\n")
+                .or_else(|| after.strip_prefix('\n'))
+                .unwrap_or(after)
+        };
+        write_atomic(&path, format!("{before}{after}").as_bytes())?;
     }
     Ok(HookChange { path, changed })
 }
 
-fn is_our_notify(config: &DocumentMut) -> bool {
+fn is_our_notify(config: &Document<String>) -> bool {
     config
         .get("notify")
         .and_then(toml_edit::Item::as_array)
@@ -192,11 +215,11 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>, AdapterError> {
         ))
 }
 
-fn read_toml(path: &Path) -> Result<DocumentMut, AdapterError> {
+fn read_toml(path: &Path) -> Result<Document<String>, AdapterError> {
     let bytes = read_bounded(path)?;
     let text =
         std::str::from_utf8(&bytes).map_err(|_| AdapterError::InvalidInput("Codex UTF-8"))?;
-    text.parse().map_err(AdapterError::InvalidCodexConfig)
+    Document::parse(text.to_owned()).map_err(AdapterError::InvalidCodexConfig)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AdapterError> {

@@ -117,3 +117,24 @@ fn unrelated_empty_hook_groups_and_events_are_preserved() {
         json!({"hooks":{"SessionStart":[],"Stop":[{"matcher":"mine","hooks":[]}]}})
     );
 }
+
+#[test]
+fn codex_notify_removal_keeps_comment_positions_and_spacing() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".codex")).unwrap();
+    let path = dir.path().join(".codex/config.toml");
+    let input = "model = 'mine'\n\n# callback comment\nnotify = ['rtk', 'inbox', '--json'] # inline callback\n# next comment\nother = 2\n";
+    fs::write(&path, input).unwrap();
+    uninstall_codex_notify(dir.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "model = 'mine'\n\n# callback comment\n# inline callback\n# next comment\nother = 2\n"
+    );
+    let input = "model = 'mine'\n# callback comment\nnotify = ['rtk', 'inbox', '--json']\n# trailing comment\n";
+    fs::write(&path, input).unwrap();
+    uninstall_codex_notify(dir.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "model = 'mine'\n# callback comment\n# trailing comment\n"
+    );
+}

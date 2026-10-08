@@ -597,7 +597,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** `rtk-adapters` removes only its legacy Codex notification entry while retaining user TOML comments and formatting.
 - **Alternatives considered:** a `toml::Table` round trip discards comments; ad hoc text deletion mishandles multiline TOML values.
 - **Attack surface:** bounded local configuration parsing; Rust TOML parser maintained by toml-rs, with no first-party unsafe code.
-- **Features:** `default-features = false`; `parse` and `display`. MIT OR Apache-2.0.
+- **Features:** `default-features = false`; `parse` only. Parser spans remove the owned assignment without reformatting the surrounding source. MIT OR Apache-2.0.
 
 The adapter's `serde_json` enables `preserve_order` to retain unrelated dotfile key order. Its existing `nix` dependency uses `user` for directory ownership and `fs` for no-follow opens and per-directory writer locking; `tempfile` supplies restrictive unique atomic-write files.
 
