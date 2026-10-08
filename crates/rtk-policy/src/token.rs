@@ -361,6 +361,8 @@ pub fn verify_capability(
     revocation_as_of: Timestamp,
 ) -> Result<TokenVerification, PolicyError> {
     Right::new(operation.op.as_str()).map_err(|_| PolicyError::InvalidOperation)?;
+    let descriptor = registry.resolve(&operation.op);
+    let required = operation.required_rights(&descriptor)?;
     let biscuit = token.parse(root)?;
     let ids = biscuit.revocation_identifiers();
     if ids
@@ -414,7 +416,7 @@ pub fn verify_capability(
     source.push_str("request_wake({request_wake});\n");
     params.insert(
         "request_effect".to_owned(),
-        Term::Integer(effect_value(operation.effect_class)),
+        Term::Integer(effect_value(descriptor.effect_class)),
     );
     source.push_str("request_effect({request_effect});\n");
     if let Some(budget) = &operation.budget {
@@ -449,9 +451,7 @@ pub fn verify_capability(
     }
     enforce_lifetime(registry, claims.issued_at, claims.expires, &claims.rights)?;
 
-    let descriptor = registry.resolve(&operation.op);
-    if !descriptor
-        .required_rights
+    if !required
         .iter()
         .all(|required| claims.rights.iter().any(|granted| granted.covers(required)))
     {
@@ -476,7 +476,7 @@ pub fn verify_capability(
     };
     if !verification.scopes_operation(operation)
         || !crate::authority::InheritedConstraints::new(verification.constraints.clone())
-            .permits_without_member(operation)
+            .permits_without_member(operation, descriptor.effect_class)
     {
         return Err(PolicyError::PolicyDenied);
     }

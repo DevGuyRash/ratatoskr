@@ -264,3 +264,78 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn parameterized_spend_tokens_cannot_cross_ledgers() {
+    let registry = OperationRegistry::core();
+    let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
+    let token = issuer
+        .mint(
+            &registry,
+            Timestamp::UNIX_EPOCH,
+            &claims("spend:ci", 1),
+            &mut SeededRng::from_u64(1),
+        )
+        .unwrap();
+    let mut request = OperationRequest::new("spend", vec![]);
+    request.budget = Some("production".into());
+    assert!(
+        verify_capability(
+            &registry,
+            &token,
+            issuer.root().unwrap(),
+            Timestamp::UNIX_EPOCH,
+            &request,
+            "endpoint",
+            holder(),
+            &[],
+            Timestamp::UNIX_EPOCH
+        )
+        .is_err()
+    );
+    request.budget = Some("ci".into());
+    assert!(
+        verify_capability(
+            &registry,
+            &token,
+            issuer.root().unwrap(),
+            Timestamp::UNIX_EPOCH,
+            &request,
+            "endpoint",
+            holder(),
+            &[],
+            Timestamp::UNIX_EPOCH
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn no_external_effects_uses_the_registry_class() {
+    let registry = registry();
+    let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
+    let mut claims = claims("pay", 1);
+    claims.constraints.insert(Constraint::NoExternalEffects);
+    let token = issuer
+        .mint(
+            &registry,
+            Timestamp::UNIX_EPOCH,
+            &claims,
+            &mut SeededRng::from_u64(1),
+        )
+        .unwrap();
+    assert!(
+        verify_capability(
+            &registry,
+            &token,
+            issuer.root().unwrap(),
+            Timestamp::UNIX_EPOCH,
+            &OperationRequest::new("vendor.deploy", vec![]),
+            "endpoint",
+            holder(),
+            &[],
+            Timestamp::UNIX_EPOCH
+        )
+        .is_err()
+    );
+}

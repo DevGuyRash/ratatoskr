@@ -52,9 +52,10 @@ impl Right {
         }
         let granted = self.as_str();
         let required = required.as_str();
-        granted
-            .strip_suffix(":*")
-            .is_some_and(|prefix| required.starts_with(&format!("{prefix}:")))
+        (granted == "spend" && required.starts_with("spend:") && !required.ends_with(":*"))
+            || granted
+                .strip_suffix(":*")
+                .is_some_and(|prefix| required.starts_with(&format!("{prefix}:")))
             || (!required.ends_with(":*") && granted.starts_with(&format!("{required}:")))
     }
 }
@@ -271,6 +272,7 @@ impl InheritedConstraints {
         &self,
         operation: &OperationRequest,
         member: Option<&MemberDeclaration>,
+        effect_class: EffectClass,
     ) -> bool {
         self.constraints.iter().all(|constraint| match constraint {
             Constraint::Space(space) => operation.space == Some(*space),
@@ -291,7 +293,7 @@ impl InheritedConstraints {
                     observed_window == *window && used < *maximum
                 })
             }
-            Constraint::NoExternalEffects => operation.effect_class == EffectClass::E1,
+            Constraint::NoExternalEffects => effect_class == EffectClass::E1,
             // A free-form constraint has no policy handler in this crate. Unknown constraints
             // therefore deny until a named operation-specific handler is added at the boundary.
             Constraint::Named(_) => false,
@@ -299,7 +301,11 @@ impl InheritedConstraints {
     }
 
     /// Check only constraints that can be evaluated without a member declaration.
-    pub fn permits_without_member(&self, operation: &OperationRequest) -> bool {
+    pub fn permits_without_member(
+        &self,
+        operation: &OperationRequest,
+        effect_class: EffectClass,
+    ) -> bool {
         self.constraints
             .iter()
             .filter(|constraint| {
@@ -321,7 +327,7 @@ impl InheritedConstraints {
                         observed_window == *window && used < *maximum
                     })
                 }
-                Constraint::NoExternalEffects => operation.effect_class == EffectClass::E1,
+                Constraint::NoExternalEffects => effect_class == EffectClass::E1,
                 Constraint::MinimumEnforcement(_) | Constraint::MinimumControllerSeparation(_) => {
                     true
                 }
@@ -590,8 +596,6 @@ pub struct OperationRequest {
     pub thread: Option<ThreadId>,
     /// Requested wake level.
     pub wake_requested: WakeLevel,
-    /// Effect class of the operation.
-    pub effect_class: EffectClass,
     /// Window and count observed atomically at the boundary, before admitting this request.
     /// The broker owns counter storage and must include every prior admitted request.
     pub rate_usage: Option<(rtk_types::DurationMs, u64)>,
@@ -600,6 +604,26 @@ pub struct OperationRequest {
 }
 
 impl OperationRequest {
+    /// Bind the parameterized spend right to the ledger named by this request.
+    pub(crate) fn required_rights(
+        &self,
+        descriptor: &OperationDescriptor,
+    ) -> Result<BTreeSet<Right>, PolicyError> {
+        descriptor
+            .required_rights
+            .iter()
+            .map(|right| {
+                if right.as_str() == "spend"
+                    && let Some(budget) = &self.budget
+                {
+                    Right::new(format!("spend:{budget}"))
+                } else {
+                    Ok(right.clone())
+                }
+            })
+            .collect()
+    }
+
     /// Minimal request for tests and callers that have already looked up a descriptor.
     pub fn new(op: impl Into<String>, args: Vec<u8>) -> Self {
         Self {
@@ -609,7 +633,6 @@ impl OperationRequest {
             space: None,
             thread: None,
             wake_requested: WakeLevel::None,
-            effect_class: EffectClass::E1,
             rate_usage: None,
             budget: None,
         }
@@ -649,8 +672,6 @@ pub struct AuthorityInput<'a> {
     pub principal: PrincipalId,
     /// Request.
     pub operation: &'a OperationRequest,
-    /// Descriptor selected from the registry.
-    pub descriptor: &'a OperationDescriptor,
     /// Rights from current role versions.
     pub role_rights: &'a BTreeSet<Right>,
     /// Scoped grants held by the principal.
@@ -721,23 +742,40 @@ impl AuthorizationDecision {
 
 /// Compute effective authority as the intersection of exactly six terms.
 pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision {
-    let required = &input.descriptor.required_rights;
-    let token_or_grant = match input.token {
-        Some(token) => token.allows_all(required, input.operation),
-        None => {
-            required.iter().all(|right| {
-                input
-                    .role_rights
-                    .iter()
-                    .any(|granted| granted.covers(right))
-            }) || required.iter().all(|right| {
-                input.grants.iter().any(|grant| {
-                    grant.permits(input.registry, input.now, input.principal, input.operation)
-                        && grant.right.covers(right)
-                })
-            })
-        }
+    let descriptor = input.registry.resolve(&input.operation.op);
+    let Ok(required) = input.operation.required_rights(&descriptor) else {
+        return AuthorizationDecision::deny(
+            input.boundary,
+            AuthorityConjunct::OperationScope,
+            Outcome::PolicyDenied,
+        );
     };
+    let granted: BTreeSet<Right> = match input.token {
+        Some(token) => token.rights.clone(),
+        None if required.iter().all(|right| {
+            input
+                .role_rights
+                .iter()
+                .any(|granted| granted.covers(right))
+        }) =>
+        {
+            input.role_rights.clone()
+        }
+        None => input
+            .grants
+            .iter()
+            .filter(|grant| {
+                grant.permits(input.registry, input.now, input.principal, input.operation)
+            })
+            .map(|grant| grant.right.clone())
+            .collect(),
+    };
+    let token_or_grant = required
+        .iter()
+        .all(|right| granted.iter().any(|granted| granted.covers(right)))
+        && input
+            .token
+            .is_none_or(|token| token.scopes_operation(input.operation));
     if !token_or_grant {
         return AuthorizationDecision::deny(
             input.boundary,
@@ -748,36 +786,28 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
 
     // Restrictions apply to the authority actually exercised, including its parameters, not
     // just the descriptor's bare vocabulary entry (for example spend:ci versus spend).
-    let exercised: BTreeSet<Right> = match input.token {
-        Some(token) => token
-            .rights
-            .iter()
-            .filter(|granted| required.iter().any(|right| granted.covers(right)))
-            .cloned()
-            .collect(),
-        None => input
-            .role_rights
-            .iter()
-            .cloned()
-            .chain(
-                input
-                    .grants
-                    .iter()
-                    .filter(|grant| {
-                        grant.permits(input.registry, input.now, input.principal, input.operation)
-                    })
-                    .map(|grant| grant.right.clone()),
-            )
-            .filter(|granted| required.iter().any(|right| granted.covers(right)))
-            .collect(),
-    };
+    let exercised: BTreeSet<Right> = granted
+        .iter()
+        .flat_map(|granted| {
+            required
+                .iter()
+                .filter(move |required| granted.covers(required))
+                .map(move |required| {
+                    if required.as_str().starts_with("spend:") {
+                        required.clone()
+                    } else {
+                        granted.clone()
+                    }
+                })
+        })
+        .collect();
     let inherited = input.inherited.attenuate(
         input
             .token
             .into_iter()
             .flat_map(|token| token.constraints.iter().cloned()),
     );
-    if !inherited.permits(input.operation, input.member) {
+    if !inherited.permits(input.operation, input.member, descriptor.effect_class) {
         return AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::DelegationConstraints,
@@ -808,7 +838,7 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
             Outcome::PolicyDenied,
         );
     }
-    if input.descriptor.op_class == rtk_types::OpClass::Spend && input.operation.budget.is_none() {
+    if descriptor.op_class == rtk_types::OpClass::Spend && input.operation.budget.is_none() {
         return AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::OperationScope,
@@ -837,10 +867,7 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
         );
     }
 
-    if input.operation.target.is_some()
-        && input.consent.is_none()
-        && !input.descriptor.consent_exempt
-    {
+    if input.operation.target.is_some() && input.consent.is_none() && !descriptor.consent_exempt {
         return AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::RecipientConsent,
@@ -849,7 +876,7 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
     }
 
     if let Some(consent) = input.consent
-        && !input.descriptor.consent_exempt
+        && !descriptor.consent_exempt
     {
         match consent {
             ConsentResult::Allow { .. } => {}

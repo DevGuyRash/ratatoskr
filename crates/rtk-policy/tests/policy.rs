@@ -1646,7 +1646,6 @@ fn auxiliary_public_policy_decisions_are_bound_and_typed() {
 
 #[test]
 fn effective_authority_requires_all_six_terms() {
-    let descriptor = OperationRegistry::core().resolve("send");
     let rights = [right("send")].into_iter().collect();
     let operation = OperationRequest::new("send", vec![]);
     let inherited = InheritedConstraints::default();
@@ -1662,7 +1661,6 @@ fn effective_authority_requires_all_six_terms() {
         registry: &OperationRegistry::core(),
         principal: rtk_types::PrincipalId::from_bytes([3; 16]),
         operation: &operation,
-        descriptor: &descriptor,
         role_rights: &rights,
         grants: &[],
         token: None,
