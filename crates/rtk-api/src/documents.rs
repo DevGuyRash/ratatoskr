@@ -74,7 +74,7 @@ pub fn openapi() -> Value {
             "requestBody": {"required":true, "content":{"application/json":{"schema":request}}},
             "responses": {
                 "200":{"description":"Typed result or domain outcome. Streams require an explicit end event.","content":content},
-                "400":{"description":"Malformed HTTP framing or JSON arguments; operation not submitted."},
+                "400":{"description":"Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."},
                 "401":{"description":"Missing or invalid per-client authentication."},
                 "403":{"description":"Peer or client not authorized."},
                 "413":{"description":"JSON envelope exceeds 8 MiB; operation not submitted."}

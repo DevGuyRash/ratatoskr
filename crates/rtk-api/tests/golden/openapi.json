@@ -14668,7 +14668,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -14853,7 +14853,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -15002,7 +15002,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -15151,7 +15151,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -15299,7 +15299,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -15447,7 +15447,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -15594,7 +15594,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -15738,7 +15738,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -15886,7 +15886,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -16034,7 +16034,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -16183,7 +16183,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -16335,7 +16335,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -16484,7 +16484,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -16636,7 +16636,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -16780,7 +16780,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -16932,7 +16932,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -17084,7 +17084,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -17253,7 +17253,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -17401,7 +17401,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -17549,7 +17549,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -17697,7 +17697,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -17845,7 +17845,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -17993,7 +17993,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -18141,7 +18141,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -18289,7 +18289,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -18437,7 +18437,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -18622,7 +18622,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -18807,7 +18807,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -18992,7 +18992,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -19144,7 +19144,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -19296,7 +19296,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -19448,7 +19448,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -19600,7 +19600,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -19744,7 +19744,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -19896,7 +19896,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -20048,7 +20048,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -20200,7 +20200,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -20352,7 +20352,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -20504,7 +20504,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -20648,7 +20648,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -20800,7 +20800,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -20952,7 +20952,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -21104,7 +21104,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -21248,7 +21248,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -21396,7 +21396,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -21548,7 +21548,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -21700,7 +21700,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -21844,7 +21844,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -21988,7 +21988,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -22140,7 +22140,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -22292,7 +22292,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -22436,7 +22436,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -22588,7 +22588,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -22740,7 +22740,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -22884,7 +22884,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -23028,7 +23028,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -23177,7 +23177,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -23321,7 +23321,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -23469,7 +23469,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -23621,7 +23621,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -23765,7 +23765,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -23917,7 +23917,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -24069,7 +24069,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -24221,7 +24221,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -24365,7 +24365,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -24519,7 +24519,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -24666,7 +24666,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -24818,7 +24818,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -24987,7 +24987,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -25156,7 +25156,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -25308,7 +25308,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -25460,7 +25460,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -25612,7 +25612,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -25756,7 +25756,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -25908,7 +25908,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -26059,7 +26059,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -26203,7 +26203,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -26347,7 +26347,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -26501,7 +26501,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -26652,7 +26652,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -26806,7 +26806,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -26957,7 +26957,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -27101,7 +27101,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -27248,7 +27248,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -27417,7 +27417,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -27586,7 +27586,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -27733,7 +27733,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -27880,7 +27880,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -28049,7 +28049,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -28196,7 +28196,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -28365,7 +28365,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -28514,7 +28514,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -28658,7 +28658,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -28765,7 +28765,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -28889,7 +28889,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -29040,7 +29040,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -29184,7 +29184,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -29353,7 +29353,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -29497,7 +29497,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -29666,7 +29666,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -29851,7 +29851,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -30003,7 +30003,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -30147,7 +30147,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -30316,7 +30316,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -30460,7 +30460,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -30629,7 +30629,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -30814,7 +30814,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -30999,7 +30999,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -31143,7 +31143,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -31328,7 +31328,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -31513,7 +31513,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -31698,7 +31698,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -31883,7 +31883,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -32035,7 +32035,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -32187,7 +32187,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -32331,7 +32331,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -32475,7 +32475,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -32627,7 +32627,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -32784,7 +32784,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -32928,7 +32928,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -33072,7 +33072,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -33229,7 +33229,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -33386,7 +33386,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -33544,7 +33544,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -33701,7 +33701,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -33858,7 +33858,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -34015,7 +34015,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -34173,7 +34173,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -34325,7 +34325,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -34494,7 +34494,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -34638,7 +34638,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -34790,7 +34790,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -34942,7 +34942,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -35094,7 +35094,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -35238,7 +35238,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -35390,7 +35390,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -35542,7 +35542,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -35694,7 +35694,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -35838,7 +35838,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -35989,7 +35989,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -36133,7 +36133,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -36283,7 +36283,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -36452,7 +36452,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -36604,7 +36604,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -36748,7 +36748,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -36892,7 +36892,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -37041,7 +37041,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -37189,7 +37189,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -37333,7 +37333,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -37481,7 +37481,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -37633,7 +37633,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -37777,7 +37777,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -37921,7 +37921,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -38070,7 +38070,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -38219,7 +38219,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -38368,7 +38368,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
@@ -38517,7 +38517,7 @@
             "description": "Typed result or domain outcome. Streams require an explicit end event."
           },
           "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
           },
           "401": {
             "description": "Missing or invalid per-client authentication."
