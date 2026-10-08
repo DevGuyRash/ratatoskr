@@ -12,10 +12,7 @@ use rtk_store::{
     StoreError, StoreResult,
 };
 use rtk_types::{HasOutcome, LinkId, LinkLevel, Outcome, PrincipalId, SpaceId, Timestamp};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
-};
+use std::sync::{Arc, Mutex, Weak};
 use zeroize::Zeroizing;
 
 /// All non-link authority events must be routed by the assembler to their own handler. This
@@ -63,10 +60,10 @@ pub struct LinkStore<'a, P: JournalApplier, J> {
     pub lease: SequencerLease,
     pub restore: &'a rtk_store::RestoreDecision,
     pub clock: &'a dyn rtk_env::Clock,
-    /// Share one map across this broker sequencer's LinkStore handles. Weak tokens reserve
+    /// Share one list across this broker sequencer's LinkStore handles. Weak tokens reserve
     /// in-flight quota without storage locks; dropping the request releases its token.
     /// Durable quota and replay checks still run under the fence on both sides of screening.
-    pub pending_deposits: &'a Mutex<BTreeMap<(SpaceId, LinkId), Vec<Weak<()>>>>,
+    pub pending_deposits: &'a Mutex<Vec<(SpaceId, LinkId, Weak<()>)>>,
     /// The broker's dispatcher for every authority category in this space, routing
     /// LinkEnded to apply_authority. A link-only deployment can pass apply_authority.
     pub apply:
@@ -799,19 +796,19 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             let mut pending = self.pending_deposits.lock().map_err(|_| {
                 Error::new(Outcome::JournalUnavailable, "deposit admission unavailable")
             })?;
-            pending.retain(|_, entries| {
-                entries.retain(|entry| entry.strong_count() != 0);
-                !entries.is_empty()
-            });
-            let entries = pending.entry((self.space, request.link)).or_default();
+            pending.retain(|(_, _, entry)| entry.strong_count() != 0);
+            let active = pending
+                .iter()
+                .filter(|(space, link, _)| *space == self.space && *link == request.link)
+                .count();
             if row
                 .declaration
                 .uses
-                .is_some_and(|uses| entries.len() >= uses.saturating_sub(row.redemptions) as usize)
+                .is_some_and(|uses| active >= uses.saturating_sub(row.redemptions) as usize)
             {
                 return Err(Error::hidden());
             }
-            entries.push(Arc::downgrade(&reservation));
+            pending.push((self.space, request.link, Arc::downgrade(&reservation)));
         }
         tx.commit().await?;
         let declaration = row.declaration.clone();
