@@ -1,0 +1,574 @@
+use super::*;
+use crate::schema::Via;
+use rtk_types::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Bootstrap a local identity and solo space. Recovery material is delivered on a separated channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpRequest {
+    pub broker: Option<String>,
+    pub display_name: Option<String>,
+}
+
+/// Bootstrap result; no recovery code or private key is serialized.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UpResult {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    pub solo: SpaceView,
+    pub embedded_broker: bool,
+    #[schemars(with = "Via<ProposalId>")]
+    pub recovery_proposal: ProposalId,
+    pub classes: ClassReport,
+}
+
+/// Earned classes and their basis, computed only by the daemon platform classifier.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ClassReport {
+    #[schemars(with = "Via<EnforcementClass>")]
+    pub enforcement: EnforcementClass,
+    #[schemars(with = "Via<CustodianClass>")]
+    pub custodian: CustodianClass,
+    #[schemars(with = "Via<ControllerSeparation>")]
+    pub controller: ControllerSeparation,
+    #[schemars(with = "Via<DelegateClass>")]
+    pub delegate: DelegateClass,
+    pub basis: ClassBasis,
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub unavailable: Vec<CapabilityId>,
+}
+
+/// Install the signed distribution; system installation requires OS consent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstallRequest {
+    pub system: bool,
+}
+
+/// Request a daemon role transition through its supervisor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonRequest {
+    pub role: DaemonRole,
+}
+
+/// Observed role state, without process credentials.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonStatus {
+    pub running: Vec<DaemonRole>,
+    pub classes: ClassReport,
+}
+
+/// Inspect a registered, capability-identified space template.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateRequest {
+    #[schemars(with = "Via<CapabilityId>")]
+    pub template: CapabilityId,
+}
+
+/// Visible template parameters; additional policy remains signed in its own document.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TemplateView {
+    /// The complete existing policy document, including publisher/signature and floors.
+    #[schemars(
+        description = "Canonical RCE artifact: TemplateDocument. Signatures and authority are verified by the executor."
+    )]
+    pub document: Rce<rtk_policy::TemplateDocument>,
+    #[schemars(with = "Via<CapabilityId>")]
+    pub id: CapabilityId,
+    pub description: String,
+    #[schemars(with = "Via<Confidentiality>")]
+    pub confidentiality: Confidentiality,
+    #[schemars(with = "Via<Discoverability>")]
+    pub discoverability: Discoverability,
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_capabilities: Vec<CapabilityId>,
+}
+
+/// Instantiate a template using the same create DTO as direct creation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateApplyRequest {
+    pub create: SpaceCreateRequest,
+}
+
+/// Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,
+/// then signs join consent only after approval and the admission checks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JoinRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub note: String,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub introduction: Option<MessageRef>,
+}
+
+/// Approve or decline a pending join request with any required ceremony.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JoinDecisionRequest {
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub approve: bool,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
+}
+
+/// Scope membership decisions to one principal in a space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemberRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+}
+
+/// Address a device by its existing tier-0 ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceRequest {
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+}
+
+/// Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollRequest {
+    pub new_device: bool,
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
+    pub display_name: String,
+    #[schemars(with = "Option<Via<OrgId>>")]
+    pub org: Option<OrgId>,
+}
+
+/// Public enrollment proposal, device and credential; secrets stay on the ceremony channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EnrollmentResult {
+    #[schemars(with = "Via<ProposalId>")]
+    pub proposal: ProposalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<PrincipalCredential>. Signatures and authority are verified by the executor."
+    )]
+    pub credential: Option<Rce<rtk_proto::Signed<rtk_proto::PrincipalCredential>>>,
+}
+
+/// Canonical signed device certificate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceView {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<DeviceCertificate>. Signatures and authority are verified by the executor."
+    )]
+    pub certificate: Rce<rtk_proto::Signed<rtk_proto::DeviceCertificate>>,
+}
+
+/// Prepare recovery without accepting a recovery code in the endpoint API.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Vec<Via<DeviceId>>")]
+    pub lost_devices: Vec<DeviceId>,
+}
+
+/// Fetch or act on a pending proposal; a proposal ID alone is never confirmation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalRequest {
+    #[schemars(with = "Via<ProposalId>")]
+    pub proposal: ProposalId,
+}
+
+/// Canonical proposal, rendered by the separated ceremony client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProposalView {
+    #[schemars(
+        description = "Canonical RCE artifact: Proposal. Signatures and authority are verified by the executor."
+    )]
+    pub proposal: Rce<rtk_proto::Proposal>,
+}
+
+/// Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
+    )]
+    pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
+    #[schemars(with = "Via<ProposalId>")]
+    pub proposal: ProposalId,
+}
+
+/// Prepare or submit an approval; only canonical signed decisions authorize consumption.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveRequest {
+    #[schemars(with = "Via<ProposalId>")]
+    pub proposal: ProposalId,
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<Approval>. Signatures and authority are verified by the executor."
+    )]
+    pub approval: Option<Rce<rtk_proto::Signed<rtk_proto::Approval>>>,
+}
+
+/// Canonical controller statement, whose signatures and threshold are verified downstream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerStatementRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+    )]
+    pub statement: Rce<rtk_proto::SignedControllerStatement>,
+}
+
+/// Canonical controller set and pending proposals.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ControllerView {
+    #[schemars(
+        description = "Canonical RCE artifact: ControllerSet. Signatures and authority are verified by the executor."
+    )]
+    pub controller_set: Rce<rtk_proto::ControllerSet>,
+    #[schemars(with = "Vec<Via<ProposalId>>")]
+    pub pending: Vec<ProposalId>,
+}
+
+/// Canonical signed consent manifest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConsentView {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<ConsentManifest>. Signatures and authority are verified by the executor."
+    )]
+    pub manifest: Rce<rtk_proto::Signed<rtk_proto::ConsentManifest>>,
+}
+
+/// Read the consent projection for a principal and optional space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConsentRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub space: Option<SpaceId>,
+}
+
+/// Intent for the authenticated principal's endpoint to sign. Rule indices refer to
+/// `base_version`; the endpoint merges concurrent narrowings and checks monotonicity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConsentNarrowRequest {
+    pub base_version: u64,
+    pub changes: Vec<ConsentNarrowChange>,
+}
+
+/// The closed device-authorized change set of §12.9, including bridge withdrawal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ConsentNarrowChange {
+    AddDeny {
+        #[schemars(with = "Via<rtk_proto::ConsentSubject>")]
+        subject: rtk_proto::ConsentSubject,
+        #[schemars(with = "Via<rtk_proto::ConsentAction>")]
+        action: rtk_proto::ConsentAction,
+        #[schemars(with = "Via<rtk_proto::ConsentScope>")]
+        scope: rtk_proto::ConsentScope,
+        #[schemars(with = "Option<Via<rtk_proto::BridgeTarget>>")]
+        bridge: Option<rtk_proto::BridgeTarget>,
+    },
+    ChangeDecision {
+        rule: u32,
+        decision: NarrowDecision,
+    },
+    LowerCeiling {
+        rule: u32,
+        #[schemars(with = "Via<WakeLevel>")]
+        ceiling: WakeLevel,
+    },
+    ShortenExpiry {
+        rule: u32,
+        #[schemars(with = "Via<Timestamp>")]
+        expiry: Timestamp,
+    },
+    RestrictAllow {
+        rule: u32,
+        #[schemars(with = "Option<Via<rtk_proto::ConsentSubject>>")]
+        subject: Option<rtk_proto::ConsentSubject>,
+        #[schemars(with = "Option<Via<rtk_proto::ConsentScope>>")]
+        scope: Option<rtk_proto::ConsentScope>,
+    },
+    WithdrawBridge {
+        #[schemars(with = "Via<rtk_proto::BridgeTarget>")]
+        target: rtk_proto::BridgeTarget,
+        #[schemars(with = "Via<rtk_proto::ConsentScope>")]
+        scope: rtk_proto::ConsentScope,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NarrowDecision {
+    Ask,
+    Deny,
+}
+
+/// Reference an existing controller/public key; no raw signing or decryption operation exists.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeyRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub key: ControllerKeyId,
+}
+
+/// Public key material and its declared roles, never private material.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct KeyView {
+    pub key: ControllerKeyId,
+    #[schemars(
+        description = "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."
+    )]
+    pub material: Rce<rtk_proto::KeyMaterial>,
+    #[schemars(
+        description = "Canonical RCE artifact: RoleBinding. Signatures and authority are verified by the executor."
+    )]
+    pub bindings: Vec<Rce<rtk_proto::RoleBinding>>,
+    pub revoked: bool,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub external_status_checked_at: Option<Timestamp>,
+}
+
+/// Read one role document.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub role: String,
+}
+
+/// Role changes are sequenced against a generation; right strings are validated by rtk-policy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleWriteRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub role: String,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
+    pub parents: Vec<String>,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires: Option<Timestamp>,
+}
+
+/// Effective role document and version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RoleView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub role: String,
+    #[schemars(with = "Via<Generation>")]
+    pub version: Generation,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
+    pub parents: Vec<String>,
+}
+
+/// Issue a scoped grant; returned tokens use the credential channel and never JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GrantRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    pub delegable: bool,
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub request: Option<RequestId>,
+}
+
+/// Revoke an identified grant reference, not an exposed bearer value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GrantRevokeRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(
+        description = "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
+    )]
+    pub capability_ref: Rce<rtk_proto::CapabilityRef>,
+}
+
+/// Public grant scope and reference.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[schemars(
+        description = "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
+    )]
+    pub capability_ref: Rce<rtk_proto::CapabilityRef>,
+}
+
+/// Introduce one known principal to another without a people-search surface.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntroductionRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub subject: PrincipalId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub recipient: PrincipalId,
+    pub text: String,
+}
+
+/// Search only published space cards, never people or contact discovery.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DirectorySearchRequest {
+    pub query: String,
+    pub page: PageRequest,
+}
+
+/// Published card, using the canonical wire record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CardResult {
+    #[schemars(
+        description = "Canonical RCE artifact: Card. Signatures and authority are verified by the executor."
+    )]
+    pub card: Rce<rtk_proto::Card>,
+}
+
+/// Exact handle lookup only.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HandleRequest {
+    pub handle: String,
+}
+
+/// Exact principal binding. Handles are unlisted by default; only a listed principal has a card.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HandleResult {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(
+        description = "Canonical RCE artifact: Card. Signatures and authority are verified by the executor."
+    )]
+    pub card: Option<Rce<rtk_proto::Card>>,
+    pub canonical_handle: String,
+}
+
+/// Ask the harness for deterministic scenarios; execution belongs to rtk-harness.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RehearseRequest {
+    pub scenario: String,
+    pub seed: u64,
+    pub runs: u32,
+    pub backend: RehearsalBackend,
+}
+
+/// Evidence describes what ran; it does not upgrade protocol review status.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RehearseResult {
+    pub passed: bool,
+    pub scenarios: Vec<ScenarioResult>,
+    #[schemars(with = "Via<EvidenceStatus>")]
+    pub evidence: EvidenceStatus,
+}
+
+/// A replayable scenario observation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScenarioResult {
+    pub scenario: String,
+    pub seed: u64,
+    pub passed: bool,
+    /// Completed caller-owned trace download, retrieved with bounded `blob.read` calls.
+    pub trace: Option<CompletedTransfer>,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+}
+
+/// Launch a scoped agent with per-process handle mounts; never inline credentials.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunRequest {
+    pub command: Vec<String>,
+    pub secrets: Vec<SecretMount>,
+    #[schemars(with = "Via<EnforcementClass>")]
+    pub enforcement: EnforcementClass,
+}
+
+/// A handle mounted only toward its declared adapter/origin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretMount {
+    pub environment_name: String,
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub handle: SecretHandleId,
+    pub destination: String,
+}
+
+/// Started agent run and its earned class, not a claim of tool completion.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunResult {
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Via<EnforcementClass>")]
+    pub enforcement: EnforcementClass,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClassBasis {
+    Attested,
+    Declared,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DaemonRole {
+    Endpoint,
+    Custodian,
+    Broker,
+    Bridge,
+    Gateway,
+    Sandbox,
+    ExtHost,
+    Authority,
+    Witness,
+    Verifier,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RehearsalBackend {
+    Sqlite,
+    Postgres,
+    Both,
+}
+
+/// Pairing is unavailable under D1. Discard arguments without retaining a pairing code.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PairRequest {}

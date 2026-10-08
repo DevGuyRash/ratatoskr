@@ -1,0 +1,984 @@
+{
+  "accept": {
+    "evidence": [],
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "ack": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "andon": {
+    "control": "pause-dispatch",
+    "raised": false,
+    "scope": "space",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "approval.revoke": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "approve": {
+    "approval": null,
+    "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "attachment.read": {
+    "index": 0,
+    "length": 1,
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "offset": 0
+  },
+  "blob.read": {
+    "length": 1,
+    "offset": 0,
+    "upload": "00000000000000000000000000000000"
+  },
+  "blob.remove": {
+    "upload": "00000000000000000000000000000000"
+  },
+  "blob.write": {
+    "complete": false,
+    "data": "",
+    "offset": 0,
+    "upload": "00000000000000000000000000000000"
+  },
+  "bridge.attach": {
+    "approval": null,
+    "infrastructure": "",
+    "mode": "notify",
+    "operator": "",
+    "platform": "email",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "stance": "at-most-once"
+  },
+  "bridge.confirm": {
+    "confirmation": null,
+    "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "bridge.detach": {
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "bridge.link": {
+    "platform_account": "",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "bridge.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "bundle.export": {
+    "after": null,
+    "include_outbox": false,
+    "spaces": [],
+    "qr": false
+  },
+  "bundle.import": {
+    "uploads": [
+      "00000000000000000000000000000000"
+    ]
+  },
+  "burn": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "call.end": {
+    "announcement": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "call.join": {
+    "announcement": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "call.leave": {
+    "announcement": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "call.mute": {
+    "announcement": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "muted": false
+  },
+  "call.record": {
+    "announcement": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "approval": null,
+    "recorder": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "transcribe": false
+  },
+  "call.set_speaking_mode": {
+    "hidden_speaking": false,
+    "if_generation": 0,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "call.start": {
+    "hidden_speaking": false,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "checkpoint": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "claim": {
+    "generation": null,
+    "lease": 0,
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "claim.release": {
+    "generation": null,
+    "lease": 0,
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "claim.renew": {
+    "generation": null,
+    "lease": 0,
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "confirm": {
+    "confirmation": null,
+    "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "consent.answer": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkKYXNrLWFuc3dlcgIGYW5zd2VyBWFsbG93CHByb3Bvc2FsI3Byb3Bvc2FsOmV1c3NrampmZXVzc2tqamZldXNza2pqZmV1CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUJc2lnbmVkX2F08IbCoow0CnNpZ25hdHVyZXMBDLvjiH+AbzgwZejv5s2mXO+m9MonQKCA5LVdjH6wF2MHZWQyNTUxOUCQ5TYeDyZvpFNmHFZKdCVFmBs5gl0CR27mFIz9bBcKgklE5tvNGvNfZZfnxdVmTuR0hkVyFvR4+X4+Q9OWvPwK"
+  },
+  "consent.bridge-opt-in": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkNYnJpZGdlLW9wdC1pbgMFc3BhY2UBIHNwYWNlOmFlYXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlBmV4cGlyeYCQ28uMNAZ0YXJnZXQKYXR0YWNobWVudCdyZWdpc3RyYXRpb246ZXFzY2lqYmVlcXNjaWpiZWVxc2NpamJlZXEJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QCntSEIUPez6mt5F/vrv6BNwrzkssdEb3AHwfQBshZ1e76Lj79kYnakVKLahnRRsp8+yRNx9A8TiOuR8Vk2scAE="
+  },
+  "consent.derivative-relax": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkQZGVyaXZhdGl2ZS1yZWxheAIGcG9saWN5BgVxdW90ZQx3aXRoaW4tc3BhY2UHcHJvamVjdAx3aXRoaW4tc3BhY2UHd2ViaG9vawx3aXRoaW4tc3BhY2UIc25hcHNob3QMd2l0aGluLXNwYWNlCmNyb3NzX3Bvc3QMd2l0aGluLXNwYWNlEGJyaWRnZV9wbGF0Zm9ybXMABnRhcmdldAMDc2VxKQVzcGFjZSBzcGFjZTphZWFxY2FpYmFlYXFjYWliYWVhcWNhaWJhZQ1oZWFkZXJfZGlnZXN0O2hlYWRlcjpicWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW1icWdhCXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUJc2lnbmVkX2F08IbCoow0CnNpZ25hdHVyZXMBDLvjiH+AbzgwZejv5s2mXO+m9MonQKCA5LVdjH6wF2MHZWQyNTUxOUCtnpALt23h1jY4VByf1QgcQCQA0u/l9jAr+2iORgOW4TofjV5wubtGJ09KlBcTm23RUgucmLhmMoDBnv9JcB8P"
+  },
+  "consent.list": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": null
+  },
+  "consent.loosen": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkOY29uc2VudC1sb29zZW4FBXJ1bGVzAgkFc2NvcGUFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUGYWN0aW9uBHdha2UGYnJpZGdlAAZleHBpcnkBgJDby4w0BnJldmVhbAAHY2VpbGluZwEGbm9ybWFsB3N1YmplY3QGYW55b25lCGRlY2lzaW9uBWFsbG93CmRlcml2YXRpdmUACQVzY29wZQZnbG9iYWwGYWN0aW9uB2NvbnRhY3QGYnJpZGdlAQhwbGF0Zm9ybQIIb3BlcmF0b3IEYWNtZQhwbGF0Zm9ybQVzbGFjawZleHBpcnkABnJldmVhbAEHY2VpbGluZwAHc3ViamVjdAp2aWEtYnJpZGdlCGRlY2lzaW9uBGRlbnkKZGVyaXZhdGl2ZQAHdmVyc2lvbgQJaXNzdWVkX2F08IbCoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUMYmFzZV92ZXJzaW9uAQMJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QBQZs8IsK3uRvIycDgx9lK3NbRC58ktpDSfP94o8JwVvPvBbtQkkTuQXyRmrPKfBcJQpQXqEJY/9mnwxycbMxw0="
+  },
+  "consent.narrow": {
+    "base_version": 1,
+    "changes": [
+      {
+        "kind": "lower-ceiling",
+        "rule": 0,
+        "ceiling": "none"
+      }
+    ]
+  },
+  "consent.replace": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkPY29uc2VudC1yZXBsYWNlBQVydWxlcwIJBXNjb3BlBXNwYWNlIHNwYWNlOmFlYXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlBmFjdGlvbgR3YWtlBmJyaWRnZQAGZXhwaXJ5AYCQ28uMNAZyZXZlYWwAB2NlaWxpbmcBBm5vcm1hbAdzdWJqZWN0BmFueW9uZQhkZWNpc2lvbgVhbGxvdwpkZXJpdmF0aXZlAAkFc2NvcGUGZ2xvYmFsBmFjdGlvbgdjb250YWN0BmJyaWRnZQEIcGxhdGZvcm0CCG9wZXJhdG9yBGFjbWUIcGxhdGZvcm0Fc2xhY2sGZXhwaXJ5AAZyZXZlYWwBB2NlaWxpbmcAB3N1YmplY3QKdmlhLWJyaWRnZQhkZWNpc2lvbgRkZW55CmRlcml2YXRpdmUAB3ZlcnNpb24ECWlzc3VlZF9hdPCGwqKMNAlwcmluY2lwYWwkcHJpbmNpcGFsOmF1Y3FrYmlmYXVjcWtiaWZhdWNxa2JpZmF1DGJhc2VfdmVyc2lvbgEDCXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUJc2lnbmVkX2F08IbCoow0CnNpZ25hdHVyZXMBDLvjiH+AbzgwZejv5s2mXO+m9MonQKCA5LVdjH6wF2MHZWQyNTUxOUDSuyOCzy/lJ2blmCyzPSWHnK+E71DlD0VbKV2G4MKayckrZujMuxDbWwU0gJogA7zFqjG5O2SqCB0O8iaQQqML"
+  },
+  "consent.withdraw": {
+    "base_version": 1,
+    "changes": [
+      {
+        "kind": "withdraw-bridge",
+        "target": {
+          "attachment": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "scope": "global"
+      }
+    ]
+  },
+  "controller.change": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkRY29udHJvbGxlci1jaGFuZ2UDBmNoYW5nZQ5zZXQtdGhyZXNob2xkcwINdXNlX3RocmVzaG9sZAEQY2hhbmdlX3RocmVzaG9sZAILcHJvcG9zZWRfYXTwhsKijDQMYmFzZV92ZXJzaW9uAQlwcmluY2lwYWwkcHJpbmNpcGFsOmF1Y3FrYmlmYXVjcWtiaWZhdWNxa2JpZmF1CXNpZ25lZF9hdPCGwqKMNApzaWduYXR1cmVzAQy744h/gG84MGXo7+bNplzvpvTKJ0CggOS1XYx+sBdjB2VkMjU1MTlAseS3pCqU+askhDG8AIa5tWTPtBQredeHa+JGlKqpwkcwHMvTYdjUYtSofClXjH7dpWrd05St6pm+WE8qA9XtDg=="
+  },
+  "controller.get": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "controller.revert": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkEdmV0bwEGY2hhbmdlIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QKpUHMBwJai9vumsWz4tLs/7KmsnEZpbVc59rA13+g62nKxGWzpb8j4e6+NRGJ1WcCCBhNdoKDEcf4iJIMbblQ0="
+  },
+  "controller.veto": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkEdmV0bwEGY2hhbmdlIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QKpUHMBwJai9vumsWz4tLs/7KmsnEZpbVc59rA13+g62nKxGWzpb8j4e6+NRGJ1WcCCBhNdoKDEcf4iJIMbblQ0="
+  },
+  "daemon.start": {
+    "role": "endpoint"
+  },
+  "daemon.status": {},
+  "daemon.stop": {
+    "role": "endpoint"
+  },
+  "delegate.create": {
+    "class": "D1",
+    "expiry": 0,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "rights": [],
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "delegate.revoke": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "device.get": {
+    "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "device.list": {
+    "cursor": null,
+    "limit": 1,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "device.revoke": {
+    "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "device.rotate": {
+    "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.search": {
+    "page": {
+      "cursor": null,
+      "limit": 1,
+      "space": null
+    },
+    "query": ""
+  },
+  "dm": {
+    "from_bridged": null,
+    "new": false,
+    "target": {
+      "kind": "id",
+      "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "enroll": {
+    "display_name": "",
+    "new_device": false,
+    "org": null,
+    "principal": null
+  },
+  "evidence": {},
+  "explain": {
+    "diagram": false,
+    "target": {
+      "id": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "kind": "request"
+    }
+  },
+  "gateway.start": {
+    "custodian": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "infrastructure": "",
+    "listen": "127.0.0.1:8080",
+    "operator": ""
+  },
+  "gateway.status": {},
+  "gateway.stop": {},
+  "grant.issue": {
+    "delegable": false,
+    "expiry": 0,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "request": null,
+    "rights": [],
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": null
+  },
+  "grant.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "grant.revoke": {
+    "capability_ref": "@capability-ref",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "handle.issue": {
+    "handle": "",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "handle.rename": {
+    "forward_until": null,
+    "from": "",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "to": ""
+  },
+  "handle.resolve": {
+    "handle": ""
+  },
+  "inbox": {
+    "mentioned": false,
+    "page": {
+      "cursor": null,
+      "limit": 1,
+      "space": null
+    },
+    "replied_to": false,
+    "wait": 0
+  },
+  "inbox.watch": {
+    "mentioned": false,
+    "page": {
+      "cursor": null,
+      "limit": 1,
+      "space": null
+    },
+    "replied_to": false,
+    "wait": 0
+  },
+  "install": {
+    "system": false
+  },
+  "interrupt": {
+    "interrupt": {
+      "deadline": 0,
+      "reason": "",
+      "request": null
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "introduction.send": {
+    "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "subject": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "text": ""
+  },
+  "join": {
+    "introduction": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "note": "Please admit me"
+  },
+  "join.approve": {
+    "approve": false,
+    "proposal": null,
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "key.bind": {
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkMcm9sZS1iaW5kaW5nBQNrZXkDc3NoFXNzaC1lZDI1NTE5IEFBQUEgdGVzdARyb2xlCmNvbnRyb2xsZXIGZXhwaXJ5gJDby4w0DnN0YXR1c19zb3VyY2VzAQN3a2QOdmFsaWRpdHlfc3RhcnSA2MGijDQJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QILFueMY2l9O+dEwtvR2gPrIyPbDpH1xv8relay1WNnJ0Wc3F9TVdrMsjKpcxTIyumMndv5PnNfxk4dp26Mxjgw="
+  },
+  "key.list": {
+    "cursor": null,
+    "limit": 1,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "key.revoke": {
+    "key": "0101010101010101010101010101010101010101010101010101010101010101",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "link.create": {
+    "approval": null,
+    "expiry": 0,
+    "gateway": null,
+    "level": "L0",
+    "messages": [],
+    "mode": "repeatable",
+    "rights": [],
+    "shortener": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "verb": "view"
+  },
+  "link.get": {
+    "link": "link:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "link.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "link.open": {
+    "capability_ref": null,
+    "link": "link:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "link.post": {
+    "ciphertext": "",
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "link": "link:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "link.redeem": {
+    "capability_ref": null,
+    "link": "link:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "link.revoke": {
+    "link": "link:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "locate": {
+    "target": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "kind": "message",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "web": false
+  },
+  "locator.resolve": {
+    "locator": "@locator"
+  },
+  "message.cross-post": {
+    "destination": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sources": [],
+    "thread": null
+  },
+  "message.edit": {
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "text": ""
+  },
+  "message.read": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "message.search": {
+    "page": {
+      "cursor": null,
+      "limit": 1,
+      "space": null
+    },
+    "query": "",
+    "space": null
+  },
+  "message.send": {
+    "attachments": [],
+    "burn": null,
+    "derivative_policy": null,
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "mentions": [],
+    "quote": null,
+    "refs": [],
+    "reply_to": null,
+    "retention": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "text": "",
+    "thread": null,
+    "wake": "none",
+    "wake_targets": []
+  },
+  "notice.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "notice.post": {
+    "notice": {
+      "expiry": 0,
+      "scope": "",
+      "supersedes": null,
+      "text": ""
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "notify.add": {
+    "cadence": "immediate",
+    "choice": "every-message",
+    "credential": null,
+    "destinations": [],
+    "mentions": false,
+    "platform": "email",
+    "replies": false,
+    "sender_alias": false
+  },
+  "notify.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "notify.remove": {
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "pair": {},
+  "paste": {
+    "content": {
+      "media_type": "",
+      "name": "",
+      "source": {
+        "data": "",
+        "kind": "inline"
+      }
+    },
+    "expiry": 0,
+    "once": false,
+    "passphrase_proposal": null
+  },
+  "preflight": {
+    "action": {
+      "arguments": {
+        "attachments": [],
+        "burn": null,
+        "derivative_policy": null,
+        "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mentions": [],
+        "quote": null,
+        "refs": [],
+        "reply_to": null,
+        "retention": null,
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "text": "",
+        "thread": null,
+        "wake": "none",
+        "wake_targets": []
+      },
+      "operation": "message.send"
+    },
+    "cached_only": false
+  },
+  "progress.send": {
+    "progress": {
+      "note": "",
+      "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "proposal.get": {
+    "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "reaction.send": {
+    "reaction": {
+      "target": {
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 0,
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "token": "agree"
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "reconcile": {
+    "resolution": "confirmed-done",
+    "note": "Verified receipt",
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "recover": {
+    "lost_devices": [],
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "rehearse": {
+    "backend": "sqlite",
+    "runs": 0,
+    "scenario": "",
+    "seed": 0
+  },
+  "report": {
+    "messages": [],
+    "moderator": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "reason": ""
+  },
+  "reputation.inspect": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "reputation.respond": {
+    "evidence": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "response": ""
+  },
+  "request.cancel": {
+    "reason": "",
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "request.dispute": {
+    "evidence": [],
+    "reason": "",
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "request.get": {
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "request.redrive": {
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "request.resolve": {
+    "evidence": [],
+    "reason": "",
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "request.submit": {
+    "args": {},
+    "capability_ref": null,
+    "deadline": 0,
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "operation": "",
+    "parent_request": null,
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "targets": [],
+    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "wake": "none"
+  },
+  "result": {
+    "generation": 0,
+    "result": {
+      "output": {},
+      "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "status": "completed"
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "role.create": {
+    "expires": null,
+    "if_generation": 0,
+    "parents": [],
+    "rights": [],
+    "role": "",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "role.edit": {
+    "expires": null,
+    "if_generation": 0,
+    "parents": [],
+    "rights": [],
+    "role": "",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "role.get": {
+    "role": "",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "role.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "role.replace-authority": {
+    "expires": null,
+    "if_generation": 0,
+    "parents": [],
+    "rights": [],
+    "role": "",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "run": {
+    "command": [],
+    "enforcement": "X0",
+    "secrets": []
+  },
+  "secret.get": {
+    "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "secret.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "secret.policy": {
+    "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkOY29uc2VudC1uYXJyb3cFBXJ1bGVzAgkFc2NvcGUFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUGYWN0aW9uBHdha2UGYnJpZGdlAAZleHBpcnkBgJDby4w0BnJldmVhbAAHY2VpbGluZwEGbm9ybWFsB3N1YmplY3QGYW55b25lCGRlY2lzaW9uBWFsbG93CmRlcml2YXRpdmUACQVzY29wZQZnbG9iYWwGYWN0aW9uB2NvbnRhY3QGYnJpZGdlAQhwbGF0Zm9ybQIIb3BlcmF0b3IEYWNtZQhwbGF0Zm9ybQVzbGFjawZleHBpcnkABnJldmVhbAEHY2VpbGluZwAHc3ViamVjdAp2aWEtYnJpZGdlCGRlY2lzaW9uBGRlbnkKZGVyaXZhdGl2ZQAHdmVyc2lvbgQJaXNzdWVkX2F08IbCoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUMYmFzZV92ZXJzaW9uAQMJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QMYnDy1wnUO2dc3MN4aNbkf7L92ktvV8AgcJbFT2vWCbO3wXOY0mJ9zG+zp2aEARm3vXw3aCXy9SQJFmNarojAs="
+  },
+  "secret.put": {
+    "metadata": {
+      "declared_entropy_bits": null,
+      "display_name": "",
+      "kind": "token",
+      "origin": "generate",
+      "policy": {
+        "bound_uses": [],
+        "contained_uses": [],
+        "veiled_uses": [],
+        "relay_to": [],
+        "max_relay_depth": 0,
+        "budget": {
+          "mode": "partitioned",
+          "uses": 5,
+          "slices": [
+            {
+              "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "size": 5
+            }
+          ]
+        },
+        "expiry": 1000,
+        "reveal": "never",
+        "acknowledgments": [],
+        "adapter_domain": null,
+        "require_charged": true,
+        "q_l": 16,
+        "high_value": false,
+        "require_attested": false
+      },
+      "recipients": [
+        "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value_len": 0,
+      "production": false,
+      "creator_declares_minting": false
+    }
+  },
+  "secret.relay": {
+    "relay": {
+      "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "narrowing": null,
+      "request_id": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "to": {
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "uses": null
+    }
+  },
+  "secret.reserve": {
+    "reservation": {
+      "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "if_seq": null,
+      "register": "",
+      "slot": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "uses": 0
+    }
+  },
+  "secret.reveal": {
+    "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "secret.revoke": {
+    "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "secret.use": {
+    "args": {},
+    "deadline": 0,
+    "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "use_name": ""
+  },
+  "space.create": {
+    "archive_custodians": [],
+    "confidentiality": "sealed",
+    "discoverability": "listed",
+    "history_policy": "none",
+    "kt_max_staleness": null,
+    "name": "",
+    "policy": null,
+    "profile": "standard",
+    "required_capabilities": [],
+    "retention": null,
+    "template": "test",
+    "witnesses": null
+  },
+  "space.fork": {
+    "create": {
+      "archive_custodians": [],
+      "confidentiality": "sealed",
+      "discoverability": "listed",
+      "history_policy": "none",
+      "kt_max_staleness": null,
+      "name": "",
+      "policy": null,
+      "profile": "standard",
+      "required_capabilities": [],
+      "retention": null,
+      "template": "test",
+      "witnesses": null
+    },
+    "sources": []
+  },
+  "space.get": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.invite": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.leave": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.legal_hold.apply": {
+    "ceiling": null,
+    "floor": 0,
+    "if_generation": 0,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "space.policy.set_envelope": {
+    "allowed_triggers": [],
+    "auditor": null,
+    "compact_tombstones": false,
+    "default_burn": null,
+    "force_mls_update": false,
+    "if_generation": 0,
+    "reporting": false,
+    "retention": {
+      "ceiling": null,
+      "floor": 0
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.remove": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.update": {
+    "archive_custodians": null,
+    "confidentiality": null,
+    "discoverability": null,
+    "history_policy": null,
+    "if_generation": 0,
+    "kt_max_staleness": null,
+    "policy": null,
+    "profile": null,
+    "required_capabilities": null,
+    "retention": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "witnesses": null
+  },
+  "state.history": {
+    "after": null,
+    "limit": 1,
+    "register": "",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "state.read": {
+    "after": null,
+    "limit": 1,
+    "register": "",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "state.watch": {
+    "after": null,
+    "limit": 1,
+    "register": "",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "state.write": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "write": {
+      "if_seq": null,
+      "register": "",
+      "value": {}
+    }
+  },
+  "subscription.request": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "template.apply": {
+    "create": {
+      "archive_custodians": [],
+      "confidentiality": "sealed",
+      "discoverability": "listed",
+      "history_policy": "none",
+      "kt_max_staleness": null,
+      "name": "",
+      "policy": null,
+      "profile": "standard",
+      "required_capabilities": [],
+      "retention": null,
+      "template": "test",
+      "witnesses": null
+    }
+  },
+  "template.get": {
+    "template": "test"
+  },
+  "template.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "thread.create": {
+    "retention": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "title": ""
+  },
+  "thread.follow": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "thread.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "thread.unfollow": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "up": {
+    "broker": null,
+    "display_name": null
+  },
+  "webhook.get": {
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "webhook.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "webhook.redrive": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "webhook.register": {
+    "age_recipient": null,
+    "approval": null,
+    "device": null,
+    "expiry": null,
+    "ingest": null,
+    "kind": "member-delivery",
+    "scope": "notify",
+    "selector": null,
+    "signing": "ed25519",
+    "sink_url": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "stance": {
+      "class": "e3-at-most-once"
+    }
+  },
+  "webhook.remove": {
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "webhook.rotate": {
+    "key": {
+      "algorithm": "ed25519",
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+    },
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "signing_handle": null
+  },
+  "webhook.verify": {
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

@@ -50,7 +50,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `rtk-net` persists local gateway-key checkpoints and ACME credentials as JSON; `xtask` reads `cargo metadata`.
 - **Alternatives considered:** `simd-json` (more `unsafe`, no need for its speed); a first-party JSON parser (rejected by P16: a complex format).
 - **Attack surface:** privileged position — parses untrusted JSON on the gateway, local API and MCP surfaces; unsafe/native — 14 `unsafe` sites and a build script; reachable code — the whole parser, fuzzed upstream; recursion is limited by default (keep `unbounded_depth` off); publishers — 4 crates beneath it, dtolnay; maintenance — very active; ownership — serde-rs project.
-- **Features:** `default-features = false`; `std`. `rtk-adapters` adds `preserve_order` in its own manifest to retain the key order of unrelated entries in the harness dotfiles it edits.
+- **Features:** `default-features = false`; `std`. `rtk-adapters` adds `preserve_order` in its own manifest to retain the key order of unrelated entries in the harness dotfiles it edits. `rtk-api` adds `raw_value` to preserve argument JSON and duplicate fields until the operation-specific decoder handles them.
 
 ### `serde_bytes`
 
@@ -715,3 +715,19 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** raw fd borrowing requires first-party unsafe code; a blocking reader cannot be cancelled portably by killing only the direct child.
 - **Attack surface:** OS descriptor duplication, flags and poll wrappers from the WezTerm dependency already used by `portable-pty`; MIT licensed.
 - **Features:** `default-features = false`; Unix only, optional with `pty`.
+
+### `schemars`
+
+- **Version · license:** 1.2.2 · `MIT`.
+- **Why:** derive deterministic JSON Schema 2020-12 from the local API DTOs; the operation registry feeds CLI JSON, OpenAPI 3.1 and MCP contracts without hand-maintained copies.
+- **Alternatives considered:** utoipa (centers OpenAPI rather than shared standalone JSON schemas); handwritten schemas (drift from serde DTOs).
+- **Attack surface:** schema generation from static Rust types; no network, credentials or dynamic plugins. The derive runs during compilation; generated schema data is public. Unsafe/native — 0 executable unsafe sites in schemars and schemars_derive source; the derive is a proc macro. Publisher footprint — 16 unique transitive normal/build packages in the workspace-resolved graph (shared dependencies included), maintained by the schemars project. The implementation reuses serde metadata and adds no protocol or cryptographic primitive.
+- **Features:** `default-features = false`; `derive`, `std`.
+
+### `jsonschema`
+
+- **Version · license:** 0.58.6 · `MIT`.
+- **Why:** development-only validation of the generated schemas against real serialized requests, outcomes and responses, including schema references and refusal constraints.
+- **Alternatives considered:** snapshot comparison alone (cannot prove validity); writing a schema interpreter (unnecessary parser and standards work).
+- **Attack surface:** JSON Schema and regular-expression evaluation in tests, with local schemas generated from this crate; no production reachability. Unsafe/native — 0 executable unsafe sites in its source (the two unsafe examples are documentation for optional PostgreSQL integration). Publisher footprint — 90 unique transitive normal/build packages in the workspace-resolved graph (shared dependencies included), maintained by the jsonschema project. The validator accounts for approximately 24 of the original 30 newly locked packages; it remains justified by schema/serde agreement and official OpenAPI meta-schema tests. External file/HTTP resolution is disabled, and no test schema retrieves external resources.
+- **Features:** `default-features = false`; dev dependency only.

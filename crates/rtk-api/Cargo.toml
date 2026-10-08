@@ -9,6 +9,32 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rtk-types.workspace = true
+rtk-ipc.workspace = true
+rtk-codec.workspace = true
+data-encoding.workspace = true
+rtk-proto.workspace = true
+rtk-policy.workspace = true
+rtk-labels.workspace = true
+rtk-delivery.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+schemars.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+rand_core.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+jsonschema.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
