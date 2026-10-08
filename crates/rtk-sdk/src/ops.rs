@@ -35,7 +35,6 @@ use crate::store::{Tx, kind, seq_key};
 const CONSENT: &[u8] = b"consent-manifest";
 const AGENT_POLICY: &[u8] = b"agent-consent-policy";
 pub(crate) const LOCATOR_KEY_CONTROL: &str = "rtk-sdk.locator-key";
-pub(crate) const BURN_REQUEST_CONTROL: &str = "rtk-sdk.burn-request";
 
 pub(crate) fn consent_config(
     tx: &Tx<'_>,
@@ -189,8 +188,13 @@ pub(crate) fn apply_sequenced(
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
             space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes)?,
             space::ADMISSION_CONTROL => space::record_admission_data(ctx.tx, bytes)?,
-            LOCATOR_KEY_CONTROL => record_locator_key(ctx.tx, record.space, bytes)?,
-            BURN_REQUEST_CONTROL => {}
+            LOCATOR_KEY_CONTROL => {
+                // Every key is kept; a key becomes the one new locators use when it is the
+                // space's first, or a `space:admin` holder rotated to it (§6.12).
+                let first = current_locator_key(ctx.tx, record.space)?.is_none();
+                let rotation = record.policy.holds(sender, "space:admin");
+                record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
+            }
             _ => {}
         },
         Payload::Control(ControlPayload::Attempt(attempt)) => {
@@ -335,13 +339,17 @@ pub(crate) fn apply_sequenced(
     Ok(None)
 }
 
-fn record_locator_key(tx: &Tx<'_>, space: SpaceId, bytes: &[u8]) -> Result<()> {
+fn record_locator_key(tx: &Tx<'_>, space: SpaceId, bytes: &[u8], current: bool) -> Result<()> {
     let (id, key): (LocatorKeyId, [u8; 32]) = rtk_codec::from_slice(bytes)?;
+    let key = Zeroizing::new(key);
     let mut storage_key = space.as_bytes().to_vec();
     storage_key.extend_from_slice(&id.0);
     // Members keep every locator key the space has had (append-only, §6.12).
     if !tx.exists(kind::LOCATOR_KEY, &storage_key)? {
-        tx.put_with_secret(kind::LOCATOR_KEY, &storage_key, &id, Some(&key))?;
+        tx.put_with_secret(kind::LOCATOR_KEY, &storage_key, &id, Some(key.as_slice()))?;
+    }
+    if current {
+        tx.put(kind::LOCATOR_CURRENT, space.as_bytes(), &id)?;
     }
     Ok(())
 }
@@ -1225,7 +1233,7 @@ fn new_locator_key(
     let id = LocatorKeyId(ctx.random());
     let key: Zeroizing<[u8; 32]> = Zeroizing::new(ctx.random());
     let body = Zeroizing::new(rtk_codec::to_vec(&(id, *key))?);
-    record_locator_key(ctx.tx, record.space, &body)?;
+    record_locator_key(ctx.tx, record.space, &body, true)?;
     outbox::queue(
         ctx,
         Compose::new(
@@ -1269,13 +1277,14 @@ fn current_locator_key(
     tx: &Tx<'_>,
     space: SpaceId,
 ) -> Result<Option<(LocatorKeyId, Zeroizing<Vec<u8>>)>> {
-    let keys: Vec<(Vec<u8>, LocatorKeyId)> = tx.scan(kind::LOCATOR_KEY, space.as_bytes())?;
-    match keys.last() {
-        Some((storage_key, id)) => Ok(tx
-            .get_secret(kind::LOCATOR_KEY, storage_key)?
-            .map(|key| (*id, key))),
-        None => Ok(None),
-    }
+    let Some(id) = tx.get::<LocatorKeyId>(kind::LOCATOR_CURRENT, space.as_bytes())? else {
+        return Ok(None);
+    };
+    let mut storage_key = space.as_bytes().to_vec();
+    storage_key.extend_from_slice(&id.0);
+    Ok(tx
+        .get_secret(kind::LOCATOR_KEY, &storage_key)?
+        .map(|key| (id, key)))
 }
 
 fn encode_locator(locator: &Locator) -> Result<String> {

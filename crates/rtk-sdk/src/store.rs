@@ -73,6 +73,7 @@ pub(crate) mod kind {
     pub const REACTION: &str = "reaction";
     pub const PROGRESS: &str = "progress";
     pub const LOCATOR_KEY: &str = "locator-key";
+    pub const LOCATOR_CURRENT: &str = "locator-current";
     pub const AUTO_REPLY: &str = "auto-reply";
     pub const IMPORT_PROGRESS: &str = "import-progress";
     pub const DENIAL_OUT: &str = "denial-out";
