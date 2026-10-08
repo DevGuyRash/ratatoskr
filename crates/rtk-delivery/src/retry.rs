@@ -24,7 +24,7 @@ impl RetryPolicy {
         p.validate()?;
         Ok(p)
     }
-    fn validate(self) -> Result<()> {
+    pub(crate) fn validate(self) -> Result<()> {
         if self.max_attempts == 0
             || self.poison_after == 0
             || self.base == DurationMs::ZERO

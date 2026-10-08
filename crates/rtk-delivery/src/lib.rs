@@ -19,6 +19,7 @@ mod delegation;
 pub mod effect;
 mod error;
 mod federation;
+mod handling;
 mod outbound;
 mod patterns;
 mod register;
@@ -55,10 +56,14 @@ pub use federation::{
     SuccessionStatement, SuccessionVote, decode_succession, reconcile_after_anchor, valid_stamp,
     verify_succession,
 };
+pub use handling::{
+    DeadLetterEntry, DeliveryChecks, DeliveryEntry, DeliveryItem, DeliveryQueue, DeliveryState,
+    QuarantineEntry,
+};
 pub use outbound::{
     AuthorizationDecision, BridgeAuthorization, BridgeRoute, EgressAuthorization,
-    NotifyAuthorization, OutboundKind, OutboundMachine, OutboundState, RedriveMode,
-    authorize_egress, authorize_notify, bridge_route, outbound_event_id,
+    NotifyAuthorization, OutboundKind, OutboundMachine, OutboundQuarantineEntry, OutboundState,
+    RedriveMode, authorize_egress, authorize_notify, bridge_route, outbound_event_id,
 };
 pub use patterns::{
     CommitRevealRound, Commitment, Dependency, DerivationInput, DerivationPlan, DerivativeCopy,

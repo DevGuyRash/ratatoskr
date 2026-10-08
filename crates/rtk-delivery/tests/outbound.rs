@@ -491,7 +491,36 @@ fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
                 .unwrap(),
             RetryDecision::Quarantine
         );
-        assert_eq!(m.state(), OutboundState::DeadLettered);
+        assert_eq!(m.state(), OutboundState::Quarantined);
+        assert_eq!(
+            m.quarantine(),
+            Some(&OutboundQuarantineEntry {
+                event_id: effect(1),
+                failed_attempts: m.failures(),
+                quarantined_at: now,
+            })
+        );
+        assert_eq!(
+            m.authorize(AuthorizationDecision::Authorized, now)
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(
+            m.redrive(
+                RedriveMode::Manual,
+                AuthorizationDecision::Authorized,
+                m.effect().classification(),
+                now
+            )
+            .unwrap_err()
+            .outcome(),
+            Outcome::PolicyDenied
+        );
+        let restored = OutboundMachine::restore(&m.snapshot().unwrap()).unwrap();
+        assert_eq!(restored.state(), OutboundState::Quarantined);
+        assert_eq!(restored.quarantine(), m.quarantine());
+        m.dead_letter_quarantine(now).unwrap();
     }
     for now in [
         first_dlq.saturating_add(defaults::REDRIVE_WINDOW),
@@ -672,6 +701,84 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
         .outcome(),
         Outcome::ExpiredUndelivered
     );
+}
+#[test]
+fn dead_letter_redrive_refuses_automatic_burn_authority_budget_and_consent() {
+    let class = contract(EffectClass::E3, E3Stance::AtMostOnce);
+    let mut machine =
+        OutboundMachine::new(OutboundKind::EgressWebhook, effect(1), r(1), class, t(1)).unwrap();
+    let now = t(1).saturating_add(defaults::RETRY_HORIZON);
+    assert!(machine.expire(now));
+    let before = machine.snapshot().unwrap();
+    assert_eq!(
+        machine
+            .redrive(
+                RedriveMode::Automatic,
+                AuthorizationDecision::Authorized,
+                class,
+                now
+            )
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
+    );
+    for (index, outcome) in [
+        Outcome::BurnedBeforeDelivery,
+        Outcome::PolicyDenied,
+        Outcome::BudgetDenied,
+        Outcome::DeclinedByRecipientPolicy,
+        Outcome::PolicyStaleSyncRequired,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut authorization = auth();
+        match index {
+            0 => authorization.burn = Err(outcome.clone()),
+            1 => authorization.authority = Err(outcome.clone()),
+            2 => authorization.budget = Err(outcome.clone()),
+            3 => authorization.author_consent = Err(outcome.clone()),
+            _ => authorization.burn = Err(outcome.clone()),
+        }
+        assert_eq!(
+            machine
+                .redrive(
+                    RedriveMode::Manual,
+                    authorize_egress(&authorization),
+                    class,
+                    now
+                )
+                .unwrap_err()
+                .outcome(),
+            outcome
+        );
+        assert_eq!(machine.snapshot().unwrap(), before);
+    }
+    assert_eq!(
+        machine
+            .redrive(
+                RedriveMode::Manual,
+                AuthorizationDecision::Authorized,
+                contract(EffectClass::E2, E3Stance::AtMostOnce),
+                now
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    machine
+        .redrive(RedriveMode::Manual, authorize_egress(&auth()), class, now)
+        .unwrap();
+    assert_eq!(machine.event_id(), effect(1));
+    assert_eq!(machine.state(), OutboundState::Queued);
+}
+
+proptest::proptest! {
+    #[test]
+    fn outbound_checkpoint_parser_is_bounded(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
+        let _ = OutboundMachine::restore(&bytes);
+    }
 }
 #[test]
 fn bridge_g1_to_g6_and_notify_hold_content_until_ledger_commit() {
