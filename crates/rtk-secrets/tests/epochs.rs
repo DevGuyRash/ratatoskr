@@ -152,3 +152,75 @@ fn leases_fencing_rollback_and_counter_rebinding() {
         OperatorGuarantee::Available
     );
 }
+
+#[test]
+fn release_less_authorizations_are_one_shot() {
+    let mut v = VerifierState::new(set()).unwrap();
+    let q = proof(&v, [3; 32]);
+    let a = v
+        .authorize(AuthorizationId([1; 16]), q.command, None, Some(&q))
+        .unwrap();
+    v.redeem(&a, q.command, Some(&q)).unwrap();
+    let mut restored: VerifierState =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&v).unwrap()).unwrap();
+    assert!(restored.redeem(&a, q.command, Some(&q)).is_err());
+}
+
+#[test]
+fn verifier_membership_majority_counter_and_fence_checks_are_not_optional() {
+    let independent = BTreeSet::from([principal(1), principal(2), principal(3)]);
+    let mut config = VerifierSet {
+        id: ConfigId([1; 32]),
+        members: independent.clone(),
+        independent,
+        threshold: 1,
+        bootstrap: false,
+    };
+    assert!(VerifierState::new(config.clone()).is_err());
+    config.threshold = 2;
+    let mut v = VerifierState::new(config).unwrap();
+    let mut q = QuorumEvidence {
+        epoch: v.epoch(),
+        command: [1; 32],
+        signers: BTreeSet::from([principal(1), principal(4)]),
+    };
+    assert!(
+        v.authorize(AuthorizationId([1; 16]), q.command, None, Some(&q))
+            .is_err()
+    );
+    q.signers = BTreeSet::from([principal(1), principal(2)]);
+    v.authorize(AuthorizationId([1; 16]), q.command, None, Some(&q))
+        .unwrap();
+    let counter = HardwareCounterEvidence {
+        identity: CounterId([1; 32]),
+        value: 4,
+        pinned_vendor_attestation: true,
+        identity_witnessed: true,
+        operator_cannot_reset_or_reissue: true,
+    };
+    let mut binding = CounterBinding::bind(counter.clone()).unwrap();
+    assert!(
+        binding
+            .observe(HardwareCounterEvidence {
+                value: 3,
+                ..counter.clone()
+            })
+            .is_err()
+    );
+    binding.observe(counter).unwrap();
+    let mut guard = AnchorGuard::new(AnchoredHead {
+        epoch: v.epoch(),
+        sequence: Seq(1),
+        digest: [1; 32],
+        fencing: 5,
+    });
+    for token in [4, 5] {
+        assert_eq!(
+            guard.takeover(5, token, true).unwrap_err().outcome(),
+            Outcome::Fenced
+        );
+    }
+    guard.require_fence(5).unwrap();
+    guard.takeover(5, 6, true).unwrap();
+    guard.require_fence(6).unwrap();
+}
