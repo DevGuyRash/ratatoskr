@@ -3,7 +3,9 @@ use rtk_adapters::pty::{ScreenPattern, strip_terminal_controls};
 #[test]
 fn terminal_and_direction_controls_are_removed() {
     assert_eq!(
-        strip_terminal_controls("a\u{7f}\u{9b}\u{2028}\u{2029}\u{202e}\u{2066}b"),
+        strip_terminal_controls(
+            "a\u{7f}\u{9b}\u{2028}\u{2029}\u{202e}\u{2066}\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\u{e0000}\u{e007f}b"
+        ),
         "ab"
     );
 }
@@ -43,7 +45,18 @@ fn sanitizer_invariants_hold_for_arbitrary_unicode() {
     proptest!(|(text in any::<String>())| {
         let clean = strip_terminal_controls(&text);
         prop_assert!(clean.chars().all(|c| !c.is_control() || c == '\n' || c == '\t'));
-        prop_assert!(!clean.contains(['\u{2028}', '\u{2029}', '\u{202e}', '\u{2066}']), "unsafe direction or line control");
+        prop_assert!(
+            !clean.chars().any(|character| matches!(
+                character,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+                    | '\u{e0000}'..='\u{e007f}'
+            )),
+            "invisible or directional control survived"
+        );
     });
 }
 

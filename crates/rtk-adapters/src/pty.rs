@@ -604,7 +604,15 @@ pub fn strip_terminal_controls(input: &str) -> String {
             } else if let Some(character) = input.get(index..).and_then(|rest| rest.chars().next())
             {
                 if !character.is_control()
-                    && !matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+                    && !matches!(
+                        character,
+                        '\u{061c}'
+                            | '\u{200b}'..='\u{200f}'
+                            | '\u{2028}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}'
+                            | '\u{feff}'
+                            | '\u{e0000}'..='\u{e007f}'
+                    )
                 {
                     output.push(character);
                 }
