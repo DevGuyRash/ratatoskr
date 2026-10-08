@@ -242,7 +242,18 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     );
     f.clock
         .advance(DurationMs::from_hours(24).saturating_add(DurationMs::from_millis(1)));
-    assert_eq!(binding.state(f.clock.now(), DurationMs::from_hours(24), f.clock.now(), f.clock.now(), DurationMs::from_hours(1)).unwrap(), rtk_identity::BindingState::ExternalStatusStale);
+    assert_eq!(
+        binding
+            .state(
+                f.clock.now(),
+                DurationMs::from_hours(24),
+                f.clock.now(),
+                f.clock.now(),
+                DurationMs::from_hours(1)
+            )
+            .unwrap(),
+        rtk_identity::BindingState::ExternalStatusStale
+    );
     let status = a.external_status(principal, id).await.unwrap();
     assert_eq!(status.label(), Some("external-status-stale"));
     assert_eq!(
