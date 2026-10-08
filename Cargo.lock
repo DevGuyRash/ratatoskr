@@ -5085,6 +5085,35 @@ dependencies = [
 [[package]]
 name = "rtk-authority"
 version = "0.1.0"
+dependencies = [
+ "ct-merkle",
+ "deadpool-postgres",
+ "http",
+ "pgp",
+ "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-env",
+ "rtk-identity",
+ "rtk-kt",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-store",
+ "rtk-store-pg",
+ "rtk-testkit",
+ "rtk-types",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-bridges"

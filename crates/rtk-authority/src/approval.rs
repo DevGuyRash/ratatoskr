@@ -1,0 +1,572 @@
+//! F1/F3 approval-service keys, reviewed versions and named-approver ceremonies.
+use crate::{
+    Authority, Error, OperatorCommand, PrincipalRecord, Result,
+    error::{denied, missing},
+    persistence::{encode, key},
+};
+use rtk_crypto::{KeyClass, KeyStore, SigningKey, VerifyingKey};
+use rtk_proto::{
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, ConsentDecision,
+    ConsentManifest, ControllerStatement, ControllerStatementBody, Proposal, Signed,
+    SignedControllerStatement, Statement,
+};
+use rtk_store::{JournalApplier, JournalStore};
+use rtk_types::{DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
+use serde::{Deserialize, Serialize};
+pub const APPROVAL_CEREMONY_LIFETIME: DurationMs = DurationMs::from_millis(600_000);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionApprovalKey {
+    pub principal: PrincipalId,
+    pub accountable_operator: PrincipalId,
+    /// Signed deployment declarations; these are not hardware attestation.
+    pub operator_separation: rtk_types::ControllerSeparation,
+    pub keys_on_agent_host: bool,
+}
+pub fn approval_key_name(principal: PrincipalId) -> String {
+    format!("rtk-authority.approval.{principal}")
+}
+/// Reviewed rules plus exact statement bodies for non-manifest actions. A digest is an exact
+/// commitment, never a wildcard or a caller assertion that an action fits a policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedManifest {
+    pub org: rtk_types::OrgId,
+    pub manifest: ConsentManifest,
+    pub author: PrincipalId,
+    pub reviewer: PrincipalId,
+    pub reviewed_at: Timestamp,
+    pub permitted_bodies: Vec<ControllerStatementBody>,
+    pub approvers: Vec<PrincipalId>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestAuthorship {
+    pub author: PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub manifest: ConsentManifest,
+}
+impl Statement for ManifestAuthorship {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.authority.manifest-authorship", KeyClass::Device)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestReview {
+    pub version: ReviewedManifest,
+    pub authorship: Signed<ManifestAuthorship>,
+    pub confirmation: Signed<CeremonyConfirmation>,
+    pub self_review: bool,
+}
+impl Statement for ManifestReview {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.authority.manifest-review-receipt",
+            KeyClass::IdentityAuthority,
+        )
+    }
+}
+impl ReviewedManifest {
+    pub fn proposal(&self) -> Result<Proposal> {
+        let digest = rtk_proto::tagged_digest("ratatoskr.authority.manifest-review", self)?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        Ok(Proposal {
+            id: ProposalId::from_bytes(id),
+            class: CeremonyClass::ConsentLoosening,
+            principal: self.reviewer,
+            decision: encode(self)?,
+            created_at: self.reviewed_at,
+            expiry: self
+                .reviewed_at
+                .checked_add(APPROVAL_CEREMONY_LIFETIME)
+                .ok_or_else(denied)?,
+        })
+    }
+    pub fn render(&self) -> Result<String> {
+        let reference = rtk_policy::reference_agent_manifest(
+            self.manifest.issued_at,
+            self.manifest.principal,
+            &rtk_policy::AgentConsentPolicy {
+                own_org: Some(self.org),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| Error::Refused(rtk_types::HasOutcome::outcome(&e)))?;
+        let loosenings: Vec<_> = self
+            .manifest
+            .rules
+            .iter()
+            .filter(|rule| {
+                let mut candidate = reference.clone();
+                candidate.version = reference.version + 1;
+                candidate.base_version = Some(reference.version);
+                candidate.rules.retain(|old| {
+                    old.subject() != rule.subject()
+                        || old.action() != rule.action()
+                        || old.scope() != rule.scope()
+                });
+                candidate.rules.push((*rule).clone());
+                rtk_policy::validate_narrowing(&reference, &candidate).is_err()
+            })
+            .collect();
+        let rendered = serde_json::to_string_pretty(&(
+            "Proposed version and permitted statements",
+            self,
+            "Reference manifest",
+            &reference,
+            "Loosenings against reference",
+            loosenings,
+        ))
+        .map_err(|_| Error::Refused(Outcome::Malformed))?;
+        Ok(format!(
+            "Review org agent manifest. Every listed loosening requires review. Self-review: {}.\n{rendered}",
+            self.author == self.reviewer
+        ))
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CosignRequest {
+    pub statement: SignedControllerStatement,
+    pub operator: PrincipalId,
+    pub confirmation: Option<Signed<CeremonyConfirmation>>,
+    pub exception: Option<Signed<CeremonyConfirmation>>,
+}
+/// Stable proposal for an operator or second org approver, bound to the entire statement.
+pub fn approval_proposal(
+    statement: &ControllerStatement,
+    principal: PrincipalId,
+) -> Result<Proposal> {
+    let digest = rtk_proto::tagged_digest(
+        "ratatoskr.authority.approval-proposal",
+        &(statement, principal),
+    )?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(Proposal {
+        id: ProposalId::from_bytes(id),
+        class: CeremonyClass::HumanApproval,
+        principal,
+        decision: encode(statement)?,
+        created_at: statement.signed_at,
+        expiry: statement
+            .signed_at
+            .checked_add(APPROVAL_CEREMONY_LIFETIME)
+            .ok_or_else(denied)?,
+    })
+}
+pub fn render_approval(statement: &ControllerStatement) -> Result<String> {
+    Ok(format!(
+        "Approve the following controller statement. This approval does not grant rights or membership.\n{}",
+        serde_json::to_string_pretty(statement).map_err(|_| Error::Refused(Outcome::Malformed))?
+    ))
+}
+
+impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
+    pub async fn provision_approval_key(
+        &self,
+        command: Signed<OperatorCommand<ProvisionApprovalKey>>,
+        rng: &mut dyn rtk_crypto::Rng,
+    ) -> Result<VerifyingKey> {
+        let mut tx = self.begin_write().await?;
+        let request = self.operator(&command, &mut tx).await?;
+        if request.operator_separation != rtk_types::ControllerSeparation::Cc1 {
+            return Err(Error::Refused(Outcome::SeparationRequired));
+        }
+        if request.keys_on_agent_host {
+            return Err(denied());
+        }
+        let operator: PrincipalRecord = self
+            .db
+            .read(key("principal", &request.accountable_operator)?)
+            .await?
+            .ok_or_else(missing)?;
+        if operator.revoked
+            || operator.enrollment.credential.statement.kind != rtk_proto::PrincipalKind::Human
+        {
+            return Err(denied());
+        }
+        if let Some(old) = self
+            .db
+            .read::<PrincipalId>(key("approval-operator", &request.principal)?)
+            .await?
+            && old != request.accountable_operator
+        {
+            return Err(denied());
+        }
+        let keys = self.keys.clone();
+        let name = approval_key_name(request.principal);
+        let mut seed = zeroize::Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        let mut rng = rtk_crypto::SeededRng::from_seed(*seed);
+        let public = self
+            .compute
+            .submit(move || -> Result<_> {
+                if let Some(key) = keys.signing_key(&name)? {
+                    if key.class() != KeyClass::Controller {
+                        return Err(denied());
+                    }
+                    return Ok(key.verifying_key());
+                }
+                let key = SigningKey::generate(&mut rng, KeyClass::Controller);
+                keys.put_signing_key(&name, &key)?;
+                Ok(key.verifying_key())
+            })?
+            .await??;
+        let operator_key = operator
+            .enrollment
+            .credential
+            .statement
+            .controller_set
+            .as_ref()
+            .and_then(|set| set.keys().first())
+            .cloned()
+            .ok_or_else(missing)?;
+        let default_set = rtk_identity::default_org_managed_set([
+            rtk_identity::ControllerKeyInfo {
+                key: rtk_proto::KeyMaterial::Ed25519(public),
+                separation: rtk_types::ControllerSeparation::Cc1,
+                on_agent_host: false,
+            },
+            rtk_identity::ControllerKeyInfo {
+                key: operator_key,
+                separation: request.operator_separation,
+                on_agent_host: request.keys_on_agent_host,
+            },
+            rtk_identity::ControllerKeyInfo {
+                key: rtk_proto::KeyMaterial::Ed25519(self.config.org_recovery_controller),
+                separation: rtk_types::ControllerSeparation::Cc1,
+                on_agent_host: false,
+            },
+        ])?;
+        tx.changes.push(
+            self.db
+                .change(key("org-controller-set", &request.principal)?, &default_set)
+                .await?,
+        );
+        tx.changes.push(
+            self.db
+                .change(key("approval-key", &request.principal)?, &public)
+                .await?,
+        );
+        tx.changes.push(
+            self.db
+                .change(
+                    key("approval-operator", &request.principal)?,
+                    &request.accountable_operator,
+                )
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        Ok(public)
+    }
+    pub async fn org_managed_controllers(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<rtk_proto::ControllerSet> {
+        self.db.sync().await?;
+        self.db
+            .read(key("org-controller-set", &principal)?)
+            .await?
+            .ok_or_else(missing)
+    }
+    pub(crate) async fn validate_org_managed_plan(
+        &self,
+        plan: &crate::EnrollmentPlan,
+    ) -> Result<()> {
+        let expected: rtk_proto::ControllerSet = self
+            .db
+            .read(key("org-controller-set", &plan.principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        if plan.controllers.as_ref() != Some(&expected) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    pub(crate) async fn ceremony(
+        &self,
+        proposal: &Proposal,
+        rendered: &str,
+        confirmation: &Signed<CeremonyConfirmation>,
+    ) -> Result<()> {
+        let c = &confirmation.statement;
+        let now = self.clock.now();
+        let public = self.active_device(c.device).await?;
+        let principal: PrincipalId = self
+            .db
+            .read(key("device", &c.device)?)
+            .await?
+            .ok_or_else(missing)?;
+        let human: PrincipalRecord = self
+            .db
+            .read(key("principal", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        if human.enrollment.credential.statement.kind != rtk_proto::PrincipalKind::Human
+            || c.channel == CeremonyChannel::SharedShell
+        {
+            return Err(Error::Refused(Outcome::SeparationRequired));
+        }
+        if proposal.class == CeremonyClass::HumanApproval {
+            let set = self.device_set(&human)?.ok_or_else(denied)?;
+            rtk_identity::require_human_separation(
+                Some(confirmation),
+                Some(&set),
+                proposal,
+                rendered,
+            )?;
+        } else {
+            confirmation.verify(&public)?;
+        }
+        if principal != proposal.principal
+            || c.proposal != proposal.id
+            || c.class != proposal.class
+            || c.decision != CeremonyDecision::Confirm
+            || c.confirmed_at < proposal.created_at
+            || c.confirmed_at > now
+            || now >= proposal.expiry
+            || c.rendered != rtk_proto::rendered_digest(proposal, rendered)?
+        {
+            return Err(Error::CeremonyRequired {
+                proposal: proposal.id,
+            });
+        }
+        Ok(())
+    }
+    pub async fn review_manifest(
+        &self,
+        command: Signed<OperatorCommand<ReviewedManifest>>,
+        confirmation: Signed<CeremonyConfirmation>,
+        authorship: Signed<ManifestAuthorship>,
+    ) -> Result<Signed<ManifestReview>> {
+        let mut tx = self.begin_write().await?;
+        let version = self.operator(&command, &mut tx).await?;
+        let author = authorship.verify(&self.active_device(authorship.statement.device).await?)?;
+        if author.author != version.author
+            || author.manifest != version.manifest
+            || self
+                .db
+                .read::<PrincipalId>(key("device", &author.device)?)
+                .await?
+                != Some(author.author)
+            || version.org != self.config.org
+            || !self.config.security_owners.contains(&version.reviewer)
+        {
+            return Err(denied());
+        }
+        if version.reviewed_at > self.clock.now()
+            || version.approvers.is_empty()
+            || version.permitted_bodies.len() > 1024
+        {
+            return Err(denied());
+        }
+        let self_review = version.author == version.reviewer;
+        if self_review && self.config.operators.len() != 1 {
+            return Err(denied());
+        }
+        self.ceremony(&version.proposal()?, &version.render()?, &confirmation)
+            .await?;
+        if let Some(old) = self
+            .db
+            .read::<ManifestReview>(key("manifest-review", &version.manifest.principal)?)
+            .await?
+            && (version.manifest.version <= old.version.manifest.version
+                || version.reviewed_at < old.version.reviewed_at)
+        {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        for rule in &version.manifest.rules {
+            if rule.decision() == ConsentDecision::Allow
+                && rule.expiry().is_none_or(|e| {
+                    e <= version.reviewed_at
+                        || e.saturating_since(version.reviewed_at) > DurationMs::from_days(30)
+                })
+            {
+                return Err(denied());
+            }
+        }
+        let review = ManifestReview {
+            version,
+            authorship,
+            confirmation,
+            self_review,
+        };
+        tx.changes.push(
+            self.db
+                .change(
+                    key("manifest-review", &review.version.manifest.principal)?,
+                    &review,
+                )
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        self.sign(review).await
+    }
+    /// Verifiable provenance includes the rendering-bound human decision and self-review label.
+    /// Endpoints obtain this alongside any automatically renewed manifest they evaluate.
+    pub async fn manifest_review(&self, principal: PrincipalId) -> Result<Signed<ManifestReview>> {
+        self.db.sync().await?;
+        let review: ManifestReview = self
+            .db
+            .read(key("manifest-review", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        self.sign(review).await
+    }
+    /// Co-signs only the exact reviewed bounds, or a statement approved in the service by a
+    /// named approver other than the requesting operator. A service signature is never itself
+    /// evidence of a human-required approval.
+    pub async fn cosign(&self, request: CosignRequest) -> Result<SignedControllerStatement> {
+        let mut tx = self.begin_write().await?;
+        let statement = &request.statement.statement;
+        let principal = statement.principal;
+        if self
+            .db
+            .read::<PrincipalId>(key("approval-operator", &principal)?)
+            .await?
+            != Some(request.operator)
+        {
+            return Err(denied());
+        }
+        let record: PrincipalRecord = self
+            .db
+            .read(key("principal", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        if record.revoked
+            || self.clock.now() >= record.enrollment.credential.statement.expiry
+            || record
+                .high_risk_withheld_until
+                .is_some_and(|t| t > self.clock.now())
+        {
+            return Err(denied());
+        }
+        let review: ManifestReview = self
+            .db
+            .read(key("manifest-review", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let fresh = review.version.reviewed_at <= self.clock.now()
+            && self
+                .clock
+                .now()
+                .saturating_since(review.version.reviewed_at)
+                <= DurationMs::from_days(90);
+        if !fresh {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
+        let set = record
+            .enrollment
+            .credential
+            .statement
+            .controller_set
+            .as_ref()
+            .ok_or_else(missing)?;
+        let service_key: VerifyingKey = self
+            .db
+            .read(key("approval-key", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        if !set
+            .keys()
+            .contains(&rtk_proto::KeyMaterial::Ed25519(service_key))
+        {
+            return Err(denied());
+        }
+        let routine = match &statement.body {
+            ControllerStatementBody::ConsentReplace(m)
+            | ControllerStatementBody::ConsentLoosen(m) => {
+                let mut rules = Vec::new();
+                for rule in &review.version.manifest.rules {
+                    rules.push(if rule.decision() == ConsentDecision::Allow {
+                        rtk_policy::renew_allow_rule(
+                            rule,
+                            statement.signed_at,
+                            review.version.reviewed_at,
+                        )
+                        .map_err(|e| Error::Refused(rtk_types::HasOutcome::outcome(&e)))?
+                    } else {
+                        rule.clone()
+                    });
+                }
+                m.principal == principal
+                    && m.rules == rules
+                    && m.rules.iter().all(|r| r.bridge().is_none())
+            }
+            ControllerStatementBody::ConsentNarrow(m) => {
+                m.principal == principal
+                    && rtk_policy::validate_narrowing(&review.version.manifest, m).is_ok()
+            }
+            _ => false,
+        };
+        let within = routine || review.version.permitted_bodies.contains(&statement.body);
+        if !routine {
+            let proposal = approval_proposal(statement, request.operator)?;
+            let confirmation = request
+                .confirmation
+                .as_ref()
+                .ok_or(Error::CeremonyRequired {
+                    proposal: proposal.id,
+                })?;
+            self.ceremony(&proposal, &render_approval(statement)?, confirmation)
+                .await?;
+            // At least one non-service key in the subject's current controller set signs.
+            let count = rtk_identity::valid_controller_signature_count(
+                set,
+                &request.statement,
+                &[],
+                self.clock.now(),
+                self.clock.now(),
+                self.clock.now(),
+                rtk_types::defaults::KT_MAX_STALENESS,
+            )?;
+            if count == 0 || (count == 1 && request.statement.verify_ed25519(&service_key)?) {
+                return Err(denied());
+            }
+        }
+        if !within {
+            let c = request.exception.as_ref().ok_or_else(denied)?;
+            let approver: PrincipalId = self
+                .db
+                .read(key("device", &c.statement.device)?)
+                .await?
+                .ok_or_else(missing)?;
+            if approver == request.operator || !review.version.approvers.contains(&approver) {
+                return Err(denied());
+            }
+            self.ceremony(
+                &approval_proposal(statement, approver)?,
+                &render_approval(statement)?,
+                c,
+            )
+            .await?;
+        }
+        if statement.signed_at > self.clock.now()
+            || self.clock.now().saturating_since(statement.signed_at) > APPROVAL_CEREMONY_LIFETIME
+        {
+            return Err(denied());
+        }
+        let keys = self.keys.clone();
+        let name = approval_key_name(principal);
+        let mut signed = request.statement;
+        signed = self
+            .compute
+            .submit(move || -> Result<_> {
+                let key = keys.signing_key(&name)?.ok_or_else(missing)?;
+                let addition =
+                    SignedControllerStatement::sign_ed25519(signed.statement.clone(), &[&key])?;
+                signed
+                    .signatures
+                    .retain(|(id, _)| *id != addition.signatures[0].0);
+                signed.signatures.extend(addition.signatures);
+                Ok(signed)
+            })?
+            .await??;
+        tx.changes.push(
+            self.db
+                .change(key("approval-issued", &signed.digest()?)?, &signed)
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        Ok(signed)
+    }
+}

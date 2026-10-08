@@ -9,6 +9,40 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-store.workspace = true
+rtk-kt.workspace = true
+rtk-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+tokio.workspace = true
+http.workspace = true
+pgp = { workspace = true, optional = true }
+
+[features]
+default = []
+opaque = ["rtk-crypto/opaque"]
+openpgp = ["rtk-crypto/openpgp", "dep:pgp"]
+
+[dev-dependencies]
+ct-merkle.workspace = true
+sha2.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rtk-store-pg.workspace = true
+rtk-testkit.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+tempfile.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true
