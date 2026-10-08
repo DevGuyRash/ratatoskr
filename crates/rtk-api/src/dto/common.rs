@@ -130,7 +130,7 @@ impl<T> Reply<T> {
         self.outcome().map_or(0, crate::outcomes::exit_code)
     }
     pub fn refused(outcome: Outcome) -> Result<Self, ApiError> {
-        if outcome == Outcome::CeremonyRequired {
+        if matches!(outcome, Outcome::CeremonyRequired | Outcome::Overloaded) {
             return Err(ApiError::new(ErrorKind::InvalidInput));
         }
         Ok(Self::Reported {
@@ -152,13 +152,26 @@ impl<T> Reply<T> {
 
 /// Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites
 /// the result or typed outcome; operation/schema mismatches are protocol errors.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 pub struct Response<T> {
     pub operation: crate::OperationId,
     #[schemars(with = "Via<CapabilityId>")]
     pub schema: CapabilityId,
     pub reply: Reply<T>,
+}
+
+impl<T: Serialize> Serialize for Response<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let reply = serde_json::to_value(&self.reply).map_err(serde::ser::Error::custom)?;
+        let value =
+            serde_json::json!({"operation":self.operation, "schema":self.schema, "reply":reply});
+        let bytes = serde_json::to_vec(&value).map_err(serde::ser::Error::custom)?;
+        self.operation
+            .spec()
+            .validate_response(&bytes)
+            .map_err(serde::ser::Error::custom)?;
+        value.serialize(serializer)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

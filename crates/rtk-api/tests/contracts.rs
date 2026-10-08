@@ -192,8 +192,7 @@ fn inapplicable_outcomes_are_rejected_by_constructor_and_decoder() {
         schema: ops::Inbox::spec().schema_id(),
         reply,
     };
-    let bytes = serde_json::to_vec(&response).unwrap();
-    assert!(ops::Inbox::spec().validate_response(&bytes).is_err());
+    assert!(serde_json::to_vec(&response).is_err());
     assert_eq!(
         ops::Inbox::spec().schema_id(),
         rtk_types::capabilities::lookup("cli.json.inbox")
@@ -219,4 +218,47 @@ proptest::proptest! {
         let _ = Request::from_json(&bytes);
         let _ = ops::SecretPut::spec().decode_request(&bytes);
     }
+}
+
+#[test]
+fn serialization_enforces_outcomes_and_mandatory_details() {
+    for outcome in [
+        Outcome::CeremonyRequired,
+        Outcome::Overloaded,
+        Outcome::TargetBurned,
+    ] {
+        let response = Response::<Empty> {
+            operation: OperationId::DaemonStatus,
+            schema: ops::DaemonStatus::spec().schema_id(),
+            reply: Reply::Reported {
+                outcome,
+                result: None,
+                proposal_id: None,
+                retry_after: None,
+            },
+        };
+        assert!(serde_json::to_vec(&response).is_err());
+    }
+    for id in [
+        OperationId::DaemonStatus,
+        OperationId::TemplateList,
+        OperationId::GatewayStatus,
+    ] {
+        for outcome in [
+            Outcome::ViewConsumedUnconfirmed,
+            Outcome::TargetBurned,
+            Outcome::DecryptFailed,
+        ] {
+            assert!(!id.spec().allows(&outcome), "{id}: {outcome}");
+        }
+    }
+    for id in [
+        OperationId::Ack,
+        OperationId::ThreadCreate,
+        OperationId::StateWrite,
+        OperationId::Andon,
+    ] {
+        assert!(id.spec().allows(&Outcome::DurablyQueued), "{id}");
+    }
+    assert!(ops::StateWrite::spec().allows(&Outcome::EpochStale));
 }

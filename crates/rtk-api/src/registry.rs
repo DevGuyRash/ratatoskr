@@ -83,12 +83,9 @@ impl Profile {
         match self {
             Self::Read => result.extend([
                 F::NotVisible,
-                F::TargetBurned,
                 F::Unknown,
                 F::OfflineStale,
                 F::QuoteHiddenSyncRequired,
-                F::ViewConsumedUnconfirmed,
-                F::DecryptFailed,
                 F::TargetMismatch,
                 F::NotAdmitted,
             ]),
@@ -145,7 +142,6 @@ impl Profile {
                 F::SecretBudgetZeroVeiledRefused,
                 F::TwinNotDistinct,
                 F::TwinNotIndependent,
-                F::DecryptFailed,
                 F::ImportedPendingActivation,
                 F::IssuanceAborted,
                 F::CasConflict,
@@ -153,7 +149,6 @@ impl Profile {
             ]),
             Self::Link => result.extend([
                 F::NotVisible,
-                F::TargetBurned,
                 F::TargetMismatch,
                 F::DeclinedByRecipientPolicy,
                 F::QuoteDeniedByAuthor,
@@ -228,7 +223,29 @@ impl OperationSpec {
         matches!(self.profile, Profile::Read)
     }
     pub fn outcomes(&self) -> Vec<F> {
-        self.profile.outcomes()
+        let mut result = self.profile.outcomes();
+        use OperationId::*;
+        match self.id {
+            MessageRead | AttachmentRead | Inbox | InboxWatch | MessageSearch | LocatorResolve
+            | LinkOpen | LinkRedeem | NoticeList => {
+                result.extend([
+                    F::TargetBurned,
+                    F::ViewConsumedUnconfirmed,
+                    F::DecryptFailed,
+                ]);
+            }
+            SecretUse | SecretRelay => result.push(F::DecryptFailed),
+            _ => {}
+        }
+        if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon) {
+            result.push(F::DurablyQueued);
+        }
+        if self.id == StateWrite {
+            result.push(F::EpochStale);
+        }
+        result.sort();
+        result.dedup();
+        result
     }
     pub fn allows(&self, outcome: &Outcome) -> bool {
         outcomes::family(outcome).is_some_and(|family| self.outcomes().contains(&family))
@@ -280,6 +297,9 @@ impl OperationSpec {
                 "then":{"allOf":[{
                     "if":{"properties":{"outcome":{"const":"ceremony-required"}},"required":["outcome"]},
                     "then":{"properties":{"proposal_id":{"not":{"type":"null"}}},"required":["proposal_id"]}
+                }, {
+                    "if":{"properties":{"outcome":{"const":"overloaded"}},"required":["outcome"]},
+                    "then":{"properties":{"retry_after":{"not":{"type":"null"}}},"required":["retry_after"]}
                 }]}}
         }});
         if self.build_refusal().is_some() {
@@ -323,10 +343,12 @@ pub(crate) fn validate_response<T>(
         Reply::Reported {
             outcome,
             proposal_id,
+            retry_after,
             result,
             ..
         } if !spec.allows(outcome)
             || (*outcome == Outcome::CeremonyRequired && proposal_id.is_none())
+            || (*outcome == Outcome::Overloaded && retry_after.is_none())
             || (spec.build_refusal().is_some() && result.is_some()) =>
         {
             return Err(ApiError::new(ErrorKind::InvalidResponse));

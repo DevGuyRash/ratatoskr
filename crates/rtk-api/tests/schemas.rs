@@ -60,7 +60,7 @@ fn every_operation_has_the_same_http_mcp_and_json_contract() {
                 let envelope = json!({"operation":spec.id, "schema":spec.schema_id(), "reply":{
                     "status":"reported", "outcome":outcome, "result":null,
                     "proposal_id": if outcome == Outcome::CeremonyRequired { json!(rtk_types::ProposalId::from_bytes([1;16])) } else { Value::Null },
-                    "retry_after":null
+                    "retry_after": if outcome == Outcome::Overloaded { json!(1000) } else { Value::Null }
                 }});
                 assert!(validator.is_valid(&envelope), "{}: {}", spec.id, outcome);
                 spec.validate_response(&serde_json::to_vec(&envelope).unwrap())
