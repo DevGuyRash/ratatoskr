@@ -566,7 +566,7 @@ catalogue! {
     WebhookList: "webhook.list", 1, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
     WebhookRemove: "webhook.remove", 1, RegistrationRequest => Committed, Registration, false, "Remove a webhook registration journal-first.";
     WebhookVerify: "webhook.verify", 1, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
-    WebhookRotate: "webhook.rotate", 1, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
+    WebhookRotate: "webhook.rotate", 2, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 1, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
     BridgeAttach: "bridge.attach", 1, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
     BridgeDetach: "bridge.detach", 1, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";

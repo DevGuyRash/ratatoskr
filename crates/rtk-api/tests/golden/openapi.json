@@ -13963,6 +13963,29 @@
         ],
         "type": "string"
       },
+      "WebhookPublicKey": {
+        "description": "Public verification material for §17.3's asymmetric webhook signing mode.\nCompat-HMAC rotations use `signing_handle`, never shared key bytes.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "algorithm": {
+                "const": "ed25519",
+                "type": "string"
+              },
+              "hex": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "algorithm",
+              "hex"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WebhookRedriveRequest": {
         "additionalProperties": false,
         "description": "Deliberate redrive rechecks authority and burn; never an automatic retry.",
@@ -14072,8 +14095,14 @@
         "description": "Rotate by existing secret handle or public key reference, never by secret value.",
         "properties": {
           "key": {
-            "$ref": "#/components/schemas/Rce",
-            "description": "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebhookPublicKey"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "registration": {
             "$ref": "#/components/schemas/RegistrationId"
@@ -14090,8 +14119,7 @@
           }
         },
         "required": [
-          "registration",
-          "key"
+          "registration"
         ],
         "type": "object"
       },
@@ -38034,7 +38062,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.rotate/1"
+                          "const": "cli.json.webhook.rotate/2"
                         }
                       }
                     }
@@ -38059,7 +38087,7 @@
         },
         "summary": "Rotate signing material with queued-event overlap and origin revalidation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.rotate/1",
+        "x-rtk-json-capability": "cli.json.webhook.rotate/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",

@@ -1,3 +1,4 @@
+use super::intent::hex32;
 use super::*;
 use crate::schema::Via;
 use rtk_types::*;
@@ -253,10 +254,19 @@ pub struct WebhookRotateRequest {
     pub registration: RegistrationId,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub signing_handle: Option<SecretHandleId>,
-    #[schemars(
-        description = "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."
-    )]
-    pub key: Rce<rtk_proto::KeyMaterial>,
+    pub key: Option<WebhookPublicKey>,
+}
+
+/// Public verification material for §17.3's asymmetric webhook signing mode.
+/// Compat-HMAC rotations use `signing_handle`, never shared key bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "algorithm", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum WebhookPublicKey {
+    Ed25519 {
+        #[serde(with = "hex32")]
+        #[schemars(schema_with = "hex32::schema")]
+        hex: [u8; 32],
+    },
 }
 
 /// Attach a declared bridge; authors still need their own opt-in.

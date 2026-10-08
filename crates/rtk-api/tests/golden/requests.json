@@ -959,7 +959,10 @@
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "webhook.rotate": {
-    "key": "@device-public-key",
+    "key": {
+      "algorithm": "ed25519",
+      "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+    },
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "signing_handle": null
   },

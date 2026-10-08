@@ -462,3 +462,33 @@ fn unlisted_handles_return_the_principal_without_a_card() {
         );
     }
 }
+
+#[test]
+fn webhook_rotation_accepts_a_json_public_key_or_only_a_handle() {
+    let registration = rtk_types::RegistrationId::from_bytes([1; 16]);
+    check(
+        "webhook.rotate",
+        json!({"registration":registration,"signing_handle":null,"key":{"algorithm":"ed25519","hex":"58".to_owned()+&"66".repeat(31)}}),
+    );
+    check(
+        "webhook.rotate",
+        json!({"registration":registration,"signing_handle":rtk_types::SecretHandleId::from_bytes([2;16]),"key":null}),
+    );
+    let spec = operation("webhook.rotate").unwrap();
+    for key in [
+        json!("AABB"),
+        json!({"algorithm":"ed25519","hex":"aa"}),
+        json!({"algorithm":"rsa","hex":"aa".repeat(32)}),
+    ] {
+        let args = json!({"registration":registration,"signing_handle":null,"key":key});
+        assert!(
+            spec.decode_request(&serde_json::to_vec(&args).unwrap())
+                .is_err()
+        );
+        assert!(
+            !jsonschema::validator_for(&spec.request_schema())
+                .unwrap()
+                .is_valid(&args)
+        );
+    }
+}

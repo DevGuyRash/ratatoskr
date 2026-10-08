@@ -931,9 +931,9 @@
   },
   "webhook.rotate": {
     "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
-    "request": "c7b9d2f58e1658b315aec8cb7f4240dbfc4a6caa6658cf476c110377b0e1e051",
-    "response": "82d2a3354b229230323eb88a6fe8da2a3bba7e489095ce5d1afb30526352750b",
-    "schema": "cli.json.webhook.rotate/1"
+    "request": "f8f68f2bda76957a10a560e97e82e32e85b3f2228824b29604615fac04e78fad",
+    "response": "9825d9a025a9f0c6dfee5f8a4e12bcd9527a3c3155750fbe474fdee8a70a316d",
+    "schema": "cli.json.webhook.rotate/2"
   },
   "webhook.verify": {
     "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
