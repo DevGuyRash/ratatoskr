@@ -44,11 +44,11 @@ pub enum AdmissionRight {
     AutoAdmit,
 }
 
-/// Legacy broker-signed routing statement. It is only a claim: check (c) always consults the
-/// endpoint's independently authenticated sealed role state.
+/// Device-signed committer context. Possession proves who made the claim, never the right:
+/// check (c) always consults the endpoint's independently authenticated sealed role state.
 pub const ADMISSION_AUTHORIZATION: StatementClass = StatementClass::new(
     "ratatoskr.identity.admission-authorization",
-    KeyClass::Broker,
+    KeyClass::Device,
 );
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +63,9 @@ pub struct CommitterAdmission {
     pub committer: rtk_types::DeviceId,
     /// Granted right.
     pub right: AdmissionRight,
+    /// Exact Add payload and current policy snapshot; an old signature cannot be redirected.
+    pub key_package_ref: KeyPackageRef,
+    pub policy_generation: u64,
 }
 
 impl Statement for CommitterAdmission {
@@ -87,8 +90,9 @@ pub struct EndpointAdmissionPolicy {
     pub admit_holders: BTreeSet<PrincipalId>,
     /// Approved requests bind the candidate and its exact KeyPackage, not just its name.
     pub approved_joins: BTreeSet<(PrincipalId, [u8; 32])>,
-    /// Results of the declared auto-admit rule for the exact candidate and KeyPackage.
-    pub auto_admit: BTreeSet<(PrincipalId, [u8; 32])>,
+    /// Results of the declared auto-admit rule for the committer, candidate and KeyPackage.
+    /// This path can authorize an external commit; ordinary invite/admit paths need a member.
+    pub auto_admit: BTreeSet<(rtk_types::DeviceId, PrincipalId, [u8; 32])>,
 }
 
 impl EndpointAdmissionPolicy {
@@ -102,18 +106,27 @@ impl EndpointAdmissionPolicy {
     ) -> bool {
         if self.space != claim.space
             || self.generation != generation
-            || self.members.get(&claim.committer) != Some(&claim.committer_principal)
+            || claim.policy_generation != generation
+            || claim.key_package_ref != package
         {
             return false;
         }
         let candidate = (claim.candidate_principal, package.0);
+        if claim.right == AdmissionRight::AutoAdmit {
+            return self
+                .auto_admit
+                .contains(&(claim.committer, candidate.0, candidate.1));
+        }
+        if self.members.get(&claim.committer) != Some(&claim.committer_principal) {
+            return false;
+        }
         match claim.right {
             AdmissionRight::Invite => self.invite_holders.contains(&claim.committer_principal),
             AdmissionRight::Admit => {
                 self.admit_holders.contains(&claim.committer_principal)
                     && self.approved_joins.contains(&candidate)
             }
-            AdmissionRight::AutoAdmit => self.auto_admit.contains(&candidate),
+            AdmissionRight::AutoAdmit => false,
         }
     }
 }
@@ -257,11 +270,11 @@ pub struct AdmissionRequest {
     pub kt_max_staleness: DurationMs,
     /// Required number of independent witnesses.
     pub witness_k: usize,
-    /// Broker-signed claim, checked against the separately supplied endpoint policy.
+    /// Device-signed claim, checked against the separately supplied endpoint policy.
     pub committer: Signed<CommitterAdmission>,
     /// Policy generation authenticated by the MLS commit/header.
     pub policy_generation: u64,
-    /// Broker key that signed the committer authorization.
+    /// Must be the current committer device key; a broker key is never accepted here.
     pub committer_signer: VerifyingKey,
     /// Authenticated device set of the committer's principal.
     pub committer_device_set: DeviceSet,
@@ -329,12 +342,6 @@ pub fn validate_add_commit(
             check: AdmissionCheck::KeyTransparency,
         });
     }
-    let committer = request
-        .committer
-        .verify(&request.committer_signer)
-        .map_err(|_| IdentityError::AdmissionRejected {
-            check: AdmissionCheck::CommitterRight,
-        })?;
     let committer_certificate = request
         .committer_device_set
         .verify_current_device(
@@ -344,10 +351,17 @@ pub fn validate_add_commit(
         .map_err(|_| IdentityError::AdmissionRejected {
             check: AdmissionCheck::CommitterRight,
         })?;
+    let committer = request
+        .committer
+        .verify(&committer_certificate.device_key)
+        .map_err(|_| IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight,
+        })?;
     if committer.space != request.space
         || committer.candidate_principal != certificate.principal
         || committer.committer_principal != committer_certificate.principal
         || committer.committer != committer_certificate.device
+        || request.committer_signer != committer_certificate.device_key
         || !policy.permits(
             committer,
             request.key_package_ref,

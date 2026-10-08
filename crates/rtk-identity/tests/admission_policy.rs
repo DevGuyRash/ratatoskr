@@ -22,6 +22,8 @@ fn policy() -> (EndpointAdmissionPolicy, CommitterAdmission, KeyPackageRef) {
             committer_principal: principal,
             committer: device,
             right: AdmissionRight::Admit,
+            key_package_ref: KeyPackageRef([5; 32]),
+            policy_generation: 7,
         },
         KeyPackageRef([5; 32]),
     )
@@ -40,9 +42,11 @@ fn admit_and_auto_admit_require_exact_local_approval_and_current_membership() {
     assert!(!policy.permits(&claim, package, 7));
     policy
         .auto_admit
-        .insert((claim.candidate_principal, package.0));
+        .insert((claim.committer, claim.candidate_principal, package.0));
     assert!(policy.permits(&claim, package, 7));
     policy.members.clear();
+    assert!(policy.permits(&claim, package, 7));
+    claim.committer = DeviceId::from_bytes([99; 16]);
     assert!(!policy.permits(&claim, package, 7));
 }
 
@@ -102,12 +106,14 @@ fn an_agent_can_clear_only_the_expansion_its_current_policy_allowed() {
 
 proptest! {
     #[test]
-    fn broker_claims_cannot_mint_endpoint_rights(candidate in any::<[u8;16]>(), package in any::<[u8;32]>(), right in 0u8..3, generation in any::<u64>()) {
+    fn broker_claims_cannot_mint_endpoint_rights(candidate in any::<[u8;16]>(), package in any::<[u8;32]>(), right in 0u8..3) {
         let (mut policy, mut claim, _) = policy();
         policy.admit_holders.clear();
         claim.candidate_principal = PrincipalId::from_bytes(candidate);
         claim.right = match right { 0 => AdmissionRight::Invite, 1 => AdmissionRight::Admit, _ => AdmissionRight::AutoAdmit };
-        prop_assert!(!policy.permits(&claim, KeyPackageRef(package), generation));
+        claim.key_package_ref = KeyPackageRef(package);
+        claim.policy_generation = policy.generation;
+        prop_assert!(!policy.permits(&claim, KeyPackageRef(package), policy.generation));
     }
     #[test]
     fn replayed_policy_generations_never_reinstate_a_right(generation in any::<u64>()) {

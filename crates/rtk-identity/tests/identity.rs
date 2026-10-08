@@ -194,8 +194,10 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             committer_principal: principal,
             committer: first_id,
             right: AdmissionRight::Invite,
+            key_package_ref,
+            policy_generation: 1,
         },
-        &broker,
+        &first_key,
     )
     .unwrap();
     let request = AdmissionRequest {
@@ -214,7 +216,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         witness_k: 2,
         committer: authorization,
         policy_generation: 1,
-        committer_signer: broker.verifying_key(),
+        committer_signer: first_key.verifying_key(),
         committer_device_set: set.clone(),
         committer_certificate: signed_first,
         committer_device_key: first_key.verifying_key(),
@@ -243,7 +245,41 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     // something that a broker signature can create.
     let mut broker_minted = request.clone();
     broker_minted.committer.statement.right = AdmissionRight::Admit;
-    broker_minted.committer = Signed::sign(broker_minted.committer.statement, &broker).unwrap();
+    broker_minted.committer.signature = broker
+        .sign(
+            StatementClass::new(
+                "ratatoskr.identity.admission-authorization",
+                KeyClass::Broker,
+            ),
+            &broker_minted.committer.statement,
+        )
+        .unwrap();
+    assert_eq!(
+        validate_add_commit(&broker_minted, &policy, Timestamp::from_millis(11)),
+        Err(IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight
+        })
+    );
+    // Even naming a real invite holder cannot make a broker signature that device's proof.
+    broker_minted.committer.statement.right = AdmissionRight::Invite;
+    broker_minted.committer.signature = broker
+        .sign(
+            StatementClass::new(
+                "ratatoskr.identity.admission-authorization",
+                KeyClass::Broker,
+            ),
+            &broker_minted.committer.statement,
+        )
+        .unwrap();
+    assert_eq!(
+        validate_add_commit(&broker_minted, &policy, Timestamp::from_millis(11)),
+        Err(IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight
+        })
+    );
+    // A genuine device signature still cannot mint an absent local role or approved request.
+    broker_minted.committer.statement.right = AdmissionRight::Admit;
+    broker_minted.committer = Signed::sign(broker_minted.committer.statement, &first_key).unwrap();
     assert_eq!(
         validate_add_commit(&broker_minted, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {
@@ -251,6 +287,16 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         })
     );
     for (bad, check, now) in [
+        {
+            let mut bad = request.clone();
+            bad.policy_generation = 0;
+            (bad, AdmissionCheck::CommitterRight, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.key_package_ref = KeyPackageRef([99; 32]);
+            (bad, AdmissionCheck::CommitterRight, 11)
+        },
         {
             let mut bad = request.clone();
             bad.certificate.signature = Signature::from_bytes(&[0; 64]);
@@ -264,7 +310,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         {
             let mut bad = request.clone();
             bad.committer.statement.space = SpaceId::from_bytes([99; 16]);
-            bad.committer = Signed::sign(bad.committer.statement, &broker).unwrap();
+            bad.committer = Signed::sign(bad.committer.statement, &first_key).unwrap();
             (bad, AdmissionCheck::CommitterRight, 11)
         },
         {
