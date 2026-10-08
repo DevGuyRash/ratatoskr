@@ -303,3 +303,30 @@ fn unmatched_allowances_and_asks_require_renarrowing() {
         }
     }
 }
+
+#[test]
+fn different_base_expiries_with_the_same_key_are_ambiguous() {
+    let make = |expiry| {
+        mention_rule(
+            ConsentSubject::Principal(principal(1)),
+            ConsentScope::Global,
+            None,
+            expiry,
+        )
+    };
+    let base = manifest(1, vec![make(100), make(200)]);
+    let left = manifest(2, vec![make(100), make(50)]);
+    let right = manifest(2, vec![make(50), make(200)]);
+    let third = manifest(2, vec![make(100), make(100)]);
+    // Guessing identities here can yield expiry 50 in one association order and 100 in another.
+    // These are valid individual narrowings, but their edits need an unambiguous base to merge.
+    for side in [&left, &right, &third] {
+        assert!(validate_narrowing(&base, side).is_ok());
+    }
+    for (left, right) in [(&left, &right), (&right, &left), (&right, &third)] {
+        assert_eq!(
+            merge_narrowings(&base, left, right),
+            Err(PolicyError::CasConflict)
+        );
+    }
+}

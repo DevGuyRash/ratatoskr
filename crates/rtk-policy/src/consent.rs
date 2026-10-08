@@ -823,6 +823,18 @@ pub fn merge_narrowings(
 ) -> Result<ConsentManifest, PolicyError> {
     validate_narrowing(base, left)?;
     validate_narrowing(base, right)?;
+    // Distinct values under one base key cannot identify which element each side edited.
+    // Identical sides need no such guess; exact duplicate base rules are interchangeable.
+    if left.rules != right.rules
+        && base.rules.iter().enumerate().any(|(index, old)| {
+            base.rules
+                .iter()
+                .take(index)
+                .any(|other| same_key(old, other) && old != other)
+        })
+    {
+        return Err(PolicyError::CasConflict);
+    }
     let mut rules = Vec::new();
     let mut left_used = vec![false; left.rules.len()];
     let mut right_used = vec![false; right.rules.len()];
