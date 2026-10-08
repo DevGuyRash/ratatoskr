@@ -773,9 +773,11 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
     let token_or_grant = required
         .iter()
         .all(|right| granted.iter().any(|granted| granted.covers(right)))
-        && input
-            .token
-            .is_none_or(|token| token.scopes_operation(input.operation));
+        && input.token.is_none_or(|token| {
+            token.issued_at <= input.now
+                && input.now <= token.expires
+                && token.scopes_operation(input.operation)
+        });
     if !token_or_grant {
         return AuthorizationDecision::deny(
             input.boundary,
@@ -793,10 +795,10 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
                 .iter()
                 .filter(move |required| granted.covers(required))
                 .map(move |required| {
-                    if required.as_str().starts_with("spend:") {
-                        required.clone()
-                    } else {
+                    if right_is_more_specific(granted, required) {
                         granted.clone()
+                    } else {
+                        required.clone()
                     }
                 })
         })
@@ -905,6 +907,17 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
     }
 
     AuthorizationDecision::allow(input.boundary)
+}
+
+fn right_is_more_specific(granted: &Right, required: &Right) -> bool {
+    if granted == required || granted.as_str().ends_with(":*") {
+        return false;
+    }
+    let required_prefix = required
+        .as_str()
+        .strip_suffix(":*")
+        .unwrap_or(required.as_str());
+    granted.as_str().starts_with(&format!("{required_prefix}:"))
 }
 
 /// A safe default member declaration used when no class floor is configured. It is intentionally

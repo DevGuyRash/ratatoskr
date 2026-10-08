@@ -111,6 +111,66 @@ fn authority_enforces_token_member_constraints_and_missing_directed_consent() {
     input.consent = None;
     assert_eq!(effective_authority(&input).outcome, Some(Outcome::Unknown));
 }
+
+#[test]
+fn effective_authority_rechecks_cached_token_freshness() {
+    let registry = OperationRegistry::core();
+    let operation = OperationRequest::new("send", vec![]);
+    let token = verified(&registry, &operation, "send", BTreeSet::new());
+    let rights = BTreeSet::new();
+    let mut input = AuthorityInput {
+        registry: &registry,
+        principal: PrincipalId::from_bytes([1; 16]),
+        operation: &operation,
+        role_rights: &rights,
+        grants: &[],
+        token: Some(&token),
+        inherited: &InheritedConstraints::default(),
+        restrictions: &MandatoryRestrictions::default(),
+        member: Some(&MemberDeclaration::default()),
+        space_minimums: None,
+        consent: None,
+        revoked: false,
+        boundary: Boundary::Dispatch,
+        now: Timestamp::UNIX_EPOCH,
+    };
+    assert!(effective_authority(&input).allowed);
+    input.now = Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_mins(6));
+    assert_eq!(
+        effective_authority(&input).denied_by,
+        Some(AuthorityConjunct::TokenOrGrantScope)
+    );
+}
+
+#[test]
+fn a_narrow_wake_restriction_does_not_block_a_wildcard_holder() {
+    let registry = OperationRegistry::core();
+    let operation = OperationRequest::new("wake", vec![]);
+    let token = verified(&registry, &operation, "wake:*", BTreeSet::new());
+    let rights = BTreeSet::new();
+    let restrictions = MandatoryRestrictions {
+        denied_rights: [right("wake:interrupt")].into_iter().collect(),
+        ..Default::default()
+    };
+    let input = AuthorityInput {
+        registry: &registry,
+        principal: PrincipalId::from_bytes([1; 16]),
+        operation: &operation,
+        role_rights: &rights,
+        grants: &[],
+        token: Some(&token),
+        inherited: &InheritedConstraints::default(),
+        restrictions: &restrictions,
+        member: Some(&MemberDeclaration::default()),
+        space_minimums: None,
+        consent: None,
+        revoked: false,
+        boundary: Boundary::Dispatch,
+        now: Timestamp::UNIX_EPOCH,
+    };
+    assert!(effective_authority(&input).allowed);
+}
+
 #[test]
 fn signed_role_tightening_and_space_minimums_apply_to_parameterized_authority() {
     let registry = OperationRegistry::core();
