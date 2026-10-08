@@ -23,6 +23,31 @@ fn allowed(item: &DeliveryItem) -> DeliveryChecks {
 }
 
 #[test]
+fn a_burn_is_reported_before_other_delivery_denials() {
+    let item = delivery(EffectClass::E1, None, m(1));
+    let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 2).unwrap(), 1).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    let mut checks = allowed(&item);
+    checks.authority = Err(Outcome::PolicyDenied);
+    checks.budget = Err(Outcome::BudgetDenied);
+    checks.burn = Err(Outcome::BurnedBeforeDelivery);
+    assert_eq!(
+        queue.begin(m(1), &checks, t(1)).unwrap_err().outcome(),
+        Outcome::BurnedBeforeDelivery
+    );
+    queue
+        .dead_letter(m(1), Outcome::PolicyDenied, t(1))
+        .unwrap();
+    assert_eq!(
+        queue
+            .redrive(m(1), RedriveMode::Manual, &checks, t(2))
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnedBeforeDelivery
+    );
+}
+
+#[test]
 fn poison_is_quarantined_with_evidence_and_does_not_block_later_messages() {
     let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 2).unwrap(), 10).unwrap();
     let poison = delivery(EffectClass::E1, Some(r(1)), m(1));
@@ -80,6 +105,77 @@ fn poison_is_quarantined_with_evidence_and_does_not_block_later_messages() {
     assert_eq!(queue.next_ready(due), None);
     assert_eq!(queue.entry(m(2)).unwrap().state(), DeliveryState::Handled);
     assert_eq!(queue.entry(m(2)).unwrap().outcome(), None);
+}
+
+#[test]
+fn refused_head_can_be_deferred_or_dead_lettered_without_starving_the_queue() {
+    for permanent in [false, true] {
+        let head = delivery(EffectClass::E1, None, m(1));
+        let next = delivery(EffectClass::E1, None, m(2));
+        let policy = RetryPolicy::webhook(5, 2).unwrap();
+        let mut queue = DeliveryQueue::new(policy, 2).unwrap();
+        queue.enqueue(head.clone(), t(1)).unwrap();
+        queue.enqueue(next.clone(), t(1)).unwrap();
+        let mut denied = allowed(&head);
+        let reason = if permanent {
+            Outcome::PolicyDenied
+        } else {
+            Outcome::PolicyStaleSyncRequired
+        };
+        denied.consent = Err(reason.clone());
+        assert_eq!(queue.next_ready(t(1)), Some(m(1)));
+        assert_eq!(
+            queue.begin(m(1), &denied, t(1)).unwrap_err().outcome(),
+            reason
+        );
+        if permanent {
+            queue.dead_letter(m(1), reason, t(1)).unwrap();
+        } else {
+            queue.defer(m(1), t(10), t(1)).unwrap();
+        }
+        let rows = [
+            queue.entry(m(1)).unwrap().clone(),
+            queue.entry(m(2)).unwrap().clone(),
+        ];
+        let mut queue = DeliveryQueue::from_stored(policy, 2, rows).unwrap();
+        for tick in 1..10 {
+            assert_eq!(queue.next_ready(t(tick)), Some(m(2)));
+        }
+        queue.begin(m(2), &allowed(&next), t(9)).unwrap();
+        assert_eq!(
+            queue.defer(m(2), t(10), t(9)).unwrap_err().outcome(),
+            Outcome::PolicyDenied
+        );
+        queue.handled(m(2)).unwrap();
+        assert_eq!(queue.next_ready(t(9)), None);
+        if !permanent {
+            assert_eq!(queue.next_ready(t(10)), Some(m(1)));
+            queue.begin(m(1), &allowed(&head), t(10)).unwrap();
+            queue.handled(m(1)).unwrap();
+        }
+        assert_eq!(queue.next_ready(t(10)), None);
+    }
+}
+
+#[test]
+fn deferral_requires_a_future_time_inside_the_existing_deadlines() {
+    let mut item = delivery(EffectClass::E1, None, m(1));
+    item.deadline = t(10);
+    let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 2).unwrap(), 1).unwrap();
+    queue.enqueue(item, t(1)).unwrap();
+    let before = queue.entry(m(1)).unwrap().clone();
+    for (until, now, outcome) in [
+        (t(5), t(0), Outcome::Malformed),
+        (t(1), t(1), Outcome::Malformed),
+        (t(10), t(1), Outcome::TimedOut),
+        (t(11), t(10), Outcome::TimedOut),
+    ] {
+        assert_eq!(
+            queue.defer(m(1), until, now).unwrap_err().outcome(),
+            outcome
+        );
+        assert_eq!(queue.entry(m(1)), Some(&before));
+    }
 }
 
 #[test]

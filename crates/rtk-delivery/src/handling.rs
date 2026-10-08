@@ -27,9 +27,9 @@ pub struct DeliveryChecks {
 }
 impl DeliveryChecks {
     fn check(&self, expected: EffectClassification) -> Result<()> {
+        self.burn.clone()?;
         self.authority.clone()?;
         self.budget.clone()?;
-        self.burn.clone()?;
         self.consent.clone()?;
         if self.effect.clone()? != expected {
             return Err(Outcome::PolicyDenied.into());
@@ -236,6 +236,21 @@ impl DeliveryQueue {
         entry.next_at = now;
         entry.state = DeliveryState::Handling;
         entry.outcome = None;
+        Ok(())
+    }
+    /// After a transient `begin` refusal, defer the waiting row so other messages can proceed.
+    /// Permanent refusals use `dead_letter`. Deferral cannot renew any deadline or retry budget.
+    pub fn defer(&mut self, message: MessageRef, until: Timestamp, now: Timestamp) -> Result<()> {
+        let entry = self.entries.get_mut(&message).ok_or(Outcome::NotFound)?;
+        if !entry.waiting() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        entry.deadline(self.policy, now)?;
+        if until <= now || until < entry.next_at {
+            return Err(Outcome::Malformed.into());
+        }
+        entry.deadline(self.policy, until)?;
+        entry.next_at = until;
         Ok(())
     }
     /// Records successful message handling, not the success of an external effect.
