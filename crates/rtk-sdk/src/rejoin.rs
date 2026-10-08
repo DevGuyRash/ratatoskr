@@ -182,7 +182,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     tx.delete_prefix(kind::SEQ_GENERATION, &[])?;
     facts::resume_burn_feeds(tx)?;
     for mut record in space::all(tx)? {
-        if matches!(record.state, SpaceState::Active | SpaceState::Contradicted) {
+        if record.state == SpaceState::Active {
             record.state = SpaceState::Rejoining;
         }
         record.pending_commit = None;

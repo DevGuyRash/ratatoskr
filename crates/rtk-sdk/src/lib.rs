@@ -69,6 +69,7 @@ mod rejoin;
 mod request;
 mod space;
 mod store;
+mod verification;
 mod wss;
 
 pub use andon::{Andon, AndonScope};

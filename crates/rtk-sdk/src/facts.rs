@@ -294,6 +294,18 @@ pub(crate) fn record(
         if entry.principal != credential.principal_id {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
+        let known: Option<rtk_kt::CheckpointNote> =
+            tx.get(kind::SINGLETON, crate::verification::KT_NOTE)?;
+        if known
+            .as_ref()
+            .is_none_or(|old| old.head().size <= proof.checkpoint.head().size)
+        {
+            tx.put(
+                kind::SINGLETON,
+                crate::verification::KT_NOTE,
+                &proof.checkpoint,
+            )?;
+        }
     }
     if facts
         .chain

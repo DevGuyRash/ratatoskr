@@ -531,6 +531,14 @@ impl Endpoint {
                 &trust.origin,
                 &trust.log_key,
             )?;
+            if let rtk_kt::KtFreshness::Contradicted { left, right } = &verified {
+                ctx.tx
+                    .put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
+                for space in crate::space::all(ctx.tx)? {
+                    crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
+                }
+                return Ok(Err(Outcome::PolicyDenied));
+            }
             let head = verified.require_fresh(ctx.now)?;
             let mut marks = facts::marks(ctx.tx)?;
             marks.kt = Some(rtk_proto::KtTreeHead {
@@ -546,9 +554,13 @@ impl Endpoint {
             facts::put_marks(ctx.tx, &marks)?;
             ctx.tx
                 .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
-            crate::receive::retry_waiting(ctx)
+            ctx.tx
+                .put(kind::SINGLETON, crate::verification::KT_NOTE, &checkpoint)?;
+            crate::receive::retry_waiting(ctx)?;
+            Ok(Ok(()))
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Record a broker- or authority-signed committer admission authorization (§4.3 check (c)):

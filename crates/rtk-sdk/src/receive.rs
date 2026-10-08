@@ -1046,6 +1046,7 @@ pub(crate) fn accept_entry(
                     false,
                 )?;
                 if let Some(outcome) = outcome {
+                    crate::chain::append(ctx, statement.seq, &header)?;
                     entry.state = EntryState::Failed(outcome);
                     outbox::store(ctx.tx, &entry)?;
                     let mut record = space::load(ctx.tx, entry.space)?;
@@ -1056,6 +1057,7 @@ pub(crate) fn accept_entry(
             }
         }
     }
+    crate::chain::append(ctx, statement.seq, &header)?;
     entry.state = EntryState::Accepted {
         seq: statement.seq,
         annotation,

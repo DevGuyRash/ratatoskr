@@ -989,7 +989,7 @@ fn roster_devices(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<DeviceId
         .collect())
 }
 
-fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
+pub(crate) fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
     with_mls(ctx, |p, v| {
         Ok(Group::from_space(space)
             .info(p, v)
@@ -1478,6 +1478,14 @@ fn propose_direct(
 
 /// Verify an invitation's signature under its inviter device's recorded key.
 fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
+    verify_invitation_signature(ctx, invitation)?;
+    if invitation.statement.expires <= ctx.now {
+        return Err(SdkError::Outcome(Outcome::NotAdmitted));
+    }
+    Ok(())
+}
+
+fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
     let statement = &invitation.statement;
     let key = facts::device_key(ctx.tx, ctx.now, statement.inviter, statement.inviter_device)?;
     invitation.verify(&key)?;
@@ -1487,8 +1495,8 @@ fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<(
         &statement.policy,
         &statement.policy_statement,
     )?;
-    if statement.expires <= ctx.now {
-        return Err(SdkError::Outcome(Outcome::NotAdmitted));
+    if !statement.policy.holds(statement.inviter, "invite") {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     Ok(())
 }
@@ -1754,6 +1762,14 @@ pub(crate) fn check_admission(
     let authorization =
         facts::committer_admission(tx, record.space, candidate.principal, committer.device)?
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let right = match authorization.statement.right {
+        rtk_identity::AdmissionRight::Invite => "invite",
+        rtk_identity::AdmissionRight::Admit => "admit",
+        rtk_identity::AdmissionRight::AutoAdmit => return Err(Outcome::PolicyDenied.into()),
+    };
+    if !record.policy.holds(committer.principal, right) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let join_consent = rtk_identity::VerifiedJoinConsent::verify(
         consent,
         candidate,
@@ -1940,13 +1956,13 @@ fn remove_device(
 fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
     let identity = ctx.identity()?;
     let invitation = welcome.invitation.clone();
-    verify_invitation(ctx, &invitation).or_else(|error| match error {
-        // A Welcome may arrive after the invitation lapsed; the consent's own expiry and the
-        // manifest re-check below still govern.
-        SdkError::Outcome(Outcome::NotAdmitted) => Ok(()),
-        other => Err(other),
-    })?;
+    // Only invitation expiry may be ignored here; signature/admission/policy failures never
+    // become an expiry exception. The pending join-consent still bounds this Welcome.
+    verify_invitation_signature(ctx, &invitation)?;
     let statement = invitation.statement.clone();
+    if find(ctx.tx, statement.space)?.is_some_and(|space| space.state == SpaceState::Contradicted) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if statement.invitee != identity.certificate.statement.principal {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
@@ -2244,11 +2260,13 @@ pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let mut record = load(ctx.tx, space)?;
     record.state = SpaceState::Contradicted;
     store(ctx.tx, &record)?;
-    with_mls(ctx, |p, _| {
-        // The group may already be gone (removed); the record state governs either way.
-        let _ = Group::from_space(space).mark_contradicted(p);
-        Ok(())
-    })?;
+    if crate::recovery_evidence::require_ready(ctx).is_ok() {
+        with_mls(ctx, |p, _| {
+            // The group may already be gone (removed); the record state governs either way.
+            let _ = Group::from_space(space).mark_contradicted(p);
+            Ok(())
+        })?;
+    }
     tracing::warn!(target: "rtk_sdk", "space contradicted; sending and automation stopped");
     Ok(())
 }

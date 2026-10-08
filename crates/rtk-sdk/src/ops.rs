@@ -296,6 +296,9 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::verification::CONTROL if !history_only => {
+                crate::verification::observe(ctx, rtk_codec::from_slice(bytes)?)?;
+            }
             crate::authority::CONTROL if !history_only => {
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
@@ -349,6 +352,15 @@ pub(crate) fn apply_sequenced(
             }
             _ => {}
         },
+        Payload::Checkpoint(checkpoint) if !history_only => {
+            crate::verification::observe(
+                ctx,
+                rtk_kt::ComparisonArtifacts {
+                    checkpoint: checkpoint.clone(),
+                    kt_checkpoint: crate::verification::note(ctx.tx)?,
+                },
+            )?;
+        }
         Payload::Control(ControlPayload::Attempt(attempt)) => {
             // The executor's sealed attempt copy (§10.3): non-authoritative, but what a
             // replacement executor consults when the journal is in doubt.
