@@ -523,7 +523,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `seccompiler`
 
 - **Version · license:** 0.5.0 · `Apache-2.0 OR BSD-3-Clause`
-- **Why:** seccomp-BPF filters for the sandbox construction.
+- **Why:** seccomp-BPF filters for the sandbox construction; `rtk-wasm` installs an all-thread filter in a distinct ext-host before minting its isolation proof.
 - **Alternatives considered:** `libseccomp` bindings (native C library); hand-assembled BPF (error-prone).
 - **Attack surface:** privileged position — installs the syscall filter; unsafe/native — 4 `unsafe` sites; reachable code — filter compilation from first-party rules; publishers — 1 crate beneath it; maintenance — maintained by rust-vmm (Firecracker's filter compiler); ownership — rust-vmm.
 - **Features:** none (its defaults are empty).

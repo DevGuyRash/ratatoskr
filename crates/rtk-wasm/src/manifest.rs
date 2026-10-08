@@ -206,7 +206,8 @@ impl Manifest {
         Ok(())
     }
     pub fn has_egress(&self) -> bool {
-        !self.output_destinations.is_empty()
+        (self.capabilities.contains(&Capability::Plaintext) && self.capabilities.contains(&Capability::Output))
+            || !self.output_destinations.is_empty()
             || !self.log_destinations.is_empty()
             || self
                 .capabilities

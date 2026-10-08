@@ -20,29 +20,53 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-/// Constructed by the daemon only after its platform sandbox construction succeeds.
-/// IPC authenticates the distinct supervisor process; the assembler owns filesystem,
-/// network and identity confinement. False/unavailable always fails closed.
+/// Proof that this distinct ext-host process installed its filesystem/key-access
+/// filter across ALL threads. Construct before receiving guest work. The launcher
+/// still owns namespaces, identity, and starting a fresh process without key material.
 #[derive(Clone, Copy, Debug)]
-pub struct IsolatedProcess {
-    supervisor_pid: u32,
-}
+pub struct IsolatedProcess { _private: () }
 impl IsolatedProcess {
     #[cfg(unix)]
-    pub fn from_authenticated_supervisor(
-        stream: &rtk_ipc::AuthenticatedUnixStream,
-        sandbox_constructed: bool,
-    ) -> Result<Self> {
-        let pid = stream
-            .peer_credentials()
-            .pid
-            .ok_or(Error::Refused(Outcome::CapabilityAbsent))?;
-        if !sandbox_constructed || pid == std::process::id() {
-            return Err(Error::Refused(Outcome::CapabilityAbsent));
+    pub fn from_authenticated_supervisor(stream: &rtk_ipc::AuthenticatedUnixStream) -> Result<Self> {
+        let absent = || Error::Refused(Outcome::CapabilityAbsent);
+        let pid = stream.peer_credentials().pid.ok_or_else(absent)?;
+        if pid == std::process::id() { return Err(absent()); }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            // No inherited file/directory or io_uring handles may bypass open denial.
+            // read_dir's own temporary descriptor is the sole directory exception.
+            let fd_directory = format!("/proc/{}/fd", std::process::id());
+            for entry in std::fs::read_dir("/proc/self/fd").map_err(|_| absent())? {
+                let target = std::fs::read_link(entry.map_err(|_| absent())?.path()).map_err(|_| absent())?;
+                let target = target.to_str().ok_or_else(absent)?;
+                if !(target.starts_with("socket:[") || target.starts_with("pipe:[")
+                    || matches!(target, "anon_inode:[eventpoll]" | "anon_inode:[eventfd]" | "/dev/null")
+                    || target == fd_directory) { return Err(absent()); }
+            }
+            use nix::libc;
+            let denied = [libc::SYS_open, libc::SYS_openat, libc::SYS_openat2, libc::SYS_creat,
+                libc::SYS_open_by_handle_at, libc::SYS_pidfd_getfd, libc::SYS_ptrace,
+                libc::SYS_process_vm_readv, libc::SYS_process_vm_writev, libc::SYS_io_uring_setup,
+                libc::SYS_io_uring_enter, libc::SYS_io_uring_register, libc::SYS_execve,
+                libc::SYS_execveat, libc::SYS_recvmsg, libc::SYS_recvmmsg, libc::SYS_mount,
+                libc::SYS_umount2, libc::SYS_setns, libc::SYS_unshare, libc::SYS_bpf,
+                libc::SYS_userfaultfd, libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key];
+            let filter = seccompiler::SeccompFilter::new(
+                denied.into_iter()
+                    .flat_map(|call| [call, call | 0x4000_0000])
+                    // x32 also has distinct compat entries (execve, ptrace, recvmsg).
+                    .chain((512..=547).map(|call| call | 0x4000_0000))
+                    .map(|call| (call, Vec::new())).collect(),
+                seccompiler::SeccompAction::Allow,
+                seccompiler::SeccompAction::Errno(libc::EPERM as u32),
+                seccompiler::TargetArch::x86_64,
+            ).map_err(|_| absent())?;
+            let program: seccompiler::BpfProgram = filter.try_into().map_err(|_| absent())?;
+            seccompiler::apply_filter_all_threads(&program).map_err(|_| absent())?;
+            Ok(Self { _private: () })
         }
-        Ok(Self {
-            supervisor_pid: pid,
-        })
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Err(absent())
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -54,9 +78,9 @@ pub enum Placement {
 impl Placement {
     pub(crate) fn check(self, m: &crate::Manifest) -> Result<()> {
         match (self, m.side) {
-            (Self::Broker, Side::Broker) => Ok(()),
+            (Self::Broker, Side::Broker) if !m.has_egress() => Ok(()),
             (Self::Endpoint, Side::Endpoint) if !m.has_egress() => Ok(()),
-            (Self::Isolated(_), Side::Endpoint) => Ok(()),
+            (Self::Isolated(_), _) => Ok(()),
             _ => Err(Error::Refused(Outcome::CapabilityAbsent)),
         }
     }

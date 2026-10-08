@@ -6,7 +6,7 @@ use rtk_wasm::{ipc::*, *};
 use std::{process::Stdio, sync::Arc};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-struct ProjectionGate(std::sync::atomic::AtomicU8);
+struct ProjectionGate { count: std::sync::atomic::AtomicU8, signal: std::sync::Mutex<std::os::unix::net::UnixStream> }
 impl HostGateway for ProjectionGate {
     fn http_outcome(
         &self,
@@ -22,7 +22,7 @@ impl HostGateway for ProjectionGate {
         _: EffectRequest<'a>,
     ) -> HostFuture<'a, JournaledAttempt> {
         Box::pin(async move {
-            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let n = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             Ok(JournaledAttempt {
                 record: rtk_proto::AttemptRecord {
                     attempt_id: rtk_types::AttemptId::from_bytes([n; 16]),
@@ -55,14 +55,12 @@ impl HostGateway for ProjectionGate {
         Box::pin(async move {
             assert_eq!(r.handle, rtk_types::SecretHandleId::from_bytes([7; 16]));
             assert!(r.response_limit >= 9);
-            if self.0.load(std::sync::atomic::Ordering::SeqCst) == 2 {
-                std::fs::write("/ipc/blocked", b"ready").unwrap();
-                let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                while !std::path::Path::new("/ipc/release").exists()
-                    && std::time::Instant::now() < limit
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
+            if self.count.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+                use std::io::{Read, Write};
+                let mut signal = self.signal.lock().unwrap();
+                signal.write_all(&[1]).unwrap();
+                let mut byte = [0];
+                signal.read_exact(&mut byte).unwrap();
             }
             Ok(zeroize::Zeroizing::new(b"handle:ok".to_vec()))
         })
@@ -73,11 +71,6 @@ impl HostGateway for ProjectionGate {
 fn isolated_child() {
     if std::env::var_os("RTK_WASM_TEST_CHILD").is_none() {
         return;
-    }
-    // bwrap supplies a new mount/PID/user/network namespace before this binary
-    // starts. None of these host key/MLS paths exists inside the child namespace.
-    for path in std::env::var("RTK_WASM_TEST_KEYS").unwrap().split(':') {
-        assert!(std::fs::read(path).is_err());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -107,10 +100,16 @@ fn isolated_child() {
         }
         let stream = stream.expect("authenticated supervisor");
         assert_ne!(stream.peer_credentials().pid, Some(std::process::id()));
+        let signal = std::os::unix::net::UnixStream::connect("/ipc/signal").unwrap();
+        signal.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let isolated = IsolatedProcess::from_authenticated_supervisor(&stream).unwrap();
+        // These marker paths are deliberately bind-mounted into the child. The host's
+        // own filter, not just bwrap hiding them, must refuse opening all of them.
+        for path in ["/ipc/device-key", "/ipc/custodian-key", "/ipc/mls-state"] {
+            assert!(std::fs::read(path).is_err());
+        }
         let services = HostServices {
-            gateway: Some(Arc::new(ProjectionGate(std::sync::atomic::AtomicU8::new(
-                0,
-            )))),
+            gateway: Some(Arc::new(ProjectionGate { count: std::sync::atomic::AtomicU8::new(0), signal: std::sync::Mutex::new(signal) })),
             async_runtime: Some(tokio::runtime::Handle::current()),
             ..HostServices::default()
         };
@@ -120,7 +119,7 @@ fn isolated_child() {
             Arc::new(WasmiHost::new()),
             signer().verifying_key(),
             services,
-            true,
+            isolated,
         )
         .await
         .unwrap();
@@ -153,8 +152,9 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
     let tmp = tempfile::tempdir().unwrap();
     let socket_dir = tmp.path().join("ipc");
     std::fs::create_dir(&socket_dir).unwrap();
+    let signals = tokio::net::UnixListener::bind(socket_dir.join("signal")).unwrap();
     let keys: [_; 3] =
-        ["device-key", "custodian-key", "mls-state"].map(|name| tmp.path().join(name));
+        ["device-key", "custodian-key", "mls-state"].map(|name| socket_dir.join(name));
     for key in &keys {
         std::fs::write(key, b"test-only marker").unwrap();
     }
@@ -248,16 +248,19 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
     let mut stream = rtk_ipc::connect_unix(socket_dir.join("host.sock"), &token)
         .await
         .unwrap();
+    let (mut signal, _) = signals.accept().await.unwrap();
     let caps = [
+        Capability::Log,
         Capability::Plaintext,
         Capability::Network {
             origin: "https://example.com".into(),
         },
     ];
-    let m = manifest(caps.clone());
+    let mut m = manifest(caps.clone());
+    m.log_destinations.insert("logs.example".into());
     let wasm = wat::parse_str(module(
-        &["plaintext_len"],
-        "i64.const 0 i64.const 0 i64.const 0 call $plaintext_len i32.wrap_i64",
+        &["plaintext_len", "log"],
+        "i64.const 0 i64.const 5 i64.const 0 call $log drop i64.const 0 i64.const 0 i64.const 0 call $plaintext_len i32.wrap_i64",
     ))
     .unwrap();
     let pin = rtk_crypto::sha256(&wasm);
@@ -276,6 +279,12 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         Response::Installed(d) => d,
         _ => panic!("install failed"),
     };
+    assert!(declaration.plaintext_recipient);
+    assert!(declaration.destinations.contains("https://example.com"));
+    assert!(declaration.destinations.contains("logs.example"));
+    let mut wrong_declaration = declaration.clone();
+    wrong_declaration.destinations.clear();
+    assert!(matches!(exchange(&mut stream, Command::Declare(wrong_declaration)).await, Response::Refused(_)));
     let body = || InvocationInput::Endpoint {
         header: None,
         plaintext: zeroize::Zeroizing::new(b"private message".to_vec()),
@@ -321,7 +330,11 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         Response::Started(_)
     ));
     match collect(&mut stream, scope().request).await {
-        Response::Completed(reply) => assert_eq!(reply.value, 15),
+        Response::Completed(reply) => {
+            assert_eq!(reply.value, 15);
+            assert_eq!(reply.logs_for_export("logs.example").unwrap(), &["hello"]);
+            assert_eq!(reply.logs_for_export("other.example").unwrap_err().outcome(), Outcome::PolicyDenied);
+        },
         _ => panic!("invocation failed"),
     }
 
@@ -405,13 +418,8 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         .await,
         Response::Started(_)
     ));
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !socket_dir.join("blocked").exists() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(std::time::Duration::from_secs(2), signal.read_u8()).await.unwrap().unwrap();
     assert!(matches!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -432,7 +440,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
     ));
     let mut shutdown = tokio::spawn(async move { exchange(&mut stream, Command::Shutdown).await });
     let premature = tokio::time::timeout(std::time::Duration::from_millis(40), &mut shutdown).await;
-    std::fs::write(socket_dir.join("release"), b"release").unwrap();
+    signal.write_u8(1).await.unwrap();
     assert!(
         premature.is_err(),
         "Stopped must wait for the blocked invocation to terminate"
@@ -467,9 +475,9 @@ async fn same_process_or_unavailable_sandbox_is_capability_absent() {
         .await
         .unwrap();
     let _client = client.await.unwrap();
-    for sandbox in [false, true] {
+    {
         assert_eq!(
-            IsolatedProcess::from_authenticated_supervisor(&stream, sandbox)
+            IsolatedProcess::from_authenticated_supervisor(&stream)
                 .err()
                 .unwrap()
                 .outcome(),

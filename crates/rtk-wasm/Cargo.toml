@@ -33,6 +33,10 @@ wasmi_core.workspace = true
 wasmparser.workspace = true
 wasmtime = { workspace = true, optional = true }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+seccompiler.workspace = true
+nix.workspace = true
+
 [dev-dependencies]
 wat.workspace = true
 proptest.workspace = true

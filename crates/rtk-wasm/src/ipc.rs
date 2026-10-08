@@ -112,9 +112,8 @@ pub async fn run_host_loop(
     host: std::sync::Arc<dyn ExtensionHost>,
     signer: VerifyingKey,
     services: HostServices,
-    sandbox_constructed: bool,
+    isolated: IsolatedProcess,
 ) -> Result<()> {
-    let isolated = IsolatedProcess::from_authenticated_supervisor(&stream, sandbox_constructed)?;
     let mut instance: Option<ExtensionInstance> = None;
     let mut tasks: BTreeMap<RequestId, tokio::task::JoinHandle<Result<InvocationResult>>> =
         BTreeMap::new();
