@@ -104,9 +104,9 @@ async fn r5_honest_three_device_link_and_rotation_burst() {
     assert_eq!(e.retry_after(), Some(DurationMs::from_millis(59_993)));
 }
 
-/// F1 quota on add_device: one admitting device adds twenty devices in one minute.
+/// Replayed admissions leave the principal's remaining admission budget intact.
 #[tokio::test]
-async fn r5_add_device_quota_binds_the_admitting_device() {
+async fn device_admission_replays_do_not_consume_principal_quota() {
     let mut f = Fixture::new();
     let a = open(&f).await;
     let (human, key) = f.enroll(&a, 2, PrincipalKind::Human).await;
@@ -148,6 +148,163 @@ async fn r5_add_device_quota_binds_the_admitting_device() {
     assert_eq!((ok, over), (5, 15));
     assert_eq!(after - before, 5);
     assert_eq!(a.principal(principal).await.unwrap().devices.len(), 6);
+}
+
+/// The round-6 fan-out probe: newly admitted devices cannot multiply their principal's quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_admissions_share_principal_quota_across_devices() {
+    let mut f = Fixture::new();
+    let a = Arc::new(open(&f).await);
+    let (human, key) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let principal = human.credential.statement.principal_id;
+    let device = human.certificate.statement.device;
+    let mut devices = vec![(device, key)];
+    for n in 0..5u8 {
+        let id = DeviceId::from_bytes([80 + n; 16]);
+        let (cert, proof, key) = admission(&mut f, principal, device, &devices[0].1, id);
+        a.add_device(cert, proof).await.unwrap();
+        devices.push((id, key));
+    }
+
+    for round in 0..2u8 {
+        if round == 1 {
+            f.clock.advance(DurationMs::from_millis(60_000));
+        }
+        let before = a.kt_checkpoint().await.unwrap().unwrap().head().size;
+        let barrier = Arc::new(tokio::sync::Barrier::new(30));
+        let mut tasks = tokio::task::JoinSet::new();
+        for n in 0..30u8 {
+            let (admitter, key) = &devices[usize::from(n) % devices.len()];
+            let id = DeviceId::from_bytes([100 + round * 40 + n; 16]);
+            let (cert, proof, _) = admission(&mut f, principal, *admitter, key, id);
+            let (a, barrier) = (a.clone(), barrier.clone());
+            tasks.spawn(async move {
+                barrier.wait().await;
+                a.add_device(cert, proof)
+                    .await
+                    .map_err(|e| (e.outcome(), e.retry_after()))
+            });
+        }
+        let (mut ok, mut over) = (0, 0);
+        while let Some(result) = tasks.join_next().await {
+            match result.unwrap() {
+                Ok(()) => ok += 1,
+                Err((Outcome::Overloaded, Some(delay))) => {
+                    assert_eq!(delay, DurationMs::from_millis(60_000));
+                    over += 1;
+                }
+                Err(error) => panic!("unexpected admission outcome: {error:?}"),
+            }
+        }
+        let expected = if round == 0 { 0 } else { 5 };
+        assert_eq!((ok, over), (expected, 30 - expected));
+        assert_eq!(
+            a.kt_checkpoint().await.unwrap().unwrap().head().size - before,
+            expected as u64
+        );
+        assert_eq!(
+            a.principal(principal).await.unwrap().devices.len(),
+            6 + expected
+        );
+    }
+}
+
+/// A saturated device budget cannot consume recovery's slots or another principal's slots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_recovery_and_device_admissions_have_separate_principal_budgets() {
+    let mut f = Fixture::new();
+    let a = Arc::new(open(&f).await);
+    let (human, key) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let principal = human.credential.statement.principal_id;
+    let device = human.certificate.statement.device;
+    let (other, other_key) = f.enroll(&a, 3, PrincipalKind::Human).await;
+    let other_principal = other.credential.statement.principal_id;
+    for n in 0..5u8 {
+        let (cert, proof, _) = admission(
+            &mut f,
+            principal,
+            device,
+            &key,
+            DeviceId::from_bytes([80 + n; 16]),
+        );
+        a.add_device(cert, proof).await.unwrap();
+    }
+    let before = a.kt_checkpoint().await.unwrap().unwrap().head().size;
+    let barrier = Arc::new(tokio::sync::Barrier::new(36));
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..36u8 {
+        let group = usize::from(n % 3);
+        let id = DeviceId::from_bytes([100 + n; 16]);
+        let (cert, proof) = if group == 1 {
+            let new_key = SigningKey::generate(&mut f.rng, KeyClass::Device);
+            let statement = DeviceCertificate {
+                device: id,
+                principal,
+                device_key: new_key.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::RecoverySigner(principal),
+                issued_at: f.clock.now(),
+            };
+            let cert = Signed {
+                signature: f.recovery[&principal].sign(&statement).unwrap(),
+                statement,
+            };
+            let proof = Signed::sign(
+                DeviceAdmissionProof {
+                    certificate_digest: tagged_digest(
+                        "ratatoskr.authority.device-certificate",
+                        &cert,
+                    )
+                    .unwrap(),
+                },
+                &new_key,
+            )
+            .unwrap();
+            (cert, proof)
+        } else {
+            let (owner, admitter, signer) = if group == 0 {
+                (principal, device, &key)
+            } else {
+                (
+                    other_principal,
+                    other.certificate.statement.device,
+                    &other_key,
+                )
+            };
+            let (cert, proof, _) = admission(&mut f, owner, admitter, signer, id);
+            (cert, proof)
+        };
+        let (a, barrier) = (a.clone(), barrier.clone());
+        tasks.spawn(async move {
+            barrier.wait().await;
+            (
+                group,
+                a.add_device(cert, proof)
+                    .await
+                    .map_err(|e| (e.outcome(), e.retry_after())),
+            )
+        });
+    }
+    let mut counts = [(0, 0); 3];
+    while let Some(result) = tasks.join_next().await {
+        let (group, outcome) = result.unwrap();
+        match outcome {
+            Ok(()) => counts[group].0 += 1,
+            Err((Outcome::Overloaded, Some(delay))) => {
+                assert_eq!(delay, DurationMs::from_millis(60_000));
+                counts[group].1 += 1;
+            }
+            Err(error) => panic!("unexpected admission outcome: {error:?}"),
+        }
+    }
+    assert_eq!(counts, [(0, 12), (5, 7), (5, 7)]);
+    assert_eq!(a.principal(principal).await.unwrap().devices.len(), 11);
+    assert_eq!(a.principal(other_principal).await.unwrap().devices.len(), 6);
+    assert_eq!(
+        a.kt_checkpoint().await.unwrap().unwrap().head().size - before,
+        10
+    );
 }
 
 /// C: an older (or same-time different) custodian certificate cannot replace the current one, and

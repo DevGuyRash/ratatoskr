@@ -1312,7 +1312,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         self.rate_limit(
             RateTable::DeviceKt,
-            key("device-admissions", &c.admitted_by)?,
+            key(
+                "device-admissions",
+                &(
+                    c.principal,
+                    matches!(c.admitted_by, Admitter::RecoverySigner(_)),
+                ),
+            )?,
             5,
         )
         .await?;
