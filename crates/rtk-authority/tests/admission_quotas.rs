@@ -122,8 +122,19 @@ async fn r5_add_device_quota_binds_the_admitting_device() {
     for n in 0..20u8 {
         let id = DeviceId::from_bytes([100 + n; 16]);
         let (cert, proof, _) = admission(&mut f, principal, device, &key, id);
-        match a.add_device(cert, proof).await {
-            Ok(()) => ok += 1,
+        match a.add_device(cert.clone(), proof.clone()).await {
+            Ok(()) => {
+                ok += 1;
+                for _ in 0..6 {
+                    assert_eq!(
+                        a.add_device(cert.clone(), proof.clone())
+                            .await
+                            .unwrap_err()
+                            .outcome(),
+                        Outcome::DeviceDuplicate
+                    );
+                }
+            }
             Err(e) if e.outcome() == Outcome::Overloaded => over += 1,
             Err(e) => panic!("unexpected {:?}", e.outcome()),
         }

@@ -1298,6 +1298,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
+        if self.db.raw(key("device", &c.device)?).await?.is_some()
+            || self
+                .db
+                .raw(key("device-public-key", &c.device_key)?)
+                .await?
+                .is_some()
+        {
+            return Err(Error::Refused(Outcome::DeviceDuplicate));
+        }
         self.rate_limit(
             RateTable::DeviceKt,
             key("device-admissions", &c.admitted_by)?,

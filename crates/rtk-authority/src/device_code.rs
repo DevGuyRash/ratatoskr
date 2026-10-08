@@ -251,33 +251,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         confirmation: Option<Signed<CeremonyConfirmation>>,
         certificate: Option<Signed<DeviceCertificate>>,
     ) -> Result<EnrollmentResult> {
-        let proposal_id = self
-            .pending_devices
-            .lock()
-            .await
-            .get(&id.0)
-            .and_then(|pending| pending.proposal.as_ref())
-            .map(|proposal| proposal.id)
-            .ok_or_else(missing)?;
-        let ceremony_error = || Error::CeremonyRequired {
-            proposal: proposal_id,
+        let (snapshot, requester) = {
+            let entries = self.pending_devices.lock().await;
+            let memory = entries.get(&id.0).ok_or_else(missing)?;
+            (encode(memory)?, memory.requester)
         };
-        let confirmation = confirmation.ok_or_else(ceremony_error)?;
-        let certificate = certificate.ok_or_else(ceremony_error)?;
-        let public = self.active_device(confirmation.statement.device).await?;
-        confirmation.verify(&public)?;
-        certificate.verify(&public)?;
-        self.charge_device_write(confirmation.statement.device)
-            .await?;
-        let mut tx = self.begin_kt().await?;
-        let mut entries = self.pending_devices.lock().await;
-        let memory = entries.get_mut(&id.0).ok_or_else(missing)?;
-        let mut pending: PendingDevice = crate::persistence::decode(&encode(memory)?)?;
-        pending.requester = memory.requester;
+        let mut pending: PendingDevice = crate::persistence::decode(&snapshot)?;
+        pending.requester = requester;
         let proposal = pending.proposal.as_ref().ok_or_else(missing)?;
         let ceremony_error = || Error::CeremonyRequired {
             proposal: proposal.id,
         };
+        let confirmation = confirmation.ok_or_else(ceremony_error)?;
+        let certificate = certificate.ok_or_else(ceremony_error)?;
         let public = self.active_device(confirmation.statement.device).await?;
         let owner: PrincipalId = self
             .db
@@ -307,6 +293,18 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(ceremony_error());
         }
         self.validate_plan(&decision.plan)?;
+        self.charge_device_write(confirmation.statement.device)
+            .await?;
+        let mut tx = self.begin_kt().await?;
+        let mut entries = self.pending_devices.lock().await;
+        let memory = entries.get_mut(&id.0).ok_or_else(missing)?;
+        // The immutable signatures and ceremony are checked before queueing. Recheck every
+        // mutable input after the writer fence before consuming this approval exactly once.
+        if encode(memory)? != snapshot || proposal.expiry <= self.clock.now() {
+            return Err(ceremony_error());
+        }
+        self.active_device(confirmation.statement.device).await?;
+
         let result = self
             .record_enrollment(&decision.plan, certificate, pending.ticket.id, &mut tx)
             .await?;
