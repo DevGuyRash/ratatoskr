@@ -1,7 +1,7 @@
 //! Sealed, ordered role membership and scoped mention lookup (§6.8). A retained epoch is
 //! immutable, so changing a role never changes who an earlier mention addressed.
 use crate::endpoint::Ctx;
-use crate::store::{Tx, kind};
+use crate::store::Tx;
 use crate::{Compose, Endpoint, MentionResult, OutboxId, Result, SdkError};
 use rtk_proto::{ControlPayload, Mention, MentionTarget, Payload, TextPayload};
 use rtk_types::{Outcome, PrincipalId, SpaceId, ThreadId};
@@ -12,6 +12,17 @@ pub(crate) const CONTROL: &str = "rtk-sdk.role-membership";
 const ROLE: &str = "mention-role";
 const CURRENT: &str = "mention-role-current";
 const PULL: &str = "mention-pull";
+const APPEARED: &str = "thread-participant";
+/// Authenticated author/thread metadata, independent of content or mention text. Retaining
+/// this does not retain content after a burn: headers already retain author and thread.
+pub(crate) fn track(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    sender: PrincipalId,
+) -> Result<()> {
+    tx.put(APPEARED, &rtk_codec::to_vec(&(space, thread, sender))?, &())
+}
 /// The reserved role for a group mention, carried using the core role-mention wire shape.
 pub const ALL_MEMBERS_ROLE: &str = "@all";
 
@@ -174,27 +185,15 @@ impl Endpoint {
             {
                 return Ok(MentionResult::Unresolved);
             }
-            let mut after = None;
-            loop {
-                let page = ctx.tx.scan_after::<crate::receive::MessageRecord>(
-                    kind::MESSAGE,
-                    space.as_bytes(),
-                    after.as_deref(),
-                    64,
-                )?;
-                if page.is_empty() {
-                    return Ok(MentionResult::Unresolved);
-                }
-                for (key, held) in page {
-                    if held.sender == target
-                        && held.has_content()
-                        && readable_threads.contains(&held.header.statement.thread)
-                    {
-                        return Ok(MentionResult::Valid);
-                    }
-                    after = Some(key);
+            for thread in readable_threads {
+                if ctx
+                    .tx
+                    .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)?
+                {
+                    return Ok(MentionResult::Valid);
                 }
             }
+            Ok(MentionResult::Unresolved)
         })
         .await
     }

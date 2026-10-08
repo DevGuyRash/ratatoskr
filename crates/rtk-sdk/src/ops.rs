@@ -290,6 +290,7 @@ pub(crate) fn apply_sequenced(
     history_only: bool,
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
+    crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::attachment::record(ctx.tx, message, body)?;
     crate::search::index(ctx.tx, message, body)?;
     crate::burn::track_quote(ctx.tx, message, body)?;
