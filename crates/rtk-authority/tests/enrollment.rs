@@ -337,6 +337,27 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     )
     .unwrap();
     let signed = Signed::sign(decision.certificate.clone(), &human_key).unwrap();
+    let future_confirmation = Signed::sign(
+        CeremonyConfirmation {
+            confirmed_at: f.clock.now().saturating_add(DurationMs::from_millis(1)),
+            ..confirmation.statement.clone()
+        },
+        &human_key,
+    )
+    .unwrap();
+    assert_eq!(
+        a.approve_device_code(
+            code.ticket.id,
+            Some(future_confirmation),
+            Some(signed.clone())
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::CeremonyRequired
+    );
+    assert_eq!(a.journal_head().await.unwrap(), before_code);
+
     let result = a
         .approve_device_code(code.ticket.id, Some(confirmation), Some(signed))
         .await

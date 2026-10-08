@@ -299,7 +299,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let memory = entries.get_mut(&id.0).ok_or_else(missing)?;
         // The immutable signatures and ceremony are checked before queueing. Recheck every
         // mutable input after the writer fence before consuming this approval exactly once.
-        if encode(memory)? != snapshot || proposal.expiry <= self.clock.now() {
+        if encode(memory)? != snapshot
+            || proposal.expiry <= self.clock.now()
+            || c.confirmed_at > self.clock.now()
+        {
             return Err(ceremony_error());
         }
         self.active_device(confirmation.statement.device).await?;
