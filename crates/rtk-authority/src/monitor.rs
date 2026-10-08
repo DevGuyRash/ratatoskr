@@ -425,7 +425,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .sign(StatusHighWater {
                 principal,
                 key: id,
-                polled_at: commit_now,
+                polled_at: fetch_now,
                 sources: observed,
                 advisory_only: watch.registration.sources.iter().any(|s| {
                     matches!(
@@ -436,7 +436,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             })
             .await?;
         watch.high_water = Some(watermark.clone());
-        watch.next_attempt = commit_now
+        watch.next_attempt = fetch_now
             .checked_add(watch.registration.polling)
             .ok_or_else(denied)?;
         tx.changes.push(self.db.change(wk, &watch).await?);

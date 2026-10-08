@@ -134,6 +134,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     .unwrap();
     let network = rtk_net::Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls);
     let body = b"published key status document";
+    let fetch_clock = f.clock.clone();
     let sink = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()))
@@ -145,6 +146,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             header.push(stream.read_u8().await.unwrap());
             assert!(header.len() < 8192);
         }
+        fetch_clock.advance(DurationMs::from_millis(160_000));
         stream
             .write_all(
                 format!(
@@ -221,9 +223,11 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         status.warning(),
         Some("An external revocation could be unseen.")
     );
+    let fetch_start = f.clock.now();
     let watermark = a.poll_external_key(principal, id, &network).await.unwrap();
     watermark.verify(&f.config.statement.authority.key).unwrap();
     assert!(watermark.statement.advisory_only);
+    assert_eq!(watermark.statement.polled_at, fetch_start);
     assert_eq!(watermark.statement.sources, vec![sha256(body)]);
     tokio::time::timeout(std::time::Duration::from_secs(5), sink)
         .await
@@ -240,8 +244,11 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         a.external_status(principal, id).await.unwrap().high_water,
         Some(watermark)
     );
-    f.clock
-        .advance(DurationMs::from_hours(24).saturating_add(DurationMs::from_millis(1)));
+    f.clock.set(
+        fetch_start
+            .saturating_add(DurationMs::from_hours(24))
+            .saturating_add(DurationMs::from_millis(1)),
+    );
     assert_eq!(
         binding
             .state(
