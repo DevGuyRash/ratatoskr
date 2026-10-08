@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod consent;
+pub mod diagram;
 pub mod explain;
 pub mod preflight;
 
