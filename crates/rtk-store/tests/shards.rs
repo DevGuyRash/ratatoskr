@@ -1,0 +1,254 @@
+#[path = "../../rtk-proto/tests/common/mod.rs"]
+mod fixtures;
+use rtk_proto::BrokerId;
+use rtk_store::*;
+use rtk_types::{DeviceId, Generation, Seq, SpaceId};
+#[tokio::test]
+async fn hot_space_move_resumes_after_interruptions_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("shared.db"), dir.path().join("hot.db")];
+    let source = SqlitePrimaryStore::open(&paths[0]).unwrap();
+    let target = SqlitePrimaryStore::open(&paths[1]).unwrap();
+    let router = SqliteShardRouter::new(vec![source.clone()]).unwrap();
+    let space = SpaceId::from_bytes([1; 16]);
+    let quiet = SpaceId::from_bytes([2; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    for s in [space, quiet] {
+        source
+            .advance_generation(s, lease.generation, lease.holder)
+            .await
+            .unwrap();
+    }
+    let mut tx = router
+        .route(space)
+        .await
+        .unwrap()
+        .sequenced(space, lease)
+        .await
+        .unwrap();
+    tx.append_ciphertext(DedupKey([1; 32]), vec![1])
+        .await
+        .unwrap();
+    tx.queue_pointer(QueuePointer {
+        recipient: DeviceId::from_bytes([3; 16]),
+        seq: Seq(1),
+    })
+    .await
+    .unwrap();
+    tx.set_cursor(DeviceId::from_bytes([3; 16]), Seq(1))
+        .await
+        .unwrap();
+    tx.put(StateTable::Registers, DedupKey([4; 32]), vec![4])
+        .await
+        .unwrap();
+    tx.put(StateTable::LabelHistory, DedupKey([5; 32]), vec![5])
+        .await
+        .unwrap();
+    tx.put(StateTable::ExposureMarks, DedupKey([6; 32]), vec![6])
+        .await
+        .unwrap();
+    let record = fixtures::attempt_record();
+    let claim = SeqClaim {
+        request: record.request_id,
+        generation: record.claim_generation,
+        executor: record.executor,
+        executor_key: fixtures::keys().device.verifying_key(),
+        effect_class: record.effect_class,
+        claimable_at: record.time,
+        closed_at: None,
+    };
+    tx.put_claim(claim.clone()).await.unwrap();
+    tx.put_dedup(DedupKey([10; 32]), vec![10]).await.unwrap();
+    tx.commit().await.unwrap();
+    let journal = SqliteJournalStore::in_memory().unwrap();
+    journal
+        .advance_generation(Scope::Space(space), lease.generation, lease.holder)
+        .await
+        .unwrap();
+    fn apply<'a, T: ApplyTxn>(tx: &'a mut T, e: &'a JournalEntry) -> ApplyFuture<'a> {
+        Box::pin(async move { tx.put(e.dedup_key(), e.body().to_vec()).await })
+    }
+    commit_journal_first(
+        &source,
+        &journal,
+        JournalKind::Authority,
+        lease,
+        (Scope::Space(space), DedupKey([7; 32]), vec![7]),
+        |_| Box::pin(async { Ok(()) }),
+        &apply,
+    )
+    .await
+    .unwrap();
+    rtk_env::failpoints::set("sqlite.move_after_copy", rtk_env::failpoints::Action::Error);
+    assert!(source.move_space_to(&target, space, lease).await.is_err());
+    rtk_env::failpoints::remove("sqlite.move_after_copy");
+    assert!(target.sequenced(space, lease).await.is_err());
+    // The old shard can progress before cutover; a retry must copy the newer state.
+    let mut tx = source.sequenced(space, lease).await.unwrap();
+    tx.append_ciphertext(DedupKey([8; 32]), vec![8])
+        .await
+        .unwrap();
+    tx.put(StateTable::LabelHistory, DedupKey([8; 32]), vec![8])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    rtk_env::failpoints::set(
+        "sqlite.move_after_retire",
+        rtk_env::failpoints::Action::Error,
+    );
+    assert!(source.move_space_to(&target, space, lease).await.is_err());
+    rtk_env::failpoints::remove("sqlite.move_after_retire");
+    assert!(source.sequenced(space, lease).await.is_err());
+    assert!(target.sequenced(space, lease).await.is_err());
+    drop(router);
+    drop(source);
+    drop(target);
+    let source = SqlitePrimaryStore::open(&paths[0]).unwrap();
+    let target = SqlitePrimaryStore::open(&paths[1]).unwrap();
+    let router = SqliteShardRouter::new(vec![source.clone()]).unwrap();
+    source.move_space_to(&target, space, lease).await.unwrap();
+    assert!(
+        source
+            .advance_generation(space, Generation(2), lease.holder)
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .begin_apply(JournalKind::Authority, Scope::Space(space), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        target
+            .read_space_from(quiet, Seq(0), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        target
+            .state(
+                JournalKind::Authority,
+                Scope::Space(space),
+                DedupKey([7; 32])
+            )
+            .await
+            .unwrap(),
+        Some(vec![7])
+    );
+    assert_eq!(
+        target
+            .applied_head(JournalKind::Authority, Scope::Space(space))
+            .await
+            .unwrap()
+            .position,
+        1
+    );
+    drop(router);
+    drop(source);
+    drop(target);
+    let source = SqlitePrimaryStore::open(&paths[0]).unwrap();
+    let router = SqliteShardRouter::new(vec![source]).unwrap();
+    let hot = router.route(space).await.unwrap();
+    assert_eq!(
+        hot.label_records(space, LabelRecordKind::History, 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        hot.label_records(space, LabelRecordKind::Exposure, 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut tx = hot.sequenced(space, lease).await.unwrap();
+    assert_eq!(tx.get_claim(claim.request).await.unwrap(), Some(claim));
+    assert_eq!(
+        tx.get_dedup(DedupKey([10; 32])).await.unwrap(),
+        Some(vec![10])
+    );
+    assert_eq!(
+        tx.queue(DeviceId::from_bytes([3; 16])).await.unwrap(),
+        vec![Seq(1)]
+    );
+    assert_eq!(
+        tx.get_cursor(DeviceId::from_bytes([3; 16])).await.unwrap(),
+        Some(Seq(1))
+    );
+    assert_eq!(
+        tx.get(StateTable::Registers, DedupKey([4; 32]))
+            .await
+            .unwrap(),
+        Some(vec![4])
+    );
+    assert_eq!(
+        tx.append_ciphertext(DedupKey([1; 32]), vec![1])
+            .await
+            .unwrap()
+            .seq,
+        Seq(1)
+    );
+    assert_eq!(
+        tx.append_ciphertext(DedupKey([9; 32]), vec![9])
+            .await
+            .unwrap()
+            .seq,
+        Seq(3)
+    );
+    // A held hot-space writer must no longer occupy the quiet space's database.
+    let quiet_store = router.route(quiet).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut quiet_tx = quiet_store.sequenced(quiet, lease).await.unwrap();
+        quiet_tx
+            .append_ciphertext(DedupKey([1; 32]), vec![1])
+            .await
+            .unwrap();
+        quiet_tx.commit().await.unwrap();
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        hot.read_space_from(space, Seq(0), 10).await.unwrap().len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn moving_behind_a_group_copies_every_acknowledged_write() {
+    use std::{future::Future, task::Poll};
+    let dir = tempfile::tempdir().unwrap();
+    let source = SqlitePrimaryStore::open(dir.path().join("source.db")).unwrap();
+    let target = SqlitePrimaryStore::open(dir.path().join("target.db")).unwrap();
+    let space = SpaceId::from_bytes([1; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    source
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let blocker = source.sequenced(space, lease).await.unwrap();
+    let mut write = Box::pin(async {
+        let mut tx = source.sequenced(space, lease).await.unwrap();
+        tx.append_ciphertext(DedupKey([1; 32]), vec![1])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    let mut moving = Box::pin(source.move_space_to(&target, space, lease));
+    std::future::poll_fn(|cx| {
+        assert!(write.as_mut().poll(cx).is_pending());
+        assert!(moving.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    blocker.commit().await.unwrap();
+    let (_, moved) = tokio::join!(write, moving);
+    moved.unwrap();
+    let rows = target.read_space_from(space, Seq(0), 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ciphertext, vec![1]);
+}

@@ -10,13 +10,16 @@ use rtk_proto::{BrokerId, DedupKey, JournalEntry, Scope};
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+mod shards;
+pub use shards::SqliteShardRouter;
 use std::sync::{Arc, Mutex};
 
 /// One shard. Clone shares its bounded writer and WAL reader pool.
 #[derive(Clone)]
 pub struct SqlitePrimaryStore {
     database: Database,
+    path: Option<PathBuf>,
     weights: Arc<Mutex<BTreeMap<SpaceId, u16>>>,
 }
 impl SqlitePrimaryStore {
@@ -27,8 +30,14 @@ impl SqlitePrimaryStore {
         Self::new(None)
     }
     fn new(path: Option<&Path>) -> StoreResult<Self> {
+        let database = Database::open(path, migrate)?;
+        let path = path
+            .map(std::fs::canonicalize)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Self {
-            database: Database::open(path, migrate)?,
+            database,
+            path,
             weights: Arc::default(),
         })
     }
@@ -55,7 +64,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         self.database
             .read(move |db| {
                 let mut q = db
-                    .prepare("SELECT space_id,key,generation,value FROM claims")
+                    .prepare("SELECT space_id,key,generation,value FROM claims WHERE NOT EXISTS(SELECT 1 FROM space_moves WHERE space_moves.space_id=claims.space_id AND phase!='active')")
                     .map_err(sqlite_error)?;
                 let rows = q
                     .query_map([], |r| {
@@ -96,6 +105,7 @@ impl PrimaryStore for SqlitePrimaryStore {
     async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
         self.database
             .write(Scope::Space(space), move |db| {
+                check_active_space(db, space)?;
                 db.execute(
                     "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
                     params![space.as_bytes(), [0u8; 32]],
@@ -112,6 +122,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         holder: BrokerId,
     ) -> StoreResult<()> {
         self.database.write(Scope::Space(space), move |db| {
+            check_active_space(db,space)?;
             let current: Option<(i64, Vec<u8>)> = db.query_row("SELECT generation,holder_id FROM sequencer WHERE space_id=?1", [space.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(sqlite_error)?;
             if let Some((old, owner)) = current {
                 let old = Generation(i64_u64(old, "generation")?);
@@ -128,6 +139,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         max: usize,
     ) -> StoreResult<Vec<SequencedItem>> {
         self.database.read(move |db| {
+            check_active_space(db,space)?;
             let mut query = db.prepare("SELECT seq,generation,dedup_key,ciphertext FROM space_log WHERE space_id=?1 AND seq>=?2 AND burned=0 ORDER BY seq LIMIT ?3").map_err(sqlite_error)?;
             let rows = query.query_map(params![space.as_bytes(), u64_i64(from.0,"sequence")?, i64::try_from(max).unwrap_or(i64::MAX)], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(sqlite_error)?;
             rows.map(|r| { let (seq,generation,key,ciphertext)=r.map_err(sqlite_error)?; Ok(SequencedItem { space, seq:Seq(i64_u64(seq,"sequence")?),generation:Generation(i64_u64(generation,"generation")?),dedup_key:DedupKey(key.try_into().map_err(|_| StoreError::Invalid("dedup key length".into()))?),ciphertext }) }).collect()
@@ -366,6 +378,10 @@ impl SequencedTxn for SqliteSequencedTxn {
     }
 }
 fn check_fence(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreResult<()> {
+    check_active_space(db, space)?;
+    check_lease(db, space, lease)
+}
+fn check_lease(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreResult<()> {
     let row: Option<(i64, Vec<u8>)> = db
         .query_row(
             "SELECT generation,holder_id FROM sequencer WHERE space_id=?1",
@@ -402,6 +418,7 @@ impl JournalApplier for SqlitePrimaryStore {
             .database
             .session(scope, 1, move |db| {
                 if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
                     db.execute(
                         "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
                         params![space.as_bytes(), [0u8; 32]],
@@ -650,7 +667,8 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
             .map_err(sqlite_error)?;
     let connection = &transaction;
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
+        "CREATE TABLE IF NOT EXISTS space_moves(space_id BLOB PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('incoming','retired','active')));
+         CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
          INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
          CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS space_log(space_id BLOB NOT NULL, seq INTEGER NOT NULL, generation INTEGER NOT NULL, dedup_key BLOB NOT NULL, ciphertext BLOB NOT NULL, burned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(space_id, seq), UNIQUE(space_id, dedup_key));
@@ -812,5 +830,20 @@ impl crate::RestoreStore for SqlitePrimaryStore {
                 crate::restore_refusal_from_record(value.as_deref())
             })
             .await
+    }
+}
+
+fn check_active_space(db: &Connection, space: SpaceId) -> StoreResult<()> {
+    let inactive: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM space_moves WHERE space_id=?1 AND phase!='active')",
+            [space.as_bytes()],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_error)?;
+    if inactive {
+        Err(StoreError::Fenced)
+    } else {
+        Ok(())
     }
 }

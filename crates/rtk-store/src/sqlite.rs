@@ -39,6 +39,7 @@ struct Completed {
 struct Work {
     scope: Scope,
     weight: u16,
+    isolated: bool,
     run: Box<dyn FnOnce(&Connection) -> Completed + Send>,
 }
 struct Owner {
@@ -117,10 +118,26 @@ impl Database {
         scope: Scope,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
+        self.write_inner(scope, false, operation).await
+    }
+    pub async fn write_isolated<T: Send + 'static>(
+        &self,
+        scope: Scope,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        self.write_inner(scope, true, operation).await
+    }
+    async fn write_inner<T: Send + 'static>(
+        &self,
+        scope: Scope,
+        isolated: bool,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
         let (reply, response) = oneshot::channel();
         self.submit(Work {
             scope,
             weight: 1,
+            isolated,
             run: Box::new(move |db| {
                 let result = operation(db);
                 Completed {
@@ -169,11 +186,28 @@ impl Database {
         weight: u16,
         check: impl FnOnce(&Connection) -> StoreResult<()> + Send + 'static,
     ) -> StoreResult<Session> {
+        self.session_inner(scope, weight, false, check).await
+    }
+    pub async fn isolated_session(
+        &self,
+        scope: Scope,
+        check: impl FnOnce(&Connection) -> StoreResult<()> + Send + 'static,
+    ) -> StoreResult<Session> {
+        self.session_inner(scope, 1, true, check).await
+    }
+    async fn session_inner(
+        &self,
+        scope: Scope,
+        weight: u16,
+        isolated: bool,
+        check: impl FnOnce(&Connection) -> StoreResult<()> + Send + 'static,
+    ) -> StoreResult<Session> {
         let (sender, mut receiver) = mpsc::channel(1);
         let (ready, waiting) = oneshot::channel();
         self.submit(Work {
             scope,
             weight: weight.max(1),
+            isolated,
             run: Box::new(move |db| {
                 let checked = check(db);
                 let valid = checked.is_ok();
@@ -285,17 +319,23 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
             let mut finished = Vec::new();
             let mut count = 0;
             let mut healthy = true;
-            while count < BATCH {
+            'batch: while count < BATCH {
                 let Some(scope) = rotation.pop_front() else {
                     break;
                 };
+                let mut isolated_done = false;
                 if let Some(queue) = queues.get_mut(&scope) {
                     let weight = queue.front().map_or(1, |w| w.weight) as usize;
                     for _ in 0..weight.min(BATCH - count) {
+                        if count > 0 && queue.front().is_some_and(|w| w.isolated) {
+                            rotation.push_front(scope);
+                            break 'batch;
+                        }
                         let Some(work) = queue.pop_front() else {
                             break;
                         };
                         count += 1;
+                        isolated_done = work.isolated;
                         if tx.execute_batch("SAVEPOINT rtk_work").is_err() {
                             healthy = false;
                             break;
@@ -312,6 +352,9 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                             break;
                         }
                         finished.push(completed.finish);
+                        if isolated_done {
+                            break;
+                        }
                     }
                     if !queue.is_empty() {
                         rotation.push_back(scope);
@@ -319,7 +362,7 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                         queues.remove(&scope);
                     }
                 }
-                if !healthy {
+                if !healthy || isolated_done {
                     break;
                 }
             }
