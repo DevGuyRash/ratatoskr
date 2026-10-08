@@ -346,6 +346,21 @@ pub fn evaluate_link(
             LinkForbiddenReason::ConsumingGet,
         ));
     }
+    if matches!(request.level, LinkLevel::L1 | LinkLevel::L2)
+        && matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+    {
+        if request.target_locked {
+            return Err(PolicyError::LinkForbidden(
+                LinkForbiddenReason::JoinLockedSpace,
+            ));
+        }
+        if request.target_host_confidential && !request.approve_on_redeem {
+            return Err(PolicyError::LinkForbidden(
+                LinkForbiddenReason::JoinHostConfidentialWithoutApproval,
+            ));
+        }
+    }
+
     // §13.5: R2 can decrypt object boxes; membership and enrollment require the native R3 path.
     if matches!(request.level, LinkLevel::L1 | LinkLevel::L2)
         && matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
@@ -388,19 +403,6 @@ pub fn evaluate_link(
             verdict: LinkVerdict::NotAvailable,
             label: None,
         });
-    }
-
-    if matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
-        if request.target_locked {
-            return Err(PolicyError::LinkForbidden(
-                LinkForbiddenReason::JoinLockedSpace,
-            ));
-        }
-        if request.target_host_confidential && !request.approve_on_redeem {
-            return Err(PolicyError::LinkForbidden(
-                LinkForbiddenReason::JoinHostConfidentialWithoutApproval,
-            ));
-        }
     }
 
     match request.level {
