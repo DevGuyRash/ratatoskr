@@ -1,5 +1,6 @@
 use crate::authority::Right;
 use crate::error::{LinkForbiddenReason, PolicyError};
+use crate::operation::OperationRegistry;
 use rtk_types::{Confidentiality, LinkLevel, ReachClass, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -181,8 +182,8 @@ pub struct LinkDecision {
 }
 
 /// Rights that no link may ever grant.
-pub fn link_rights_ceiling() -> BTreeSet<Right> {
-    [
+pub fn link_rights_ceiling(registry: &OperationRegistry) -> BTreeSet<Right> {
+    let mut ceiling: BTreeSet<_> = [
         "invite",
         "admit",
         "declassify",
@@ -201,28 +202,55 @@ pub fn link_rights_ceiling() -> BTreeSet<Right> {
         "secret:share",
         "call:start",
         "template:apply",
+        "webhook:*",
+        "link:create:*",
+        "role:*",
+        "wake:*",
     ]
     .into_iter()
     .map(Right::literal)
-    .collect()
+    .collect();
+    ceiling.extend(
+        registry
+            .descriptors()
+            .filter(|descriptor| descriptor.op_class != rtk_types::OpClass::Inform)
+            .flat_map(|descriptor| descriptor.required_rights.iter())
+            .filter(|right| right.as_str() != "send")
+            .cloned(),
+    );
+    ceiling
 }
 
 /// Whether a candidate right is on the link ceiling list.
-pub fn link_grants_allowed(rights: &BTreeSet<Right>) -> bool {
-    let ceiling = link_rights_ceiling();
+pub fn link_grants_allowed(registry: &OperationRegistry, rights: &BTreeSet<Right>) -> bool {
+    let ceiling = link_rights_ceiling(registry);
     rights.iter().all(|right| {
-        !ceiling.contains(right)
-            && !right.as_str().starts_with("spend:")
-            && !right.as_str().starts_with("link:create:")
-            && !right.as_str().starts_with("webhook:register:")
-            && !right.as_str().starts_with("wake:")
-            && !right.as_str().starts_with("role:")
-            && !right.as_str().starts_with("call:")
+        // §13.5 explicitly gives link guests the named-thread send right.
+        right.as_str() == "send"
+            || (!ceiling
+                .iter()
+                .any(|denied| denied.covers(right) || right.covers(denied))
+                && registry.descriptors().any(|descriptor| {
+                    descriptor
+                        .required_rights
+                        .iter()
+                        .any(|required| right.covers(required))
+                })
+                && !registry.descriptors().any(|descriptor| {
+                    descriptor.op_class != rtk_types::OpClass::Inform
+                        && descriptor
+                            .required_rights
+                            .iter()
+                            .any(|required| right.covers(required))
+                }))
     })
 }
 
 /// Evaluate all cells of §13.6 in a fail-closed order.
-pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError> {
+pub fn evaluate_link(
+    registry: &OperationRegistry,
+    request: &LinkRequest,
+) -> Result<LinkDecision, PolicyError> {
     if !request.creator_present {
         return Ok(LinkDecision {
             verdict: LinkVerdict::NotProvided,
@@ -260,7 +288,8 @@ pub fn evaluate_link(request: &LinkRequest) -> Result<LinkDecision, PolicyError>
             });
         }
     }
-    if !request.ceiling_rights.is_empty() && !link_grants_allowed(&request.ceiling_rights) {
+    if !request.ceiling_rights.is_empty() && !link_grants_allowed(registry, &request.ceiling_rights)
+    {
         return Err(PolicyError::LinkForbidden(
             LinkForbiddenReason::CeilingRight,
         ));

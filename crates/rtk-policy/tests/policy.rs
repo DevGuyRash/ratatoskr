@@ -1192,7 +1192,9 @@ fn link_verdicts_and_template_floor() {
         ..Default::default()
     };
     assert!(matches!(
-        evaluate_link(&request).unwrap().verdict,
+        evaluate_link(&OperationRegistry::core(), &request)
+            .unwrap()
+            .verdict,
         LinkVerdict::SafeOnOpeningPath
     ));
     let forbidden = LinkRequest {
@@ -1200,7 +1202,9 @@ fn link_verdicts_and_template_floor() {
         ..request
     };
     assert_eq!(
-        evaluate_link(&forbidden).unwrap_err().outcome(),
+        evaluate_link(&OperationRegistry::core(), &forbidden)
+            .unwrap_err()
+            .outcome(),
         rtk_types::Outcome::PolicyDenied
     );
     let rights = [right("declassify")].into_iter().collect();
@@ -1248,7 +1252,7 @@ fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
         }),
         ..Default::default()
     };
-    assert!(evaluate_link(&l3).is_ok());
+    assert!(evaluate_link(&OperationRegistry::core(), &l3).is_ok());
     let join = LinkRequest {
         level: LinkLevel::L1,
         verb: LinkVerb::JoinGuest,
@@ -1258,13 +1262,13 @@ fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
         author_allows: true,
         ..Default::default()
     };
-    assert!(evaluate_link(&join).is_ok());
+    assert!(evaluate_link(&OperationRegistry::core(), &join).is_ok());
     let host_confidential = LinkRequest {
         target_host_confidential: true,
         ..join.clone()
     };
     assert!(matches!(
-        evaluate_link(&host_confidential),
+        evaluate_link(&OperationRegistry::core(), &host_confidential),
         Err(PolicyError::LinkForbidden(
             LinkForbiddenReason::JoinHostConfidentialWithoutApproval
         ))
@@ -1279,11 +1283,15 @@ fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
         ..Default::default()
     };
     assert_eq!(
-        evaluate_link(&server_passphrase).unwrap().verdict,
+        evaluate_link(&OperationRegistry::core(), &server_passphrase)
+            .unwrap()
+            .verdict,
         LinkVerdict::LabeledDowngrade("access control only".to_owned())
     );
     assert_eq!(
-        evaluate_link(&join).unwrap().verdict,
+        evaluate_link(&OperationRegistry::core(), &join)
+            .unwrap()
+            .verdict,
         LinkVerdict::LabeledDowngrade("open-sealed while live".to_owned())
     );
     let l0_join = LinkRequest {
@@ -1295,7 +1303,9 @@ fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
         ..Default::default()
     };
     assert!(matches!(
-        evaluate_link(&l0_join).unwrap().verdict,
+        evaluate_link(&OperationRegistry::core(), &l0_join)
+            .unwrap()
+            .verdict,
         LinkVerdict::NotAvailable
     ));
 }
@@ -1484,7 +1494,10 @@ fn link_verdict_table_covers_all_normative_cells() {
 
     assert_eq!(rows.len(), 26);
     for (number, request, expected) in rows {
-        match (evaluate_link(&request), expected) {
+        match (
+            evaluate_link(&OperationRegistry::core(), &request),
+            expected,
+        ) {
             (Ok(actual), Expected::Verdict(expected)) => {
                 assert_eq!(actual.verdict, expected, "cell {number}")
             }

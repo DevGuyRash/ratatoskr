@@ -371,7 +371,7 @@ pub fn verify_capability(
     if matches!(
         claims.bearer_class,
         Some(BearerClass::Link | BearerClass::Gateway)
-    ) && !crate::links::link_grants_allowed(&claims.rights)
+    ) && !crate::links::link_grants_allowed(registry, &claims.rights)
     {
         return Err(PolicyError::PolicyDenied);
     }
@@ -495,7 +495,7 @@ fn validate_claims(
     if matches!(
         claims.bearer_class,
         Some(BearerClass::Link | BearerClass::Gateway)
-    ) && !crate::links::link_grants_allowed(&claims.rights)
+    ) && !crate::links::link_grants_allowed(registry, &claims.rights)
     {
         return Err(PolicyError::PolicyDenied);
     }
