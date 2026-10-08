@@ -1609,7 +1609,7 @@ fn security_answer_constructors_bind_questions_and_normative_text() {
 
 #[test]
 fn normative_catalogs_and_status_registries_are_complete() {
-    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 24);
+    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 26);
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
@@ -2203,4 +2203,20 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
             .is_err()
     );
     assert_eq!(live, replayed);
+}
+
+#[test]
+fn recording_and_backup_exposures_describe_the_recorded_content() {
+    let recording = rtk_labels::catalog::path_for(&DisclosurePath::CallRecording).unwrap();
+    assert!(recording.exposed.contains("recorded media"));
+    assert_eq!(
+        recording.relation,
+        rtk_labels::catalog::ExposureRelation::DeclaredRecipient
+    );
+    let backup = rtk_labels::catalog::path_for(&DisclosurePath::Backup).unwrap();
+    assert!(backup.exposed.contains("backup contents"));
+    assert_eq!(
+        backup.relation,
+        rtk_labels::catalog::ExposureRelation::DeclaredRecipient
+    );
 }

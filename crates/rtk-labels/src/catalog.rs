@@ -140,8 +140,6 @@ pub enum SecretApplicability {
     Veiled,
     TwinGated,
     PassThrough,
-    HostInvisible,
-    HostCapabilities,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +163,8 @@ pub enum ExposureKind {
     Notify,
     GatewayCustodian,
     ContainedUse,
+    CallRecording,
+    UserBackup,
     CallForwarding,
     OpaqueBackup,
     JoinRequest,
@@ -211,6 +211,22 @@ pub struct ExposurePathDef {
     pub default: ExposureDefault,
 }
 pub const EXPOSURE_PATHS: &[ExposurePathDef] = &[
+    ExposurePathDef {
+        kind: ExposureKind::CallRecording,
+        feature: "Call recording (§7.10)",
+        exposed: "The recorded media",
+        recipients: "The recording recipient and its declared services",
+        relation: ExposureRelation::DeclaredRecipient,
+        default: ExposureDefault::Off,
+    },
+    ExposurePathDef {
+        kind: ExposureKind::UserBackup,
+        feature: "User-opted-in endpoint backup (§7.9, §7.10)",
+        exposed: "The opted-in backup contents, encrypted under the user's backup key",
+        recipients: "Holders of the user's backup key; the storage provider holds ciphertext",
+        relation: ExposureRelation::DeclaredRecipient,
+        default: ExposureDefault::Off,
+    },
     ExposurePathDef {
         kind: ExposureKind::SealedLink,
         feature: "Sealed link, L1 or L2 (§13.5), including pastes (§13.10)",
@@ -428,8 +444,8 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
         DisclosurePath::Snapshot => ExposureKind::SealedLink,
         DisclosurePath::Report => ExposureKind::Report,
         DisclosurePath::GatewayRead => ExposureKind::GatewayLink,
-        DisclosurePath::CallRecording => ExposureKind::CallForwarding,
-        DisclosurePath::Backup => ExposureKind::OpaqueBackup,
+        DisclosurePath::CallRecording => ExposureKind::CallRecording,
+        DisclosurePath::Backup => ExposureKind::UserBackup,
     };
     EXPOSURE_PATHS
         .iter()
