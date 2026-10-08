@@ -6,6 +6,7 @@
 //! cursor, so a lagging recipient never makes broker memory grow (§15.2).
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,7 @@ use rtk_proto::{Frame, SessionId};
 use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 use tokio::sync::mpsc;
 
+use crate::error::{BrokerError, BrokerResult};
 use crate::wire::{LogRecord, Recipient, ViewClass, classify};
 
 /// One committed space-log item with the frames each recipient class receives, signed once on
@@ -218,9 +220,69 @@ impl Closer {
 pub(crate) struct Hub {
     sessions: Mutex<HashMap<DeviceId, Vec<SessionLink>>>,
     duplicates: Mutex<std::collections::HashSet<DeviceId>>,
+    /// Where the flagged devices are recorded, so a restarted broker keeps refusing them.
+    record: Option<PathBuf>,
+    /// Serializes writes of the record.
+    writing: tokio::sync::Mutex<()>,
 }
 
 impl Hub {
+    /// A hub whose `device-duplicate` flags are kept in the file at `record` (one 16-byte
+    /// device ID after another), loaded now: a flagged device stays refused across restarts
+    /// until it is revoked. A damaged record refuses the start.
+    pub(crate) fn recorded(record: PathBuf) -> BrokerResult<Self> {
+        let duplicates = match std::fs::read(&record) {
+            Ok(bytes) if bytes.len() % 16 == 0 => bytes
+                .chunks_exact(16)
+                .filter_map(|chunk| <[u8; 16]>::try_from(chunk).ok())
+                .map(DeviceId::from_bytes)
+                .collect(),
+            Ok(_) => {
+                return Err(BrokerError::Config(format!(
+                    "the device-duplicate record {} is damaged",
+                    record.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => {
+                return Err(BrokerError::Config(format!(
+                    "cannot read {}: {error}",
+                    record.display()
+                )));
+            }
+        };
+        Ok(Self {
+            duplicates: Mutex::new(duplicates),
+            record: Some(record),
+            ..Self::default()
+        })
+    }
+
+    /// Write the flagged devices to the record, through a temporary file and a rename.
+    async fn persist(&self) {
+        let Some(record) = &self.record else {
+            return;
+        };
+        let _writing = self.writing.lock().await;
+        let snapshot: Vec<u8> = self
+            .duplicates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flat_map(|device| *device.as_bytes())
+            .collect();
+        let temporary = record.with_extension("partial");
+        let written = async {
+            tokio::fs::write(&temporary, &snapshot).await?;
+            tokio::fs::File::open(&temporary).await?.sync_all().await?;
+            tokio::fs::rename(&temporary, record).await
+        }
+        .await;
+        if let Err(error) = written {
+            tracing::warn!(%error, "the device-duplicate record was not written");
+        }
+    }
+
     /// Register a live session of `device`. When another session of the same device is still
     /// live (it answers a probe), every live session of the device is closed with
     /// `device-duplicate` and the device stays refused: two live copies of one device key mean a
@@ -257,20 +319,24 @@ impl Hub {
                     any_alive = true;
                 }
             }
-            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if any_alive {
-                if let Some(live) = sessions.remove(&device) {
-                    for other in live {
-                        other.closer.close(Outcome::DeviceDuplicate);
-                    }
+                let closed = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&device);
+                for other in closed.into_iter().flatten() {
+                    other.closer.close(Outcome::DeviceDuplicate);
                 }
                 self.duplicates
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(device);
                 tracing::warn!(%device, "two live sessions present one device key; both closed");
+                self.persist().await;
                 return Err(Outcome::DeviceDuplicate);
             }
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             // Every earlier session is gone: end them and try again.
             if let Some(live) = sessions.get_mut(&device) {
                 live.retain(|other| {

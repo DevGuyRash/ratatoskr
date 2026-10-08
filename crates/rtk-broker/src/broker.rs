@@ -226,7 +226,7 @@ where
             rates: self.rates,
             leases: self.leases,
             clock: self.clock,
-            hub: Default::default(),
+            hub: crate::hub::Hub::recorded(self.state_dir.join("device-duplicates"))?,
             registry: crate::policy::registry(),
             directory: Directory::default(),
             push: self.push,

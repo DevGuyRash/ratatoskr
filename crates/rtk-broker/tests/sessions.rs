@@ -251,6 +251,16 @@ async fn clones(env: Env) {
         .await
         .err();
     assert_eq!(again, Some(Outcome::DeviceDuplicate), "and stay refused");
+    broker.stop().await;
+    let broker = env.start(Start::default()).await;
+    let after_restart = Client::establish(broker.addr, &env.ca, &id, Binding::Exporter)
+        .await
+        .err();
+    assert_eq!(
+        after_restart,
+        Some(Outcome::DeviceDuplicate),
+        "even after a restart, until the device is revoked"
+    );
 
     // A dropped connection and an immediate reconnect.
     let id = env.org.identity();
