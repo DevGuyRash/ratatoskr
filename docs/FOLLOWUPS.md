@@ -15,3 +15,9 @@ Source review: `.git/verify-final-w1-rtk-labels.md` (final verification of wave1
 Source review: `.git/verify-final-w1-rtk-identity.md` (final verification of wave1/rtk-identity, merged as a minor carry-over).
 
 - **N24** (`rtk-identity`, `handles.rs` `ExternalRoleBinding::renew`, `tests/bindings.rs`): four renewal guards survive mutation because no test exercises them (`attestation.principal != self.principal`, `attestation.key != self.key`, `validity_start != attestation.validity_start`, `validity_start >= self.expiry`); extend `renewal_requires_exact_signed_interval_and_a_still_live_binding` with one renewal per guard (another principal, another external key expecting `PolicyDenied` with the binding unchanged, a `validity_start` equal to the old `expiry`, a `validity_start` that differs from the attestation's).
+
+## rtk-adapters
+
+Source review: `.git/verify-final-w2-rtk-adapters.md` (final verification of wave2/rtk-adapters, merged as a minor carry-over).
+
+- **N8** (`rtk-adapters`, `hooks.rs` `is_unrestricted_group`, `tests/hooks.rs`): only the restricted side of the matcher predicate that install and uninstall share is tested, so narrowing it to an absent `matcher` keeps every hooks test green while install would refuse an existing match-all group (`"matcher": "*"` or `""`) as a conflict and uninstall would leave this build's `rtk inbox` handler registered in it; add a test that, for both the Claude and the Codex file, installs over and uninstalls from `"*"` and `""` groups holding that handler (install unchanged, uninstall empties both groups' `hooks`).
