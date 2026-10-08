@@ -18,6 +18,28 @@ fn keys() -> SigningKeys {
 }
 
 #[tokio::test]
+async fn removed_and_expired_registrations_release_quota() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Ping, 1).await;
+    let mut registry = registration::Registry::new(1, 1).unwrap();
+    registry.insert(reg, f.clock.now()).unwrap();
+    registry.apply_authority(&rtk_proto::AuthorityEvent::RegistrationRemoved {
+        space: space(),
+        registration: RegistrationId::from_bytes([1; 16]),
+        kind: rtk_proto::RegistrationKind::Webhook,
+    });
+    let second = f.registration(registration::Kind::Ping, 2).await;
+    let expires = second.config().expires;
+    registry.insert(second, f.clock.now()).unwrap();
+    f.clock.set(expires);
+    let mut next = config(&f.origin.url, registration::Kind::Ping, 3);
+    next.expires = expires.saturating_add(DurationMs::from_days(1));
+    registry
+        .insert(f.with_config(next).await, f.clock.now())
+        .unwrap();
+}
+
+#[tokio::test]
 async fn queued_delivery_after_rotation_verifies_with_both_pinned_generations() {
     let f = Fixture::new().await;
     let mut reg = f.registration(registration::Kind::Egress, 1).await;
@@ -641,10 +663,13 @@ async fn registration_rights_effect_scope_and_quotas_are_enforced() {
     });
     assert_eq!(revoked.state(f.clock.now()), State::Removed);
     let mut registry = registration::Registry::new(2, 1).unwrap();
-    registry.insert(reg).unwrap();
+    registry.insert(reg, f.clock.now()).unwrap();
     assert_eq!(
         registry
-            .insert(f.registration(registration::Kind::Ping, 2).await)
+            .insert(
+                f.registration(registration::Kind::Ping, 2).await,
+                f.clock.now()
+            )
             .unwrap_err()
             .outcome(),
         Outcome::Overloaded

@@ -482,7 +482,12 @@ impl Registry {
             per_registrant,
         })
     }
-    pub fn insert(&mut self, registration: Registration) -> Result<()> {
+    pub fn insert(&mut self, registration: Registration, now: Timestamp) -> Result<()> {
+        self.entries
+            .retain(|_, entry| entry.state(now) != State::Removed);
+        if registration.state(now) == State::Removed {
+            return Err(Error::policy("registration not live"));
+        }
         let config = registration.config();
         if self.entries.contains_key(&config.id) {
             return Err(Error::policy("registration id reused"));
