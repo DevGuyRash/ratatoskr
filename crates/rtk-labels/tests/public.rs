@@ -1654,3 +1654,151 @@ fn normative_catalogs_and_status_registries_are_complete() {
         expected_ids
     );
 }
+
+#[test]
+fn all_eighteen_security_answers_are_constructible() {
+    use rtk_labels::{QuestionId::*, SecurityAnswer as Answer, TypedAnswer, ux::*};
+    let label = labels::evaluate(&base_input(), Timestamp::UNIX_EPOCH);
+    let history = LabelHistory::new();
+    let objects =
+        DisclosureLedger::new(SpaceId::from_bytes([1; 16])).exported_objects(Timestamp::UNIX_EPOCH);
+    let view = guarantees::evaluate("receipts", &Bounds::ok(), &BTreeSet::new(), None).unwrap();
+    let answers = [
+        (Ux1, Answer::membership(MembershipEvent::NewPrincipal)),
+        (
+            Ux2,
+            pre_send(PreSendInput {
+                changes: vec![],
+                hold: false,
+                confirmed: false,
+                bridge: false,
+            }),
+        ),
+        (
+            Ux3,
+            Answer::confidentiality(&label, &history, "declared".into(), &objects),
+        ),
+        (
+            Ux4,
+            Answer::conversation(ConversationAnswer::direct("peer")),
+        ),
+        (Ux5, visibility(Visibility::Private)),
+        (Ux6, disclosure(vec!["sink".into()])),
+        (
+            Ux7,
+            Answer::link(LinkAnswer {
+                level: "L1".into(),
+                verb: "view".into(),
+                retrieval_mode: "once".into(),
+                expiry: Timestamp::from_millis(10),
+                uses: "one".into(),
+                shortener_sees_clicks: false,
+                readers: "key holders".into(),
+                host_proof_paths: vec!["native".into()],
+            }),
+        ),
+        (
+            Ux8,
+            Answer::secret(SecretAnswer::from_input(SecretAnswerInput {
+                mode: "S2".into(),
+                use_class: "MRA-1".into(),
+                custodian_class: "SC-1".into(),
+                attestation: "fresh".into(),
+                enforcement_paths: vec![],
+                bits_spent: 0,
+                bits_remaining: Some(48),
+                lifetime_cap: 48,
+                wording: SecretUseWording::KeyBound,
+            })),
+        ),
+        (
+            Ux9,
+            Answer::consent(ConsentAnswer {
+                rules: vec![],
+                disclosed_to_host: vec![],
+                role_growth: vec![],
+                bridge_opt_ins: vec![],
+                controller_separation: ControllerSeparation::Cc1,
+            }),
+        ),
+        (
+            Ux10,
+            Answer::consent_self_loosening(ControllerSeparation::Cc1, false),
+        ),
+        (
+            Ux11,
+            Answer::controller(ControllerAnswer {
+                controllers: vec!["controller".into()],
+                threshold: 1,
+                pending_objection_until: None,
+                text: String::new(),
+            }),
+        ),
+        (
+            Ux12,
+            Answer::keys(KeyAnswer {
+                keys: vec!["recovery".into()],
+            }),
+        ),
+        (Ux13, verification(VerificationAnswer::Stale)),
+        (
+            Ux14,
+            Answer::burn(BurnAnswer {
+                accepted: true,
+                warning: Some("not guaranteed".into()),
+                outcome: None,
+            }),
+        ),
+        (
+            Ux15,
+            Answer::revocation(RevocationAnswer {
+                stopped_now: false,
+                stops_at: Some(Timestamp::from_millis(10)),
+                already_escaped: vec![],
+                rotate_at_source: true,
+            }),
+        ),
+        (
+            Ux16,
+            Answer::loss(LossAnswer {
+                statement: "content is unrecoverable".into(),
+                requires_acknowledgment: true,
+            }),
+        ),
+        (
+            Ux17,
+            Answer::outcome_unknown(UnknownAnswer {
+                attempts: vec!["attempt".into()],
+                evidence_gap: true,
+            }),
+        ),
+        (Ux18, Answer::guarantee(&view)),
+    ];
+    for (question, answer) in answers {
+        assert_eq!(answer.question(), question);
+        let encoded = rtk_codec::to_vec(&answer).unwrap();
+        assert_eq!(rtk_codec::from_slice::<Answer>(&encoded).unwrap(), answer);
+    }
+    for view in [
+        view,
+        guarantees::evaluate(
+            "host-confidentiality",
+            &Bounds::ok(),
+            &BTreeSet::from([guarantees::ConditionId::Parameter(Param::KtWitnessK)]),
+            None,
+        )
+        .unwrap(),
+    ] {
+        let answer = Answer::guarantee(&view);
+        let TypedAnswer::Guarantee(answer) = answer.answer() else {
+            panic!("UX-18 answer kind")
+        };
+        assert_eq!(answer.available, !view.is_unavailable());
+        assert_eq!(
+            answer.assurance,
+            view.assurance.map(|level| level.to_string())
+        );
+        assert_eq!(answer.reason, view.unavailable.map(|reason| reason.reason));
+        assert_eq!(answer.evidence, view.evidence);
+    }
+}

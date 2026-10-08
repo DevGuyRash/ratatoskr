@@ -327,6 +327,20 @@ pub struct SecurityAnswer {
     answer: TypedAnswer,
 }
 impl SecurityAnswer {
+    pub fn guarantee(view: &crate::guarantees::GuaranteeView) -> Self {
+        Self {
+            question: QuestionId::Ux18,
+            answer: TypedAnswer::Guarantee(GuaranteeAnswer {
+                available: !view.is_unavailable(),
+                assurance: view.assurance.map(|level| level.to_string()),
+                reason: view
+                    .unavailable
+                    .as_ref()
+                    .map(|unavailable| unavailable.reason.clone()),
+                evidence: view.evidence,
+            }),
+        }
+    }
     pub fn membership(event: MembershipEvent) -> Self {
         Self {
             question: QuestionId::Ux1,
