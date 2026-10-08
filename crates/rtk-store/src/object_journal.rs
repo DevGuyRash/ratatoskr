@@ -240,7 +240,7 @@ where
         }
         let commit_write = method == Method::PUT && key.ends_with("/head");
         let mut response = self.client.execute(signed).await.map_err(|error| {
-            if commit_write && !error.is_connect() && !error.is_builder() {
+            if commit_write && !error.is_builder() {
                 StoreError::CommitUnknown
             } else {
                 StoreError::Unavailable

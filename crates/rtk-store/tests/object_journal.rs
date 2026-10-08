@@ -252,3 +252,19 @@ async fn lost_object_head_cas_ack_is_unknown_and_retry_deduplicates() {
     task.abort();
     let _ = task.await;
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+    #[test]
+    fn malformed_retention_headers_never_qualify(value in "[a-z]{0,40}") {
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (endpoint,state,task,client)=fake_s3().await;
+            *state.retention_override.lock().unwrap()=Some(value);
+            let result=ObjectJournalStore::new_independent(client,&endpoint,sign,server::deployment()).await;
+            task.abort();let _=task.await;
+            proptest::prop_assert!(result.is_err());
+            Ok(())
+        })?;
+    }
+}

@@ -14,6 +14,7 @@ pub struct FakeStore {
     pub ignore_absence: Arc<std::sync::atomic::AtomicBool>,
     pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
     pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
+    pub retention_override: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
@@ -167,6 +168,8 @@ pub async fn fake_s3() -> (
                     response.push_str(&format!("ETag: {tag}\r\n"));
                 }
                 if let Some((mode,until)) = state.retention.lock().unwrap().get(&path) {
+                    let replacement=state.retention_override.lock().unwrap();
+                    let until=replacement.as_deref().unwrap_or(until);
                     response.push_str(&format!("x-amz-version-id: retained-version\r\nx-amz-object-lock-mode: {mode}\r\nx-amz-object-lock-retain-until-date: {until}\r\n"));
                 }
                 response.push_str("\r\n");
