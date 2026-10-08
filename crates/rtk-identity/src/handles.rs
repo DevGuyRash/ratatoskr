@@ -832,7 +832,6 @@ impl ExternalRoleBinding {
         attestation: IdentityAttestation,
         controller_set: &rtk_proto::ControllerSet,
         authorization: &SignedControllerStatement,
-        controller_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
         external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
         status_high_water: Timestamp,
         now: Timestamp,
@@ -859,7 +858,7 @@ impl ExternalRoleBinding {
                 .verify_ed25519(controller_key)
                 .unwrap_or(false)
                 && attestation
-                    .verify_external(key, controller_openpgp, external_openpgp)
+                    .verify_external(key, None, external_openpgp)
                     .is_ok()
             {
                 verified = true;
