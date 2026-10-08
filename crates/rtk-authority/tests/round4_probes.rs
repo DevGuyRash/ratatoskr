@@ -1140,6 +1140,71 @@ async fn probe_n4_existence_oracle_under_saturation() {
 
 /// Refused work must finish while an unrelated writer is held at its commit boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parent_ticket_quota_and_replay_refusals_do_not_wait_for_the_writer() {
+    // The round-6 held-writer probe, including a replay with budget still available.
+    for (issued, nonce, expected) in [
+        (1, 0, Outcome::CasConflict),
+        (5, 5, Outcome::Overloaded),
+        (5, 0, Outcome::Overloaded),
+    ] {
+        let mut f = Fixture::new();
+        let (a, p, enrolled) = observed_with(&mut f, 0, 2).await;
+        let (parent, key) = (&enrolled[0].0, &enrolled[0].1);
+        let (other, other_key) = (&enrolled[1].0, &enrolled[1].1);
+        let plan = f.plan(9, PrincipalKind::Agent);
+        for n in 0..issued {
+            let request = parent_request(parent, key, &plan, n, f.clock.now());
+            a.issue_parent_ticket(request, &mut f.rng).await.unwrap();
+        }
+        let request = parent_request(parent, key, &plan, nonce, f.clock.now());
+        let held = custodian(&mut f, other.certificate.statement.device, other_key);
+        p.pause_commit.store(true, Ordering::SeqCst);
+        let writer = tokio::spawn({
+            let a = a.clone();
+            async move { a.publish_custodian(held).await }
+        });
+        p.staged.notified().await;
+
+        // The RNG-borrowing future is not Send; run the caller on its own OS thread.
+        let early = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        let mut rng = SeededRng::from_u64(99);
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            a.issue_parent_ticket(request, &mut rng),
+                        )
+                        .await
+                        .map(|result| {
+                            result
+                                .map(|_| ())
+                                .map_err(|error| (error.outcome(), error.retry_after()))
+                        })
+                    })
+                })
+                .join()
+        });
+        // Release and join the writer even when the refusal timed out or the caller panicked.
+        p.resume.notify_one();
+        writer.await.unwrap().unwrap();
+        let retry_after =
+            (expected == Outcome::Overloaded).then_some(DurationMs::from_millis(60_000));
+        assert_eq!(
+            early
+                .unwrap()
+                .expect("refused parent ticket queued behind the held writer"),
+            Err((expected, retry_after))
+        );
+    }
+}
+
+/// Refused work must finish while an unrelated writer is held at its commit boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quota_and_signature_refusals_do_not_wait_for_the_writer() {
     let mut f = Fixture::new();
     let (a, p, enrolled) = observed_with(&mut f, 0, 1).await;

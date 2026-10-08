@@ -652,6 +652,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         // operation never recursively waits on its own FIFO lock.
         self.require_high_risk_identity(r.parent).await?;
         self.validate_plan(&r.request.plan)?;
+        self.charge_device_write(r.device).await?;
+        let nonce = key("parent-ticket-nonce", &(r.parent, r.nonce))?;
+        if self.db.raw(nonce).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
         let mut tx = self.begin_write().await?;
         // All mutable authorization and replay state is checked at the writer fence.
         // The checks above only reject bad requests before they enter the queue.
@@ -683,7 +688,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        let nonce = key("parent-ticket-nonce", &(r.parent, r.nonce))?;
         if self.db.raw(nonce).await?.is_some() {
             return Err(Error::Refused(Outcome::CasConflict));
         }
@@ -711,7 +715,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(tk).await?.is_some() {
             return Err(Error::Refused(Outcome::CasConflict));
         }
-        self.charge_device_write(r.device).await?;
         tx.changes.push(self.db.change(tk, &record).await?);
         tx.changes.push(self.db.change(nonce, &true).await?);
         self.db.commit(tx).await?;
