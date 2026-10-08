@@ -124,7 +124,7 @@ where
                 .map_err(|e| StoreError::Invalid(e.to_string()))?;
             apply(tx, &entry).await?;
             rtk_env::failpoint!("journal.after_domain_write")
-                .map_err(|_| StoreError::Unavailable)?;
+                .map_err(|_| StoreError::Backend("primary apply interrupted".into()))?;
             tx.record_applied(&entry).await?;
         }
         if tx.head().position == start.position {
@@ -175,17 +175,36 @@ where
     let (scope, key, body) = event;
     // Catch-up is already committed journal work. Persist it before evaluating the
     // new request, whose refusal/cancellation must not roll that recovery back.
-    let (mut tx, head) = loop {
+    let (mut tx, head, prior) = loop {
         let mut tx = primary.begin_apply(kind, scope, Some(lease)).await?;
         let head = journal.head(scope).await?;
+        let prior = journal.find_dedup(scope, key).await?;
         let behind = tx.head().position < head.position;
-        apply_to_head(&mut tx, journal, head, apply).await?;
+        let catchup_failure = |error| match (prior.is_some(), error) {
+            (true, _) => StoreError::CommitUnknown,
+            (false, StoreError::CommitUnknown) => StoreError::Unavailable,
+            (false, error) => error,
+        };
+        apply_to_head(&mut tx, journal, head, apply)
+            .await
+            .map_err(catchup_failure)?;
         if !behind {
-            break (tx, head);
+            break (tx, head, prior);
         }
-        tx.commit().await?;
+        // Only earlier journal work was applied. This request is still uncommitted unless
+        // its key was already present; do not report its outcome as ambiguous otherwise.
+        tx.commit().await.map_err(catchup_failure)?;
         // Reacquire the fence and re-read the head: another holder may have progressed.
     };
+    if let Some(entry) = prior {
+        if entry.position() > tx.head().position {
+            apply_to_head(&mut tx, journal, entry.head(), apply)
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
+        }
+        tx.commit().await.map_err(|_| StoreError::CommitUnknown)?;
+        return Ok(AppendOutcome::Deduplicated(entry));
+    }
     validate(&mut tx).await?;
     rtk_env::failpoint!("journal.before_append").map_err(|_| StoreError::Unavailable)?;
     let position = head
@@ -195,17 +214,19 @@ where
     let outcome = journal
         .append_cas(scope, position, lease, head.hash, key, body)
         .await?;
-    rtk_env::failpoint!("journal.after_append").map_err(|_| StoreError::Unavailable)?;
+    rtk_env::failpoint!("journal.after_append").map_err(|_| StoreError::CommitUnknown)?;
     let committed_head = match &outcome {
         AppendOutcome::Committed(head) => *head,
         AppendOutcome::Deduplicated(entry) => entry.head(),
     };
     if committed_head.position > tx.head().position {
-        apply_to_head(&mut tx, journal, committed_head, apply).await?;
+        apply_to_head(&mut tx, journal, committed_head, apply)
+            .await
+            .map_err(|_| StoreError::CommitUnknown)?;
     }
 
-    tx.commit().await?;
-    rtk_env::failpoint!("journal.after_apply").map_err(|_| StoreError::Unavailable)?;
+    tx.commit().await.map_err(|_| StoreError::CommitUnknown)?;
+    rtk_env::failpoint!("journal.after_apply").map_err(|_| StoreError::CommitUnknown)?;
     Ok(outcome)
 }
 
@@ -269,6 +290,20 @@ where
         && disclosure.statement.space != space
     {
         return Err(StoreError::Invalid("evidence space mismatch".into()));
+    }
+    if let rtk_proto::EvidenceEvent::Attempt(attempt) = event {
+        let request = attempt.record().statement.request_id;
+        if primary
+            .state(
+                JournalKind::Evidence,
+                Scope::Space(space),
+                crate::evidence_gap_id(request),
+            )
+            .await?
+            .is_some()
+        {
+            return Err(StoreError::EvidenceGap);
+        }
     }
     let body = event
         .to_body()

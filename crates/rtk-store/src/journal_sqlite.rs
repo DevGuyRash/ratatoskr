@@ -49,6 +49,7 @@ impl crate::JournalStore for SqliteJournalStore {
                 .collect()
             })
             .await
+            .map_err(journal_failure)
     }
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
@@ -58,6 +59,7 @@ impl crate::JournalStore for SqliteJournalStore {
                 load_head(guard, scope, &key)
             })
             .await
+            .map_err(journal_failure)
     }
 
     async fn read_from(
@@ -102,7 +104,51 @@ impl crate::JournalStore for SqliteJournalStore {
                 }
                 Ok(entries)
             })
+            .await.map_err(journal_failure)
+    }
+
+    async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
+        self.database
+            .read(move |db| {
+                db.query_row(
+                    "SELECT e.position, e.generation, e.prev_hash, e.dedup_key, e.body, e.hash,
+                            h.position, h.hash
+                     FROM journal_entries e JOIN journal_heads h ON e.scope = h.scope
+                     WHERE e.scope = ?1 AND e.dedup_key = ?2",
+                    params![encode_scope(scope)?, key.0.as_slice()],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                            row.get::<_, Vec<u8>>(3)?,
+                            row.get::<_, Vec<u8>>(4)?,
+                            row.get::<_, Vec<u8>>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, Vec<u8>>(7)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(sqlite_error)?
+                .map(
+                    |(position, generation, prev, dedup, body, hash, head_position, head_hash)| {
+                        let entry =
+                            decode_entry(scope, position, generation, &prev, &dedup, body, &hash)?;
+                        if position > head_position
+                            || (position == head_position && hash != head_hash)
+                        {
+                            return Err(StoreError::Invalid(
+                                "dedup entry is outside the committed head".into(),
+                            ));
+                        }
+                        Ok(entry)
+                    },
+                )
+                .transpose()
+            })
             .await
+            .map_err(journal_failure)
     }
 
     async fn advance_generation(
@@ -151,6 +197,7 @@ impl crate::JournalStore for SqliteJournalStore {
                 Ok(())
             })
             .await
+            .map_err(journal_failure)
     }
 
     async fn append_cas(
@@ -233,7 +280,7 @@ impl crate::JournalStore for SqliteJournalStore {
         .map_err(sqlite_error)?;
         Ok(AppendOutcome::Committed(entry.head()))
 
-        }).await
+        }).await.map_err(journal_failure)
     }
 
     fn qualification(&self) -> Qualification {
@@ -351,4 +398,11 @@ fn decode_entry(
 
 fn sqlite_error(_: rusqlite::Error) -> StoreError {
     StoreError::Unavailable
+}
+
+fn journal_failure(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Backend(_) => StoreError::Unavailable,
+        other => other,
+    }
 }

@@ -31,9 +31,9 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `time`
 
 - **Version · license:** 0.3.55 · `MIT OR Apache-2.0`
-- **Why:** formats and parses CloudEvents RFC 3339 timestamps and renders burned-evidence attestation times in `rtk-retention`, while keeping the injected `rtk_types::Timestamp` as the only source of time.
+- **Why:** formats and parses CloudEvents RFC 3339 timestamps and renders burned-evidence attestation times in `rtk-retention`, while keeping the injected `rtk_types::Timestamp` as the only source of time. The `rtk-store/object-journal` I/O adapter also uses it for S3 compliance-retention deadlines and verification of returned retention timestamps; the shared S3 fixture uses it in `rtk-store-pg` tests to emit retention and Last-Modified timestamps.
 - **Alternatives considered:** `chrono` (larger dependency surface); hand-written RFC 3339 parsing (rejected: standards-compliant offsets and fractional seconds need a maintained parser).
-- **Attack surface:** parses untrusted timestamp strings under the CloudEvents field-size bound; pure Rust with no network or native code; actively maintained; ownership: time-rs project.
+- **Attack surface:** parses untrusted timestamp strings under the CloudEvents field-size bound and bounded S3 response headers; pure Rust with no network or native code; actively maintained; ownership: time-rs project.
 - **Features:** `default-features = false`; `formatting`, `parsing`.
 
 ### `serde`

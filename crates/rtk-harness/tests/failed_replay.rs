@@ -21,7 +21,7 @@ fn a_saved_failed_case_replays_with_its_recorded_seed_and_schedule() {
         Some(&false)
     );
     assert!(failed.captures.iter().any(|c| c.sink == "driver-failure"
-        && rtk_codec::from_slice::<String>(&c.bytes).unwrap() == "journal-unavailable"));
+        && rtk_codec::from_slice::<String>(&c.bytes).unwrap() == "outcome-unknown"));
 
     let saved = tempfile::NamedTempFile::new().unwrap();
     let encoded = serde_json::to_vec(&failed).unwrap();
