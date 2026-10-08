@@ -641,14 +641,15 @@ async fn handle_frame<T: FrameTransport>(
         if let Some(held) = held
             && end.through < held
         {
-            // The broker's record is older than this endpoint's own state (§4.6, §19).
+            // The broker's record is older than this endpoint's own state (§4.6, §19). The
+            // endpoint stops E2/E3 work before anyone is told.
             tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
+            endpoint.set_regressed(true);
             status.send_replace(ClientStatus::BrokerRegressed {
                 space: end.space,
                 held,
                 broker: end.through,
             });
-            endpoint.set_regressed(true);
         }
     } else if frame.is::<Denial>() {
         let denial: Denial = frame.open()?;
