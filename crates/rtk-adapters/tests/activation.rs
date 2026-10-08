@@ -5,6 +5,7 @@ use rtk_adapters::activation::*;
 use rtk_types::{HasOutcome, Outcome, PrincipalId, WakeLevel};
 use rtk_wake::NotificationFlags;
 use std::fs;
+use std::path::Path;
 
 fn briefing() -> Briefing {
     let message = common::text("first\nsecond", WakeLevel::Normal);
@@ -39,21 +40,28 @@ fn briefing() -> Briefing {
     }
 }
 
-fn request(program: &str, args: Vec<String>) -> ActivationRequest {
+fn request(program: impl AsRef<Path>, args: Vec<String>) -> ActivationRequest {
     ActivationRequest {
         agent: PrincipalId::from_bytes([5; 16]),
-        command: ActivationCommand::new(program, args).unwrap(),
+        command: ActivationCommand::new(program.as_ref().display().to_string(), args).unwrap(),
         briefing: briefing(),
     }
 }
 
 #[test]
 fn process_receives_the_complete_multiline_briefing_on_stdin() {
+    let Some(sh) = common::require_program(
+        "sh",
+        "process_receives_the_complete_multiline_briefing_on_stdin",
+    ) else {
+        return;
+    };
+
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("briefing");
     // The shell is the test harness, not the launcher's command construction.
     let req = request(
-        "/bin/sh",
+        &sh,
         vec![
             "-c".to_owned(),
             "cat > \"$1\"; env > \"$2\"".to_owned(),
@@ -89,17 +97,36 @@ fn process_receives_the_complete_multiline_briefing_on_stdin() {
 
 #[test]
 fn wake_evidence_target_cap_and_launch_failure_are_enforced() {
+    let Some(true_cmd) = common::require_program(
+        "true",
+        "wake_evidence_target_cap_and_launch_failure_are_enforced",
+    ) else {
+        return;
+    };
+    let Some(false_cmd) = common::require_program(
+        "false",
+        "wake_evidence_target_cap_and_launch_failure_are_enforced",
+    ) else {
+        return;
+    };
+    let Some(cat_cmd) = common::require_program(
+        "cat",
+        "wake_evidence_target_cap_and_launch_failure_are_enforced",
+    ) else {
+        return;
+    };
+
     let mut adapter = ActivationAdapter::new(1);
     let wake = common::text("wake", WakeLevel::Normal);
     let no_wake = common::text("flag only", WakeLevel::None);
     assert_eq!(
         adapter
-            .activate(request("/bin/true", vec![]), &no_wake)
+            .activate(request(&true_cmd, vec![]), &no_wake)
             .unwrap_err()
             .outcome(),
         Outcome::PolicyDenied
     );
-    let mut wrong_target = request("/bin/true", vec![]);
+    let mut wrong_target = request(&true_cmd, vec![]);
     wrong_target.agent = PrincipalId::from_bytes([7; 16]);
     assert_eq!(
         adapter.activate(wrong_target, &wake).unwrap_err().outcome(),
@@ -118,16 +145,16 @@ fn wake_evidence_target_cap_and_launch_failure_are_enforced() {
     )
     .unwrap();
     let run = adapter
-        .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
+        .activate(request(&cat_cmd, vec![fifo.display().to_string()]), &wake)
         .unwrap()
         .unwrap();
     assert!(
         adapter
-            .activate(request("/bin/false", vec![]), &wake)
+            .activate(request(&false_cmd, vec![]), &wake)
             .unwrap()
             .is_none()
     );
-    let mut other_agent = request("/bin/true", vec![]);
+    let mut other_agent = request(&true_cmd, vec![]);
     other_agent.agent = PrincipalId::from_bytes([6; 16]);
     assert_eq!(
         adapter.activate(other_agent, &wake).unwrap_err().outcome(),
@@ -136,13 +163,13 @@ fn wake_evidence_target_cap_and_launch_failure_are_enforced() {
     fs::write(&fifo, b"release").unwrap();
     assert!(adapter.finish(run).unwrap().success());
     let run = adapter
-        .activate(request("/bin/true", vec![]), &wake)
+        .activate(request(&true_cmd, vec![]), &wake)
         .unwrap()
         .unwrap();
     assert!(adapter.finish(run).unwrap().success());
     assert_eq!(
         ActivationAdapter::new(0)
-            .activate(request("/bin/true", vec![]), &wake)
+            .activate(request(&true_cmd, vec![]), &wake)
             .unwrap_err()
             .outcome(),
         Outcome::Overloaded
@@ -151,6 +178,19 @@ fn wake_evidence_target_cap_and_launch_failure_are_enforced() {
 
 #[test]
 fn completion_token_cannot_release_another_adapters_slot() {
+    let Some(false_cmd) = common::require_program(
+        "false",
+        "completion_token_cannot_release_another_adapters_slot",
+    ) else {
+        return;
+    };
+    let Some(cat_cmd) = common::require_program(
+        "cat",
+        "completion_token_cannot_release_another_adapters_slot",
+    ) else {
+        return;
+    };
+
     let wake = common::text("wake", WakeLevel::Normal);
     let mut first = ActivationAdapter::new(1);
     let mut second = ActivationAdapter::new(1);
@@ -162,17 +202,17 @@ fn completion_token_cannot_release_another_adapters_slot() {
     )
     .unwrap();
     let a = first
-        .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
+        .activate(request(&cat_cmd, vec![fifo.display().to_string()]), &wake)
         .unwrap()
         .unwrap();
     let b = second
-        .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
+        .activate(request(&cat_cmd, vec![fifo.display().to_string()]), &wake)
         .unwrap()
         .unwrap();
     assert!(second.finish(a).is_err());
     assert!(
         second
-            .activate(request("/bin/false", vec![]), &wake)
+            .activate(request(&false_cmd, vec![]), &wake)
             .unwrap()
             .is_none()
     );
@@ -183,7 +223,12 @@ fn completion_token_cannot_release_another_adapters_slot() {
 
 #[test]
 fn malformed_briefing_never_launches() {
-    let mut req = request("/bin/true", vec![]);
+    let Some(true_cmd) = common::require_program("true", "malformed_briefing_never_launches")
+    else {
+        return;
+    };
+
+    let mut req = request(&true_cmd, vec![]);
     req.briefing.followed_registers[0].name = "bad\x1b".to_owned();
     let mut adapter = ActivationAdapter::new(1);
     assert_eq!(
@@ -195,7 +240,7 @@ fn malformed_briefing_never_launches() {
     );
     let run = adapter
         .activate(
-            request("/bin/true", vec![]),
+            request(&true_cmd, vec![]),
             &common::text("wake", WakeLevel::Normal),
         )
         .unwrap()
@@ -206,6 +251,25 @@ fn malformed_briefing_never_launches() {
 #[cfg(target_os = "linux")]
 #[test]
 fn exited_child_releases_capacity_even_when_its_token_is_lost() {
+    let Some(sh) = common::require_program(
+        "sh",
+        "exited_child_releases_capacity_even_when_its_token_is_lost",
+    ) else {
+        return;
+    };
+    let Some(cat_cmd) = common::require_program(
+        "cat",
+        "exited_child_releases_capacity_even_when_its_token_is_lost",
+    ) else {
+        return;
+    };
+    let Some(true_cmd) = common::require_program(
+        "true",
+        "exited_child_releases_capacity_even_when_its_token_is_lost",
+    ) else {
+        return;
+    };
+
     for keep_token in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
@@ -214,7 +278,7 @@ fn exited_child_releases_capacity_even_when_its_token_is_lost() {
         let run = adapter
             .activate(
                 request(
-                    "/bin/sh",
+                    &sh,
                     vec![
                         "-c".to_owned(),
                         "echo $$ > \"$1\"".to_owned(),
@@ -254,7 +318,7 @@ fn exited_child_releases_capacity_even_when_its_token_is_lost() {
         )
         .unwrap();
         let next = adapter
-            .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
+            .activate(request(&cat_cmd, vec![fifo.display().to_string()]), &wake)
             .unwrap();
         assert!(next.is_some(), "an exited run still owns the agent slot");
         assert!(
@@ -266,7 +330,7 @@ fn exited_child_releases_capacity_even_when_its_token_is_lost() {
         }
         assert!(
             adapter
-                .activate(request("/bin/true", vec![]), &wake)
+                .activate(request(&true_cmd, vec![]), &wake)
                 .unwrap()
                 .is_none(),
             "finishing the reaped run freed the new run's slot"
@@ -279,13 +343,31 @@ fn exited_child_releases_capacity_even_when_its_token_is_lost() {
 #[cfg(target_os = "linux")]
 #[test]
 fn agent_output_is_not_sent_to_daemon_streams() {
+    let Some(sh) = common::require_program("sh", "agent_output_is_not_sent_to_daemon_streams")
+    else {
+        return;
+    };
+
     let mut adapter = ActivationAdapter::new(1);
-    let run = adapter.activate(request("/bin/sh", vec!["-c".to_owned(), "test \"$(readlink /proc/$$/fd/1)\" = /dev/null && test \"$(readlink /proc/$$/fd/2)\" = /dev/null".to_owned()]), &common::text("wake", WakeLevel::Normal)).unwrap().unwrap();
+    let run = adapter.activate(request(&sh, vec!["-c".to_owned(), "test \"$(readlink /proc/$$/fd/1)\" = /dev/null && test \"$(readlink /proc/$$/fd/2)\" = /dev/null".to_owned()]), &common::text("wake", WakeLevel::Normal)).unwrap().unwrap();
     assert!(adapter.finish(run).unwrap().success());
 }
 
 #[test]
 fn try_finish_polls_without_blocking_and_releases_completed_slot() {
+    let Some(cat_cmd) = common::require_program(
+        "cat",
+        "try_finish_polls_without_blocking_and_releases_completed_slot",
+    ) else {
+        return;
+    };
+    let Some(true_cmd) = common::require_program(
+        "true",
+        "try_finish_polls_without_blocking_and_releases_completed_slot",
+    ) else {
+        return;
+    };
+
     let dir = tempfile::tempdir().unwrap();
     let fifo = dir.path().join("poll");
     nix::unistd::mkfifo(
@@ -296,7 +378,7 @@ fn try_finish_polls_without_blocking_and_releases_completed_slot() {
     let wake = common::text("wake", WakeLevel::Normal);
     let mut adapter = ActivationAdapter::new(1);
     let run = adapter
-        .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
+        .activate(request(&cat_cmd, vec![fifo.display().to_string()]), &wake)
         .unwrap()
         .unwrap();
     let started = std::time::Instant::now();
@@ -314,7 +396,7 @@ fn try_finish_polls_without_blocking_and_releases_completed_slot() {
     assert!(status.success());
     assert!(adapter.finish(run).unwrap().success());
     let next = adapter
-        .activate(request("/bin/true", vec![]), &wake)
+        .activate(request(&true_cmd, vec![]), &wake)
         .unwrap()
         .unwrap();
     assert!(adapter.finish(next).unwrap().success());

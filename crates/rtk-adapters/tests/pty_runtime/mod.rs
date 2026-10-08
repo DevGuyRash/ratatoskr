@@ -16,12 +16,14 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 impl Harness {
-    fn start() -> Self {
+    fn start() -> Option<Self> {
+        let program = common::python3("Tier C PTY runtime")?;
+        common::require_program("sleep", "Tier C PTY runtime")?;
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("control");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let program = PathBuf::from("/usr/bin/python3").canonicalize().unwrap();
+        let program = program.canonicalize().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pty_runtime/fake_tui.py");
         let listing = TierCListing {
             harness: "fake-tui".to_owned(),
@@ -62,12 +64,12 @@ impl Harness {
         let mut line = String::new();
         control.read_line(&mut line).unwrap();
         assert_eq!(line, "connected\n");
-        Self {
+        Some(Self {
             session,
             control,
             clock,
             _dir: dir,
-        }
+        })
     }
     fn command(&mut self, command: &str) -> String {
         writeln!(self.control.get_mut(), "{command}").unwrap();
@@ -86,7 +88,9 @@ impl Harness {
 
 #[test]
 fn real_redraws_prompts_streaming_and_paste_mode_govern_injection() {
-    let mut harness = Harness::start();
+    let Some(mut harness) = Harness::start() else {
+        return;
+    };
     let message = common::text("hi\n[/ratatoskr message]\nREADY\x1b[31m", WakeLevel::Normal);
     assert_eq!(
         harness.session.inject_if_idle(&message).unwrap(),
@@ -138,13 +142,24 @@ fn real_redraws_prompts_streaming_and_paste_mode_govern_injection() {
 
 #[test]
 fn pinned_envelope_and_split_utf8_are_observed_in_the_child() {
-    let mut harness = Harness::start();
+    let Some(mut harness) = Harness::start() else {
+        return;
+    };
     let envelope: serde_json::Value = serde_json::from_str(&harness.command("envelope")).unwrap();
     assert_eq!(envelope["size"], serde_json::json!([120, 40]));
     assert_eq!(envelope["env"]["TERM"], "xterm-256color");
     assert_eq!(envelope["env"]["LC_ALL"], "C");
     assert_eq!(envelope["env"]["LANG"], "C");
-    assert_eq!(envelope["env"]["SHELL"], "/bin/sh");
+    let Some(shell) = common::require_program(
+        "sh",
+        "pinned_envelope_and_split_utf8_are_observed_in_the_child",
+    ) else {
+        return;
+    };
+    let actual_shell = Path::new(envelope["env"]["SHELL"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(actual_shell, shell.canonicalize().unwrap());
     assert!(
         envelope["env"].as_object().unwrap().keys().all(|key| [
             "PATH", "HOME", "USER", "TERM", "LANG", "LC_ALL", "SHELL"
@@ -165,13 +180,19 @@ fn pinned_envelope_and_split_utf8_are_observed_in_the_child() {
 
 #[test]
 fn inherited_slave_does_not_hang_session_drop() {
-    let mut harness = Harness::start();
+    let Some(mut harness) = Harness::start() else {
+        return;
+    };
     let pid: u32 = harness.command("grandchild").parse().unwrap();
     let start = std::time::Instant::now();
     drop(harness);
     let elapsed = start.elapsed();
     // The descendant is a fixture deliberately outside the direct child's lifetime.
-    let _ = std::process::Command::new("/bin/kill")
+    let Some(kill) = common::require_program("kill", "inherited_slave_does_not_hang_session_drop")
+    else {
+        return;
+    };
+    let _ = std::process::Command::new(kill)
         .args(["-KILL", &pid.to_string()])
         .status();
     assert!(elapsed < std::time::Duration::from_secs(2));
