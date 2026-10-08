@@ -7,7 +7,7 @@ use crate::{Error, Result, VersionId};
 use rtk_proto::IngestOrigin;
 use rtk_types::{LineageId, Outcome, Param, PrincipalId, SecretHandleId, Timestamp, defaults};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 /// Not printable or serializable. The register stores the keyed comparison index only in
 /// its encrypted snapshot. No decision receives the value from which it was computed.
@@ -64,6 +64,7 @@ pub struct VersionRecord {
 pub struct LineageRegistry {
     fingerprints: BTreeMap<(Option<PrincipalId>, [u8; 32]), LineageId>,
     versions: BTreeMap<VersionId, VersionRecord>,
+    current: BTreeMap<(SecretHandleId, PrincipalId), VersionId>,
     ledgers: BTreeMap<LineageId, LeakageLedger>,
     pending: BTreeMap<VersionId, Registration>,
     margin: u32,
@@ -77,6 +78,7 @@ impl Default for LineageRegistry {
         Self {
             fingerprints: BTreeMap::new(),
             versions: BTreeMap::new(),
+            current: BTreeMap::new(),
             ledgers: BTreeMap::new(),
             pending: BTreeMap::new(),
             margin: defaults::RESIDUAL_SECURITY_MARGIN_BITS,
@@ -136,13 +138,14 @@ impl LineageRegistry {
         v: &mut VerifierState,
         authorization: &Authorization,
         proof: Option<&QuorumEvidence>,
+        now: Timestamp,
     ) -> Result<RegistrationResult> {
         if !r.creator_authenticated {
             return Err(Outcome::CeremonyRequired.into());
         }
         let command = self.registration_command(&r, fp, v.epoch())?;
         let mut next = self.clone();
-        let result = next.register_inner(r, fp, v.epoch())?;
+        let result = next.register_inner(r, fp, v.epoch(), now)?;
         v.redeem(authorization, command, proof)?;
         *self = next;
         Ok(result)
@@ -152,6 +155,7 @@ impl LineageRegistry {
         r: Registration,
         fp: &Fingerprint,
         epoch: Epoch,
+        now: Timestamp,
     ) -> Result<RegistrationResult> {
         if self.versions.contains_key(&r.version) || self.pending.contains_key(&r.version) {
             return Err(Error::denied("version already registered"));
@@ -189,6 +193,7 @@ impl LineageRegistry {
         }
         let old = r
             .replaces
+            .or_else(|| self.current.get(&(r.slot, r.principal)).copied())
             .map(|id| {
                 self.versions
                     .get(&id)
@@ -201,6 +206,15 @@ impl LineageRegistry {
             .is_some_and(|o| o.slot != r.slot || o.principal != r.principal)
         {
             return Err(Error::denied("replacement slot or creator mismatch"));
+        }
+        if let Some(current) = self.current.get(&(r.slot, r.principal))
+            && old.as_ref().is_some_and(|old| {
+                self.versions
+                    .get(current)
+                    .is_some_and(|v| v.lineage != old.lineage)
+            })
+        {
+            return Err(Error::denied("replacement must name the current lineage"));
         }
         let found = self.fingerprints.get(&key).copied();
         if r.independent && old.is_some() && found.is_some() {
@@ -225,11 +239,7 @@ impl LineageRegistry {
                     "replacement requires custodian generation or issuer exchange",
                 ));
             }
-            let live = self
-                .versions
-                .values()
-                .filter(|v| v.slot == r.slot && !v.death.retired())
-                .count();
+            let live = self.recovery(r.slot, now).unevidenced_live_values;
             if live as u64 >= self.live_limit && !r.accept_unevidenced_recovery {
                 return Err(Error::bound(Param::UnevidencedLiveValuesPerSlot));
             }
@@ -267,6 +277,7 @@ impl LineageRegistry {
             }
         }
         self.fingerprints.entry(key).or_insert(lineage);
+        self.current.insert((r.slot, r.principal), r.version);
         self.versions.insert(
             r.version,
             VersionRecord {
@@ -397,12 +408,15 @@ impl LineageRegistry {
     pub fn recovery(&self, slot: SecretHandleId, now: Timestamp) -> Recovery {
         let mut terms = vec![];
         let mut guarantee_available = true;
+        let mut seen = BTreeSet::new();
         for r in self.versions.values().filter(|r| {
             r.slot == slot && !r.death.retired() && !r.issuer_expires.is_some_and(|e| now >= e)
         }) {
             if let Some(l) = self.ledgers.get(&r.lineage) {
                 guarantee_available &= l.guarantee_available();
-                terms.push((r.version, l.recovery_probability(), r.death));
+                if seen.insert(r.lineage) {
+                    terms.push((r.version, l.recovery_probability(), r.death));
+                }
             } else {
                 guarantee_available = false;
             }

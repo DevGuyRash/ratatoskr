@@ -35,7 +35,7 @@ fn register(
     let a = v
         .authorize(AuthorizationId([n; 16]), command, None, Some(&proof))
         .unwrap();
-    r.register(entry, &fp, v, &a, Some(&proof))
+    r.register(entry, &fp, v, &a, Some(&proof), now())
 }
 #[test]
 fn anchored_registration_independent_replacement_and_death_evidence() {
@@ -184,7 +184,7 @@ fn imports_are_uniform_bounded_isolated_and_need_second_ceremony() {
             .authorize(AuthorizationId([n; 16]), command, None, Some(&proof))
             .unwrap();
         assert_eq!(
-            low.register(entry, &fp, &mut verifier, &a, Some(&proof))
+            low.register(entry, &fp, &mut verifier, &a, Some(&proof), now())
                 .unwrap(),
             RegistrationResult::ImportedPendingActivation
         );
@@ -484,4 +484,115 @@ fn handle_panel_uses_current_twin_and_adapter_quarantine_evidence() {
             );
         }
     }
+}
+
+#[test]
+fn occupied_slot_cannot_mint_budget_by_omitting_replaces() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    let first = LineageId::from_bytes([1; 16]);
+    let l = r.ledgers_mut().get_mut(&first).unwrap();
+    l.allocate(SliceId([1; 16]), CustodianId([1; 32]), 48)
+        .unwrap();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(48).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    for n in 2..=5 {
+        let mut next = registration(n);
+        next.independent = false;
+        assert_eq!(
+            register(&mut r, &mut v, next, n).unwrap(),
+            RegistrationResult::Registered(first)
+        );
+        assert_eq!(r.ledgers()[&first].spent_bits(), 48.0);
+    }
+    register(&mut r, &mut v, registration(6), 6).unwrap();
+    assert_eq!(r.ledgers()[&first].status(), LedgerStatus::Frozen);
+    assert!(r.usable(VersionId([5; 16]), now()).is_err());
+    assert_eq!(
+        register(&mut r, &mut v, registration(7), 7)
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::UnevidencedLiveValuesPerSlot
+        }
+    );
+}
+
+#[test]
+fn appendix_g_rotation_and_replacement_count_one_term_per_lineage() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    let first = LineageId::from_bytes([1; 16]);
+    let l = r.ledgers_mut().get_mut(&first).unwrap();
+    l.allocate(SliceId([1; 16]), CustodianId([1; 32]), 48)
+        .unwrap();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(48).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    let mut next = registration(2);
+    next.independent = false;
+    next.replaces = Some(VersionId([1; 16]));
+    assert_eq!(
+        register(&mut r, &mut v, next, 2).unwrap(),
+        RegistrationResult::Registered(first)
+    );
+    let mut replacement = registration(3);
+    replacement.replaces = Some(VersionId([2; 16]));
+    register(&mut r, &mut v, replacement, 3).unwrap();
+    let recovery = r.recovery(registration(1).slot, now());
+    assert_eq!(recovery.unevidenced_live_values, 2);
+    assert_eq!(recovery.probability, 2f64.powi(-80) + 2f64.powi(-128));
+    for version in [VersionId([1; 16]), VersionId([2; 16])] {
+        assert!(r.usable(version, now()).is_err());
+        r.record_death(
+            version,
+            DeathEvidence::IssuerConfirmed {
+                authenticated: true,
+            },
+            now(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        r.recovery(registration(1).slot, now()).probability,
+        2f64.powi(-128)
+    );
+}
+
+#[test]
+fn issuer_expiry_frees_the_same_term_in_cap_and_display() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    let mut first = registration(1);
+    first.issuer_expires = Some(now());
+    register(&mut r, &mut v, first, 1).unwrap();
+    let mut second = registration(2);
+    second.replaces = Some(VersionId([1; 16]));
+    register(&mut r, &mut v, second, 2).unwrap();
+    assert_eq!(
+        r.recovery(registration(1).slot, now())
+            .unevidenced_live_values,
+        1
+    );
+    let mut third = registration(3);
+    third.replaces = Some(VersionId([2; 16]));
+    register(&mut r, &mut v, third, 3).unwrap();
+    assert_eq!(
+        r.recovery(registration(1).slot, now())
+            .unevidenced_live_values,
+        2
+    );
 }
