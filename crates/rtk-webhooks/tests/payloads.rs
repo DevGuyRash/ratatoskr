@@ -28,7 +28,6 @@ fn egress_handles_secrets_burns_sizes_and_age_without_truncating() {
             attachment_handles: &[],
             burn,
             burn_by: Some(common::now().saturating_add(DurationMs::from_hours(1))),
-            effect_scope: EffectScope::Notify,
         }
     }
     let no_burn = BurnClass::none();

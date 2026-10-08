@@ -711,14 +711,16 @@ async fn registration_rights_effect_scope_and_quotas_are_enforced() {
             id: original.id().clone(),
             source: "https://endpoint.example/",
             created: f.clock.now(),
-            message: original.message().unwrap(),
+            message: MessageRef {
+                space: SpaceId::from_bytes([99; 16]),
+                ..original.message().unwrap()
+            },
             ledger: original.ledger().unwrap(),
             provenance: "member",
             content: event::Content::Text("outside scope"),
             attachment_handles: &[],
             burn: &BurnClass::none(),
             burn_by: None,
-            effect_scope: EffectScope::Billing,
         },
         None,
     )
@@ -1312,4 +1314,47 @@ async fn restart_preserves_backoff_and_the_original_redrive_deadline() {
             .outcome(),
         Outcome::ExpiredUndelivered
     );
+}
+
+#[tokio::test]
+async fn registration_selector_is_rechecked_before_retry() {
+    let f = Fixture::new().await;
+    let mut cfg = config(&f.origin.url, registration::Kind::Egress, 1);
+    cfg.scope = EffectScope::Deploy;
+    cfg.stance = Stance::DuplicateTolerant;
+    let reg = f.with_config(cfg).await;
+    let mut signing = keys();
+    let mut job = f.job(&reg, 1, &mut signing).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
+    let mut rng = rtk_crypto::SeededRng::from_u64(12);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &signing,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    f.clock.set(job.machine().next_attempt_at().unwrap());
+    f.host.selector_matches.store(false, Ordering::SeqCst);
+    assert_eq!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &signing,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng
+            )
+            .await
+            .unwrap(),
+        Dispatch::Rejected(Outcome::PolicyDenied)
+    );
+    assert_eq!(f.origin.sink.deliveries().len(), 1);
 }

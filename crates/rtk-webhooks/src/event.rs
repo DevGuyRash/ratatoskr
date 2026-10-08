@@ -3,7 +3,6 @@
 use crate::{
     Error, Result,
     cloudevents::{self, PingData},
-    registration::EffectScope,
 };
 use rtk_proto::LedgerId;
 use rtk_types::{
@@ -72,7 +71,6 @@ pub struct Egress<'a> {
     pub attachment_handles: &'a [String],
     pub burn: &'a BurnClass,
     pub burn_by: Option<Timestamp>,
-    pub effect_scope: EffectScope,
 }
 /// No mutable bytes accessor, and no Debug implementation for plaintext event data.
 #[derive(Clone)]
@@ -84,7 +82,6 @@ pub struct FrozenEvent {
     content_type: &'static str,
     message: Option<MessageRef>,
     ledger: Option<LedgerId>,
-    scope: EffectScope,
 }
 impl FrozenEvent {
     pub fn ping(
@@ -103,7 +100,6 @@ impl FrozenEvent {
             cloudevents::CONTENT_TYPE,
             None,
             None,
-            EffectScope::Notify,
         )
     }
     /// Call through ComputePool in an async host: age internally draws encryption randomness.
@@ -169,7 +165,6 @@ impl FrozenEvent {
             content_type,
             Some(input.message),
             Some(input.ledger),
-            input.effect_scope,
         )
     }
     fn freeze(
@@ -179,7 +174,6 @@ impl FrozenEvent {
         content_type: &'static str,
         message: Option<MessageRef>,
         ledger: Option<LedgerId>,
-        scope: EffectScope,
     ) -> Result<Self> {
         let (max, param) = match kind {
             PayloadKind::Ping => (defaults::PING_MAX_SIZE, Param::PingMaxSize),
@@ -197,7 +191,6 @@ impl FrozenEvent {
             content_type,
             message,
             ledger,
-            scope,
         })
     }
     /// Private outbox record; persist before the first independent attempt acknowledgment.
@@ -209,7 +202,6 @@ impl FrozenEvent {
             encrypted: self.content_type != cloudevents::CONTENT_TYPE,
             message: self.message,
             ledger: self.ledger,
-            scope: self.scope,
         };
         Ok(Zeroizing::new(
             rtk_codec::to_vec(&record).map_err(|_| Error::malformed("event outbox encoding"))?,
@@ -251,7 +243,6 @@ impl FrozenEvent {
             },
             record.message,
             record.ledger,
-            record.scope,
         )
     }
     pub fn id(&self) -> &EventId {
@@ -274,9 +265,6 @@ impl FrozenEvent {
     }
     pub fn ledger(&self) -> Option<LedgerId> {
         self.ledger
-    }
-    pub fn scope(&self) -> EffectScope {
-        self.scope
     }
 }
 /// One pending ping per registration. Coalescing stops once it is frozen/journaled; events
@@ -356,7 +344,6 @@ struct StoredEvent {
     encrypted: bool,
     message: Option<MessageRef>,
     ledger: Option<LedgerId>,
-    scope: EffectScope,
 }
 impl Drop for StoredEvent {
     fn drop(&mut self) {

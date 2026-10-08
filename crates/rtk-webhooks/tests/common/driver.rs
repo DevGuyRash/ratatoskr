@@ -102,7 +102,6 @@ pub fn event(reg: &Registration, n: u8) -> FrozenEvent {
                 attachment_handles: &[],
                 burn: &BurnClass::none(),
                 burn_by: None,
-                effect_scope: reg.config().scope,
             },
             None,
         )
@@ -220,6 +219,7 @@ pub struct TestHost {
     pub current_calls: AtomicUsize,
     pub expired_deadline: AtomicBool,
     pub evidence_gap: AtomicBool,
+    pub selector_matches: AtomicBool,
     _dir: tempfile::TempDir,
 }
 impl TestHost {
@@ -259,6 +259,7 @@ impl TestHost {
             current_calls: AtomicUsize::new(0),
             expired_deadline: AtomicBool::new(false),
             evidence_gap: AtomicBool::new(false),
+            selector_matches: AtomicBool::new(true),
             _dir: dir,
         }
     }
@@ -358,6 +359,7 @@ impl Host for TestHost {
         let burn = self.burn.lock().unwrap().clone().map_or(Ok(()), Err);
         let consent = self.consent.lock().unwrap().clone().map_or(Ok(()), Err);
         Ok(Authorization {
+            selector_matches: self.selector_matches.load(Ordering::SeqCst),
             egress: EgressAuthorization {
                 registration: Ok(()),
                 approval: Ok(()),

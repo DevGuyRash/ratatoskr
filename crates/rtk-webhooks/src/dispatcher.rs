@@ -36,6 +36,9 @@ use zeroize::Zeroizing;
 pub const EGRESS_OP: &str = "webhook.egress";
 /// Fresh, authenticated facts from the endpoint's policy/retention/fence projection.
 pub struct Authorization {
+    /// The authenticated policy projection evaluated `registration.config().selector` against
+    /// this message, under the standing approval. Re-evaluate on every send/redrive.
+    pub selector_matches: bool,
     pub egress: EgressAuthorization,
     pub checks: EffectChecks,
     pub approvals: BTreeSet<rtk_proto::ApprovalDigest>,
@@ -148,9 +151,6 @@ impl DeliveryJob {
             }
             _ => return Err(Error::policy("webhook mechanism mismatch")),
         };
-        if config.kind == Kind::Egress && event.scope() != config.scope {
-            return Err(Error::policy("event outside declared effect scope"));
-        }
         let machine =
             OutboundMachine::new(kind, effect, request, classification(registration)?, now)?;
         Ok(Self {
@@ -696,9 +696,7 @@ impl Dispatcher {
         if let Err(error) = registration.may_deliver(now) {
             auth.egress.registration = Err(error.outcome());
         }
-        if job.event.kind() == PayloadKind::Egress
-            && job.event.scope() != registration.config().scope
-        {
+        if job.event.kind() == PayloadKind::Egress && !auth.selector_matches {
             auth.egress.authority = Err(Outcome::PolicyDenied);
         }
     }
