@@ -301,3 +301,47 @@ fn handle_panel_shows_issuance_and_death_residuals_and_mra4_words() {
         assert!(panel.handle.labels().iter().any(|l| l == text), "{text}");
     }
 }
+
+#[test]
+fn handle_budget_is_for_selected_custodian_and_rates_count_unique_custodians() {
+    let mut p = policy();
+    p.recipients.push(rtk_secrets::policy::Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: CustodianId([2; 32]),
+    });
+    p.budget.count = Some(30);
+    p.budget.slices[0].size = 10;
+    p.budget.slices.push(rtk_secrets::budget::SliceGrant {
+        id: SliceId([2; 16]),
+        custodian: CustodianId([2; 32]),
+        size: 20,
+    });
+    let state = machine::UseState::new(&p, now()).unwrap();
+    let l = ledger();
+    let path = recipient_path();
+    let evidence = HandleEvidence {
+        custodian: Some(CustodianId([2; 32])),
+        ..Default::default()
+    };
+    let panel = handle_panel(
+        "ak1".into(),
+        &p,
+        &state,
+        &l,
+        custody::CarryMode::S2Bound,
+        path.custody,
+        path.enforcement,
+        &operator_guarantee(1, 1, None),
+        false,
+        &evidence,
+    );
+    assert_eq!(panel.handle.budget_remaining(), Some(20));
+    assert!(
+        panel
+            .handle
+            .labels()
+            .iter()
+            .any(|l| l.contains("aggregate 20/60000 ms"))
+    );
+}

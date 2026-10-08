@@ -98,6 +98,8 @@ pub struct HandlePanel {
 }
 #[derive(Default)]
 pub struct HandleEvidence<'a> {
+    /// Select the custodian's last-known slice balance; None shows the complete snapshot.
+    pub custodian: Option<crate::CustodianId>,
     pub recovery: Option<&'a crate::registry::Recovery>,
     pub version: Option<&'a crate::registry::VersionRecord>,
     pub authority_possibly_live: bool,
@@ -185,7 +187,13 @@ pub fn handle_panel(
             labels.push(BEARER_AUTHORITY.into());
         }
         if let Some(rate) = u.rate
-            && let Ok(total) = rate.aggregate(p.recipients.len())
+            && let Ok(total) = rate.aggregate(
+                p.recipients
+                    .iter()
+                    .map(|r| r.custodian)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+            )
         {
             labels.push(format!(
                 "{}: per-custodian rate {}/{} ms; aggregate {}/{} ms",
@@ -222,10 +230,9 @@ pub fn handle_panel(
                 enforcement,
             })
             .collect(),
-        state.counts().remaining(
-            p.recipients
-                .first()
-                .map_or(crate::CustodianId([0; 32]), |r| r.custodian),
+        evidence.custodian.map_or_else(
+            || state.counts().total_remaining(),
+            |owner| state.counts().remaining(owner),
         ),
         p.expires,
         labels,

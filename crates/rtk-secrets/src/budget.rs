@@ -129,6 +129,19 @@ impl CountBudget {
             BudgetMode::Sequenced => self.count.map(|c| c.saturating_sub(self.next_slot)),
         }
     }
+    /// Total allowance in this authoritative snapshot, including every locally held slice.
+    /// Exported slices are tombstones here; the receiving custodian reports its own state.
+    pub fn total_remaining(&self) -> Option<u64> {
+        match self.mode {
+            BudgetMode::None => None,
+            BudgetMode::Partitioned => Some(
+                self.slices
+                    .values()
+                    .fold(0u64, |n, s| n.saturating_add(s.remaining)),
+            ),
+            BudgetMode::Sequenced => self.count.map(|c| c.saturating_sub(self.next_slot)),
+        }
+    }
     /// Exact decrement, never a saturating spend. Caller persists this state before execution.
     pub fn spend_partitioned(
         &mut self,

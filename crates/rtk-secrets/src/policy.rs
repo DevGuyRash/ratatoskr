@@ -465,6 +465,13 @@ impl PolicyCredential {
     pub fn policy(&self) -> &UsePolicy {
         &self.policy
     }
+    /// Original owner metadata for persisting or extending a relay chain.
+    pub fn root_policy(&self) -> &UsePolicy {
+        self.root_policy.as_ref().unwrap_or(&self.policy)
+    }
+    pub fn relay_certificates(&self) -> &[Signed<RelayCertificate>] {
+        &self.relays
+    }
     pub fn token(&self) -> &CapabilityToken {
         &self.token
     }
