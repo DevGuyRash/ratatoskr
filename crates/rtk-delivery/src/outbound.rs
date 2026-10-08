@@ -318,7 +318,10 @@ impl OutboundMachine {
             return Ok(OutboundState::DeadLettered);
         }
         self.state = match phase {
-            AttemptState::Journaled => OutboundState::Journaled,
+            AttemptState::Journaled => {
+                self.attempt_started = None;
+                OutboundState::Journaled
+            }
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::FailedDefinite => OutboundState::Rejected,
             AttemptState::RetryReady => {
@@ -409,7 +412,7 @@ impl OutboundMachine {
             .saturating_add(defaults::WEBHOOK_ATTEMPT_DEADLINE);
         // A response proves the request left, even if the transport omitted its byte callback.
         // Retain this fact even if the caller still needs to supply sealed response details.
-        if status.is_some() {
+        if status.is_some() && self.effect.state() == AttemptState::Calling {
             self.state = OutboundState::Started;
         }
         let started = self.state == OutboundState::Started;

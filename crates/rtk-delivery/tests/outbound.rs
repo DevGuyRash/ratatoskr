@@ -241,6 +241,78 @@ fn received_status_without_details_cannot_become_a_pre_call_failure() {
 }
 
 #[test]
+fn response_without_start_does_not_wedge_a_journaled_retry() {
+    let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    m.start(&ek, &checks(), t(1)).unwrap();
+    let outcome = m.response(None, None, t(2)).unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(outcome, &key).unwrap(),
+            &binding(&key, d(1)),
+            &checks(),
+            t(2),
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    m.authorize(AuthorizationDecision::Authorized, t(3))
+        .unwrap();
+    let event = m
+        .prepare(
+            attempt(&key, a(2), EffectClass::E3, true, BTreeSet::new()),
+            &binding(&key, d(1)),
+            &ek,
+            "op",
+            &[1u8],
+            &r(1),
+            &checks(),
+            t(3),
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+
+    for status in [Some(200), None] {
+        assert_eq!(
+            m.response(status, Some(Seq(3)), t(4))
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed
+        );
+        assert_eq!(m.state(), OutboundState::Journaled);
+        assert_eq!(m.effect().state(), AttemptState::Journaled);
+    }
+    for withhold in [false, true] {
+        let mut retry = m.clone();
+        let outcome = if withhold {
+            retry.withhold(Outcome::PolicyDenied, t(5)).unwrap()
+        } else {
+            let permit = retry.start(&ek, &checks(), t(5)).unwrap();
+            assert_eq!(permit.attempt_id, a(2));
+            retry.response(Some(200), Some(Seq(4)), t(6)).unwrap()
+        };
+        let event = retry
+            .record_outcome(
+                Signed::sign(outcome, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                t(6),
+            )
+            .unwrap();
+        assert_eq!(
+            retry
+                .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap(),
+            if withhold {
+                OutboundState::Queued
+            } else {
+                OutboundState::Acknowledged
+            }
+        );
+    }
+}
+
+#[test]
 fn expiry_does_not_dead_letter_an_in_flight_call() {
     let (mut m, _key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
