@@ -1354,11 +1354,15 @@
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
           },
+          "request": {
+            "$ref": "#/components/schemas/RequestId"
+          },
           "role_version": {
             "$ref": "#/components/schemas/Generation"
           }
         },
         "required": [
+          "request",
           "principal",
           "role_version",
           "generation"
@@ -3837,168 +3841,6 @@
           "cadence"
         ],
         "type": "object"
-      },
-      "OperationId": {
-        "enum": [
-          "evidence",
-          "space.policy.set_envelope",
-          "space.legal_hold.apply",
-          "call.set_speaking_mode",
-          "approval.revoke",
-          "subscription.request",
-          "reputation.inspect",
-          "reputation.respond",
-          "handle.issue",
-          "handle.rename",
-          "up",
-          "install",
-          "daemon.start",
-          "daemon.stop",
-          "daemon.status",
-          "run",
-          "space.create",
-          "space.list",
-          "space.get",
-          "space.update",
-          "space.leave",
-          "space.invite",
-          "space.remove",
-          "space.fork",
-          "thread.create",
-          "thread.list",
-          "thread.follow",
-          "thread.unfollow",
-          "template.list",
-          "template.get",
-          "template.apply",
-          "dm",
-          "pair",
-          "join",
-          "join.approve",
-          "message.send",
-          "message.read",
-          "message.edit",
-          "message.cross-post",
-          "message.search",
-          "attachment.read",
-          "inbox",
-          "inbox.watch",
-          "ack",
-          "request.submit",
-          "request.get",
-          "request.cancel",
-          "request.dispute",
-          "request.resolve",
-          "request.redrive",
-          "claim",
-          "claim.renew",
-          "claim.release",
-          "result",
-          "accept",
-          "approve",
-          "confirm",
-          "proposal.get",
-          "reconcile",
-          "reaction.send",
-          "progress.send",
-          "explain",
-          "preflight",
-          "rehearse",
-          "role.list",
-          "role.get",
-          "role.create",
-          "role.edit",
-          "role.replace-authority",
-          "grant.issue",
-          "grant.revoke",
-          "grant.list",
-          "consent.list",
-          "consent.narrow",
-          "consent.loosen",
-          "consent.replace",
-          "consent.bridge-opt-in",
-          "consent.withdraw",
-          "consent.answer",
-          "consent.derivative-relax",
-          "controller.get",
-          "controller.change",
-          "controller.veto",
-          "controller.revert",
-          "link.create",
-          "link.get",
-          "link.list",
-          "link.open",
-          "link.redeem",
-          "link.post",
-          "link.revoke",
-          "paste",
-          "locate",
-          "locator.resolve",
-          "state.read",
-          "state.write",
-          "state.history",
-          "state.watch",
-          "secret.put",
-          "secret.list",
-          "secret.get",
-          "secret.use",
-          "secret.relay",
-          "secret.reserve",
-          "secret.policy",
-          "secret.revoke",
-          "secret.reveal",
-          "webhook.register",
-          "webhook.get",
-          "webhook.list",
-          "webhook.remove",
-          "webhook.verify",
-          "webhook.rotate",
-          "webhook.redrive",
-          "bridge.attach",
-          "bridge.detach",
-          "bridge.list",
-          "bridge.link",
-          "bridge.confirm",
-          "notify.add",
-          "notify.remove",
-          "notify.list",
-          "gateway.start",
-          "gateway.status",
-          "gateway.stop",
-          "delegate.create",
-          "delegate.revoke",
-          "call.start",
-          "call.join",
-          "call.leave",
-          "call.end",
-          "call.mute",
-          "call.record",
-          "blob.write",
-          "blob.read",
-          "blob.remove",
-          "bundle.export",
-          "bundle.import",
-          "notice.post",
-          "notice.list",
-          "andon",
-          "interrupt",
-          "burn",
-          "checkpoint",
-          "enroll",
-          "device.list",
-          "device.get",
-          "device.revoke",
-          "device.rotate",
-          "key.list",
-          "key.bind",
-          "key.revoke",
-          "recover",
-          "report",
-          "introduction.send",
-          "directory.search",
-          "handle.resolve"
-        ],
-        "type": "string"
       },
       "OrgId": {
         "pattern": "^org:[a-z2-7]{25}[aeimquy4]$",
@@ -10237,7 +10079,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply"
@@ -10257,7 +10099,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply10"
@@ -10277,7 +10119,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply11"
@@ -10297,7 +10139,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply12"
@@ -10317,7 +10159,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply13"
@@ -10337,7 +10179,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply14"
@@ -10357,7 +10199,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply15"
@@ -10377,7 +10219,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply16"
@@ -10397,7 +10239,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply17"
@@ -10417,7 +10259,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply18"
@@ -10437,7 +10279,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply19"
@@ -10457,7 +10299,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply2"
@@ -10477,7 +10319,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply20"
@@ -10497,7 +10339,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply21"
@@ -10517,7 +10359,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply22"
@@ -10537,7 +10379,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply23"
@@ -10557,7 +10399,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply24"
@@ -10577,7 +10419,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply25"
@@ -10597,7 +10439,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply26"
@@ -10617,7 +10459,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply27"
@@ -10637,7 +10479,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply28"
@@ -10657,7 +10499,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply29"
@@ -10677,7 +10519,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply3"
@@ -10697,7 +10539,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply30"
@@ -10717,7 +10559,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply31"
@@ -10737,7 +10579,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply32"
@@ -10757,7 +10599,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply33"
@@ -10777,7 +10619,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply34"
@@ -10797,7 +10639,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply35"
@@ -10817,7 +10659,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply36"
@@ -10837,7 +10679,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply37"
@@ -10857,7 +10699,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply38"
@@ -10877,7 +10719,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply39"
@@ -10897,7 +10739,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply4"
@@ -10917,7 +10759,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply40"
@@ -10937,7 +10779,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply41"
@@ -10957,7 +10799,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply42"
@@ -10977,7 +10819,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply43"
@@ -10997,7 +10839,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply44"
@@ -11017,7 +10859,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply45"
@@ -11037,7 +10879,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply46"
@@ -11057,7 +10899,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply47"
@@ -11077,7 +10919,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply48"
@@ -11097,7 +10939,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply49"
@@ -11117,7 +10959,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply5"
@@ -11137,7 +10979,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply50"
@@ -11157,7 +10999,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply51"
@@ -11177,7 +11019,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply52"
@@ -11197,7 +11039,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply53"
@@ -11217,7 +11059,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply54"
@@ -11237,7 +11079,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply55"
@@ -11257,7 +11099,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply56"
@@ -11277,7 +11119,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply57"
@@ -11297,7 +11139,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply58"
@@ -11317,7 +11159,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply59"
@@ -11337,7 +11179,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply6"
@@ -11357,7 +11199,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply7"
@@ -11377,7 +11219,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply8"
@@ -11397,7 +11239,7 @@
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
           "operation": {
-            "$ref": "#/components/schemas/OperationId"
+            "type": "string"
           },
           "reply": {
             "$ref": "#/components/schemas/Reply9"

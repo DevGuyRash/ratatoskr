@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
 use rtk_api::{Operation, OperationId, Request, dto::*, operation, operations, ops, outcomes};
-use rtk_types::{HasOutcome, Outcome, ProposalId, SpaceId};
+use rtk_types::{Outcome, ProposalId, SpaceId};
 use serde_json::json;
 
 #[test]
-fn command_families_and_excluded_primitives() {
+fn published_registry_is_unique_and_excludes_forbidden_primitives() {
     let mut ids = BTreeSet::new();
     let mut schemas = BTreeSet::new();
     for spec in operations() {
@@ -15,23 +15,34 @@ fn command_families_and_excluded_primitives() {
         assert_eq!(operation(spec.id.as_str()).unwrap().id, spec.id);
     }
     assert_eq!(ids.len(), OperationId::ALL.len());
-    for name in [
-        "people.search",
-        "contacts.discover",
-        "presence",
-        "typing",
-        "document.crdt",
-        "paste.anonymous",
-        "message.sealed-sender",
-        "secret.sign",
-        "secret.mac",
-        "secret.decrypt",
-        "currency.transfer",
-    ] {
-        assert_eq!(
-            operation(name).err().unwrap().outcome(),
-            Outcome::CapabilityAbsent
-        );
+    // Inspect what is actually published, including MCP names and capability IDs.
+    let names = operations()
+        .iter()
+        .map(|s| s.id.to_string())
+        .chain(rtk_api::mcp_tools().into_iter().map(|t| t.name))
+        .chain(rtk_types::capabilities::all().map(|c| c.id().to_owned()));
+    for name in names {
+        let words: Vec<_> = name.split(['.', '_', '/', '-']).collect();
+        for forbidden in ["presence", "typing", "crdt", "anonymous", "currency"] {
+            assert!(
+                !words.contains(&forbidden),
+                "excluded primitive exposed by {name}"
+            );
+        }
+        if name.contains("search") {
+            assert!(
+                name.starts_with("message")
+                    || name.starts_with("directory")
+                    || name == "local-search",
+                "people search: {name}"
+            );
+        }
+        for verb in ["sign", "mac", "decrypt"] {
+            assert!(
+                !(words.contains(&"secret") && words.contains(&verb)),
+                "raw secret oracle: {name}"
+            );
+        }
     }
 }
 

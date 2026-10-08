@@ -117,3 +117,50 @@ fn openapi_is_valid_against_the_official_31_document_schema() {
     assert_eq!(api["security"], json!([{"perClientToken":[]}, {}]));
     assert!(api["paths"]["/openapi.json"]["get"].is_object());
 }
+
+#[path = "support/corpus.rs"]
+mod corpus;
+
+#[test]
+fn independent_request_corpus_agrees_with_serde_http_and_mcp() {
+    let fixtures = corpus::requests();
+    let api = openapi();
+    let tools = mcp_tools();
+    assert_eq!(fixtures.len(), operations().len());
+    for (id, value) in fixtures {
+        let spec = rtk_api::operation(&id).unwrap();
+        let request = spec
+            .decode_request(&serde_json::to_vec(&value).unwrap())
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        let envelope = serde_json::to_vec(&request).unwrap();
+        assert_eq!(rtk_api::Request::from_json(&envelope).unwrap(), request);
+        let canonical: Value = serde_json::from_slice(&request.arguments_json().unwrap()).unwrap();
+        let tool = tools.iter().find(|t| t.name == spec.mcp_name()).unwrap();
+        assert!(
+            jsonschema::validator_for(&tool.input_schema)
+                .unwrap()
+                .is_valid(&canonical),
+            "MCP {id}: {canonical}"
+        );
+        let mut http = api["paths"][spec.path()]["post"]["requestBody"]["content"]["application/json"]["schema"].clone();
+        http["components"] = api["components"].clone();
+        assert!(
+            jsonschema::validator_for(&http)
+                .unwrap()
+                .is_valid(&canonical),
+            "HTTP {id}"
+        );
+    }
+}
+
+#[test]
+fn compact_per_operation_schema_digests() {
+    use sha2::{Digest, Sha256};
+    let digest = |value: &Value| {
+        data_encoding::HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(value).unwrap()))
+    };
+    let rows: std::collections::BTreeMap<_, _> = operations().iter().map(|spec| {
+        (spec.id.as_str(), json!({"schema":spec.schema_id(),"request":digest(&spec.request_schema()),"response":digest(&spec.response_schema()),"outcomes":digest(&json!(spec.outcomes().iter().map(rtk_api::outcomes::family).collect::<Vec<_>>()))}))
+    }).collect();
+    golden("operation-digests.json", &rows);
+}

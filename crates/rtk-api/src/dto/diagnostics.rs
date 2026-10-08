@@ -356,6 +356,8 @@ fn attempt_traces<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AttemptT
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DelegationTrace {
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     #[schemars(with = "Via<Generation>")]

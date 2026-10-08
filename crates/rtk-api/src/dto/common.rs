@@ -174,6 +174,7 @@ impl<T> Reply<T> {
 /// the result or typed outcome; operation/schema mismatches are protocol errors.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 pub struct Response<T> {
+    #[schemars(with = "String")]
     pub operation: crate::OperationId,
     #[schemars(with = "Via<CapabilityId>")]
     pub schema: CapabilityId,

@@ -672,3 +672,53 @@ async fn additive_response_fields_preserve_a_completed_mutation() {
     assert_eq!(result.reply.exit_code(), 0);
     server.finish().await;
 }
+
+#[path = "support/corpus.rs"]
+mod corpus;
+#[path = "support/exchange.rs"]
+mod exchange;
+
+#[tokio::test]
+async fn every_operation_round_trips_over_its_real_unix_http_or_sse_binding() {
+    let fixtures = corpus::requests();
+    assert_eq!(fixtures.len(), rtk_api::operations().len());
+    let (mut server, listener) = Server::new();
+    let count = fixtures.len() - 1; // D1 is the only local refusal.
+    server.tasks.spawn(async move {
+        for _ in 0..count {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |request: hyper::Request<Incoming>| async move {
+                let spec = rtk_api::operation(request.uri().path().trim_start_matches("/v1/operations/")).unwrap();
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let parsed = spec.decode_request(&body).unwrap();
+                assert_eq!(parsed.operation(), spec.id);
+                let reply = json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"reported","outcome":"policy-denied","result":null,"proposal_id":null,"retry_after":null}});
+                spec.validate_response(&serde_json::to_vec(&reply).unwrap()).unwrap();
+                let (mime, body) = if spec.streaming {
+                    ("text/event-stream",format!("event: response\ndata: {reply}\n\n{SSE_END}"))
+                } else { ("application/json",reply.to_string()) };
+                Ok::<_, Infallible>(hyper::Response::builder().header("content-type",mime).body(Full::new(Bytes::from(body))).unwrap())
+            });
+            hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(socket),service).await.unwrap();
+        }
+    });
+    let client = server.client();
+    for (id, args) in fixtures {
+        let spec = rtk_api::operation(&id).unwrap();
+        let request = spec
+            .decode_request(&serde_json::to_vec(&args).unwrap())
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        let reply = exchange::exchange(&client, request).await;
+        assert_eq!(reply["operation"], id);
+        assert_eq!(reply["schema"], json!(spec.schema_id()));
+        assert_eq!(
+            reply["reply"]["outcome"],
+            if id == "pair" {
+                "capability-absent"
+            } else {
+                "policy-denied"
+            }
+        );
+    }
+    server.finish().await;
+}

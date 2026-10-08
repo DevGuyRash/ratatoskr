@@ -99,7 +99,7 @@ pub struct TemplateApplyRequest {
 pub struct JoinRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub consent: Rce<rtk_proto::JoinConsent>,
+    pub consent: Rce<rtk_proto::Signed<rtk_proto::JoinConsent>>,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub introduction: Option<MessageRef>,
 }

@@ -217,7 +217,7 @@ fn explain_carries_attempt_stance_and_each_delegations_generations() {
     };
     let result = json!({"target":{"kind":"request","id":attempt.request_id},"lifecycle":[],"wake":null,"denials":[],"budgets":[],
         "attempts":[{"record":rtk_api::dto::Rce::new(&attempt).unwrap(),"stance":"at-most-once"}],"outcomes":[],"authority":[],"burns":[],
-        "delegations":[{"principal":PrincipalId::from_bytes([7;16]),"role_version":8,"generation":9},{"principal":PrincipalId::from_bytes([8;16]),"role_version":10,"generation":11}],
+        "delegations":[{"request":RequestId::from_bytes([7;16]),"principal":PrincipalId::from_bytes([7;16]),"role_version":8,"generation":9},{"request":RequestId::from_bytes([8;16]),"principal":PrincipalId::from_bytes([8;16]),"role_version":10,"generation":11}],
         "registration":null,"secret":null,"controller":null,"revocation":null,"key":null,"bounds":[],"mermaid":null});
     let decoded: rtk_api::dto::ExplainResult = serde_json::from_value(result.clone()).unwrap();
     assert_eq!(json!(decoded), result);
