@@ -176,50 +176,43 @@ fn controller() -> ControllerReport {
     report
 }
 fn revocation() -> RevocationReport {
-    let mut r = RevocationReport {
-        record: rtk_identity::RevocationRecord {
-            id: RevocationId::from_bytes([1; 16]),
-            target: RevocationTarget::Device {
-                principal: principal(1),
-                device: DeviceId::from_bytes([4; 16]),
-            },
-            sequenced_at: now(),
-            compromised_since: Some(Timestamp::from_millis(500)),
-            journal_position: Some(Seq(9)),
+    let mut r = RevocationReport::new(rtk_identity::RevocationRecord {
+        id: RevocationId::from_bytes([1; 16]),
+        target: RevocationTarget::Device {
+            principal: principal(1),
+            device: DeviceId::from_bytes([4; 16]),
         },
-        kt_position: Some(Seq(12)),
-        propagation: vec![SpacePropagation {
+        sequenced_at: now(),
+        compromised_since: Some(Timestamp::from_millis(500)),
+        journal_position: Some(Seq(9)),
+    })
+    .unwrap();
+    r.kt_position = Some(Seq(12));
+    r.propagation = vec![SpacePropagation {
+        space: message().space,
+        remove_position: Some(Seq(14)),
+        epoch: Some(3),
+    }];
+    r.stopped = vec![Cutoff::Sessions(DeviceId::from_bytes([4; 16]))];
+    r.stops_at = vec![ExpiringCutoff {
+        scope: Cutoff::Tokens(DeviceId::from_bytes([4; 16])),
+        at: Timestamp::from_millis(9000),
+    }];
+    r.already_escaped = vec![
+        Escaped::Epochs {
             space: message().space,
-            remove_position: Some(Seq(14)),
-            epoch: Some(3),
-        }],
-        stopped: vec![Cutoff::Sessions(DeviceId::from_bytes([4; 16]))],
-        stops_at: vec![ExpiringCutoff {
-            scope: Cutoff::Tokens(DeviceId::from_bytes([4; 16])),
-            at: Timestamp::from_millis(9000),
-        }],
-        already_escaped: vec![
-            Escaped::Epochs {
-                space: message().space,
-                first: 1,
-                last: 2,
-            },
-            Escaped::ContainedUse(secret().handle.id()),
-            Escaped::Disclosure(disclosure().intent.ledger_id),
-        ],
-        suspect_actions: vec![SuspectAction {
-            proposal: ProposalId::from_bytes([7; 16]),
-            sequenced_at: now(),
-            compromised_since: Timestamp::from_millis(500),
-            remedy: SuspectRemedy::NarrowAuthority,
-        }],
-        rotate_at_source: Default::default(),
-    };
-    assert!(
-        rtk_identity::revocation_effects(&r.record)
-            .unwrap()
-            .end_sessions
-    );
+            first: 1,
+            last: 2,
+        },
+        Escaped::ContainedUse(secret().handle.id()),
+        Escaped::Disclosure(disclosure().intent.ledger_id),
+    ];
+    r.suspect_actions = vec![SuspectAction {
+        proposal: ProposalId::from_bytes([7; 16]),
+        sequenced_at: now(),
+        compromised_since: Timestamp::from_millis(500),
+        remedy: SuspectRemedy::NarrowAuthority,
+    }];
     r.rotate_at_source.insert(secret().handle.id());
     r
 }
@@ -249,14 +242,11 @@ fn all_items() -> Vec<Item> {
             revoked_at: None,
         }),
         Item::Controller(controller()),
-        Item::Key(KeyReport {
-            id: controller().keys[0].id,
-            roles: vec![BindingRole::Controller],
-            binding_expiry: Some(Timestamp::from_millis(9000)),
-            external_status_at: Some(now()),
-            external_status_fresh: true,
-            revoked_at: None,
-        }),
+        Item::Key(KeyReport::native(
+            controller().keys[0].id,
+            vec![BindingRole::Controller],
+            None,
+        )),
         Item::Link(LinkReport {
             id: LinkId::from_bytes([1; 16]),
             level: LinkLevel::L1,
@@ -431,6 +421,138 @@ fn revocation_scope_and_controller_objection_window_are_retained() {
     assert_eq!(c.class, ControllerSeparation::Cc2);
     assert_eq!(c.pending[0].window_ends, Timestamp::from_millis(9000));
     assert_eq!(c.vetoes.len(), 1);
+}
+
+#[test]
+fn uncommitted_revocations_cannot_claim_completed_cutoffs() {
+    let mut record = revocation().record().clone();
+    record.journal_position = None;
+    assert_eq!(
+        RevocationReport::new(record).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
+#[test]
+fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
+    let mut rng = rtk_crypto::SeededRng::from_u64(706);
+    let controller = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller);
+    let external = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller);
+    let key = KeyMaterial::Ed25519(external.verifying_key());
+    let set = ControllerSet::new(
+        1,
+        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let expiry = now().saturating_add(DurationMs::from_days(30));
+    let attestation = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal(1),
+        key.clone(),
+        now(),
+        expiry,
+        &controller,
+        &external,
+        None,
+    )
+    .unwrap();
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal(1),
+            signed_at: now(),
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                role: BindingRole::Controller,
+                key,
+                validity_start: now(),
+                expiry,
+                status_sources: vec![],
+            }),
+        },
+        &[&controller],
+    )
+    .unwrap();
+    let mut binding = rtk_identity::ExternalRoleBinding::new_verified_ed25519(
+        principal(1),
+        BindingRole::Controller,
+        attestation,
+        &set,
+        &authorization,
+        &external.verifying_key(),
+        now(),
+        now(),
+        now(),
+        DurationMs::from_hours(1),
+        None,
+    )
+    .unwrap();
+    for (age, fresh) in [
+        (DurationMs::ZERO, true),
+        (DurationMs::from_hours(1), true),
+        (DurationMs::from_hours(2), false),
+    ] {
+        let at = now().saturating_add(age);
+        let report = KeyReport::from_binding(
+            &binding,
+            at,
+            DurationMs::from_hours(1),
+            at,
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+        let report = assemble(
+            SnapshotId([1; 32]),
+            at,
+            Visibility::Object,
+            &Item::Key(report),
+            &Trace::default(),
+        )
+        .unwrap();
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["detail"]["key"]["external_status_fresh"], fresh);
+        assert_eq!(
+            json["detail"]["key"]["external_status_at"],
+            serde_json::to_value(now()).unwrap()
+        );
+    }
+    assert_eq!(
+        KeyReport::from_binding(
+            &binding,
+            Timestamp::UNIX_EPOCH,
+            DurationMs::from_hours(1),
+            Timestamp::UNIX_EPOCH,
+            DurationMs::from_hours(1)
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(
+        KeyReport::from_binding(
+            &binding,
+            now(),
+            DurationMs::from_days(8),
+            now(),
+            DurationMs::from_hours(1)
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::ExternalKeyStatusPolling
+        }
+    );
+    binding.revoke(now(), None);
+    let revoked = KeyReport::from_binding(
+        &binding,
+        now(),
+        DurationMs::from_hours(1),
+        now(),
+        DurationMs::from_hours(1),
+    )
+    .unwrap();
+    let json = serde_json::to_value(revoked).unwrap();
+    assert!(json["external_status_fresh"].is_null());
+    assert_eq!(json["revoked_at"], serde_json::to_value(now()).unwrap());
 }
 #[test]
 fn registrations_show_state_recipients_ledger_and_last_attempt() {

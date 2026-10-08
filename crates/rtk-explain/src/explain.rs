@@ -315,7 +315,7 @@ pub struct SuspectAction {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct RevocationReport {
-    pub record: rtk_identity::RevocationRecord,
+    record: rtk_identity::RevocationRecord,
     pub kt_position: Option<Seq>,
     pub propagation: Vec<SpacePropagation>,
     pub stopped: Vec<Cutoff>,
@@ -324,6 +324,27 @@ pub struct RevocationReport {
     pub suspect_actions: Vec<SuspectAction>,
     /// Secrets that may have echoed or ever allowed contained use: rotate at their source.
     pub rotate_at_source: BTreeSet<SecretHandleId>,
+}
+impl RevocationReport {
+    /// Identity enforces journal-first commitment before any cutoff can be reported.
+    /// The remaining lists are authenticated observations, not inferred propagation success.
+    pub fn new(record: rtk_identity::RevocationRecord) -> Result<Self, Error> {
+        rtk_identity::revocation_effects(&record).map_err(|e| Error(e.outcome()))?;
+        Ok(Self {
+            record,
+            kt_position: None,
+            propagation: Vec::new(),
+            stopped: Vec::new(),
+            stops_at: Vec::new(),
+            already_escaped: Vec::new(),
+            suspect_actions: Vec::new(),
+            rotate_at_source: BTreeSet::new(),
+        })
+    }
+
+    pub fn record(&self) -> &rtk_identity::RevocationRecord {
+        &self.record
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceReport {
@@ -390,12 +411,55 @@ impl ControllerReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct KeyReport {
-    pub id: ControllerKeyId,
-    pub roles: Vec<rtk_proto::BindingRole>,
-    pub binding_expiry: Option<Timestamp>,
-    pub external_status_at: Option<Timestamp>,
-    pub external_status_fresh: bool,
-    pub revoked_at: Option<Timestamp>,
+    id: ControllerKeyId,
+    roles: Vec<rtk_proto::BindingRole>,
+    binding_expiry: Option<Timestamp>,
+    external_status_at: Option<Timestamp>,
+    /// None for native keys or inactive bindings, whose status is not asserted fresh.
+    external_status_fresh: Option<bool>,
+    revoked_at: Option<Timestamp>,
+}
+impl KeyReport {
+    pub fn native(
+        id: ControllerKeyId,
+        roles: Vec<rtk_proto::BindingRole>,
+        revoked_at: Option<Timestamp>,
+    ) -> Self {
+        Self {
+            id,
+            roles,
+            binding_expiry: None,
+            external_status_at: None,
+            external_status_fresh: None,
+            revoked_at,
+        }
+    }
+
+    /// Projects a verified role binding using identity's freshness and lifetime rules.
+    pub fn from_binding(
+        binding: &rtk_identity::ExternalRoleBinding,
+        now: Timestamp,
+        polling_bound: DurationMs,
+        kt_head_at: Timestamp,
+        kt_max_staleness: DurationMs,
+    ) -> Result<Self, Error> {
+        let state = binding
+            .state(now, polling_bound, now, kt_head_at, kt_max_staleness)
+            .map_err(|e| Error(e.outcome()))?;
+        let external_status_fresh = match state {
+            rtk_identity::BindingState::Live => Some(true),
+            rtk_identity::BindingState::ExternalStatusStale => Some(false),
+            _ => None,
+        };
+        Ok(Self {
+            id: binding.key().id().map_err(|e| Error(e.outcome()))?,
+            roles: vec![binding.role()],
+            binding_expiry: Some(binding.expiry()),
+            external_status_at: Some(binding.status_high_water()),
+            external_status_fresh,
+            revoked_at: binding.revoked_at(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
