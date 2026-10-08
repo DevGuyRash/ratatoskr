@@ -174,8 +174,8 @@ fn consumptions_race_revocations_and_are_in_same_attempt_event() {
     );
     assert!(
         book.revoke(
-            candidates[0].approval.digest().unwrap(),
-            candidates[0].approval.statement.expiry,
+            &candidates[0].approval,
+            &candidates[0].key,
             t(2),
             DurationMs::from_millis(30)
         )
@@ -184,8 +184,8 @@ fn consumptions_race_revocations_and_are_in_same_attempt_event() {
     let mut book = ApprovalBook::default();
     let plan = book.evaluate(&c, &candidates, t(2)).unwrap();
     book.revoke(
-        candidates[0].approval.digest().unwrap(),
-        candidates[0].approval.statement.expiry,
+        &candidates[0].approval,
+        &candidates[0].key,
         t(2),
         DurationMs::from_millis(30),
     )
@@ -195,6 +195,41 @@ fn consumptions_race_revocations_and_are_in_same_attempt_event() {
             .is_err()
     );
 }
+#[test]
+fn revoked_approval_cannot_revive_before_its_signed_expiry() {
+    let mut c = context();
+    c.threshold = 1;
+    let candidate = candidate(p(1));
+    let skew = DurationMs::from_millis(30);
+    let mut book = ApprovalBook::default();
+    let plan = book
+        .evaluate(&c, std::slice::from_ref(&candidate), t(2))
+        .unwrap();
+    let mut forged = candidate.approval.clone();
+    forged.statement.expiry = t(10);
+    assert_eq!(
+        book.revoke(&forged, &candidate.key, t(2), skew)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    book.revoke(&candidate.approval, &candidate.key, t(2), skew)
+        .unwrap();
+    book.expire(t(50), skew);
+    assert_eq!(
+        book.evaluate(&c, std::slice::from_ref(&candidate), t(50))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        book.consume_e1(plan, Ok(()), t(50), skew)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
 #[test]
 fn human_approval_uses_ceremony_and_standing_scope_uses_reach_count() {
     let mut c = context();
@@ -253,8 +288,8 @@ fn ineligible_human_approval_does_not_block_a_valid_threshold() {
             assert_eq!(plan.digests().len(), 2);
         }
         book.revoke(
-            stray.approval.digest().unwrap(),
-            stray.approval.statement.expiry,
+            &stray.approval,
+            &stray.key,
             t(2),
             DurationMs::from_millis(30),
         )
@@ -314,20 +349,25 @@ fn standing_approval_is_consumed_by_reach_without_becoming_single_use() {
 fn approval_state_expires_after_skew_and_reclaims_capacity() {
     let skew = DurationMs::from_millis(30);
     let mut book = ApprovalBook::default();
-    for n in 0u64..65_536 {
-        let mut bytes = [0; 32];
-        bytes[..8].copy_from_slice(&n.to_be_bytes());
-        book.revoke(ApprovalDigest(bytes), t(100), t(1), skew)
+    let key = signer(1);
+    let mut statement = candidate(p(1)).approval.statement;
+    for n in 0u128..65_536 {
+        statement.request_id = RequestId::from_bytes(n.to_be_bytes());
+        let approval = Signed::sign(statement.clone(), &key).unwrap();
+        book.revoke(&approval, &key.verifying_key(), t(1), skew)
             .unwrap();
     }
-    let extra = ApprovalDigest([255; 32]);
+    statement.request_id = r(1);
+    statement.expiry = t(200);
+    let extra = Signed::sign(statement, &key).unwrap();
     assert_eq!(
-        book.revoke(extra, t(200), t(129), skew)
+        book.revoke(&extra, &key.verifying_key(), t(129), skew)
             .unwrap_err()
             .outcome(),
         Outcome::Overloaded
     );
-    book.revoke(extra, t(200), t(130), skew).unwrap();
+    book.revoke(&extra, &key.verifying_key(), t(130), skew)
+        .unwrap();
 
     let candidates = [candidate(p(1)), candidate(p(2))];
     let digest = candidates[0].approval.digest().unwrap();

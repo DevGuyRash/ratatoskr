@@ -58,15 +58,18 @@ pub struct ApprovalBook {
     expiries: BTreeSet<(Timestamp, ApprovalDigest)>,
 }
 impl ApprovalBook {
-    /// Revocation after consumption cannot undo a committed operation. The driver supplies the
-    /// immutable expiry from the verified approval and its maximum tolerated clock skew.
+    /// Revocation after consumption cannot undo a committed operation. The driver authorizes the
+    /// revocation and supplies the approver's authenticated key and maximum tolerated clock skew.
+    /// The digest and expiry come from the same verified approval, even before its first use.
     pub fn revoke(
         &mut self,
-        digest: ApprovalDigest,
-        expiry: Timestamp,
+        approval: &Signed<Approval>,
+        key: &VerifyingKey,
         now: Timestamp,
         max_clock_skew: DurationMs,
     ) -> Result<()> {
+        let expiry = approval.verify(key)?.expiry;
+        let digest = approval.digest()?;
         self.expire(now, max_clock_skew);
         if now >= expiry {
             return Err(Outcome::PolicyDenied.into());
