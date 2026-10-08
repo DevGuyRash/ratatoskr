@@ -259,3 +259,9 @@ The probe stayed on loopback (`IfKind::LoopbackV4`; loopback is off by default),
 - **P14 / T-LAN-1.** The instance name, host name and TXT records are all broadcast. Use neutral random labels, never the machine hostname or a principal, and leave TXT empty.
 
 What the PRD needs that the crate does not provide: authenticating the discovered sequencer. That is not mDNS's job. Connect only over the mutually authenticated TLS in rtk-net; a spoofed announcement then just produces a failed handshake.
+
+## rtk-identity external-controller verifier gap
+
+PRD §4.11 and spec 02 §3.10/T-BYO-2 require an adopted WebAuthn/COSE verifier that checks the statement-digest challenge, allowed algorithm, and signed user-presence/user-verification flags. The current `rtk-crypto` API does not supply it. OpenPGP controller verification also needs the authenticated full certificate and exact signing-key/subkey input at the evaluation boundary; `KeyMaterial::OpenPgp` currently carries fingerprints only. Until those inputs and verifiers are available, `rtk-identity` refuses these controller operations as `capability-absent`. SSH controller verification and SSH/OpenPGP identity attestations are exercised with reference-tool signatures in `crates/rtk-identity/tests/fixtures`.
+
+The remaining OpenPGP dependency request is a verifier for a submitted self-authenticating revocation signature, including its reason and creation time, for spec 02 T-BYO-15. Rejecting a certificate that already contains a revocation, as the current adopted wrapper does, is not that operation. These are requests for the existing `rtk-crypto`/protocol owners; no second cryptographic implementation is introduced in the identity decision crate.

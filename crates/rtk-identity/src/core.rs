@@ -1,0 +1,740 @@
+//! Principal, device and authenticated device-set decisions.
+
+use std::collections::BTreeMap;
+
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_proto::{
+    Admitter, CustodianKeyCertificate, DeviceCertificate, PrincipalCredential, PrincipalKind,
+    Signed, Statement,
+};
+use rtk_types::{DeviceId, Generation, OrgId, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::error::IdentityError;
+
+/// The identity protocol's domain-separated removal statement.  Additions use the
+/// `DeviceCertificate` classes already defined by `rtk-proto`.
+pub const DEVICE_SET_REMOVAL: StatementClass =
+    StatementClass::new("ratatoskr.identity.device-set-removal", KeyClass::Device);
+
+/// Domain-separated removal signed by the enrolled recovery signer.
+pub const DEVICE_SET_RECOVERY_REMOVAL: StatementClass = StatementClass::new(
+    "ratatoskr.identity.device-set-removal.recovery",
+    KeyClass::RecoverySigner,
+);
+/// Device-signed recovery-verifier rotation entry.
+pub const DEVICE_SET_RECOVERY_KEY_ROTATION: StatementClass = StatementClass::new(
+    "ratatoskr.identity.device-set-recovery-key-rotation",
+    KeyClass::Device,
+);
+
+/// A removal from a device set.  Device sets remain append-only: the record is retained with an
+/// inactive flag rather than deleting the historical entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSetRemoval {
+    /// Principal whose set is changed.
+    pub principal: PrincipalId,
+    /// Device being removed.
+    pub device: DeviceId,
+    /// Sequenced time of the removal.
+    pub removed_at: Timestamp,
+}
+
+impl Statement for DeviceSetRemoval {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_SET_REMOVAL
+    }
+}
+
+/// A recovery-signer device removal.  Recovery removals use their own statement class so a
+/// recovery key can never be mistaken for a device signature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSetRecoveryRemoval {
+    /// Principal whose set is changed.
+    pub principal: PrincipalId,
+    /// Device being removed.
+    pub device: DeviceId,
+    /// Sequenced time of the removal.
+    pub removed_at: Timestamp,
+}
+
+impl Statement for DeviceSetRecoveryRemoval {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_SET_RECOVERY_REMOVAL
+    }
+}
+
+/// Authenticated replacement of the recovery verifier in the device-set chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryKeyRotation {
+    /// Principal whose verifier changes.
+    pub principal: PrincipalId,
+    /// New recovery public key.
+    pub new_key: VerifyingKey,
+    /// Sequenced rotation time.
+    pub rotated_at: Timestamp,
+}
+
+impl Statement for RecoveryKeyRotation {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_SET_RECOVERY_KEY_ROTATION
+    }
+}
+
+/// A currently known device and its monotonic endpoint generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    certificate: DeviceCertificate,
+    current_key: VerifyingKey,
+    generation: Generation,
+    active: bool,
+}
+
+impl Device {
+    // Constructed only after the device-set admission checks.
+    fn new(certificate: DeviceCertificate) -> Self {
+        Self {
+            current_key: certificate.device_key,
+            certificate,
+            generation: Generation(0),
+            active: true,
+        }
+    }
+
+    /// The original certificate retained in the signed admission chain.
+    pub fn certificate(&self) -> &DeviceCertificate {
+        &self.certificate
+    }
+
+    /// The active signing key after all authenticated continuity rotations.
+    pub fn current_key(&self) -> VerifyingKey {
+        self.current_key
+    }
+
+    /// The endpoint's registered monotonic generation.
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Whether the device is currently admitted.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+/// One append-only entry in the authenticated device-set chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceSetEntryKind {
+    /// A signed device certificate.
+    Certificate(Signed<DeviceCertificate>),
+    /// A removal signed by an active device.
+    Removal(Signed<DeviceSetRemoval>),
+    /// A removal signed by the recovery signer.
+    RecoveryRemoval(Signed<DeviceSetRecoveryRemoval>),
+    /// A recovery-key rotation signed by an active device.
+    RecoveryKeyRotation(Signed<RecoveryKeyRotation>),
+    /// A device-key continuity rotation, authenticated by the old key.
+    DeviceKeyRotation(crate::rotation::DeviceKeyRotation),
+}
+
+/// An authenticated device-set chain entry and its author.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSetEntry {
+    /// Signed chain operation.
+    pub kind: DeviceSetEntryKind,
+    /// The party that authorized the entry.
+    pub admitted_by: Admitter,
+    /// Sequence position in the local append-only view.
+    pub position: u64,
+}
+
+/// The authenticated, append-only device set for one principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSet {
+    principal: PrincipalId,
+    entries: Vec<DeviceSetEntry>,
+    devices: BTreeMap<DeviceId, Device>,
+    recovery_key: Option<VerifyingKey>,
+    initial_recovery_key: Option<VerifyingKey>,
+    org_enrollment_key: Option<VerifyingKey>,
+    org_enrollment_org: Option<OrgId>,
+    org_enrollment_expiry: Option<Timestamp>,
+    principal_kind: Option<PrincipalKind>,
+}
+
+impl DeviceSet {
+    /// Starts a set from the first device certificate.  The initial certificate is still
+    /// verified under its declared admitting key; for a human, callers must provide a device or
+    /// recovery signer, while an org-managed agent may use the identity-authority key.
+    pub fn from_initial(
+        signed: Signed<DeviceCertificate>,
+        signer: &VerifyingKey,
+        recovery_key: Option<VerifyingKey>,
+    ) -> Result<Self, IdentityError> {
+        let certificate = signed
+            .verify(signer)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .clone();
+        if !matches!(certificate.admitted_by, Admitter::Device(device)
+            if device == certificate.device && certificate.device_key == *signer)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let principal = certificate.principal;
+        let mut set = DeviceSet {
+            principal,
+            entries: Vec::new(),
+            devices: BTreeMap::new(),
+            recovery_key,
+            initial_recovery_key: recovery_key,
+            org_enrollment_key: None,
+            org_enrollment_org: None,
+            org_enrollment_expiry: None,
+            principal_kind: None,
+        };
+        if matches!(certificate.admitted_by, Admitter::OrgEnrollment(_)) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        set.append_certificate(signed, certificate)?;
+        Ok(set)
+    }
+
+    /// Starts an org-managed agent/service set with the pinned identity-authority key. Human
+    /// principals cannot use the org-enrollment admission class.
+    pub fn from_initial_org(
+        signed: Signed<DeviceCertificate>,
+        authority_key: &crate::org::IdentityAuthorityKeyCertificate,
+        root: &crate::org::OrgRoot,
+        now: Timestamp,
+        principal_kind: PrincipalKind,
+        recovery_key: Option<VerifyingKey>,
+    ) -> Result<Self, IdentityError> {
+        if !matches!(
+            principal_kind,
+            PrincipalKind::Agent | PrincipalKind::Service
+        ) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        authority_key.verify(root, now)?;
+        let certificate = signed
+            .verify(&authority_key.key)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .clone();
+        if certificate.admitted_by != Admitter::OrgEnrollment(authority_key.org) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let principal = certificate.principal;
+        let mut set = DeviceSet {
+            principal,
+            entries: Vec::new(),
+            devices: BTreeMap::new(),
+            recovery_key,
+            initial_recovery_key: recovery_key,
+            org_enrollment_key: Some(authority_key.key),
+            org_enrollment_org: Some(authority_key.org),
+            org_enrollment_expiry: Some(authority_key.expiry),
+            principal_kind: Some(principal_kind),
+        };
+        set.append_certificate(signed, certificate)?;
+        Ok(set)
+    }
+
+    /// The principal this set belongs to.
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// Historical chain entries, including removals.
+    pub fn entries(&self) -> &[DeviceSetEntry] {
+        &self.entries
+    }
+
+    /// Active device IDs in deterministic order.
+    pub fn active_devices(&self) -> impl Iterator<Item = DeviceId> + '_ {
+        self.devices
+            .iter()
+            .filter_map(|(id, d)| d.active.then_some(*id))
+    }
+
+    /// Active device signing keys in the authenticated set.
+    pub fn active_device_keys(&self) -> impl Iterator<Item = VerifyingKey> + '_ {
+        self.devices
+            .values()
+            .filter_map(|device| device.active.then_some(device.current_key))
+    }
+
+    /// The enrolled recovery-signer verification key, if one exists.
+    pub fn recovery_key(&self) -> Option<VerifyingKey> {
+        self.recovery_key
+    }
+
+    /// Returns a device record when it is present in the authenticated chain.
+    pub fn device(&self, id: DeviceId) -> Option<&Device> {
+        self.devices.get(&id)
+    }
+
+    /// Append a device certificate.  The declared admitting party is checked before the
+    /// certificate is accepted, so a non-member device cannot extend the chain. This path applies
+    /// authenticated remote chain entries; local device linking uses `admit_certificate_linked`.
+    pub fn admit_certificate(
+        &mut self,
+        signed: Signed<DeviceCertificate>,
+        signer: &VerifyingKey,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let certificate = signed
+            .verify(signer)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .clone();
+        if certificate.principal != self.principal {
+            return Err(IdentityError::Invalid("device certificate principal"));
+        }
+        self.validate_admitter(&certificate, signer, now)?;
+        if self.devices.contains_key(&certificate.device) {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        self.append_certificate(signed, certificate)
+    }
+
+    fn validate_admitter(
+        &self,
+        certificate: &DeviceCertificate,
+        signer: &VerifyingKey,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
+        match certificate.admitted_by {
+            Admitter::Device(admitter) => {
+                let Some(device) = self.devices.get(&admitter) else {
+                    return Err(IdentityError::NotAdmitted);
+                };
+                if !device.active || device.current_key != *signer {
+                    return Err(IdentityError::NotAdmitted);
+                }
+            }
+            Admitter::RecoverySigner(principal) => {
+                if principal != self.principal || self.recovery_key != Some(*signer) {
+                    return Err(IdentityError::NotAdmitted);
+                }
+            }
+            Admitter::OrgEnrollment(org) => {
+                if self.org_enrollment_key != Some(*signer)
+                    || self.org_enrollment_org != Some(org)
+                    || self
+                        .org_enrollment_expiry
+                        .is_none_or(|expiry| now >= expiry)
+                    || !matches!(
+                        self.principal_kind,
+                        Some(PrincipalKind::Agent | PrincipalKind::Service)
+                    )
+                {
+                    return Err(IdentityError::NotAdmitted);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends a newly linked device only after the off-broker SAS ceremony produced a matching
+    /// approval token.
+    pub fn admit_certificate_linked(
+        &mut self,
+        signed: Signed<DeviceCertificate>,
+        signer: &VerifyingKey,
+        link: &crate::enrollment::LinkApproved,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
+        if link.approving_device()
+            != match signed.statement.admitted_by {
+                Admitter::Device(device) => device,
+                _ => return Err(IdentityError::NotAdmitted),
+            }
+            || signed.statement.device != link.new_device()
+            || signed.statement.device_key != link.new_key()
+        {
+            return Err(IdentityError::NotAdmitted);
+        }
+        self.admit_certificate(signed, signer, now)
+    }
+
+    /// Verifies a candidate certificate against the authenticated set without mutating it. This is
+    /// the certificate-chain check used by space admission before any MLS material is derived.
+    /// Returns the certificate attributes with the current key from authenticated rotations.
+    pub fn validate_certificate(
+        &self,
+        signed: &Signed<DeviceCertificate>,
+        signer: &VerifyingKey,
+        now: Timestamp,
+    ) -> Result<DeviceCertificate, IdentityError> {
+        let certificate = signed
+            .verify(signer)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .clone();
+        if certificate.principal != self.principal {
+            return Err(IdentityError::NotAdmitted);
+        }
+        if let Some(device) = self.devices.get(&certificate.device) {
+            let recorded = self.entries.iter().any(|entry| {
+                matches!(&entry.kind, DeviceSetEntryKind::Certificate(recorded) if recorded == signed)
+            });
+            if !device.active || !recorded || device.certificate != certificate {
+                return Err(IdentityError::NotAdmitted);
+            }
+            return Ok(DeviceCertificate {
+                device_key: device.current_key,
+                ..certificate
+            });
+        }
+        self.validate_admitter(&certificate, signer, now)?;
+        Ok(certificate)
+    }
+
+    /// Verifies that a signed certificate is the authenticated current certificate for an active
+    /// device in this set. The chain entry is the source of truth for the admitting signature;
+    /// the returned view carries the current key after authenticated continuity rotations.
+    pub fn verify_current_device(
+        &self,
+        signed: &Signed<DeviceCertificate>,
+        device_key: &VerifyingKey,
+    ) -> Result<DeviceCertificate, IdentityError> {
+        let certificate = signed.statement.clone();
+        let Some(device) = self.devices.get(&certificate.device) else {
+            return Err(IdentityError::NotAdmitted);
+        };
+        if !device.active || device.current_key != *device_key {
+            return Err(IdentityError::NotAdmitted);
+        }
+        let recorded = self.entries.iter().any(|entry| {
+            matches!(&entry.kind, DeviceSetEntryKind::Certificate(recorded) if recorded == signed)
+        });
+        if !recorded || certificate.principal != self.principal {
+            return Err(IdentityError::NotAdmitted);
+        }
+        Ok(DeviceCertificate {
+            device_key: device.current_key,
+            ..certificate
+        })
+    }
+
+    /// Removes a device by a signed append-only removal statement.  A removal is valid only when
+    /// signed by an active member or by the recovery signer.
+    pub fn remove(
+        &mut self,
+        signed: Signed<DeviceSetRemoval>,
+        signer: &VerifyingKey,
+    ) -> Result<(), IdentityError> {
+        let removal = signed
+            .verify(signer)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .clone();
+        if removal.principal != self.principal {
+            return Err(IdentityError::Invalid("device removal principal"));
+        }
+        let Some(admitted_by) = self
+            .devices
+            .iter()
+            .find(|(_, d)| d.active && d.current_key == *signer)
+            .map(|(id, _)| Admitter::Device(*id))
+        else {
+            return Err(IdentityError::AdmissionRejected {
+                check: crate::error::AdmissionCheck::CertificateChain,
+            });
+        };
+        let Some(device) = self.devices.get_mut(&removal.device) else {
+            return Err(IdentityError::Invalid("device removal target"));
+        };
+        if !device.active {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        device.active = false;
+        self.entries.push(DeviceSetEntry {
+            kind: DeviceSetEntryKind::Removal(signed),
+            admitted_by,
+            position: self.entries.len() as u64,
+        });
+        Ok(())
+    }
+
+    /// Removes a device using the enrolled recovery signer. The distinct statement class makes
+    /// this path reachable without accepting a recovery key as a device signature.
+    pub fn remove_by_recovery(
+        &mut self,
+        signed: Signed<DeviceSetRecoveryRemoval>,
+        signer: &VerifyingKey,
+    ) -> Result<(), IdentityError> {
+        let removal = signed
+            .verify(signer)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .clone();
+        if removal.principal != self.principal || self.recovery_key != Some(*signer) {
+            return Err(IdentityError::AdmissionRejected {
+                check: crate::error::AdmissionCheck::CertificateChain,
+            });
+        }
+        let Some(device) = self.devices.get_mut(&removal.device) else {
+            return Err(IdentityError::Invalid("device removal target"));
+        };
+        if !device.active {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        device.active = false;
+        self.entries.push(DeviceSetEntry {
+            kind: DeviceSetEntryKind::RecoveryRemoval(signed),
+            admitted_by: Admitter::RecoverySigner(self.principal),
+            position: self.entries.len() as u64,
+        });
+        Ok(())
+    }
+
+    /// Rotates the recovery verifier through an authenticated device-set entry.
+    pub fn rotate_recovery_key(
+        &mut self,
+        signed: Signed<RecoveryKeyRotation>,
+        signer: &VerifyingKey,
+    ) -> Result<(), IdentityError> {
+        let rotation = signed
+            .verify(signer)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .clone();
+        if rotation.principal != self.principal {
+            return Err(IdentityError::NotAdmitted);
+        }
+        let admitted_by = self
+            .devices
+            .iter()
+            .find(|(_, device)| device.active && device.current_key == *signer)
+            .map(|(id, _)| Admitter::Device(*id))
+            .ok_or(IdentityError::NotAdmitted)?;
+        let reused = self.initial_recovery_key == Some(rotation.new_key)
+            || self.entries.iter().any(|entry| {
+                matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation(previous)
+                    if previous.statement.rotated_at >= rotation.rotated_at
+                        || previous.statement.new_key == rotation.new_key)
+            });
+        if reused {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        self.recovery_key = Some(rotation.new_key);
+        self.entries.push(DeviceSetEntry {
+            kind: DeviceSetEntryKind::RecoveryKeyRotation(signed),
+            admitted_by,
+            position: self.entries.len() as u64,
+        });
+        Ok(())
+    }
+
+    /// Applies a low-key device rotation only when the current authenticated device key is the
+    /// old key named by the signed continuity record.
+    pub fn apply_device_key_rotation(
+        &mut self,
+        rotation: crate::rotation::DeviceKeyRotation,
+    ) -> Result<(), IdentityError> {
+        rotation.verify()?;
+        let Some(device) = self.devices.get(&rotation.device) else {
+            return Err(IdentityError::NotAdmitted);
+        };
+        if !device.active || device.current_key != rotation.old_key {
+            return Err(IdentityError::NotAdmitted);
+        }
+
+        let last_rotation = self
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                DeviceSetEntryKind::DeviceKeyRotation(previous)
+                    if previous.device == rotation.device =>
+                {
+                    Some(previous.rotated_at)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(device.certificate.issued_at);
+        let reused = rotation.rotated_at <= last_rotation
+            || rotation.new_key == device.certificate.device_key
+            || self.entries.iter().any(|entry| {
+                matches!(&entry.kind, DeviceSetEntryKind::DeviceKeyRotation(previous)
+                    if previous.device == rotation.device && previous.new_key == rotation.new_key)
+            });
+        if reused {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        let device = self
+            .devices
+            .get_mut(&rotation.device)
+            .ok_or(IdentityError::NotAdmitted)?;
+        device.current_key = rotation.new_key;
+        self.entries.push(DeviceSetEntry {
+            kind: DeviceSetEntryKind::DeviceKeyRotation(rotation),
+            admitted_by: Admitter::Device(device.certificate.device),
+            position: self.entries.len() as u64,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn device_key_at(&self, device: DeviceId, at: Timestamp) -> Option<VerifyingKey> {
+        let device_record = self.devices.get(&device)?;
+        if at < device_record.certificate.issued_at {
+            return None;
+        }
+        let mut key = device_record.certificate.device_key;
+        for entry in &self.entries {
+            if let DeviceSetEntryKind::DeviceKeyRotation(rotation) = &entry.kind
+                && rotation.device == device
+                && rotation.rotated_at <= at
+            {
+                key = rotation.new_key;
+            }
+        }
+        Some(key)
+    }
+
+    /// Advances a device generation.  Regressions are refused, which is the endpoint-side part
+    /// of safe rejoin and clone detection.
+    pub fn register_generation(
+        &mut self,
+        device: DeviceId,
+        generation: Generation,
+    ) -> Result<(), IdentityError> {
+        let Some(record) = self.devices.get_mut(&device) else {
+            return Err(IdentityError::NotAdmitted);
+        };
+        if generation < record.generation {
+            return Err(IdentityError::PolicyDenied);
+        }
+        record.generation = generation;
+        Ok(())
+    }
+
+    fn append_certificate(
+        &mut self,
+        signed: Signed<DeviceCertificate>,
+        certificate: DeviceCertificate,
+    ) -> Result<(), IdentityError> {
+        if certificate.principal != self.principal || self.devices.contains_key(&certificate.device)
+        {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        let id = certificate.device;
+        let admitted_by = certificate.admitted_by;
+        self.devices.insert(id, Device::new(certificate));
+        self.entries.push(DeviceSetEntry {
+            kind: DeviceSetEntryKind::Certificate(signed),
+            admitted_by,
+            position: self.entries.len() as u64,
+        });
+        Ok(())
+    }
+}
+
+/// A principal plus its current credential and authenticated device set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Principal {
+    credential: PrincipalCredential,
+    devices: DeviceSet,
+}
+
+/// Verifies a custodian-key certificate against the device that certifies it.  The caller may
+/// then publish the returned wire record in KT together with its SC class.
+pub fn verify_custodian_key_certificate(
+    signed: &Signed<CustodianKeyCertificate>,
+    device: &DeviceCertificate,
+) -> Result<CustodianKeyCertificate, IdentityError> {
+    verify_custodian_key_certificate_with_key(signed, device.device, &device.device_key)
+}
+
+pub(crate) fn verify_custodian_key_certificate_with_key(
+    signed: &Signed<CustodianKeyCertificate>,
+    device: DeviceId,
+    key: &VerifyingKey,
+) -> Result<CustodianKeyCertificate, IdentityError> {
+    let certificate = signed
+        .verify(key)
+        .map_err(|_| IdentityError::SignatureInvalid)?
+        .clone();
+    if certificate.device != device {
+        return Err(IdentityError::Invalid("custodian certificate device"));
+    }
+    Ok(certificate)
+}
+
+/// Verifies a principal credential through its currently valid identity-authority certificate and
+/// the pinned organization root.  Unknown roots, expired authority keys and expired credentials
+/// fail closed before a session can start.
+pub fn verify_principal_credential(
+    signed: &Signed<PrincipalCredential>,
+    authority_key: &crate::org::IdentityAuthorityKeyCertificate,
+    root: &crate::org::OrgRoot,
+    now: Timestamp,
+) -> Result<PrincipalCredential, IdentityError> {
+    authority_key.verify(root, now)?;
+    let credential = signed
+        .verify(&authority_key.key)
+        .map_err(|_| IdentityError::SignatureInvalid)?
+        .clone();
+    if credential.org != root.org()
+        || now < credential.issued_at
+        || now >= credential.expiry
+        || credential.expiry <= credential.issued_at
+    {
+        return Err(IdentityError::NotAdmitted);
+    }
+    Ok(credential)
+}
+
+impl Principal {
+    /// Creates a principal only from a credential whose identity-authority and org-root signatures
+    /// were verified at the supplied sequencing time.
+    pub fn from_verified(
+        signed: &Signed<PrincipalCredential>,
+        authority_key: &crate::org::IdentityAuthorityKeyCertificate,
+        root: &crate::org::OrgRoot,
+        now: Timestamp,
+        devices: DeviceSet,
+    ) -> Result<Self, IdentityError> {
+        let credential = verify_principal_credential(signed, authority_key, root, now)?;
+        if credential.principal_id != devices.principal() {
+            return Err(IdentityError::Invalid("principal/device-set mismatch"));
+        }
+        if devices
+            .org_enrollment_org
+            .is_some_and(|org| org != credential.org)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        if devices
+            .principal_kind
+            .is_some_and(|kind| kind != credential.kind || credential.kind == PrincipalKind::Human)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        Ok(Self {
+            credential,
+            devices,
+        })
+    }
+
+    /// Principal credential issued by the identity authority.
+    pub fn credential(&self) -> &PrincipalCredential {
+        &self.credential
+    }
+
+    /// Authenticated device set.
+    pub fn devices(&self) -> &DeviceSet {
+        &self.devices
+    }
+
+    /// Principal identifier.
+    pub fn id(&self) -> PrincipalId {
+        self.credential.principal_id
+    }
+
+    /// Organization identifier.
+    pub fn org(&self) -> OrgId {
+        self.credential.org
+    }
+
+    /// Principal kind.
+    pub fn kind(&self) -> PrincipalKind {
+        self.credential.kind
+    }
+}

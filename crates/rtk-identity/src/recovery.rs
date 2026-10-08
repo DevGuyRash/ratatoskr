@@ -1,0 +1,471 @@
+//! Recovery signer/code use, objection windows and safe-rejoin decisions.
+
+use rtk_crypto::{KeyClass, Rng, VerifyingKey};
+use rtk_proto::{Signed, Statement};
+use rtk_types::{DeviceId, DurationMs, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::error::IdentityError;
+
+/// A high-entropy recovery code.  It has no `Debug`, `Display`, or serialization implementation.
+pub struct RecoveryCode(Zeroizing<Vec<u8>>);
+
+impl RecoveryCode {
+    /// Generates a 128-bit code with the injected RNG.
+    pub fn generate(rng: &mut dyn Rng) -> Self {
+        let mut bytes = vec![0u8; 16];
+        rng.fill_bytes(&mut bytes);
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Imports code bytes supplied by a native client. At least 128 bits are required for a
+    /// recovery bearer, which is stricter than the general passphrase floor.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdentityError> {
+        if bytes.len() < 16 {
+            return Err(IdentityError::BoundViolated(
+                rtk_types::Param::PassphraseEntropy,
+            ));
+        }
+        Ok(Self(Zeroizing::new(bytes.to_vec())))
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        rtk_crypto::sha256(&self.verifying_key().to_bytes())
+    }
+
+    fn seed(&self) -> [u8; 32] {
+        let mut material = [0u8; 32];
+        rtk_crypto::hkdf_sha256(
+            b"ratatoskr-recovery-signer-salt",
+            &self.0,
+            b"ratatoskr-recovery-signer-v1",
+            &mut material,
+        )
+        .expect("HKDF output length is fixed");
+        let seed = material;
+        material.zeroize();
+        seed
+    }
+
+    /// Derives the public Ed25519 recovery-signer key without exposing the secret seed.
+    pub fn verifying_key(&self) -> VerifyingKey {
+        let mut seed = self.seed();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let public = signing.verifying_key().to_bytes();
+        seed.zeroize();
+        VerifyingKey::from_bytes(&public)
+            .expect("Ed25519 signing key always yields a valid public key")
+    }
+
+    /// Signs a recovery-authorized statement locally. The recovery code itself never crosses the
+    /// API boundary; only the derived signature is returned.
+    pub fn sign<T: Statement>(&self, value: &T) -> Result<rtk_crypto::Signature, IdentityError> {
+        use ed25519_dalek::Signer;
+
+        if value.statement_class().signer() != KeyClass::RecoverySigner {
+            return Err(IdentityError::PolicyDenied);
+        }
+
+        let mut seed = self.seed();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let message = match rtk_crypto::signed_bytes(value.statement_class(), value) {
+            Ok(message) => message,
+            Err(_) => {
+                seed.zeroize();
+                return Err(IdentityError::Invalid("recovery statement encoding"));
+            }
+        };
+        let signature = signing.sign(&message);
+        seed.zeroize();
+        Ok(rtk_crypto::Signature::from_bytes(&signature.to_bytes()))
+    }
+
+    /// Returns the public identifier derived locally from this code.  The code bytes remain in
+    /// the zeroizing container and never cross an API boundary.
+    pub fn signer_id(&self) -> RecoverySignerId {
+        RecoverySignerId(self.digest())
+    }
+}
+
+/// A public identifier for a recovery signer; the signer secret is never represented here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RecoverySignerId(pub [u8; 32]);
+
+/// The public recovery-signer state after deriving it from a code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RecoverySigner {
+    /// Opaque signer identifier.
+    pub id: RecoverySignerId,
+    /// Public key derived from the consumed recovery code.
+    pub key: VerifyingKey,
+    /// Generation; use of a code increments it and invalidates the prior signer.
+    pub generation: u64,
+}
+
+/// Local single-use recovery-code register.  It stores only digests.
+#[derive(Debug, Default)]
+pub struct RecoveryCodeStore {
+    enrolled: Option<RecoverySignerId>,
+    generation: u64,
+}
+
+impl RecoveryCodeStore {
+    /// Enrolls the current recovery code's public signer identifier into the local authority
+    /// record. The code itself never leaves the native client.
+    pub fn enroll(&mut self, code: &RecoveryCode) -> RecoverySigner {
+        let signer = RecoverySigner {
+            id: RecoverySignerId(rtk_crypto::sha256(&code.verifying_key().to_bytes())),
+            key: code.verifying_key(),
+            generation: self.generation,
+        };
+        self.enrolled = Some(signer.id);
+        signer
+    }
+
+    /// Consumes the enrolled code exactly once and rotates to a fresh high-entropy code/signer.
+    pub fn consume(
+        &mut self,
+        code: &RecoveryCode,
+        rng: &mut dyn Rng,
+    ) -> Result<(RecoverySigner, RecoveryCode), IdentityError> {
+        if self.enrolled != Some(code.signer_id()) {
+            return Err(IdentityError::NotAdmitted);
+        }
+        self.generation = self.generation.saturating_add(1);
+        let next = RecoveryCode::generate(rng);
+        let signer = RecoverySigner {
+            id: RecoverySignerId(rtk_crypto::sha256(&next.verifying_key().to_bytes())),
+            key: next.verifying_key(),
+            generation: self.generation,
+        };
+        self.enrolled = Some(signer.id);
+        Ok((signer, next))
+    }
+
+    /// Number of consumed generations.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// The four member-visible recovery/re-issuance event kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RecoveryEventKind {
+    /// A new principal was created.
+    NewPrincipal,
+    /// A new device was approved by a surviving device.
+    NewDevice,
+    /// Recovery signer restored an endpoint.
+    RecoveredWithRecoveryKey,
+    /// Identity authority re-issued a principal without continuity.
+    IdentityReissued,
+    /// Controller set was re-established after a contested change.
+    ControllerSetReestablished,
+}
+
+/// A recovery/re-issuance event and its objection window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecoveryEvent {
+    /// Principal affected.
+    pub principal: PrincipalId,
+    /// Event kind.
+    pub kind: RecoveryEventKind,
+    /// Optional approving/replacing device.
+    pub device: Option<DeviceId>,
+    /// Surviving device that approved a replacement, when this is a device-loss event.
+    pub approving_device: Option<DeviceId>,
+    /// Device removed as part of a replacement, when known.
+    pub removed_device: Option<DeviceId>,
+    /// Organization named in re-issuance/re-establishment text.
+    pub org: Option<rtk_types::OrgId>,
+    /// Signer-supplied proposal time, retained for display only.
+    pub proposed_at: Timestamp,
+    /// Broker/KT sequencing time. The objection window is measured from this value.
+    pub sequenced_at: Timestamp,
+    window_ends: Timestamp,
+}
+
+impl RecoveryEvent {
+    /// Sequencing-derived objection-window end.
+    pub fn window_ends(&self) -> Timestamp {
+        self.window_ends
+    }
+
+    /// Digest used by a veto statement.
+    pub fn digest(&self) -> Result<[u8; 32], IdentityError> {
+        rtk_proto::tagged_digest("ratatoskr.recovery-event", self)
+            .map_err(|_| IdentityError::Invalid("recovery event digest"))
+    }
+}
+
+/// Recovery loss case used for authorization and content scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecoveryLossCase {
+    /// One device lost while one remains.
+    ReplaceDevice,
+    /// All devices lost but recovery signer remains.
+    RecoverySigner,
+    /// Everything lost; identity is re-issued.
+    Reissue,
+    /// Controller set contested.
+    ControllerSet,
+}
+
+/// Authority named by the recovery loss-case table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecoveryAuthority {
+    /// A surviving device with local user verification.
+    SurvivingDevice(DeviceId),
+    /// The enrolled recovery signer.
+    RecoverySigner,
+    /// Identity-authority re-identification.
+    IdentityAuthority,
+}
+
+/// Checks the exact authority allowed for each loss case. Content scope remains with the driver,
+/// which receives this typed decision before it opens a backup or issues a certificate.
+pub fn authorize_recovery(
+    case: RecoveryLossCase,
+    authority: RecoveryAuthority,
+) -> Result<(), IdentityError> {
+    let allowed = matches!(
+        (case, authority),
+        (
+            RecoveryLossCase::ReplaceDevice,
+            RecoveryAuthority::SurvivingDevice(_)
+        ) | (
+            RecoveryLossCase::RecoverySigner,
+            RecoveryAuthority::RecoverySigner
+        ) | (
+            RecoveryLossCase::Reissue,
+            RecoveryAuthority::IdentityAuthority
+        ) | (
+            RecoveryLossCase::ControllerSet,
+            RecoveryAuthority::IdentityAuthority
+        )
+    );
+    if allowed {
+        Ok(())
+    } else {
+        Err(IdentityError::PolicyDenied)
+    }
+}
+
+/// Exact member-visible recovery text with the principal and organization names supplied by the
+/// authority layer. The decision crate never invents names from opaque IDs.
+pub fn member_visible_text_named(
+    event: &RecoveryEvent,
+    principal_name: &str,
+    org_name: Option<&str>,
+) -> String {
+    match event.kind {
+        RecoveryEventKind::NewPrincipal => {
+            format!("{principal_name} was enrolled as a new principal.")
+        }
+        RecoveryEventKind::NewDevice => {
+            match (event.device, event.approving_device, event.removed_device) {
+                (Some(new_device), Some(approving_device), Some(removed_device)) => format!(
+                    "{principal_name} added device {new_device} (approved by {approving_device}) and removed {removed_device}."
+                ),
+                _ => format!("{principal_name} added a device (approved by a surviving device)."),
+            }
+        }
+        RecoveryEventKind::RecoveredWithRecoveryKey => {
+            format!("{principal_name} recovered using a recovery key. No device survived.")
+        }
+        RecoveryEventKind::IdentityReissued => format!(
+            "{principal_name}'s identity was re-issued by {}. There is no cryptographic continuity.",
+            org_name.unwrap_or("the identity authority")
+        ),
+        RecoveryEventKind::ControllerSetReestablished => format!(
+            "{principal_name}'s controller set was re-established by {} after a contested change.",
+            org_name.unwrap_or("the identity authority")
+        ),
+    }
+}
+
+/// Recovery window decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// Event is broadcast; high-risk rights remain withheld.
+    WindowOpen(RecoveryEvent),
+    /// Event was vetoed and has no effect.
+    Vetoed,
+    /// Event applies after an unvetoed window.
+    Applied(RecoveryEvent),
+}
+
+/// Starts or resolves a recovery objection window.  The window must be at least 24 hours.
+pub fn evaluate_recovery(
+    event: RecoveryEvent,
+    now: Timestamp,
+    veto: Option<(&Signed<crate::controller::DeviceControllerVeto>, Timestamp)>,
+    recovery_veto: Option<(
+        &Signed<crate::controller::RecoveryControllerVeto>,
+        Timestamp,
+    )>,
+    device_set: &crate::core::DeviceSet,
+) -> Result<RecoveryDecision, IdentityError> {
+    if device_set.principal() != event.principal {
+        return Err(IdentityError::NotAdmitted);
+    }
+    let digest = event.digest()?;
+    let window = event.sequenced_at..event.window_ends;
+    let vetoed =
+        crate::controller::has_device_veto(event.principal, digest, veto, device_set, now, &window);
+    if vetoed
+        || crate::controller::has_recovery_veto(
+            event.principal,
+            digest,
+            recovery_veto,
+            device_set,
+            now,
+            &window,
+        )
+    {
+        return Ok(RecoveryDecision::Vetoed);
+    }
+    if now >= event.window_ends {
+        Ok(RecoveryDecision::Applied(event))
+    } else {
+        Ok(RecoveryDecision::WindowOpen(event))
+    }
+}
+
+/// Constructs a recovery event with the bound-checked objection window.
+pub fn recovery_event(
+    principal: PrincipalId,
+    kind: RecoveryEventKind,
+    device: Option<DeviceId>,
+    org: Option<rtk_types::OrgId>,
+    proposed_at: Timestamp,
+    sequenced_at: Timestamp,
+    window: DurationMs,
+) -> Result<RecoveryEvent, IdentityError> {
+    if proposed_at > sequenced_at {
+        return Err(IdentityError::PolicyDenied);
+    }
+    rtk_types::defaults::Param::ControllerObjectionWindow
+        .check(rtk_types::defaults::Value::Duration(window))
+        .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::ControllerObjectionWindow))?;
+    Ok(RecoveryEvent {
+        principal,
+        kind,
+        device,
+        approving_device: None,
+        removed_device: None,
+        org,
+        proposed_at,
+        sequenced_at,
+        window_ends: sequenced_at
+            .checked_add(window)
+            .ok_or(IdentityError::Invalid("recovery window"))?,
+    })
+}
+
+/// Constructs the member-visible one-device-loss event with all three device identities bound into
+/// the event record.
+#[allow(clippy::too_many_arguments)]
+pub fn recovery_device_replacement_event(
+    principal: PrincipalId,
+    new_device: DeviceId,
+    approving_device: DeviceId,
+    removed_device: DeviceId,
+    org: Option<rtk_types::OrgId>,
+    proposed_at: Timestamp,
+    sequenced_at: Timestamp,
+    window: DurationMs,
+) -> Result<RecoveryEvent, IdentityError> {
+    let mut event = recovery_event(
+        principal,
+        RecoveryEventKind::NewDevice,
+        Some(new_device),
+        org,
+        proposed_at,
+        sequenced_at,
+        window,
+    )?;
+    event.approving_device = Some(approving_device);
+    event.removed_device = Some(removed_device);
+    Ok(event)
+}
+
+/// Safe-rejoin input from the endpoint, broker, hardware counter and witnessed checkpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SafeRejoinInput {
+    /// Local monotonic generation.
+    pub local_generation: u64,
+    /// Broker's signed generation.
+    pub broker_generation: u64,
+    /// Hardware counter, if present.
+    pub hardware_counter: Option<u64>,
+    /// Endpoint MLS epoch.
+    pub local_epoch: u64,
+    /// Broker/member MLS epoch.
+    pub broker_epoch: u64,
+    /// Number of queued handshakes that can explain an epoch gap.
+    pub queued_handshakes: u64,
+    /// Independent member checkpoint generation, if available.
+    pub checkpoint_generation: Option<u64>,
+    /// Authenticated device-key admission status.
+    pub key_status: KeyAdmissionStatus,
+}
+
+/// Authenticated status of the device key during safe rejoin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyAdmissionStatus {
+    /// The current device certificate remains valid.
+    Active,
+    /// The device was revoked.
+    Revoked,
+    /// The device is in a suspect range.
+    Suspect,
+}
+
+/// Safe-rejoin state/result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SafeRejoinDecision {
+    /// Normal operation may continue.
+    Normal,
+    /// Broker is restored/regressed; no E2/E3 work may start.
+    BrokerRegressed,
+    /// Local state was restored; zeroize MLS and rejoin with a fresh leaf.
+    Restored,
+    /// Device admission is required again before rejoining.
+    ReadmissionRequired,
+}
+
+/// Evaluates the safe-rejoin startup state machine.
+pub fn safe_rejoin_decision(input: SafeRejoinInput) -> Result<SafeRejoinDecision, IdentityError> {
+    let unexplained_epoch_gap =
+        input.broker_epoch > input.local_epoch.saturating_add(input.queued_handshakes);
+    let key_revoked_or_suspect = !matches!(input.key_status, KeyAdmissionStatus::Active);
+    if input.local_generation >= input.broker_generation
+        && input
+            .hardware_counter
+            .is_none_or(|counter| counter <= input.local_generation)
+        && !unexplained_epoch_gap
+        && (input
+            .hardware_counter
+            .is_some_and(|counter| input.broker_generation < counter)
+            || input
+                .checkpoint_generation
+                .is_some_and(|checkpoint| input.broker_generation < checkpoint))
+    {
+        return Ok(SafeRejoinDecision::BrokerRegressed);
+    }
+    if input.local_generation < input.broker_generation
+        || input
+            .hardware_counter
+            .is_some_and(|counter| counter > input.local_generation)
+        || unexplained_epoch_gap
+    {
+        return Ok(if key_revoked_or_suspect {
+            SafeRejoinDecision::ReadmissionRequired
+        } else {
+            SafeRejoinDecision::Restored
+        });
+    }
+    Ok(SafeRejoinDecision::Normal)
+}

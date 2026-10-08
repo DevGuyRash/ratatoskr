@@ -1,4 +1,132 @@
-//! Decisions: principals, devices, admission, controller sets, recovery, handles.
+//! Tier-1, sans-I/O identity decisions for Ratatoskr.
 //!
-//! PRD: §4, §12.9, §13.9, F4.
+//! This crate owns PRD §4 (principals, devices, enrollment, admission, workspace identity,
+//! rotation, recovery, revocation and BYOK role decisions), §12.9/F1 (controller keys, sets,
+//! statement classes, thresholds and objection windows), §13.9/F4 (handles and join requests),
+//! §18.6 (org-root rotation), and D1's pairing gate. All decisions take
+//! an explicit [`rtk_types::Timestamp`] and, where generation is needed, an injected
+//! [`rtk_crypto::Rng`]; this crate never reads a clock, draws randomness implicitly, performs
+//! I/O, or derives MLS key material.
+//!
+//! Downstream crates should use [`Principal`]/[`DeviceSet`] for authenticated identity state,
+//! [`EnrollmentTicket`] and [`VerifiedJoinConsent`] for enrollment/join gates,
+//! [`validate_add_commit`] for checks (a)–(f), [`evaluate_controller_change`] for F1 threshold
+//! and objection decisions, [`HandleNamespace`] for F4 handles, [`safe_rejoin_decision`] for
+//! restore state, and [`pairing`] for the explicit D1 refusal.
+//!
+//! Wire records are the types from `rtk-proto` (re-exported below), so callers never maintain a
+//! second principal, device-certificate or controller-statement representation.
+//!
+//! # Security properties
+//!
+//! Admission rejects before the caller can derive Welcome/MLS material; stale or insufficient KT
+//! evidence fails closed; controller and device signatures use disjoint `StatementClass` values;
+//! recovery codes and enrollment tokens are zeroized and are never serializable; and handle
+//! collisions use the single `handle-unavailable` outcome without naming the colliding handle.
+//!
+//! PRD: §4, §12.9, §13.9, §18.6, §25 D1/F1/F4.
 #![forbid(unsafe_code)]
+
+mod admission;
+mod controller;
+mod core;
+mod enrollment;
+mod error;
+mod handles;
+mod join;
+mod org;
+mod pairing;
+mod recovery;
+mod rotation;
+mod workspace;
+
+pub use admission::{
+    AdmissionAccepted, AdmissionRequest, AdmissionRight, CommitterAdmission, ExpansionPolicy,
+    KtAdmissionEvidence, MembershipLock, PreSendDecision, SendSnapshot, SpaceLabel,
+    confirm_expansion, pre_send_check, validate_add_commit,
+};
+pub use controller::{
+    ControllerEvaluation, ControllerKeyInfo, ControllerSetHistory, DeviceControllerVeto,
+    IdentityAuthorityVeto, PendingChange, RecoveryControllerVeto, StatementEvaluation,
+    StatementRisk, apply_controller_change, check_template_floor, controller_set_class,
+    default_org_managed_set, evaluate_controller_change, evaluate_high_risk_statement,
+    objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
+    valid_controller_signature_count,
+};
+pub use core::{
+    DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device, DeviceSet, DeviceSetEntry,
+    DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval, Principal, RecoveryKeyRotation,
+    verify_custodian_key_certificate, verify_principal_credential,
+};
+pub use enrollment::{
+    DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentClaim, EnrollmentMode, EnrollmentProof,
+    EnrollmentTicket, EnrollmentTicketId, EnrollmentToken, HumanEnrollmentPlan, TicketIssuer,
+    prepare_human_enrollment, validate_device_link,
+};
+pub use error::{AdmissionCheck, IdentityError};
+pub use handles::{
+    AttestationSignature, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION, ExternalRoleBinding,
+    Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation,
+    RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
+};
+pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
+pub use org::{
+    IdentityAuthorityKeyCertificate, OrgRoot, RootCompromiseStatement, SignedOrgRootRotation,
+    check_external_binding_lifetime,
+};
+pub use pairing::pairing;
+pub use recovery::{
+    KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore, RecoveryDecision,
+    RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner, RecoverySignerId,
+    SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
+    member_visible_text_named, recovery_device_replacement_event, recovery_event,
+    safe_rejoin_decision,
+};
+pub use rotation::{
+    CustodianKeyRotation, DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind,
+    RevocationEffects, RevocationRecord, RevocationTarget, StatementStatus, classify_statement,
+    require_role, revocation_effects, role_allowed, verify_openpgp_binding_evidence,
+};
+pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};
+
+// Re-export the canonical wire records downstream identity consumers need.  The identity crate
+// validates them; it does not fork their encoding or signature representation.
+pub use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
+pub use rtk_proto::{
+    Admitter, BindingRole, ControllerSet, ControllerSetChange, ControllerSignature,
+    ControllerStatement, ControllerStatementBody, CustodianKeyCertificate, DeviceCertificate,
+    JoinConsent, KeyMaterial, KeyPackageRef, PrincipalCredential, PrincipalKind, Signed,
+    SignedControllerStatement,
+};
+
+#[cfg(test)]
+mod invariants {
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn identity_statement_tags_are_unique() {
+        let classes = [
+            crate::admission::ADMISSION_AUTHORIZATION,
+            crate::controller::IDENTITY_AUTHORITY_CONTROLLER_VETO,
+            crate::controller::DEVICE_CONTROLLER_VETO,
+            crate::controller::RECOVERY_CONTROLLER_VETO,
+            crate::core::DEVICE_SET_REMOVAL,
+            crate::core::DEVICE_SET_RECOVERY_REMOVAL,
+            crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            crate::enrollment::ENROLLMENT_PROOF,
+            crate::handles::IDENTITY_ATTESTATION,
+            crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
+            crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
+            crate::org::ORG_ROOT_ROTATION,
+            crate::org::ORG_ROOT_ROTATION_SIGNER,
+            crate::org::IDENTITY_AUTHORITY_KEY,
+            crate::org::ORG_ROOT_COMPROMISE,
+            crate::rotation::DEVICE_KEY_ROTATION,
+        ];
+        let tags = classes
+            .into_iter()
+            .map(|class| class.tag())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(tags.len(), classes.len());
+    }
+}
