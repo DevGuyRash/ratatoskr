@@ -208,7 +208,7 @@ pub struct TestHost {
     pub declarations: Mutex<Vec<rtk_proto::ControlPayload>>,
     pub receipts: Mutex<Vec<rtk_proto::ReceiptKind>>,
     pub controls: Mutex<Vec<rtk_proto::ControlPayload>>,
-    seal_to: age::x25519::Recipient,
+    seal_key: age::x25519::Identity,
     pub evidence: SqliteJournalStore,
     pub authority: SqliteJournalStore,
     pub lease: SequencerLease,
@@ -218,6 +218,8 @@ pub struct TestHost {
     pub consent: Mutex<Option<Outcome>>,
     pub deny_after_journal: AtomicBool,
     pub details_unavailable: AtomicBool,
+    pub details_calls: AtomicUsize,
+    pub fail_saves_after_outcome: AtomicBool,
     pub reports_unavailable: AtomicBool,
     pub current_unavailable: AtomicBool,
     pub fail_current_after_details: AtomicBool,
@@ -261,7 +263,7 @@ impl TestHost {
             declarations: Mutex::new(Vec::new()),
             receipts: Mutex::new(Vec::new()),
             controls: Mutex::new(Vec::new()),
-            seal_to: age::x25519::Identity::generate().to_public(),
+            seal_key: age::x25519::Identity::generate(),
             evidence,
             authority,
             lease,
@@ -271,6 +273,8 @@ impl TestHost {
             consent: Mutex::new(None),
             deny_after_journal: AtomicBool::new(false),
             details_unavailable: AtomicBool::new(false),
+            details_calls: AtomicUsize::new(0),
+            fail_saves_after_outcome: AtomicBool::new(false),
             reports_unavailable: AtomicBool::new(false),
             current_unavailable: AtomicBool::new(false),
             fail_current_after_details: AtomicBool::new(false),
@@ -314,14 +318,27 @@ impl TestHost {
     }
     fn seal(&self, bytes: &[u8]) -> Vec<u8> {
         use std::io::Write;
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(&self.seal_to as &dyn age::Recipient))
-                .unwrap();
+        let encryptor = age::Encryptor::with_recipients(std::iter::once(
+            &self.seal_key.to_public() as &dyn age::Recipient,
+        ))
+        .unwrap();
         let mut ciphertext = Vec::new();
         let mut stream = encryptor.wrap_output(&mut ciphertext).unwrap();
         stream.write_all(bytes).unwrap();
         stream.finish().unwrap();
         ciphertext
+    }
+    pub async fn observation(&self, seq: Seq) -> Observation {
+        use std::io::Read;
+        let rows = self.primary.read_space_from(space(), seq, 1).await.unwrap();
+        assert_eq!(rows[0].seq, seq);
+        let decryptor = age::Decryptor::new(rows[0].ciphertext.as_slice()).unwrap();
+        let mut stream = decryptor
+            .decrypt(std::iter::once(&self.seal_key as &dyn age::Identity))
+            .unwrap();
+        let mut plaintext = zeroize::Zeroizing::new(Vec::new());
+        stream.read_to_end(&mut plaintext).unwrap();
+        rtk_codec::from_slice(&plaintext).unwrap()
     }
     pub async fn record_count(&self) -> u64 {
         self.evidence
@@ -491,7 +508,12 @@ impl Host for TestHost {
             .sequenced(space(), self.lease)
             .await
             .map_err(store_error)?;
-        let key = DedupKey(rtk_crypto::sha256(&rtk_codec::to_vec(observation).unwrap()));
+        // Sealing is deliberately non-idempotent: the Host contract allows a fresh message
+        // each time. A dispatcher must persist its selected details sequence before append.
+        let call = self.details_calls.fetch_add(1, Ordering::SeqCst) as u64;
+        let key = DedupKey(rtk_crypto::sha256(
+            &rtk_codec::to_vec(&(observation, call)).unwrap(),
+        ));
         let item = tx
             .append_ciphertext(key, self.seal(&rtk_codec::to_vec(observation).unwrap()))
             .await
@@ -505,6 +527,12 @@ impl Host for TestHost {
         receipt: Option<rtk_proto::ReceiptKind>,
         control: Option<rtk_proto::ControlPayload>,
     ) -> Result<()> {
+        if self.fail_saves_after_outcome.load(Ordering::SeqCst) && self.record_count().await >= 2 {
+            return Err(Error::new(
+                Outcome::JournalUnavailable,
+                "crash after outcome append",
+            ));
+        }
         if (receipt.is_some() || control.is_some())
             && self.reports_unavailable.load(Ordering::SeqCst)
         {

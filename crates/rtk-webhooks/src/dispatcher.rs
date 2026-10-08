@@ -191,7 +191,8 @@ impl DeliveryJob {
     }
     /// Restore a trusted outbox checkpoint and the payload digest from authenticated storage.
     /// Replay newer independent journal records before use. A Calling job without a saved
-    /// observation requires `recover`; it cannot resend through `attempt`.
+    /// observation requires `recover`; it cannot resend through `attempt`. If no outcome was
+    /// journaled but an observation was saved, resume that observation through `attempt`.
     #[expect(
         clippy::type_complexity,
         reason = "matches the fixed local snapshot tuple"
@@ -271,6 +272,8 @@ impl DeliveryJob {
         self.machine.expire(now)
     }
     /// Restoration consumes authenticated journal evidence; never retry an incomplete append.
+    /// Obtain `observation` from the authenticated sealed message at the outcome's details_seq.
+    /// Without it a failed-definite outcome cannot prove a retryable pre-call failure.
     #[allow(clippy::too_many_arguments)]
     pub fn recover(
         &mut self,
@@ -279,12 +282,26 @@ impl DeliveryJob {
         binding: &SignerBinding,
         complete: bool,
         key: &EffectKey,
+        observation: Option<&Observation>,
     ) -> Result<rtk_delivery::RecoveryAction> {
         let args = (self.event.id().clone(), self.event.digest());
         let target = self.target();
-        Ok(self.machine.recover(
-            attempt, outcome, binding, EGRESS_OP, &args, &target, complete, key,
-        )?)
+        let applies_outcome = complete && outcome.is_some();
+        let action = self.machine.recover_with_pre_call_failure(
+            attempt,
+            outcome,
+            binding,
+            EGRESS_OP,
+            &args,
+            &target,
+            complete,
+            key,
+            observation.is_some_and(|o| !o.first_byte_written && o.status.is_none()),
+        )?;
+        if applies_outcome && action != rtk_delivery::RecoveryAction::Contradicted {
+            self.pending_outcome = None;
+        }
+        Ok(action)
     }
 }
 fn classification(registration: &Registration) -> Result<EffectClassification> {
@@ -725,6 +742,9 @@ impl Dispatcher {
             pending.checks = fresh.checks;
         }
         let checks = pending.checks.clone();
+        // Sealing may allocate a fresh sequence on every call. Persist the chosen record
+        // before its append so a restart can only re-sign the same statement and dedup key.
+        self.save_job(job, host).await?;
         self.commit_outcome(job, registration, executor, host, record, &checks)
             .await?;
         job.pending_outcome = None;

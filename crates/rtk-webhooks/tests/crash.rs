@@ -41,7 +41,8 @@ async fn crash_window_after_first_byte_requires_reconciliation() {
                 key: f.executor.signer.verifying_key()
             },
             true,
-            &f.executor.effect_key
+            &f.executor.effect_key,
+            None,
         )
         .unwrap(),
         RecoveryAction::Reconcile

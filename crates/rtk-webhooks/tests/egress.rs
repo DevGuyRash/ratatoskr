@@ -1156,7 +1156,8 @@ async fn cancelled_in_flight_attempt_recovers_as_unknown_without_resending() {
                     key: f.executor.signer.verifying_key()
                 },
                 true,
-                &f.executor.effect_key
+                &f.executor.effect_key,
+                None,
             )
             .unwrap(),
         rtk_delivery::RecoveryAction::Reconcile
