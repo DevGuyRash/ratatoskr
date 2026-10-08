@@ -59,8 +59,8 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         2,
     )
     .unwrap();
-    let controller = &f.controllers[&principal][0];
-    let recovery_controller = &f.controllers[&principal][1];
+    let controller = f.controllers[&principal][0].clone();
+    let recovery_controller = f.controllers[&principal][1].clone();
     a.enroll_human(ticket.token, pop, submission, confirmation)
         .await
         .unwrap();
@@ -88,7 +88,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             }),
             signed_at: now,
         },
-        &[controller, recovery_controller],
+        &[&controller, &recovery_controller],
     )
     .unwrap();
     let binding = rtk_identity::ExternalRoleBinding::new_verified_ed25519(
@@ -170,9 +170,49 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         body.status_sources = vec![format!("{}/status", destination.origin().as_str())];
     }
     let authorized =
-        SignedControllerStatement::sign_ed25519(authorized, &[controller, recovery_controller])
+        SignedControllerStatement::sign_ed25519(authorized, &[&controller, &recovery_controller])
             .unwrap();
-    a.monitor_binding(f.command(registration), binding, authorized)
+    a.monitor_binding(
+        f.command(registration.clone()),
+        binding.clone(),
+        BindingAuthorization::Controllers(authorized.clone()),
+    )
+    .await
+    .unwrap();
+    let device_signature = dk
+        .sign(
+            rtk_identity::DEVICE_ROLE_BINDING_AUTHORIZATION,
+            &authorized.statement,
+        )
+        .unwrap();
+    let recovery_signature = f.recovery[&principal]
+        .sign(&RecoveryRoleBindingAuthorization(
+            authorized.statement.clone(),
+        ))
+        .unwrap();
+    let mut dual = BindingAuthorization::DeviceAndRecovery {
+        statement: authorized.statement.clone(),
+        device,
+        device_signature: device_signature.clone(),
+        recovery_signature: device_signature,
+    };
+    assert!(
+        a.monitor_binding(
+            f.command(registration.clone()),
+            binding.clone(),
+            dual.clone()
+        )
+        .await
+        .is_err()
+    );
+    if let BindingAuthorization::DeviceAndRecovery {
+        recovery_signature: signature,
+        ..
+    } = &mut dual
+    {
+        *signature = recovery_signature;
+    }
+    a.monitor_binding(f.command(registration), binding, dual)
         .await
         .unwrap();
     assert_eq!(
@@ -209,6 +249,48 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     );
     assert!(a.poll_external_key(principal, id, &network).await.is_err());
     assert!(a.external_status(principal, id).await.is_err());
+    let request = BindingRevocation {
+        revoke: Revoke {
+            id: RevocationId::from_bytes([60; 16]),
+            target: RevocationTarget::ExternalBinding { principal, key: id },
+            compromised_since: None,
+        },
+        issued_at: f.clock.now(),
+        expiry: f.clock.now().saturating_add(DurationMs::from_hours(1)),
+    };
+    let signatures: Vec<_> = [&controller, &recovery_controller]
+        .iter()
+        .map(|key| {
+            (
+                key.verifying_key(),
+                key.sign(request.statement_class(), &request).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        a.revoke_binding_by_controllers(request.clone(), signatures[..1].to_vec())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    a.revoke_binding_by_controllers(request.clone(), signatures)
+        .await
+        .unwrap();
+    let mut request = DeviceBindingRevocation { device, request };
+    request.request.revoke.id = RevocationId::from_bytes([61; 16]);
+    let recovery = f.recovery[&principal]
+        .sign(&RecoveryBindingRevocation(request.clone()))
+        .unwrap();
+    let signed = Signed::sign(request, &dk).unwrap();
+    assert!(
+        a.revoke_binding_by_device_and_recovery(signed.clone(), signed.signature.clone())
+            .await
+            .is_err()
+    );
+    a.revoke_binding_by_device_and_recovery(signed, recovery)
+        .await
+        .unwrap();
     a.revoke(f.command(Revoke {
         id: RevocationId::from_bytes([7; 16]),
         target: RevocationTarget::ExternalBinding { principal, key: id },

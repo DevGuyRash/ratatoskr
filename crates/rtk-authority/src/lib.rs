@@ -22,11 +22,12 @@ pub use handles::{
 mod revocation;
 pub use revocation::*;
 mod monitor;
+pub use monitor::{
+    BindingAuthorization, MonitorRegistration, PollSchedule, RecoveryRoleBindingAuthorization,
+    StatusHighWater, StatusSource, poll_schedule,
+};
 #[cfg(feature = "openpgp")]
 pub use monitor::{ExternalRevocation, verify_external_revocation};
-pub use monitor::{
-    MonitorRegistration, PollSchedule, StatusHighWater, StatusSource, poll_schedule,
-};
 mod approval;
 pub use approval::*;
 mod opaque;

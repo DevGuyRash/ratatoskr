@@ -19,6 +19,44 @@ pub struct Revoke {
     pub compromised_since: Option<Timestamp>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingRevocation {
+    pub revoke: Revoke,
+    pub issued_at: Timestamp,
+    pub expiry: Timestamp,
+}
+impl Statement for BindingRevocation {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.authority.controller-binding-revocation",
+            KeyClass::Controller,
+        )
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceBindingRevocation {
+    pub device: DeviceId,
+    pub request: BindingRevocation,
+}
+impl Statement for DeviceBindingRevocation {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.authority.device-binding-revocation",
+            KeyClass::Device,
+        )
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RecoveryBindingRevocation(pub DeviceBindingRevocation);
+impl Statement for RecoveryBindingRevocation {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.authority.recovery-binding-revocation",
+            KeyClass::RecoverySigner,
+        )
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reidentification {
     pub old: PrincipalId,
     pub replacement: EnrollmentPlan,
@@ -91,10 +129,163 @@ impl Statement for ReissueVeto {
 }
 
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
+    fn binding_revocation_principal(&self, request: &BindingRevocation) -> Result<PrincipalId> {
+        let RevocationTarget::ExternalBinding { principal, .. } = request.revoke.target else {
+            return Err(denied());
+        };
+        let now = self.clock.now();
+        if request.issued_at > now
+            || request.expiry <= now
+            || request.expiry <= request.issued_at
+            || request.expiry.saturating_since(request.issued_at)
+                > rtk_types::DurationMs::from_hours(1)
+        {
+            return Err(denied());
+        }
+        Ok(principal)
+    }
+    pub async fn revoke_binding_by_controllers(
+        &self,
+        request: BindingRevocation,
+        signatures: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::Signature)>,
+    ) -> Result<AuthorityEvent> {
+        let mut tx = self.db.begin().await?;
+        let principal = self.binding_revocation_principal(&request)?;
+        if self.principal(principal).await?.revoked {
+            return Err(denied());
+        }
+        self.controller_signatures(principal, &request, &signatures, true)
+            .await?;
+        let event = self.stage_revocation(request.revoke, &mut tx).await?;
+        self.db.commit(tx).await?;
+        Ok(event)
+    }
+    pub async fn revoke_binding_by_device_and_recovery(
+        &self,
+        request: Signed<DeviceBindingRevocation>,
+        recovery: rtk_crypto::Signature,
+    ) -> Result<AuthorityEvent> {
+        let mut tx = self.db.begin().await?;
+        let principal = self.binding_revocation_principal(&request.statement.request)?;
+        request.verify(&self.active_device(request.statement.device).await?)?;
+        if self
+            .db
+            .read::<PrincipalId>(key("device", &request.statement.device)?)
+            .await?
+            != Some(principal)
+        {
+            return Err(denied());
+        }
+        let record = self.principal(principal).await?;
+        let body = RecoveryBindingRevocation(request.statement.clone());
+        record.recovery_key.ok_or_else(missing)?.verify(
+            body.statement_class(),
+            &body,
+            &recovery,
+        )?;
+        let event = self
+            .stage_revocation(request.statement.request.revoke, &mut tx)
+            .await?;
+        self.db.commit(tx).await?;
+        Ok(event)
+    }
+    /// A surviving principal device can remove another device without an operator.
+    pub async fn remove_device(
+        &self,
+        signer: DeviceId,
+        request: Signed<rtk_identity::DeviceSetRemoval>,
+    ) -> Result<AuthorityEvent> {
+        let mut tx = self.db.begin().await?;
+        let public = self.active_device(signer).await?;
+        let removal = request.verify(&public)?;
+        if self.db.read::<PrincipalId>(key("device", &signer)?).await? != Some(removal.principal)
+            || removal.removed_at > self.clock.now()
+            || self.clock.now().saturating_since(removal.removed_at)
+                > rtk_types::DurationMs::from_hours(1)
+        {
+            return Err(denied());
+        }
+        let record = self.principal(removal.principal).await?;
+        if record.revoked_devices.contains(&removal.device) {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        if let Some(mut set) = self.device_set(&record)? {
+            set.remove(request.clone(), &public)?;
+        }
+        let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &request)?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        let event = self
+            .stage_revocation(
+                Revoke {
+                    id: RevocationId::from_bytes(id),
+                    target: RevocationTarget::Device {
+                        principal: removal.principal,
+                        device: removal.device,
+                    },
+                    compromised_since: None,
+                },
+                &mut tx,
+            )
+            .await?;
+        tx.changes.push(
+            self.db
+                .change(key("device-removal", &id)?, &request)
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        Ok(event)
+    }
     pub async fn revoke(&self, command: Signed<OperatorCommand<Revoke>>) -> Result<AuthorityEvent> {
         let mut tx = self.db.begin().await?;
         let action = self.operator(&command, &mut tx).await?;
         let event = self.stage_revocation(action, &mut tx).await?;
+        self.db.commit(tx).await?;
+        Ok(event)
+    }
+    pub async fn remove_device_by_recovery(
+        &self,
+        request: Signed<rtk_identity::DeviceSetRecoveryRemoval>,
+    ) -> Result<AuthorityEvent> {
+        let mut tx = self.db.begin().await?;
+        let record = self.principal(request.statement.principal).await?;
+        let public = record.recovery_key.ok_or_else(missing)?;
+        let removal = request.verify(&public)?;
+        if record.revoked
+            || removal.removed_at > self.clock.now()
+            || self.clock.now().saturating_since(removal.removed_at)
+                > rtk_types::DurationMs::from_hours(1)
+        {
+            return Err(denied());
+        }
+        if record.revoked_devices.contains(&removal.device) {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        if let Some(mut set) = self.device_set(&record)? {
+            set.remove_by_recovery(request.clone(), &public)?;
+        }
+        let digest =
+            rtk_proto::tagged_digest("ratatoskr.authority.recovery-device-removal", &request)?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        let event = self
+            .stage_revocation(
+                Revoke {
+                    id: RevocationId::from_bytes(id),
+                    target: RevocationTarget::Device {
+                        principal: removal.principal,
+                        device: removal.device,
+                    },
+                    compromised_since: None,
+                },
+                &mut tx,
+            )
+            .await?;
+        tx.changes.push(
+            self.db
+                .change(key("device-removal", &id)?, &request)
+                .await?,
+        );
         self.db.commit(tx).await?;
         Ok(event)
     }

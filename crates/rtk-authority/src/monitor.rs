@@ -42,6 +42,25 @@ impl MonitorRegistration {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BindingAuthorization {
+    Controllers(rtk_proto::SignedControllerStatement),
+    DeviceAndRecovery {
+        statement: rtk_proto::ControllerStatement,
+        device: rtk_types::DeviceId,
+        device_signature: rtk_crypto::Signature,
+        recovery_signature: rtk_crypto::Signature,
+    },
+}
+/// Native recovery-code callers sign this transparent wrapper locally, never sending the code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RecoveryRoleBindingAuthorization(pub rtk_proto::ControllerStatement);
+impl Statement for RecoveryRoleBindingAuthorization {
+    fn statement_class(&self) -> StatementClass {
+        rtk_identity::RECOVERY_ROLE_BINDING_AUTHORIZATION
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusHighWater {
     pub principal: PrincipalId,
     pub key: ControllerKeyId,
@@ -96,7 +115,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         command: Signed<OperatorCommand<MonitorRegistration>>,
         binding: rtk_identity::ExternalRoleBinding,
-        authorization: rtk_proto::SignedControllerStatement,
+        authorization: BindingAuthorization,
     ) -> Result<()> {
         let mut tx = self.db.begin().await?;
         let registration = self.operator(&command, &mut tx).await?;
@@ -139,11 +158,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .controller_set
             .as_ref()
             .ok_or_else(missing)?;
-        let rtk_proto::ControllerStatementBody::RoleBinding(body) = &authorization.statement.body
-        else {
+        let statement = match &authorization {
+            BindingAuthorization::Controllers(signed) => &signed.statement,
+            BindingAuthorization::DeviceAndRecovery { statement, .. } => statement,
+        };
+        let rtk_proto::ControllerStatementBody::RoleBinding(body) = &statement.body else {
             return Err(denied());
         };
-        if authorization.statement.principal != binding.principal()
+        if statement.principal != binding.principal()
+            || statement.signed_at > self.clock.now()
             || body.key != *binding.key()
             || body.role != binding.role()
             || body.validity_start != binding.validity_start()
@@ -155,17 +178,47 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     .iter()
                     .map(|s| s.url().to_owned())
                     .collect::<Vec<_>>()
-            || rtk_identity::valid_controller_signature_count(
-                set,
-                &authorization,
-                &[],
-                self.clock.now(),
-                self.clock.now(),
-                self.clock.now(),
-                rtk_types::defaults::KT_MAX_STALENESS,
-            )? < usize::from(set.change_threshold())
         {
             return Err(denied());
+        }
+        match &authorization {
+            BindingAuthorization::Controllers(signed) => {
+                if rtk_identity::valid_controller_signature_count(
+                    set,
+                    signed,
+                    &[],
+                    self.clock.now(),
+                    self.clock.now(),
+                    self.clock.now(),
+                    rtk_types::defaults::KT_MAX_STALENESS,
+                )? < usize::from(set.change_threshold())
+                {
+                    return Err(denied());
+                }
+            }
+            BindingAuthorization::DeviceAndRecovery {
+                device,
+                device_signature,
+                recovery_signature,
+                ..
+            } => {
+                let public = self.active_device(*device).await?;
+                if self.db.read::<PrincipalId>(key("device", device)?).await?
+                    != Some(binding.principal())
+                {
+                    return Err(denied());
+                }
+                public.verify(
+                    rtk_identity::DEVICE_ROLE_BINDING_AUTHORIZATION,
+                    statement,
+                    device_signature,
+                )?;
+                record.recovery_key.ok_or_else(missing)?.verify(
+                    rtk_identity::RECOVERY_ROLE_BINDING_AUTHORIZATION,
+                    statement,
+                    recovery_signature,
+                )?;
+            }
         }
         if record.revoked || entry.attributes.iter().any(|a|matches!(a,rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint==id.0 && b.revoked_at.is_some())) { return Err(denied()); }
         entry.attributes.retain(
@@ -360,7 +413,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)?;
         let entry = self.kt_entry(&record).await?;
-        if record.revoked || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint==id.0 && b.revoked_at.is_none())) { return Err(denied()); }
+        if record.revoked {
+            return Err(denied());
+        }
+        let binding = entry
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint == id.0 => Some(b),
+                _ => None,
+            })
+            .ok_or_else(missing)?;
+        let position = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
+        rtk_kt::verify_role_binding(binding, position, self.clock.now()).map_err(|_| denied())?;
         Ok(())
     }
     #[cfg(feature = "openpgp")]

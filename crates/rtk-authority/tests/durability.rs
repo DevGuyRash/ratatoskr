@@ -307,3 +307,59 @@ async fn read_quotas_do_not_contend_with_revocation_and_feed_is_private() {
     );
     assert_eq!(a.journal_head().await.unwrap(), before_codes);
 }
+
+#[tokio::test]
+async fn device_removal_requires_the_principals_live_device() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (human, key) = f.enroll(&a, 70, PrincipalKind::Human).await;
+    let (other, other_key) = f.enroll(&a, 71, PrincipalKind::Human).await;
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: human.credential.statement.principal_id,
+        device: human.certificate.statement.device,
+        removed_at: f.clock.now(),
+    };
+    assert_eq!(
+        a.remove_device(
+            other.certificate.statement.device,
+            Signed::sign(removal.clone(), &other_key).unwrap()
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+    a.remove_device(removal.device, Signed::sign(removal.clone(), &key).unwrap())
+        .await
+        .unwrap();
+    let recovery_removal = rtk_identity::DeviceSetRecoveryRemoval {
+        principal: other.credential.statement.principal_id,
+        device: other.certificate.statement.device,
+        removed_at: f.clock.now(),
+    };
+    let signature = f.recovery[&recovery_removal.principal]
+        .sign(&recovery_removal)
+        .unwrap();
+    a.remove_device_by_recovery(Signed {
+        statement: recovery_removal,
+        signature,
+    })
+    .await
+    .unwrap();
+    let challenge = b"removed";
+    let signature = key
+        .sign(DEVICE_AUTHENTICATION, &challenge.as_slice())
+        .unwrap();
+    assert_eq!(
+        a.authenticate_device(removal.device, challenge, &signature)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+}

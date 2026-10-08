@@ -103,6 +103,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         statement: &T,
         signatures: &[(VerifyingKey, Signature)],
+        change_threshold: bool,
     ) -> Result<()> {
         let record: PrincipalRecord = self
             .db
@@ -123,7 +124,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 seen.insert(public.to_bytes());
             }
         }
-        if seen.len() < usize::from(set.use_threshold()) {
+        let required = if change_threshold {
+            set.change_threshold()
+        } else {
+            set.use_threshold()
+        };
+        if seen.len() < usize::from(required) {
             return Err(denied());
         }
         Ok(())
@@ -151,7 +157,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        self.controller_signatures(request.principal, &request, &signatures)
+        self.controller_signatures(request.principal, &request, &signatures, false)
             .await?;
         let nonce = key("handle-request-nonce", &(request.principal, request.nonce))?;
         if self.db.raw(nonce).await?.is_some() {
@@ -354,7 +360,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     ) -> Result<()> {
         let mut tx = self.db.begin().await?;
         let now = self.clock.now();
-        self.controller_signatures(request.principal, &request, &signatures)
+        self.controller_signatures(request.principal, &request, &signatures, false)
             .await?;
         if request.issued_at > now
             || request.target.until <= now
