@@ -83,8 +83,8 @@ impl HasOutcome for AdapterError {
             Self::ListingThreshold => Outcome::SignatureInvalid,
             Self::ArtifactDigestMismatch | Self::EnvelopeMismatch => Outcome::CapabilityAbsent,
             // The canonical prohibited-combination ID is owned by rtk-labels, which is not
-            // implemented on this branch. Never invent a replacement RuleId.
-            Self::InterruptNotSupported => Outcome::CapabilityAbsent,
+            // implemented on this branch. Spec 13 OP-1 permits policy-denied meanwhile.
+            Self::InterruptNotSupported => Outcome::PolicyDenied,
             Self::Overloaded => Outcome::Overloaded,
             Self::NotValidated => Outcome::PolicyDenied,
         }

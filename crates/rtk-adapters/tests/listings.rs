@@ -75,17 +75,17 @@ fn unlogged_listings_never_enable_the_public_wrapper() {
         .outcome(),
         Outcome::CapabilityAbsent
     );
-    assert!(matches!(
-        TierCWrapper::new(
-            listing.clone(),
-            artifact.path(),
-            &pins,
-            1,
-            now,
-            WakeLevel::Interrupt
-        ),
-        Err(AdapterError::InterruptNotSupported)
-    ));
+    let interrupt = TierCWrapper::new(
+        listing.clone(),
+        artifact.path(),
+        &pins,
+        1,
+        now,
+        WakeLevel::Interrupt,
+    )
+    .unwrap_err();
+    assert!(matches!(interrupt, AdapterError::InterruptNotSupported));
+    assert_eq!(interrupt.outcome(), Outcome::PolicyDenied);
     fs::write(artifact.path(), b"swapped").unwrap();
     assert!(matches!(
         TierCWrapper::new(
