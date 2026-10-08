@@ -11,6 +11,9 @@
 //! client. `accept` only accepts a socket and returns a pending connection; callers should move
 //! that value into the connection task and call [`UnauthenticatedUnixStream::authenticate`] so a
 //! slow handshake cannot block acceptance of other clients.
+//! HTTP servers use [`UnixPeerListener`] instead: it exposes the raw stream only after the
+//! kernel peer check; the HTTP layer must call [`TokenRegistry::verify_authorization`] on each
+//! request before dispatching an operation.
 #![forbid(unsafe_code)]
 
 use rand_core::CryptoRngCore;
@@ -684,6 +687,42 @@ impl UnauthenticatedUnixStream {
 pub struct UnixIpcListener {
     listener: tokio::net::UnixListener,
     authorization: PeerAuthorization,
+}
+
+/// A hardened Unix listener for HTTP/1.1 or another caller-owned protocol (§17.5).
+/// Only OS identity is checked here. A returned stream is **not token authenticated**:
+/// the HTTP layer must verify each request's per-agent Authorization token before dispatch.
+#[cfg(unix)]
+pub struct UnixPeerListener {
+    listener: tokio::net::UnixListener,
+    expected_uid: u32,
+}
+
+#[cfg(unix)]
+impl UnixPeerListener {
+    /// Binds with the same path, stale-socket and permission checks as [`UnixIpcListener::bind`].
+    /// Use the current effective UID for a same-user local API (0700 directory, 0600 socket).
+    pub async fn bind(path: impl AsRef<Path>, expected_uid: u32) -> Result<Self, IpcError> {
+        Ok(Self {
+            listener: bind_secure_unix_socket(path, expected_uid).await?,
+            expected_uid,
+        })
+    }
+
+    /// Accepts and checks kernel credentials before exposing any application bytes. A refused
+    /// connection is closed; the listener remains usable. No bytes are read or written here,
+    /// so a silent peer cannot delay acceptance. Callers own HTTP limits and deadlines.
+    pub async fn accept(&self) -> Result<(tokio::net::UnixStream, PeerCredentials), IpcError> {
+        let (stream, _) = self.listener.accept().await?;
+        let peer = peer_credentials(&stream)?;
+        if peer.uid != self.expected_uid {
+            return Err(IpcError::PeerUidMismatch {
+                expected: self.expected_uid,
+                actual: peer.uid,
+            });
+        }
+        Ok((stream, peer))
+    }
 }
 
 #[cfg(unix)]
