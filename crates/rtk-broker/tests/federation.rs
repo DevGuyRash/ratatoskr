@@ -38,6 +38,113 @@ on_both! {
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
+    peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
+}
+
+async fn witnessed_trust(env: Env) {
+    use rtk_types::HasOutcome;
+    let ca = PeerCa::new();
+    let other = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", other.id, "b.example").await;
+    let a_pin = a_site.as_peer(&ca);
+    let b_pin = b_site.as_peer(&ca);
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+        ..Start::default()
+    };
+    let settings = |peer| rtk_broker::federation::FederationSettings {
+        listen: a_site.address(),
+        identity: a_site.cert.identity(),
+        peers: vec![peer],
+    };
+    let mut missing = b_pin.clone();
+    missing.kt.clear();
+    let error = env
+        .try_start_with(
+            &a_site.stores,
+            a_site.seed,
+            options(),
+            Some(settings(missing)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.outcome(),
+        Outcome::PolicyInputStale,
+        "pinned broker keys alone are insufficient"
+    );
+    let mut forged = b_pin.clone();
+    let input = forged.kt.get_mut(&other.id).unwrap();
+    input.checkpoint =
+        rtk_kt::CheckpointNote::sign(input.checkpoint.head().clone(), &log_key(8)).unwrap();
+    let error = env
+        .try_start_with(
+            &a_site.stores,
+            a_site.seed,
+            options(),
+            Some(settings(forged)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.outcome(), Outcome::SignatureInvalid);
+    let mut uncosigned = b_pin.clone();
+    let input = uncosigned.kt.get_mut(&other.id).unwrap();
+    input.checkpoint =
+        rtk_kt::CheckpointNote::sign(input.checkpoint.head().clone(), &log_key(7)).unwrap();
+    let error = env
+        .try_start_with(
+            &a_site.stores,
+            a_site.seed,
+            options(),
+            Some(settings(uncosigned)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.outcome(),
+        Outcome::PolicyInputStale,
+        "actual witness cosignatures are required"
+    );
+
+    let a = a_site.start(&env, vec![b_pin.clone()], options()).await;
+    let b = b_site.start(&env, vec![a_pin.clone()], options()).await;
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+    clock.advance(rtk_types::DurationMs::from_millis(
+        rtk_types::defaults::KT_MAX_STALENESS.as_millis() + 1_001,
+    ));
+    assert!(
+        !a.running.peered(b_site.id()),
+        "an established transport cannot outlive its KT evidence"
+    );
+    assert!(!b.running.peered(a_site.id()));
+    let at = rtk_env::Clock::now(&*clock);
+    a.running
+        .peer_checkpoint(
+            b_site.id(),
+            other.id,
+            refresh_peer_note(&b_pin.kt[&other.id].checkpoint, at),
+        )
+        .await
+        .unwrap();
+    b.running
+        .peer_checkpoint(
+            a_site.id(),
+            env.org.id,
+            refresh_peer_note(&a_pin.kt[&env.org.id].checkpoint, at),
+        )
+        .await
+        .unwrap();
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+    a.stop().await;
+    b.stop().await;
 }
 
 async fn principal_probation(env: Env) {
@@ -159,6 +266,7 @@ async fn with_fake_peer(
         address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
         roots: vec![ca.root()],
         orgs: [f_org.id].into(),
+        kt: peer_kt([f_org.id]),
         handle_domains: BTreeSet::new(),
     };
     let a = a_site
@@ -225,6 +333,7 @@ async fn unanswered_question(env: Env) {
         address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
         roots: vec![ca.root()],
         orgs: [f_org.id].into(),
+        kt: peer_kt([f_org.id]),
         handle_domains: ["f.example".to_owned()].into(),
     };
     let a = a_site
@@ -297,6 +406,7 @@ async fn priority_lane_full(env: Env) {
         address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
         roots: vec![ca.root()],
         orgs: [f_org.id].into(),
+        kt: peer_kt([f_org.id]),
         handle_domains: BTreeSet::new(),
     };
     let a = a_site
@@ -1095,6 +1205,7 @@ async fn relayed_space(env: Env) {
     };
     let mut r_at_q = r_site.as_peer(&ca);
     r_at_q.orgs.insert(b_org.id);
+    r_at_q.kt.extend(peer_kt([b_org.id]));
     let q = q_site.start(&env, vec![r_at_q], options()).await;
     let r = r_site
         .start(
@@ -1175,6 +1286,7 @@ async fn relay_routes(env: Env) {
         address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
         roots: vec![ca.root()],
         orgs: [f_org.id].into(),
+        kt: peer_kt([f_org.id]),
         handle_domains: BTreeSet::new(),
     };
     let options = || Start {
@@ -1187,6 +1299,7 @@ async fn relay_routes(env: Env) {
     };
     let mut a_at_b = a_site.as_peer(&ca);
     a_at_b.orgs.insert(f_org.id);
+    a_at_b.kt.extend(peer_kt([f_org.id]));
     let a = a_site
         .start(&env, vec![b_site.as_peer(&ca), f_at_a], options())
         .await;
@@ -1487,12 +1600,18 @@ async fn configured_processes(env: Env) {
     let section = |own: usize, peer: usize, org: rtk_types::OrgId, domain: &str| {
         let port = sites[own].2;
         let (name, key, peer_port) = sites[peer];
+        let state = if own == 0 { &a_state } else { &b_state };
+        std::fs::write(
+            state.join("peer-kt.rce"),
+            rtk_codec::to_vec(&peer_kt([org])).unwrap(),
+        )
+        .unwrap();
         format!(
             "[federation]\nlisten = \"127.0.0.1:{port}\"\n\
              tls_cert = \"peer-cert.pem\"\ntls_key = \"peer-key.pem\"\n\
              [[federation.peers]]\nkey = \"{}\"\nname = \"{name}\"\n\
              address = \"127.0.0.1:{peer_port}\"\nca = \"peer-ca.pem\"\n\
-             orgs = [\"{org}\"]\nhandle_domains = [\"{domain}\"]\n",
+             orgs = [\"{org}\"]\nhandle_domains = [\"{domain}\"]\nkt = \"peer-kt.rce\"\n",
             data_encoding::HEXLOWER.encode(&key.to_bytes())
         )
     };

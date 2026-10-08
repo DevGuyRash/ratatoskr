@@ -450,6 +450,12 @@ pub trait Running: Send + Sync {
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn tasks(&self) -> usize;
     fn peered(&self, peer: BrokerId) -> bool;
+    fn peer_checkpoint(
+        &self,
+        peer: BrokerId,
+        org: OrgId,
+        checkpoint: rtk_kt::CheckpointNote,
+    ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>>;
     fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry);
     fn attach_sink(
         &self,
@@ -475,6 +481,21 @@ where
 
     fn peered(&self, peer: BrokerId) -> bool {
         Broker::peered(self, peer)
+    }
+
+    fn peer_checkpoint(
+        &self,
+        peer: BrokerId,
+        org: OrgId,
+        checkpoint: rtk_kt::CheckpointNote,
+    ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>> {
+        Box::pin(Broker::peer_checkpoint(
+            self,
+            peer,
+            org,
+            checkpoint,
+            Vec::new(),
+        ))
     }
 
     fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry) {
@@ -602,7 +623,7 @@ impl Env {
             .unwrap()
     }
 
-    async fn try_start_with(
+    pub async fn try_start_with(
         &self,
         stores: &Stores,
         seed: [u8; 32],
@@ -1084,6 +1105,40 @@ pub fn cosigned_log(
             .map(|index| tree.prove_inclusion(index).as_bytes().to_vec())
             .collect(),
     }
+}
+
+/// Independently pinned org-log checkpoints, co-signed by the test's independent witnesses.
+pub fn peer_kt(
+    orgs: impl IntoIterator<Item = OrgId>,
+) -> std::collections::BTreeMap<OrgId, rtk_broker::PeerKt> {
+    orgs.into_iter()
+        .map(|org| {
+            let origin = format!("rtk.test/org/{org}");
+            let key = log_key(7);
+            let log = cosigned_log(&origin, &[rtk_codec::to_vec(&org).unwrap()], &key);
+            (
+                org,
+                rtk_broker::PeerKt {
+                    origin,
+                    log_key: key.public_key(),
+                    witnesses: log.policy,
+                    checkpoint: log.note,
+                },
+            )
+        })
+        .collect()
+}
+
+pub fn refresh_peer_note(note: &rtk_kt::CheckpointNote, at: Timestamp) -> rtk_kt::CheckpointNote {
+    let mut note = rtk_kt::CheckpointNote::sign(note.head().clone(), &log_key(7)).unwrap();
+    for n in 1..=2 {
+        let (key, _) = witness(n);
+        let signature = rtk_kt::Cosignature::sign(&key, &note, at)
+            .unwrap()
+            .to_note_signature(&key.public_key());
+        note = note.with_signature(signature).unwrap();
+    }
+    note
 }
 
 /// The authority journal `heads` checkpointed in a co-signed log signed by `log_key`.

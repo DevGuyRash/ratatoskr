@@ -161,6 +161,10 @@ fn federation(
             name: peer.name.clone(),
             address: peer.address,
             roots: certificates(&read(&config.state_path(&peer.ca))?, "peer CA certificate")?,
+            kt: match &peer.kt {
+                Some(path) => decode(&read(&config.state_path(path))?)?,
+                None => Default::default(),
+            },
             orgs,
             handle_domains: peer
                 .handle_domains

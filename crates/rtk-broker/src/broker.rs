@@ -270,13 +270,16 @@ where
         let sessions = Arc::new(Sessions::default());
         let router = Arc::new(self.router);
         let federation = match self.federation {
-            Some(settings) => Some(Arc::new(crate::federation::Federation::new(
-                self.keys.broker_id(),
-                settings,
-                self.clock.clone(),
-                sessions.clone(),
-                router.clone(),
-            )?)),
+            Some(settings) => {
+                let id = self.keys.broker_id();
+                let clock = self.clock.clone();
+                let sessions = sessions.clone();
+                let router = router.clone();
+                let prepared = journals.compute().submit(move || {
+                    crate::federation::Federation::new(id, settings, clock, sessions, router)
+                })?;
+                Some(Arc::new(prepared.await??))
+            }
             None => None,
         };
         // Every fallible step comes before the first task starts, so a start that fails leaves
@@ -522,6 +525,31 @@ where
             .federation
             .as_ref()
             .is_some_and(|federation| federation.is_linked(peer))
+    }
+
+    /// Refresh an org's witnessed KT checkpoint for a pinned peer. The log key and witness
+    /// policy remain operator-pinned; changed heads need a valid consistency proof.
+    pub async fn peer_checkpoint(
+        &self,
+        peer: BrokerId,
+        org: rtk_types::OrgId,
+        checkpoint: rtk_kt::CheckpointNote,
+        consistency: Vec<u8>,
+    ) -> BrokerResult<()> {
+        let federation = self
+            .shared
+            .federation
+            .as_ref()
+            .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::CapabilityAbsent))?;
+        let (mut input, old) = federation.checkpoint_input(peer, org)?;
+        input.checkpoint = checkpoint;
+        let previous = old.clone();
+        let now = self.shared.now();
+        let fresh = crate::space::run_compute(&self.shared, move || {
+            input.verify(Some(&previous), &consistency, now)
+        })
+        .await?;
+        federation.update_checkpoint(peer, org, &old, fresh)
     }
 
     /// Its broker ID.

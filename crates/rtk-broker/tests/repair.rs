@@ -279,6 +279,7 @@ async fn foreign_revocation_through_an_unavailable_journal(env: Env) {
         address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
         roots: vec![ca.root()],
         orgs: [f_org.id].into(),
+        kt: peer_kt([f_org.id]),
         handle_domains: Default::default(),
     };
     let a = a_site

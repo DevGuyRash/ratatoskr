@@ -116,6 +116,8 @@ pub struct Peer {
     pub orgs: BTreeSet<OrgId>,
     /// The handle domains whose KT it hosts.
     pub handle_domains: BTreeSet<String>,
+    /// Independently pinned, witnessed KT for each org this peer homes or relays.
+    pub kt: BTreeMap<OrgId, crate::PeerKt>,
 }
 
 impl Peer {
@@ -381,6 +383,8 @@ impl Seen {
 /// The federation state of one broker.
 pub(crate) struct Federation {
     id: BrokerId,
+    clock: Arc<dyn rtk_env::Clock>,
+    peer_heads: Mutex<BTreeMap<(BrokerId, OrgId), rtk_kt::FreshHead>>,
     peers: BTreeMap<BrokerId, Peer>,
     server: Arc<rustls::ServerConfig>,
     network: rtk_net::Network,
@@ -462,9 +466,17 @@ impl Federation {
         let mut policy = rtk_net::NetworkPolicy::default();
         let mut names = BTreeMap::new();
         let mut peers = BTreeMap::new();
+        let mut peer_heads = BTreeMap::new();
         for peer in settings.peers {
             if peer.id() == id {
                 return Err(config("a broker cannot peer with itself"));
+            }
+            for org in &peer.orgs {
+                let kt = peer
+                    .kt
+                    .get(org)
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+                peer_heads.insert((peer.id(), *org), kt.verify(None, &[], clock.now())?);
             }
             roots.extend(peer.roots.iter().cloned());
             let destination = rtk_net::Destination::parse(&peer.url())
@@ -494,11 +506,13 @@ impl Federation {
             rtk_net::tls::TrustRoots::Private(roots),
             None,
             Some(&settings.identity),
-            clock,
+            clock.clone(),
         )
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
         Ok(Self {
             id,
+            clock,
+            peer_heads: Mutex::new(peer_heads),
             peers,
             server,
             network: rtk_net::Network::new(policy, Arc::new(PeerDns(names)), client),
@@ -550,11 +564,69 @@ impl Federation {
     }
 
     fn link(&self, peer: BrokerId) -> Option<Link> {
+        self.require_trust(peer).ok()?;
         self.links
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&peer)
             .cloned()
+    }
+
+    pub(crate) fn require_trust(&self, peer: BrokerId) -> BrokerResult<()> {
+        let peer = self
+            .peers
+            .get(&peer)
+            .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+        let heads = self.peer_heads.lock().unwrap_or_else(|e| e.into_inner());
+        for org in &peer.orgs {
+            heads
+                .get(&(peer.id(), *org))
+                .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?
+                .require_current(self.clock.now())
+                .map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_input(
+        &self,
+        peer: BrokerId,
+        org: OrgId,
+    ) -> BrokerResult<(crate::PeerKt, rtk_kt::CheckpointNote)> {
+        let pinned = self
+            .peers
+            .get(&peer)
+            .and_then(|peer| peer.kt.get(&org))
+            .cloned()
+            .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+        let old = self
+            .peer_heads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(peer, org))
+            .map(|head| head.checkpoint().clone())
+            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+        Ok((pinned, old))
+    }
+
+    pub(crate) fn update_checkpoint(
+        &self,
+        peer: BrokerId,
+        org: OrgId,
+        old: &rtk_kt::CheckpointNote,
+        head: rtk_kt::FreshHead,
+    ) -> BrokerResult<()> {
+        head.require_current(self.clock.now())
+            .map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))?;
+        let mut heads = self.peer_heads.lock().unwrap_or_else(|e| e.into_inner());
+        if heads
+            .get(&(peer, org))
+            .is_none_or(|head| head.checkpoint() != old)
+        {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        heads.insert((peer, org), head);
+        Ok(())
     }
 
     /// Whether a link to `peer` is up.
@@ -709,6 +781,7 @@ impl Federation {
         frame: Frame,
         probationary: bool,
     ) -> BrokerResult<Vec<Frame>> {
+        self.require_trust(peer)?;
         let device = session.caller.device;
         let route = Route::new(
             self.id,
@@ -1244,7 +1317,7 @@ where
     {
         return Err(refused());
     }
-    Ok(())
+    federation.require_trust(hello.statement.from)
 }
 
 /// Keep a link to `peer` up, reconnecting with backoff.
@@ -1420,6 +1493,7 @@ where
             }
             message = wire.recv() => {
                 let Some(message) = message else { break };
+                if federation.require_trust(peer).is_err() { break; }
                 last_heard = tokio::time::Instant::now();
                 if !handle(&shared, &federation, peer, message, &budget, &authority) {
                     // The peer's revocations outran this broker: drop the link; the peer
@@ -1429,7 +1503,7 @@ where
                 }
             }
             _ = heartbeat.tick() => {
-                if last_heard.elapsed() > HEARTBEAT * 4
+                if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
                     || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
                 {
                     break;

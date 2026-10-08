@@ -57,6 +57,7 @@ mod launch;
 mod lease;
 mod limits;
 pub mod mls;
+mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
 pub mod policy;
@@ -83,6 +84,7 @@ pub use keys::BrokerKeys;
 pub use kt::KtLog;
 pub use launch::{launch, operator_statement};
 pub use lease::Leases;
+pub use peer_trust::PeerKt;
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
 pub use push::{FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush};

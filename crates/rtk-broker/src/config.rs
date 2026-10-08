@@ -494,6 +494,9 @@ pub struct PeerConfig {
     /// The handle domains whose KT it hosts.
     #[serde(default)]
     pub handle_domains: Vec<String>,
+    /// RCE map of org IDs to independently pinned [`crate::PeerKt`] evidence. Required for
+    /// peering across orgs; cluster-only peers with no homed orgs need no such map.
+    pub kt: Option<PathBuf>,
 }
 
 /// Push provider credentials. Without them, push registration answers `capability-absent`.

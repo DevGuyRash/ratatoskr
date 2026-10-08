@@ -195,6 +195,7 @@ impl Site {
             roots: vec![ca.root()],
             orgs: self.orgs.clone(),
             handle_domains: self.domains.clone(),
+            kt: super::peer_kt(self.orgs.iter().copied()),
         }
     }
 
