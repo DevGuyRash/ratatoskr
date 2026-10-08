@@ -232,13 +232,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
     }
     async fn verifier_state(&self) -> Result<VerifierState> {
-        let mut state = self.load_verifier_state().await?;
-        if state.halted || state.frozen.as_ref().is_some_and(|f| f.committed) {
+        let state = self.load_verifier_state().await?;
+        if state.halted || state.frozen.is_some() {
             return Err(Error::Refused(Outcome::Fenced));
         }
-        // An ordinary state change cancels an uncommitted vote. A vote alone cannot
-        // freeze the member; transition-begin must still match its exact snapshot.
-        state.frozen = None;
+        // A signed vote can be counted by another member even if this member has
+        // not seen transition-begin. Keep its snapshot binding until handover.
         Ok(state)
     }
     async fn load_verifier_state(&self) -> Result<VerifierState> {
@@ -921,8 +920,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(())
     }
-    /// Record a vote over the exact operator/custodian-authorized snapshot. Old operations
-    /// remain available; any state change invalidates the vote before transition-begin.
+    /// Record a binding vote over the exact operator/custodian-authorized snapshot.
+    /// Old operations remain fenced until handover, including across restart.
     pub async fn propose_verifier_transition(
         &self,
         command: Signed<OperatorCommand<VerifierTransition>>,
@@ -957,21 +956,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(state.frozen.ok_or_else(missing)?.vote)
     }
-    /// Withdraw a local vote that has not committed. A quorum freeze can never be aborted.
+    /// A signed vote cannot be withdrawn locally: another member may already have
+    /// committed it. Resume only through the quorum-approved handover (PRD §7.11).
     pub async fn abort_verifier_transition(
         &self,
         command: Signed<OperatorCommand<VerifierTransition>>,
     ) -> Result<()> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
-        let transition = self.operator(&command, &mut tx).await?;
-        let mut state = self.load_verifier_state().await?;
-        let frozen = state.frozen.as_ref().ok_or_else(missing)?;
-        if state.halted || frozen.committed || frozen.transition != transition {
-            return Err(Error::Refused(Outcome::Fenced));
-        }
-        state.frozen = None;
-        self.anchor_verifier(state, tx).await
+        self.db.sync().await?;
+        self.verify_operator(&command).await?;
+        Err(Error::Refused(Outcome::Fenced))
     }
     /// Durable old-quorum freeze. No old grant, redemption, epoch advance or lease follows it.
     pub async fn begin_verifier_transition(
