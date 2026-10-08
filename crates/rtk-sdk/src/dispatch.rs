@@ -286,8 +286,9 @@ enum Gate {
     Settled(InboxState),
 }
 
-/// Steps 6 and 7 for one pending entry.
-fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Gate> {
+/// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
+/// only a wakeful level dispatches, and an inbox-only message consumes nothing.
+fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
     let record = space::load(ctx.tx, entry.message.space)?;
     if record.state == SpaceState::Contradicted {
         return Ok(Gate::Settled(InboxState::Held(Outcome::PolicyDenied)));
@@ -378,6 +379,10 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Gate> {
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
     };
+    if level == WakeLevel::None && !explicit {
+        ctx.tx.put(kind::COPY, &key, &copy)?;
+        return Ok(Gate::Settled(InboxState::InboxOnly));
+    }
     // The per-principal view claim (§8.4): the one permitted attempt is recorded durably, with
     // its signed `dispatch-attempted` receipt, in this transaction, before anything is returned.
     let recorded = if validated.requires_dispatch_record() {
@@ -425,9 +430,6 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Gate> {
         None
     };
     ctx.tx.put(kind::COPY, &key, &copy)?;
-    if level == WakeLevel::None && recorded.is_none() {
-        return Ok(Gate::Settled(InboxState::InboxOnly));
-    }
     let handle = match &validated.body().payload {
         Payload::Secret(secret) => Some(secret.handle.clone()),
         _ => None,
@@ -468,13 +470,8 @@ fn next(ctx: &mut Ctx<'_>, wake_only: bool) -> Result<Option<Dispatched>> {
         if entry.state != InboxState::Pending {
             continue;
         }
-        match gate(ctx, &entry)? {
+        match gate(ctx, &entry, !wake_only)? {
             Gate::Dispatch(dispatched) => {
-                if wake_only && dispatched.level == WakeLevel::None {
-                    entry.state = InboxState::InboxOnly;
-                    store_entry(ctx.tx, &entry)?;
-                    continue;
-                }
                 entry.state = InboxState::Dispatched(dispatched.level);
                 store_entry(ctx.tx, &entry)?;
                 return Ok(Some(*dispatched));
@@ -512,7 +509,7 @@ impl Endpoint {
                 InboxState::HistoryOnly => return Err(SdkError::Outcome(Outcome::BundleStale)),
                 InboxState::Dispatched(_) => {}
             }
-            match gate(ctx, &entry)? {
+            match gate(ctx, &entry, true)? {
                 Gate::Dispatch(dispatched) => {
                     entry.state = InboxState::Dispatched(dispatched.level);
                     store_entry(ctx.tx, &entry)?;

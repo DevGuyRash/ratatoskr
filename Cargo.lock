@@ -4790,6 +4790,7 @@ dependencies = [
 name = "rtk-sdk"
 version = "0.1.0"
 dependencies = [
+ "deadpool-postgres",
  "futures",
  "http",
  "proptest",
@@ -4804,6 +4805,7 @@ dependencies = [
  "rtk-proto",
  "rtk-retention",
  "rtk-store",
+ "rtk-store-pg",
  "rtk-testkit",
  "rtk-types",
  "rtk-wake",
@@ -4814,6 +4816,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-postgres",
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",

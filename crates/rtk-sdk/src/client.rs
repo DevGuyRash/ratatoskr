@@ -408,6 +408,10 @@ struct Inflight {
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet.
     catching_up: BTreeMap<SpaceId, Seq>,
+    /// Spaces this session resumed.
+    subscribed: BTreeSet<SpaceId>,
+    /// Whether the session sent its first resume.
+    resumed: bool,
 }
 
 async fn run_session<T: FrameTransport>(
@@ -426,25 +430,7 @@ async fn run_session<T: FrameTransport>(
     }
     let mut inflight = Inflight::default();
     // Resume every space from its cursor.
-    let cursors = endpoint
-        .run(|ctx| {
-            Ok(space::all(ctx.tx)?
-                .into_iter()
-                .filter(|r| matches!(r.state, SpaceState::Active | SpaceState::Contradicted))
-                .map(|r| Cursor {
-                    space: r.space,
-                    after: r.cursor,
-                })
-                .collect::<Vec<_>>())
-        })
-        .await?;
-    for cursor in &cursors {
-        inflight.catching_up.insert(cursor.space, cursor.after);
-    }
-    let corr = session.corr();
-    session
-        .send(vec![Frame::wrap(corr, &SessionResume { cursors })?])
-        .await?;
+    resume(endpoint, &mut session, &mut inflight).await?;
     let mut changes = endpoint.changes();
     let mut retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
     loop {
@@ -487,7 +473,10 @@ async fn run_session<T: FrameTransport>(
                     }
                 }
             },
-            _ = changes.changed() => {}
+            _ = changes.changed() => {
+                // Spaces joined since the session started are resumed from their cursors.
+                resume(endpoint, &mut session, &mut inflight).await?;
+            }
             _ = &mut retry_timer => {
                 retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
                 let retry = std::mem::take(&mut inflight.retry);
@@ -497,6 +486,40 @@ async fn run_session<T: FrameTransport>(
             }
         }
     }
+}
+
+/// Resume every operational space this session has not resumed yet.
+async fn resume<T: FrameTransport>(
+    endpoint: &Endpoint,
+    session: &mut Session<T>,
+    inflight: &mut Inflight,
+) -> Result<()> {
+    let subscribed = inflight.subscribed.clone();
+    let cursors = endpoint
+        .run(move |ctx| {
+            Ok(space::all(ctx.tx)?
+                .into_iter()
+                .filter(|r| matches!(r.state, SpaceState::Active | SpaceState::Contradicted))
+                .filter(|r| !subscribed.contains(&r.space))
+                .map(|r| Cursor {
+                    space: r.space,
+                    after: r.cursor,
+                })
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    if cursors.is_empty() && inflight.resumed {
+        return Ok(());
+    }
+    inflight.resumed = true;
+    for cursor in &cursors {
+        inflight.catching_up.insert(cursor.space, cursor.after);
+        inflight.subscribed.insert(cursor.space);
+    }
+    let corr = session.corr();
+    session
+        .send(vec![Frame::wrap(corr, &SessionResume { cursors })?])
+        .await
 }
 
 fn fail_evidence(inflight: &mut Inflight) {

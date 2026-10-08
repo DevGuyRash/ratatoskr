@@ -10,7 +10,9 @@ use rtk_crypto::VerifyingKey;
 use rtk_identity::{
     CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence,
 };
-use rtk_proto::{BurnNotice, DeviceCertificate, FeedHead, KtTreeHead, PrincipalCredential, Signed};
+use rtk_proto::{
+    BurnNotice, DeviceCertificate, FeedHead, KtTreeHead, PrincipalCredential, Signed, Tombstone,
+};
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -87,8 +89,9 @@ impl PrincipalFacts {
 
 /// Authority-feed heads from an authoritative source (the broker or the identity authority):
 /// the revocation feed (with the revocation identifiers of capability tokens it revoked), the
-/// burn feed (with its global burn notices) and the KT head. Each head names when it was
-/// authoritative; a decision with a head older than its freshness bound fails closed.
+/// burn feed (with the broker-signed tombstones of its global burns) and the KT head. Each head
+/// names when it was authoritative; a decision with a head older than its freshness bound fails
+/// closed. Every tombstone's authorization is verified by `rtk-retention` before anything burns.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityFeeds {
     /// The revocation-feed head and when it was current.
@@ -97,8 +100,8 @@ pub struct AuthorityFeeds {
     pub revoked_tokens: Vec<Vec<u8>>,
     /// The burn-feed head and when it was current.
     pub burn_head: Option<(FeedHead, Timestamp)>,
-    /// Global burn notices up to that head.
-    pub burns: Vec<BurnNotice>,
+    /// Tombstones of the global burns up to that head.
+    pub tombstones: Vec<Signed<Tombstone>>,
     /// The KT head.
     pub kt_head: Option<KtTreeHead>,
 }
@@ -270,7 +273,7 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, feeds: AuthorityFeeds) -> Result<()> {
     if let Some(head) = feeds.burn_head {
         advance(marks.burn, head)?;
         marks.burn = Some(head);
-    } else if !feeds.burns.is_empty() {
+    } else if !feeds.tombstones.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     if let Some(kt) = feeds.kt_head {
@@ -283,12 +286,61 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, feeds: AuthorityFeeds) -> Result<()> {
         marks.kt = Some(kt);
     }
     put_marks(ctx.tx, &marks)?;
-    for notice in feeds.burns {
-        crate::receive::apply_burn_notice(ctx, &notice)?;
-        ctx.tx
-            .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
+    for tombstone in feeds.tombstones {
+        if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
+            crate::receive::apply_burn_notice(ctx, &notice)?;
+            ctx.tx
+                .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
+        }
     }
     Ok(())
+}
+
+/// Verify a broker-signed tombstone's authorization against the held target (§8.6): the
+/// target's annotation and signed header, the space's envelope, and the authorized burners
+/// (the author, and holders of `burn` in the space). A tombstone for a message this endpoint
+/// never held is recorded once its broker signature verifies, so a reply quoting it renders
+/// `target-burned`.
+fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
+    let statement = tombstone.verify(&ctx.inner.trust.broker)?;
+    let space = statement.signed_header.statement.space;
+    let Some(record) = crate::space::find(ctx.tx, space)? else {
+        return Ok(None);
+    };
+    let Some(held) = crate::receive::message(ctx.tx, space, statement.seq)? else {
+        return Ok(Some(statement.notice()?));
+    };
+    let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+    let envelope = record.policy.envelope()?;
+    let mut burners: BTreeSet<PrincipalId> = BTreeSet::from([held.sender]);
+    burners.extend(
+        record
+            .policy
+            .rights
+            .keys()
+            .filter(|principal| record.policy.holds(**principal, "burn"))
+            .copied(),
+    );
+    let context = rtk_retention::integrity::BurnVerification {
+        broker_key: &ctx.inner.trust.broker,
+        devices: &roster,
+        annotation: &held.annotation,
+        envelope: &envelope,
+        effective_burn: &held.header.statement.burn_class,
+        recipient_endpoints: &BTreeSet::new(),
+        receipts: &[],
+        authorized_burners: &burners,
+        own_copy_principal: None,
+        secret_body: None,
+        request_closure: None,
+        state_messages: &[],
+        authorized_space_close: None,
+    };
+    let verified = rtk_retention::integrity::verify_tombstone(tombstone, &context)?;
+    if verified.scope() != rtk_retention::policy::BurnScope::Global {
+        return Ok(None);
+    }
+    Ok(Some(verified.notice()?))
 }
 
 /// The global burn notice for a message, if the burn feed carried one.

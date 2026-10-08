@@ -69,4 +69,4 @@ pub use space::{
     Invitation, JoinDecision, JoinOffer, PendingAdmission, SpaceInfo, SpaceKind, SpaceState,
     Welcome,
 };
-pub use wss::{WssConnector, WssTransport};
+pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};
