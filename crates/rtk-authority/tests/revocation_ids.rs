@@ -351,12 +351,13 @@ async fn operator_cannot_consume_self_authenticating_openpgp_revocation_id() {
         BindingRole::Controller,
         attestation,
         human.credential.statement.controller_set.as_ref().unwrap(),
+        &[],
         &authorization,
         Some((&live, &fingerprint)),
         now,
         now,
-        now,
         defaults::KT_MAX_STALENESS,
+        None,
         None,
     )
     .unwrap();

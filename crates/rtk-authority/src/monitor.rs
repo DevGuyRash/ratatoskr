@@ -67,6 +67,8 @@ pub struct StatusHighWater {
     pub polled_at: Timestamp,
     pub sources: Vec<[u8; 32]>,
     pub advisory_only: bool,
+    /// Source-bound status accepted by rtk-identity at the endpoint.
+    pub binding_status: Signed<rtk_identity::BindingStatusUpdate>,
 }
 /// PRD §4.11's advisory overlay. Stale external status does not revoke a live binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,7 @@ impl Statement for StatusHighWater {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Watch {
     registration: MonitorRegistration,
+    binding: [u8; 32],
     validity_start: Timestamp,
     expiry: Timestamp,
     high_water: Option<Signed<StatusHighWater>>,
@@ -146,6 +149,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || registration.sources.len() > 8
             || binding.expiry() <= self.clock.now()
             || binding.revoked_at().is_some()
+            || registration
+                .sources
+                .iter()
+                .map(|source| source.url())
+                .ne(binding.status_sources().iter().map(String::as_str))
         {
             return Err(denied());
         }
@@ -155,6 +163,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let id = registration.key.id()?;
         let watch = Watch {
             registration,
+            binding: binding.binding_id()?,
             validity_start: binding.validity_start(),
             expiry: binding.expiry(),
             high_water: None,
@@ -421,6 +430,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             self.commit_kt(tx).await?;
             return Err(denied());
         }
+        let binding_status = self
+            .sign(rtk_identity::BindingStatusUpdate {
+                principal,
+                binding: watch.binding,
+                sources: watch
+                    .registration
+                    .sources
+                    .iter()
+                    .map(|source| source.url().to_owned())
+                    .collect(),
+                polled_at: fetch_now,
+            })
+            .await?;
         let watermark = self
             .sign(StatusHighWater {
                 principal,
@@ -433,6 +455,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         StatusSource::SshForge { .. } | StatusSource::PublishedDocument { .. }
                     )
                 }),
+                binding_status,
             })
             .await?;
         watch.high_water = Some(watermark.clone());

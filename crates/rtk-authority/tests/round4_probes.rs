@@ -572,7 +572,7 @@ async fn probe_poll_holds_kt_guard_across_network_io() {
     let (other, _) = f.enroll(&a, 7, PrincipalKind::Human).await;
     let controller = SigningKey::generate(&mut f.rng, KeyClass::Controller);
     let external = SigningKey::generate(&mut f.rng, KeyClass::Controller);
-    let material = KeyMaterial::Ed25519(external.verifying_key());
+    let material = KeyMaterial::ExternalEd25519(external.verifying_key());
     let id = material.id().unwrap();
     let plan = f.plan(2, PrincipalKind::Human);
     let principal = plan.principal;
@@ -658,32 +658,18 @@ async fn probe_poll_holds_kt_guard_across_network_io() {
         &[&controller, &recovery_controller],
     )
     .unwrap();
-    let unsourced = SignedControllerStatement::sign_ed25519(
-        ControllerStatement {
-            principal,
-            body: ControllerStatementBody::RoleBinding(RoleBinding {
-                role: BindingRole::Controller,
-                key: material.clone(),
-                validity_start: now,
-                expiry,
-                status_sources: vec![],
-            }),
-            signed_at: now,
-        },
-        &[&controller, &recovery_controller],
-    )
-    .unwrap();
     let binding = rtk_identity::ExternalRoleBinding::new_verified_ed25519(
         principal,
         BindingRole::Controller,
         attestation,
         &set,
-        &unsourced,
+        &[],
+        &authorization,
         &external.verifying_key(),
         now,
         now,
-        now,
         DurationMs::from_hours(1),
+        None,
         None,
     )
     .unwrap();

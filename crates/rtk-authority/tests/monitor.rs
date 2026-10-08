@@ -14,7 +14,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let a = f.open(p.clone(), j.clone()).await;
     let controller = SigningKey::generate(&mut f.rng, KeyClass::Controller);
     let external = SigningKey::generate(&mut f.rng, KeyClass::Controller);
-    let material = KeyMaterial::Ed25519(external.verifying_key());
+    let material = KeyMaterial::ExternalEd25519(external.verifying_key());
     let id = material.id().unwrap();
     let plan = f.plan(2, PrincipalKind::Human);
     let principal = plan.principal;
@@ -61,7 +61,8 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     .unwrap();
     let controller = f.controllers[&principal][0].clone();
     let recovery_controller = f.controllers[&principal][1].clone();
-    a.enroll_human(ticket.token, pop, submission, confirmation)
+    let enrolled = a
+        .enroll_human(ticket.token, pop, submission, confirmation)
         .await
         .unwrap();
     let now = f.clock.now();
@@ -89,20 +90,6 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             signed_at: now,
         },
         &[&controller, &recovery_controller],
-    )
-    .unwrap();
-    let binding = rtk_identity::ExternalRoleBinding::new_verified_ed25519(
-        principal,
-        BindingRole::Controller,
-        attestation,
-        &set,
-        &authorization,
-        &external.verifying_key(),
-        now,
-        now,
-        now,
-        DurationMs::from_hours(1),
-        None,
     )
     .unwrap();
     let ca = rtk_testkit::TestCa::new();
@@ -174,6 +161,36 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let authorized =
         SignedControllerStatement::sign_ed25519(authorized, &[&controller, &recovery_controller])
             .unwrap();
+    let mut binding = rtk_identity::ExternalRoleBinding::new_verified_ed25519(
+        principal,
+        BindingRole::Controller,
+        attestation,
+        &set,
+        &[],
+        &authorized,
+        &external.verifying_key(),
+        now,
+        now,
+        DurationMs::from_hours(1),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut wrong_source = registration.clone();
+    wrong_source.sources = vec![StatusSource::PublishedDocument {
+        url: "https://unrelated.example/status".into(),
+    }];
+    assert_eq!(
+        a.monitor_binding(
+            f.command(wrong_source),
+            binding.clone(),
+            BindingAuthorization::Controllers(authorized.clone())
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
     a.monitor_binding(
         f.command(registration.clone()),
         binding.clone(),
@@ -229,6 +246,51 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     assert!(watermark.statement.advisory_only);
     assert_eq!(watermark.statement.polled_at, fetch_start);
     assert_eq!(watermark.statement.sources, vec![sha256(body)]);
+    let endpoint_principal = rtk_identity::Principal::from_verified(
+        &enrolled.credential,
+        &f.config.statement.authority,
+        &f.root,
+        f.clock.now(),
+        rtk_identity::DeviceSet::from_initial(
+            enrolled.certificate.clone(),
+            &dk.verifying_key(),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let update = &watermark.statement.binding_status;
+    assert_eq!(update.statement.principal, principal);
+    assert_eq!(update.statement.binding, binding.binding_id().unwrap());
+    assert_eq!(
+        update.statement.sources,
+        vec![format!("{}/status", destination.origin().as_str())]
+    );
+    assert_eq!(update.statement.polled_at, fetch_start);
+    binding
+        .update_status(
+            update,
+            &endpoint_principal,
+            &f.config.statement.authority,
+            &f.root,
+            f.clock.now(),
+            f.clock.now(),
+        )
+        .unwrap();
+    assert_eq!(binding.status_high_water(), Some(fetch_start));
+    assert_eq!(
+        binding
+            .state(
+                f.clock.now(),
+                DurationMs::from_hours(24),
+                f.clock.now(),
+                f.clock.now(),
+                DurationMs::from_hours(1)
+            )
+            .unwrap(),
+        rtk_identity::BindingState::Live
+    );
+
     tokio::time::timeout(std::time::Duration::from_secs(5), sink)
         .await
         .unwrap()
@@ -268,6 +330,18 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         Some("An external revocation could be unseen.")
     );
     assert!(a.poll_external_key(principal, id, &network).await.is_err());
+    assert_eq!(
+        a.external_status(principal, id)
+            .await
+            .unwrap()
+            .high_water
+            .unwrap()
+            .statement
+            .binding_status
+            .statement
+            .polled_at,
+        fetch_start
+    );
     assert!(a.external_status(principal, id).await.unwrap().stale);
     let request = BindingRevocation {
         revoke: Revoke {
