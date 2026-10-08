@@ -15,7 +15,7 @@ use rtk_store::{
 use rtk_types::{DeviceId, Generation, Outcome, RequestId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::Mutex,
     task::{Context, Poll, Waker},
@@ -252,6 +252,7 @@ pub struct Backup {
     evidence: Vec<JournalEntry>,
     sends: Vec<StoredAcceptance>,
     e1: BTreeSet<DedupKey>,
+    claims: BTreeMap<RequestId, Claim>,
 }
 /// Model store for one canonical space and its authority scope. Journals never enter a backup.
 pub struct MemoryStore {
@@ -423,7 +424,15 @@ impl MemoryStore {
             }
             _ => return Err(Error::Refused(Outcome::PolicyDenied)),
         };
-        if request != claim.request_id || !claim.accepts(executor, generation, now) {
+        let current = self
+            .primary
+            .claims
+            .get(&request)
+            .ok_or(Error::Refused(Outcome::Fenced))?;
+        if request != claim.request_id
+            || current != &claim
+            || !current.accepts(executor, generation, now)
+        {
             return Err(Error::Refused(Outcome::Fenced));
         }
         self.commit(
@@ -550,22 +559,79 @@ impl MemoryStore {
             .collect()
     }
     /// E1's effect, dedup key and claim fence are one indivisible primary mutation.
-    pub fn e1(
-        &mut self,
-        key: DedupKey,
-        presented: Claim,
-        current: Claim,
-        now: Timestamp,
-    ) -> Result<bool, Error> {
+    pub fn e1(&mut self, key: DedupKey, presented: Claim, now: Timestamp) -> Result<bool, Error> {
         if !self.serving {
             return Err(Error::Refused(Outcome::JournalUnavailable));
         }
-        if presented.request_id != current.request_id
-            || !current.accepts(presented.holder, presented.claim_generation, now)
-        {
-            return Err(Error::Refused(Outcome::Fenced));
+        let scope = self.evidence.scope;
+        if !self.lock(scope) {
+            return Err(Error::Refused(Outcome::Overloaded));
         }
-        Ok(self.primary.e1.insert(key))
+        let result = (|| {
+            let current = self
+                .primary
+                .claims
+                .get(&presented.request_id)
+                .ok_or(Error::Refused(Outcome::Fenced))?;
+            if !current.accepts(presented.holder, presented.claim_generation, now) {
+                return Err(Error::Refused(Outcome::Fenced));
+            }
+            Ok(self.primary.e1.insert(key))
+        })();
+        self.unlock(scope);
+        result
+    }
+    pub fn current_claim(&self, request: RequestId) -> Option<Claim> {
+        self.primary.claims.get(&request).copied()
+    }
+    /// Re-read the stored claim under the modeled writer lock before allocating its next fence.
+    pub fn acquire_claim(
+        &mut self,
+        request: RequestId,
+        holder: DeviceId,
+        now: Timestamp,
+        duration: rtk_types::DurationMs,
+    ) -> Result<Claim, Error> {
+        if !self.serving {
+            return Err(Error::Refused(Outcome::JournalUnavailable));
+        }
+        let scope = self.evidence.scope;
+        if !self.lock(scope) {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        let result = (|| {
+            let prior = self.current_claim(request);
+            let mut coordinator = rtk_delivery::ClaimCoordinator::from_stored(
+                request,
+                prior.map_or(Generation(0), |c| c.claim_generation),
+                prior,
+                BTreeSet::new(),
+                BTreeSet::new(),
+            )?;
+            coordinator.set_quorum(QuorumStatus::Established);
+            let next = coordinator.acquire(holder, now, duration)?;
+            self.primary.claims.insert(request, next);
+            Ok(next)
+        })();
+        self.unlock(scope);
+        result
+    }
+    pub fn send_rows(&self) -> Vec<StoredAcceptance> {
+        self.primary.sends.clone()
+    }
+    /// Abstract authority evaluation for the modeled revocation; signature and identity admission
+    /// remain inputs from the unavailable identity/policy owners.
+    pub fn authorize_principal(&self, principal: rtk_types::PrincipalId) -> Result<(), Error> {
+        if !self.serving {
+            return Err(Error::Refused(Outcome::JournalUnavailable));
+        }
+        for entry in &self.primary.authority {
+            if matches!(AuthorityEvent::from_body(entry.body())?, AuthorityEvent::Revocation { target: rtk_proto::RevocationTarget::Principal(p), .. } if p == principal)
+            {
+                return Err(Error::Refused(Outcome::PolicyDenied));
+            }
+        }
+        Ok(())
     }
     pub fn e1_count(&self) -> usize {
         self.primary.e1.len()
@@ -579,9 +645,25 @@ impl MemoryStore {
         if !self.serving {
             return Err(Error::Refused(Outcome::JournalUnavailable));
         }
-        if request.generation != self.lease.generation || request.holder != self.holder {
+        if self.evidence.scope != Scope::Space(request.space)
+            || request.generation != self.lease.generation
+            || request.holder != self.holder
+        {
             return Err(Error::Refused(Outcome::Fenced));
         }
+        let scope = self.evidence.scope;
+        if !self.lock(scope) {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        let result = self.send_locked(request, now);
+        self.unlock(scope);
+        result
+    }
+    fn send_locked(
+        &mut self,
+        request: SendRequest,
+        now: Timestamp,
+    ) -> Result<SequencerDecision, Error> {
         let next = self
             .primary
             .sends

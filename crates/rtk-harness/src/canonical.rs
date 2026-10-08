@@ -1,0 +1,1385 @@
+//! One connected model execution. Journal contents, claims, messages, external effects and
+//! custodian slices survive (or are lost at) the same crash/restore boundary.
+use crate::{
+    Error,
+    network::{Network, NetworkEvent, NetworkFaults, Packet},
+    scenario::*,
+    secrets::{Canary, PartitionedBudget},
+    store::{Backup, CommitFault, MemoryStore, StoreModel},
+    trace::{
+        Binding, Checks, ClaimInput, Contract, Decision, EffectInput, Input, ReplaySecrets,
+        SequencerInput, StoredSend, TraceDriver, WakeInput, trace_digest,
+    },
+};
+use rtk_crypto::{AeadKey, EffectKey, KeyClass, SeededRng, SigningKey, rand_core::RngCore};
+use rtk_delivery::{AttemptState, Claim, RecoveryAction, SequencerDecision};
+use rtk_env::{Clock, ManualClock};
+use rtk_proto::{
+    ArgsCommitment, AttemptEvent, AttemptRecord, AuthorityEvent, BrokerId, DedupKey, EvidenceEvent,
+    ExtKey, HeaderBurnClass, IdempotencyKey, JournalHead, OutcomeStatus, RevocationId,
+    RevocationTarget, Scope, Signed,
+};
+use rtk_store::{JournalKind, RestoreDecision, SeqClaim, SequencerLease};
+use rtk_types::*;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroizing;
+
+const LEASE: DurationMs = DurationMs::from_secs(60);
+const TARGET: &str = "https://acme.invalid/bound";
+const OP: &str = "canonical.bound-use";
+fn draw<const N: usize>(rng: &mut SeededRng) -> [u8; N] {
+    let mut bytes = [0; N];
+    rng.fill_bytes(&mut bytes);
+    bytes
+}
+#[derive(Clone, Serialize)]
+struct Arguments {
+    handle: Option<SecretHandleId>,
+    enabled: bool,
+}
+struct Actor {
+    device: DeviceId,
+    key: SigningKey,
+}
+impl Actor {
+    fn binding(&self) -> Binding {
+        Binding {
+            device: self.device,
+            key: self.key.verifying_key(),
+        }
+    }
+}
+struct EffectSpec {
+    id: EffectId,
+    request: RequestId,
+    class: EffectClass,
+    key: EffectKey,
+    args: Arguments,
+}
+struct Fixtures {
+    actors: [Actor; 2],
+    effects: [EffectSpec; 2],
+    space: SpaceId,
+    principal: PrincipalId,
+    revoked: PrincipalId,
+    revocation: AuthorityEvent,
+    broker_device: DeviceId,
+    lease: SequencerLease,
+    e1_request: RequestId,
+    canary: Canary,
+    custody: [AeadKey; 2],
+    private: ReplaySecrets,
+}
+impl Fixtures {
+    fn new(rng: &mut SeededRng) -> Result<Self, Error> {
+        let actors = std::array::from_fn(|_| Actor {
+            device: DeviceId::from_bytes(draw(rng)),
+            key: SigningKey::generate(rng, KeyClass::Device),
+        });
+        let space = SpaceId::from_bytes(draw(rng));
+        let principal = PrincipalId::from_bytes(draw(rng));
+        let revoked = PrincipalId::from_bytes(draw(rng));
+        let handle = SecretHandleId::from_bytes(draw(rng));
+        let effects = std::array::from_fn(|index| {
+            let request = RequestId::from_bytes(draw(rng));
+            EffectSpec {
+                id: rtk_crypto::effect_id(&space, &request, b"external"),
+                request,
+                class: if index == 0 {
+                    EffectClass::E2
+                } else {
+                    EffectClass::E3
+                },
+                key: EffectKey::generate(rng),
+                args: Arguments {
+                    handle: (index == 0).then_some(handle),
+                    enabled: true,
+                },
+            }
+        });
+        let mut private = ReplaySecrets::new();
+        for e in &effects {
+            private.insert_effect(
+                e.id,
+                EffectKey::from_bytes(*e.key.expose_secret()),
+                OP.into(),
+                e.args.clone(),
+                TARGET.to_owned(),
+            )?;
+        }
+        let revocation = AuthorityEvent::Revocation {
+            id: RevocationId(draw(rng)),
+            target: RevocationTarget::Principal(revoked),
+            compromised_since: None,
+            at: Timestamp::from_millis(1000),
+        };
+        Ok(Self {
+            actors,
+            effects,
+            space,
+            principal,
+            revoked,
+            revocation,
+            broker_device: DeviceId::from_bytes(draw(rng)),
+            lease: SequencerLease::new(Generation(1), BrokerId(draw(rng))),
+            e1_request: RequestId::from_bytes(draw(rng)),
+            canary: Canary::generate(rng),
+            custody: [AeadKey::generate(rng), AeadKey::generate(rng)],
+            private,
+        })
+    }
+}
+#[derive(Default)]
+struct External {
+    calls: Vec<ExtKey>,
+    effects: Vec<ExtKey>,
+}
+impl External {
+    fn lookup(&self, key: ExtKey, conforming: bool) -> bool {
+        conforming && self.effects.contains(&key)
+    }
+    fn call(&mut self, key: ExtKey, conforming: bool) -> bool {
+        self.calls.push(key);
+        if !conforming || !self.effects.contains(&key) {
+            self.effects.push(key);
+        }
+        self.effects.iter().filter(|k| **k == key).count() > 1
+    }
+}
+struct World {
+    seed: u64,
+    schedule: FaultSchedule,
+    fixtures: Fixtures,
+    rng: SeededRng,
+    clock: ManualClock,
+    store: MemoryStore,
+    driver: TraceDriver,
+    budget: PartitionedBudget,
+    held: [Option<Zeroizing<Vec<u8>>>; 2],
+    external: [External; 2],
+    captures: Vec<Capture>,
+    criteria: BTreeMap<String, bool>,
+    packets: BTreeMap<RequestId, Result<(), Outcome>>,
+    terminal: [String; 2],
+    reconciler: [bool; 2],
+    same_key: [bool; 2],
+    observed: [u64; 2],
+    possible: [u64; 2],
+    retry_faults_used: bool,
+}
+impl World {
+    fn new(backend: StoreModel, seed: u64, schedule: FaultSchedule) -> Result<Self, Error> {
+        let mut rng = SeededRng::from_u64(seed);
+        let fixtures = Fixtures::new(&mut rng)?;
+        let store = MemoryStore::new(
+            backend,
+            fixtures.revocation.scope(),
+            Scope::Space(fixtures.space),
+            fixtures.lease,
+            fixtures.broker_device,
+        );
+        let budget = PartitionedBudget::new(fixtures.actors[0].device, 8);
+        Ok(Self {
+            seed,
+            schedule,
+            fixtures,
+            rng,
+            clock: ManualClock::new(Timestamp::from_millis(1000)),
+            store,
+            driver: TraceDriver::new(),
+            budget,
+            held: [None, None],
+            external: std::array::from_fn(|_| External::default()),
+            captures: vec![],
+            criteria: BTreeMap::new(),
+            packets: BTreeMap::new(),
+            terminal: std::array::from_fn(|_| String::new()),
+            reconciler: [false; 2],
+            same_key: [true; 2],
+            observed: [0; 2],
+            possible: [0; 2],
+            retry_faults_used: false,
+        })
+    }
+    fn check(&mut self, name: &str, yes: bool) {
+        let entry = self.criteria.entry(name.into()).or_insert(true);
+        *entry &= yes;
+    }
+    fn capture(&mut self, sink: &str, value: &impl Serialize) -> Result<(), Error> {
+        self.captures.push(Capture {
+            sink: sink.into(),
+            bytes: rtk_codec::to_vec(value)?,
+        });
+        Ok(())
+    }
+    fn decision(&mut self, input: Input) -> Result<Decision, Error> {
+        self.driver
+            .apply(input, self.clock.now(), &self.fixtures.private)
+    }
+    fn effect(&mut self, index: usize, input: EffectInput) -> Result<Decision, Error> {
+        self.decision(Input::Effect {
+            effect: self.fixtures.effects[index].id,
+            input: Box::new(input),
+        })
+    }
+    fn unit(decision: Decision) -> Result<(), Error> {
+        match decision {
+            Decision::Unit => Ok(()),
+            Decision::Refused(o) => Err(Error::Refused(o)),
+            _ => Err(Error::Malformed),
+        }
+    }
+    fn event(decision: Decision) -> Result<EvidenceEvent, Error> {
+        match decision {
+            Decision::Event(e) => Ok(e),
+            Decision::Refused(o) => Err(Error::Refused(o)),
+            _ => Err(Error::Malformed),
+        }
+    }
+    fn state(&self, index: usize) -> Result<AttemptState, Error> {
+        self.driver
+            .effect(self.fixtures.effects[index].id)
+            .map(|m| m.state())
+            .ok_or(Error::Malformed)
+    }
+    fn initialize_effect(&mut self, index: usize) -> Result<(), Error> {
+        Self::unit(self.effect(
+            index,
+            EffectInput::Init {
+                request: self.fixtures.effects[index].request,
+                contract: Contract::rehearsal(
+                    self.fixtures.effects[index].class,
+                    self.schedule.stance,
+                ),
+            },
+        )?)
+    }
+    fn checks(&self, index: usize) -> Result<Checks, Error> {
+        let claim = self
+            .store
+            .current_claim(self.fixtures.effects[index].request)
+            .ok_or(Error::Malformed)?;
+        Ok(Checks::allowed(
+            claim,
+            Timestamp::from_millis(1_000_000_000),
+        ))
+    }
+    fn acquire(&mut self, request: RequestId, actor: usize) -> Result<Claim, Error> {
+        let prior = self.store.current_claim(request);
+        let holder = self.fixtures.actors[actor].device;
+        Self::unit(self.decision(Input::Claim {
+            request,
+            input: ClaimInput::Init {
+                last: prior.map_or(Generation(0), |c| c.claim_generation),
+                claim: prior,
+                eligible: BTreeSet::new(),
+                declined: BTreeSet::new(),
+                quorum: true,
+            },
+        })?)?;
+        let expected = self.decision(Input::Claim {
+            request,
+            input: ClaimInput::Acquire {
+                holder,
+                lease: LEASE,
+            },
+        })?;
+        let actual = self
+            .store
+            .acquire_claim(request, holder, self.clock.now(), LEASE)?;
+        self.check(
+            "claim decisions match committed state",
+            matches!(expected,Decision::Claim(c) if c==actual),
+        );
+        Ok(actual)
+    }
+    /// Real inputs cross the simulated network. Nonterminal loss observations end at their
+    /// deadline. Retrying is explicit at the caller and uses the original operation dedup key.
+    fn route(
+        &mut self,
+        bytes: Vec<u8>,
+        from: DeviceId,
+        to: DeviceId,
+        faults: NetworkFaults,
+    ) -> Result<usize, Error> {
+        let mut network = Network::new();
+        let request = RequestId::from_bytes(draw(&mut self.rng));
+        network.send(
+            Packet {
+                request,
+                from,
+                to,
+                bytes,
+                deadline: self
+                    .clock
+                    .now()
+                    .saturating_add(DurationMs::from_millis(100)),
+            },
+            &self.clock,
+            &mut self.rng,
+            faults,
+        )?;
+        let events = network.finish(&self.clock);
+        let delivered = events
+            .iter()
+            .filter(|e| matches!(e,NetworkEvent::Delivered(p) if p.request==request))
+            .count();
+        let outcome = Network::outcome(&events, request).ok_or(Error::Malformed)?;
+        self.packets.insert(request, outcome);
+        self.capture("network", &events)?;
+        Ok(delivered)
+    }
+    fn reliable(
+        &mut self,
+        bytes: Vec<u8>,
+        actor: usize,
+        drop: bool,
+        partition: bool,
+    ) -> Result<usize, Error> {
+        let base = self.schedule.network;
+        let from = self.fixtures.actors[actor].device;
+        let to = self.fixtures.broker_device;
+        let mut count = self.route(
+            bytes.clone(),
+            from,
+            to,
+            NetworkFaults {
+                drop: drop && base.drop,
+                partition: partition && base.partition,
+                ..base
+            },
+        )?;
+        if count == 0 {
+            count = self.route(
+                bytes,
+                from,
+                to,
+                NetworkFaults {
+                    drop: false,
+                    partition: false,
+                    ..base
+                },
+            )?;
+        }
+        if count == 0 {
+            return Err(Error::Refused(Outcome::TimedOut));
+        }
+        Ok(count)
+    }
+    fn sequence(
+        &mut self,
+        request: RequestId,
+        sender: DeviceId,
+        id: IdempotencyKey,
+        body: Vec<u8>,
+    ) -> Result<Seq, Error> {
+        let rows = self.store.send_rows();
+        let next = rows
+            .last()
+            .map_or(Some(1), |r| r.accepted.seq.0.checked_add(1))
+            .ok_or(Error::Malformed)?;
+        Self::unit(
+            self.decision(Input::Sequencer(SequencerInput::Init {
+                space: self.fixtures.space,
+                generation: self.store.lease().generation,
+                holder: self.fixtures.broker_device,
+                next: Seq(next),
+                config: rtk_delivery::SequencerConfig::default(),
+                rows: rows
+                    .into_iter()
+                    .map(|r| StoredSend {
+                        key: r.key,
+                        accepted: r.accepted,
+                        scheduled: r.scheduled,
+                    })
+                    .collect(),
+                quorum: true,
+            }))?,
+        )?;
+        let input = rtk_delivery::SendRequest {
+            sender_device: sender,
+            space: self.fixtures.space,
+            request,
+            idempotency_key: id,
+            generation: self.store.lease().generation,
+            holder: self.fixtures.broker_device,
+            header_digest: HeaderDigest::from_bytes(rtk_crypto::sha256(&body)),
+        };
+        let actual = self.store.send(input.clone(), self.clock.now())?;
+        let replay = self.decision(Input::Sequencer(SequencerInput::Accept(input)))?;
+        let acceptance = match actual {
+            SequencerDecision::Accepted(a) | SequencerDecision::Deduplicated(a) => a,
+            SequencerDecision::Overloaded { .. } => {
+                return Err(Error::Refused(Outcome::Overloaded));
+            }
+        };
+        self.check(
+            "sequencer decisions match durable messages",
+            matches!(replay,Decision::Sequenced{acceptance:Some(a),..} if a==acceptance),
+        );
+        self.capture("sealed-message-metadata", &(request, acceptance))?;
+        Ok(acceptance.seq)
+    }
+    fn requests(&mut self) -> Result<(), Error> {
+        Self::unit(self.decision(Input::WakeInit {
+            capacity: 16,
+            window: DurationMs::from_secs(60),
+            coalesce: DurationMs::ZERO,
+        })?)?;
+        for request in [
+            self.fixtures.e1_request,
+            self.fixtures.effects[0].request,
+            self.fixtures.effects[1].request,
+        ] {
+            let bytes = rtk_codec::to_vec(&("sealed work", request))?;
+            let copies = self.reliable(bytes.clone(), 0, true, false)?;
+            let id = IdempotencyKey(*request.as_bytes());
+            let sender = self.fixtures.actors[0].device;
+            let mut seq = Seq(0);
+            for _ in 0..copies {
+                seq = self.sequence(request, sender, id, bytes.clone())?;
+            }
+            let envelope = rtk_retention::policy::Envelope::new(
+                DurationMs::ZERO,
+                rtk_retention::policy::Ceiling::Finite(DurationMs::from_days(1)),
+                true,
+                Generation(1),
+            )?;
+            let copy = rtk_retention::copy::RecipientCopy::new(
+                MessageRef {
+                    space: self.fixtures.space,
+                    seq,
+                    header_digest: HeaderDigest::from_bytes(rtk_crypto::sha256(&bytes)),
+                },
+                self.fixtures.principal,
+                self.clock.now(),
+            );
+            let retention = self.decision(Input::Copy {
+                copy,
+                envelope,
+                class: HeaderBurnClass::default(),
+                deliver: true,
+            })?;
+            self.check(
+                "retention gate before dispatch",
+                matches!(
+                    retention,
+                    Decision::Copy {
+                        refusal: None,
+                        stop_retries: false,
+                        ..
+                    }
+                ),
+            );
+            let principal = self.fixtures.principal;
+            let wake = self.decision(Input::Wake(WakeInput {
+                sender: principal,
+                recipient: principal,
+                request: rtk_wake::WakeRequest::new(WakeLevel::Normal, [principal])?,
+                right_ceiling: WakeLevel::Urgent,
+                interrupt: false,
+                right_targets: BTreeSet::from([principal]),
+                valid_from: None,
+                valid_until: None,
+                consent: WakeLevel::Normal,
+                quiet: WakeLevel::Urgent,
+                message_seq: Some(seq),
+            }))?;
+            self.check(
+                "wake grant honors dispatch ceiling",
+                matches!(wake,Decision::Wake(w) if w.granted==WakeLevel::Normal),
+            );
+            self.acquire(request, 0)?;
+        }
+        Ok(())
+    }
+    fn restore_input(&self) -> crate::store::RestoreInput {
+        let claims = self
+            .fixtures
+            .effects
+            .iter()
+            .map(|e| SeqClaim {
+                request: e.request,
+                generation: Generation(1),
+                executor: self.fixtures.actors[0].device,
+                executor_key: self.fixtures.actors[0].key.verifying_key(),
+                effect_class: e.class,
+                claimable_at: Timestamp::from_millis(1000),
+                closed_at: None,
+            })
+            .collect();
+        self.store.restore_input(
+            claims,
+            Some(self.store.journal(JournalKind::Authority).head),
+            Some(self.store.journal(JournalKind::Evidence).head),
+            Timestamp::from_millis(1000),
+        )
+    }
+    fn restart(&mut self, mut input: crate::store::RestoreInput) -> Result<bool, Error> {
+        // Images in the trace are exactly the images inspected by the model store.
+        input.authority = self.store.journal(JournalKind::Authority).clone();
+        input.evidence = self.store.journal(JournalKind::Evidence).clone();
+        input.authority_applied = self.store.applied_head(JournalKind::Authority).position;
+        input.evidence_applied = self.store.applied_head(JournalKind::Evidence).position;
+        let replay = self.decision(Input::Restore(Box::new(input.clone())))?;
+        let actual = self.store.restart(&input)?;
+        let serving = actual == RestoreDecision::Serve;
+        self.check(
+            "restore decision matches serving state",
+            matches!(replay,Decision::Restore{serving:s,..} if s==serving),
+        );
+        if let RestoreDecision::FailClosed { evidence_gaps, .. } = &actual {
+            self.check(
+                "restore lists every affected request",
+                self.fixtures.effects.iter().all(|e| {
+                    evidence_gaps
+                        .iter()
+                        .any(|g| g.request_id == e.request && g.outcome == unknown(true))
+                }),
+            );
+        }
+        self.capture("restore-report", &format!("{actual:?}"))?;
+        Ok(serving)
+    }
+    fn revocation(&mut self) -> Result<(), Error> {
+        let event = self.fixtures.revocation.clone();
+        // A rejected append never creates authority, including after restart.
+        self.check(
+            "revocation absent before commit",
+            self.store
+                .authorize_principal(self.fixtures.revoked)
+                .is_ok(),
+        );
+        let failed =
+            self.store
+                .commit_authority(self.store.lease(), &event, CommitFault::BeforeAppend);
+        self.check(
+            "failed append has no authority effect",
+            failed.is_err() && self.store.revocations()?.is_empty(),
+        );
+        self.restart(self.restore_input())?;
+        let fault = self.schedule.broker;
+        let result = self
+            .store
+            .commit_authority(self.store.lease(), &event, fault);
+        self.check(
+            "authority crash stops service",
+            fault == CommitFault::None || !self.store.serving(),
+        );
+        if fault != CommitFault::None {
+            self.check("broker fault injected", result.is_err());
+            self.restart(self.restore_input())?;
+        }
+        if fault == CommitFault::BeforeAppend {
+            self.check(
+                "uncommitted revocation not replayed",
+                self.store.revocations()?.is_empty(),
+            );
+            self.store
+                .commit_authority(self.store.lease(), &event, CommitFault::None)?;
+        }
+        self.check(
+            "revocation in force after every crash",
+            self.store
+                .authorize_principal(self.fixtures.revoked)
+                .is_err(),
+        );
+        if matches!(fault, CommitFault::AfterAppend | CommitFault::DuringApply) {
+            self.check(
+                "authority journal PB-B",
+                self.store.applied_head(JournalKind::Authority).position == 1,
+            );
+        }
+        self.capture(
+            "authority-journal",
+            &self.store.journal(JournalKind::Authority).entries.clone(),
+        )
+    }
+    fn ingest_canary(&mut self) -> Result<(), Error> {
+        let nonce = rtk_crypto::AeadNonce::random(&mut self.rng);
+        let envelope = self.fixtures.custody[0].seal(
+            &nonce,
+            self.fixtures.space.as_bytes(),
+            self.fixtures.canary.bytes(),
+        )?;
+        self.capture("sealed-secret-envelope", &envelope)?;
+        self.held[0] = Some(self.fixtures.custody[0].open(
+            &nonce,
+            self.fixtures.space.as_bytes(),
+            &envelope,
+        )?);
+        self.capture("model-context", &self.fixtures.effects[0].args.clone())?;
+        Ok(())
+    }
+    fn relay(&mut self) -> Result<(), Error> {
+        let transfer = DedupKey(draw(&mut self.rng));
+        let (a, b) = (
+            self.fixtures.actors[0].device,
+            self.fixtures.actors[1].device,
+        );
+        self.budget.transfer(transfer, a, b, 3)?;
+        self.capture("use-ledger", &self.budget.clone())?;
+        // A crash before relay emission retains the debit; retry cannot copy it.
+        self.budget.transfer(transfer, a, b, 3)?;
+        let value = self.held[0].as_ref().ok_or(Error::Malformed)?;
+        let nonce = rtk_crypto::AeadNonce::random(&mut self.rng);
+        let envelope =
+            self.fixtures.custody[1].seal(&nonce, self.fixtures.space.as_bytes(), value)?;
+        self.capture("custodian-relay", &envelope)?;
+        self.held[1] = Some(self.fixtures.custody[1].open(
+            &nonce,
+            self.fixtures.space.as_bytes(),
+            &envelope,
+        )?);
+        self.budget.deliver_transfer(transfer)?;
+        self.budget.deliver_transfer(transfer)?;
+        self.check(
+            "relay transfers rather than copies a slice",
+            self.budget.conserves_count(),
+        );
+        self.capture("use-ledger", &self.budget.clone())
+    }
+    fn new_attempt(
+        &mut self,
+        index: usize,
+        actor: usize,
+        checks: &Checks,
+    ) -> Result<AttemptEvent, Error> {
+        let e = &self.fixtures.effects[index];
+        let attempt = AttemptRecord {
+            attempt_id: AttemptId::from_bytes(draw(&mut self.rng)),
+            effect_id: e.id,
+            request_id: e.request,
+            claim_generation: checks.claim.claim_generation,
+            effect_class: e.class,
+            executor: self.fixtures.actors[actor].device,
+            time: self.clock.now(),
+            disclosure_ref: None,
+            args_commitment: ArgsCommitment(rtk_crypto::args_commitment(
+                &e.key, OP, &e.args, &TARGET, &e.id,
+            )?),
+        };
+        Ok(AttemptEvent::new(
+            Signed::sign(attempt, &self.fixtures.actors[actor].key)?,
+            None,
+            BTreeSet::new(),
+        )?)
+    }
+    fn prepare(&mut self, index: usize, actor: usize) -> Result<EvidenceEvent, Error> {
+        let checks = self.checks(index)?;
+        let event = self.new_attempt(index, actor, &checks)?;
+        Self::event(self.effect(
+            index,
+            EffectInput::Prepare {
+                event,
+                binding: self.fixtures.actors[actor].binding(),
+                checks,
+            },
+        )?)
+    }
+    fn persist(&mut self, index: usize, actor: usize, event: EvidenceEvent) -> Result<(), Error> {
+        let bytes = event.to_body()?;
+        let copies = self.reliable(bytes.clone(), actor, false, true)?;
+        let claim = self
+            .store
+            .current_claim(self.fixtures.effects[index].request)
+            .ok_or(Error::Malformed)?;
+        let mut head = None;
+        for _ in 0..copies {
+            head = Some(self.store.commit_evidence(
+                self.store.lease(),
+                &event,
+                claim,
+                self.clock.now(),
+                CommitFault::None,
+            )?);
+        }
+        let head = head.ok_or(Error::Malformed)?;
+        self.capture(
+            "evidence-journal",
+            &self.store.journal(JournalKind::Evidence).entries.clone(),
+        )?;
+        // Lose one durable acknowledgment, then re-append exactly the same event. No call can
+        // start while its matching DurableApplied result has not arrived.
+        if !self.retry_faults_used && self.schedule.network.drop {
+            self.retry_faults_used = true;
+            let lost = self.route(
+                rtk_codec::to_vec(&head)?,
+                self.fixtures.broker_device,
+                self.fixtures.actors[actor].device,
+                NetworkFaults {
+                    drop: true,
+                    ..Default::default()
+                },
+            )?;
+            self.check("dropped ack is not success", lost == 0);
+            let denied = self.effect(
+                index,
+                EffectInput::Journal {
+                    dedup: event.dedup_key()?,
+                    refusal: Some(Outcome::JournalUnavailable),
+                },
+            )?;
+            self.check(
+                "journal-unavailable preserved",
+                matches!(denied, Decision::Refused(Outcome::JournalUnavailable)),
+            );
+            let no_call = self.effect(
+                index,
+                EffectInput::Start {
+                    checks: self.checks(index)?,
+                },
+            )?;
+            self.check(
+                "no external call before durable acknowledgment",
+                matches!(no_call, Decision::Refused(_)),
+            );
+            self.store.commit_evidence(
+                self.store.lease(),
+                &event,
+                claim,
+                self.clock.now(),
+                CommitFault::None,
+            )?;
+        }
+        self.route(
+            rtk_codec::to_vec(&head)?,
+            self.fixtures.broker_device,
+            self.fixtures.actors[actor].device,
+            NetworkFaults {
+                delay: self.schedule.network.delay,
+                ..Default::default()
+            },
+        )?;
+        let ack = self.effect(
+            index,
+            EffectInput::Journal {
+                dedup: event.dedup_key()?,
+                refusal: None,
+            },
+        )?;
+        self.check(
+            "journal acknowledgement advances effect",
+            matches!(ack, Decision::State(_)),
+        );
+        Ok(())
+    }
+    fn call(&mut self, index: usize, actor: usize) -> Result<(), Error> {
+        let permit = self.effect(
+            index,
+            EffectInput::Start {
+                checks: self.checks(index)?,
+            },
+        )?;
+        let Decision::Permit { attempt, key, .. } = permit else {
+            return Err(Error::Malformed);
+        };
+        let e = &self.fixtures.effects[index];
+        let expected = ExtKey(rtk_crypto::ext_key(&e.key, &e.id, 0));
+        self.same_key[index] &= key == expected;
+        let journaled=self.store.applied(JournalKind::Evidence).iter().filter_map(|entry|EvidenceEvent::from_body(entry.body()).ok()).any(|event|matches!(event,EvidenceEvent::Attempt(a) if a.record().statement.attempt_id==attempt));
+        self.check("external calls have an applied journal record", journaled);
+        if index == 0 {
+            self.budget.spend(
+                self.fixtures.actors[actor].device,
+                self.clock.now(),
+                self.clock.now(),
+            )?;
+            let credential = self.held[actor].as_ref().ok_or(Error::Malformed)?;
+            // The bound request injects the canary at the destination. A reflecting fake sends
+            // it back in header/error/extra fields; the typed projection releases only status.
+            let reflected_header = Zeroizing::new(credential.to_vec());
+            let reflected_error =
+                Zeroizing::new(data_encoding::BASE64.encode(credential).into_bytes());
+            let reflected_extra =
+                Zeroizing::new(data_encoding::HEXLOWER.encode(credential).into_bytes());
+            let reflection_detected = self.fixtures.canary.scan(&reflected_header).is_err()
+                && self.fixtures.canary.scan(&reflected_error).is_err()
+                && self.fixtures.canary.scan(&reflected_extra).is_err();
+            self.check(
+                "canary actually reaches reflecting destination",
+                reflection_detected,
+            );
+            self.capture("bound-http-projection", &("accepted", true))?;
+            self.capture("use-ledger", &self.budget.clone())?;
+            self.check(
+                "partitioned budget conserved at use",
+                self.budget.conserves_count(),
+            );
+        }
+        let conforming = index == 0 && self.schedule.external == ExternalFake::Conforming;
+        if self.external[index].call(key, conforming) {
+            self.observed[index] += 1;
+            self.effect(index, EffectInput::Duplicate)?;
+        }
+        self.capture(
+            "external-observation",
+            &(
+                self.fixtures.effects[index].id,
+                key,
+                self.external[index].effects.len(),
+            ),
+        )?;
+        Ok(())
+    }
+    fn finish_outcome(&mut self, index: usize, actor: usize, lookup: bool) -> Result<(), Error> {
+        let detail_id = IdempotencyKey(draw(&mut self.rng));
+        let seq = self.sequence(
+            self.fixtures.effects[index].request,
+            self.fixtures.actors[actor].device,
+            detail_id,
+            rtk_codec::to_vec(&("sealed outcome", self.fixtures.effects[index].id))?,
+        )?;
+        let d = if lookup {
+            self.effect(
+                index,
+                EffectInput::RecordLookup {
+                    found: Some(true),
+                    details: Some(seq),
+                    checks: self.checks(index)?,
+                },
+            )?
+        } else {
+            self.effect(
+                index,
+                EffectInput::Observe {
+                    status: OutcomeStatus::Done,
+                    pre_call_failure: false,
+                    details: Some(seq),
+                },
+            )?
+        };
+        let Decision::OutcomeRecord(record) = d else {
+            return Err(Error::Malformed);
+        };
+        let signed = Signed::sign(record, &self.fixtures.actors[actor].key)?;
+        let event = Self::event(self.effect(
+            index,
+            EffectInput::RecordOutcome {
+                record: signed,
+                binding: self.fixtures.actors[actor].binding(),
+                checks: self.checks(index)?,
+            },
+        )?)?;
+        self.persist(index, actor, event)?;
+        self.terminal[index] = "confirmed-done".into();
+        Ok(())
+    }
+    fn recover(
+        &mut self,
+        index: usize,
+        actor: usize,
+        complete: bool,
+        restoring: bool,
+    ) -> Result<(), Error> {
+        self.initialize_effect(index)?;
+        let e = &self.fixtures.effects[index];
+        let effect_id = e.id;
+        let expected = ExtKey(rtk_crypto::ext_key(&e.key, &e.id, 0));
+        self.same_key[index] &= self
+            .driver
+            .effect(e.id)
+            .ok_or(Error::Malformed)?
+            .external_key(&e.key)
+            == expected;
+        let events: Vec<_> = self
+            .store
+            .applied(JournalKind::Evidence)
+            .iter()
+            .map(|entry| EvidenceEvent::from_body(entry.body()))
+            .collect::<Result<_, _>>()?;
+        let attempts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                EvidenceEvent::Attempt(a) if a.record().statement.effect_id == effect_id => {
+                    Some(a.record().clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut action = None;
+        if !complete {
+            let result = self.effect(index, EffectInput::Gap)?;
+            if let Decision::Recovery(a) = result {
+                action = Some(a);
+            }
+            self.terminal[index] = unknown(true).to_string();
+            self.reconciler[index] = index == 1;
+            let mut checks = self.checks(index)?;
+            checks.evidence_complete = false;
+            let event = self.new_attempt(index, actor, &checks)?;
+            let denied = self.effect(
+                index,
+                EffectInput::Prepare {
+                    event,
+                    binding: self.fixtures.actors[actor].binding(),
+                    checks,
+                },
+            )?;
+            self.check(
+                "evidence gap forbids executor retry",
+                matches!(denied,Decision::Refused(ref o) if *o==unknown(true)),
+            );
+            let _ = action;
+            return Ok(());
+        }
+        for record in attempts {
+            let outcome = events.iter().rev().find_map(|e| match e {
+                EvidenceEvent::Outcome(o)
+                    if o.statement.attempt_id == record.statement.attempt_id =>
+                {
+                    Some(o.clone())
+                }
+                _ => None,
+            });
+            let binding = self.binding(record.statement.executor)?;
+            let outcome = outcome
+                .map(|o| self.binding(o.statement.executor).map(|b| (o, b)))
+                .transpose()?;
+            match self.effect(
+                index,
+                EffectInput::Recover {
+                    record,
+                    outcome,
+                    binding,
+                    complete,
+                },
+            )? {
+                Decision::Recovery(a) => action = Some(a),
+                Decision::Refused(o) => return Err(Error::Refused(o)),
+                _ => return Err(Error::Malformed),
+            }
+        }
+        let prior = self.driver.effect(effect_id).ok_or(Error::Malformed)?;
+        self.possible[index] = self.possible[index].max(prior.duplicate_count());
+        match action {
+            None if !restoring => {
+                let event = self.prepare(index, actor)?;
+                self.persist(index, actor, event)?;
+                self.call(index, actor)?;
+                self.finish_outcome(index, actor, false)?;
+            }
+            Some(RecoveryAction::Complete) => self.terminal[index] = "confirmed-done".into(),
+            Some(RecoveryAction::Lookup(key)) => {
+                self.same_key[index] &= key == expected;
+                let found = self.external[index]
+                    .lookup(key, self.schedule.external == ExternalFake::Conforming);
+                self.capture("external-lookup", &(key, found))?;
+                self.effect(
+                    index,
+                    EffectInput::Lookup {
+                        found: Some(found),
+                        complete,
+                    },
+                )?;
+                if found {
+                    self.finish_outcome(index, actor, true)?;
+                } else if !restoring {
+                    let event = self.prepare(index, actor)?;
+                    self.persist(index, actor, event)?;
+                    self.call(index, actor)?;
+                    self.finish_outcome(index, actor, false)?;
+                } else {
+                    self.terminal[index] = unknown(false).to_string();
+                }
+            }
+            Some(RecoveryAction::RetrySameKey) if !restoring => {
+                let event = self.prepare(index, actor)?;
+                self.persist(index, actor, event)?;
+                self.call(index, actor)?;
+                self.finish_outcome(index, actor, false)?;
+            }
+            Some(RecoveryAction::Reconcile | RecoveryAction::RetrySameKey) | None => {
+                self.terminal[index] = unknown(false).to_string();
+                self.reconciler[index] = index == 1;
+            }
+            Some(RecoveryAction::Contradicted) => return Err(Error::Refused(unknown(false))),
+        }
+        if restoring || self.state(index)? == AttemptState::OutcomeUnknown {
+            let result = self.effect(
+                index,
+                EffectInput::Start {
+                    checks: self.checks(index)?,
+                },
+            )?;
+            self.check(
+                "recovered E3 never silently re-executes",
+                matches!(result, Decision::Refused(_)),
+            );
+        }
+        Ok(())
+    }
+    fn binding(&self, device: DeviceId) -> Result<Binding, Error> {
+        self.fixtures
+            .actors
+            .iter()
+            .find(|a| a.device == device)
+            .map(Actor::binding)
+            .ok_or(Error::Malformed)
+    }
+    fn results(&mut self, actor: usize, ack: bool) -> Result<(), Error> {
+        for index in 0..2 {
+            let e = &self.fixtures.effects[index];
+            let request = e.request;
+            let mut result_key = *request.as_bytes();
+            result_key[0] ^= 0x80;
+            let id = IdempotencyKey(result_key);
+            let sender = self.fixtures.actors[actor].device;
+            let bytes = rtk_codec::to_vec(&(
+                e.id,
+                &self.terminal[index],
+                self.observed[index],
+                self.possible[index],
+            ))?;
+            let copies = self.reliable(bytes.clone(), actor, true, false)?;
+            for _ in 0..copies {
+                self.sequence(request, sender, id, bytes.clone())?;
+            }
+            if ack {
+                self.route(
+                    rtk_codec::to_vec(&("result acknowledged", request))?,
+                    self.fixtures.broker_device,
+                    sender,
+                    NetworkFaults::default(),
+                )?;
+            } else {
+                self.route(
+                    rtk_codec::to_vec(&("result acknowledged", request))?,
+                    self.fixtures.broker_device,
+                    sender,
+                    NetworkFaults {
+                        drop: true,
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+    fn broker_restore(&mut self, backup: &Backup) -> Result<(), Error> {
+        if self.schedule.restore == RestoreVariant::None {
+            return Ok(());
+        }
+        let before: [usize; 2] = std::array::from_fn(|i| self.external[i].calls.len());
+        let mut input = self.restore_input();
+        self.store.load_backup(backup);
+        if self.schedule.restore == RestoreVariant::EvidenceJournalLost {
+            let mut image = self.store.journal(JournalKind::Evidence).clone();
+            image.entries.clear();
+            image.head = JournalHead::genesis(image.scope);
+            self.store.set_journal(JournalKind::Evidence, image)?;
+        }
+        input.authority_applied = 0;
+        input.evidence_applied = 0;
+        let complete = self.restart(input)?;
+        self.check(
+            "restore preserves committed revocation",
+            self.store.revocations()?.len() == 1,
+        );
+        if complete {
+            for index in 0..2 {
+                self.acquire(self.fixtures.effects[index].request, 1)?;
+            }
+        }
+        for index in 0..2 {
+            self.recover(index, if complete { 1 } else { 0 }, complete, true)?;
+        }
+        self.check(
+            "E3 never executes again after broker restore",
+            self.external[1].calls.len() == before[1],
+        );
+        if !complete {
+            self.check(
+                "evidence gap reports exact outcomes",
+                self.terminal
+                    .iter()
+                    .all(|s| s == &unknown(true).to_string()),
+            );
+            let denied = self.store.acquire_claim(
+                RequestId::from_bytes(draw(&mut self.rng)),
+                self.fixtures.actors[1].device,
+                self.clock.now(),
+                LEASE,
+            );
+            self.check(
+                "incomplete journals refuse new claims",
+                matches!(denied, Err(Error::Refused(Outcome::JournalUnavailable))),
+            );
+        }
+        Ok(())
+    }
+    fn opacity(&mut self) -> Result<(), Error> {
+        let entries = self
+            .captures
+            .iter()
+            .filter(|c| c.sink == "evidence-journal")
+            .flat_map(|c| c.bytes.iter().copied())
+            .collect::<Vec<_>>();
+        for index in 0..2 {
+            let e = &self.fixtures.effects[index];
+            let expected = rtk_crypto::args_commitment(&e.key, OP, &e.args, &TARGET, &e.id)?;
+            let mut no_guess = true;
+            for enabled in [false, true] {
+                let args = Arguments {
+                    enabled,
+                    ..e.args.clone()
+                };
+                let canonical = rtk_codec::to_vec(&(OP, &args, &TARGET, &e.id.as_bytes()[..]))?;
+                let digest = rtk_crypto::sha256(&canonical);
+                let guess = rtk_crypto::args_commitment(
+                    &EffectKey::from_bytes([0; 32]),
+                    OP,
+                    &args,
+                    &TARGET,
+                    &e.id,
+                )?;
+                no_guess &= expected != digest && expected != guess;
+            }
+            let raw_args = rtk_codec::to_vec(&e.args)?;
+            let absent = !entries.windows(raw_args.len()).any(|w| w == raw_args);
+            self.check(
+                "broker arguments resist keyless enumeration",
+                no_guess && absent,
+            );
+        }
+        Ok(())
+    }
+    fn execute(&mut self) -> Result<(), Error> {
+        Self::unit(self.decision(Input::Reset)?)?;
+        self.requests()?;
+        let c = self
+            .store
+            .current_claim(self.fixtures.e1_request)
+            .ok_or(Error::Malformed)?;
+        let e1_key = DedupKey(rtk_crypto::sha256(c.request_id.as_bytes()));
+        let first = self.store.e1(e1_key, c, self.clock.now())?;
+        self.check("E1 first commit is atomic", first);
+        let backup = self.store.backup();
+        self.revocation()?;
+        self.ingest_canary()?;
+        let labels = crate::suite::label_input(self.clock.now());
+        let label = self.decision(Input::Labels(labels))?;
+        self.check(
+            "labels use merged evaluator",
+            matches!(label,Decision::Label(d) if d.label==ConfidentialityLabel::HostConfidential),
+        );
+        for i in 0..2 {
+            self.initialize_effect(i)?;
+        }
+        let boundary = self.schedule.boundary;
+        if boundary != PersistenceBoundary::Pb1 {
+            for i in 0..2 {
+                let event = self.prepare(i, 0)?;
+                self.persist(i, 0, event)?;
+            }
+        }
+        if matches!(
+            boundary,
+            PersistenceBoundary::Pb3 | PersistenceBoundary::Pb4 | PersistenceBoundary::Pb5
+        ) {
+            for i in 0..2 {
+                self.call(i, 0)?;
+            }
+        }
+        if matches!(
+            boundary,
+            PersistenceBoundary::Pb4 | PersistenceBoundary::Pb5
+        ) {
+            for i in 0..2 {
+                self.finish_outcome(i, 0, false)?;
+            }
+        }
+        if boundary == PersistenceBoundary::Pb5 {
+            self.results(0, false)?;
+        }
+        self.clock
+            .advance(LEASE.saturating_add(DurationMs::from_millis(1)));
+        for request in [
+            self.fixtures.e1_request,
+            self.fixtures.effects[0].request,
+            self.fixtures.effects[1].request,
+        ] {
+            self.acquire(request, 1)?;
+        }
+        let stale = self.store.e1(e1_key, c, self.clock.now());
+        self.check(
+            "stale E1 writer fenced",
+            matches!(stale, Err(Error::Refused(Outcome::Fenced))),
+        );
+        let b = self
+            .store
+            .current_claim(self.fixtures.e1_request)
+            .ok_or(Error::Malformed)?;
+        let duplicate = self.store.e1(e1_key, b, self.clock.now())?;
+        self.check(
+            "E1 exactly once across takeover",
+            !duplicate && self.store.e1_count() == 1,
+        );
+        // Recheck stale attempt writes against stored claims rather than a caller-supplied current claim.
+        let stale_checks = Checks::allowed(
+            Claim {
+                request_id: self.fixtures.effects[0].request,
+                ..c
+            },
+            Timestamp::from_millis(1_000_000_000),
+        );
+        let stale_event =
+            EvidenceEvent::Attempt(Box::new(self.new_attempt(0, 0, &stale_checks)?));
+        let fenced = self.store.commit_evidence(
+            self.store.lease(),
+            &stale_event,
+            stale_checks.claim,
+            self.clock.now(),
+            CommitFault::None,
+        );
+        self.check(
+            "stale attempt append fenced",
+            matches!(fenced, Err(Error::Refused(Outcome::Fenced))),
+        );
+        self.relay()?;
+        for i in 0..2 {
+            self.recover(i, 1, true, false)?;
+        }
+        self.results(1, true)?;
+        let e2 = self.external[0].effects.len();
+        let e3 = self.external[1].effects.len();
+        self.check(
+            "E2 conforming exactly once",
+            self.schedule.external != ExternalFake::Conforming || e2 == 1,
+        );
+        self.check(
+            "external duplicates counted and reported",
+            self.observed[0] == e2.saturating_sub(1) as u64
+                && self.observed[1] == e3.saturating_sub(1) as u64,
+        );
+        self.check(
+            "same external key from both executors",
+            self.same_key.iter().all(|k| *k),
+        );
+        let ambiguous = matches!(
+            boundary,
+            PersistenceBoundary::Pb2 | PersistenceBoundary::Pb3
+        ) && self.schedule.stance == E3Stance::AtMostOnce;
+        self.check(
+            "E3 ambiguity handed to reconciler",
+            !ambiguous || (self.terminal[1] == unknown(false).to_string() && self.reconciler[1]),
+        );
+        self.check(
+            "E3 at-most-once never silently retried",
+            self.schedule.stance != E3Stance::AtMostOnce
+                || e3 == usize::from(boundary != PersistenceBoundary::Pb2),
+        );
+        self.check(
+            "E3 at-least-once duplicates visible",
+            self.schedule.stance != E3Stance::AtLeastOnce
+                || e3
+                    == if boundary == PersistenceBoundary::Pb3 {
+                        2
+                    } else {
+                        1
+                    },
+        );
+        self.broker_restore(&backup)?;
+        self.check(
+            "E1 survives modeled broker backup",
+            self.store.e1_count() == 1,
+        );
+        self.check(
+            "no message lost silently",
+            !self.packets.is_empty()
+                && self
+                    .packets
+                    .values()
+                    .all(|o| o.is_ok() || o == &Err(Outcome::TimedOut)),
+        );
+        self.check(
+            "slices never overspend across crashes and restore",
+            self.budget.conserves_count() && self.budget.spent() <= self.budget.total(),
+        );
+        self.opacity()?;
+        self.capture(
+            "explain",
+            &(
+                self.terminal.clone(),
+                self.observed,
+                self.possible,
+                self.store.revocations()?,
+                self.budget.clone(),
+            ),
+        )?;
+        Ok(())
+    }
+    fn finish(mut self) -> Result<CaseReport, Error> {
+        let replay = crate::check_trace(self.driver.records(), &self.fixtures.private);
+        self.check("all recorded machine decisions replay", replay.is_ok());
+        if let Err(error) = replay {
+            self.capture("trace-failure", &error.to_string())?;
+        }
+        let traces = rtk_codec::to_vec(self.driver.records())?;
+        let clean = self.fixtures.canary.scan(&traces).is_ok()
+            && self
+                .captures
+                .iter()
+                .all(|c| self.fixtures.canary.scan(&c.bytes).is_ok());
+        self.check("secret absent from every recorded byte", clean);
+        let effects = (0..2)
+            .map(|i| EffectReport {
+                effect: self.fixtures.effects[i].id,
+                request: self.fixtures.effects[i].request,
+                class: self.fixtures.effects[i].class,
+                calls: self.external[i].calls.len() as u64,
+                external_effects: self.external[i].effects.len() as u64,
+                observed_duplicates: self.observed[i],
+                possible_duplicates: self.possible[i],
+                outcome: self.terminal[i].clone(),
+                same_ext_key: self.same_key[i],
+                handed_to_reconciler: self.reconciler[i],
+            })
+            .collect();
+        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(
+            trace_digest(self.driver.records())?,
+            &self.captures,
+            self.schedule,
+        ))?);
+        Ok(CaseReport {
+            seed: self.seed,
+            schedule: self.schedule,
+            evidence: if self.criteria.values().all(|p| *p) {
+                EvidenceStatus::Rehearsed
+            } else {
+                EvidenceStatus::ImplementedUnproven
+            },
+            criteria: self.criteria,
+            e1_commits: self.store.e1_count(),
+            effects,
+            budget_total: self.budget.total(),
+            budget_spent: self.budget.spent(),
+            trace: self.driver.into_records(),
+            captures: self.captures,
+            trace_digest: digest,
+        })
+    }
+}
+fn unknown(gap: bool) -> Outcome {
+    Outcome::OutcomeUnknown {
+        reason: gap.then_some(UnknownReason::EvidenceGap),
+    }
+}
+pub(crate) fn run(
+    backend: StoreModel,
+    seed: u64,
+    schedule: FaultSchedule,
+) -> Result<CaseReport, Error> {
+    let mut world = World::new(backend, seed, schedule)?;
+    if let Err(error) = world.execute() {
+        world.check("driver completed every transition", false);
+        world.capture("driver-failure", &error.to_string())?;
+    }
+    world.finish()
+}
+pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> {
+    let mut rng = SeededRng::from_u64(case.seed);
+    let fixtures = Fixtures::new(&mut rng)?;
+    crate::check_trace(&case.trace, &fixtures.private)
+}

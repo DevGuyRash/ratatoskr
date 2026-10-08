@@ -14,7 +14,14 @@ pub use trace::{ReplaySecrets, TraceCheck, check_trace};
 
 pub mod scenario;
 pub use scenario::{
-    ExternalFake, PersistenceBoundary, Report, RestoreVariant, SCENARIO_IDS, canonical_scenario,
-    canonical_scenario_with_seed, run_seeds, scenario_registry,
+    Capture, CaseReport, EffectReport, ExternalFake, FaultSchedule, PersistenceBoundary, Report,
+    RestoreVariant, RunFailure, canonical_scenario, canonical_scenario_with_seed, check_case_trace,
+    run_case, run_seeds,
 };
 pub use store::StoreModel;
+
+mod canonical;
+pub mod registry;
+mod suite;
+pub use registry::{Coverage, ScenarioResult, run_scenarios};
+pub use registry::{SCENARIO_IDS, scenario_registry};

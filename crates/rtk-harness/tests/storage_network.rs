@@ -175,6 +175,113 @@ fn writer_scopes_and_succession_are_fenced() {
             .unwrap();
     }
 }
+
+#[test]
+fn all_primary_writes_wait_for_the_model_writer_and_recheck_claims() {
+    for model in StoreModel::ALL {
+        let (authority, evidence) = scopes();
+        let mut store = MemoryStore::new(model, authority, evidence, lease(), d(1));
+        let now = Timestamp::UNIX_EPOCH;
+        let request = RequestId::from_bytes([4; 16]);
+        let claim = store
+            .acquire_claim(request, d(1), now, DurationMs::from_secs(1))
+            .unwrap();
+        let key = DedupKey([5; 32]);
+        let send = rtk_delivery::SendRequest {
+            sender_device: d(1),
+            space: SpaceId::from_bytes([1; 16]),
+            request,
+            idempotency_key: IdempotencyKey([5; 16]),
+            generation: lease().generation,
+            holder: d(1),
+            header_digest: HeaderDigest::from_bytes([6; 32]),
+        };
+        assert!(store.lock(evidence));
+        assert_eq!(
+            store.e1(key, claim, now).unwrap_err().outcome(),
+            Outcome::Overloaded
+        );
+        assert_eq!(
+            store.send(send.clone(), now).unwrap_err().outcome(),
+            Outcome::Overloaded
+        );
+        assert_eq!(store.e1_count(), 0);
+        assert_eq!(store.accepted().count(), 0);
+        store.unlock(evidence);
+        assert!(store.e1(key, claim, now).unwrap());
+        store.send(send.clone(), now).unwrap();
+        let later = now.saturating_add(DurationMs::from_secs(1));
+        let next = store
+            .acquire_claim(request, d(2), later, DurationMs::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            store.e1(key, claim, later).unwrap_err().outcome(),
+            Outcome::Fenced
+        );
+        assert!(!store.e1(key, next, later).unwrap());
+        let mut wrong_space = send;
+        wrong_space.space = SpaceId::from_bytes([2; 16]);
+        assert_eq!(
+            store.send(wrong_space, later).unwrap_err().outcome(),
+            Outcome::Fenced
+        );
+    }
+}
+
+#[test]
+fn a_drop_is_only_observed_loss_until_the_request_deadline() {
+    use rtk_env::Clock;
+    let clock = ManualClock::default();
+    let mut rng = SeededRng::from_u64(8);
+    let mut network = Network::new();
+    let request = RequestId::from_bytes([9; 16]);
+    let packet = Packet {
+        request,
+        from: d(1),
+        to: d(2),
+        bytes: vec![],
+        deadline: Timestamp::from_millis(100),
+    };
+    network
+        .send(
+            packet.clone(),
+            &clock,
+            &mut rng,
+            NetworkFaults {
+                drop: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        Network::outcome(&[NetworkEvent::Dropped(request)], request),
+        None
+    );
+    assert!(
+        network
+            .send(packet.clone(), &clock, &mut rng, NetworkFaults::default())
+            .is_err()
+    );
+    let events = network.finish(&clock);
+    assert_eq!(clock.now(), packet.deadline);
+    assert_eq!(
+        Network::outcome(&events, request),
+        Some(Err(Outcome::TimedOut))
+    );
+    assert!(
+        network
+            .send(
+                Packet {
+                    deadline: Timestamp::from_millis(200),
+                    ..packet
+                },
+                &clock,
+                &mut rng,
+                NetworkFaults::default()
+            )
+            .is_err()
+    );
+}
 #[test]
 fn network_faults_are_finite_reproducible_and_never_silent() {
     let run = || {

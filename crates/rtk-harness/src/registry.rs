@@ -1,0 +1,203 @@
+//! Permanent §21.2 scenario catalogue and explicit coverage.
+pub const SCENARIO_IDS: &[&str] = &[
+    "H-CNT-1", "H-CNT-2", "H-CNT-3", "H-CNT-4", "H-ADV-1", "H-ADV-2", "H-ADV-3", "H-ADV-4",
+    "H-ADV-5", "H-ADV-6", "H-ADV-7", "H-ADV-8", "H-ADV-9", "H-RACE-1", "H-RACE-2", "H-RACE-3",
+    "H-RACE-4", "H-RACE-5", "H-RACE-6", "H-RACE-7", "H-RACE-8", "H-RACE-9", "H-REST-1", "H-REST-2",
+    "H-REST-3", "H-REST-4", "H-REST-5", "H-REST-6", "H-REST-7", "H-ADM-1", "H-ADM-2", "H-ADM-3",
+    "H-ADM-4", "H-ADM-5", "H-ADM-6", "H-ADM-7", "H-ADM-8", "H-ADM-9", "H-ADM-10", "H-SEC-1",
+    "H-SEC-2", "H-SEC-3", "H-SEC-4", "H-SEC-5", "H-SEC-6", "H-SEC-7", "H-SEC-8", "H-SEC-9",
+    "H-SEC-10", "H-SEC-11", "H-EFF-1", "H-EFF-2", "H-EFF-3", "H-EFF-4", "H-EFF-5", "H-EFF-6",
+    "H-EFF-7", "H-EFF-8", "H-RPL-1", "H-RPL-2", "H-RPL-3", "H-RPL-4", "H-RPL-5", "H-RPL-6",
+    "H-RPL-7", "H-RPL-8", "H-RPL-9", "H-RPL-10", "H-RPL-11", "H-RPL-12", "H-RPL-13", "H-RPL-14",
+    "H-RPL-15", "H-RPL-16", "H-RPL-17", "H-LNK-1", "H-LNK-2", "H-LNK-3", "H-LNK-4", "H-LNK-5",
+    "H-LNK-6", "H-LNK-7", "H-LNK-8", "H-LNK-9", "H-LNK-10", "H-OFF-1", "H-OFF-2", "H-OFF-3",
+    "H-OFF-4", "H-APR-1", "H-APR-2", "H-APR-3", "H-APR-4", "H-RCH-1", "H-RCH-2", "H-RCH-3",
+    "H-RCH-4", "H-FED-1", "H-FED-2", "H-FED-3", "H-FED-4", "H-META-1",
+];
+
+pub fn scenario_registry() -> &'static [&'static str] {
+    SCENARIO_IDS
+}
+
+use crate::{Error, StoreModel};
+use rtk_types::EvidenceStatus;
+use serde::{Deserialize, Serialize};
+/// Missing prerequisites are coverage gaps, not product capability gates or passing tests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Coverage {
+    Rehearsed,
+    Partial,
+    NotRun,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioResult {
+    pub id: String,
+    pub coverage: Coverage,
+    pub evidence: EvidenceStatus,
+    pub checks: Vec<(String, bool)>,
+    pub missing: Vec<String>,
+}
+/// Executes supported permanent regressions and names every unexecuted part. In particular,
+/// an ID's presence in the catalogue never promotes it to a passing rehearsal.
+pub fn run_scenarios(seed: u64, backend: StoreModel) -> Result<Vec<ScenarioResult>, Error> {
+    let mut results = crate::suite::run(seed)?;
+    let canonical = crate::run_case(
+        backend,
+        seed,
+        crate::FaultSchedule {
+            boundary: crate::PersistenceBoundary::Pb3,
+            broker: crate::store::CommitFault::AfterAppend,
+            restore: crate::RestoreVariant::EvidenceJournalLost,
+            external: crate::ExternalFake::Conforming,
+            stance: rtk_types::E3Stance::AtMostOnce,
+            network: crate::network::NetworkFaults::ALL,
+        },
+    )?;
+    for (id, names) in [
+        (
+            "H-REST-2",
+            vec![
+                "E3 never executes again after broker restore",
+                "evidence gap reports exact outcomes",
+            ],
+        ),
+        (
+            "H-ADV-7",
+            vec!["broker arguments resist keyless enumeration"],
+        ),
+        (
+            "H-SEC-4",
+            vec![
+                "canary actually reaches reflecting destination",
+                "secret absent from every recorded byte",
+            ],
+        ),
+        ("H-SEC-11", vec!["secret absent from every recorded byte"]),
+        (
+            "H-REST-7",
+            vec![
+                "stale E1 writer fenced",
+                "stale attempt append fenced",
+                "sequencer decisions match durable messages",
+            ],
+        ),
+        (
+            "H-CNT-1",
+            vec![
+                "authority journal PB-B",
+                "revocation in force after every crash",
+            ],
+        ),
+    ] {
+        results.insert(
+            id,
+            names
+                .into_iter()
+                .map(|n| {
+                    (
+                        n.to_owned(),
+                        canonical.criteria.get(n).copied().unwrap_or(false),
+                    )
+                })
+                .collect(),
+        );
+    }
+    let mut reports = Vec::new();
+    for id in SCENARIO_IDS {
+        let checks = results.remove(id).unwrap_or_default();
+        let missing = missing(id);
+        let coverage = if checks.is_empty() {
+            Coverage::NotRun
+        } else if missing.is_empty() {
+            Coverage::Rehearsed
+        } else {
+            Coverage::Partial
+        };
+        let evidence = if coverage == Coverage::Rehearsed && checks.iter().all(|(_, ok)| *ok) {
+            EvidenceStatus::Rehearsed
+        } else {
+            EvidenceStatus::ImplementedUnproven
+        };
+        reports.push(ScenarioResult {
+            id: (*id).into(),
+            coverage,
+            evidence,
+            checks,
+            missing: missing.iter().map(|s| (*s).to_owned()).collect(),
+        });
+    }
+    Ok(reports)
+}
+fn missing(id: &str) -> &'static [&'static str] {
+    match id {
+        "H-RACE-1" | "H-RACE-4" | "H-RACE-8" | "H-RPL-8" | "H-RPL-9" | "H-RPL-16" | "H-EFF-1"
+        | "H-EFF-2" | "H-EFF-3" | "H-ADM-3" | "H-ADM-5" | "H-ADM-10" | "H-OFF-2" | "H-ADV-6"
+        | "H-ADV-7" => &[],
+        "H-CNT-1" => &[
+            "The complete PB1-PB5 and journal fault matrix is run by canonical_scenario and storage integration tests, not this one named seed",
+        ],
+        "H-CNT-2" => &["Federation coordinator and broker minority-side grants"],
+        "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
+        "H-ADV-1" => &["Signed cross-endpoint checkpoint comparison through broker/SDK drivers"],
+        "H-ADV-3" | "H-ADV-4" => {
+            &["Broker ping webhook sink and SDK semantic dispatch integration"]
+        }
+        "H-ADV-5" => &["Broker withheld-feed gaps and export/bridge/notify driver integration"],
+        "H-RACE-7" => &["rtk-secrets revocation and use-policy evaluation"],
+        "H-REST-2" => &[
+            "Both restore variants and every stance are exercised by the canonical matrix; this named seed exercises evidence loss",
+        ],
+        "H-REST-6" => {
+            &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]
+        }
+        "H-REST-7" => {
+            &["Real duplicated/deposed sequencer processes and database locks are rtk-e2e evidence"]
+        }
+        "H-ADM-9" => &[
+            "rtk-kt driver must authenticate and deduplicate witness operators before supplying label facts",
+        ],
+        "H-SEC-4" => &[
+            "Actual bound-use adapters, reflection declarations and collusion: rtk-secrets/rtk-custodian are unavailable",
+        ],
+        "H-SEC-11" => &[
+            "Actual webhook, bridge, notify, links, bundles and explain renderers are unavailable",
+        ],
+        "H-EFF-8" => &["Full outbound driver from disclosure ledger to network send"],
+        "H-RPL-17" => &["SDK ancestor fetching and depth-unverified rendering"],
+        "H-OFF-3" => &["rtk-secrets sequenced-budget reachability and custodian offline driver"],
+        "H-FED-1" => &["Broker federation coordinator succession integration"],
+        "H-FED-2" => &["Extension hot-swap and HostGateway effect-journal integration"],
+        "H-FED-4" => &["SDK/MLS sequencer commit-conflict retry integration"],
+        "H-META-1" => &[
+            "Full execution coverage awaits the explicitly listed unavailable owners; catalogue completeness is enforced by an integration test",
+        ],
+        id if id.starts_with("H-SEC-") || matches!(id, "H-REST-4") => &[
+            "rtk-secrets, rtk-custodian and extraction/issuer fakes are not available on this branch",
+        ],
+        id if id.starts_with("H-LNK-") || matches!(id, "H-RACE-6" | "H-ADV-8") => &[
+            "rtk-links, rtk-webhooks, rtk-bridges and broker drivers are not available on this branch",
+        ],
+        id if id.starts_with("H-RCH-") || matches!(id, "H-FED-3") => &[
+            "rtkd-core, SDK, gateway and adapter process surfaces are not available on this branch",
+        ],
+        id if id.starts_with("H-APR-") => &[
+            "rtk-policy authority snapshots and rtk-explain preflight/execution assembler are not available",
+        ],
+        id if id.starts_with("H-OFF-") => {
+            &["SDK bundle import, safe rejoin and durable endpoint driver are not available"]
+        }
+        id if id.starts_with("H-ADM-")
+            || id.starts_with("H-RPL-")
+            || id.starts_with("H-RACE-")
+            || matches!(id, "H-REST-3" | "H-REST-5" | "H-CNT-3") =>
+        {
+            &[
+                "rtk-identity and rtk-policy are explicitly unavailable; SDK authority/consent/admission assembly is missing",
+            ]
+        }
+        "H-ADV-9" => &["Client operator-statement tracking across broker/KT/SDK integration"],
+        _ => &[
+            "Broker/SDK retention and outbound integration is unavailable; lower-machine coverage alone does not execute this entire scenario",
+        ],
+    }
+}
