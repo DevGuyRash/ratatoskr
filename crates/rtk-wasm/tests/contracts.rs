@@ -26,39 +26,23 @@ fn signed_manifest_and_module_are_both_pinned() {
     );
 }
 #[test]
-fn registries_are_namespaced_complete_and_deny_undeclared_kinds() {
+fn manifest_descriptors_are_namespaced_and_default_to_e3() {
     let mut m = manifest([]);
-    m.kinds.insert("test.example.notice".parse().unwrap());
-    let mut registry = ExtensionRegistry::default();
-    let id = RegistrationId::from_bytes([1; 16]);
-    registry.register(id, &m).unwrap();
-    let op = registry
-        .operation(&"test.example.run".parse().unwrap())
-        .unwrap();
-    assert_eq!(op.effective_class(), EffectClass::E3);
-    registry
-        .kind(&"test.example.notice".parse().unwrap())
-        .unwrap();
+    m.validate().unwrap();
     assert_eq!(
-        registry
-            .kind(&"test.example.unknown".parse().unwrap())
+        m.operation(&"test.example.run".parse().unwrap())
+            .unwrap()
+            .effective_class(),
+        EffectClass::E3
+    );
+    assert_eq!(
+        m.operation(&"test.example.unknown".parse().unwrap())
             .unwrap_err()
             .outcome(),
         Outcome::CapabilityAbsent
     );
     m.operations[0].name = "another.run".parse().unwrap();
-    assert!(registry.register(id, &m).is_err());
-    assert!(
-        registry
-            .register(RegistrationId::from_bytes([2; 16]), &manifest([]))
-            .is_err()
-    );
-    registry.remove(id);
-    assert!(
-        registry
-            .operation(&"test.example.run".parse().unwrap())
-            .is_err()
-    );
+    assert!(m.validate().is_err());
 }
 #[test]
 fn broker_cannot_declare_plaintext_and_egress_is_explicit() {

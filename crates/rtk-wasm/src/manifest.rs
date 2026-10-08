@@ -5,7 +5,7 @@ use rtk_types::{
     RegistrationId, RequestId, SecretHandleId, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub const MAX_MODULE_BYTES: usize = 512 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -332,48 +332,6 @@ impl Declaration {
             module_hash,
             plaintext_recipient: manifest.capabilities.contains(&Capability::Plaintext),
             destinations,
-        }
-    }
-}
-
-/// Atomic registration owned by an instance; descriptors cannot escape their namespace.
-#[derive(Default)]
-pub struct ExtensionRegistry {
-    entries: BTreeMap<String, (RegistrationId, Manifest)>,
-}
-impl ExtensionRegistry {
-    pub fn register(&mut self, id: RegistrationId, manifest: &Manifest) -> Result<()> {
-        manifest.validate()?;
-        if self
-            .entries
-            .get(&manifest.namespace)
-            .is_some_and(|(owner, _)| *owner != id)
-        {
-            return Err(Error::Refused(Outcome::PolicyDenied));
-        }
-        self.entries
-            .insert(manifest.namespace.clone(), (id, manifest.clone()));
-        Ok(())
-    }
-    pub fn remove(&mut self, id: RegistrationId) {
-        self.entries.retain(|_, (owner, _)| *owner != id);
-    }
-    pub fn operation(&self, name: &ExtensionKind) -> Result<&OperationDescriptor> {
-        self.entries
-            .get(name.namespace())
-            .ok_or(Error::Refused(Outcome::CapabilityAbsent))?
-            .1
-            .operation(name)
-    }
-    pub fn kind(&self, kind: &ExtensionKind) -> Result<()> {
-        if self
-            .entries
-            .get(kind.namespace())
-            .is_some_and(|(_, m)| m.kinds.contains(kind))
-        {
-            Ok(())
-        } else {
-            Err(Error::Refused(Outcome::CapabilityAbsent))
         }
     }
 }
