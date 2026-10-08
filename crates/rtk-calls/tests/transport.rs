@@ -2,8 +2,8 @@
 mod common;
 use common::CallFixture;
 use rtk_calls::{
-    BuildGate,
-    keys::{ENCRYPTED_FRAME_BYTES, FRAME_BYTES},
+    BuildGate, Error,
+    keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_BYTES, MediaCrypto},
     machine::*,
     media::*,
 };
@@ -147,14 +147,9 @@ impl Harness {
     }
     fn deliver(&mut self, i: usize, source: SocketAddr, bytes: &[u8]) {
         if i == 3 {
-            // RTP and RTCP are visible in the SRTP/SRTCP header, voice remains sealed.
+            // The SRTP header exposes packet size, not the SFrame payload.
             if bytes[0] >> 6 == 2 && !(64..=95).contains(&(bytes[1] & 0x7f)) {
                 assert!(bytes.len() >= ENCRYPTED_FRAME_BYTES + 12);
-                assert!(
-                    !bytes
-                        .windows(FRAME_BYTES)
-                        .any(|b| b == [0; FRAME_BYTES] || b == [0x55; FRAME_BYTES])
-                );
             }
             if source == self.sockets[0].local_addr().unwrap() && bytes[0] >> 6 == 2 {
                 if bytes[1] & 0x7f < 64 || bytes[1] & 0x7f > 95 {
@@ -172,6 +167,126 @@ impl Harness {
             let out = self.endpoints[i].receive(self.now, source, bytes).unwrap();
             self.endpoint_output(i, out);
         }
+    }
+}
+
+#[test]
+fn sframe_payload_stays_encrypted_after_srtp_decryption() {
+    use str0m::{
+        Candidate, Event, Input, Output, Rtc,
+        change::SdpOffer,
+        net::{Protocol, Receive},
+        rtp::{Extension, ExtensionMap},
+    };
+
+    for voice in [Voice::Speaking, Voice::Silent] {
+        let mut fixture = CallFixture::new();
+        let keys = fixture.keys(1);
+        let mut guessed = keys.encode_handoff().unwrap();
+        let base_start = guessed.len() - 32;
+        guessed[base_start..].fill(0);
+        let mut without_epoch_key =
+            MediaCrypto::new(EpochKeys::decode_handoff(&guessed).unwrap()).unwrap();
+        let mut recipient = MediaCrypto::new(keys).unwrap();
+        assert_eq!(without_epoch_key.context(), recipient.context());
+        let sender = fixture.devices[0].certificate.device;
+        let mut observed = 0;
+        let mut drain = |rtc: &mut Rtc| {
+            let mut datagrams = Vec::new();
+            loop {
+                match rtc.poll_output().unwrap() {
+                    Output::Timeout(_) => return datagrams,
+                    Output::Transmit(p) => datagrams.push(Datagram {
+                        source: p.source,
+                        destination: p.destination,
+                        contents: p.contents.to_vec(),
+                    }),
+                    Output::Event(Event::MediaData(media)) => {
+                        // str0m has removed SRTP here: these are the payload bytes
+                        // an SFU sees, before any endpoint SFrame decryption.
+                        assert_eq!(media.data.len(), ENCRYPTED_FRAME_BYTES);
+                        assert!(!media.data.windows(FRAME_BYTES).any(|b| b == voice.frame()));
+                        assert!(matches!(
+                            without_epoch_key.decrypt(&media.data),
+                            Err(Error::DecryptFailed)
+                        ));
+                        let (device, plaintext) = recipient.decrypt(&media.data).unwrap();
+                        assert_eq!(device, sender);
+                        assert_eq!(plaintext.as_slice(), voice.frame());
+                        observed += 1;
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let base = Instant::now();
+        let local = "127.0.0.1:47001".parse().unwrap();
+        let remote = "127.0.0.1:47000".parse().unwrap();
+        let mut extensions = ExtensionMap::empty();
+        extensions.set(4, Extension::RtpMid);
+        // Terminate the endpoint's real ICE/DTLS/SRTP hop without giving this
+        // forwarder-side Rtc an SFrame key or an endpoint's decrypting wrapper.
+        let mut rtc = Rtc::builder()
+            .set_ice_lite(true)
+            .clear_codecs()
+            .enable_opus(true, false)
+            .set_extension_map(extensions)
+            .build(base);
+        let mut queue = VecDeque::from(drain(&mut rtc));
+        rtc.add_local_candidate(Candidate::host(remote, "udp").unwrap());
+        queue.extend(drain(&mut rtc));
+        let (mut endpoint, offer, out) = Endpoint::new(
+            BuildGate::for_test(),
+            fixture.keys(0),
+            3,
+            SpeakingMode::Hidden,
+            local,
+            remote,
+            base,
+        )
+        .unwrap();
+        queue.extend(out.datagrams);
+        let answer = rtc
+            .sdp_api()
+            .accept_offer(SdpOffer::from_sdp_string(&offer).unwrap())
+            .unwrap();
+        queue.extend(drain(&mut rtc));
+        queue.extend(
+            endpoint
+                .accept_answer(&answer.to_sdp_string(), base)
+                .unwrap()
+                .datagrams,
+        );
+
+        for tick in 1..2000 {
+            let now = base + Duration::from_millis(tick);
+            rtc.handle_input(Input::Timeout(now)).unwrap();
+            queue.extend(drain(&mut rtc));
+            queue.extend(endpoint.tick(now, voice).unwrap().datagrams);
+            while let Some(packet) = queue.pop_front() {
+                if packet.destination == remote {
+                    assert_eq!(packet.source, local);
+                    rtc.handle_input(Input::Receive(
+                        now,
+                        Receive::new(Protocol::Udp, local, remote, &packet.contents).unwrap(),
+                    ))
+                    .unwrap();
+                    queue.extend(drain(&mut rtc));
+                } else {
+                    assert_eq!(packet.destination, local);
+                    assert_eq!(packet.source, remote);
+                    queue.extend(
+                        endpoint
+                            .receive(now, remote, &packet.contents)
+                            .unwrap()
+                            .datagrams,
+                    );
+                }
+            }
+        }
+        assert!(endpoint.is_connected());
+        assert!(observed > 50, "must inspect decrypted SRTP media payloads");
     }
 }
 
