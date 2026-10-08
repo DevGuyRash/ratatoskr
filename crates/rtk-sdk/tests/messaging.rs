@@ -4,8 +4,8 @@ mod common;
 
 use common::{Member, WAIT, direct_space, eventually, introduce, system_pki};
 use rtk_proto::{DispatchPayload, Payload, PrincipalKind};
-use rtk_sdk::{BrokerClient, InboxState, SpaceKind, SpaceState};
-use rtk_types::{Confidentiality, ConfidentialityLabel, Discoverability};
+use rtk_sdk::{BrokerClient, InboxState, SdkError, SpaceKind, SpaceState};
+use rtk_types::{Confidentiality, ConfidentialityLabel, Discoverability, Outcome};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_endpoints_exchange_validated_messages_in_a_direct_space() {
@@ -85,6 +85,75 @@ async fn two_endpoints_exchange_validated_messages_in_a_direct_space() {
             .any(|entry| entry.message.seq == reply_seq)
     })
     .await;
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_conditional_register_writes_resolve_alike_and_the_loser_learns_cas_conflict() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 3, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let name = || "owner".to_string();
+
+    let first = alice
+        .endpoint
+        .write_register(space, thread, name(), b"alice".to_vec(), None)
+        .await
+        .unwrap();
+    let base = a.wait_accepted(first, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .register(space, name())
+            .await
+            .unwrap()
+            .is_some_and(|value| value.seq == base)
+    })
+    .await;
+
+    // Both write against the same current write; the sequencer orders them.
+    let (from_alice, from_bob) = tokio::join!(
+        alice
+            .endpoint
+            .write_register(space, thread, name(), b"alice again".to_vec(), Some(base)),
+        bob.endpoint
+            .write_register(space, thread, name(), b"bob".to_vec(), Some(base)),
+    );
+    let (alice_result, bob_result) = tokio::join!(
+        a.wait_accepted(from_alice.unwrap(), WAIT),
+        b.wait_accepted(from_bob.unwrap(), WAIT),
+    );
+    let (winner, value) = match (alice_result, bob_result) {
+        (Ok(seq), Err(SdkError::Outcome(Outcome::CasConflict))) => (seq, b"alice again".to_vec()),
+        (Err(SdkError::Outcome(Outcome::CasConflict)), Ok(seq)) => (seq, b"bob".to_vec()),
+        other => panic!("exactly one conditional write wins: {other:?}"),
+    };
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .register(space, name())
+                .await
+                .unwrap()
+                .is_some_and(|current| current.seq == winner)
+        })
+        .await;
+        let current = member
+            .endpoint
+            .register(space, name())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.value, value);
+    }
     a.close().await;
     b.close().await;
 }
