@@ -222,8 +222,20 @@ fn every_use_gate_refuses_before_count_and_ledger_spend() {
     p.uses[0].effect = EffectClass::E3;
     let d = destination();
     let a = adapter();
+    let mut allowed = context(&d, &a);
+    allowed.operation_effect = EffectClass::E3;
+    run(
+        &p,
+        &mut UseState::new(&p, now()).unwrap(),
+        &mut ledger(),
+        &allowed,
+        1,
+        now(),
+    )
+    .unwrap();
     for gate in 0..9 {
         let mut c = context(&d, &a);
+        c.operation_effect = EffectClass::E3;
         let mut state = UseState::new(&p, now()).unwrap();
         match gate {
             0 => c.authority_allowed = false,
@@ -237,10 +249,10 @@ fn every_use_gate_refuses_before_count_and_ledger_spend() {
             _ => state.burn(),
         };
         let mut l = ledger();
-        assert!(
-            run(&p, &mut state, &mut l, &c, 1, now()).is_err(),
-            "gate {gate}"
-        );
+        let refusal = run(&p, &mut state, &mut l, &c, 1, now()).unwrap_err();
+        if gate == 3 {
+            assert_eq!(refusal.outcome(), Outcome::JournalUnavailable);
+        }
         assert_eq!(state.counts().remaining(CustodianId([1; 32])), Some(100));
         assert_eq!(l.spent_factor(), 1);
         assert_eq!(l.reserved_factor(), 1);

@@ -326,3 +326,34 @@ fn creator_cannot_relabel_an_agent_as_human_to_bypass_reveal_ceremony() {
         Outcome::UnsupportedForRecipient
     );
 }
+
+#[test]
+fn custodian_conformance_requires_listed_build_and_current_pinned_attestation() {
+    let mut conformance = Conformance {
+        claimed: CustodianClass::Sc1,
+        signed_build_statement: true,
+        kt_digest_bound: true,
+        every_construction_listed: true,
+        reproducible_harness_pass: true,
+        pinned_vendor_attestation: true,
+        key_build_binding: true,
+        attested_until: Some(Timestamp::from_millis(2000)),
+    };
+    assert_eq!(conformance.evaluate(now()).basis, ClassBasis::Attested);
+    assert_eq!(
+        conformance.evaluate(Timestamp::from_millis(2000)).basis,
+        ClassBasis::Declared
+    );
+    conformance.every_construction_listed = false;
+    assert_eq!(conformance.evaluate(now()).class, CustodianClass::Sc2);
+    conformance.reproducible_harness_pass = false;
+    assert_eq!(conformance.evaluate(now()).class, CustodianClass::Sc3);
+    let mut path = recipient_path();
+    path.require_attested = true;
+    assert_eq!(
+        check_recipient(&policy().evidence, path)
+            .unwrap_err()
+            .outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+}

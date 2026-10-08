@@ -345,3 +345,31 @@ fn handle_budget_is_for_selected_custodian_and_rates_count_unique_custodians() {
             .any(|l| l.contains("aggregate 20/60000 ms"))
     );
 }
+
+#[test]
+fn normative_opacity_panel_strings_are_exact_for_every_class() {
+    assert_eq!(
+        opacity(UseClass::Veiled, 48, false),
+        "never given to your agent; it can learn at most 48 bits about the live value through charged channels"
+    );
+    assert_eq!(
+        opacity(UseClass::Mediated(MraClass::Mra1), 48, false),
+        "never given to your agent; the destination never holds the key"
+    );
+    assert_eq!(
+        opacity(UseClass::Mediated(MraClass::Mra2), 48, false),
+        "never given to your agent; if the destination reflects it per request without singling out one of the two keys, your agent's chance of learning m bits before detection is at most 2^−m for a near-uniform projected field, and in general at most p_f = Pr[f(primary)=f(twin)] for that field, shown on the handle. A destination holds the bearer value and can return a function of it, or disclose it, undetected."
+    );
+    assert_eq!(
+        opacity(UseClass::Mediated(MraClass::Mra3), 48, false),
+        "never given to your agent; secret from it only if the destination does not reflect it (reviewed, not tested)"
+    );
+    assert_eq!(
+        opacity(UseClass::Mediated(MraClass::Mra4), 48, false),
+        "never given to your agent, but not secret from it if it tries"
+    );
+    assert_eq!(
+        opacity(UseClass::Mediated(MraClass::Mra5), 48, true),
+        "the destination holds the value."
+    );
+}
