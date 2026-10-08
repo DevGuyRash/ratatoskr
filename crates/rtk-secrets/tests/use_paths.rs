@@ -1488,3 +1488,49 @@ fn decryption_adapter_itself_establishes_the_sc1_capability_floor() {
         Outcome::UnsupportedForRecipient
     );
 }
+
+#[test]
+fn crypto_authority_statement_is_required_before_key_use() {
+    let mut p = policy();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra1);
+    let d = destination();
+    let mut a = adapter();
+    a.key_bound = true;
+    for authority in [
+        None,
+        Some((String::new(), "account".into())),
+        Some(("commits".into(), String::new())),
+    ] {
+        a.signing_authority = authority;
+        let c = context(&d, &a);
+        assert!(
+            run(
+                &p,
+                &mut UseState::new(&p, now()).unwrap(),
+                &mut ledger(),
+                &c,
+                1,
+                now()
+            )
+            .is_err()
+        );
+        let adapters = BTreeMap::from([(p.uses[0].name.clone(), a.clone())]);
+        let path = recipient_path();
+        let panel = labels::handle_panel(
+            "key".into(),
+            &p,
+            &UseState::new(&p, now()).unwrap(),
+            &ledger(),
+            custody::CarryMode::S2Bound,
+            path.custody,
+            path.enforcement,
+            &epoch::operator_guarantee(&epoch::VerifierState::new(set()).unwrap(), None, None),
+            false,
+            &labels::HandleEvidence {
+                adapters: Some(&adapters),
+                ..Default::default()
+            },
+        );
+        assert!(!panel.handle.labels().iter().any(|s| s == labels::KEY_BOUND));
+    }
+}

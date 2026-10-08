@@ -44,6 +44,24 @@ pub struct AdapterAdmission<'a> {
     pub whole_value_candidate: bool,
 }
 impl AdapterAdmission<'_> {
+    pub fn crypto_metadata_complete(&self) -> bool {
+        if !self.key_bound {
+            return true;
+        }
+        match self.crypto_output {
+            None => false,
+            Some(
+                crate::custody::CryptoOutput::PublicSignature
+                | crate::custody::CryptoOutput::AttachedSignature
+                | crate::custody::CryptoOutput::Mac
+                | crate::custody::CryptoOutput::Otp,
+            ) => self
+                .signing_authority
+                .as_ref()
+                .is_some_and(|(objects, principal)| !objects.is_empty() && !principal.is_empty()),
+            _ => true,
+        }
+    }
     /// The current class after twin availability, coverage and persistent-mismatch checks.
     /// The handle and admission path use the same rule; this never upgrades an admission.
     pub fn quarantined(&self, clause: &crate::policy::UseClause) -> bool {
@@ -384,8 +402,8 @@ impl UseState {
                     return Err(Error::outside());
                 }
                 candidate = a.whole_value_candidate;
-                if a.key_bound && a.crypto_output.is_none() {
-                    return Err(Error::denied("crypto output disposition missing"));
+                if !a.crypto_metadata_complete() {
+                    return Err(Error::denied("crypto authority or output metadata missing"));
                 }
                 if let Some(kind) = a.crypto_output {
                     if matches!(

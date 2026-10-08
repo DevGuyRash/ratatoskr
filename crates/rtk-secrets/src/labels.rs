@@ -235,6 +235,11 @@ pub fn handle_panel(
                 "{}: Unavailable: current adapter evidence missing",
                 u.name
             ));
+        } else if adapter.is_some_and(|a| !a.crypto_metadata_complete()) {
+            labels.push(format!(
+                "{}: Unavailable: crypto authority or output metadata missing",
+                u.name
+            ));
         } else if adapter.is_some_and(|a| a.quarantined(u)) {
             labels.push(format!(
                 "{}: Unavailable: adapter quarantined (orp-reflection-detected)",
