@@ -64,6 +64,7 @@ pub struct LanDiscovery {
     daemon: ServiceDaemon,
     events: Option<mdns_sd::Receiver<ServiceEvent>>,
     stopped: bool,
+    announced: Option<String>,
 }
 impl LanDiscovery {
     pub fn new() -> Result<Self> {
@@ -81,12 +82,24 @@ impl LanDiscovery {
             daemon,
             events: Some(events),
             stopped: false,
+            announced: None,
         })
     }
-    pub fn announce(&self, announcement: &LanAnnouncement) -> Result<()> {
+    /// One local sequencer per owner. Shutdown withdraws it before stopping the daemon.
+    pub fn announce(&mut self, announcement: &LanAnnouncement) -> Result<()> {
+        if self.announced.is_some() {
+            return Err(Error::refused(
+                rtk_types::Outcome::Overloaded,
+                "one local sequencer per discovery owner",
+            ));
+        }
         self.daemon
             .register(announcement.service_info()?)
-            .map_err(|_| Error::refused(rtk_types::Outcome::TargetUnavailable, "mDNS registration"))
+            .map_err(|_| {
+                Error::refused(rtk_types::Outcome::TargetUnavailable, "mDNS registration")
+            })?;
+        self.announced = Some(announcement.fullname());
+        Ok(())
     }
     /// One bounded wait for one discovery event. Non-resolved/foreign records return None.
     /// Callers own cache bounds and expiry; no permanent discovery polling task is spawned here.
@@ -132,15 +145,37 @@ impl LanDiscovery {
             // mdns-sd can block on its bounded browse sender. Disconnect the receiver before
             // waiting for shutdown so a caller that stopped consuming cannot strand its thread.
             drop(self.events.take());
-            self.daemon
+            let withdraw = if let Some(name) = self.announced.take() {
+                self.daemon
+                    .unregister(&name)
+                    .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "mDNS withdrawal"))
+                    .and_then(|ack| {
+                        ack.recv_timeout(Duration::from_secs(3))
+                            .map(|_| ())
+                            .map_err(|_| {
+                                Error::refused(rtk_types::Outcome::TimedOut, "mDNS withdrawal")
+                            })
+                    })
+            } else {
+                Ok(())
+            };
+            let browse = self
+                .daemon
                 .stop_browse(SERVICE_TYPE)
-                .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "stop mDNS browse"))?;
-            self.daemon
+                .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "stop mDNS browse"));
+            let stopped = self
+                .daemon
                 .shutdown()
-                .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "mDNS shutdown"))?
-                .recv_timeout(Duration::from_secs(3))
-                .map_err(|_| Error::refused(rtk_types::Outcome::TimedOut, "mDNS shutdown"))?;
-            self.stopped = true;
+                .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "mDNS shutdown"))
+                .and_then(|ack| {
+                    ack.recv_timeout(Duration::from_secs(3))
+                        .map(|_| ())
+                        .map_err(|_| Error::refused(rtk_types::Outcome::TimedOut, "mDNS shutdown"))
+                });
+            self.stopped = stopped.is_ok();
+            stopped?;
+            withdraw?;
+            browse?;
         }
         Ok(())
     }

@@ -19,6 +19,19 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     let config = DaemonConfig::load(&path).unwrap();
     assert_eq!(config.credentials()["provider"], handle);
     assert_eq!(config.install(), InstallType::User);
+    let assembled = DaemonConfig::from_toml(
+        "broker_endpoint=\"wss://broker.example/\"\nsocket_directory=\"/run/rtk-endpoint\"\n[agent]\nwake_tier=\"A\"\nwake=\"none\"\n",
+    );
+    let assembled = assembled.unwrap();
+    assert_eq!(assembled.broker_endpoint(), Some("wss://broker.example/"));
+    assert_eq!(
+        assembled.socket_directory(),
+        Some(std::path::Path::new("/run/rtk-endpoint"))
+    );
+    assert_eq!(
+        assembled.agent_wake(),
+        Some((rtk_types::WakeTier::A, rtk_types::WakeLevel::None))
+    );
     let rendered = config.to_toml().unwrap();
     let again = DaemonConfig::from_toml(&rendered).unwrap();
     assert_eq!(again.credentials(), config.credentials());

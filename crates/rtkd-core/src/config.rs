@@ -174,6 +174,18 @@ impl DaemonConfig {
     pub fn install(&self) -> InstallType {
         self.0.install
     }
+    pub fn broker_endpoint(&self) -> Option<&str> {
+        self.0.broker_endpoint.as_deref()
+    }
+    pub fn socket_directory(&self) -> Option<&Path> {
+        self.0.socket_directory.as_deref()
+    }
+    pub fn agent_wake(&self) -> Option<(WakeTier, WakeLevel)> {
+        self.0
+            .agent
+            .as_ref()
+            .map(|agent| (agent.wake_tier, agent.wake))
+    }
     pub fn credentials(&self) -> &BTreeMap<String, SecretHandleId> {
         &self.0.credentials
     }
