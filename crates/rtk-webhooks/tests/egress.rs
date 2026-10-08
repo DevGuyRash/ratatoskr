@@ -1360,7 +1360,9 @@ async fn restart_preserves_backoff_and_the_original_redrive_deadline() {
     let original = job.event().bytes().to_vec();
     let mut rng = rtk_crypto::SeededRng::from_u64(7);
     f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
-    for failure in 1..=3 {
+    let mut grew = false;
+    let mut below_half = false;
+    for failure in 1..=12 {
         f.dispatcher
             .attempt(
                 &mut job,
@@ -1374,10 +1376,14 @@ async fn restart_preserves_backoff_and_the_original_redrive_deadline() {
             .await
             .unwrap();
         let due = job.machine().next_attempt_at();
+        let delay = due.unwrap().saturating_since(f.clock.now()).as_millis();
+        let cap = (5_000 * (1u64 << (failure - 1))).min(3_600_000);
         assert!(
-            due.unwrap().saturating_since(f.clock.now())
-                <= DurationMs::from_secs(5 * (1 << (failure - 1)))
+            delay <= cap,
+            "failure {failure}: delay {delay} exceeds {cap}"
         );
+        grew |= failure > 1 && delay > cap / 2;
+        below_half |= delay < cap / 2;
         let mut tx = f
             .host
             .outbox
@@ -1397,8 +1403,19 @@ async fn restart_preserves_backoff_and_the_original_redrive_deadline() {
         assert_eq!(job.machine().failures(), failure);
         assert_eq!(job.machine().next_attempt_at(), due);
         assert_eq!(job.event().bytes(), original);
-        f.clock.advance(DurationMs::from_mins(1));
+        f.clock.set(
+            due.unwrap()
+                .max(f.clock.now().saturating_add(DurationMs::from_mins(1))),
+        );
     }
+    assert!(
+        grew,
+        "later retries must exercise the increasing backoff bound"
+    );
+    assert!(
+        below_half,
+        "full jitter must allow delays in the lower half of the bound"
+    );
     f.clock
         .set(common::now().saturating_add(defaults::RETRY_HORIZON));
     f.dispatcher

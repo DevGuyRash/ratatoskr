@@ -734,3 +734,121 @@ async fn ingest_registration_removal_revocation_and_declaration_are_concrete() {
         );
     }
 }
+
+#[tokio::test]
+async fn standard_v1_discloses_member_forgeability_and_accepts_declared_large_body() {
+    let key = SigningKey::generate(&mut SeededRng::from_u64(10), KeyClass::Device);
+    let mut profile =
+        SenderProfile::ratatoskr("https://source.example/".into(), SigningMode::CompatHmac);
+    profile.max_body = rtk_types::defaults::INGEST_BODY_DECLARED_MAX;
+    let profile =
+        VerifiedProfile::from_signed(Signed::sign(profile, &key).unwrap(), &key.verifying_key())
+            .unwrap();
+    let reg = registration(
+        profile,
+        member(),
+        TrustedKey::CompatHmac(SecretHandleId::from_bytes([1; 16])),
+    );
+    assert!(
+        reg.declaration_text()
+            .contains("forgeable by the source and the member")
+    );
+    let mac = common::Custodian::vector("C2FVsBQIhrscChlQIMV+b5sSYspob7oD");
+    let bytes = serde_json::to_vec(
+        &serde_json::json!({"time":"2021-02-25T15:02:10Z", "body":"x".repeat(2 * 1024 * 1024)}),
+    )
+    .unwrap();
+    let tag = mac.tag(MacInput::Standard {
+        id: "event_1",
+        timestamp: "1614265330",
+        body: &bytes,
+    });
+    let mut headers = http::HeaderMap::new();
+    headers.insert("webhook-id", "event_1".parse().unwrap());
+    headers.insert("webhook-timestamp", "1614265330".parse().unwrap());
+    headers.insert(
+        "webhook-signature",
+        format!("v1,{}", data_encoding::BASE64.encode(&tag))
+            .parse()
+            .unwrap(),
+    );
+    let accepted = reg
+        .verify(
+            &headers,
+            Zeroizing::new(bytes.clone()),
+            common::now(),
+            &mac,
+            &common::compute(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.payload().content, bytes);
+    assert_eq!(accepted.forgeability(), Forgeability::SourceAndMember);
+    assert_eq!(accepted.provenance(), Provenance::MemberVerified);
+    let compute = common::compute();
+    let store = common::driver::TestHost::new(compute.clone()).await;
+    let inbox = Inbox {
+        primary: store.primary.clone(),
+        lease: store.lease,
+    };
+    let receipt = receive(
+        &reg,
+        &headers,
+        Zeroizing::new(bytes.clone()),
+        common::now(),
+        &mac,
+        &inbox,
+        &compute,
+    )
+    .await
+    .unwrap();
+    assert!(!receipt.duplicate);
+    let mut tx = store
+        .primary
+        .sequenced(common::driver::space(), store.lease)
+        .await
+        .unwrap();
+    assert!(
+        tx.get(StateTable::Registers, receipt.key)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        reg.verify(
+            &headers,
+            Zeroizing::new(vec![
+                0;
+                rtk_types::defaults::INGEST_BODY_DECLARED_MAX as usize
+                    + 1
+            ]),
+            common::now(),
+            &mac,
+            &compute,
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::IngestBodyMaxSize
+        }
+    );
+    let rtk_proto::Payload::External(payload) = accepted.into_payload().unwrap() else {
+        panic!("external only")
+    };
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Marked {
+        provenance: Provenance,
+        forgeability: Forgeability,
+        trust: String,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    }
+    let sealed: Marked = rtk_codec::from_slice(&payload.content).unwrap();
+    assert_eq!(sealed.provenance, Provenance::MemberVerified);
+    assert_eq!(sealed.forgeability, Forgeability::SourceAndMember);
+    assert_eq!(sealed.trust, "untrusted");
+    assert_eq!(sealed.body, bytes);
+}

@@ -335,7 +335,7 @@ impl IngestRegistration {
     pub fn declaration_text(&self) -> String {
         let p = &self.profile.0;
         format!(
-            "source: {}; signature: {:?}; secret holder: {:?}; event ID: {:?}; freshness: {:?}; retry/redrive horizon: {}; max body: {} bytes; {}",
+            "source: {}; signature: {:?}; secret holder: {:?}; event ID: {:?}; freshness: {:?}; retry/redrive horizon: {}; max body: {} bytes; {}; {}",
             p.source,
             p.scheme,
             p.secret_holder,
@@ -346,7 +346,12 @@ impl IngestRegistration {
                 |h| format!("{} ms", h.as_millis())
             ),
             p.max_body,
-            self.disclosure()
+            self.disclosure(),
+            match self.forgeability() {
+                Forgeability::SourceKeyHolder => "forgeable only by the source's key holder",
+                Forgeability::SourceAndMember => "forgeable by the source and the member",
+                Forgeability::Host => "forgeable by the host",
+            }
         )
     }
     pub async fn remove(
