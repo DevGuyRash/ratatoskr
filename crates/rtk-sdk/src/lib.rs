@@ -53,7 +53,7 @@ mod wss;
 
 pub use bundle::{BundleImport, ImportedItem};
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
-pub use dispatch::{Dispatched, InboxEntry, InboxState};
+pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView};
 pub use effect::{
     EffectOutcome, EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse,
 };
@@ -63,7 +63,7 @@ pub use facts::{AuthorityFeeds, ChainEntry, PrincipalFacts};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use ops::{ApprovalRequest, MentionResult, Quoted, RegisterValue, ReplyState, RequestSpec};
 pub use outbox::{Compose, OutboxId, OutboxStatus};
-pub use receive::DeliveryReport;
+pub use receive::{DeliveryReport, HistoryEntry, HistoryStatus};
 pub use rejoin::{RejoinState, StartupState};
 pub use space::{
     Invitation, JoinDecision, JoinOffer, PendingAdmission, SpaceInfo, SpaceKind, SpaceState,

@@ -15,14 +15,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_identity::{AdmissionRequest, MembershipLock as AdmissionLock};
-use rtk_mls::{CommitSummary, Group, GroupPolicy, KeyPackage, MembershipLock, Processed};
+use rtk_mls::{CommitSummary, Group, GroupPolicy, KeyPackage, MembershipLock};
 use rtk_policy::{
     CapabilityIssuer, CapabilityRoot, Right, SpaceTemplate, TemplateDocument, TemplatePolicy,
     TemplatePublisher,
 };
 use rtk_proto::{
     ConsentAction, ControlPayload, DeviceCertificate, HeaderBurnClass, JoinConsent, KeyPackageRef,
-    Payload, Signed, SignedHeader, Statement,
+    Payload, Signed, Statement,
 };
 use rtk_types::{
     Confidentiality, ConfidentialityLabel, DeviceId, Discoverability, DurationMs, Generation,
@@ -775,15 +775,12 @@ fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<(
     Ok(())
 }
 
-/// The consent manifest this principal published (none yet: the §12.9 defaults apply).
-fn manifest(tx: &Tx<'_>) -> Result<Option<rtk_proto::ConsentManifest>> {
-    tx.get(kind::SINGLETON, b"consent-manifest")
-}
-
 fn admission_consent(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<rtk_proto::ConsentDecision> {
     let identity = ctx.identity()?;
+    let sender_org = facts::load(ctx.tx, invitation.inviter)?.map(|f| f.credential.statement.org);
     let world = rtk_policy::ConsentWorld {
         sender: Some(invitation.inviter),
+        sender_org,
         space: Some(invitation.space),
         space_confidentiality: Some(invitation.policy.policy.confidentiality),
         sender_rights: invitation.policy.rights_of(invitation.inviter),
@@ -791,13 +788,16 @@ fn admission_consent(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<rtk_proto
         ..Default::default()
     };
     let kind = identity.credential.statement.kind;
+    // Without a manifest the §12.9 defaults apply; an agent's allowances also need its
+    // operator's policy (F3).
+    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     let result = rtk_policy::evaluate_private_consent(
         ctx.now,
-        manifest(ctx.tx)?.as_ref(),
+        manifest.as_ref(),
         ConsentAction::Admission,
         &world,
         kind,
-        None,
+        policy.as_ref(),
     );
     Ok(match result {
         rtk_policy::ConsentResult::Allow { .. } => rtk_proto::ConsentDecision::Allow,
@@ -1261,56 +1261,31 @@ pub(crate) fn process_commit(
     Ok(consents)
 }
 
-/// Apply a delivered commit to the local group.
-pub(crate) fn apply_commit(
-    ctx: &mut Ctx<'_>,
+/// Record a merged commit's effects on the space: new members' default rights and the
+/// membership generation, this device's own removal, and the cursor.
+pub(crate) fn record_commit(
+    ctx: &Ctx<'_>,
     space: SpaceId,
-    mls: &[u8],
-    header: &SignedHeader,
+    summary: &CommitSummary,
     seq: Seq,
 ) -> Result<()> {
     let mut record = load(ctx.tx, space)?;
-    let tx = ctx.tx;
-    let now = ctx.now;
-    let inner = ctx.inner;
-    let me = ctx.inner.device;
-    let record_view = record.clone();
-    let result = with_mls(ctx, |p, v| {
-        let group = Group::from_space(space);
-        match group.process(p, mls, header, v)? {
-            Processed::Commit(staged) => {
-                let summary = staged.summary().clone();
-                let consents = process_commit(tx, now, &inner.trust, &record_view, &summary)
-                    .map_err(|error| {
-                        rtk_mls::Error::Refused(rtk_types::HasOutcome::outcome(&error))
-                    })?;
-                group.merge(p, *staged, &consents, v, |_| Ok(()))?;
-                Ok(Some(summary))
-            }
-            Processed::Application(_) => Err(rtk_mls::Error::AadMismatch.into()),
+    if !summary.adds.is_empty() {
+        record.membership_generation = record.membership_generation.saturating_add(1);
+        for added in &summary.adds {
+            record
+                .policy
+                .rights
+                .entry(added.certificate.principal)
+                .or_insert_with(|| rights(MEMBER_RIGHTS));
         }
-    });
-    match result {
-        Ok(Some(summary)) => {
-            if !summary.adds.is_empty() {
-                record.membership_generation = record.membership_generation.saturating_add(1);
-                for added in &summary.adds {
-                    record
-                        .policy
-                        .rights
-                        .entry(added.certificate.principal)
-                        .or_insert_with(|| rights(MEMBER_RIGHTS));
-                }
-            }
-            if summary.self_removed || summary.removes.iter().any(|r| r.device == me) {
-                record.state = SpaceState::Removed;
-            }
-            record.cursor = record.cursor.max(seq);
-            store(ctx.tx, &record)
-        }
-        Ok(None) => Ok(()),
-        Err(error) => Err(error),
     }
+    let me = ctx.inner.device;
+    if summary.self_removed || summary.removes.iter().any(|r| r.device == me) {
+        record.state = SpaceState::Removed;
+    }
+    record.cursor = record.cursor.max(seq);
+    store(ctx.tx, &record)
 }
 
 /// Move a space to `contradicted`: stop sending and automation there, keep the evidence (§7.7).

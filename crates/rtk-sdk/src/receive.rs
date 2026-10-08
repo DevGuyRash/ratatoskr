@@ -20,7 +20,7 @@ use rtk_proto::{
     RequestChecked, SealedBody, Signed, SignedAnnotation, SignedHeader, UnvalidatedMessage,
     ValidatedMessage,
 };
-use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{HasOutcome, MessageRef, OpClass, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -543,7 +543,7 @@ fn with_savepoint<T>(tx: &Tx<'_>, apply: impl FnOnce() -> Result<T>) -> Result<T
 
 enum Decrypted {
     Application(Box<(Zeroizing<Vec<u8>>, Vec<u8>, DeviceCertificate)>),
-    Commit,
+    Commit(Box<rtk_mls::CommitSummary>),
 }
 
 fn foreign_delivery(
@@ -557,73 +557,83 @@ fn foreign_delivery(
     let space_id = record.space;
     let seq = annotation.statement.seq;
     let mls = deliver.mls.clone();
+    // A commit travels under a membership header. MLS says which one it really is, and the two
+    // must agree. Each delivery is processed once: decrypting consumes its ratchet key.
+    let labeled_commit = header.statement.op_class == OpClass::Membership;
+    let mut is_commit = None;
     let tx = ctx.tx;
-    let decrypted = with_savepoint(tx, || {
-        let processed = with_mls(ctx, |p, v| {
-            match Group::from_space(space_id).process(p, &mls, &header, v)? {
-                Processed::Application(app) => Ok(Some((app.plaintext, app.aad, app.sender))),
-                Processed::Commit(_) => Ok(None),
+    let now = ctx.now;
+    let inner = ctx.inner;
+    let processed = with_savepoint(tx, || {
+        with_mls(ctx, |p, v| {
+            let group = Group::from_space(space_id);
+            match group.process(p, &mls, &header, v)? {
+                Processed::Application(app) => {
+                    is_commit = Some(false);
+                    if labeled_commit {
+                        return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+                    }
+                    Ok(Decrypted::Application(Box::new((
+                        app.plaintext,
+                        app.aad,
+                        app.sender,
+                    ))))
+                }
+                Processed::Commit(staged) => {
+                    // Authenticate the commit and run the admission checks; a rejected commit
+                    // leaves the epoch where it was.
+                    is_commit = Some(true);
+                    if !labeled_commit {
+                        return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+                    }
+                    let summary = staged.summary().clone();
+                    let consents = space::process_commit(tx, now, &inner.trust, record, &summary)?;
+                    group.merge(p, *staged, &consents, v, |_| Ok(()))?;
+                    Ok(Decrypted::Commit(Box::new(summary)))
+                }
             }
-        })?;
-        match processed {
-            Some(parts) => Ok(Decrypted::Application(Box::new(parts))),
-            None => Ok(Decrypted::Commit),
-        }
+        })
     });
-    let sender_principal = |ctx: &Ctx<'_>| -> PrincipalId {
-        // The header's device is unauthenticated until MLS verifies it; use the roster-free
-        // fallback only for the denial row.
-        facts::principal_of(ctx.tx, header.statement.sender_device)
-            .unwrap_or(PrincipalId::from_bytes([0; 16]))
-    };
-    let decrypted = match decrypted {
-        Ok(decrypted) => decrypted,
+    let (plaintext, aad, sender) = match processed {
+        Ok(Decrypted::Application(parts)) => *parts,
+        Ok(Decrypted::Commit(summary)) => {
+            space::record_commit(ctx, space_id, &summary, seq)?;
+            ctx.tx.put(
+                kind::MESSAGE,
+                &seq_key(message.space, message.seq),
+                &MessageRecord {
+                    annotation: annotation.clone(),
+                    header: header.clone(),
+                    mls,
+                    sender: summary.committer.principal,
+                    sender_certificate: Some(summary.committer.clone()),
+                    status: MessageStatus::Commit,
+                    received_at: ctx.now,
+                    superseded_by: None,
+                },
+            )?;
+            return Ok(DeliveryReport {
+                message,
+                receipts: Vec::new(),
+                denial: None,
+            });
+        }
         Err(error) => {
             let outcome = error.outcome();
-            let sender = sender_principal(ctx);
+            // A rejected commit contradicts the space (§7.7); a commit from an epoch this
+            // device has already left, or one that waits for fresher policy, does not.
+            if is_commit.unwrap_or(labeled_commit)
+                && record.state == SpaceState::Active
+                && !matches!(outcome, Outcome::EpochStale | Outcome::PolicyInputStale)
+            {
+                space::contradict(ctx, space_id)?;
+            }
+            // The header's device is unauthenticated until MLS verifies it; the denial row
+            // names whoever the roster says holds it.
+            let sender = facts::principal_of(ctx.tx, header.statement.sender_device)
+                .unwrap_or(PrincipalId::from_bytes([0; 16]));
             return deny(ctx, &annotation, &header, &mls, sender, outcome, Vec::new());
         }
-    };
-    let (plaintext, aad, sender) = match decrypted {
-        Decrypted::Commit => {
-            // A commit: authenticate it and run the admission checks inside a savepoint; a
-            // rejected commit leaves the epoch where it was and contradicts the space.
-            let applied = with_savepoint(ctx.tx, || {
-                space::apply_commit(ctx, space_id, &mls, &header, seq)
-            });
-            let sender = sender_principal(ctx);
-            return match applied {
-                Ok(()) => {
-                    ctx.tx.put(
-                        kind::MESSAGE,
-                        &seq_key(message.space, message.seq),
-                        &MessageRecord {
-                            annotation: annotation.clone(),
-                            header: header.clone(),
-                            mls: mls.clone(),
-                            sender,
-                            sender_certificate: None,
-                            status: MessageStatus::Commit,
-                            received_at: ctx.now,
-                            superseded_by: None,
-                        },
-                    )?;
-                    Ok(DeliveryReport {
-                        message,
-                        receipts: Vec::new(),
-                        denial: None,
-                    })
-                }
-                Err(error) => {
-                    let outcome = error.outcome();
-                    if !matches!(outcome, Outcome::EpochStale | Outcome::PolicyInputStale) {
-                        space::contradict(ctx, space_id)?;
-                    }
-                    deny(ctx, &annotation, &header, &mls, sender, outcome, Vec::new())
-                }
-            };
-        }
-        Decrypted::Application(parts) => *parts,
     };
     // Step 1: annotation and header signatures, the header bound to the ciphertext, the body
     // decoded. Only then is `delivered-to-endpoint` issued.
@@ -724,7 +734,63 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
     Ok(())
 }
 
+/// How a held message stands in this endpoint's history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryStatus {
+    /// Passed validation steps 1–5.
+    Validated,
+    /// Refused before injection with this typed outcome; only a metadata row is kept.
+    Denied(Outcome),
+    /// This device's own message.
+    Own,
+    /// An MLS commit.
+    Commit,
+    /// Burned: the plaintext is gone.
+    Burned,
+    /// Held as history only.
+    HistoryOnly,
+}
+
+/// One entry of a space's history at this endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// The message.
+    pub message: MessageRef,
+    /// Its sender.
+    pub sender: PrincipalId,
+    /// Its kind.
+    pub kind: rtk_types::Kind,
+    /// Where it stands.
+    pub status: HistoryStatus,
+}
+
 impl Endpoint {
+    /// This endpoint's history of a space, in sequence order: its own decrypted messages and
+    /// the metadata rows of everything it refused or burned (§5.1).
+    pub async fn history(&self, space: SpaceId) -> Result<Vec<HistoryEntry>> {
+        self.run(move |ctx| {
+            let rows: Vec<(Vec<u8>, MessageRecord)> =
+                ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
+            Ok(rows
+                .into_iter()
+                .map(|(_, record)| HistoryEntry {
+                    message: record.reference(),
+                    sender: record.sender,
+                    kind: record.header.statement.kind.clone(),
+                    status: match record.status {
+                        MessageStatus::Validated => HistoryStatus::Validated,
+                        MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
+                        MessageStatus::Own => HistoryStatus::Own,
+                        MessageStatus::Commit => HistoryStatus::Commit,
+                        MessageStatus::Burned => HistoryStatus::Burned,
+                        MessageStatus::HistoryOnly => HistoryStatus::HistoryOnly,
+                    },
+                })
+                .collect())
+        })
+        .await
+    }
+
     /// Process one delivered message through the pipeline (the broker client calls this for
     /// every `deliver` frame; bundle import calls it for every sequenced item).
     pub async fn process_delivery(&self, deliver: Deliver) -> Result<DeliveryReport> {
