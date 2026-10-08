@@ -4300,6 +4300,7 @@
           "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
           "properties": {
             "attachments": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/AttachmentInput"
               },
@@ -4328,6 +4329,7 @@
               "$ref": "#/$defs/RequestId"
             },
             "mentions": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/Mention"
               },
@@ -4344,6 +4346,7 @@
               ]
             },
             "refs": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/Rce"
               },
@@ -4386,9 +4389,11 @@
               ]
             },
             "wake": {
-              "$ref": "#/$defs/WakeLevel"
+              "$ref": "#/$defs/WakeLevel",
+              "default": "none"
             },
             "wake_targets": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/PrincipalId"
               },
@@ -4398,12 +4403,7 @@
           "required": [
             "space",
             "text",
-            "idempotency_key",
-            "mentions",
-            "refs",
-            "attachments",
-            "wake",
-            "wake_targets"
+            "idempotency_key"
           ],
           "type": "object"
         },
@@ -4492,12 +4492,13 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.send/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.send/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
       "properties": {
         "attachments": {
+          "default": [],
           "items": {
             "$ref": "#/$defs/AttachmentInput"
           },
@@ -4526,6 +4527,7 @@
           "$ref": "#/$defs/RequestId"
         },
         "mentions": {
+          "default": [],
           "items": {
             "$ref": "#/$defs/Mention"
           },
@@ -4542,6 +4544,7 @@
           ]
         },
         "refs": {
+          "default": [],
           "items": {
             "$ref": "#/$defs/Rce"
           },
@@ -4584,9 +4587,11 @@
           ]
         },
         "wake": {
-          "$ref": "#/$defs/WakeLevel"
+          "$ref": "#/$defs/WakeLevel",
+          "default": "none"
         },
         "wake_targets": {
+          "default": [],
           "items": {
             "$ref": "#/$defs/PrincipalId"
           },
@@ -4596,12 +4601,7 @@
       "required": [
         "space",
         "text",
-        "idempotency_key",
-        "mentions",
-        "refs",
-        "attachments",
-        "wake",
-        "wake_targets"
+        "idempotency_key"
       ],
       "type": "object"
     },
@@ -5001,7 +5001,8 @@
             },
             "length": {
               "format": "uint32",
-              "minimum": 0,
+              "maximum": 4194304,
+              "minimum": 1,
               "type": "integer"
             },
             "message": {
@@ -5054,7 +5055,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.attachment.read/1:request",
+      "$id": "urn:ratatoskr:cli.json.attachment.read/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a bounded attachment range after the domain burn/visibility gates.",
@@ -5066,7 +5067,8 @@
         },
         "length": {
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 4194304,
+          "minimum": 1,
           "type": "integer"
         },
         "message": {
@@ -8462,6 +8464,7 @@
           "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
           "properties": {
             "attachments": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/AttachmentInput"
               },
@@ -8490,6 +8493,7 @@
               "$ref": "#/$defs/RequestId"
             },
             "mentions": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/Mention"
               },
@@ -8506,6 +8510,7 @@
               ]
             },
             "refs": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/Rce"
               },
@@ -8548,9 +8553,11 @@
               ]
             },
             "wake": {
-              "$ref": "#/$defs/WakeLevel"
+              "$ref": "#/$defs/WakeLevel",
+              "default": "none"
             },
             "wake_targets": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/PrincipalId"
               },
@@ -8560,12 +8567,7 @@
           "required": [
             "space",
             "text",
-            "idempotency_key",
-            "mentions",
-            "refs",
-            "attachments",
-            "wake",
-            "wake_targets"
+            "idempotency_key"
           ],
           "type": "object"
         },
@@ -9883,7 +9885,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/4:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",

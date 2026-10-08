@@ -164,12 +164,17 @@ pub struct MessageSendRequest {
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub reply_to: Option<MessageRef>,
     pub quote: Option<QuoteInput>,
+    #[serde(default)]
     #[schemars(with = "Vec<Via<rtk_proto::Mention>>")]
     pub mentions: Vec<rtk_proto::Mention>,
+    #[serde(default)]
     pub refs: Vec<Rce<rtk_proto::Locator>>,
+    #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    #[serde(default)]
     #[schemars(with = "Via<WakeLevel>")]
     pub wake: WakeLevel,
+    #[serde(default)]
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub wake_targets: Vec<PrincipalId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
@@ -231,6 +236,8 @@ pub struct AttachmentReadRequest {
     pub message: MessageRef,
     pub index: u32,
     pub offset: u64,
+    #[serde(deserialize_with = "blob_length")]
+    #[schemars(range(min = 1, max = 4194304))]
     pub length: u32,
 }
 

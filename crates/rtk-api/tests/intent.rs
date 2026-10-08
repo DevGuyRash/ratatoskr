@@ -389,3 +389,45 @@ fn snapshot_ids_use_canonical_hex_text() {
         assert!(serde_json::from_value::<PolicySnapshotId>(invalid).is_err());
     }
 }
+
+#[test]
+fn messaging_defaults_and_attachment_ranges_are_usable() {
+    let space = SpaceId::from_bytes([1; 16]);
+    let send = operation("message.send").unwrap();
+    let args =
+        json!({"space":space,"text":"hello","idempotency_key":RequestId::from_bytes([2;16])});
+    let decoded = send
+        .decode_request(&serde_json::to_vec(&args).unwrap())
+        .unwrap();
+    assert!(
+        jsonschema::validator_for(&send.request_schema())
+            .unwrap()
+            .is_valid(&args)
+    );
+    let actual: Value = serde_json::from_slice(&decoded.arguments_json().unwrap()).unwrap();
+    for field in ["mentions", "refs", "attachments", "wake_targets"] {
+        assert_eq!(actual[field], json!([]));
+    }
+    assert_eq!(actual["wake"], "none");
+    let read = operation("attachment.read").unwrap();
+    let message = MessageRef {
+        space,
+        seq: Seq(1),
+        header_digest: HeaderDigest::from_bytes([3; 32]),
+    };
+    for length in [0, 1, 4194304, 4194305] {
+        let args = json!({"message":message,"index":0,"offset":0,"length":length});
+        let valid = (1..=4194304).contains(&length);
+        assert_eq!(
+            read.decode_request(&serde_json::to_vec(&args).unwrap())
+                .is_ok(),
+            valid
+        );
+        assert_eq!(
+            jsonschema::validator_for(&read.request_schema())
+                .unwrap()
+                .is_valid(&args),
+            valid
+        );
+    }
+}

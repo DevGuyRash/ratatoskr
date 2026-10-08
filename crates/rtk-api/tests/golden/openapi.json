@@ -224,7 +224,8 @@
           },
           "length": {
             "format": "uint32",
-            "minimum": 0,
+            "maximum": 4194304,
+            "minimum": 1,
             "type": "integer"
           },
           "message": {
@@ -4035,6 +4036,7 @@
         "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
         "properties": {
           "attachments": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/AttachmentInput"
             },
@@ -4063,6 +4065,7 @@
             "$ref": "#/components/schemas/RequestId"
           },
           "mentions": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/Mention"
             },
@@ -4079,6 +4082,7 @@
             ]
           },
           "refs": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/Rce"
             },
@@ -4121,9 +4125,11 @@
             ]
           },
           "wake": {
-            "$ref": "#/components/schemas/WakeLevel"
+            "$ref": "#/components/schemas/WakeLevel",
+            "default": "none"
           },
           "wake_targets": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/PrincipalId"
             },
@@ -4133,12 +4139,7 @@
         "required": [
           "space",
           "text",
-          "idempotency_key",
-          "mentions",
-          "refs",
-          "attachments",
-          "wake",
-          "wake_targets"
+          "idempotency_key"
         ],
         "type": "object"
       },
@@ -15063,7 +15064,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.attachment.read/1"
+                          "const": "cli.json.attachment.read/2"
                         }
                       }
                     }
@@ -15088,7 +15089,7 @@
         },
         "summary": "Read an authorized attachment range.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.attachment.read/1",
+        "x-rtk-json-capability": "cli.json.attachment.read/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -27578,7 +27579,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.send/2"
+                          "const": "cli.json.message.send/3"
                         }
                       }
                     }
@@ -27603,7 +27604,7 @@
         },
         "summary": "Send prose with replies, quotes, mentions, locators and attachments.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.send/2",
+        "x-rtk-json-capability": "cli.json.message.send/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -28745,7 +28746,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/4"
+                          "const": "cli.json.preflight/5"
                         }
                       }
                     }
@@ -28770,7 +28771,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/4",
+        "x-rtk-json-capability": "cli.json.preflight/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
