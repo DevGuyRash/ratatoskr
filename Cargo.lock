@@ -4609,6 +4609,24 @@ version = "0.1.0"
 [[package]]
 name = "rtk-harness"
 version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-delivery",
+ "rtk-env",
+ "rtk-labels",
+ "rtk-proto",
+ "rtk-retention",
+ "rtk-store",
+ "rtk-types",
+ "rtk-wake",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-identity"
