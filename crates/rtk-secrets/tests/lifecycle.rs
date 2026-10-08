@@ -1,0 +1,250 @@
+mod common;
+use common::*;
+use rtk_secrets::{epoch::*, labels::*, ledger::*, registry::*, *};
+use rtk_types::*;
+use std::collections::BTreeSet;
+fn registration(n: u8) -> Registration {
+    Registration {
+        version: VersionId([n; 16]),
+        slot: SecretHandleId::from_bytes([1; 16]),
+        principal: principal(1),
+        proposed_lineage: LineageId::from_bytes([n; 16]),
+        origin: rtk_proto::IngestOrigin::Exchange,
+        declared_entropy: Some(128),
+        estimated_entropy: Some(128),
+        independent: true,
+        replaces: None,
+        issuer_expires: Some(Timestamp::from_millis(1_000_000)),
+        creator_authenticated: true,
+        accept_unevidenced_recovery: false,
+    }
+}
+fn register(
+    r: &mut LineageRegistry,
+    v: &mut VerifierState,
+    entry: Registration,
+    n: u8,
+) -> rtk_secrets::Result<RegistrationResult> {
+    let fp = Fingerprint::from_hmac([n; 32]);
+    let command = r.registration_command(&entry, &fp, v.epoch()).unwrap();
+    let proof = QuorumEvidence {
+        epoch: v.epoch(),
+        command,
+        signers: BTreeSet::from([principal(1)]),
+    };
+    let a = v
+        .authorize(AuthorizationId([n; 16]), command, None, Some(&proof))
+        .unwrap();
+    r.register(entry, &fp, v, &a, Some(&proof))
+}
+#[test]
+fn anchored_registration_independent_replacement_and_death_evidence() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    let first = LineageId::from_bytes([1; 16]);
+    let l = r.ledgers_mut().get_mut(&first).unwrap();
+    l.allocate(SliceId([1; 16]), CustodianId([1; 32]), 48)
+        .unwrap();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(48).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    let mut next = registration(2);
+    next.replaces = Some(VersionId([1; 16]));
+    register(&mut r, &mut v, next, 2).unwrap();
+    assert!(r.usable(VersionId([1; 16]), now()).is_err());
+    assert_eq!(r.ledgers()[&first].status(), LedgerStatus::Frozen);
+    let recovery = r.recovery(SecretHandleId::from_bytes([1; 16]), now());
+    assert_eq!(recovery.unevidenced_live_values, 2);
+    assert_eq!(recovery.probability, 2f64.powi(-80) + 2f64.powi(-128));
+    let mut third = registration(3);
+    third.replaces = Some(VersionId([2; 16]));
+    assert_eq!(
+        register(&mut r, &mut v, third.clone(), 3)
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::UnevidencedLiveValuesPerSlot
+        }
+    );
+    r.usable(VersionId([2; 16]), now()).unwrap();
+    r.record_death(
+        VersionId([1; 16]),
+        DeathEvidence::Probes {
+            authenticated: true,
+            all_pins: true,
+            propagation_elapsed: true,
+        },
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        r.recovery(SecretHandleId::from_bytes([1; 16]), now()).terms[0].2,
+        Death::ProbeEvidenced
+    );
+    r.record_death(VersionId([1; 16]), DeathEvidence::ClaimedRevoked, now())
+        .unwrap();
+    assert_eq!(
+        r.recovery(SecretHandleId::from_bytes([1; 16]), now())
+            .unevidenced_live_values,
+        2
+    );
+    r.record_death(
+        VersionId([1; 16]),
+        DeathEvidence::IssuerConfirmed {
+            authenticated: true,
+        },
+        now(),
+    )
+    .unwrap();
+    third.version = VersionId([4; 16]);
+    third.proposed_lineage = LineageId::from_bytes([4; 16]);
+    register(&mut r, &mut v, third, 4).unwrap();
+    let bytes = rtk_codec::to_vec(&r).unwrap();
+    let restored: LineageRegistry = rtk_codec::from_slice(&bytes).unwrap();
+    assert_eq!(restored.ledgers()[&first].spent_bits(), 48.0);
+}
+#[test]
+fn imports_are_uniform_bounded_isolated_and_need_second_ceremony() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    for n in 1..=20 {
+        let mut entry = registration(n);
+        entry.origin = rtk_proto::IngestOrigin::Import;
+        entry.independent = false;
+        assert_eq!(
+            register(&mut r, &mut v, entry, n).unwrap(),
+            RegistrationResult::ImportedPendingActivation
+        );
+        assert!(r.usable(VersionId([n; 16]), now()).is_err());
+    }
+    let mut entry = registration(21);
+    entry.origin = rtk_proto::IngestOrigin::Import;
+    entry.independent = false;
+    assert_eq!(
+        register(&mut r, &mut v, entry, 21).unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::NImport
+        }
+    );
+    let command = r
+        .activation_command(VersionId([1; 16]), principal(1))
+        .unwrap();
+    let proof = QuorumEvidence {
+        epoch: v.epoch(),
+        command,
+        signers: BTreeSet::from([principal(1)]),
+    };
+    let a = v
+        .authorize(AuthorizationId([22; 16]), command, None, Some(&proof))
+        .unwrap();
+    assert!(
+        r.activate(
+            VersionId([1; 16]),
+            principal(1),
+            false,
+            &mut v,
+            &a,
+            Some(&proof)
+        )
+        .is_err()
+    );
+    r.activate(
+        VersionId([1; 16]),
+        principal(1),
+        true,
+        &mut v,
+        &a,
+        Some(&proof),
+    )
+    .unwrap();
+    r.usable(VersionId([1; 16]), now()).unwrap();
+    let mut low = LineageRegistry::default();
+    let mut verifier = VerifierState::new(set()).unwrap();
+    for n in 1..=2 {
+        let mut entry = registration(n);
+        entry.origin = rtk_proto::IngestOrigin::Import;
+        entry.estimated_entropy = Some(12);
+        entry.principal = principal(n);
+        let fp = Fingerprint::from_hmac([9; 32]);
+        let command = low
+            .registration_command(&entry, &fp, verifier.epoch())
+            .unwrap();
+        let proof = QuorumEvidence {
+            epoch: verifier.epoch(),
+            command,
+            signers: BTreeSet::from([principal(1)]),
+        };
+        let a = verifier
+            .authorize(AuthorizationId([n; 16]), command, None, Some(&proof))
+            .unwrap();
+        assert_eq!(
+            low.register(entry, &fp, &mut verifier, &a, Some(&proof))
+                .unwrap(),
+            RegistrationResult::ImportedPendingActivation
+        );
+    }
+    assert_eq!(low.ledgers().len(), 2);
+    assert!(low.ledgers().values().all(|l| l.cap() == 0));
+}
+#[test]
+fn non_independent_rotation_and_appendix_g_exact_strings() {
+    let mut l = ledger();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(48).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    l.register_non_independent(128).unwrap();
+    assert_eq!(
+        non_independent_rotation("ak1", 2, "ℓ1", &l),
+        "ak1 (v2), lineage ℓ1: 48/48 spent, non-independent rotation."
+    );
+    assert_eq!(
+        independent_replacement("ak1", 3, -80, -128),
+        "ak1 (v3), independent; previous key unevidenced: recovery bound 2^−80 + 2^−128."
+    );
+    assert_eq!(
+        l.register_non_independent(127)
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "bound-violated:Q_L"
+    );
+    let p = policy();
+    let state = machine::UseState::new(&p, now()).unwrap();
+    let path = recipient_path();
+    let panel = handle_panel(
+        "ak1".into(),
+        &p,
+        &state,
+        &l,
+        custody::CarryMode::S2Bound,
+        path.custody,
+        path.enforcement,
+        &operator_guarantee(0, 0, None),
+        false,
+    );
+    assert_eq!(panel.evidence, EvidenceStatus::Unreviewed);
+    assert!(panel.handle.labels().iter().any(|s| s == MRA3_CONDITION));
+    assert_eq!(
+        opacity(UseClass::Mediated(MraClass::Mra1), 48, true),
+        KEY_BOUND
+    );
+    assert_eq!(
+        opacity(UseClass::Mediated(MraClass::Mra4), 48, false),
+        "never given to your agent, but not secret from it if it tries"
+    );
+    assert_eq!(
+        carry_assurance(custody::CarryMode::S3),
+        "Advisory, no bound."
+    );
+}

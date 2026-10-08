@@ -23,3 +23,7 @@ pub use ids::*;
 
 pub mod release;
 pub mod twin;
+
+pub mod issuance;
+pub mod labels;
+pub mod registry;

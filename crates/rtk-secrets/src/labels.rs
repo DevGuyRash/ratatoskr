@@ -1,0 +1,228 @@
+//! Normative handle wording (§20, Appendix G) and honest assurance inputs. These are
+//! claims about the design; S2's protocol evidence remains `unreviewed` in this build.
+use crate::budget::BudgetMode;
+use crate::custody::{CarryMode, Custody, KindBasis};
+use crate::epoch::OperatorGuarantee;
+use crate::ledger::LeakageLedger;
+use crate::machine::UseState;
+use crate::policy::UsePolicy;
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_types::{
+    EnforcementClass, EvidenceStatus, HandleUse, LineageId, MraClass, SecretHandle, Seq, Timestamp,
+    UseClass,
+};
+use serde::{Deserialize, Serialize};
+pub const KEY_BOUND: &str = "never given to your agent; the destination never holds the key";
+pub const TWIN_GATED: &str = "never given to your agent; if the destination reflects it per request without singling out one of the two keys, your agent's chance of learning m bits before detection is at most 2^−m for a near-uniform projected field, and in general at most p_f = Pr[f(primary)=f(twin)] for that field, shown on the handle. A destination holds the bearer value and can return a function of it, or disclose it, undetected.";
+pub const OTHER_BEARER: &str = "never given to your agent; secret from it only if the destination does not reflect it (reviewed, not tested)";
+pub const PASS_THROUGH: &str = "never given to your agent, but not secret from it if it tries";
+pub const DESTINATION_HOLDS_VALUE: &str = "the destination holds the value.";
+pub const BEARER_AUTHORITY: &str = "the destination holds independently exercisable authority until the issuer expires or revokes it.";
+pub const MRA3_CONDITION: &str = "mediated writes/twinless reads: reviewed, not tested (T-DNR)";
+pub const WRITE_RESIDUAL: &str = "write side effects: reviewed, not tested (T-ORP-CHANNEL)";
+pub const CHARGED_SCOPE: &str = "Q_L covers charged channels only: veiled output, C1, C3, C4, declared predicates, and charged mode; it does not cover uncharged MRA-1/2/3 mediated responses.";
+pub fn opacity(class: UseClass, cap: u32, colluding: bool) -> String {
+    match class {
+        UseClass::Veiled => format!(
+            "never given to your agent; it can learn at most {cap} bits about the live value through charged channels"
+        ),
+        UseClass::Mediated(MraClass::Mra1) => KEY_BOUND.into(),
+        _ if colluding => DESTINATION_HOLDS_VALUE.into(),
+        UseClass::Mediated(MraClass::Mra2) => TWIN_GATED.into(),
+        UseClass::Mediated(MraClass::Mra3) => OTHER_BEARER.into(),
+        UseClass::Mediated(MraClass::Mra4) => PASS_THROUGH.into(),
+        _ => DESTINATION_HOLDS_VALUE.into(),
+    }
+}
+pub fn carry_assurance(mode: CarryMode) -> &'static str {
+    match mode {
+        CarryMode::S1 => "Enforced, cryptographically. The carrier could never read it.",
+        CarryMode::S2Bound => "Containment and opacity by MRA class; unreviewed.",
+        CarryMode::S2Contained => {
+            "Containment; opacity none: reveal-equivalent against an agent that tries; unreviewed."
+        }
+        CarryMode::S3 => "Advisory, no bound.",
+    }
+}
+pub fn count_claim(mode: BudgetMode) -> &'static str {
+    match mode {
+        BudgetMode::None => "No count; expiry and per-custodian rate apply.",
+        BudgetMode::Partitioned => {
+            "Enforced-conditional on no undetected custodian rollback; duplicate slice ordinals contradict the space. Offline only within revocation-feed freshness."
+        }
+        BudgetMode::Sequenced => {
+            "Enforced-conditional on the sequencer not equivocating; two winning reservations for a slot contradict the space. Requires the sequencer for every use."
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LedgerStatement {
+    pub lineage: LineageId,
+    pub entropy: u32,
+    pub cap: u32,
+    pub spent_factor: u64,
+    pub reserved_factor: u64,
+    pub sequence: Seq,
+    pub at: Timestamp,
+}
+impl LedgerStatement {
+    pub fn capture(l: &LeakageLedger, sequence: Seq, at: Timestamp) -> Self {
+        Self {
+            lineage: l.id(),
+            entropy: l.entropy(),
+            cap: l.cap(),
+            spent_factor: l.spent_factor(),
+            reserved_factor: l.reserved_factor(),
+            sequence,
+            at,
+        }
+    }
+}
+impl rtk_proto::Statement for LedgerStatement {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.secret.leak-ledger", KeyClass::Device)
+    }
+}
+#[derive(Clone, Debug)]
+pub struct HandlePanel {
+    pub handle: SecretHandle,
+    pub mode: CarryMode,
+    pub custody: Custody,
+    pub evidence: EvidenceStatus,
+    pub kind_basis: KindBasis,
+    pub lineage: LineageId,
+    pub spent_bits: f64,
+    pub remaining_bits: f64,
+    pub cap: u32,
+    pub recovery_probability: f64,
+}
+/// Custodian-state labels, never an agent's claim. `colluding` is the observed destination
+/// condition (MRA-5), not an admission class. It cannot remove MRA-1's key-bound guarantee.
+pub fn handle_panel(
+    name: String,
+    p: &UsePolicy,
+    state: &UseState,
+    l: &LeakageLedger,
+    mode: CarryMode,
+    custody: Custody,
+    enforcement: EnforcementClass,
+    operator: &OperatorGuarantee,
+    colluding: bool,
+) -> HandlePanel {
+    let mut labels = vec![
+        carry_assurance(mode).into(),
+        CHARGED_SCOPE.into(),
+        count_claim(p.budget.mode).into(),
+    ];
+    if let OperatorGuarantee::Unavailable(reason) = operator {
+        labels.push((*reason).into());
+    }
+    if p.acknowledgments.same_host_custody {
+        labels.push("acknowledged: same-host-custody".into());
+    }
+    for u in &p.uses {
+        labels.push(opacity(u.class, l.cap(), colluding));
+        if u.class == UseClass::Mediated(MraClass::Mra3) && !u.charged && !p.require_charged {
+            labels.push(MRA3_CONDITION.into());
+        }
+        if !matches!(
+            u.class,
+            UseClass::Mediated(MraClass::Mra1) | UseClass::Veiled
+        ) {
+            labels.push(DESTINATION_HOLDS_VALUE.into());
+            labels.push(BEARER_AUTHORITY.into());
+        }
+        if let Some(rate) = u.rate
+            && let Ok(total) = rate.aggregate(p.recipients.len())
+        {
+            labels.push(format!(
+                "{}: per-custodian rate {}/{} ms; aggregate {}/{} ms",
+                u.name,
+                rate.count,
+                rate.per.as_millis(),
+                total.count,
+                total.per.as_millis()
+            ));
+        }
+    }
+    for agent in state.revealed_agents() {
+        labels.push(format!("revealed by equivalence to {agent}"));
+    }
+    if state.rotate_at_source() {
+        labels.push("rotate the credential at its source".into());
+    }
+    if l.status() == crate::ledger::LedgerStatus::Unavailable {
+        labels.push(format!(
+            "Unavailable: actual recovery bound 2^({} − {})",
+            l.spent_bits(),
+            l.entropy()
+        ));
+    }
+    let handle = SecretHandle::new(
+        p.handle,
+        name,
+        p.evidence.kind,
+        p.uses
+            .iter()
+            .map(|u| HandleUse {
+                name: u.name.clone(),
+                class: u.class,
+                enforcement,
+            })
+            .collect(),
+        state.counts().remaining(
+            p.recipients
+                .first()
+                .map_or(crate::CustodianId([0; 32]), |r| r.custodian),
+        ),
+        p.expires,
+        labels,
+    );
+    HandlePanel {
+        handle,
+        mode,
+        custody,
+        evidence: EvidenceStatus::Unreviewed,
+        kind_basis: if p.evidence.recognized_kind.is_some() {
+            KindBasis::Corroborated
+        } else {
+            KindBasis::CreatorDeclared
+        },
+        lineage: l.id(),
+        spent_bits: l.spent_bits(),
+        remaining_bits: l.available_bits(),
+        cap: l.cap(),
+        recovery_probability: l.recovery_probability(),
+    }
+}
+pub fn non_independent_rotation(
+    name: &str,
+    version: u64,
+    lineage_name: &str,
+    l: &LeakageLedger,
+) -> String {
+    format!(
+        "{name} (v{version}), lineage {lineage_name}: {}/{} spent, non-independent rotation.",
+        l.spent_bits(),
+        l.cap()
+    )
+}
+pub fn independent_replacement(
+    name: &str,
+    version: u64,
+    old_exponent: i64,
+    new_exponent: i64,
+) -> String {
+    fn exponent(n: i64) -> String {
+        if n < 0 {
+            format!("−{}", n.unsigned_abs())
+        } else {
+            n.to_string()
+        }
+    }
+    format!(
+        "{name} (v{version}), independent; previous key unevidenced: recovery bound 2^{} + 2^{}.",
+        exponent(old_exponent),
+        exponent(new_exponent)
+    )
+}
