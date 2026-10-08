@@ -36,3 +36,7 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Explicitly runs isolated source mutations of the real dependency crates.
+mutation-tests = []
