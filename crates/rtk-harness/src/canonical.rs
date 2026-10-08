@@ -170,6 +170,9 @@ struct World {
     possible: [u64; 2],
     retry_faults_used: bool,
     local_attempts: BTreeMap<AttemptId, Signed<AttemptRecord>>,
+    accepted: BTreeMap<rtk_delivery::SendKey, rtk_delivery::Acceptance>,
+    lost_messages: BTreeMap<rtk_delivery::SendKey, Outcome>,
+    broker_regressed: bool,
 }
 impl World {
     fn new(backend: StoreModel, seed: u64, schedule: FaultSchedule) -> Result<Self, Error> {
@@ -207,6 +210,9 @@ impl World {
             possible: [0; 2],
             retry_faults_used: false,
             local_attempts: BTreeMap::new(),
+            accepted: BTreeMap::new(),
+            lost_messages: BTreeMap::new(),
+            broker_regressed: false,
         })
     }
     fn check(&mut self, name: &str, yes: bool) {
@@ -267,10 +273,20 @@ impl World {
             .store
             .current_claim(self.fixtures.effects[index].request)?
             .ok_or(Error::Malformed)?;
-        Ok(Checks::allowed(
-            claim,
-            Timestamp::from_millis(1_000_000_000),
-        ))
+        let mut checks = Checks::allowed(claim, Timestamp::from_millis(1_000_000_000));
+        // The mid-run revocation targets executor B's principal.
+        let principal = if claim.holder == self.fixtures.actors[1].device {
+            self.fixtures.revoked
+        } else {
+            self.fixtures.principal
+        };
+        checks.authority = self
+            .store
+            .authorize_principal(principal)
+            .err()
+            .map(|e| e.outcome());
+        checks.broker_regressed = self.broker_regressed;
+        Ok(checks)
     }
     fn acquire(&mut self, request: RequestId, actor: usize) -> Result<Claim, Error> {
         let prior = self.store.current_claim(request)?;
@@ -311,7 +327,10 @@ impl World {
         )?;
         self.check(
             "claim decisions match committed state",
-            matches!(expected,Decision::Claim(c) if c==actual),
+            matches!(expected,Decision::Claim(c) if c==actual)
+                && actual.holder == holder
+                && actual.claim_generation.0 == floor.0 + 1
+                && actual.lease_expires_at == self.clock.now().saturating_add(LEASE),
         );
         Ok(actual)
     }
@@ -441,6 +460,8 @@ impl World {
             holder: self.fixtures.broker_device,
             header_digest: HeaderDigest::from_bytes(rtk_crypto::sha256(&body)),
         };
+        let send_key = input.key();
+        let prior_acceptance = self.accepted.get(&send_key).copied();
         let actual = self.store.send(input.clone(), self.clock.now())?;
         let replay = self.decision(Input::Sequencer(SequencerInput::Accept(input)))?;
         let acceptance = match actual {
@@ -451,8 +472,11 @@ impl World {
         };
         self.check(
             "sequencer decisions match durable messages",
-            matches!(replay,Decision::Sequenced{acceptance:Some(a),..} if a==acceptance),
+            matches!(replay,Decision::Sequenced{acceptance:Some(a),..} if a==acceptance)
+                && prior_acceptance
+                    .map_or(acceptance.seq == Seq(next), |prior| prior == acceptance),
         );
+        self.accepted.insert(send_key, acceptance);
         self.capture("sealed-message-metadata", &(request, acceptance))?;
         Ok(acceptance.seq)
     }
@@ -1057,6 +1081,8 @@ impl World {
             // Probe the replacement holder with otherwise valid checks. A stale lease must not
             // accidentally substitute `fenced` for the required evidence-gap refusal.
             let mut checks = self.checks(index)?;
+            checks.authority = None;
+            checks.broker_regressed = false;
             checks.claim.holder = self.fixtures.actors[actor].device;
             checks.claim.lease_expires_at = self.clock.now().saturating_add(LEASE);
             let event = self.new_attempt(index, actor, &checks)?;
@@ -1151,6 +1177,8 @@ impl World {
         }
         if index == 1 && self.state(index)? == AttemptState::OutcomeUnknown {
             let mut checks = self.checks(index)?;
+            checks.authority = None;
+            checks.broker_regressed = false;
             checks.claim.holder = self.fixtures.actors[actor].device;
             checks.claim.lease_expires_at = self.clock.now().saturating_add(LEASE);
             let event = self.new_attempt(index, actor, &checks)?;
@@ -1269,11 +1297,7 @@ impl World {
             "restore preserves committed revocation",
             self.store.revocations()?.len() == 1,
         );
-        if complete {
-            for index in 0..2 {
-                self.acquire(self.fixtures.effects[index].request, 1)?;
-            }
-        }
+        self.detect_regression()?;
         for index in 0..2 {
             self.recover(index, if complete { 1 } else { 0 }, complete, true)?;
         }
@@ -1300,6 +1324,195 @@ impl World {
                 matches!(denied, Err(Error::Refused(Outcome::JournalUnavailable))),
             );
         }
+        Ok(())
+    }
+    fn messages_accounted(&self) -> Result<bool, Error> {
+        let rows = self.store.send_rows()?;
+        Ok(!self.accepted.is_empty()
+            && self.accepted.iter().all(|(key, acceptance)| {
+                rows.iter()
+                    .any(|r| r.key == *key && r.accepted == *acceptance)
+                    || self.lost_messages.get(key) == Some(&Outcome::BrokerRecordRegressed)
+            }))
+    }
+    fn detect_regression(&mut self) -> Result<(), Error> {
+        let rows = self.store.send_rows()?;
+        let missing: Vec<_> = self
+            .accepted
+            .iter()
+            .filter(|(key, a)| !rows.iter().any(|r| r.key == **key && r.accepted == **a))
+            .map(|(k, _)| *k)
+            .collect();
+        let evidence = self.store.applied(JournalKind::Evidence)?;
+        let missing_attempt = self.local_attempts.values().any(|a| !evidence.iter().any(|e| matches!(EvidenceEvent::from_body(e.body()), Ok(EvidenceEvent::Attempt(v)) if v.record() == a)));
+        self.broker_regressed = !missing.is_empty() || missing_attempt;
+        if self.broker_regressed {
+            for index in 0..2 {
+                self.initialize_effect(index)?;
+                let mut checks = self.checks(index)?;
+                // Isolate regression from expired leases, authority and evidence-gap gates.
+                checks.authority = None;
+                checks.claim.holder = self.fixtures.actors[0].device;
+                checks.claim.lease_expires_at = self.clock.now().saturating_add(LEASE);
+                let event = self.new_attempt(index, 0, &checks)?;
+                let answer = self.effect(
+                    index,
+                    EffectInput::Prepare {
+                        event,
+                        binding: self.fixtures.actors[0].binding(),
+                        checks,
+                    },
+                )?;
+                self.check(
+                    "broker regression blocks new effects",
+                    matches!(answer, Decision::Refused(Outcome::BrokerRecordRegressed)),
+                );
+                if let Decision::Refused(outcome) = answer {
+                    for key in &missing {
+                        self.lost_messages.insert(*key, outcome.clone());
+                    }
+                }
+            }
+        }
+        self.check(
+            "accepted messages survive or report broker-record-regressed",
+            self.messages_accounted()?,
+        );
+        self.capture(
+            "endpoint-regression",
+            &(self.broker_regressed, self.lost_messages.clone()),
+        )
+    }
+    fn fence_probes(&mut self) -> Result<(), Error> {
+        let index = 1;
+        let mut valid = self.checks(index)?;
+        let revoked = valid.clone();
+        // Before revocation the same holder was authorized. Outcomes still need only its fence.
+        valid.authority = None;
+        self.initialize_effect(index)?;
+        let mut stale = valid.clone();
+        stale.claim.claim_generation = Generation(valid.claim.claim_generation.0 - 1);
+        stale.claim.holder = self.fixtures.actors[0].device;
+        let event = self.new_attempt(index, 0, &stale)?;
+        let answer = self.effect(
+            index,
+            EffectInput::Prepare {
+                event,
+                binding: self.fixtures.actors[0].binding(),
+                checks: valid.clone(),
+            },
+        )?;
+        self.check(
+            "stale executor cannot prepare",
+            matches!(answer, Decision::Refused(Outcome::Fenced)),
+        );
+        self.initialize_effect(index)?;
+        let mut expired = valid.clone();
+        expired.claim.lease_expires_at = self.clock.now();
+        let event = self.new_attempt(index, 1, &expired)?;
+        let answer = self.effect(
+            index,
+            EffectInput::Prepare {
+                event,
+                binding: self.fixtures.actors[1].binding(),
+                checks: expired,
+            },
+        )?;
+        self.check(
+            "expired executor cannot prepare",
+            matches!(answer, Decision::Refused(Outcome::Fenced)),
+        );
+        self.initialize_effect(index)?;
+        let event = self.new_attempt(index, 1, &revoked)?;
+        let answer = self.effect(
+            index,
+            EffectInput::Prepare {
+                event,
+                binding: self.fixtures.actors[1].binding(),
+                checks: revoked,
+            },
+        )?;
+        self.check(
+            "revoked executor cannot prepare",
+            matches!(answer, Decision::Refused(Outcome::PolicyDenied)),
+        );
+        self.initialize_effect(index)?;
+        let event = self.new_attempt(index, 1, &valid)?;
+        let record = event.record().clone();
+        let pending = Self::event(self.effect(
+            index,
+            EffectInput::Prepare {
+                event,
+                binding: self.fixtures.actors[1].binding(),
+                checks: valid.clone(),
+            },
+        )?)?;
+        // This isolated pure-machine probe supplies the durable acknowledgement as input; the
+        // canonical effects above exercise the actual journal acknowledgement path.
+        self.effect(
+            index,
+            EffectInput::Journal {
+                dedup: pending.dedup_key()?,
+                refusal: None,
+            },
+        )?;
+        let permit = self.effect(
+            index,
+            EffectInput::Start {
+                checks: valid.clone(),
+            },
+        )?;
+        let mut partitioned_external = External::default();
+        if let Decision::Permit { key, .. } = permit {
+            partitioned_external.call(key, false);
+        }
+        let observed = self.effect(
+            index,
+            EffectInput::Observe {
+                status: OutcomeStatus::Unknown,
+                pre_call_failure: false,
+                details: Some(Seq(1)),
+            },
+        )?;
+        let Decision::OutcomeRecord(outcome) = observed else {
+            return Err(Error::Malformed);
+        };
+        let mut fenced = valid;
+        fenced.claim.claim_generation = Generation(fenced.claim.claim_generation.0 + 1);
+        let answer = self.effect(
+            index,
+            EffectInput::RecordOutcome {
+                record: Signed::sign(outcome, &self.fixtures.actors[1].key)?,
+                binding: self.fixtures.actors[1].binding(),
+                checks: fenced,
+            },
+        )?;
+        self.check(
+            "stale executor cannot record outcome",
+            matches!(answer, Decision::Refused(Outcome::Fenced)),
+        );
+        self.effect(
+            index,
+            EffectInput::Init {
+                request: self.fixtures.effects[index].request,
+                contract: Contract::rehearsal(EffectClass::E3, E3Stance::AtMostOnce),
+            },
+        )?;
+        let answer = self.effect(
+            index,
+            EffectInput::Recover {
+                record,
+                outcome: None,
+                binding: self.fixtures.actors[1].binding(),
+                complete: true,
+            },
+        )?;
+        self.check(
+            "late partitioned call becomes outcome-unknown",
+            partitioned_external.effects.len() == 1
+                && matches!(answer, Decision::Recovery(RecoveryAction::Reconcile))
+                && self.state(index)? == AttemptState::OutcomeUnknown,
+        );
         Ok(())
     }
     fn opacity(&mut self) -> Result<(), Error> {
@@ -1349,7 +1562,6 @@ impl World {
         let first = self.store.e1(e1_key, c, self.clock.now())?;
         self.check("E1 first commit is atomic", first);
         let backup = self.store.backup()?;
-        self.revocation()?;
         self.ingest_canary()?;
         let labels = crate::suite::label_input(self.clock.now());
         let label = self.decision(Input::Labels(labels))?;
@@ -1479,19 +1691,14 @@ impl World {
                 .get("machine duplicate counters account for external effects")
                 == Some(&true),
         );
+        self.revocation()?;
+        self.fence_probes()?;
         self.broker_restore(&backup)?;
         self.check(
             "E1 survives modeled broker backup",
             self.store.e1_count()? == 1,
         );
-        self.check(
-            "no message lost silently",
-            !self.packets.is_empty()
-                && self
-                    .packets
-                    .values()
-                    .all(|o| o.is_ok() || o == &Err(Outcome::TimedOut)),
-        );
+        self.check("no message lost silently", self.messages_accounted()?);
         self.check(
             "slices never overspend across crashes and restore",
             self.budget.conserves_count() && self.budget.spent() <= self.budget.total(),

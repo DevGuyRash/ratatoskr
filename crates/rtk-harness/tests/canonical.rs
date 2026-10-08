@@ -195,3 +195,29 @@ fn canonical_criteria_observe_recovery_fences_and_machine_accounting() {
         }
     }
 }
+
+#[test]
+fn machine_fences_and_regressed_records_are_observable_criteria() {
+    let case = run_case(
+        StoreModel::Sqlite,
+        4,
+        FaultSchedule {
+            boundary: PersistenceBoundary::Pb3,
+            restore: RestoreVariant::JournalsIntact,
+            stance: E3Stance::AtMostOnce,
+            ..FaultSchedule::for_seed(4)
+        },
+    )
+    .unwrap();
+    for name in [
+        "stale executor cannot prepare",
+        "stale executor cannot record outcome",
+        "expired executor cannot prepare",
+        "revoked executor cannot prepare",
+        "late partitioned call becomes outcome-unknown",
+        "broker regression blocks new effects",
+        "accepted messages survive or report broker-record-regressed",
+    ] {
+        assert_eq!(case.criteria.get(name), Some(&true), "{name}");
+    }
+}
