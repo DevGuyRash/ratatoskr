@@ -186,7 +186,7 @@ pub(crate) fn execute(
     store.set_fuel(grant).map_err(|_| Error::Host)?;
     let result = func.call(&mut store, ()).map_err(|e| classify(&e));
     // Erase guest copies on both success and trap before the Store releases memory.
-    if let Some(memory) = instance.get_memory(&store, "memory") {
+    if let Some(memory) = instance.get_memory(&mut store, "memory") {
         use zeroize::Zeroize;
         memory.data_mut(&mut store).zeroize();
     }
