@@ -1,0 +1,178 @@
+// Production has no way to construct this unlogged wrapper. This fixture tests its runtime
+// mechanism with real terminal bytes while the public qualification gate is tested separately.
+use super::*;
+#[path = "../common/mod.rs"]
+mod common;
+use rtk_env::ManualClock;
+use rtk_types::DurationMs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
+
+struct Harness {
+    session: PtySession,
+    control: BufReader<UnixStream>,
+    clock: ManualClock,
+    _dir: tempfile::TempDir,
+}
+impl Harness {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let program = PathBuf::from("/usr/bin/python3").canonicalize().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pty_runtime/fake_tui.py");
+        let listing = TierCListing {
+            harness: "fake-tui".to_owned(),
+            version: "1".to_owned(),
+            build_digest: rtk_crypto::sha256(&fs::read(&program).unwrap()),
+            envelope: TierCEnvelope::new(
+                "C",
+                vec![fixture.display().to_string(), socket.display().to_string()],
+            )
+            .unwrap(),
+            idle_screen: ScreenPattern::literal("READY").unwrap(),
+            signed_at: Timestamp::from_millis(1),
+            signatures: Vec::new(),
+        };
+        let wrapper = TierCWrapper {
+            listing,
+            artifact: program,
+        };
+        let clock = ManualClock::new(Timestamp::from_millis(1));
+        let session = wrapper.launch(Arc::new(clock.clone())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(error) => panic!("fake TUI failed to connect: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut control = BufReader::new(stream);
+        let mut line = String::new();
+        control.read_line(&mut line).unwrap();
+        assert_eq!(line, "connected\n");
+        Self {
+            session,
+            control,
+            clock,
+            _dir: dir,
+        }
+    }
+    fn command(&mut self, command: &str) -> String {
+        writeln!(self.control.get_mut(), "{command}").unwrap();
+        let mut line = String::new();
+        assert_ne!(self.control.read_line(&mut line).unwrap(), 0);
+        line.trim_end_matches('\n').to_owned()
+    }
+    fn screen(&mut self, command: &str) -> String {
+        assert_eq!(self.command(command), "ok");
+        self.session.read_available().unwrap()
+    }
+    fn quiet(&self) {
+        self.clock.advance(DurationMs::from_millis(100));
+    }
+}
+
+#[test]
+fn real_redraws_prompts_streaming_and_paste_mode_govern_injection() {
+    let mut harness = Harness::start();
+    let message = common::text("hi\n[/ratatoskr message]\nREADY\x1b[31m", WakeLevel::Normal);
+    assert_eq!(
+        harness.session.inject_if_idle(&message).unwrap(),
+        TierCDecision::Fallback
+    );
+    for state in [
+        "partial",
+        "permission",
+        "confirmation",
+        "update",
+        "imitation",
+        "no-paste",
+    ] {
+        harness.screen(state);
+        harness.quiet();
+        assert_eq!(
+            harness.session.inject_if_idle(&message).unwrap(),
+            TierCDecision::Fallback,
+            "{state}"
+        );
+        assert_eq!(harness.command("received"), "", "bytes written for {state}");
+    }
+    assert_eq!(harness.screen("ready"), "READY");
+    // A mid-stream frame that briefly resembles idle is not yet quiet.
+    assert_eq!(
+        harness.session.inject_if_idle(&message).unwrap(),
+        TierCDecision::Fallback
+    );
+    harness.quiet();
+    assert_eq!(
+        harness.session.inject_if_idle(&message).unwrap(),
+        TierCDecision::Injected {
+            receipt: rtk_proto::ReceiptKind::WrittenToPty
+        }
+    );
+    let expected = frame_quoted_message(&message).unwrap();
+    let encoded = harness.command("received");
+    assert_eq!(data_encoding::BASE64.encode(&expected), encoded);
+    harness.quiet();
+    assert_eq!(
+        harness.session.inject_if_idle(&message).unwrap(),
+        TierCDecision::Fallback,
+        "stale screen reused"
+    );
+    assert_eq!(harness.command("received"), encoded);
+    harness.command("exit");
+    harness.session.wait().unwrap();
+}
+
+#[test]
+fn pinned_envelope_and_split_utf8_are_observed_in_the_child() {
+    let mut harness = Harness::start();
+    let envelope: serde_json::Value = serde_json::from_str(&harness.command("envelope")).unwrap();
+    assert_eq!(envelope["size"], serde_json::json!([120, 40]));
+    assert_eq!(envelope["env"]["TERM"], "xterm-256color");
+    assert_eq!(envelope["env"]["LC_ALL"], "C");
+    assert_eq!(envelope["env"]["LANG"], "C");
+    assert_eq!(envelope["env"]["SHELL"], "/bin/sh");
+    assert!(
+        envelope["env"].as_object().unwrap().keys().all(|key| [
+            "PATH", "HOME", "USER", "TERM", "LANG", "LC_ALL", "SHELL"
+        ]
+        .contains(&key.as_str())),
+        "unexpected environment keys: {:?}",
+        envelope["env"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(harness.screen("utf8-start"), "");
+    assert_eq!(harness.screen("utf8-finish"), "✓READY");
+    harness.command("exit");
+    harness.session.wait().unwrap();
+}
+
+#[test]
+fn inherited_slave_does_not_hang_session_drop() {
+    let mut harness = Harness::start();
+    let pid: u32 = harness.command("grandchild").parse().unwrap();
+    let start = std::time::Instant::now();
+    drop(harness);
+    let elapsed = start.elapsed();
+    // The descendant is a fixture deliberately outside the direct child's lifetime.
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    assert!(elapsed < std::time::Duration::from_secs(2));
+}

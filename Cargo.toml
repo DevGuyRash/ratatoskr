@@ -135,6 +135,8 @@ data-encoding = { version = "2", default-features = false, features = ["alloc"] 
 qrcode = { version = "0.14", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", default-features = false }
+vt100 = { version = "0.16", default-features = false }
+filedescriptor = { version = "0.8", default-features = false }
 portable-pty = { version = "0.9", default-features = false }
 
 [profile.dev]

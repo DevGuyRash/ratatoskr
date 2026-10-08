@@ -1,6 +1,6 @@
 use std::io;
 
-use rtk_types::{HasOutcome, Outcome, RuleId};
+use rtk_types::{HasOutcome, Outcome};
 
 /// Errors returned by the member adapter surfaces.
 #[derive(Debug, thiserror::Error)]
@@ -32,9 +32,6 @@ pub enum AdapterError {
     /// An existing file or directory is not protected by the required owner permissions.
     #[error("adapter path permissions are insufficient")]
     PermissionDenied,
-    /// A hook document did not contain the Ratatoskr hook to remove.
-    #[error("Ratatoskr hook is not installed")]
-    HookNotInstalled,
     /// A signed Tier C listing failed signature verification.
     #[error("Tier C listing signature is invalid")]
     ListingSignatureInvalid,
@@ -47,12 +44,6 @@ pub enum AdapterError {
     /// The wrapper's runtime envelope is not the listed envelope.
     #[error("Tier C terminal envelope does not match its listing")]
     EnvelopeMismatch,
-    /// Tier C cannot safely inject in this screen state and must fall back to D/E.
-    #[error("Tier C screen was not a positively recognized idle screen")]
-    TierCFallback {
-        /// The reason the screen was refused.
-        reason: TierCFallbackReason,
-    },
     /// Tier C cannot be combined with an interrupt wake.
     #[error("Tier C cannot be configured with interrupt wake")]
     InterruptNotSupported,
@@ -65,30 +56,14 @@ pub enum AdapterError {
     /// A bounded file-drop record was too large.
     #[error("file-drop record is too large")]
     RecordTooLarge,
+    /// A PTY write may have partially reached the harness; retry is unsafe.
+    #[cfg(feature = "pty")]
+    #[error("PTY write outcome is unknown")]
+    PtyWriteUncertain,
     /// The optional PTY implementation failed to create or use a terminal.
     #[cfg(feature = "pty")]
     #[error("PTY operation failed")]
     Pty,
-    /// A rule ID is needed for a prohibited combination but could not be built.
-    #[error("prohibited adapter combination")]
-    ProhibitedCombination,
-}
-
-/// Why a Tier C wrapper refused to inject.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TierCFallbackReason {
-    /// The supplied screen contains user-entered text.
-    PartialInput,
-    /// A permission prompt is awaiting a human decision.
-    PermissionPrompt,
-    /// A confirmation prompt is awaiting a human decision.
-    ConfirmationPrompt,
-    /// The harness is producing streaming output.
-    Streaming,
-    /// The complete screen did not match the listed signature.
-    UnrecognizedScreen,
-    /// The listing or installed artifact was not verified.
-    ListingMismatch,
 }
 
 impl HasOutcome for AdapterError {
@@ -98,6 +73,8 @@ impl HasOutcome for AdapterError {
             Self::Io(_) => Outcome::Failed,
             #[cfg(feature = "pty")]
             Self::Pty => Outcome::Failed,
+            #[cfg(feature = "pty")]
+            Self::PtyWriteUncertain => Outcome::OutcomeUnknown { reason: None },
             Self::InvalidClaudeSettings(_)
             | Self::InvalidCodexConfig(_)
             | Self::Codec(_)
@@ -105,21 +82,13 @@ impl HasOutcome for AdapterError {
             | Self::InvalidConfiguration(_)
             | Self::RecordTooLarge => Outcome::Malformed,
             Self::Crypto(error) => error.outcome(),
-            Self::PermissionDenied | Self::HookNotInstalled => Outcome::PolicyDenied,
+            Self::PermissionDenied => Outcome::PolicyDenied,
             Self::ListingSignatureInvalid => Outcome::SignatureInvalid,
             Self::ListingThreshold => Outcome::SignatureInvalid,
-            Self::ArtifactDigestMismatch | Self::EnvelopeMismatch => {
-                Outcome::UnsupportedForReachClass
-            }
-            Self::TierCFallback { .. } => Outcome::UnsupportedForReachClass,
-            Self::InterruptNotSupported | Self::ProhibitedCombination => {
-                // This rule is stable and is useful to callers that want to show the exact
-                // prohibition while retaining the single typed outcome vocabulary.
-                match "ADP-TIER-C-INTERRUPT".parse::<RuleId>() {
-                    Ok(rule) => Outcome::ProhibitedCombination { rule },
-                    Err(_) => Outcome::PolicyDenied,
-                }
-            }
+            Self::ArtifactDigestMismatch | Self::EnvelopeMismatch => Outcome::CapabilityAbsent,
+            // The canonical prohibited-combination ID is owned by rtk-labels, which is not
+            // implemented on this branch. Never invent a replacement RuleId.
+            Self::InterruptNotSupported => Outcome::CapabilityAbsent,
             Self::Overloaded => Outcome::Overloaded,
             Self::NotValidated => Outcome::PolicyDenied,
         }

@@ -1,15 +1,17 @@
 //! Tier C's bounded PTY wrapper.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
-use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, sha256};
+use rtk_crypto::{KeyClass, Signature, StatementClass, VerifyingKey};
 use rtk_proto::DispatchableMessage;
 use rtk_types::{Timestamp, WakeLevel};
 use serde::{Deserialize, Serialize};
 
-use crate::{AdapterError, TierCFallbackReason};
+use crate::AdapterError;
+use sha2::{Digest, Sha256};
 
 /// The terminal environment required by the Tier C listing decision.
 pub const REQUIRED_TERM: &str = "xterm-256color";
@@ -30,7 +32,6 @@ const MAX_PATTERN_FIELDS: usize = 8;
 const MAX_MATCH_STEPS: usize = 8192;
 const MAX_PATTERN_BYTES: usize = REQUIRED_COLS as usize * REQUIRED_ROWS as usize * 4;
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
-const MAX_PENDING: usize = 256;
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LISTING_SIGNATURES: usize = 16;
 
@@ -80,44 +81,36 @@ impl TerminalMode {
 pub struct TierCEnvelope {
     /// Locale supplied by the wrapper.
     pub locale: String,
-    /// Authentication mode supplied by the wrapper.
-    pub authentication_mode: String,
-    /// Configuration profile supplied by the wrapper.
-    pub configuration_profile: String,
+    /// Exact tested arguments, passed as argv. Authentication/configuration names are not
+    /// asserted independently of the real arguments the wrapper supplies.
+    pub args: Vec<String>,
     /// The fixed terminal mode.
     pub terminal_mode: TerminalMode,
 }
 
 impl TierCEnvelope {
     /// Constructs an envelope and validates its bounded fields and terminal mode.
-    pub fn new(
-        locale: impl Into<String>,
-        authentication_mode: impl Into<String>,
-        configuration_profile: impl Into<String>,
-    ) -> Result<Self, AdapterError> {
+    pub fn new(locale: impl Into<String>, args: Vec<String>) -> Result<Self, AdapterError> {
         let envelope = Self {
             locale: locale.into(),
-            authentication_mode: authentication_mode.into(),
-            configuration_profile: configuration_profile.into(),
+            args,
             terminal_mode: TerminalMode::fixed(),
         };
         envelope.validate()?;
         Ok(envelope)
     }
 
-    /// Validates all envelope fields.
     pub fn validate(&self) -> Result<(), AdapterError> {
-        for value in [
-            &self.locale,
-            &self.authentication_mode,
-            &self.configuration_profile,
-        ] {
-            if value.is_empty()
-                || value.len() > MAX_HARNESS_FIELD
-                || value.chars().any(char::is_control)
-            {
-                return Err(AdapterError::InvalidInput("Tier C envelope field"));
-            }
+        if self.locale.is_empty()
+            || self.locale.len() > MAX_HARNESS_FIELD
+            || self.locale.chars().any(char::is_control)
+            || self.args.len() > 256
+            || self
+                .args
+                .iter()
+                .any(|arg| arg.len() > MAX_MESSAGE_BYTES || arg.contains('\0'))
+        {
+            return Err(AdapterError::InvalidInput("Tier C envelope field"));
         }
         self.terminal_mode.validate()
     }
@@ -370,45 +363,14 @@ fn match_parts(
     }
 }
 
-/// The result of classifying the complete screen region.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScreenState {
-    /// The listed idle signature matched the complete region.
-    Idle,
-    /// The user has partially typed input.
-    PartialInput,
-    /// A permission prompt is visible.
-    PermissionPrompt,
-    /// A confirmation prompt is visible.
-    ConfirmationPrompt,
-    /// The harness is streaming output.
-    Streaming,
-    /// No listed signature matched.
-    Unrecognized,
-}
-
-/// The receipt emitted by Tier C after a successful write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InjectionReceipt {
-    /// Bytes were written to the harness PTY.
-    WrittenToPty,
-}
-
-/// A pure Tier C injection decision. Fallback decisions queue the message in the wrapper.
+/// Result of the actual PTY write, never a claim that a model read the message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TierCDecision {
-    /// A framed, sanitized block ready for the PTY writer.
     Injected {
-        /// The exact bytes to write.
-        bytes: Vec<u8>,
-        /// The only Tier C receipt allowed by the contract.
-        receipt: InjectionReceipt,
+        receipt: rtk_proto::ReceiptKind,
     },
-    /// No bytes were written; the message remains queued for D/E handling.
-    Fallback {
-        /// Why injection was refused.
-        reason: TierCFallbackReason,
-    },
+    /// No bytes were written; the caller leaves the message unread in its durable inbox for D/E.
+    Fallback,
 }
 
 /// A threshold-signed Tier C release listing.
@@ -426,8 +388,6 @@ pub struct TierCListing {
     pub idle_screen: ScreenPattern,
     /// Date of the release-channel record.
     pub signed_at: Timestamp,
-    /// Minimum number of distinct release signatures required.
-    pub threshold: u8,
     /// Release signatures over the unsigned listing fields.
     pub signatures: Vec<ListingSignature>,
 }
@@ -442,95 +402,9 @@ pub struct ListingSignature {
 }
 
 impl TierCListing {
-    /// Creates a one-signature listing.
-    pub fn sign(
-        harness: impl Into<String>,
-        version: impl Into<String>,
-        build_digest: [u8; 32],
-        envelope: TierCEnvelope,
-        idle_screen: ScreenPattern,
-        signed_at: Timestamp,
-        signer: &SigningKey,
-    ) -> Result<Self, AdapterError> {
-        let mut listing = Self::unsigned(
-            harness,
-            version,
-            build_digest,
-            envelope,
-            idle_screen,
-            signed_at,
-            1,
-        )?;
-        listing.signatures.push(ListingSignature {
-            signer: signer.verifying_key(),
-            signature: signer.sign(TIER_C_LISTING_STATEMENT, &listing.payload())?,
-        });
-        Ok(listing)
-    }
-
-    /// Creates a threshold-signed listing from distinct release signers.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign_threshold(
-        harness: impl Into<String>,
-        version: impl Into<String>,
-        build_digest: [u8; 32],
-        envelope: TierCEnvelope,
-        idle_screen: ScreenPattern,
-        signed_at: Timestamp,
-        threshold: u8,
-        signers: &[&SigningKey],
-    ) -> Result<Self, AdapterError> {
-        if threshold == 0 || usize::from(threshold) > signers.len() {
-            return Err(AdapterError::ListingThreshold);
-        }
-        let mut listing = Self::unsigned(
-            harness,
-            version,
-            build_digest,
-            envelope,
-            idle_screen,
-            signed_at,
-            threshold,
-        )?;
-        let mut seen = BTreeSet::new();
-        let mut signatures = Vec::with_capacity(signers.len());
-        for signer in signers {
-            if !seen.insert(signer.verifying_key().to_bytes()) {
-                return Err(AdapterError::ListingThreshold);
-            }
-            signatures.push(ListingSignature {
-                signer: signer.verifying_key(),
-                signature: signer.sign(TIER_C_LISTING_STATEMENT, &listing.payload())?,
-            });
-        }
-        listing.signatures = signatures;
-        Ok(listing)
-    }
-
-    fn unsigned(
-        harness: impl Into<String>,
-        version: impl Into<String>,
-        build_digest: [u8; 32],
-        envelope: TierCEnvelope,
-        idle_screen: ScreenPattern,
-        signed_at: Timestamp,
-        threshold: u8,
-    ) -> Result<Self, AdapterError> {
-        let listing = Self {
-            harness: harness.into(),
-            version: version.into(),
-            build_digest,
-            envelope,
-            idle_screen,
-            signed_at,
-            threshold,
-            signatures: Vec::new(),
-        };
-        listing.validate_unsigned()?;
-        Ok(listing)
-    }
-
-    fn payload(&self) -> ListingPayload<'_> {
+    /// The canonical fields signed by release tooling. Signing keys and signing policy do not
+    /// belong in the runtime; trusted pins and the minimum threshold are supplied externally.
+    pub fn signing_payload(&self) -> impl Serialize + '_ {
         ListingPayload {
             harness: &self.harness,
             version: &self.version,
@@ -538,7 +412,6 @@ impl TierCListing {
             envelope: &self.envelope,
             idle_screen: &self.idle_screen,
             signed_at: self.signed_at,
-            threshold: self.threshold,
         }
     }
 
@@ -549,7 +422,6 @@ impl TierCListing {
             || self.version.len() > MAX_HARNESS_FIELD
             || self.harness.chars().any(char::is_control)
             || self.version.chars().any(char::is_control)
-            || self.threshold == 0
         {
             return Err(AdapterError::InvalidInput("Tier C listing field"));
         }
@@ -557,51 +429,82 @@ impl TierCListing {
         self.idle_screen.validate()
     }
 
-    /// Verifies the release signature threshold and all listing fields.
-    pub fn verify(&self) -> Result<(), AdapterError> {
+    /// Verifies signatures from distinct pinned release signers and rejects future records.
+    /// This verifies only signatures, not release-log inclusion: it cannot enable Tier C.
+    pub fn verify(
+        &self,
+        pins: &[VerifyingKey],
+        threshold: usize,
+        now: Timestamp,
+    ) -> Result<(), AdapterError> {
         self.validate_unsigned()?;
-        if self.signatures.len() > MAX_LISTING_SIGNATURES
-            || usize::from(self.threshold) > self.signatures.len()
+        if self.signed_at > now {
+            return Err(AdapterError::InvalidInput("future Tier C listing"));
+        }
+        if threshold == 0
+            || threshold > MAX_LISTING_SIGNATURES
+            || self.signatures.len() > MAX_LISTING_SIGNATURES
         {
             return Err(AdapterError::ListingThreshold);
         }
-        let mut seen = BTreeSet::new();
-        let mut valid = 0usize;
+        let mut valid = BTreeSet::new();
         for signature in &self.signatures {
-            if !seen.insert(signature.signer.to_bytes()) {
-                return Err(AdapterError::ListingThreshold);
-            }
-            if signature
-                .signer
-                .verify(
-                    TIER_C_LISTING_STATEMENT,
-                    &self.payload(),
-                    &signature.signature,
-                )
-                .is_ok()
+            if pins.contains(&signature.signer)
+                && signature
+                    .signer
+                    .verify(
+                        TIER_C_LISTING_STATEMENT,
+                        &self.signing_payload(),
+                        &signature.signature,
+                    )
+                    .is_ok()
             {
-                valid = valid.saturating_add(1);
+                valid.insert(signature.signer.to_bytes());
             }
         }
-        if valid < usize::from(self.threshold) {
+        if valid.len() < threshold {
             return Err(AdapterError::ListingSignatureInvalid);
         }
         Ok(())
     }
 
-    /// Verifies the signed record and the digest of the installed harness artifact.
-    pub fn verify_artifact(&self, artifact: impl AsRef<Path>) -> Result<(), AdapterError> {
-        self.verify()?;
-        let artifact = artifact.as_ref();
-        let metadata = fs::metadata(artifact)?;
+    /// Streams the digest from one open regular file and returns its canonical absolute path.
+    /// Path-based spawn still has a residual replacement race; the installation directory must
+    /// be protected from writes by the agent. No signature or log authority is inferred here.
+    pub fn verify_artifact(&self, artifact: impl AsRef<Path>) -> Result<PathBuf, AdapterError> {
+        if !artifact.as_ref().is_absolute() {
+            return Err(AdapterError::InvalidInput("absolute harness path required"));
+        }
+        let path = fs::canonicalize(artifact)?;
+        let mut file = File::open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(AdapterError::InvalidInput(
+                "regular harness artifact required",
+            ));
+        }
         if metadata.len() > MAX_ARTIFACT_BYTES {
             return Err(AdapterError::RecordTooLarge);
         }
-        let bytes = fs::read(artifact)?;
-        if sha256(&bytes) != self.build_digest {
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            total = total.saturating_add(count as u64);
+            if total > MAX_ARTIFACT_BYTES {
+                return Err(AdapterError::RecordTooLarge);
+            }
+            hash.update(&buffer[..count]);
+        }
+        let digest: [u8; 32] = hash.finalize().into();
+        if digest != self.build_digest {
             return Err(AdapterError::ArtifactDigestMismatch);
         }
-        Ok(())
+        Ok(path)
     }
 }
 
@@ -613,108 +516,41 @@ struct ListingPayload<'a> {
     envelope: &'a TierCEnvelope,
     idle_screen: &'a ScreenPattern,
     signed_at: Timestamp,
-    threshold: u8,
 }
 
-/// A Tier C wrapper after its listing, artifact digest and runtime envelope have been verified.
+/// A wrapper whose qualification must include both pinned signatures and release-log evidence.
+/// Public construction fails closed in this build because `rtk-kt` has no release-log verifier.
 #[derive(Clone, Debug)]
 pub struct TierCWrapper {
     listing: TierCListing,
-    envelope: TierCEnvelope,
-    pending: VecDeque<String>,
+    #[cfg(all(feature = "pty", unix))]
+    artifact: PathBuf,
 }
 
 impl TierCWrapper {
-    /// Verifies a listing, artifact and envelope before allowing any injection.
     pub fn new(
         listing: TierCListing,
         artifact: impl AsRef<Path>,
-        envelope: TierCEnvelope,
+        pins: &[VerifyingKey],
+        threshold: usize,
+        now: Timestamp,
         wake_level: WakeLevel,
     ) -> Result<Self, AdapterError> {
         if wake_level == WakeLevel::Interrupt {
             return Err(AdapterError::InterruptNotSupported);
         }
+        listing.verify(pins, threshold, now)?;
         listing.verify_artifact(artifact)?;
-        if listing.envelope != envelope {
-            return Err(AdapterError::EnvelopeMismatch);
-        }
-        envelope.validate()?;
-        Ok(Self {
-            listing,
-            envelope,
-            pending: VecDeque::new(),
-        })
+        Err(AdapterError::CapabilityAbsent(
+            "Tier C release-log inclusion verification",
+        ))
     }
 
-    /// The verified listing.
     pub fn listing(&self) -> &TierCListing {
         &self.listing
     }
-
-    /// The runtime envelope.
     pub fn envelope(&self) -> &TierCEnvelope {
-        &self.envelope
-    }
-
-    /// The number of messages waiting for a Tier D/E fallback.
-    pub fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// Matches the complete screen against the listing's idle signature.
-    pub fn recognize(&self, screen: &str) -> ScreenState {
-        if self.listing.idle_screen.matches(screen).is_some() {
-            ScreenState::Idle
-        } else {
-            ScreenState::Unrecognized
-        }
-    }
-
-    /// Decides whether a message may be injected for an explicit screen state. No bytes are
-    /// written by this pure method; PtySession::inject_if_idle performs the write.
-    pub fn decide(
-        &mut self,
-        state: ScreenState,
-        screen: &str,
-        message: &DispatchableMessage,
-    ) -> Result<TierCDecision, AdapterError> {
-        let idle = state == ScreenState::Idle && self.listing.idle_screen.matches(screen).is_some();
-        if idle {
-            return Ok(TierCDecision::Injected {
-                bytes: frame_quoted_message(message)?,
-                receipt: InjectionReceipt::WrittenToPty,
-            });
-        }
-        let reason = match state {
-            ScreenState::PartialInput => TierCFallbackReason::PartialInput,
-            ScreenState::PermissionPrompt => TierCFallbackReason::PermissionPrompt,
-            ScreenState::ConfirmationPrompt => TierCFallbackReason::ConfirmationPrompt,
-            ScreenState::Streaming => TierCFallbackReason::Streaming,
-            ScreenState::Idle | ScreenState::Unrecognized => {
-                TierCFallbackReason::UnrecognizedScreen
-            }
-        };
-        if self.pending.len() >= MAX_PENDING {
-            return Err(AdapterError::Overloaded);
-        }
-        self.pending.push_back(crate::render_payload(message)?);
-        Ok(TierCDecision::Fallback { reason })
-    }
-
-    /// Recognizes the complete screen and applies the fail-closed decision.
-    pub fn decide_for_screen(
-        &mut self,
-        screen: &str,
-        message: &DispatchableMessage,
-    ) -> Result<TierCDecision, AdapterError> {
-        let state = self.recognize(screen);
-        self.decide(state, screen, message)
-    }
-
-    /// Takes the next queued message for a Tier D/E adapter.
-    pub fn pop_pending(&mut self) -> Option<String> {
-        self.pending.pop_front()
+        &self.listing.envelope
     }
 }
 
@@ -804,29 +640,31 @@ pub fn frame_quoted_message(message: &DispatchableMessage) -> Result<Vec<u8>, Ad
     Ok(frame.into_bytes())
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 mod runtime {
     use super::*;
-    use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
-    use std::io::{Read, Write};
-    use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
+    use filedescriptor::{AsRawFileDescriptor, FileDescriptor};
+    use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+    use rtk_env::Clock;
+    use rtk_types::DurationMs;
+    use std::io::{self, Write};
+    use std::sync::Arc;
 
-    const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+    const QUIET: DurationMs = DurationMs::from_millis(100);
+    const MAX_DRAIN_BYTES: usize = 4 * 1024 * 1024;
 
-    #[derive(Debug, Default)]
-    struct ReaderState {
-        bytes: Vec<u8>,
-        overflowed: bool,
-    }
-
-    /// A live wrapper-owned PTY session.
+    /// Owns the terminal emulator, nonblocking master and child. There is no detached reader
+    /// thread to hang on a grandchild's inherited slave descriptor.
     pub struct PtySession {
         wrapper: TierCWrapper,
         child: Box<dyn Child + Send + Sync>,
-        writer: Box<dyn Write + Send>,
-        reader_state: Arc<Mutex<ReaderState>>,
-        reader_join: Option<JoinHandle<()>>,
+        master: Box<dyn MasterPty + Send>,
+        io: FileDescriptor,
+        parser: vt100::Parser,
+        clock: Arc<dyn Clock>,
+        last_output: Option<Timestamp>,
+        awaiting_redraw: bool,
+        closed: bool,
     }
 
     impl std::fmt::Debug for PtySession {
@@ -836,18 +674,11 @@ mod runtime {
     }
 
     impl TierCWrapper {
-        /// Launches the listed harness in the fixed 120x40, bracketed-paste PTY envelope.
-        pub fn launch(
-            &self,
-            program: impl AsRef<Path>,
-            args: &[String],
-        ) -> Result<PtySession, AdapterError> {
-            if args.len() > 256 || args.iter().any(|arg| arg.len() > MAX_MESSAGE_BYTES) {
-                return Err(AdapterError::InvalidInput("PTY argument"));
-            }
-            self.listing.verify_artifact(program.as_ref())?;
-            let pty_system = native_pty_system();
-            let pair = pty_system
+        /// Launches the canonical artifact with the signed argv and locale. The only inherited
+        /// variables are PATH/HOME/USER; terminal, locale, geometry and paste mode are checked.
+        pub fn launch(&self, clock: Arc<dyn Clock>) -> Result<PtySession, AdapterError> {
+            let program = self.listing.verify_artifact(&self.artifact)?;
+            let pair = native_pty_system()
                 .openpty(PtySize {
                     rows: REQUIRED_ROWS,
                     cols: REQUIRED_COLS,
@@ -855,131 +686,183 @@ mod runtime {
                     pixel_height: 0,
                 })
                 .map_err(|_| AdapterError::Pty)?;
-            let program = program.as_ref();
+            let fd = pair
+                .master
+                .as_raw_fd()
+                .ok_or(AdapterError::CapabilityAbsent("nonblocking PTY"))?;
+            let mut io = FileDescriptor::dup(&fd).map_err(|_| AdapterError::Pty)?;
+            io.set_non_blocking(true).map_err(|_| AdapterError::Pty)?;
             let mut command = CommandBuilder::new(program);
-            command.args(args);
+            command.args(&self.listing.envelope.args);
+            command.env_clear();
+            for name in ["PATH", "HOME", "USER"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            // portable-pty always supplies SHELL; pin it instead of consulting passwd.
+            command.env("SHELL", "/bin/sh");
             command.env("TERM", REQUIRED_TERM);
-            command.env("RTK_BRACKETED_PASTE", "1");
-            command.env_remove("TMUX");
-            command.env_remove("STY");
-            command.env("RTK_LOCALE", &self.envelope.locale);
-            command.env(
-                "RTK_AUTHENTICATION_MODE",
-                &self.envelope.authentication_mode,
-            );
-            command.env(
-                "RTK_CONFIGURATION_PROFILE",
-                &self.envelope.configuration_profile,
-            );
+            command.env("LANG", &self.listing.envelope.locale);
+            command.env("LC_ALL", &self.listing.envelope.locale);
             let child = pair
                 .slave
                 .spawn_command(command)
                 .map_err(|_| AdapterError::Pty)?;
-            let reader = pair
-                .master
-                .try_clone_reader()
-                .map_err(|_| AdapterError::Pty)?;
-            let writer = pair.master.take_writer().map_err(|_| AdapterError::Pty)?;
-            let reader_state = Arc::new(Mutex::new(ReaderState::default()));
-            let thread_state = Arc::clone(&reader_state);
-            let reader_join = thread::Builder::new()
-                .name("rtk-adapters-pty-reader".to_owned())
-                .spawn(move || read_loop(reader, thread_state))
-                .map_err(AdapterError::Io)?;
             Ok(PtySession {
                 wrapper: self.clone(),
                 child,
-                writer,
-                reader_state,
-                reader_join: Some(reader_join),
+                master: pair.master,
+                io,
+                parser: vt100::Parser::new(REQUIRED_ROWS, REQUIRED_COLS, 0),
+                clock,
+                last_output: None,
+                awaiting_redraw: true,
+                closed: false,
             })
         }
     }
 
-    fn read_loop(mut reader: Box<dyn Read + Send>, state: Arc<Mutex<ReaderState>>) {
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    let Ok(mut state) = state.lock() else {
-                        break;
-                    };
-                    if state.bytes.len().saturating_add(read) > MAX_CAPTURE_BYTES {
-                        state.overflowed = true;
-                        let keep_from = state
-                            .bytes
-                            .len()
-                            .saturating_add(read)
-                            .saturating_sub(MAX_CAPTURE_BYTES);
-                        if keep_from < state.bytes.len() {
-                            state.bytes.drain(..keep_from);
-                        } else {
-                            state.bytes.clear();
+    impl PtySession {
+        fn pump(&mut self) -> Result<(), AdapterError> {
+            let mut buffer = [0; 8192];
+            let mut total = 0;
+            loop {
+                match self.io.read(&mut buffer) {
+                    Ok(0) => {
+                        self.closed = true;
+                        return Ok(());
+                    }
+                    Ok(n) => {
+                        self.parser.process(&buffer[..n]);
+                        self.last_output = Some(self.clock.now());
+                        self.awaiting_redraw = false;
+                        total += n;
+                        if total >= MAX_DRAIN_BYTES {
+                            self.awaiting_redraw = true;
+                            return Err(AdapterError::Overloaded);
                         }
                     }
-                    state.bytes.extend_from_slice(&chunk[..read]);
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    // Unix PTYs report EIO after the final slave closes.
+                    Err(error) if error.raw_os_error() == Some(nix::libc::EIO) => {
+                        self.closed = true;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.closed = true;
+                        return Err(error.into());
+                    }
                 }
             }
         }
-    }
 
-    impl PtySession {
-        /// Returns and clears bytes read since the last call.
-        pub fn read_available(&self) -> Result<String, AdapterError> {
-            let mut state = self.reader_state.lock().map_err(|_| AdapterError::Pty)?;
-            if state.overflowed {
-                state.overflowed = false;
-                return Err(AdapterError::RecordTooLarge);
-            }
-            let bytes = std::mem::take(&mut state.bytes);
-            String::from_utf8(bytes).map_err(|_| AdapterError::InvalidInput("PTY output UTF-8"))
+        /// Returns the current rendered screen after processing available bytes. Incomplete
+        /// UTF-8 and escape sequences remain inside the emulator across reads, never discarded.
+        pub fn read_available(&mut self) -> Result<String, AdapterError> {
+            self.pump()?;
+            Ok(self.parser.screen().contents())
         }
 
-        /// Decides and, on a positive idle recognition, writes the framed message to the PTY.
+        /// Reads the real terminal, requires a quiet complete idle screen and harness-enabled
+        /// bracketed paste, and returns a receipt only after all bytes have been written.
         pub fn inject_if_idle(
             &mut self,
-            screen: &str,
             message: &DispatchableMessage,
         ) -> Result<TierCDecision, AdapterError> {
-            let decision = self.wrapper.decide_for_screen(screen, message)?;
-            if let TierCDecision::Injected { bytes, .. } = &decision {
-                self.writer.write_all(bytes)?;
-                self.writer.flush()?;
+            self.pump()?;
+            let size = self.master.get_size().map_err(|_| AdapterError::Pty)?;
+            if !matches!(message.level(), WakeLevel::Normal | WakeLevel::Urgent)
+                || self.closed
+                || self.awaiting_redraw
+                || size.rows != REQUIRED_ROWS
+                || size.cols != REQUIRED_COLS
+                || !self.parser.screen().bracketed_paste()
+                || !self.last_output.is_some_and(|last| {
+                    self.clock
+                        .now()
+                        .checked_since(last)
+                        .is_some_and(|elapsed| elapsed >= QUIET)
+                })
+                || self
+                    .wrapper
+                    .listing
+                    .idle_screen
+                    .matches(&self.parser.screen().contents())
+                    .is_none()
+            {
+                return Ok(TierCDecision::Fallback);
             }
-            Ok(decision)
+            let bytes = frame_quoted_message(message)?;
+            self.awaiting_redraw = true;
+            if self.write_frame(&bytes).is_err() {
+                let _ = self.kill();
+                return Err(AdapterError::PtyWriteUncertain);
+            }
+            Ok(TierCDecision::Injected {
+                receipt: rtk_proto::ReceiptKind::WrittenToPty,
+            })
         }
 
-        /// Takes the next fallback message for a Tier D/E adapter.
-        pub fn pop_pending(&mut self) -> Option<String> {
-            self.wrapper.pop_pending()
+        fn write_frame(&mut self, mut bytes: &[u8]) -> Result<(), AdapterError> {
+            let mut waits = 0;
+            while !bytes.is_empty() {
+                match self.io.write(bytes) {
+                    Ok(0) => return Err(AdapterError::Pty),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && waits < 100 => {
+                        waits += 1;
+                        let mut fds = [filedescriptor::pollfd {
+                            fd: self.io.as_raw_file_descriptor(),
+                            events: filedescriptor::POLLOUT,
+                            revents: 0,
+                        }];
+                        filedescriptor::poll(&mut fds, Some(std::time::Duration::from_millis(10)))
+                            .map_err(|_| AdapterError::Pty)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(())
         }
 
-        /// Waits for the wrapped harness to exit.
         pub fn wait(&mut self) -> Result<String, AdapterError> {
             self.child
                 .wait()
-                .map(|status| status.to_string())
+                .map(|status| {
+                    self.closed = true;
+                    status.to_string()
+                })
                 .map_err(AdapterError::Io)
         }
 
-        /// Terminates the wrapped harness.
+        /// Kills and reaps the direct harness. Closing the session also closes its master; a
+        /// descendant keeping a slave open cannot block cleanup because no reader is joined.
         pub fn kill(&mut self) -> Result<(), AdapterError> {
-            self.child.kill().map_err(AdapterError::Io)
+            self.child.kill()?;
+            self.child.wait()?;
+            self.closed = true;
+            Ok(())
         }
     }
 
     impl Drop for PtySession {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            if let Some(join) = self.reader_join.take() {
-                let _ = join.join();
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
             }
+            let _ = self.child.wait();
         }
     }
-
-    pub use PtySession as PublicPtySession;
 }
 
-#[cfg(feature = "pty")]
-pub use runtime::PublicPtySession as PtySession;
+#[cfg(all(feature = "pty", unix))]
+pub use runtime::PtySession;
+
+// Fixtures below are the sole way to instantiate an unlogged wrapper. They are not compiled
+// into the library. Production construction remains closed until rtk-kt supplies log evidence.
+#[cfg(all(test, feature = "pty", unix))]
+#[path = "../tests/pty_runtime/mod.rs"]
+mod runtime_tests;

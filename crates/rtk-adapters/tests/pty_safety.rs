@@ -46,3 +46,13 @@ fn sanitizer_invariants_hold_for_arbitrary_unicode() {
         prop_assert!(!clean.contains(['\u{2028}', '\u{2029}', '\u{202e}', '\u{2066}']), "unsafe direction or line control");
     });
 }
+
+#[test]
+fn arbitrary_screen_templates_fail_closed_without_panics() {
+    use proptest::prelude::*;
+    proptest!(|(template in any::<String>(), screen in any::<String>())| {
+        if let Ok(pattern) = ScreenPattern::from_template(template, 256) {
+            let _ = pattern.matches(&screen);
+        }
+    });
+}

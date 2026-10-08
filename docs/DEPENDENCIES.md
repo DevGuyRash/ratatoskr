@@ -600,3 +600,17 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Features:** `default-features = false`; `parse` and `display`. MIT OR Apache-2.0.
 
 The adapter's `serde_json` enables `preserve_order` to retain unrelated dotfile key order. Its existing `nix` dependency uses `user` for directory ownership and `fs` for no-follow opens and per-directory writer locking; `tempfile` supplies restrictive unique atomic-write files.
+
+### `vt100`
+
+- **Why:** the Tier C wrapper needs a 120×40 terminal screen, cursor redraws, incremental UTF-8 decoding and bracketed-paste mode tracking (spec 13 §11, decision E2).
+- **Alternatives considered:** stripping ANSI sequences loses cursor semantics; `alacritty_terminal` is substantially larger for this fixed terminal region.
+- **Attack surface:** untrusted terminal bytes parsed by `vte`; screen and scrollback memory are bounded. Maintained by the vt100 Rust project; MIT licensed.
+- **Features:** `default-features = false`; optional with `pty`.
+
+### `filedescriptor`
+
+- **Why:** safely duplicates the portable-pty master and provides nonblocking reads and bounded writable-readiness waits, avoiding a reader thread that can hang on inherited slave handles.
+- **Alternatives considered:** raw fd borrowing requires first-party unsafe code; a blocking reader cannot be cancelled portably by killing only the direct child.
+- **Attack surface:** OS descriptor duplication, flags and poll wrappers from the WezTerm dependency already used by `portable-pty`; MIT licensed.
+- **Features:** `default-features = false`; Unix only, optional with `pty`.

@@ -17,7 +17,7 @@ pub mod profile;
 pub mod pty;
 pub mod skills;
 
-pub use error::{AdapterError, TierCFallbackReason};
+pub use error::AdapterError;
 pub use profile::AdapterProfile;
 
 /// Shared handle-only presentation for model-facing adapter outputs.

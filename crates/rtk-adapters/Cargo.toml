@@ -10,11 +10,13 @@ publish.workspace = true
 
 [features]
 default = []
-pty = ["dep:portable-pty"]
+pty = ["dep:portable-pty", "dep:vt100", "dep:filedescriptor"]
 
 [dependencies]
 rtk-codec.workspace = true
 rtk-crypto.workspace = true
+rtk-env.workspace = true
+sha2.workspace = true
 rtk-types.workspace = true
 rtk-proto.workspace = true
 rtk-wake.workspace = true
@@ -24,11 +26,14 @@ thiserror.workspace = true
 tempfile.workspace = true
 toml_edit.workspace = true
 portable-pty = { workspace = true, optional = true }
+vt100 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+filedescriptor = { workspace = true, optional = true }
 nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+data-encoding.workspace = true
 proptest.workspace = true
 
 [lints]
