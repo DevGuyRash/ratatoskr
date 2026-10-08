@@ -176,3 +176,47 @@ fn lifetime_leakage_ceiling_is_at_most_48_bits() {
         check_policy(policy, valid);
     }
 }
+
+#[test]
+fn bound_parameters_use_closed_rules_instead_of_json_schema() {
+    for rule in [
+        json!({"pattern":".*"}),
+        json!({"$ref":"https://example.test/schema"}),
+        json!({"kind":"boolean","pattern":".*"}),
+        json!({"kind":"arbitrary"}),
+    ] {
+        let mut policy = policy();
+        policy["bound_uses"] = json!([{"adapter":"http","operation":"get-record","parameters":{"id":rule},"charged":true,"twin":null}]);
+        check_policy(policy, false);
+    }
+    let mut policy = policy();
+    policy["bound_uses"] = json!([{"adapter":"http","operation":"get-record","parameters":{
+        "offset":{"kind":"integer","min":0,"max":100},
+        "id":{"kind":"text","max_bytes":64},
+        "format":{"kind":"enumeration","values":["json","text"]},
+        "archived":{"kind":"boolean"}
+    },"charged":true,"twin":null}]);
+    check_policy(policy.clone(), true);
+    let decoded: SecretPolicyInput = serde_json::from_value(policy.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap()["bound_uses"],
+        policy["bound_uses"]
+    );
+}
+
+#[test]
+fn process_use_clauses_pin_exact_argument_vectors() {
+    for (arguments, valid) in [
+        (json!({"const":["inspect"]}), false),
+        (json!(["inspect", 3]), false),
+        (json!([]), true),
+        (json!(["inspect", "--format", "json"]), true),
+    ] {
+        let mut policy = policy();
+        policy["contained_uses"] = json!([{"form":{"kind":"stdin"},"destination":{"kind":"executable","digest":"01".repeat(32),"arguments":arguments},"rate":{"uses":1,"per":60000}}]);
+        check_policy(policy.clone(), valid);
+        policy["contained_uses"] = json!([]);
+        policy["veiled_uses"] = json!([{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":arguments}]);
+        check_policy(policy, valid);
+    }
+}

@@ -7789,7 +7789,11 @@
               "type": "string"
             },
             "parameters": {
-              "description": "JSON Schema restrictions on the registered adapter's typed parameters."
+              "additionalProperties": {
+                "$ref": "#/$defs/SecretParameterRule"
+              },
+              "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
+              "type": "object"
             },
             "twin": {
               "anyOf": [
@@ -9148,7 +9152,11 @@
               "additionalProperties": false,
               "properties": {
                 "arguments": {
-                  "description": "JSON Schema restrictions on the executable's argument array."
+                  "description": "Exact permitted argument vector, including order.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "digest": {
                   "pattern": "^[0-9a-f]{64}$",
@@ -9246,6 +9254,86 @@
             "value_len"
           ],
           "type": "object"
+        },
+        "SecretParameterRule": {
+          "description": "Policy rules supported by the custodian; no caller-supplied patterns or schema references.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "integer",
+                  "type": "string"
+                },
+                "max": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "min": {
+                  "format": "int64",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "min",
+                "max"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "text",
+                  "type": "string"
+                },
+                "max_bytes": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "max_bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "enumeration",
+                  "type": "string"
+                },
+                "values": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "values"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "boolean",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "SecretPolicyInput": {
           "additionalProperties": false,
@@ -9790,7 +9878,11 @@
           "additionalProperties": false,
           "properties": {
             "arguments": {
-              "description": "JSON Schema restrictions on the executable's argument array."
+              "description": "Exact permitted argument vector, including order.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "executable_digest": {
               "pattern": "^[0-9a-f]{64}$",
@@ -9973,7 +10065,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/7:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -13493,7 +13585,11 @@
               "type": "string"
             },
             "parameters": {
-              "description": "JSON Schema restrictions on the registered adapter's typed parameters."
+              "additionalProperties": {
+                "$ref": "#/$defs/SecretParameterRule"
+              },
+              "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
+              "type": "object"
             },
             "twin": {
               "anyOf": [
@@ -13816,7 +13912,11 @@
               "additionalProperties": false,
               "properties": {
                 "arguments": {
-                  "description": "JSON Schema restrictions on the executable's argument array."
+                  "description": "Exact permitted argument vector, including order.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "digest": {
                   "pattern": "^[0-9a-f]{64}$",
@@ -13914,6 +14014,86 @@
             "value_len"
           ],
           "type": "object"
+        },
+        "SecretParameterRule": {
+          "description": "Policy rules supported by the custodian; no caller-supplied patterns or schema references.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "integer",
+                  "type": "string"
+                },
+                "max": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "min": {
+                  "format": "int64",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "min",
+                "max"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "text",
+                  "type": "string"
+                },
+                "max_bytes": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "max_bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "enumeration",
+                  "type": "string"
+                },
+                "values": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "values"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "boolean",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "SecretPolicyInput": {
           "additionalProperties": false,
@@ -14110,7 +14290,11 @@
           "additionalProperties": false,
           "properties": {
             "arguments": {
-              "description": "JSON Schema restrictions on the executable's argument array."
+              "description": "Exact permitted argument vector, including order.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "executable_digest": {
               "pattern": "^[0-9a-f]{64}$",
@@ -14128,7 +14312,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/3:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -14372,7 +14556,11 @@
               "type": "string"
             },
             "parameters": {
-              "description": "JSON Schema restrictions on the registered adapter's typed parameters."
+              "additionalProperties": {
+                "$ref": "#/$defs/SecretParameterRule"
+              },
+              "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
+              "type": "object"
             },
             "twin": {
               "anyOf": [
@@ -14729,7 +14917,11 @@
               "additionalProperties": false,
               "properties": {
                 "arguments": {
-                  "description": "JSON Schema restrictions on the executable's argument array."
+                  "description": "Exact permitted argument vector, including order.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "digest": {
                   "pattern": "^[0-9a-f]{64}$",
@@ -14752,6 +14944,86 @@
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "SecretParameterRule": {
+          "description": "Policy rules supported by the custodian; no caller-supplied patterns or schema references.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "integer",
+                  "type": "string"
+                },
+                "max": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "min": {
+                  "format": "int64",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "min",
+                "max"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "text",
+                  "type": "string"
+                },
+                "max_bytes": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "max_bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "enumeration",
+                  "type": "string"
+                },
+                "values": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "values"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "boolean",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "SecretPolicyInput": {
           "additionalProperties": false,
@@ -14948,7 +15220,11 @@
           "additionalProperties": false,
           "properties": {
             "arguments": {
-              "description": "JSON Schema restrictions on the executable's argument array."
+              "description": "Exact permitted argument vector, including order.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "executable_digest": {
               "pattern": "^[0-9a-f]{64}$",
@@ -14966,7 +15242,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/3:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",

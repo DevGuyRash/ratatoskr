@@ -106,8 +106,8 @@ fn endpoint_signed_operations_accept_unsigned_intent() {
                 .is_err()
         );
     }
-    let policy = json!({"bound_uses":[{"adapter":"http","operation":"get-record","parameters":{"id":{"const":"123"}},"charged":true,"twin":null}],
-        "contained_uses":[{"form":{"kind":"http-header","name":"Authorization"},"destination":{"kind":"origin","origin":"https://api.example","method":"GET","path_prefix":"/records/"},"rate":{"uses":1,"per":60000}}],"veiled_uses":[{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":{"const":["inspect"]}}],"relay_to":[],"max_relay_depth":0,"budget":{"mode":"partitioned","uses":5,"slices":[{"recipient":PrincipalId::from_bytes([6;16]),"size":5}]},"expiry":1000,"reveal":"never","acknowledgments":[],"adapter_domain":null,"require_charged":true,"high_value":false,"require_attested":false,"q_l":16});
+    let policy = json!({"bound_uses":[{"adapter":"http","operation":"get-record","parameters":{"id":{"kind":"enumeration","values":["123"]}},"charged":true,"twin":null}],
+        "contained_uses":[{"form":{"kind":"http-header","name":"Authorization"},"destination":{"kind":"origin","origin":"https://api.example","method":"GET","path_prefix":"/records/"},"rate":{"uses":1,"per":60000}}],"veiled_uses":[{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":["inspect"]}],"relay_to":[],"max_relay_depth":0,"budget":{"mode":"partitioned","uses":5,"slices":[{"recipient":PrincipalId::from_bytes([6;16]),"size":5}]},"expiry":1000,"reveal":"never","acknowledgments":[],"adapter_domain":null,"require_charged":true,"high_value":false,"require_attested":false,"q_l":16});
     check(
         "secret.put",
         json!({"metadata":{"space":space,"display_name":"service","kind":"token","origin":"import","declared_entropy_bits":128,"production":false,"creator_declares_minting":false,"policy":policy,"recipients":[PrincipalId::from_bytes([6;16])],"value_len":32}}),

@@ -4,6 +4,7 @@ use crate::schema::Via;
 use rtk_types::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -143,11 +144,21 @@ fn leakage_ceiling<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>
 pub struct BoundUseInput {
     pub adapter: String,
     pub operation: String,
-    /// JSON Schema restrictions on the registered adapter's typed parameters.
-    pub parameters: serde_json::Value,
+    /// Closed constraints intersected with the registered adapter's parameter grammar.
+    pub parameters: BTreeMap<String, SecretParameterRule>,
     pub charged: bool,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub twin: Option<SecretHandleId>,
+}
+
+/// Policy rules supported by the custodian; no caller-supplied patterns or schema references.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecretParameterRule {
+    Integer { min: i64, max: i64 },
+    Text { max_bytes: u32 },
+    Enumeration { values: Vec<String> },
+    Boolean {},
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -182,8 +193,8 @@ pub enum SecretDestination {
         #[serde(with = "hex32")]
         #[schemars(schema_with = "hex32::schema")]
         digest: [u8; 32],
-        /// JSON Schema restrictions on the executable's argument array.
-        arguments: serde_json::Value,
+        /// Exact permitted argument vector, including order.
+        arguments: Vec<String>,
     },
 }
 
@@ -194,8 +205,8 @@ pub struct VeiledUseInput {
     #[serde(with = "hex32")]
     #[schemars(schema_with = "hex32::schema")]
     pub executable_digest: [u8; 32],
-    /// JSON Schema restrictions on the executable's argument array.
-    pub arguments: serde_json::Value,
+    /// Exact permitted argument vector, including order.
+    pub arguments: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

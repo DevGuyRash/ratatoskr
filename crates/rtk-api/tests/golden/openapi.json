@@ -439,7 +439,11 @@
             "type": "string"
           },
           "parameters": {
-            "description": "JSON Schema restrictions on the registered adapter's typed parameters."
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SecretParameterRule"
+            },
+            "description": "Closed constraints intersected with the registered adapter's parameter grammar.",
+            "type": "object"
           },
           "twin": {
             "anyOf": [
@@ -12455,7 +12459,11 @@
             "additionalProperties": false,
             "properties": {
               "arguments": {
-                "description": "JSON Schema restrictions on the executable's argument array."
+                "description": "Exact permitted argument vector, including order.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "digest": {
                 "pattern": "^[0-9a-f]{64}$",
@@ -12609,6 +12617,86 @@
           "destination"
         ],
         "type": "object"
+      },
+      "SecretParameterRule": {
+        "description": "Policy rules supported by the custodian; no caller-supplied patterns or schema references.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "integer",
+                "type": "string"
+              },
+              "max": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "min": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "min",
+              "max"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "text",
+                "type": "string"
+              },
+              "max_bytes": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "max_bytes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "enumeration",
+                "type": "string"
+              },
+              "values": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "values"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "boolean",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "SecretPolicyInput": {
         "additionalProperties": false,
@@ -13979,7 +14067,11 @@
         "additionalProperties": false,
         "properties": {
           "arguments": {
-            "description": "JSON Schema restrictions on the executable's argument array."
+            "description": "Exact permitted argument vector, including order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "executable_digest": {
             "pattern": "^[0-9a-f]{64}$",
@@ -28823,7 +28915,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/7"
+                          "const": "cli.json.preflight/8"
                         }
                       }
                     }
@@ -28848,7 +28940,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/7",
+        "x-rtk-json-capability": "cli.json.preflight/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -33012,7 +33104,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.put/3"
+                          "const": "cli.json.secret.put/4"
                         }
                       }
                     }
@@ -33037,7 +33129,7 @@
         },
         "summary": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.put/3",
+        "x-rtk-json-capability": "cli.json.secret.put/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -33169,7 +33261,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.relay/3"
+                          "const": "cli.json.secret.relay/4"
                         }
                       }
                     }
@@ -33194,7 +33286,7 @@
         },
         "summary": "Relay a handle with policy intersection and budget transfer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.relay/3",
+        "x-rtk-json-capability": "cli.json.secret.relay/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
