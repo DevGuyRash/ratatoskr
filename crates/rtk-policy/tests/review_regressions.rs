@@ -78,3 +78,30 @@ fn f3_contact_and_admission_expire_and_foreign_e3_waits_for_approval() {
         ConsentResult::Ask
     );
 }
+
+#[test]
+fn link_serving_expiry_is_capped_and_unapproved_join_is_open_sealed() {
+    let mut request = LinkRequest {
+        author_allows: true,
+        level: rtk_types::LinkLevel::L1,
+        reader: rtk_types::ReachClass::R2,
+        now: Timestamp::UNIX_EPOCH,
+        expiry: Some(Timestamp::from_millis(2000)),
+        earliest_trigger: Some(Timestamp::from_millis(1000)),
+        ..Default::default()
+    };
+    assert!(evaluate_link(&OperationRegistry::core(), &request).is_err());
+    request.expiry = request.earliest_trigger;
+    assert!(evaluate_link(&OperationRegistry::core(), &request).is_ok());
+    request.earliest_trigger = None;
+    request.verb = LinkVerb::JoinGuest;
+    request.target_confidentiality = Confidentiality::Sealed;
+    request.approve_on_redeem = false;
+    assert_eq!(
+        evaluate_link(&OperationRegistry::core(), &request)
+            .unwrap()
+            .label
+            .as_deref(),
+        Some("open-sealed")
+    );
+}

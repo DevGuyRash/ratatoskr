@@ -261,7 +261,11 @@ pub fn evaluate_link(
         return Err(PolicyError::LinkForbidden(LinkForbiddenReason::NoExpiry));
     }
     if let Some(expiry) = request.expiry {
-        if expiry < request.now {
+        if expiry < request.now
+            || request
+                .earliest_trigger
+                .is_some_and(|trigger| expiry > trigger)
+        {
             return Err(PolicyError::PolicyDenied);
         }
         let parameter = match request.level {
@@ -404,10 +408,10 @@ pub fn evaluate_link(
                     label: None,
                 });
             }
-            let verdict = if matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+            let open_sealed = matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
                 && request.target_confidentiality == Confidentiality::Sealed
-                && !request.approve_on_redeem
-            {
+                && !request.approve_on_redeem;
+            let verdict = if open_sealed {
                 LinkVerdict::LabeledDowngrade("open-sealed while live".to_owned())
             } else if request.earliest_trigger.is_some() {
                 LinkVerdict::LabeledDowngrade(
@@ -418,7 +422,7 @@ pub fn evaluate_link(
             };
             Ok(LinkDecision {
                 verdict,
-                label: Some("sealed".to_owned()),
+                label: Some(if open_sealed { "open-sealed" } else { "sealed" }.to_owned()),
             })
         }
         LinkLevel::L3 => {

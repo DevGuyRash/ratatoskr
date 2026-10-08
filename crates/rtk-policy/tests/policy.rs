@@ -1422,6 +1422,7 @@ fn link_verdict_table_covers_all_normative_cells() {
     rows.push((16, base.clone(), Expected::Denied));
     base.contains_secret = false;
     base.earliest_trigger = Some(Timestamp::from_millis(3_600_000));
+    base.expiry = base.earliest_trigger;
     rows.push((
         17,
         base.clone(),
