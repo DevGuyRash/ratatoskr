@@ -10,6 +10,93 @@ fn at(ms: u64) -> Timestamp {
 const WINDOW: DurationMs = DurationMs::from_hours(24);
 const END: u64 = 100 + 24 * 3_600_000;
 
+#[test]
+fn p1_external_members_do_not_block_a_threshold_controller_change() {
+    let f = Fixture::new();
+    for external in [
+        KeyMaterial::OpenPgp {
+            fingerprint: vec![4; 20],
+            primary: vec![4; 20],
+        },
+        KeyMaterial::Passkey {
+            credential_id: vec![5],
+            cose_key: vec![6],
+        },
+    ] {
+        let set = ControllerSet::new(
+            1,
+            vec![
+                KeyMaterial::Ed25519(f.controllers[0].verifying_key()),
+                KeyMaterial::Ed25519(f.controllers[1].verifying_key()),
+                external.clone(),
+            ],
+            1,
+            2,
+        )
+        .unwrap();
+        let statement = ControllerStatement {
+            principal: f.principal,
+            signed_at: at(1),
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                proposed_at: at(1),
+                change: ControllerSetChange::RemoveKey(external.id().unwrap()),
+            },
+        };
+        let signed = SignedControllerStatement::sign_ed25519(
+            statement.clone(),
+            &[&f.controllers[0], &f.controllers[1]],
+        )
+        .unwrap();
+        let evaluate = |signed: &SignedControllerStatement| {
+            evaluate_controller_change(
+                &set,
+                signed,
+                f.principal,
+                at(100),
+                at(100),
+                WINDOW,
+                &[],
+                None,
+                None,
+                None,
+                &f.devices,
+                &[],
+                &[],
+                at(100),
+                DurationMs::from_hours(1),
+            )
+        };
+        let ControllerEvaluation::Applied(next) = evaluate(&signed).unwrap() else {
+            panic!("threshold applies")
+        };
+        assert!(!next.keys().contains(&external));
+        let before = set.clone();
+        let unbound = SignedControllerStatement {
+            statement,
+            signatures: vec![(
+                external.id().unwrap(),
+                match external {
+                    KeyMaterial::OpenPgp { .. } => ControllerSignature::OpenPgp(
+                        include_bytes!("fixtures/lifecycle-controller.asc").to_vec(),
+                    ),
+                    _ => ControllerSignature::WebAuthn {
+                        authenticator_data: vec![],
+                        client_data_json: vec![],
+                        signature: vec![],
+                    },
+                },
+            )],
+        };
+        let error = evaluate(&unbound).unwrap_err();
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&error).to_string(),
+            "policy-denied"
+        );
+        assert_eq!(set, before);
+    }
+}
+
 struct Fixture {
     principal: PrincipalId,
     controllers: Vec<SigningKey>,

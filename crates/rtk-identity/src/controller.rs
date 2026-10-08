@@ -657,13 +657,6 @@ pub fn evaluate_controller_change(
     else {
         return Err(IdentityError::Invalid("not a controller change"));
     };
-    if set
-        .keys()
-        .iter()
-        .any(|key| !matches!(key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_)))
-    {
-        return Err(IdentityError::ExternalControllerUnavailable);
-    }
     if statement.statement.principal != owner
         || *base_version != set.version()
         || *proposed_at > sequenced_at
