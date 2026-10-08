@@ -1305,17 +1305,11 @@ where
                 ) {
                     continue;
                 }
-                let shared = self.shared.clone();
-                let ping = crate::push::PushPing {
+                self.shared.push_queue.offer(crate::push::PushPing {
                     device,
                     platform,
-                    broker: shared.broker_id(),
+                    broker: self.shared.broker_id(),
                     at: now,
-                };
-                self.shared.tracker.spawn(async move {
-                    if let Err(outcome) = shared.push.ping(ping).await {
-                        tracing::debug!(%device, %outcome, "push ping not sent");
-                    }
                 });
             }
         }

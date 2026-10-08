@@ -52,6 +52,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) registry: OperationRegistry,
     pub(crate) directory: Directory,
     pub(crate) push: Arc<dyn PushDispatcher>,
+    pub(crate) push_queue: crate::push::PushQueue,
     pub(crate) push_registrations: crate::push::Registrations,
     pub(crate) limiter: RateLimiter,
     pub(crate) trust: Vec<TrustAnchor>,

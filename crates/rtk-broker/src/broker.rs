@@ -171,6 +171,7 @@ where
         let statement: SignedOperatorStatement =
             rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
+        let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         let shared = Arc::new(Shared {
             journals,
             keys: self.keys,
@@ -182,6 +183,7 @@ where
             registry: crate::policy::registry(),
             directory: Directory::default(),
             push: self.push,
+            push_queue,
             push_registrations: Registrations::default(),
             limiter: RateLimiter::new(100_000),
             trust: self.trust,
@@ -195,6 +197,12 @@ where
             postgres: self.postgres,
         });
         rebuild_directory(&shared).await;
+        let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
+        for _ in 0..PUSH_WORKERS {
+            shared
+                .tracker
+                .spawn(push_worker(shared.clone(), push_rx.clone()));
+        }
         if let Some(interval) = shared.leases.renew_interval() {
             let renewer = shared.clone();
             shared.tracker.spawn(async move {
@@ -235,6 +243,31 @@ where
             local_addr,
             report,
         })
+    }
+}
+
+/// Push workers: provider calls never run on a space actor or a connection task (§15.1).
+const PUSH_WORKERS: usize = 4;
+/// Pings waiting for a worker.
+const PUSH_QUEUE: usize = 1_024;
+
+async fn push_worker<P, J>(
+    shared: Arc<Shared<P, J>>,
+    queue: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<crate::push::PushPing>>>,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    loop {
+        let ping = tokio::select! {
+            ping = async { queue.lock().await.recv().await } => ping,
+            () = shared.cancel.cancelled() => None,
+        };
+        let Some(ping) = ping else { return };
+        shared.push_queue.taken(ping.device);
+        if let Err(outcome) = shared.push.ping(ping).await {
+            tracing::debug!(device = %ping.device, %outcome, "push ping not sent");
+        }
     }
 }
 

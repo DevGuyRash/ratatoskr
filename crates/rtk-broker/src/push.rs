@@ -11,10 +11,12 @@
 //! substituted. Real provider transports are exercised against conforming fakes (architecture
 //! §10); [`RecordingPush`] is that fake.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
+
+use tokio::sync::mpsc;
 
 use rtk_proto::BrokerId;
 use rtk_types::{DeviceId, Outcome, Timestamp};
@@ -170,5 +172,48 @@ impl Registrations {
             .unwrap_or_else(|e| e.into_inner())
             .get(&device)
             .copied()
+    }
+}
+
+/// The push worker pool's queue (§15.1: dispatch to providers runs on its own bounded pool, never
+/// on the sequencing path). A device already waiting for a ping is not queued twice (one ping
+/// says everything a second would), and a full queue drops the ping: a ping is a content-free
+/// hint, and the device fetches everything on its next connection anyway.
+pub(crate) struct PushQueue {
+    tx: mpsc::Sender<PushPing>,
+    pending: Mutex<HashSet<DeviceId>>,
+}
+
+impl PushQueue {
+    /// A queue of `capacity` pings and its receiving end, for the workers.
+    pub(crate) fn new(capacity: usize) -> (Self, mpsc::Receiver<PushPing>) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        (
+            Self {
+                tx,
+                pending: Mutex::new(HashSet::new()),
+            },
+            rx,
+        )
+    }
+
+    /// Queue a ping unless one is already waiting for the device or the queue is full.
+    pub(crate) fn offer(&self, ping: PushPing) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.insert(ping.device) {
+            return;
+        }
+        if self.tx.try_send(ping).is_err() {
+            pending.remove(&ping.device);
+            tracing::debug!(device = %ping.device, "push queue full; ping not sent");
+        }
+    }
+
+    /// A worker took the device's ping.
+    pub(crate) fn taken(&self, device: DeviceId) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&device);
     }
 }
