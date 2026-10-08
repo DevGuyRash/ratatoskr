@@ -187,6 +187,111 @@ fn divergence_digest_schema_and_input_corruption_are_reported_at_record() {
         );
     }
 }
+
+#[test]
+fn independent_driver_sink_records_replay_and_time_divergence_is_reported() {
+    use rtk_delivery::{ClaimCoordinator, QuorumStatus};
+    use rtk_env::{Clock, ManualClock, MemorySink, TraceSink};
+    use std::collections::BTreeSet;
+    let request = RequestId::from_bytes([33; 16]);
+    let clock = ManualClock::new(Timestamp::from_millis(100));
+    let sink = MemorySink::new();
+    let record = |input: Input, decision: Decision| {
+        sink.record(TraceRecord::new(
+            input.machine(),
+            rtk_codec::to_vec(&input).unwrap(),
+            rtk_codec::to_vec(&decision).unwrap(),
+            clock.now(),
+        ));
+    };
+    // This driver calls the production machine directly; it does not use TraceDriver.
+    let mut claims = ClaimCoordinator::from_stored(
+        request,
+        Generation(0),
+        None,
+        BTreeSet::new(),
+        BTreeSet::new(),
+    )
+    .unwrap();
+    claims.set_quorum(QuorumStatus::Established);
+    record(
+        Input::Claim {
+            request,
+            input: ClaimInput::Init {
+                last: Generation(0),
+                claim: None,
+                eligible: BTreeSet::new(),
+                declined: BTreeSet::new(),
+                quorum: true,
+            },
+        },
+        Decision::Unit,
+    );
+    let lease = DurationMs::from_millis(20);
+    let first = claims.acquire(d(1), clock.now(), lease).unwrap();
+    record(
+        Input::Claim {
+            request,
+            input: ClaimInput::Acquire {
+                holder: d(1),
+                lease,
+            },
+        },
+        Decision::Claim(first),
+    );
+    clock.advance(lease);
+    let second = claims.acquire(d(2), clock.now(), lease).unwrap();
+    record(
+        Input::Claim {
+            request,
+            input: ClaimInput::Acquire {
+                holder: d(2),
+                lease,
+            },
+        },
+        Decision::Claim(second),
+    );
+    let records: Vec<_> = sink
+        .records()
+        .iter()
+        .enumerate()
+        .map(|(line, r)| rtk_env::parse_line(&serde_json::to_string(r).unwrap(), line + 1).unwrap())
+        .collect();
+    assert_eq!(
+        check_trace(&records, &ReplaySecrets::new())
+            .unwrap()
+            .records,
+        3
+    );
+    let mut altered = records;
+    altered[2].at = Timestamp::from_millis(119);
+    assert!(matches!(
+        check_trace(&altered, &ReplaySecrets::new()),
+        Err(Error::Trace {
+            index: 2,
+            kind: TraceFailure::Decision
+        })
+    ));
+}
+
+#[test]
+fn oversized_trace_fields_are_refused_before_digest_or_decode() {
+    let record = TraceRecord {
+        machine: "delivery.claim".into(),
+        input: vec![0; rtk_proto::MAX_FRAME_LEN + 1],
+        input_digest: [0; 32],
+        decision: vec![],
+        at: Timestamp::UNIX_EPOCH,
+    };
+    assert!(matches!(
+        check_trace(&[record], &ReplaySecrets::new()),
+        Err(Error::Trace {
+            index: 0,
+            kind: TraceFailure::Input
+        })
+    ));
+    assert!(Canary::from_bytes(vec![0; 65_537]).is_err());
+}
 #[test]
 fn slice_transfer_survives_lost_envelope_ack_and_never_copies_count() {
     let mut budget = PartitionedBudget::new(d(1), 7);

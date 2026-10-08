@@ -23,12 +23,11 @@ impl Canary {
         }
     }
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
-        if bytes.len() < 16 {
+        let value = Zeroizing::new(bytes);
+        if !(16..=65_536).contains(&value.len()) {
             return Err(Error::Malformed);
         }
-        Ok(Self {
-            value: Zeroizing::new(bytes),
-        })
+        Ok(Self { value })
     }
     /// Scan raw, base64, base64url, hex and percent-encoded occurrences without returning them.
     pub fn scan(&self, bytes: &[u8]) -> Result<(), Error> {

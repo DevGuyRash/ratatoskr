@@ -67,7 +67,7 @@ impl Message {
                 triggers: BurnClass::new([trigger]),
                 hide_until_floor: false,
             },
-            retention_class: envelope.retention.clone(),
+            retention_class: envelope.retention,
             effect_class: None,
             idempotency_key: IdempotencyKey([3; 16]),
             content_commitment: ContentCommitment([0; 32]),

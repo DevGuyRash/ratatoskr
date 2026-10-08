@@ -765,11 +765,11 @@ pub fn check_trace(records: &[TraceRecord], private: &ReplaySecrets) -> Result<T
     let mut machines = Machines::default();
     for (index, record) in records.iter().enumerate() {
         let fail = |kind| Error::Trace { index, kind };
+        if record.input.len() > LIMITS.max_size || record.decision.len() > LIMITS.max_size {
+            return Err(fail(TraceFailure::Input));
+        }
         if !record.digest_matches() {
             return Err(fail(TraceFailure::Digest));
-        }
-        if record.decision.len() > LIMITS.max_size {
-            return Err(fail(TraceFailure::Input));
         }
         let input: Input = rtk_codec::from_slice_with_limits(&record.input, LIMITS)
             .map_err(|_| fail(TraceFailure::Input))?;
