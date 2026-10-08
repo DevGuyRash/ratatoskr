@@ -1582,9 +1582,9 @@ fn recovery_veto_survives_replay_after_the_window() {
     )
     .unwrap();
     let veto = Signed::sign(
-        RecoveryVeto {
+        DeviceControllerVeto {
             principal,
-            event: event.digest().unwrap(),
+            change: event.digest().unwrap(),
         },
         &device_key,
     )
@@ -1600,6 +1600,26 @@ fn recovery_veto_survives_replay_after_the_window() {
         .unwrap(),
         RecoveryDecision::Vetoed
     );
+    for veto_at in [
+        event.window_ends(),
+        event
+            .window_ends()
+            .saturating_add(DurationMs::from_millis(1)),
+    ] {
+        assert!(matches!(
+            evaluate_recovery(
+                event.clone(),
+                event
+                    .window_ends()
+                    .saturating_add(DurationMs::from_millis(1)),
+                Some((&veto, veto_at)),
+                None,
+                &device_set
+            )
+            .unwrap(),
+            RecoveryDecision::Applied(_)
+        ));
+    }
     assert!(matches!(
         evaluate_recovery(
             event,

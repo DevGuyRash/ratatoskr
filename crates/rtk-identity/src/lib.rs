@@ -78,7 +78,7 @@ pub use pairing::pairing;
 pub use recovery::{
     KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore, RecoveryDecision,
     RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner, RecoverySignerId,
-    RecoveryVeto, SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
+    SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
     member_visible_text_named, recovery_device_replacement_event, recovery_event,
     safe_rejoin_decision,
 };
@@ -121,7 +121,6 @@ mod invariants {
             crate::org::ORG_ROOT_ROTATION_SIGNER,
             crate::org::IDENTITY_AUTHORITY_KEY,
             crate::org::ORG_ROOT_COMPROMISE,
-            crate::recovery::RECOVERY_VETO,
             crate::rotation::DEVICE_KEY_ROTATION,
         ];
         let tags = classes

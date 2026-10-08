@@ -33,12 +33,12 @@ pub const IDENTITY_AUTHORITY_CONTROLLER_VETO: rtk_crypto::StatementClass =
         "ratatoskr.identity.controller-authority-veto",
         KeyClass::IdentityAuthority,
     );
-/// Device veto over a pending controller change.
+/// Device veto over a pending controller operation or recovery event.
 pub const DEVICE_CONTROLLER_VETO: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
     "ratatoskr.identity.device-controller-veto",
     KeyClass::Device,
 );
-/// Recovery-signer veto over a pending controller change.
+/// Recovery-signer veto over a pending controller operation or recovery event.
 pub const RECOVERY_CONTROLLER_VETO: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
     "ratatoskr.identity.recovery-controller-veto",
     KeyClass::RecoverySigner,
@@ -272,6 +272,27 @@ pub fn valid_controller_signature_count(
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
 ) -> Result<usize, IdentityError> {
+    Ok(valid_controller_signers(
+        set,
+        statement,
+        bindings,
+        now,
+        sequenced_at,
+        kt_head_at,
+        kt_max_staleness,
+    )?
+    .len())
+}
+
+fn valid_controller_signers(
+    set: &WireControllerSet,
+    statement: &SignedControllerStatement,
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+) -> Result<Vec<ControllerKeyId>, IdentityError> {
     let mut counted = BTreeSet::new();
     for key in set.keys() {
         let Ok(id) = key.id() else { continue };
@@ -298,7 +319,7 @@ pub fn valid_controller_signature_count(
         }
         counted.insert(id);
     }
-    Ok(counted.len())
+    Ok(counted.into_iter().collect())
 }
 
 /// Applies a validated set change and bumps the version.  Signatures and threshold policy are
@@ -466,7 +487,7 @@ fn has_authority_veto(
         .map_err(|_| IdentityError::SignatureInvalid)
 }
 
-fn has_device_veto(
+pub(crate) fn has_device_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
     veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
@@ -557,7 +578,7 @@ pub fn evaluate_controller_change(
     if device_set.principal() != owner {
         return Err(IdentityError::NotAdmitted);
     }
-    let count = valid_controller_signature_count(
+    let signer_ids = valid_controller_signers(
         set,
         statement,
         bindings,
@@ -566,19 +587,11 @@ pub fn evaluate_controller_change(
         kt_head_at,
         kt_max_staleness,
     )?;
+    let count = signer_ids.len();
     let change_digest = statement
         .digest()
         .map_err(|_| IdentityError::Invalid("statement digest"))?;
-    let signer_ids = statement
-        .signatures
-        .iter()
-        .map(|(id, _)| *id)
-        .filter(|id| {
-            set.keys()
-                .iter()
-                .any(|key| key.id().ok().as_ref() == Some(id))
-        })
-        .collect::<Vec<_>>();
+
     if pending.iter().any(|open| {
         open.digest != change_digest
             && open.principal == owner
@@ -722,7 +735,7 @@ pub fn evaluate_high_risk_statement(
     if statement.statement.principal != owner || statement.statement.signed_at > sequenced_at {
         return Err(IdentityError::PolicyDenied);
     }
-    let count = valid_controller_signature_count(
+    let signer_ids = valid_controller_signers(
         set,
         statement,
         bindings,
@@ -731,11 +744,8 @@ pub fn evaluate_high_risk_statement(
         kt_head_at,
         kt_max_staleness,
     )?;
-    let signer_ids = statement
-        .signatures
-        .iter()
-        .map(|(id, _)| *id)
-        .collect::<Vec<_>>();
+
+    let count = signer_ids.len();
     let digest = statement
         .digest()
         .map_err(|_| IdentityError::Invalid("statement digest"))?;
@@ -787,7 +797,7 @@ pub fn evaluate_high_risk_statement(
         base_version: set.version(),
         proposed_at: sequenced_at,
         window_ends,
-        signers: statement.signatures.iter().map(|(id, _)| *id).collect(),
+        signers: signer_ids,
     }))
 }
 

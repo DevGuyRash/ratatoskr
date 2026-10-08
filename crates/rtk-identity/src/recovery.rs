@@ -1,30 +1,12 @@
 //! Recovery signer/code use, objection windows and safe-rejoin decisions.
 
-use rtk_crypto::{KeyClass, Rng, StatementClass, VerifyingKey};
+use rtk_crypto::{KeyClass, Rng, VerifyingKey};
 use rtk_proto::{Signed, Statement};
 use rtk_types::{DeviceId, DurationMs, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::IdentityError;
-
-/// Device-signed recovery-event veto.
-pub const RECOVERY_VETO: StatementClass =
-    StatementClass::new("ratatoskr.identity.recovery-veto", KeyClass::Device);
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryVeto {
-    /// Principal whose event is vetoed.
-    pub principal: PrincipalId,
-    /// Event digest.
-    pub event: [u8; 32],
-}
-
-impl Statement for RecoveryVeto {
-    fn statement_class(&self) -> StatementClass {
-        RECOVERY_VETO
-    }
-}
 
 /// A high-entropy recovery code.  It has no `Debug`, `Display`, or serialization implementation.
 pub struct RecoveryCode(Zeroizing<Vec<u8>>);
@@ -318,7 +300,7 @@ pub enum RecoveryDecision {
 pub fn evaluate_recovery(
     event: RecoveryEvent,
     now: Timestamp,
-    veto: Option<(&Signed<RecoveryVeto>, Timestamp)>,
+    veto: Option<(&Signed<crate::controller::DeviceControllerVeto>, Timestamp)>,
     recovery_veto: Option<(
         &Signed<crate::controller::RecoveryControllerVeto>,
         Timestamp,
@@ -330,15 +312,8 @@ pub fn evaluate_recovery(
     }
     let digest = event.digest()?;
     let window = event.sequenced_at..event.window_ends;
-    let vetoed = veto.is_some_and(|(signed, veto_at)| {
-        window.contains(&veto_at)
-            && veto_at <= now
-            && signed.statement.principal == event.principal
-            && signed.statement.event == digest
-            && device_set
-                .active_device_keys()
-                .any(|key| signed.verify(&key).is_ok())
-    });
+    let vetoed =
+        crate::controller::has_device_veto(event.principal, digest, veto, device_set, now, &window);
     if vetoed
         || crate::controller::has_recovery_veto(
             event.principal,

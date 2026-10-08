@@ -466,3 +466,134 @@ fn threshold_changes_apply_immediately_and_removal_clamps_both_thresholds() {
         );
     }
 }
+
+#[test]
+fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
+    let f = Fixture::new();
+    let set = f.set(3, 1, 2);
+    for high_risk in [false, true] {
+        let mut statement = if high_risk {
+            f.high_risk(1)
+        } else {
+            f.change(1)
+        };
+        statement.signatures.push((
+            KeyMaterial::Ed25519(f.controllers[1].verifying_key())
+                .id()
+                .unwrap(),
+            ControllerSignature::Ed25519(Signature::from_bytes(&[0; 64])),
+        ));
+        let veto = SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal: f.principal,
+                signed_at: at(150),
+                body: ControllerStatementBody::Veto {
+                    change: statement.digest().unwrap(),
+                },
+            },
+            &[&f.controllers[1]],
+        )
+        .unwrap();
+        if high_risk {
+            assert_eq!(
+                evaluate_high_risk_statement(
+                    &set,
+                    &statement,
+                    f.principal,
+                    at(200),
+                    at(100),
+                    WINDOW,
+                    &[(veto, at(150))],
+                    None,
+                    None,
+                    None,
+                    &f.devices,
+                    &[],
+                    &[],
+                    at(200),
+                    DurationMs::from_hours(1)
+                )
+                .unwrap(),
+                StatementEvaluation::Vetoed
+            );
+            let StatementEvaluation::Pending(pending) = evaluate_high_risk_statement(
+                &set,
+                &statement,
+                f.principal,
+                at(200),
+                at(100),
+                WINDOW,
+                &[],
+                None,
+                None,
+                None,
+                &f.devices,
+                &[],
+                &[],
+                at(200),
+                DurationMs::from_hours(1),
+            )
+            .unwrap() else {
+                panic!("one verified signer opens a window")
+            };
+            assert_eq!(
+                pending.signers,
+                vec![
+                    KeyMaterial::Ed25519(f.controllers[0].verifying_key())
+                        .id()
+                        .unwrap()
+                ]
+            );
+        } else {
+            assert_eq!(
+                evaluate_controller_change(
+                    &set,
+                    &statement,
+                    f.principal,
+                    at(200),
+                    at(100),
+                    WINDOW,
+                    &[(veto, at(150))],
+                    None,
+                    None,
+                    None,
+                    &f.devices,
+                    &[],
+                    &[],
+                    at(200),
+                    DurationMs::from_hours(1)
+                )
+                .unwrap(),
+                ControllerEvaluation::Vetoed
+            );
+            let ControllerEvaluation::Pending(pending) = evaluate_controller_change(
+                &set,
+                &statement,
+                f.principal,
+                at(200),
+                at(100),
+                WINDOW,
+                &[],
+                None,
+                None,
+                None,
+                &f.devices,
+                &[],
+                &[],
+                at(200),
+                DurationMs::from_hours(1),
+            )
+            .unwrap() else {
+                panic!("one verified signer opens a window")
+            };
+            assert_eq!(
+                pending.signers,
+                vec![
+                    KeyMaterial::Ed25519(f.controllers[0].verifying_key())
+                        .id()
+                        .unwrap()
+                ]
+            );
+        }
+    }
+}
