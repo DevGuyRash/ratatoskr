@@ -532,20 +532,7 @@ impl HostContext {
                 Some(Outcome::OutcomeUnknown { reason: None }),
             ),
         };
-        if let Some(e) = self
-            .inner
-            .control
-            .lock()
-            .map_err(|_| Error::Host)?
-            .effects
-            .get_mut(&attempt.record.attempt_id)
-        {
-            e.status = status;
-            e.outcome = outcome.clone();
-        }
-        // If cancelled, the durable started record remains for the reconciler. A
-        // failed outcome append never turns the call into a retryable success.
-        let recorded = self.wait(gateway.finish(&attempt, status));
+        let recorded = self.finish_effect(&gateway, &attempt, status, outcome.clone());
         if let Err(e) = result {
             return Err(e);
         }
@@ -589,21 +576,7 @@ impl HostContext {
         } else {
             OutcomeStatus::Unknown
         };
-        if let Some(e) = self
-            .inner
-            .control
-            .lock()
-            .map_err(|_| Error::Host)?
-            .effects
-            .get_mut(&attempt.record.attempt_id)
-        {
-            e.status = status;
-            e.outcome = result
-                .as_ref()
-                .err()
-                .map(|_| Outcome::OutcomeUnknown { reason: None });
-        }
-        let recorded = self.wait(gateway.finish(&attempt, status));
+        let recorded = self.finish_effect(&gateway, &attempt, status, result.as_ref().err().map(|_| Outcome::OutcomeUnknown { reason: None }));
         let output = result?;
         recorded?;
         if output.len() > request.response_limit as usize {
@@ -611,6 +584,20 @@ impl HostContext {
         }
         self.capability(&cap)?;
         self.resource(cap, Resource::Buffer(output))
+    }
+    fn finish_effect(&mut self, gateway: &Arc<dyn HostGateway>, attempt: &JournaledAttempt, status: OutcomeStatus, outcome: Option<Outcome>) -> Result<()> {
+        // A cancelled or failed append leaves the original unknown report intact.
+        self.wait(gateway.finish(attempt, status))?;
+        let mut control = self.inner.control.lock().map_err(|_| Error::Host)?;
+        if status == OutcomeStatus::Unknown {
+            if let Some(report) = control.effects.get_mut(&attempt.record.attempt_id) {
+                report.status = status;
+                report.outcome = outcome;
+            }
+        } else if control.effects.remove(&attempt.record.attempt_id).is_some() {
+            self.meter.release_retained(EFFECT_REPORT_BYTES)?;
+        }
+        Ok(())
     }
     fn begin_effect(
         &mut self,

@@ -30,6 +30,7 @@ struct Journal {
     started: Mutex<Vec<AttemptRecord>>,
     finished: Mutex<Vec<OutcomeStatus>>,
     deny: bool,
+    fail_finish: bool,
     unproven: bool,
     block_classifier: Option<Arc<NativeBlock>>,
     block_begin: Option<Arc<BeginBlock>>,
@@ -110,6 +111,7 @@ impl HostGateway for Journal {
     }
     fn finish<'a>(&'a self, _: &'a JournaledAttempt, status: OutcomeStatus) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            if self.fail_finish { return Err(Error::Refused(Outcome::JournalUnavailable)); }
             self.finished.lock().unwrap().push(status);
             Ok(())
         })
@@ -330,8 +332,8 @@ async fn pinned_tls_request_is_journaled_and_dns_changes_are_revalidated() {
         let report = inst
             .hot_swap(replacement, vec![], None, DurationMs::ZERO)
             .unwrap();
-        assert_eq!(report.effects.len(), 2);
-        assert_eq!(report.effects[0].attempt.effect_class, EffectClass::E3);
+        assert!(report.effects.is_empty());
+        assert_eq!(inst.usage().unwrap().host_allocation, 0);
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -592,6 +594,7 @@ async fn report_slot_is_reserved_before_durable_begin() {
     });
     let journal = Arc::new(Journal {
         block_begin: Some(block.clone()),
+        fail_finish: true,
         ..Journal::default()
     });
     let services = HostServices {
@@ -704,4 +707,23 @@ async fn uncooperative_native_service_leaves_instance_closed_after_quiesce_timeo
     assert!(pending.await.unwrap().is_err());
     server.await.unwrap();
     assert_eq!(inst.active_invocations().unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn definitive_effects_release_report_slots_without_acknowledgment() {
+    let tls = Tls::new();
+    let origin = "https://sink.test";
+    let journal = Arc::new(Journal::default());
+    let mut budgets = Budgets::default();
+    budgets.instance.external_requests = 400;
+    let inst = instance(&WasmiHost::new(), origin, &NetworkRequest { destination: format!("{origin}/api"), body: vec![], response_limit: 16 }, HostServices {
+        network: Some(tls.network(origin, dns(vec![vec!["127.0.0.1".parse().unwrap()]]), false)),
+        gateway: Some(journal.clone()), async_runtime: Some(tokio::runtime::Handle::current()), ..HostServices::default()
+    }, budgets);
+    for _ in 0..300 {
+        let error = call(&inst).await.err().unwrap();
+        assert_ne!(error.outcome(), Outcome::Overloaded);
+        assert_eq!(inst.usage().unwrap().host_allocation, 0);
+    }
+    assert_eq!(journal.finished.lock().unwrap().len(), 300);
 }
