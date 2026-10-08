@@ -504,10 +504,15 @@ impl DeviceSet {
             .find(|(_, device)| device.active && device.current_key == *signer)
             .map(|(id, _)| Admitter::Device(*id))
             .ok_or(IdentityError::NotAdmitted)?;
-        if self.initial_recovery_key == Some(rotation.new_key) || self.entries.iter().any(|entry| {
-            matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation(previous)
-                if previous.statement.rotated_at >= rotation.rotated_at || previous.statement.new_key == rotation.new_key)
-        }) { return Err(IdentityError::DeviceSetConflict); }
+        let reused = self.initial_recovery_key == Some(rotation.new_key)
+            || self.entries.iter().any(|entry| {
+                matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation(previous)
+                    if previous.statement.rotated_at >= rotation.rotated_at
+                        || previous.statement.new_key == rotation.new_key)
+            });
+        if reused {
+            return Err(IdentityError::DeviceSetConflict);
+        }
         self.recovery_key = Some(rotation.new_key);
         self.entries.push(DeviceSetEntry {
             kind: DeviceSetEntryKind::RecoveryKeyRotation(signed),
