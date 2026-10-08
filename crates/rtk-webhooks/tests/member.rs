@@ -83,6 +83,43 @@ async fn own_member_frames_are_identical_to_wss_and_cursor_controls_retry() {
         )
         .is_err()
     );
+    // Each recipient field is independently bound under the same pinned broker key. Keep
+    // request bytes/path and every other binding field valid so another check cannot mask it.
+    for field in ["principal", "device", "session"] {
+        let mut other = binding();
+        match field {
+            "principal" => other.principal = rtk_types::PrincipalId::from_bytes([9; 16]),
+            "device" => other.device = rtk_types::DeviceId::from_bytes([9; 16]),
+            "session" => other.session = SessionId([9; 16]),
+            _ => unreachable!(),
+        }
+        let mut cache = ReplayCache::new(10).unwrap();
+        assert_eq!(
+            verify_request(
+                &proof,
+                &other,
+                "POST",
+                "/hook",
+                &wss,
+                f.clock.now(),
+                &mut cache
+            )
+            .unwrap_err()
+            .outcome(),
+            rtk_types::Outcome::SignatureInvalid,
+            "wrong {field} must reject the proof",
+        );
+        verify_request(
+            &proof,
+            &binding(),
+            "POST",
+            "/hook",
+            &wss,
+            f.clock.now(),
+            &mut cache,
+        )
+        .unwrap();
+    }
     let mut cache = ReplayCache::new(10).unwrap();
     verify_request(
         &proof,
