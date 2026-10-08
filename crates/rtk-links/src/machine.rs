@@ -477,10 +477,12 @@ pub fn prepare(
     };
     let scope_digest = declaration.confirmation_scope()?;
     if operation.ceremony_required && authority.confirmed_scope != Some(scope_digest) {
-        let digest = scope_digest;
         let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        return Err(Error::ceremony(ProposalId::from_bytes(id)));
+        id.copy_from_slice(&scope_digest[..16]);
+        return Err(Error {
+            confirmation_scope: Some(scope_digest),
+            ..Error::ceremony(ProposalId::from_bytes(id))
+        });
     }
     let scope_digest = declaration.scope.digest()?;
     if operation.approval_required && authority.approved_scope != Some(scope_digest) {

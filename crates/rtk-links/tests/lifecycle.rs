@@ -304,7 +304,7 @@ fn only_policy_required_l3_creation_needs_approval_and_ceremony() {
             .outcome(),
         Outcome::CeremonyRequired
     );
-    auth.confirmed_scope = Some(plan.declaration().confirmation_scope().unwrap());
+    auth.confirmed_scope = missing.confirmation_scope;
     assert_eq!(
         prepare(s.clone(), &auth, NOW, &registry())
             .err()
@@ -339,6 +339,7 @@ fn forbidden_links_are_refused_before_requesting_a_ceremony() {
         let error = prepare(s, &auth, NOW, &registry()).err().unwrap();
         assert_eq!(error.outcome(), Outcome::PolicyDenied);
         assert_eq!(error.proposal, None);
+        assert_eq!(error.confirmation_scope, None);
     }
 }
 
@@ -349,14 +350,21 @@ fn creation_proposals_bind_the_gateway_and_absolute_expiry() {
     let mut auth = authority();
     auth.approval_required = true;
     auth.confirmed_scope = None;
-    let original = prepare(s.clone(), &auth, NOW, &registry())
-        .err()
-        .unwrap()
-        .proposal
-        .unwrap();
-    let draft = prepare(s.clone(), &authority(), NOW, &registry()).unwrap();
-    auth.confirmed_scope = Some(draft.declaration().confirmation_scope().unwrap());
-    assert!(prepare(s.clone(), &auth, NOW, &registry()).is_ok());
+    let missing = prepare(s.clone(), &auth, NOW, &registry()).err().unwrap();
+    assert_eq!(missing.outcome(), Outcome::CeremonyRequired);
+    let original = missing.proposal.unwrap();
+    let scope = missing.confirmation_scope.unwrap();
+    assert_eq!(original.as_bytes(), &scope[..16]);
+    auth.confirmed_scope = Some(scope);
+    // The error supplies the whole binding; no retry with approval_required cleared.
+    let draft = prepare(
+        s.clone(),
+        &auth,
+        NOW.saturating_add(DurationMs::from_millis(1)),
+        &registry(),
+    )
+    .unwrap();
+    assert_eq!(draft.declaration().confirmation_scope().unwrap(), scope);
     let mut different_level = draft.declaration().clone();
     different_level.level = LinkLevel::L2;
     assert_ne!(

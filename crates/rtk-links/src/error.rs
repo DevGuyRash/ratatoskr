@@ -1,12 +1,16 @@
 use rtk_types::{HasOutcome, Outcome};
 
-/// Errors contain only fixed diagnostic labels, never URLs, keys or decrypted content.
+/// Errors contain fixed diagnostic labels and non-secret ceremony bindings, never URLs,
+/// keys or decrypted content.
 #[derive(Debug, thiserror::Error)]
 #[error("{outcome}: {reason}")]
 pub struct Error {
     pub outcome: Outcome,
     pub reason: &'static str,
     pub proposal: Option<rtk_types::ProposalId>,
+    /// Full `Declaration::confirmation_scope()` for a creation ceremony. The runner confirms
+    /// this digest and retries with the same absolute expiry, without clearing policy gates.
+    pub confirmation_scope: Option<[u8; 32]>,
 }
 
 impl Error {
@@ -15,6 +19,7 @@ impl Error {
             outcome,
             reason,
             proposal: None,
+            confirmation_scope: None,
         }
     }
     pub(crate) fn ceremony(id: rtk_types::ProposalId) -> Self {
@@ -22,6 +27,7 @@ impl Error {
             outcome: Outcome::CeremonyRequired,
             reason: "human ceremony required",
             proposal: Some(id),
+            confirmation_scope: None,
         }
     }
     pub(crate) fn malformed() -> Self {
