@@ -17,7 +17,7 @@ use rtk_identity::{
     KtAdmissionEvidence, OrgRoot, TicketIssuer,
 };
 use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
-use rtk_policy::{SpaceTemplate, TemplateDocument};
+use rtk_policy::{OperationDescriptor, OperationRegistry, Right, SpaceTemplate, TemplateDocument};
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
     FeedHead, KtTreeHead, PrincipalCredential, PrincipalKind, Signed,
@@ -28,8 +28,8 @@ use rtk_sdk::{
 };
 use rtk_store::{EndpointStore, SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::{
-    ClientClass, DeviceId, DurationMs, Generation, KeyCustody, OrgId, PrincipalId, SpaceId,
-    Timestamp,
+    ClientClass, DeviceId, DurationMs, E3Stance, EffectClass, Generation, KeyCustody, OpClass,
+    OrgId, PrincipalId, SpaceId, Timestamp,
 };
 
 pub use broker::TestBroker;
@@ -135,6 +135,7 @@ impl Pki {
             pool: self.pool.clone(),
             profiles: self.approved(),
             trust: self.trust(),
+            operations: operations(),
         }
     }
 
@@ -206,6 +207,47 @@ impl Pki {
             self.pool.clone(),
         )
     }
+}
+
+/// An E2 extension operation: an external system that keeps idempotency keys durably for
+/// 30 days and answers lookups by key.
+pub const CHARGE_E2: &str = "billing.charge";
+/// An E3 extension operation with the default `at-most-once` stance.
+pub const NOTIFY_E3: &str = "pager.notify";
+
+/// The deployment's operation registry: the core operations plus the test deployment's
+/// declared extension operations.
+pub fn operations() -> OperationRegistry {
+    let mut registry = OperationRegistry::core();
+    let mut charge = OperationDescriptor::new(
+        CHARGE_E2,
+        "billing.charge/1",
+        [Right::new(CHARGE_E2).unwrap()],
+        OpClass::Act,
+        EffectClass::E2,
+        E3Stance::AtMostOnce,
+        false,
+        false,
+    )
+    .unwrap();
+    charge.external_retention_window = Some(DurationMs::from_days(30));
+    registry.register(charge).unwrap();
+    registry
+        .register(
+            OperationDescriptor::new(
+                NOTIFY_E3,
+                "pager.notify/1",
+                [Right::new(NOTIFY_E3).unwrap()],
+                OpClass::Act,
+                EffectClass::E3,
+                E3Stance::AtMostOnce,
+                false,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    registry
 }
 
 /// One enrolled endpoint.

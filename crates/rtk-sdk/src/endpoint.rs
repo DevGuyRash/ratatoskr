@@ -37,6 +37,10 @@ pub struct EndpointConfig {
     pub profiles: ApprovedProfiles,
     /// Pinned keys.
     pub trust: TrustAnchors,
+    /// The deployment's operation registry: the core operations and the namespaced extension
+    /// operations it declares, each with its classes (§6.4, §10.2). Members of a space check
+    /// each other's headers against it, so they share one.
+    pub operations: OperationRegistry,
 }
 
 /// Keys the endpoint trusts without asking anyone.
@@ -278,7 +282,7 @@ impl Endpoint {
                 crypto: RustCrypto::default(),
                 profiles: config.profiles,
                 supported: supported(),
-                registry: OperationRegistry::core(),
+                registry: config.operations,
                 trust: config.trust,
                 changes,
                 startup: Mutex::new(startup),
