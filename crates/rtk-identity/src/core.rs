@@ -524,12 +524,39 @@ impl DeviceSet {
         rotation: crate::rotation::DeviceKeyRotation,
     ) -> Result<(), IdentityError> {
         rotation.verify()?;
-        let Some(device) = self.devices.get_mut(&rotation.device) else {
+        let Some(device) = self.devices.get(&rotation.device) else {
             return Err(IdentityError::NotAdmitted);
         };
         if !device.active || device.current_key != rotation.old_key {
             return Err(IdentityError::NotAdmitted);
         }
+
+        let last_rotation = self
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                DeviceSetEntryKind::DeviceKeyRotation(previous)
+                    if previous.device == rotation.device =>
+                {
+                    Some(previous.rotated_at)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(device.certificate.issued_at);
+        let reused = rotation.rotated_at <= last_rotation
+            || rotation.new_key == device.certificate.device_key
+            || self.entries.iter().any(|entry| {
+                matches!(&entry.kind, DeviceSetEntryKind::DeviceKeyRotation(previous)
+                    if previous.device == rotation.device && previous.new_key == rotation.new_key)
+            });
+        if reused {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        let device = self
+            .devices
+            .get_mut(&rotation.device)
+            .ok_or(IdentityError::NotAdmitted)?;
         device.current_key = rotation.new_key;
         self.entries.push(DeviceSetEntry {
             kind: DeviceSetEntryKind::DeviceKeyRotation(rotation),
@@ -537,6 +564,23 @@ impl DeviceSet {
             position: self.entries.len() as u64,
         });
         Ok(())
+    }
+
+    pub(crate) fn device_key_at(&self, device: DeviceId, at: Timestamp) -> Option<VerifyingKey> {
+        let device_record = self.devices.get(&device)?;
+        if at < device_record.certificate.issued_at {
+            return None;
+        }
+        let mut key = device_record.certificate.device_key;
+        for entry in &self.entries {
+            if let DeviceSetEntryKind::DeviceKeyRotation(rotation) = &entry.kind
+                && rotation.device == device
+                && rotation.rotated_at <= at
+            {
+                key = rotation.new_key;
+            }
+        }
+        Some(key)
     }
 
     /// Advances a device generation.  Regressions are refused, which is the endpoint-side part
@@ -590,11 +634,19 @@ pub fn verify_custodian_key_certificate(
     signed: &Signed<CustodianKeyCertificate>,
     device: &DeviceCertificate,
 ) -> Result<CustodianKeyCertificate, IdentityError> {
+    verify_custodian_key_certificate_with_key(signed, device.device, &device.device_key)
+}
+
+pub(crate) fn verify_custodian_key_certificate_with_key(
+    signed: &Signed<CustodianKeyCertificate>,
+    device: DeviceId,
+    key: &VerifyingKey,
+) -> Result<CustodianKeyCertificate, IdentityError> {
     let certificate = signed
-        .verify(&device.device_key)
+        .verify(key)
         .map_err(|_| IdentityError::SignatureInvalid)?
         .clone();
-    if certificate.device != device.device {
+    if certificate.device != device {
         return Err(IdentityError::Invalid("custodian certificate device"));
     }
     Ok(certificate)

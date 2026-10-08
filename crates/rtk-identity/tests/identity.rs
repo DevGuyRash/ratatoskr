@@ -1508,6 +1508,25 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
     )
     .unwrap();
     assert!(set.apply_device_key_rotation(forged).is_err());
+
+    let backward =
+        DeviceKeyRotation::sign(device, &new, old.verifying_key(), Timestamp::from_millis(3))
+            .unwrap();
+    assert_eq!(
+        set.apply_device_key_rotation(backward),
+        Err(IdentityError::DeviceSetConflict)
+    );
+    let reused =
+        DeviceKeyRotation::sign(device, &new, new.verifying_key(), Timestamp::from_millis(4))
+            .unwrap();
+    assert_eq!(
+        set.apply_device_key_rotation(reused),
+        Err(IdentityError::DeviceSetConflict)
+    );
+    assert_eq!(
+        set.device(device).unwrap().current_key(),
+        new.verifying_key()
+    );
 }
 
 #[test]
@@ -1542,10 +1561,11 @@ fn custodian_rotation_requires_the_authenticated_device_certificate() {
     };
     let new = CustodianKeyCertificate {
         custodian_key: rtk_crypto::X25519Public::from_bytes([2; 32]),
+        issued_at: Timestamp::from_millis(2),
         ..old.clone()
     };
     let rotation = CustodianKeyRotation {
-        old: Signed::sign(old, &new_device_key).unwrap(),
+        old: Signed::sign(old, &device_key).unwrap(),
         new: Signed::sign(new, &new_device_key).unwrap(),
         device_certificate: signed_device_certificate,
         spent_counters: vec![1, 3, 5],

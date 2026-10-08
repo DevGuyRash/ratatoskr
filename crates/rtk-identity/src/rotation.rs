@@ -102,15 +102,29 @@ pub struct CustodianKeyRotation {
 impl CustodianKeyRotation {
     /// Validates the local rotation and returns preserved slice counters.
     pub fn apply(&self, device_set: &crate::core::DeviceSet) -> Result<Vec<u64>, IdentityError> {
-        let device_certificate = device_set.verify_current_device(
-            &self.device_certificate,
-            &device_set
-                .device(self.device_certificate.statement.device)
-                .ok_or(IdentityError::NotAdmitted)?
-                .current_key(),
+        let device_id = self.device_certificate.statement.device;
+        let current_key = device_set
+            .device(device_id)
+            .ok_or(IdentityError::NotAdmitted)?
+            .current_key();
+        let device_certificate =
+            device_set.verify_current_device(&self.device_certificate, &current_key)?;
+        let old_key = device_set
+            .device_key_at(device_id, self.old.statement.issued_at)
+            .ok_or(IdentityError::NotAdmitted)?;
+        let new_key = device_set
+            .device_key_at(device_id, self.new.statement.issued_at)
+            .ok_or(IdentityError::NotAdmitted)?;
+        let old = crate::core::verify_custodian_key_certificate_with_key(
+            &self.old,
+            device_certificate.device,
+            &old_key,
         )?;
-        let old = crate::core::verify_custodian_key_certificate(&self.old, &device_certificate)?;
-        let new = crate::core::verify_custodian_key_certificate(&self.new, &device_certificate)?;
+        let new = crate::core::verify_custodian_key_certificate_with_key(
+            &self.new,
+            device_certificate.device,
+            &new_key,
+        )?;
         if old.device != new.device || old.custodian_key == new.custodian_key {
             return Err(IdentityError::PolicyDenied);
         }
