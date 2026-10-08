@@ -1,0 +1,363 @@
+//! Spaces and membership (§4.3, §6.1, §6.11, §20): locked direct and note-to-self spaces admit
+//! only their locked principals; growth is shown before the next send, pauses agent automation,
+//! and under `expansion: hold` needs a ceremony from a human; threads are opaque to the broker;
+//! pairing is unavailable in this build.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{Member, Pki, WAIT, direct_space, eventually, introduce, join};
+use rtk_crypto::KeyStore;
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Payload, PrincipalKind,
+    Signed, TextPayload,
+};
+use rtk_sdk::{BrokerClient, Compose, DEVICE_KEY, JoinDecision, SpaceKind};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, WakeLevel};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_space_admits_only_its_two_principals_and_a_solo_space_only_its_owner() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 161, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 162, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 163, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    // `rtk dm bob` reuses it; a re-issued principal is someone else and finds nothing.
+    assert_eq!(
+        alice.endpoint.direct_space(bob.principal).await.unwrap(),
+        Some(space)
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .direct_space(PrincipalId::from_bytes([0xEE; 16]))
+            .await
+            .unwrap(),
+        None
+    );
+
+    // A third principal cannot be invited (T-ADM-7)...
+    let refused = alice
+        .endpoint
+        .invite(space, carol.principal)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    // ...nor admitted through an offer answering another invitation: admission check (e).
+    let admission = pki.committer_admission(space, carol.principal, &alice);
+    alice
+        .endpoint
+        .record_committer_admission(admission)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let mut forged = invitation.clone();
+    forged.statement.invitee = carol.principal;
+    assert!(carol.endpoint.consider_invitation(forged).await.is_err());
+    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(invitation).await.unwrap()
+    else {
+        panic!("bob consents");
+    };
+    let mut offer = *offer;
+    let carol_cert = carol.endpoint.identity().await.unwrap().certificate;
+    offer.certificate = carol_cert;
+    assert!(alice.endpoint.admit(offer).await.is_err());
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(
+        info.members,
+        BTreeSet::from([alice.principal, bob.principal])
+    );
+
+    // Note-to-self: only its owner.
+    let solo = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let refused = alice
+        .endpoint
+        .invite(solo, bob.principal)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let solo_info = alice.endpoint.space_info(solo).await.unwrap();
+    assert_eq!(solo_info.kind, SpaceKind::Solo);
+    assert_eq!(solo_info.members, BTreeSet::from([alice.principal]));
+    // A direct space needs a different peer; a group template cannot make a locked space.
+    assert!(
+        alice
+            .endpoint
+            .create_space(
+                pki.template(SpaceTemplate::Team),
+                SpaceKind::Direct {
+                    peer: bob.principal
+                },
+            )
+            .await
+            .is_err()
+    );
+    a.close().await;
+    b.close().await;
+}
+
+/// Alice's team space with Bob (human) and Carol (agent); Dave then joins, a growth both see.
+struct Team {
+    pki: Pki,
+    alice: Member,
+    bob: Member,
+    carol: Member,
+    clients: Vec<BrokerClient>,
+    space: rtk_types::SpaceId,
+}
+
+async fn team_with_growth() -> Team {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 165, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 166, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 167, PrincipalKind::Agent).await;
+    let dave = Member::enroll(&pki, 168, PrincipalKind::Agent).await;
+    for (x, y) in [
+        (&alice, &bob),
+        (&alice, &carol),
+        (&alice, &dave),
+        (&bob, &carol),
+        (&bob, &dave),
+        (&carol, &dave),
+    ] {
+        introduce(x, y).await;
+    }
+    let clients: Vec<BrokerClient> = [&alice, &bob, &carol, &dave]
+        .into_iter()
+        .map(|m| BrokerClient::start(m.endpoint.clone(), broker.connector()))
+        .collect();
+    for client in &clients {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &bob, space).await;
+    let carol_admission = pki.committer_admission(space, carol.principal, &alice);
+    bob.endpoint
+        .record_committer_admission(carol_admission)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &carol, space).await;
+    for member in [&bob, &carol] {
+        let admission = pki.committer_admission(space, dave.principal, &alice);
+        member
+            .endpoint
+            .record_committer_admission(admission)
+            .await
+            .unwrap();
+    }
+    // Bob and Carol acknowledge what they have seen so far, then Dave joins.
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    for member in [&bob, &carol] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+    }
+    carol
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &dave, space).await;
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    for member in [&bob, &carol] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+    }
+    let _ = dave;
+    Team {
+        pki,
+        alice,
+        bob,
+        carol,
+        clients,
+        space,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn growth_is_shown_before_the_next_send_and_held_until_a_human_confirms_it() {
+    let team = team_with_growth().await;
+    let (bob, space) = (&team.bob, team.space);
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+
+    // T-ADM-13/14: exactly what changed, and the send waits under `expansion: hold`.
+    let changes = bob.endpoint.membership_changes(space).await.unwrap();
+    let dave_device = changes
+        .added
+        .iter()
+        .find(|cert| cert.principal != team.carol.principal)
+        .map(|cert| cert.device)
+        .expect("the new device is its own event");
+    assert!(changes.rendered.contains(&dave_device.to_string()));
+    let proposal = changes.proposal.clone().expect("a growth proposal");
+    let held = bob
+        .endpoint
+        .send_text(space, thread, "hello all".into())
+        .await
+        .unwrap_err();
+    assert_eq!(held.outcome(), Outcome::CeremonyRequired);
+    // A human's acknowledgment without a ceremony is the same refusal.
+    let refused = bob
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CeremonyRequired);
+
+    // Confirmed on a separate device over exactly the rendered change.
+    let key = bob.keystore.signing_key(DEVICE_KEY).unwrap().unwrap();
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: CeremonyClass::DestinationGrowth,
+            decision: CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
+            channel: CeremonyChannel::SeparateDevice,
+            device: bob.device,
+            confirmed_at: bob.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    bob.endpoint
+        .acknowledge_membership(space, Some(confirmation))
+        .await
+        .unwrap();
+    assert!(
+        bob.endpoint
+            .membership_changes(space)
+            .await
+            .unwrap()
+            .added
+            .is_empty()
+    );
+    let id = bob
+        .endpoint
+        .send_text(space, thread, "hello all".into())
+        .await
+        .unwrap();
+    team.clients[1].wait_accepted(id, WAIT).await.unwrap();
+    for client in team.clients {
+        client.close().await;
+    }
+    let _ = (&team.pki, &team.alice);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn growth_pauses_agent_automation_until_its_policy_acknowledges_it() {
+    let team = team_with_growth().await;
+    let (alice, carol, space) = (&team.alice, &team.carol, team.space);
+    assert!(carol.endpoint.automation_paused(space).await.unwrap());
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "work for you".into(),
+            supersedes: None,
+        }),
+    );
+    compose.wake = WakeLevel::Normal;
+    compose.wake_targets = BTreeSet::from([carol.principal]);
+    let id = alice.endpoint.send(compose).await.unwrap();
+    team.clients[0].wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    // UX-20: the warning pauses automation; nothing is consumed meanwhile.
+    assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+    // The agent's own policy validates the change: automation resumes with the held message.
+    carol
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    assert!(!carol.endpoint.automation_paused(space).await.unwrap());
+    let dispatched = carol.endpoint.next_dispatch().await.unwrap().unwrap();
+    assert_eq!(dispatched.message, message);
+    for client in team.clients {
+        client.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thread_titles_stay_sealed_and_pairing_is_unavailable() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 171, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 172, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let title = "quarterly-numbers-0451";
+    let thread = alice
+        .endpoint
+        .create_thread(space, title.into())
+        .await
+        .unwrap();
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "in the thread".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint.thread_title(space, thread).await.unwrap(),
+        Some(title.to_owned())
+    );
+    assert_eq!(
+        bob.endpoint
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .thread,
+        thread
+    );
+    // The broker holds the opaque thread ID and never the title.
+    for item in broker.log(space).await {
+        let stored = rtk_codec::to_vec(&item).unwrap();
+        assert!(
+            !stored
+                .windows(title.len())
+                .any(|window| window == title.as_bytes())
+        );
+    }
+    // D1: pairing codes are unavailable in this build, with the typed refusal, and never
+    // offered in negotiation.
+    let refused = alice.endpoint.pair().unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
+    a.close().await;
+    b.close().await;
+}
