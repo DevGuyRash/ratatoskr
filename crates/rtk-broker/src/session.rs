@@ -279,7 +279,7 @@ impl Sessions {
             // requests here (§18.1).
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        verify_certificate(shared, &prove.certificate, now)?;
+        verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
         if shared
             .is_revoked(certificate.principal, certificate.device)
             .await?
@@ -418,7 +418,7 @@ impl Sessions {
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        verify_certificate(shared, &certificate, now)?;
+        verify_certificate(shared, &certificate, &verified, now, origin.is_some()).await?;
         if shared
             .is_revoked(statement.principal, statement.device)
             .await?
@@ -555,52 +555,96 @@ where
     Err(BrokerError::refused(Outcome::NotAdmitted))
 }
 
-/// Check the device certificate's signature under its admitting key: the device itself for a
-/// first device, the org's identity authority for an org-enrolled device, and otherwise the
-/// admitting device's key from the principal's KT entry.
-pub(crate) fn verify_certificate<P, J>(
-    shared: &Shared<P, J>,
+/// Authenticate a device as one of its principal's admitted devices, with exactly the key its
+/// certificate names (§4.1, §4.3): a certificate is only as good as the authority behind its
+/// binding of device, key and principal, and a self-signed one alone proves nothing about whose
+/// device it is.
+///
+/// - When the hosted KT log has an entry for the principal, its device set is the authenticated
+///   state of which devices and keys exist (the identity authority publishes it, §7.6): the
+///   certificate must be listed there exactly, whoever admitted it (the device itself, another
+///   device, the recovery signer, or the org's enrollment service).
+/// - Without an entry, only a certificate the org's identity authority signed itself (org
+///   enrollment of an agent or service, §4.2) authenticates the binding.
+/// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
+///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
+///
+/// The certificate's signature is checked wherever the admitting key is known here.
+pub(crate) async fn verify_certificate<P, J>(
+    shared: &Arc<Shared<P, J>>,
     certificate: &Signed<rtk_proto::DeviceCertificate>,
+    credential: &rtk_proto::PrincipalCredential,
     now: Timestamp,
+    vouched: bool,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let refused = || BrokerError::refused(Outcome::NotAdmitted);
     let statement = &certificate.statement;
+    if statement.principal != credential.principal_id {
+        return Err(refused());
+    }
+    let principal = statement.principal;
+    let kt = shared.clone();
+    let entry = run_compute(shared, move || Ok(kt.kt.entry(principal))).await?;
+    if let Some(entry) = &entry
+        && !entry.devices.iter().any(|listed| listed == statement)
+    {
+        return Err(refused());
+    }
+    let listed = entry.is_some() || vouched;
     match statement.admitted_by {
+        rtk_proto::Admitter::OrgEnrollment(org) => {
+            // The org's enrollment service admits only its own agents and services.
+            if org != credential.org
+                || !matches!(
+                    credential.kind,
+                    rtk_proto::PrincipalKind::Agent | rtk_proto::PrincipalKind::Service
+                )
+            {
+                return Err(refused());
+            }
+            let anchor = shared.anchor(org).ok_or_else(refused)?;
+            anchor
+                .authorities
+                .iter()
+                .any(|authority| {
+                    authority.issued_at <= now
+                        && now < authority.expiry
+                        && certificate.verify(&authority.key).is_ok()
+                })
+                .then_some(())
+                .ok_or_else(refused)
+        }
+        _ if !listed => Err(refused()),
         rtk_proto::Admitter::Device(admitter) if admitter == statement.device => {
             certificate.verify(&statement.device_key)?;
             Ok(())
         }
-        rtk_proto::Admitter::OrgEnrollment(org) => {
-            let anchor = shared
-                .anchor(org)
-                .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
-            let valid = anchor.authorities.iter().any(|authority| {
-                authority.issued_at <= now
-                    && now < authority.expiry
-                    && certificate.verify(&authority.key).is_ok()
-            });
-            valid
-                .then_some(())
-                .ok_or(BrokerError::refused(Outcome::NotAdmitted))
-        }
         rtk_proto::Admitter::Device(admitter) => {
-            let entry = shared
-                .kt
-                .entry(statement.principal)
-                .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
-            let key = entry
-                .devices
-                .iter()
-                .find(|cert| cert.device == admitter)
-                .map(|cert| cert.device_key)
-                .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
-            certificate.verify(&key)?;
-            Ok(())
+            let key = entry.as_ref().and_then(|entry| {
+                entry
+                    .devices
+                    .iter()
+                    .find(|cert| cert.device == admitter)
+                    .map(|cert| cert.device_key)
+            });
+            match key {
+                Some(key) => {
+                    certificate.verify(&key)?;
+                    Ok(())
+                }
+                // The home broker checked the admitter's signature against its KT.
+                None if vouched => Ok(()),
+                None => Err(refused()),
+            }
         }
-        rtk_proto::Admitter::RecoverySigner(_) => Err(BrokerError::refused(Outcome::NotAdmitted)),
+        // The recovery signer's key is not published; the KT listing (or the home broker)
+        // vouches for the admission.
+        rtk_proto::Admitter::RecoverySigner(signer) if signer == principal => Ok(()),
+        rtk_proto::Admitter::RecoverySigner(_) => Err(refused()),
     }
 }
 

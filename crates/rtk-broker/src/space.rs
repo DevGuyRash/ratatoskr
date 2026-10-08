@@ -645,7 +645,9 @@ where
         }
     }
 
-    /// The caller's roster entry; a non-member gets the uniform not-found (§13.9).
+    /// The caller's roster entry; a non-member gets the uniform not-found (§13.9). The entry
+    /// binds the device to the key its admitting commit named: a session of the same device ID
+    /// with any other key is not that member until a commit admits the new key.
     fn member(&self, caller: &Caller) -> BrokerResult<&RosterEntry> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -653,7 +655,7 @@ where
         self.roster
             .members
             .get(&caller.device)
-            .filter(|entry| entry.principal == caller.principal)
+            .filter(|entry| entry.principal == caller.principal && entry.key() == caller.key)
             .ok_or_else(BrokerError::not_found)
     }
 

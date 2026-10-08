@@ -23,6 +23,7 @@ on_both! {
     https_requests_need_a_fresh_proof_inside_the_replay_window => https_proofs;
     a_nonce_is_remembered_while_its_proof_is_valid => nonce_memory;
     each_path_binds_the_session_its_own_way => channel_bindings;
+    a_device_key_is_authenticated_by_its_principals_device_set => device_authentication;
     two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
     https_holds_each_frame_to_the_frame_limit => https_frame_limit;
@@ -311,6 +312,209 @@ async fn channel_bindings(env: Env) {
         evil.establish(&env.org.browser()).await.err(),
         Some(Outcome::PolicyDenied)
     );
+    broker.stop().await;
+}
+
+/// A session is proof of possession of a device key the principal's admitted device set names
+/// (§4.1, §4.3, §4.9). A public principal credential and a self-signed certificate prove nothing:
+/// reusing a victim's credential with the victim's device ID and another key, or with a new
+/// device ID, is refused `not-admitted`, on WSS and HTTPS, as is a certificate another org's
+/// enrollment service signed for this org's principal. A human's devices are authenticated by
+/// the KT device set the identity authority publishes, whoever admitted them (the device
+/// itself, another device, the recovery signer), and an unlisted one is refused. A space's
+/// roster binds each device to the key that was admitted: a re-keyed certificate for the same
+/// device ID is not that member.
+async fn device_authentication(env: Env) {
+    let other_org = Org::new(false);
+    let broker = env
+        .start(Start {
+            trust: Some(vec![env.org.anchor.clone(), other_org.anchor.clone()]),
+            ..Start::default()
+        })
+        .await;
+    let victim_id = env.org.identity();
+    let member_id = env.org.identity();
+    let mut victim = Client::connect(broker.addr, &env.ca, &victim_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let (space, _) = space_with(&mut victim, &mut [&mut member]).await;
+
+    let attacker_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let impostor = |device: rtk_types::DeviceId| Identity {
+        principal: victim_id.principal,
+        device,
+        certificate: certificate(
+            victim_id.principal,
+            device,
+            &attacker_key,
+            rtk_proto::Admitter::Device(device),
+            &attacker_key,
+        ),
+        key: attacker_key.clone(),
+        credential: victim_id.credential.clone(),
+    };
+    let same_device = impostor(victim_id.device);
+    let new_device = impostor(rtk_types::DeviceId::from_bytes(random16()));
+    for id in [&same_device, &new_device] {
+        assert_eq!(
+            Client::establish(broker.addr, &env.ca, id, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::NotAdmitted),
+            "a self-signed certificate"
+        );
+        let mut https = Https::new(broker.addr, &env.ca);
+        assert_eq!(https.establish(id).await.err(), Some(Outcome::NotAdmitted));
+    }
+    let cross_org = Identity {
+        certificate: other_org.enrolled(
+            victim_id.principal,
+            victim_id.device,
+            &attacker_key,
+            rtk_types::ClientClass::Native,
+        ),
+        ..same_device.clone()
+    };
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &cross_org, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted),
+        "another org's enrollment service admits only its own principals"
+    );
+    let reply = member
+        .call(&message(&member_id, space, 1, &Spec::text(), b"still ours"))
+        .await;
+    open_or_refusal::<SendAccepted>(&reply).unwrap();
+    victim.close().await;
+
+    // A human's devices: in the KT device set or not at all.
+    let human = rtk_types::PrincipalId::from_bytes(random16());
+    let credential = env.org.credential(human, rtk_proto::PrincipalKind::Human);
+    let device = |key: &SigningKey, admitted_by, signer: &SigningKey| {
+        let id = rtk_types::DeviceId::from_bytes(random16());
+        let admitted_by = match admitted_by {
+            None => rtk_proto::Admitter::Device(id),
+            Some(admitter) => admitter,
+        };
+        Identity {
+            principal: human,
+            device: id,
+            certificate: certificate(human, id, key, admitted_by, signer),
+            key: key.clone(),
+            credential: credential.clone(),
+        }
+    };
+    let laptop_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let laptop = device(&laptop_key, None, &laptop_key);
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &laptop, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted),
+        "a first device is nobody's until the identity authority publishes it"
+    );
+    let phone_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let phone = device(
+        &phone_key,
+        Some(rtk_proto::Admitter::Device(laptop.device)),
+        &laptop_key,
+    );
+    let recovery = SigningKey::generate(&mut OsRng, KeyClass::RecoverySigner);
+    let spare_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let spare = device(
+        &spare_key,
+        Some(rtk_proto::Admitter::RecoverySigner(human)),
+        &recovery,
+    );
+    broker.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(human),
+        kt_entry_of(
+            human,
+            &credential,
+            &[&laptop.certificate, &phone.certificate, &spare.certificate],
+        ),
+    );
+    let mut laptop_session = Client::connect(broker.addr, &env.ca, &laptop).await;
+    let human_space = create_space(&mut laptop_session).await;
+    let phone_session = Client::connect(broker.addr, &env.ca, &phone).await;
+    phone_session.close().await;
+    let spare_session = Client::connect(broker.addr, &env.ca, &spare).await;
+    spare_session.close().await;
+    let unlisted_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let unlisted = device(&unlisted_key, None, &unlisted_key);
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &unlisted, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted),
+        "a device the KT device set does not name"
+    );
+    let enrolled_human = Identity {
+        certificate: env.org.enrolled(
+            human,
+            unlisted.device,
+            &unlisted_key,
+            rtk_types::ClientClass::Native,
+        ),
+        ..unlisted.clone()
+    };
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &enrolled_human, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted),
+        "the enrollment service admits agents and services, never a human"
+    );
+    laptop_session.close().await;
+
+    // The KT now names the laptop with another key: a session with it authenticates, but the
+    // space's roster still binds the laptop to the key it was admitted with.
+    let rekeyed_key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let rekeyed = Identity {
+        certificate: certificate(
+            human,
+            laptop.device,
+            &rekeyed_key,
+            rtk_proto::Admitter::Device(laptop.device),
+            &rekeyed_key,
+        ),
+        key: rekeyed_key.clone(),
+        ..laptop.clone()
+    };
+    broker.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(human),
+        kt_entry_of(
+            human,
+            &credential,
+            &[&rekeyed.certificate, &phone.certificate],
+        ),
+    );
+    let mut rekeyed_session = Client::connect(broker.addr, &env.ca, &rekeyed).await;
+    let reply = rekeyed_session
+        .call(&message(&rekeyed, human_space, 0, &Spec::text(), b"am I?"))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::NotFound,
+        "not the admitted member"
+    );
+    let read = rekeyed_session
+        .call(&rtk_proto::CursorRead {
+            space: human_space,
+            after: rtk_types::Seq(0),
+            max: 8,
+        })
+        .await;
+    assert_eq!(refused(&read), Outcome::NotFound);
+    rekeyed_session.close().await;
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &spare, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted),
+        "a device the current device set dropped"
+    );
+    member.close().await;
     broker.stop().await;
 }
 

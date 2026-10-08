@@ -147,27 +147,31 @@ impl Org {
         )
     }
 
-    /// A new principal's device of `class`.
+    /// A new principal's device of `class`: an org-managed agent, whose device certificate the
+    /// org's enrollment service signs (§4.2), so the broker authenticates it without a KT entry.
     pub fn device_of_class(&self, principal: PrincipalId, class: ClientClass) -> Identity {
         let device = DeviceId::from_bytes(random16());
         let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
-        let certificate = Signed::sign(
-            DeviceCertificate {
-                device,
-                principal,
-                device_key: key.verifying_key(),
-                client_class: class,
-                key_custody: KeyCustody::PrincipalHeld,
-                admitted_by: Admitter::Device(device),
-                issued_at: Timestamp::UNIX_EPOCH,
-            },
-            &key,
-        )
-        .unwrap();
-        let credential = Signed::sign(
+        Identity {
+            principal,
+            device,
+            certificate: self.enrolled(principal, device, &key, class),
+            key,
+            credential: self.credential(principal, PrincipalKind::Agent),
+        }
+    }
+
+    /// A principal credential of `kind` for `principal`, issued by this org's identity
+    /// authority.
+    pub fn credential(
+        &self,
+        principal: PrincipalId,
+        kind: PrincipalKind,
+    ) -> Signed<PrincipalCredential> {
+        Signed::sign(
             PrincipalCredential {
                 principal_id: principal,
-                kind: PrincipalKind::Agent,
+                kind,
                 org: self.id,
                 handle: None,
                 controller_set: None,
@@ -176,14 +180,70 @@ impl Org {
             },
             &self.authority,
         )
-        .unwrap();
-        Identity {
-            principal,
+        .unwrap()
+    }
+
+    /// A device certificate for `key`, admitted by this org's enrollment service.
+    pub fn enrolled(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        key: &SigningKey,
+        class: ClientClass,
+    ) -> Signed<DeviceCertificate> {
+        Signed::sign(
+            DeviceCertificate {
+                device,
+                principal,
+                device_key: key.verifying_key(),
+                client_class: class,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::OrgEnrollment(self.id),
+                issued_at: Timestamp::UNIX_EPOCH,
+            },
+            &self.authority,
+        )
+        .unwrap()
+    }
+}
+
+/// A device certificate for `key` admitted by `admitted_by` and signed by `signer` (the device
+/// itself for a first device, another device or the recovery signer otherwise).
+pub fn certificate(
+    principal: PrincipalId,
+    device: DeviceId,
+    key: &SigningKey,
+    admitted_by: Admitter,
+    signer: &SigningKey,
+) -> Signed<DeviceCertificate> {
+    Signed::sign(
+        DeviceCertificate {
             device,
-            key,
-            certificate,
-            credential,
-        }
+            principal,
+            device_key: key.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by,
+            issued_at: Timestamp::UNIX_EPOCH,
+        },
+        signer,
+    )
+    .unwrap()
+}
+
+/// A KT entry for `principal` whose device set is `devices`.
+pub fn kt_entry_of(
+    principal: PrincipalId,
+    credential: &Signed<PrincipalCredential>,
+    devices: &[&Signed<DeviceCertificate>],
+) -> rtk_kt::KtEntry {
+    rtk_kt::KtEntry {
+        principal,
+        devices: devices.iter().map(|cert| cert.statement.clone()).collect(),
+        custodian_keys: Vec::new(),
+        credentials: vec![credential.statement.clone()],
+        controller_set: None,
+        attributes: Vec::new(),
     }
 }
 
