@@ -239,8 +239,6 @@ pub enum RecoveryAuthority {
     RecoverySigner,
     /// Identity-authority re-identification.
     IdentityAuthority,
-    /// Organization escrow/archive authority.
-    OrgEscrow,
 }
 
 /// Checks the exact authority allowed for each loss case. Content scope remains with the driver,

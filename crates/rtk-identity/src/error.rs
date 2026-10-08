@@ -39,9 +39,6 @@ pub enum IdentityError {
     /// The workspace is bound to another machine.
     #[error("workspace machine binding mismatch")]
     MachineBindingMismatch,
-    /// A second live session used the same device key.
-    #[error("device-duplicate")]
-    DeviceDuplicate,
     /// A principal or device was not admitted to the requested scope.
     #[error("not-admitted")]
     NotAdmitted,
@@ -66,12 +63,6 @@ pub enum IdentityError {
     /// A duplicate or conflicting append would violate an authenticated chain.
     #[error("device-set conflict")]
     DeviceSetConflict,
-    /// The broker's record is older than endpoint evidence.
-    #[error("broker-record-regressed")]
-    BrokerRecordRegressed,
-    /// A restored endpoint cannot establish complete execution evidence.
-    #[error("outcome-unknown: evidence-gap")]
-    EvidenceGap,
     /// A role or key material is not valid for the requested role.
     #[error("policy-denied")]
     PolicyDenied,
@@ -90,7 +81,6 @@ impl HasOutcome for IdentityError {
             | IdentityError::NotAdmitted
             | IdentityError::DeviceSetConflict => Outcome::NotAdmitted,
             IdentityError::MachineBindingMismatch => Outcome::PolicyDenied,
-            IdentityError::DeviceDuplicate => Outcome::DeviceDuplicate,
             IdentityError::PolicyInputStale => Outcome::PolicyInputStale,
             IdentityError::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
@@ -99,10 +89,6 @@ impl HasOutcome for IdentityError {
             IdentityError::SeparationRequired => Outcome::SeparationRequired,
             IdentityError::HandleUnavailable => Outcome::HandleUnavailable,
             IdentityError::HandleRetired => Outcome::HandleRetired,
-            IdentityError::BrokerRecordRegressed => Outcome::BrokerRecordRegressed,
-            IdentityError::EvidenceGap => Outcome::OutcomeUnknown {
-                reason: Some(rtk_types::UnknownReason::EvidenceGap),
-            },
             IdentityError::PolicyDenied => Outcome::PolicyDenied,
             IdentityError::PairingUnavailable => Outcome::CapabilityAbsent,
         }

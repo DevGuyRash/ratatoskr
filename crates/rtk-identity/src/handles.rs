@@ -275,27 +275,7 @@ impl<'a> HandleNamespace<'a> {
         now: Timestamp,
         duration: DurationMs,
     ) -> Result<(), IdentityError> {
-        if duration > DurationMs::from_days(90) {
-            return Err(IdentityError::PolicyDenied);
-        }
-        let handle = self.parse_own(old)?;
-        let Some(record) = self.records.get_mut(&handle.as_str()) else {
-            return Err(IdentityError::HandleRetired);
-        };
-        match &mut record.status {
-            HandleStatus::Retired {
-                former_principal,
-                forward,
-            } if former_principal.is_some_and(|id| id == principal) => {
-                *forward = Some(HandleForward {
-                    principal,
-                    org: self.org.clone(),
-                    until: now.saturating_add(duration),
-                });
-                Ok(())
-            }
-            _ => Err(IdentityError::PolicyDenied),
-        }
+        self.publish_cross_org_forward(old, principal, &self.org.clone(), now, duration)
     }
 
     /// Publishes a bounded forward to a successor in another organization after the old principal
@@ -840,16 +820,7 @@ impl ExternalRoleBinding {
         if !attestation_verified {
             return Err(IdentityError::SignatureInvalid);
         }
-        Self::new(
-            principal,
-            role,
-            attestation.key.clone(),
-            attestation.validity_start,
-            attestation.expiry,
-            status_high_water,
-            attestation,
-            external_key_expiry,
-        )
+        Self::new(role, status_high_water, attestation, external_key_expiry)
     }
 
     /// Creates a binding for an SSH or OpenPGP external key after adopted verification of both
@@ -898,16 +869,7 @@ impl ExternalRoleBinding {
         if !verified {
             return Err(IdentityError::SignatureInvalid);
         }
-        Self::new(
-            principal,
-            role,
-            attestation.key.clone(),
-            attestation.validity_start,
-            attestation.expiry,
-            status_high_water,
-            attestation,
-            external_key_expiry,
-        )
+        Self::new(role, status_high_water, attestation, external_key_expiry)
     }
 
     /// Creates a binding through the §4.11 device-plus-recovery alternative. Both signatures
@@ -963,40 +925,27 @@ impl ExternalRoleBinding {
         }) {
             return Err(IdentityError::SignatureInvalid);
         }
-        Self::new(
-            attestation.principal,
-            role,
-            attestation.key.clone(),
-            attestation.validity_start,
-            attestation.expiry,
-            status_high_water,
-            attestation,
-            external_key_expiry,
-        )
+        Self::new(role, status_high_water, attestation, external_key_expiry)
     }
 
-    /// Creates a live binding after checking the lifetime ceiling.
-    #[allow(clippy::too_many_arguments)]
+    /// Creates a binding from the already verified attestation and authorization.
     fn new(
-        principal: PrincipalId,
         role: BindingRole,
-        key: KeyMaterial,
-        validity_start: Timestamp,
-        expiry: Timestamp,
         status_high_water: Timestamp,
         attestation: IdentityAttestation,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<Self, IdentityError> {
-        check_external_binding_lifetime(validity_start, expiry, external_key_expiry)?;
-        if attestation.principal != principal || attestation.key != key {
-            return Err(IdentityError::PolicyDenied);
-        }
+        check_external_binding_lifetime(
+            attestation.validity_start,
+            attestation.expiry,
+            external_key_expiry,
+        )?;
         Ok(Self {
-            principal,
+            principal: attestation.principal,
             role,
-            key,
-            validity_start,
-            expiry,
+            key: attestation.key.clone(),
+            validity_start: attestation.validity_start,
+            expiry: attestation.expiry,
             attestation,
             status_high_water,
             revoked_at: None,

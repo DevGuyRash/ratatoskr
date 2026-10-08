@@ -60,8 +60,8 @@ pub use core::{
 };
 pub use enrollment::{
     DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentClaim, EnrollmentMode, EnrollmentProof,
-    EnrollmentTicket, EnrollmentTicketId, EnrollmentToken, HumanEnrollmentPlan, RecoveryMethod,
-    TicketIssuer, prepare_human_enrollment, validate_device_link,
+    EnrollmentTicket, EnrollmentTicketId, EnrollmentToken, HumanEnrollmentPlan, TicketIssuer,
+    prepare_human_enrollment, validate_device_link,
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use handles::{

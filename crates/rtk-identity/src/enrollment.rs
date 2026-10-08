@@ -306,16 +306,6 @@ pub struct HumanEnrollmentPlan {
     pub recovery_signer: RecoverySignerId,
 }
 
-/// The second recovery method selected during human enrollment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RecoveryMethod {
-    /// A second device or hardware recovery key is available.
-    AdditionalMethod,
-    /// FIDO2 is the only recovery method and the ceremony explicitly acknowledges that loss is
-    /// unrecoverable without it.
-    Fido2Only,
-}
-
 /// Prepares a human first-device enrollment.  The recovery code is returned separately so it can
 /// be shown/printed by a native client and is never sent to an authority.
 #[allow(clippy::too_many_arguments)]
@@ -324,7 +314,6 @@ pub fn prepare_human_enrollment(
     first_device: DeviceId,
     working_controller: VerifyingKey,
     recovery_controller: VerifyingKey,
-    _recovery_method: Option<RecoveryMethod>,
     recovery_code: RecoveryCode,
     proposal: &Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
