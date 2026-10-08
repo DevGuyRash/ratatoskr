@@ -186,8 +186,10 @@ pub async fn isolate_test(name: &str) -> bool {
                 .unwrap();
         drop(supervisor);
         assert!(
-            output.status.success(),
-            "{}\n{}",
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated child did not report exactly one passing test:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );

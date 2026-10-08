@@ -184,11 +184,6 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         for key in &keys {
             std::fs::write(key, b"test-only marker").unwrap();
         }
-        let key_paths = keys
-            .iter()
-            .map(|p| p.to_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(":");
         let exe = std::env::current_exe().unwrap();
         let mut child = tokio::process::Command::new("bwrap")
             .env("RTK_TEST_RUNTIME", runtime)
@@ -223,14 +218,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
             .arg("--bind")
             .arg(&socket_dir)
             .arg("/ipc")
-            .args([
-                "--setenv",
-                "RTK_WASM_TEST_CHILD",
-                "1",
-                "--setenv",
-                "RTK_WASM_TEST_KEYS",
-            ])
-            .arg(key_paths)
+            .args(["--setenv", "RTK_WASM_TEST_CHILD", "1"])
             .args([
                 "/test-host",
                 "--exact",
@@ -494,6 +482,16 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         assert!(status.success());
     }
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "isolated child did not report exactly one passing test")]
+async fn isolated_harness_rejects_success_without_test_completion() {
+    if isolate_test("isolated_harness_rejects_success_without_test_completion").await {
+        // Authenticate, then exit successfully without finishing the selected test.
+        // Exit status alone must not turn this into passing test evidence.
+        std::process::exit(0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_process_or_unavailable_sandbox_is_capability_absent() {
     let tmp = tempfile::tempdir().unwrap();
