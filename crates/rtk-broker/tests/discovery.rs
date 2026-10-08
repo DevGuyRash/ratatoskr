@@ -392,7 +392,9 @@ async fn availability(env: Env) {
 /// Join requests go only to Listed or Unlisted spaces that accept them and land as notices in
 /// the members' airlock; an invite-only space refuses them (T-JM-2). Exceeding the per-identity
 /// join-request rate is refused `not-admitted` while an identity of another org is unaffected,
-/// and a probationary identity gets a smaller rate (DISC-13.3-ABUSE, T-JR-3).
+/// and a probationary identity gets a smaller rate (DISC-13.3-ABUSE, T-JR-3). A probationary
+/// member never multicasts a wake: one waking two principals is denied `no-right` for both,
+/// while its wake of one principal is granted.
 async fn join_requests(env: Env) {
     let other_org = Org::new(false);
     let probation = Org::new(true);
@@ -505,7 +507,36 @@ async fn join_requests(env: Env) {
         4
     );
 
-    for client in [owner, requester, stranger, newcomer] {
+    let mut first = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (team, _) = space_with(&mut owner, &mut [&mut newcomer, &mut first, &mut second]).await;
+    let both = Spec::text().wake(
+        rtk_types::WakeLevel::Normal,
+        [first.id.principal, second.id.principal],
+    );
+    let reply = newcomer
+        .call(&message(
+            &newcomer.id.clone(),
+            team,
+            1,
+            &both,
+            b"everyone up",
+        ))
+        .await;
+    let accepted: rtk_proto::SendAccepted = open_or_refusal(&reply).unwrap();
+    assert_eq!(
+        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
+        Some("wake-denied: no-right"),
+        "a probationary identity never multicasts"
+    );
+    let one = Spec::text().wake(rtk_types::WakeLevel::Normal, [first.id.principal]);
+    let reply = newcomer
+        .call(&message(&newcomer.id.clone(), team, 1, &one, b"you up"))
+        .await;
+    let accepted: rtk_proto::SendAccepted = open_or_refusal(&reply).unwrap();
+    assert_eq!(accepted.wake, None, "one principal is no multicast");
+
+    for client in [owner, requester, stranger, newcomer, first, second] {
         client.close().await;
     }
     broker.stop().await;
