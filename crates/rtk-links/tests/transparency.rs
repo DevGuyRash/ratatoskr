@@ -87,7 +87,8 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
     };
     let forward = make_forward("old", DurationMs::from_mins(30));
     let excessive = make_forward("long", DurationMs::from_days(91));
-    for f in [&forward, &excessive] {
+    let mislabelled = make_forward("mislabelled", DurationMs::from_mins(30));
+    for f in [&forward, &excessive, &mislabelled] {
         let mut retired = KtEntry {
             principal: creator(),
             devices: vec![cert.clone()],
@@ -103,10 +104,21 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
             kt_position: 3,
             forward_until: Some(f.statement.until),
         }));
-        retired.attributes.push(KtAttribute::IdentityAttestation {
-            peer: f.statement.successor,
-            digest: rtk_proto::tagged_digest("ratatoskr.handle.forward/1", f).unwrap(),
-        });
+        let digest = rtk_proto::tagged_digest("ratatoskr.handle.forward/1", f).unwrap();
+        retired
+            .attributes
+            .push(if f.statement.handle.starts_with("mislabelled@") {
+                KtAttribute::IdentityAttestation {
+                    peer: f.statement.successor,
+                    digest,
+                }
+            } else {
+                KtAttribute::HandleForward {
+                    handle: f.statement.handle.clone(),
+                    target: f.statement.successor,
+                    consent_digest: digest,
+                }
+            });
         log.append(
             LookupIdentifier::Handle(f.statement.handle.clone()),
             retired,
@@ -220,6 +232,26 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
         identity: true,
         org: true,
     };
+    let wrong_kind = log
+        .lookup(LookupIdentifier::Handle(
+            mislabelled.statement.handle.clone(),
+        ))
+        .unwrap();
+    assert_eq!(
+        verify_handle_lookup(
+            &mislabelled.statement.handle,
+            &home,
+            rates,
+            &freshness,
+            &wrong_kind,
+            &note,
+            Some(&mislabelled),
+            NOW
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::HandleRetired
+    );
     let retired = log
         .lookup(LookupIdentifier::Handle("old@org.example".into()))
         .unwrap();

@@ -68,7 +68,7 @@ impl<'a> HomeKt<'a> {
     }
 }
 /// An opted-in forward signed by an existing device of the old principal and committed
-/// in KT by an IdentityAttestation digest and the retired handle's forward_until.
+/// in KT by a HandleForward consent digest and the retired handle's forward_until.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HandleForward {
     pub handle: String,
@@ -141,7 +141,7 @@ pub fn verify_handle_lookup(
             if f.handle != handle.as_str() || f.issued_at > now || now >= f.until
                 || f.until.checked_since(f.issued_at).is_none_or(|d| d > rtk_types::DurationMs::from_days(90))
                 || normalize_handle(&format!("forward@{}", f.org)).is_err()
-                || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::IdentityAttestation { peer, digest: d } if *peer == f.successor && *d == digest))
+                || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::HandleForward { handle, target, consent_digest } if *handle == f.handle && *target == f.successor && *consent_digest == digest))
                 || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::Handle(h) if h.handle == f.handle && h.forward_until == Some(f.until))) {
                 return Err(retired());
             }

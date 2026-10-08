@@ -74,6 +74,13 @@ pub enum KtAttribute {
     ExternalKeyRole(ExternalKeyRoleBinding),
     /// A two-way identity attestation digest.
     IdentityAttestation { peer: PrincipalId, digest: [u8; 32] },
+    /// A retired handle's explicit forward consent, without implying a two-way identity
+    /// attestation or transferring authority. The handle owner verifies the signed body.
+    HandleForward {
+        handle: String,
+        target: PrincipalId,
+        consent_digest: [u8; 32],
+    },
 }
 
 /// RFC 6962 tree head used by the log and witness APIs.
