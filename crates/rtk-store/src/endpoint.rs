@@ -73,7 +73,8 @@ impl EndpointStore {
     }
 
     /// Runs the entire read/decision/write sequence under BEGIN IMMEDIATE. An error or
-    /// unwind rolls it back. Call this synchronous API on the SDK's blocking/MLS thread.
+    /// unwind before commit rolls it back. An uncertain commit or post-commit failure is
+    /// `outcome-unknown`. Call this synchronous API on the SDK's blocking/MLS thread.
     /// Providers use &Transaction, matching OpenMLS's shared-reference storage methods.
     pub fn with_txn<T>(
         &self,
@@ -87,17 +88,16 @@ impl EndpointStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_error)?;
         let value = apply(&tx)?;
-        rtk_env::failpoint!("endpoint.before_commit").map_err(|_| StoreError::Unavailable)?;
-        tx.commit().map_err(sqlite_error)?;
-        rtk_env::failpoint!("endpoint.after_commit").map_err(|_| StoreError::Unavailable)?;
+        rtk_env::failpoint!("endpoint.before_commit")
+            .map_err(|_| StoreError::Backend("endpoint commit refused".into()))?;
+        tx.commit().map_err(|_| StoreError::CommitUnknown)?;
+        rtk_env::failpoint!("endpoint.after_commit").map_err(|_| StoreError::CommitUnknown)?;
         // Deleted plaintext must not remain in this connection's WAL after a burn.
         let busy: i64 = connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-            .map_err(sqlite_error)?;
+            .map_err(|_| StoreError::CommitUnknown)?;
         if busy != 0 {
-            return Err(StoreError::Backend(
-                "endpoint WAL checkpoint blocked by a reader".into(),
-            ));
+            return Err(StoreError::CommitUnknown);
         }
         Ok(value)
     }

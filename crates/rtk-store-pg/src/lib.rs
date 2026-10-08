@@ -42,10 +42,12 @@ impl TransactionClient {
         self.batch_execute("COMMIT").await.map_err(|error| {
             // Constraint/serialization failures explicitly abort. A lost connection,
             // server shutdown or canceled synchronous-commit wait cannot prove rollback.
-            if error
-                .code()
-                .is_some_and(|code| matches!(&code.code()[..2], "23" | "40"))
-            {
+            if error.code().is_some_and(|code| {
+                code.code().starts_with("23")
+                    || (code.code().starts_with("40")
+                        && code
+                            != &tokio_postgres::error::SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN)
+            }) {
                 pg_error(error)
             } else {
                 StoreError::CommitUnknown

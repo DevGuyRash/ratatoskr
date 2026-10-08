@@ -34,3 +34,35 @@ async fn sqlite_primary_commit_ack_loss_is_unknown_and_retry_deduplicates() {
         );
     }
 }
+
+#[test]
+fn endpoint_unknown_commit_never_reports_a_journal_outage() {
+    use rtk_store::*;
+    use rtk_types::HasOutcome;
+    let store = EndpointStore::in_memory().unwrap();
+    rtk_env::failpoints::set("endpoint.after_commit", rtk_env::failpoints::Action::Error);
+    let error = store
+        .with_txn(|tx| {
+            tx.execute(
+                "INSERT INTO endpoint_kv VALUES (?1,?2)",
+                rusqlite::params![b"local", b"committed"],
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(())
+        })
+        .unwrap_err();
+    rtk_env::failpoints::remove("endpoint.after_commit");
+    assert_eq!(error.outcome().to_string(), "outcome-unknown");
+    assert_eq!(
+        store
+            .with_txn(|tx| tx
+                .query_row(
+                    "SELECT value FROM endpoint_kv WHERE key=?1",
+                    [b"local"],
+                    |row| row.get::<_, Vec<u8>>(0)
+                )
+                .map_err(|e| StoreError::Backend(e.to_string())))
+            .unwrap(),
+        b"committed"
+    );
+}
