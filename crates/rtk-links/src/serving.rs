@@ -154,11 +154,24 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             }
             return Err(Error::new(Outcome::CasConflict, "link ID already used"));
         }
+        let ledger_key = DedupKey(rtk_proto::tagged_digest(
+            "ratatoskr.link.creation-ledger/1",
+            &row.declaration.ledger,
+        )?);
+        if tx
+            .get_sequenced(StateTable::Registers, ledger_key)
+            .await?
+            .is_some()
+        {
+            return Err(Error::denied());
+        }
         rtk_env::failpoint!("links.before_create")
             .map_err(|_| Error::new(Outcome::JournalUnavailable, "creation interrupted"))?;
         if let Some(ciphertext) = ciphertext {
             tx.put(box_key(id), ciphertext).await?;
         }
+        tx.put_sequenced(StateTable::Registers, ledger_key, encode(&id)?)
+            .await?;
         tx.put_sequenced(StateTable::Registers, row_key(id), encode(&row)?)
             .await?;
         tx.put(gate_key(id), encode(&row.serving_gate())?).await?;

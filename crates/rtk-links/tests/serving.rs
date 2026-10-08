@@ -80,9 +80,39 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .is_err()
     );
     store
-        .create_request(creation_request, certificate(), projection, &pool())
+        .create_request(
+            creation_request.clone(),
+            certificate(),
+            projection.clone(),
+            &pool(),
+        )
         .await
         .unwrap();
+    // The same link can be retried, but an acknowledged exposure cannot create two links.
+    store
+        .create_request(
+            creation_request.clone(),
+            certificate(),
+            projection.clone(),
+            &pool(),
+        )
+        .await
+        .unwrap();
+    let mut second = serde_json::to_value(&creation_request.statement).unwrap();
+    second["record"]["declaration"]["link"] = serde_json::to_value(id(83)).unwrap();
+    let second: wire::CreateRequest = serde_json::from_value(second).unwrap();
+    assert!(
+        store
+            .create_request(
+                rtk_proto::Signed::sign(second, &signer()).unwrap(),
+                certificate(),
+                projection,
+                &pool()
+            )
+            .await
+            .is_err()
+    );
+    assert!(store.declaration_outbox(id(83)).await.unwrap().is_none());
     assert_eq!(
         store.declaration_outbox(id(82)).await.unwrap().unwrap(),
         vec![82]
