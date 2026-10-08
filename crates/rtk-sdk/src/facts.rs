@@ -276,6 +276,9 @@ pub(crate) fn record(
     now: Timestamp,
     mut facts: PrincipalFacts,
 ) -> Result<()> {
+    if facts.kt.len() > 4096 || facts.chain.len() > 4096 || facts.removals.len() > 4096 {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
     let root = trust.root(facts.credential.statement.org)?;
     let credential =
         rtk_identity::verify_principal_credential(&facts.credential, &facts.authority, root, now)?;
@@ -298,9 +301,6 @@ pub(crate) fn record(
         .any(|entry| entry.certificate.statement.principal != credential.principal_id)
     {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
-    }
-    if facts.kt.len() > 4096 || facts.chain.len() > 4096 || facts.removals.len() > 4096 {
-        return Err(SdkError::Outcome(Outcome::Malformed));
     }
     if let Some(old) = load(tx, credential.principal_id)? {
         if !facts.removals.starts_with(&old.removals) {

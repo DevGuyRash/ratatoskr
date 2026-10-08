@@ -1834,7 +1834,9 @@ fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
             }),
         ),
     )?;
-    outbox::prepare_space(ctx, space)?;
+    if !outbox::prepare_queued(ctx, space)? {
+        return Err(Outcome::CeremonyRequired.into());
+    }
     record = load(ctx.tx, space)?;
     let header = outbox::commit_header(ctx, &mut record)?;
     let signer = ctx.inner.keys.mls();
@@ -1905,7 +1907,9 @@ fn remove_device(
     if record.pending_commit.is_some() {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
-    outbox::prepare_space(ctx, space)?;
+    if !outbox::prepare_queued(ctx, space)? {
+        return Err(Outcome::CeremonyRequired.into());
+    }
     record = load(ctx.tx, space)?;
     let target_principal = with_mls(ctx, |p, v| {
         let snapshot = Group::from_space(space).info(p, v)?;

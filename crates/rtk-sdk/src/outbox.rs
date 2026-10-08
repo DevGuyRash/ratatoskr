@@ -471,6 +471,16 @@ fn held_by_pre_send(entry: &OutboxEntry) -> bool {
     matches!(entry.kind, EntryKind::Message) && entry.meta.kind != Kind::Control
 }
 
+fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
+    let record = space::load(ctx.tx, entry.space)?;
+    if let Some(right) = space::post_right(&entry.meta.kind)
+        && !record.policy.holds(ctx.principal()?, right)
+    {
+        return Ok(SendGate::Refused);
+    }
+    send_gate(ctx, entry.space)
+}
+
 /// The op class a non-request message carries in its header.
 fn default_op_class(kind: Kind) -> OpClass {
     match kind {
@@ -573,8 +583,8 @@ fn sign_and_link(
     Ok(signed)
 }
 
-/// Prepare every queued entry of `space` that can be prepared now: none while a commit of this
-/// device is pending, so nothing is sealed under an epoch about to end.
+/// Prepare only the next send. Ordinary transmission must not load or encrypt an entire
+/// offline backlog before the first frame can leave (§5, bounded backpressure).
 pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if crate::recovery_evidence::require_ready(ctx).is_err() {
         return Ok(());
@@ -583,75 +593,115 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if record.pending_commit.is_some() || !record.is_operational() {
         return Ok(());
     }
-    for mut entry in entries(ctx.tx, space)? {
-        if !matches!(entry.state, EntryState::Queued) {
-            continue;
-        }
-        if record.pending_commit.is_some() {
+    if let Some(entry) = first_open(ctx.tx, space)? {
+        prepare_entry(ctx, &mut record, entry)?;
+    }
+    space::store(ctx.tx, &record)
+}
+
+/// Explicit offline export may include the whole backlog, but prepares it in bounded pages.
+pub(crate) fn prepare_queued(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+    if crate::recovery_evidence::require_ready(ctx).is_err() {
+        return Ok(false);
+    }
+    let mut record = space::load(ctx.tx, space)?;
+    if record.pending_commit.is_some() || !record.is_operational() {
+        return Ok(false);
+    }
+    let mut after = None;
+    loop {
+        let page =
+            ctx.tx
+                .scan_after::<()>(kind::OUTBOX_OPEN, space.as_bytes(), after.as_deref(), 64)?;
+        if page.is_empty() {
             break;
         }
-        // Content queued before a growth is sealed only for a membership this device accepted
-        // (§4.3): held under `expansion: hold` until confirmed, failed if the agent's policy
-        // refuses it. Nothing after it is sealed either, so the send order stays the chain order.
-        if held_by_pre_send(&entry) {
-            space::store(ctx.tx, &record)?;
-            match send_gate(ctx, space)? {
-                SendGate::Open => {}
-                SendGate::Paused(_) => break,
-                SendGate::Refused => {
-                    entry.state = EntryState::Failed(Outcome::PolicyDenied);
-                    store(ctx.tx, &entry)?;
-                    record = space::load(ctx.tx, space)?;
-                    continue;
-                }
+        for (key, ()) in page {
+            if let Some(entry) = ctx.tx.get(kind::OUTBOX, &key)?
+                && !prepare_entry(ctx, &mut record, entry)?
+            {
+                space::store(ctx.tx, &record)?;
+                return Ok(false);
             }
-            record = space::load(ctx.tx, space)?;
+            after = Some(key);
         }
-        let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
-        let body = SealedBody::from_plaintext(&plaintext)?;
-        let (bucket, padded) = body.to_plaintext(&record.policy.buckets)?;
-        let encoded = body.encode()?;
-        let meta = &entry.meta;
-        let mut header = PublicHeader {
-            space,
-            thread: meta.thread,
-            sender_device: ctx.inner.device,
-            kind: meta.kind.clone(),
-            op_class: meta.op_class,
-            request_id: meta.request_id,
-            parent_request: meta.parent_request,
-            ancestry_digest: meta.ancestry_digest,
-            hop_count: meta.hop_count,
-            claimed_state_change: meta.claimed_state_change,
-            claim_generation: meta.claim_generation,
-            size_bucket: bucket,
-            audience: meta.audience.clone(),
-            wake_requested: meta.wake_requested,
-            wake_targets: meta.wake_targets.clone(),
-            budget_claim: meta.budget_claim.clone(),
-            burn_class: meta.burn_class.clone(),
-            retention_class: record.policy.retention_class(),
-            effect_class: meta.effect_class,
-            idempotency_key: entry.id.key(),
-            content_commitment: ContentCommitment([0; 32]),
-            policy_generation: record.policy.generation,
-            capability_ref: meta.capability_ref.clone(),
-            prev_link: record.chain_link,
-        };
-        header.content_commitment =
-            rtk_crypto::commit(&body.franking_key, &header.commitment_input()?, &encoded);
-        let signed = sign_and_link(ctx, &mut record, header)?;
-        let mls = encrypt(ctx, space, &signed, &padded)?;
-        let generation = ctx.next_generation()?;
-        entry.state = EntryState::Prepared {
-            header: signed,
-            mls,
-            generation,
-        };
-        store(ctx.tx, &entry)?;
     }
     space::store(ctx.tx, &record)?;
-    Ok(())
+    Ok(true)
+}
+
+fn prepare_entry(
+    ctx: &mut Ctx<'_>,
+    record: &mut SpaceRecord,
+    mut entry: OutboxEntry,
+) -> Result<bool> {
+    let space = record.space;
+    if !matches!(entry.state, EntryState::Queued) {
+        return Ok(true);
+    }
+    if record.pending_commit.is_some() {
+        return Ok(false);
+    }
+    // Content queued before a growth is sealed only for a membership this device accepted
+    // (§4.3): held under `expansion: hold` until confirmed, failed if the agent's policy
+    // refuses it. Nothing after it is sealed either, so the send order stays the chain order.
+    if held_by_pre_send(&entry) {
+        space::store(ctx.tx, record)?;
+        match entry_gate(ctx, &entry)? {
+            SendGate::Open => {}
+            SendGate::Paused(_) => return Ok(false),
+            SendGate::Refused => {
+                entry.state = EntryState::Failed(Outcome::PolicyDenied);
+                store(ctx.tx, &entry)?;
+                *record = space::load(ctx.tx, space)?;
+                return Ok(true);
+            }
+        }
+        *record = space::load(ctx.tx, space)?;
+    }
+    let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
+    let body = SealedBody::from_plaintext(&plaintext)?;
+    let (bucket, padded) = body.to_plaintext(&record.policy.buckets)?;
+    let encoded = body.encode()?;
+    let meta = &entry.meta;
+    let mut header = PublicHeader {
+        space,
+        thread: meta.thread,
+        sender_device: ctx.inner.device,
+        kind: meta.kind.clone(),
+        op_class: meta.op_class,
+        request_id: meta.request_id,
+        parent_request: meta.parent_request,
+        ancestry_digest: meta.ancestry_digest,
+        hop_count: meta.hop_count,
+        claimed_state_change: meta.claimed_state_change,
+        claim_generation: meta.claim_generation,
+        size_bucket: bucket,
+        audience: meta.audience.clone(),
+        wake_requested: meta.wake_requested,
+        wake_targets: meta.wake_targets.clone(),
+        budget_claim: meta.budget_claim.clone(),
+        burn_class: meta.burn_class.clone(),
+        retention_class: record.policy.retention_class(),
+        effect_class: meta.effect_class,
+        idempotency_key: entry.id.key(),
+        content_commitment: ContentCommitment([0; 32]),
+        policy_generation: record.policy.generation,
+        capability_ref: meta.capability_ref.clone(),
+        prev_link: record.chain_link,
+    };
+    header.content_commitment =
+        rtk_crypto::commit(&body.franking_key, &header.commitment_input()?, &encoded);
+    let signed = sign_and_link(ctx, record, header)?;
+    let mls = encrypt(ctx, space, &signed, &padded)?;
+    let generation = ctx.next_generation()?;
+    entry.state = EntryState::Prepared {
+        header: signed,
+        mls,
+        generation,
+    };
+    store(ctx.tx, &entry)?;
+    Ok(true)
 }
 
 fn encrypt(
@@ -678,6 +728,13 @@ pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     if matches!(entry.kind, EntryKind::Commit(_)) {
         return Ok(());
     }
+    if held_by_pre_send(&entry) {
+        match entry_gate(ctx, &entry)? {
+            SendGate::Open => {}
+            SendGate::Paused(id) => return Err(SdkError::CeremonyRequired(id)),
+            SendGate::Refused => return Err(Outcome::PolicyDenied.into()),
+        }
+    }
     let record = space::load(ctx.tx, entry.space)?;
     let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
     let body = SealedBody::from_plaintext(&plaintext)?;
@@ -700,7 +757,9 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
     // Everything queued before the update is linked into the sender chain before it, so the
     // send order is the chain order.
-    prepare_space(ctx, space)?;
+    if !prepare_queued(ctx, space)? {
+        return Ok(());
+    }
     let mut record = space::load(ctx.tx, space)?;
     record.erasure_pending = false;
     let header = commit_header(ctx, &mut record)?;
@@ -729,6 +788,21 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
             continue;
         }
         let next = first_open(ctx.tx, space.space)?;
+        if let Some(entry) = &next
+            && held_by_pre_send(entry)
+        {
+            match entry_gate(ctx, entry)? {
+                SendGate::Open => {}
+                SendGate::Paused(_) => continue,
+                SendGate::Refused => {
+                    unlink_refused(ctx, entry)?;
+                    let mut refused = entry.clone();
+                    refused.state = EntryState::Failed(Outcome::PolicyDenied);
+                    store(ctx.tx, &refused)?;
+                    continue;
+                }
+            }
+        }
         if let Some(OutboxEntry {
             id,
             state:

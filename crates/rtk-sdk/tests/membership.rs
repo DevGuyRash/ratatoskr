@@ -703,6 +703,17 @@ async fn content_queued_before_a_growth_is_held_until_a_human_confirms_the_growt
         .send_text(space, thread, "written before the growth".into())
         .await
         .unwrap();
+    // An offline export has already sealed this content. Reconnection must still hold it
+    // before transmission or resealing under the expanded membership.
+    bob.endpoint
+        .export_bundle(
+            space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap();
     // Carol joins meanwhile.
     let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
     c.connected(WAIT).await.unwrap();

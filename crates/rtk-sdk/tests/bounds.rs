@@ -27,6 +27,91 @@ fn text(space: SpaceId, thread: ThreadId, text: &str) -> Compose {
     )
 }
 
+async fn backlog<P, J>(pki: &common::Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let member = Member::enroll(pki, 4201, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut ids = Vec::new();
+    for i in 0..80 {
+        ids.push(
+            member
+                .endpoint
+                .send_text(space, thread, format!("offline {i}"))
+                .await
+                .unwrap(),
+        );
+    }
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    for id in &ids {
+        client.wait_accepted(*id, WAIT).await.unwrap();
+    }
+    let first = member.endpoint.sent_ref(ids[0]).await.unwrap();
+    client.close().await;
+    for i in 0..10 {
+        ids.push(
+            member
+                .endpoint
+                .send_text(space, thread, format!("after burn {i}"))
+                .await
+                .unwrap(),
+        );
+    }
+    member.endpoint.burn_local(first).await.unwrap();
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    for id in ids.iter().skip(80) {
+        client.wait_accepted(*id, WAIT).await.unwrap();
+    }
+    eventually(&member.endpoint, || async {
+        member.endpoint.erasure(first).await.unwrap() == rtk_sdk::Erasure::Erased
+    })
+    .await;
+    let last = member
+        .endpoint
+        .sent_ref(*ids.last().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(member.endpoint.body(last).await.unwrap().payload, Payload::Text(text) if text.text == "after burn 9")
+    );
+    assert_eq!(
+        member
+            .endpoint
+            .history(space)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.kind == rtk_types::Kind::Text)
+            .count(),
+        90
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_backlog_and_a_burn_update_drain_in_order_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    backlog(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_backlog_and_a_burn_update_drain_in_order_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    backlog(&pki, &broker).await;
+}
+
 async fn team(
     pki: &common::Pki,
     alice: &Member,

@@ -119,8 +119,13 @@ fn export(
         }));
     }
     // Sends written while offline travel as outbound items addressed to the sequencer.
-    outbox::prepare_space(ctx, space)?;
-    for entry in outbox::entries(ctx.tx, space)? {
+    let outbound = if crate::recovery_evidence::require_ready(ctx).is_ok() {
+        outbox::prepare_queued(ctx, space)?;
+        outbox::entries(ctx.tx, space)?
+    } else {
+        Vec::new()
+    };
+    for entry in outbound {
         if let EntryState::Prepared {
             header,
             mls,
