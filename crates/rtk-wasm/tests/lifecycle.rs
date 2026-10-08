@@ -600,3 +600,28 @@ fn reentrant_callback_can_use_more_than_one_fuel_slice() {
         assert_eq!(inst.invoke(scope(), InvocationInput::Empty).unwrap().value, 17);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outstanding_host_call_bounds_overlap_without_affecting_another_extension() {
+    for host in runtimes() {
+        let w = module(&["timer_new", "timer_wait"], "i64.const 100 i64.const 0 i64.const 0 call $timer_new i64.const 0 i64.const 0 call $timer_wait drop i32.const 12");
+        let mut budgets = Budgets::default();
+        budgets.instance.concurrency = 2;
+        let instance = ExtensionInstance::install(RegistrationId::from_bytes([4;16]), compiled(&*host, manifest([Capability::Timer]), &w), Placement::Endpoint, budgets, HostServices { async_runtime: Some(tokio::runtime::Handle::current()), ..HostServices::default() }).unwrap();
+        authorize(&instance, [Capability::Timer]);
+        let other = ExtensionInstance::install(RegistrationId::from_bytes([5;16]), compiled(&*host, manifest([]), &module(&[], "i32.const 33")), Placement::Endpoint, Budgets::default(), HostServices::default()).unwrap();
+        let active = instance.clone();
+        let worker = tokio::task::spawn_blocking(move || active.invoke(scope(), InvocationInput::Empty));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while instance.usage().unwrap().concurrency < 2 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(instance.invoke(scope(), InvocationInput::Empty).err().unwrap().outcome(), Outcome::ExtensionBudgetExceeded { axis: MeterAxis::Concurrency });
+        assert_eq!(other.invoke(scope(), InvocationInput::Empty).unwrap().value, 33);
+        let replacement = compiled(&*host, manifest([]), &module(&[], "i32.const 22"));
+        let swapper = instance.clone();
+        let report = tokio::task::spawn_blocking(move || swapper.hot_swap(replacement, vec![], None, DurationMs::from_secs(1))).await.unwrap().unwrap();
+        assert!(matches!(report.status, SwapStatus::Activated));
+        assert_eq!(worker.await.unwrap().unwrap().value, 12, "quiesce must let in-flight work finish within its deadline");
+        assert_eq!(instance.invoke(scope(), InvocationInput::Empty).unwrap().value, 22);
+    }
+}
