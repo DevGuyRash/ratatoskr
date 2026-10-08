@@ -205,6 +205,29 @@ impl Pki {
         }
     }
 
+    /// The broker-signed head of a space's burn feed with no burns, confirming it complete
+    /// through `through` now (§8.5).
+    pub fn burn_head(
+        &self,
+        space: SpaceId,
+        through: rtk_types::Seq,
+    ) -> Signed<rtk_retention::feed::BurnFeedHead> {
+        let genesis = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space));
+        Signed::sign(
+            rtk_retention::feed::BurnFeedHead {
+                space,
+                journal: FeedHead {
+                    position: genesis.position,
+                    hash: genesis.hash.0,
+                },
+                through,
+                at: self.now(),
+            },
+            &self.broker,
+        )
+        .unwrap()
+    }
+
     pub fn sqlite_broker(&self) -> SqliteBroker {
         TestBroker::new(
             self.broker.clone(),

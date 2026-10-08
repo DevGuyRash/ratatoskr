@@ -1,0 +1,727 @@
+//! Typed operations on a space (§6.7–§6.13, §8.1–§8.2): replies and quotes resolved at the
+//! recipient, edits as supersede, locators, mentions, reactions, approvals, notices, reminders,
+//! burn requests, recipient-copy burns with erasure tracking, and the automatic-reply depth cap.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use common::{Member, Pki, WAIT, direct_space, eventually, introduce, join};
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_policy::{Right, SpaceTemplate};
+use rtk_proto::{
+    ApprovalDecision, ApprovalScope, Audience, DefectReport, PrincipalKind, ReactionToken, Severity,
+};
+use rtk_sdk::{
+    ApprovalRequest, BrokerClient, Erasure, LocatorResolution, MentionResult, OutboxId, Quoted,
+    ReplyState, RequestSpec, SpaceKind,
+};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId,
+    Timestamp, WakeLevel,
+};
+
+struct Pair {
+    pki: Pki,
+    broker: common::SqliteBroker,
+    alice: Member,
+    bob: Member,
+    a: BrokerClient,
+    b: BrokerClient,
+    space: SpaceId,
+    thread: ThreadId,
+}
+
+impl Pair {
+    async fn direct(seed: u64) -> Pair {
+        Self::with_clock(Arc::new(SystemClock), seed, None).await
+    }
+
+    async fn with_clock(clock: Arc<dyn Clock>, seed: u64, team: Option<()>) -> Pair {
+        let pki = Pki::new(clock);
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = match team {
+            None => direct_space(&pki, &alice, &a, &bob).await,
+            Some(()) => {
+                let space = alice
+                    .endpoint
+                    .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+                    .await
+                    .unwrap();
+                join(&pki, &alice, &a, &bob, space).await;
+                space
+            }
+        };
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        Pair {
+            pki,
+            broker,
+            alice,
+            bob,
+            a,
+            b,
+            space,
+            thread,
+        }
+    }
+
+    /// Wait until `id` (sent by `from`) is sequenced and held by `to`; return its reference.
+    async fn delivered(&self, from: &Member, id: OutboxId, to: &Member) -> MessageRef {
+        let client = if from.principal == self.alice.principal {
+            &self.a
+        } else {
+            &self.b
+        };
+        client.wait_accepted(id, WAIT).await.unwrap();
+        let message = from.endpoint.sent_ref(id).await.unwrap();
+        eventually(&to.endpoint, || async {
+            to.endpoint
+                .history(self.space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.message == message)
+        })
+        .await;
+        message
+    }
+
+    async fn text(&self, from: &Member, to: &Member, text: &str) -> MessageRef {
+        let id = from
+            .endpoint
+            .send_text(self.space, self.thread, text.into())
+            .await
+            .unwrap();
+        self.delivered(from, id, to).await
+    }
+
+    async fn close(self) {
+        self.a.close().await;
+        self.b.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replies_resolve_at_the_recipient_with_checked_quotes_and_the_replied_to_flag() {
+    let p = Pair::direct(181).await;
+    let original = p.text(&p.alice, &p.bob, "the quick brown fox").await;
+
+    // A quote that is not in the target is refused at the sender.
+    let refused = p
+        .bob
+        .endpoint
+        .reply(original, p.thread, "no".into(), Some("slow fox".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::QuoteNotInTarget);
+
+    // A quoting reply: verified at the author, who sees the replied-to flag.
+    let id = p
+        .bob
+        .endpoint
+        .reply(
+            original,
+            p.thread,
+            "indeed".into(),
+            Some("quick brown".into()),
+        )
+        .await
+        .unwrap();
+    let quoting = p.delivered(&p.bob, id, &p.alice).await;
+    // Without a fresh burn-feed head reaching the reply, the excerpt stays hidden (§6.7).
+    assert_eq!(
+        p.alice.endpoint.reply_state(quoting).await.unwrap(),
+        ReplyState::Resolved(Some(Quoted::Hidden(Outcome::QuoteHiddenSyncRequired)))
+    );
+    p.alice
+        .endpoint
+        .apply_burn_feed(p.space, Vec::new(), p.pki.burn_head(p.space, quoting.seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        p.alice.endpoint.reply_state(quoting).await.unwrap(),
+        ReplyState::Resolved(Some(Quoted::Verified("quick brown".into())))
+    );
+    assert!(
+        p.alice
+            .endpoint
+            .inbox_entry(quoting)
+            .await
+            .unwrap()
+            .unwrap()
+            .replied_to
+    );
+
+    // A bare reply from another thread resolves; it changes neither thread.
+    let other = p
+        .bob
+        .endpoint
+        .create_thread(p.space, "elsewhere".into())
+        .await
+        .unwrap();
+    let id = p
+        .bob
+        .endpoint
+        .reply(original, other, "from elsewhere".into(), None)
+        .await
+        .unwrap();
+    let bare = p.delivered(&p.bob, id, &p.alice).await;
+    assert_eq!(
+        p.alice.endpoint.reply_state(bare).await.unwrap(),
+        ReplyState::Resolved(None)
+    );
+    assert_eq!(
+        p.alice
+            .endpoint
+            .inbox_entry(bare)
+            .await
+            .unwrap()
+            .unwrap()
+            .thread,
+        other
+    );
+
+    // The target burned at the author: the reply renders against the tombstone, no excerpt.
+    p.alice.endpoint.burn_local(original).await.unwrap();
+    assert_eq!(
+        p.alice.endpoint.reply_state(quoting).await.unwrap(),
+        ReplyState::TargetBurned
+    );
+    // The reply itself burned: its flags go with it.
+    p.alice.endpoint.burn_local(quoting).await.unwrap();
+    let entry = p
+        .alice
+        .endpoint
+        .inbox_entry(quoting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!entry.replied_to);
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable() {
+    let p = Pair::with_clock(Arc::new(SystemClock), 183, Some(())).await;
+    let original = p.text(&p.alice, &p.bob, "before carol").await;
+    // Carol joins under history `none`: she never holds the original.
+    let carol = Member::enroll(&p.pki, 185, PrincipalKind::Human).await;
+    introduce(&p.alice, &carol).await;
+    introduce(&p.bob, &carol).await;
+    let admission = p
+        .pki
+        .committer_admission(p.space, carol.principal, &p.alice);
+    p.bob
+        .endpoint
+        .record_committer_admission(admission)
+        .await
+        .unwrap();
+    join(&p.pki, &p.alice, &p.a, &carol, p.space).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), p.broker.connector());
+    let id = p
+        .alice
+        .endpoint
+        .reply(
+            original,
+            p.thread,
+            "as I said".into(),
+            Some("before".into()),
+        )
+        .await
+        .unwrap();
+    p.a.wait_accepted(id, WAIT).await.unwrap();
+    let reply = p.alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.inbox_entry(reply).await.unwrap().is_some()
+    })
+    .await;
+    carol
+        .endpoint
+        .apply_burn_feed(p.space, Vec::new(), p.pki.burn_head(p.space, reply.seq))
+        .await
+        .unwrap();
+    // The sender's claim, never the original author's words.
+    assert_eq!(
+        carol.endpoint.reply_state(reply).await.unwrap(),
+        ReplyState::TargetUnavailable(Some(Quoted::Unverified("before".into())))
+    );
+    c.close().await;
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_supersede_only_their_authors_text_and_locators_follow_them() {
+    let p = Pair::direct(187).await;
+    let first = p.text(&p.alice, &p.bob, "draft one").await;
+    let id = p
+        .alice
+        .endpoint
+        .edit(first, p.thread, "draft two".into())
+        .await
+        .unwrap();
+    let edit = p.delivered(&p.alice, id, &p.bob).await;
+    assert_eq!(
+        p.bob.endpoint.superseded_by(first).await.unwrap(),
+        Some(edit.seq)
+    );
+    // Only the author edits, and only text.
+    assert_eq!(
+        p.bob
+            .endpoint
+            .edit(first, p.thread, "mine now".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let capability = p
+        .alice
+        .endpoint
+        .grant_capability(
+            p.space,
+            p.alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(common::NOTIFY_E3).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, _) = p
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space: p.space,
+            thread: p.thread,
+            op: common::NOTIFY_E3.into(),
+            args: vec![1],
+            capability,
+            deadline: p
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    let typed = p.delivered(&p.alice, id, &p.bob).await;
+    assert_eq!(
+        p.alice
+            .endpoint
+            .edit(typed, p.thread, "changed".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "a changed request is a new request"
+    );
+    // A locator to the edited message opens its latest version, marked edited.
+    let locator = p.alice.endpoint.create_locator(first).await.unwrap();
+    eventually(&p.bob.endpoint, || async {
+        p.bob
+            .endpoint
+            .resolve_locator(locator.clone())
+            .await
+            .is_ok()
+    })
+    .await;
+    assert_eq!(
+        p.bob.endpoint.resolve_locator(locator).await.unwrap(),
+        LocatorResolution::Superseded {
+            original: first,
+            latest: edit.seq
+        }
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locators_carry_no_content_resolve_only_for_members_and_survive_rotation() {
+    let p = Pair::with_clock(Arc::new(SystemClock), 189, Some(())).await;
+    let words = "the meeting moved to thursday";
+    let target = p.text(&p.alice, &p.bob, words).await;
+    let locator = p.alice.endpoint.create_locator(target).await.unwrap();
+    assert!(locator.starts_with("ratatoskr:loc/"));
+    assert!(!locator.contains("thursday"));
+    eventually(&p.bob.endpoint, || async {
+        p.bob
+            .endpoint
+            .resolve_locator(locator.clone())
+            .await
+            .is_ok()
+    })
+    .await;
+    assert_eq!(
+        p.bob
+            .endpoint
+            .resolve_locator(locator.clone())
+            .await
+            .unwrap(),
+        LocatorResolution::Resolved(target)
+    );
+    // Not a member: the uniform `not-visible`, whatever the cause.
+    let stranger = Member::enroll(&p.pki, 191, PrincipalKind::Human).await;
+    for garbage in [locator.clone(), "ratatoskr:loc/00".to_string(), "x".into()] {
+        assert_eq!(
+            stranger
+                .endpoint
+                .resolve_locator(garbage)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotVisible
+        );
+    }
+    // Rotation needs `space:admin`; old locators keep resolving, new ones use the new key.
+    assert_eq!(
+        p.bob
+            .endpoint
+            .rotate_locator_key(p.space)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    p.alice.endpoint.rotate_locator_key(p.space).await.unwrap();
+    let rotated = p.alice.endpoint.create_locator(target).await.unwrap();
+    assert_ne!(rotated, locator);
+    eventually(&p.bob.endpoint, || async {
+        p.bob
+            .endpoint
+            .resolve_locator(rotated.clone())
+            .await
+            .is_ok()
+    })
+    .await;
+    assert!(
+        p.bob
+            .endpoint
+            .resolve_locator(locator.clone())
+            .await
+            .is_ok()
+    );
+    // A burned target: `target-burned`, tombstone only.
+    p.bob.endpoint.burn_local(target).await.unwrap();
+    assert_eq!(
+        p.bob
+            .endpoint
+            .resolve_locator(locator)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mentions_reactions_and_approvals_carry_no_authority() {
+    let p = Pair::direct(193).await;
+    let stranger = PrincipalId::from_bytes([0x42; 16]);
+    let text = "hey bob and stranger".to_string();
+    let (id, results) = p
+        .alice
+        .endpoint
+        .send_mentions(
+            p.space,
+            p.thread,
+            text,
+            vec![(p.bob.principal, 4, 7), (stranger, 12, 20)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        results,
+        vec![MentionResult::Valid, MentionResult::Unresolved]
+    );
+    let mention = p.delivered(&p.alice, id, &p.bob).await;
+    let entry = p.bob.endpoint.inbox_entry(mention).await.unwrap().unwrap();
+    assert!(entry.mentioned);
+    assert_eq!(
+        p.bob
+            .endpoint
+            .resolve_mention(p.space, stranger)
+            .await
+            .unwrap(),
+        MentionResult::Unresolved
+    );
+
+    // Reactions coalesce per principal and never wake.
+    for token in [ReactionToken::Seen, ReactionToken::Agree] {
+        let id = p
+            .bob
+            .endpoint
+            .react(mention, p.thread, token)
+            .await
+            .unwrap();
+        p.delivered(&p.bob, id, &p.alice).await;
+    }
+    assert_eq!(
+        p.alice
+            .endpoint
+            .reactions(mention, ReactionToken::Agree)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        p.alice
+            .endpoint
+            .reactions(mention, ReactionToken::Seen)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // An approval of an operation whose registry entry needs a human decision is a ceremony.
+    let request = |op: &str| ApprovalRequest {
+        space: p.space,
+        thread: p.thread,
+        request: rtk_types::RequestId::from_bytes([7; 16]),
+        request_generation: Generation(1),
+        op: op.into(),
+        args: vec![3],
+        scope: ApprovalScope::Resolved(vec![(mention.seq, mention.header_digest)]),
+    };
+    p.alice
+        .endpoint
+        .request_approval(request("declassify"))
+        .await
+        .unwrap();
+    assert_eq!(
+        p.bob
+            .endpoint
+            .approve(
+                request("declassify"),
+                ApprovalDecision::Approve,
+                p.bob
+                    .endpoint
+                    .now()
+                    .saturating_add(DurationMs::from_hours(1)),
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    let id = p
+        .bob
+        .endpoint
+        .approve(
+            request(common::CHARGE_E2),
+            ApprovalDecision::Approve,
+            p.bob
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+        )
+        .await
+        .unwrap();
+    let approval = p.delivered(&p.bob, id, &p.alice).await;
+    assert_eq!(
+        p.alice
+            .endpoint
+            .inbox_entry(approval)
+            .await
+            .unwrap()
+            .unwrap()
+            .kind,
+        Kind::Approval
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notices_reminders_burn_requests_and_defect_reports() {
+    let start = SystemClock.now().as_millis() - DurationMs::from_hours(2).as_millis();
+    let clock = ManualClock::new(Timestamp::from_millis(start));
+    let p = Pair::with_clock(Arc::new(clock.clone()), 195, None).await;
+
+    // A pin is a notice with scope and expiry; its author cancels it.
+    let id = p
+        .alice
+        .endpoint
+        .post_notice(
+            p.space,
+            p.thread,
+            "deploys frozen".into(),
+            "space".into(),
+            clock.now().saturating_add(DurationMs::from_hours(1)),
+        )
+        .await
+        .unwrap();
+    let notice = p.delivered(&p.alice, id, &p.bob).await;
+    let pinned = p.bob.endpoint.notices(p.space).await.unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].text, "deploys frozen");
+    assert_eq!(
+        p.bob
+            .endpoint
+            .cancel_notice(notice, p.thread)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "neither its author nor space:admin"
+    );
+    let id = p
+        .alice
+        .endpoint
+        .cancel_notice(notice, p.thread)
+        .await
+        .unwrap();
+    p.delivered(&p.alice, id, &p.bob).await;
+    assert!(p.bob.endpoint.notices(p.space).await.unwrap().is_empty());
+
+    // Reminders are local; one that came due while the endpoint was away fires late.
+    let soon = p
+        .alice
+        .endpoint
+        .set_reminder(
+            clock.now().saturating_add(DurationMs::from_mins(5)),
+            "stand-up".into(),
+        )
+        .await
+        .unwrap();
+    assert!(p.alice.endpoint.due_reminders().await.unwrap().is_empty());
+    clock.advance(DurationMs::from_mins(5));
+    let fired = p.alice.endpoint.due_reminders().await.unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].id, soon);
+    assert!(!fired[0].late);
+    p.alice
+        .endpoint
+        .set_reminder(
+            clock.now().saturating_add(DurationMs::from_mins(1)),
+            "missed".into(),
+        )
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_mins(30));
+    let fired = p.alice.endpoint.due_reminders().await.unwrap();
+    assert_eq!(fired.len(), 1);
+    assert!(fired[0].late);
+    assert!(p.bob.endpoint.due_reminders().await.unwrap().is_empty());
+
+    // Delete is an author burn: the author can ask for it; the other party cannot.
+    let message = p.text(&p.alice, &p.bob, "regret this").await;
+    let burn = p.alice.endpoint.request_burn(message).await.unwrap();
+    assert_eq!(burn.statement.target, message);
+    burn.verify(&p.alice.endpoint.device_key()).unwrap();
+    assert_eq!(
+        p.bob
+            .endpoint
+            .request_burn(message)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+
+    // A defect report reaches its owner.
+    let id = p
+        .bob
+        .endpoint
+        .report_defect(
+            p.space,
+            p.thread,
+            p.alice.principal,
+            DefectReport {
+                target: "build".into(),
+                steps: vec!["run it".into()],
+                observed: "fails".into(),
+                expected: "passes".into(),
+                severity: Severity::High,
+                fingerprint: "E0001".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let report = p.delivered(&p.bob, id, &p.alice).await;
+    assert_eq!(
+        p.alice
+            .endpoint
+            .inbox_entry(report)
+            .await
+            .unwrap()
+            .unwrap()
+            .kind,
+        Kind::DefectReport
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recipient_burn_is_local_and_erasure_is_reported_once_the_epoch_advances() {
+    let p = Pair::direct(197).await;
+    let message = p.text(&p.alice, &p.bob, "for your eyes").await;
+    let before = p.bob.endpoint.space_info(p.space).await.unwrap().epoch;
+    assert_eq!(
+        p.bob.endpoint.erasure(message).await.unwrap(),
+        Erasure::Held
+    );
+    p.bob.endpoint.burn_local(message).await.unwrap();
+    // Plaintext and flags are gone here, and only here.
+    assert!(p.bob.endpoint.body(message).await.is_err());
+    assert!(p.alice.endpoint.body(message).await.is_ok());
+    // Its epoch keys go when the forced update lands.
+    eventually(&p.bob.endpoint, || async {
+        p.bob.endpoint.erasure(message).await.unwrap() == Erasure::Erased
+    })
+    .await;
+    let after = p.bob.endpoint.space_info(p.space).await.unwrap().epoch;
+    assert!(after > before);
+    eventually(&p.alice.endpoint, || async {
+        p.alice.endpoint.space_info(p.space).await.unwrap().epoch == after
+    })
+    .await;
+    // Messages keep flowing in the new epoch.
+    let later = p.text(&p.alice, &p.bob, "still here").await;
+    assert!(p.bob.endpoint.body(later).await.is_ok());
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_replies_stop_at_the_depth_cap() {
+    let p = Pair::direct(199).await;
+    let mut target = p.text(&p.alice, &p.bob, "ping").await;
+    // Chain depths 1..=8 are allowed; the endpoints alternate automatic replies.
+    for depth in 1..=8u32 {
+        let (from, to) = if depth % 2 == 1 {
+            (&p.bob, &p.alice)
+        } else {
+            (&p.alice, &p.bob)
+        };
+        let id = from
+            .endpoint
+            .auto_reply(target, p.thread, format!("pong {depth}"))
+            .await
+            .unwrap();
+        target = p.delivered(from, id, to).await;
+    }
+    // At chain depth 8 the next automatic reply waits for the controller.
+    let refused = p
+        .alice
+        .endpoint
+        .auto_reply(target, p.thread, "pong 9".into())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    // A human reply is still possible.
+    p.alice
+        .endpoint
+        .reply(target, p.thread, "enough".into(), None)
+        .await
+        .unwrap();
+    p.close().await;
+}
