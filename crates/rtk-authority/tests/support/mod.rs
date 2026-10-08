@@ -102,6 +102,15 @@ impl Fixture {
         p: Arc<P>,
         j: Arc<J>,
     ) -> Authority<P, J, MemoryKeyStore> {
+        self.open_mode(p, j, false, None).await
+    }
+    pub async fn open_mode<P: JournalApplier, J: JournalStore>(
+        &self,
+        p: Arc<P>,
+        j: Arc<J>,
+        restored: bool,
+        known_head: Option<rtk_store::JournalHead>,
+    ) -> Authority<P, J, MemoryKeyStore> {
         let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([4; 32]));
         j.advance_generation(
             Scope::Org(self.config.statement.org),
@@ -121,6 +130,8 @@ impl Fixture {
             self.clock.clone(),
             self.compute.clone(),
             self.kt_seeds.clone(),
+            restored,
+            known_head,
         )
         .await
         .unwrap()

@@ -55,6 +55,7 @@ pub(crate) struct Database<P, J> {
     pub journal: Arc<J>,
     pub scope: Scope,
     pub lease: SequencerLease,
+    pub fail_closed: bool,
 }
 impl<P, J> Clone for Database<P, J> {
     fn clone(&self) -> Self {
@@ -63,6 +64,7 @@ impl<P, J> Clone for Database<P, J> {
             journal: self.journal.clone(),
             scope: self.scope,
             lease: self.lease,
+            fail_closed: self.fail_closed,
         }
     }
 }
@@ -72,15 +74,19 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
         journal: Arc<J>,
         org: OrgId,
         lease: SequencerLease,
+        fail_closed: bool,
     ) -> Result<Self> {
         let db = Self {
             primary,
             journal,
             scope: Scope::Org(org),
             lease,
+            fail_closed,
         };
         // The assembler grants the lease. Reopening never silently advances another writer's fence.
-        db.sync().await?;
+        if !fail_closed {
+            db.sync().await?;
+        }
         Ok(db)
     }
     pub async fn begin(&self) -> Result<Transaction> {
@@ -96,6 +102,9 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
         })
     }
     pub async fn sync(&self) -> Result<()> {
+        if self.fail_closed {
+            return Err(Error::Refused(Outcome::JournalUnavailable));
+        }
         rtk_store::replay_journal(
             self.primary.as_ref(),
             self.journal.as_ref(),

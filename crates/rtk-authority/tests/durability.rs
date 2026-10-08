@@ -363,3 +363,68 @@ async fn device_removal_requires_the_principals_live_device() {
         Outcome::NotAdmitted
     );
 }
+
+#[tokio::test]
+async fn restored_local_journal_and_missing_suffix_fail_closed_with_cursor_access() {
+    let mut f = Fixture::new();
+    let p = Arc::new(SqlitePrimaryStore::in_memory().unwrap());
+    let j = Arc::new(SqliteJournalStore::in_memory().unwrap());
+    let a = f.open(p.clone(), j.clone()).await;
+    let (human, _) = f.enroll(&a, 72, PrincipalKind::Human).await;
+    let head = a.journal_head().await.unwrap();
+    assert!(!a.is_fail_closed());
+    assert!(
+        matches!(a.restore_status(), rtk_store::RestoreDecision::FailClosed { failures, .. } if failures.contains(&(rtk_store::JournalKind::Authority, rtk_store::RestoreFailure::LocalOnly)))
+    );
+    drop(a);
+    let restored = f.open_mode(p.clone(), j, true, Some(head)).await;
+    assert!(restored.is_fail_closed());
+    assert_eq!(
+        restored
+            .principal(human.credential.statement.principal_id)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::JournalUnavailable
+    );
+    let plan = f.plan(73, PrincipalKind::Human);
+    assert_eq!(
+        restored
+            .issue_ticket(
+                f.command(IssueTicket {
+                    admitting_device: None,
+                    plan,
+                    mode: rtk_identity::EnrollmentMode::HumanFirstDevice,
+                    lifetime: DurationMs::from_hours(1)
+                }),
+                &mut f.rng
+            )
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::JournalUnavailable
+    );
+    assert!(
+        restored
+            .authority_feed(f.feed_request(1, 128))
+            .await
+            .unwrap()
+            .next_cursor
+            > 1
+    );
+    drop(restored);
+    let missing = f
+        .open_mode(
+            p,
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+            false,
+            Some(head),
+        )
+        .await;
+    assert!(missing.is_fail_closed());
+    assert_eq!(
+        missing.kt_checkpoint().await.unwrap_err().outcome(),
+        Outcome::JournalUnavailable
+    );
+}

@@ -222,6 +222,7 @@ pub struct Authority<P, J, K> {
     pub(crate) db: Database<P, J>,
     pub(crate) config: OrgConfiguration,
     configuration_signature: rtk_crypto::Signature,
+    restore_status: rtk_store::RestoreDecision,
     pub(crate) root: OrgRoot,
     pub(crate) keys: Arc<K>,
     pub(crate) authority_key: String,
@@ -236,7 +237,9 @@ pub struct Authority<P, J, K> {
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
     /// Startup replays committed work before serving. The caller must have granted `lease` in
-    /// the journal; this handler never elects itself. Root signatures bind the DNS namespace.
+    /// the journal; this handler never elects itself. The assembler supplies restore detection
+    /// and its last authenticated witness/mirror head. LocalOnly journals cannot resume a
+    /// restored authority. Root signatures bind the DNS namespace.
     #[allow(clippy::too_many_arguments)]
     pub async fn open(
         primary: Arc<P>,
@@ -249,6 +252,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         clock: Arc<dyn rtk_env::Clock>,
         compute: Arc<ComputePool>,
         kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
+        restored: bool,
+        last_verified_journal_head: Option<rtk_store::JournalHead>,
     ) -> Result<Self> {
         configuration.verify(&root.key())?;
         let configuration_signature = configuration.signature;
@@ -294,33 +299,70 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if vrf != config.kt_vrf || log != config.kt_log {
             return Err(denied());
         }
-        let db = Database::open(primary, journal, config.org, lease).await?;
+        let scope = rtk_store::Scope::Org(config.org);
+        let applied = primary
+            .applied_head(rtk_store::JournalKind::Authority, scope)
+            .await?;
+        let health = rtk_store::inspect_journal(
+            journal.as_ref(),
+            scope,
+            applied.position,
+            last_verified_journal_head,
+        )
+        .await;
+        let qualification = journal.qualification();
+        // This role owns only the authority journal. Use the shared decision and retain its
+        // authority failures, rather than asserting health for an evidence journal we do not own.
+        let mut restore_status =
+            rtk_store::decide_restore(&health, &health, qualification, qualification, vec![]);
+        if let rtk_store::RestoreDecision::FailClosed { failures, .. } = &mut restore_status {
+            failures.retain(|(kind, _)| *kind == rtk_store::JournalKind::Authority);
+        }
+        if restored
+            && last_verified_journal_head.is_none()
+            && matches!(restore_status, rtk_store::RestoreDecision::Serve)
+        {
+            restore_status = rtk_store::RestoreDecision::FailClosed {
+                failures: vec![(
+                    rtk_store::JournalKind::Authority,
+                    rtk_store::RestoreFailure::BehindWitness,
+                )],
+                evidence_gaps: vec![],
+            };
+        }
+        let fail_closed = !health.complete()
+            || (restored && !matches!(restore_status, rtk_store::RestoreDecision::Serve));
+        let db = Database::open(primary, journal, config.org, lease, fail_closed).await?;
         let configuration_key = key("configuration", &())?;
-        let mut tx = db.begin().await?;
-        match db.read::<OrgConfiguration>(configuration_key).await? {
-            Some(old) if old != config => {
-                if config.version <= old.version
-                    || old.org != config.org
-                    || old.namespace != config.namespace
-                    || old.kt_vrf != config.kt_vrf
-                    || old.kt_log != config.kt_log
-                    || config.authority.issued_at < old.authority.issued_at
-                {
-                    return Err(denied());
-                }
-                tx.changes
-                    .push(db.change(configuration_key, &config).await?);
-                db.commit(tx).await?;
+        let mut tx = if fail_closed {
+            None
+        } else {
+            Some(db.begin().await?)
+        };
+        let prior = db.read::<OrgConfiguration>(configuration_key).await?;
+        if let Some(old) = &prior
+            && *old != config
+        {
+            if config.version <= old.version
+                || old.org != config.org
+                || old.namespace != config.namespace
+                || old.kt_vrf != config.kt_vrf
+                || old.kt_log != config.kt_log
+                || config.authority.issued_at < old.authority.issued_at
+            {
+                return Err(denied());
             }
-            Some(_) => (),
-            None => {
-                tx.changes
-                    .push(db.change(configuration_key, &config).await?);
-                db.commit(tx).await?;
-            }
+        }
+        if prior.as_ref() != Some(&config)
+            && let Some(mut tx) = tx.take()
+        {
+            tx.changes
+                .push(db.change(configuration_key, &config).await?);
+            db.commit(tx).await?;
         }
         Ok(Self {
             db,
+            restore_status,
             config,
             configuration_signature,
             root,
@@ -343,6 +385,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             statement: self.config.clone(),
             signature: self.configuration_signature.clone(),
         }
+    }
+    /// Whether this startup permits only authenticated cursor reads.
+    pub fn is_fail_closed(&self) -> bool {
+        self.db.fail_closed
+    }
+    /// Qualification for restoration, including the LocalOnly label on ordinary development startup.
+    pub fn restore_status(&self) -> &rtk_store::RestoreDecision {
+        &self.restore_status
     }
     pub fn journal_qualification(&self) -> rtk_store::Qualification {
         self.db.journal.qualification()
