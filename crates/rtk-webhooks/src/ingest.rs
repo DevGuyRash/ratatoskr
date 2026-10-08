@@ -441,14 +441,6 @@ impl IngestRegistration {
             }
             Err(_) => return Err(Error::malformed("ingest JSON")),
         };
-        if json.get("op").is_some()
-            || json
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .is_some_and(|k| matches!(k, "request" | "control" | "state"))
-        {
-            return Err(Error::prohibited("PC-74"));
-        }
         let creation = p
             .creation_time
             .as_ref()
@@ -529,12 +521,18 @@ fn creation(json: &serde_json::Value, field: &CreationTime) -> Result<Timestamp>
 /// The final member-sealed content includes provenance and forgeability alongside the body.
 pub struct VerifiedIngest {
     payload: ExternalPayload,
-    pub provenance: Provenance,
-    pub forgeability: Forgeability,
+    provenance: Provenance,
+    forgeability: Forgeability,
     dedup_key: DedupKey,
     expires: Option<Timestamp>,
 }
 impl VerifiedIngest {
+    pub fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+    pub fn forgeability(&self) -> Forgeability {
+        self.forgeability
+    }
     pub fn dedup_key(&self) -> DedupKey {
         self.dedup_key
     }

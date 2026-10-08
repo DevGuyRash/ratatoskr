@@ -239,7 +239,7 @@ async fn signed_ingest_is_durable_before_ack_and_replays_deduplicate() {
 }
 
 #[tokio::test]
-async fn forged_stale_old_and_typed_events_are_refused() {
+async fn forged_stale_old_events_are_refused_and_external_content_stays_inert() {
     let compute = common::driver::compute();
     let reg = registration(
         profile(),
@@ -286,23 +286,24 @@ async fn forged_stale_old_and_typed_events_are_refused() {
         .outcome(),
         Outcome::PolicyInputStale
     );
-    let typed = br#"{"time":"2021-02-25T15:02:10Z","op":"deploy","args":{}}"#.to_vec();
-    assert_eq!(
-        reg.verify(
-            &signed(&typed).await,
-            Zeroizing::new(typed),
-            common::now(),
-            &NoMac,
-            &compute
-        )
-        .await
-        .err()
-        .unwrap()
-        .outcome(),
-        Outcome::ProhibitedCombination {
-            rule: "PC-74".parse().unwrap()
-        }
-    );
+    for external in [
+        br#"{"time":"2021-02-25T15:02:10Z","op":"deploy","args":{}}"#.as_slice(),
+        br#"{"time":"2021-02-25T15:02:10Z","kind":"state","nested":{"op":"spend"}}"#.as_slice(),
+    ] {
+        let verified = reg
+            .verify(
+                &signed(external).await,
+                Zeroizing::new(external.to_vec()),
+                common::now(),
+                &NoMac,
+                &compute,
+            )
+            .await
+            .unwrap();
+        let payload = verified.into_payload().unwrap();
+        assert_eq!(payload.kind(), rtk_types::Kind::External);
+        assert!(matches!(payload, rtk_proto::Payload::External(_)));
+    }
     let missing = br#"{"message":"no signed creation time"}"#.to_vec();
     assert!(
         reg.verify(
@@ -512,8 +513,8 @@ async fn telnyx_signature_timestamp_body_id_and_placement() {
         .await
         .unwrap();
     assert_eq!(accepted.payload().event_id, "call-event-1");
-    assert_eq!(accepted.provenance, Provenance::HostAsserted);
-    assert_eq!(accepted.forgeability, Forgeability::Host);
+    assert_eq!(accepted.provenance(), Provenance::HostAsserted);
+    assert_eq!(accepted.forgeability(), Forgeability::Host);
     assert_eq!(
         accepted.granted_wake(WakeLevel::Urgent, WakeLevel::None),
         WakeLevel::None
