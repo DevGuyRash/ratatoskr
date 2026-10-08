@@ -29,7 +29,23 @@ fn unpublished_consent_is_unknown_and_not_a_rule_or_cause() {
         ),
         ConsentResult::Unknown
     );
-    assert!(private.manifest().is_some()); // The endpoint's private state is never passed.
+    let private_result = rtk_policy::evaluate_private_consent(
+        now(),
+        private.manifest(),
+        ConsentAction::Contact,
+        &ConsentWorld::default(),
+        PrincipalKind::Human,
+        None,
+    );
+    assert!(matches!(
+        private_result,
+        ConsentResult::Deny {
+            revealed_rule: Some(_)
+        }
+    ));
+    // Even though the real private evaluation names a denial, the published view above is
+    // unknown and contains neither its manifest nor the denying rule.
+    assert_eq!(serde_json::to_value(view).unwrap()["outcome"], "unknown");
 }
 
 #[test]

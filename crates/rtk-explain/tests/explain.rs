@@ -365,11 +365,84 @@ fn all_seventeen_kinds_have_typed_traces() {
         assert!(!bytes.is_empty());
         let value = serde_json::to_value(&report).unwrap();
         assert!(value["detail"].is_object());
+        let kind = serde_json::to_value(item.target().kind()).unwrap();
+        let detail = &value["detail"][kind.as_str().unwrap()];
+        match item.target().kind() {
+            ExplainKind::Request => assert_eq!(
+                detail["state"],
+                serde_json::to_value(rtk_delivery::RequestState::Submitted).unwrap()
+            ),
+            ExplainKind::Message => {
+                assert_eq!(detail["message"]["seq"], 9);
+                assert_eq!(detail["kind"], "text");
+            }
+            ExplainKind::Wake => {
+                assert_eq!(detail["message"]["seq"], 9);
+                assert_eq!(value["trace"]["wake"][0]["grant"]["requested"], "urgent");
+                assert_eq!(value["trace"]["wake"][0]["grant"]["granted"], "normal");
+            }
+            ExplainKind::Revocation => {
+                assert_eq!(detail["record"]["journal_position"], 9);
+                assert_eq!(detail["propagation"][0]["remove_position"], 14);
+            }
+            ExplainKind::Device => assert_eq!(
+                detail["principal"],
+                serde_json::to_value(principal(1)).unwrap()
+            ),
+            ExplainKind::Controller => {
+                assert_eq!(detail["keys"].as_array().unwrap().len(), 1);
+                assert_eq!(detail["use_threshold"], 1);
+                assert_eq!(detail["pending"][0]["window_ends"], 9000);
+            }
+            ExplainKind::Key => {
+                assert_eq!(
+                    detail["roles"],
+                    serde_json::to_value([BindingRole::Controller]).unwrap()
+                );
+                assert!(detail["external_status_fresh"].is_null());
+            }
+            ExplainKind::Link => {
+                assert_eq!(detail["level"], "L1");
+                assert_eq!(detail["fetches"]["public"], 4);
+            }
+            ExplainKind::Webhook => assert_eq!(detail["kind"], "egress"),
+            ExplainKind::Bridge => assert_eq!(detail["mode"], "mirror"),
+            ExplainKind::Notify => assert_eq!(
+                detail["registration"]["readers"],
+                serde_json::json!(["named-sink"])
+            ),
+            ExplainKind::Secret => {
+                assert_eq!(detail["budget"]["mode"], "partitioned");
+                assert_eq!(detail["budget"]["spent"], 2);
+                assert_eq!(detail["uses"][0]["reveal_equivalent"], true);
+            }
+            ExplainKind::Locator => assert_eq!(detail["target"]["seq"], 9),
+            ExplainKind::JoinRequest => assert_eq!(detail["status"], "not-admitted"),
+            ExplainKind::Consent => {
+                assert_eq!(detail["outcome"], "unknown");
+                assert!(detail["published"].is_null());
+            }
+            ExplainKind::Disclosure => {
+                assert_eq!(detail["state"], "possible");
+                assert_eq!(detail["intent"]["path"], "webhook");
+            }
+            ExplainKind::Bound => {
+                assert_eq!(
+                    detail["parameter"],
+                    serde_json::to_value(Param::VQuorum).unwrap()
+                );
+                assert!(!detail["guarantees"].as_array().unwrap().is_empty());
+            }
+        }
     }
 }
 #[test]
 fn request_reports_effect_stance_journal_gap_wake_and_burn_authorization() {
-    let item = all_items().remove(0);
+    let item = Item::Request(RequestReport {
+        id: attempt().record.request_id,
+        state: rtk_delivery::RequestState::Submitted,
+        final_outcome: None,
+    });
     let report = assemble(
         SnapshotId([1; 32]),
         now(),
@@ -640,7 +713,17 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
 }
 #[test]
 fn registrations_show_state_recipients_ledger_and_last_attempt() {
-    for item in all_items().into_iter().skip(7).take(4) {
+    let registrations: Vec<_> = all_items()
+        .into_iter()
+        .filter(|item| {
+            matches!(
+                item,
+                Item::Link(_) | Item::Webhook(_) | Item::Bridge(_) | Item::Notify(_)
+            )
+        })
+        .collect();
+    assert_eq!(registrations.len(), 4);
+    for item in registrations {
         let report = assemble(
             SnapshotId([1; 32]),
             now(),
@@ -649,20 +732,17 @@ fn registrations_show_state_recipients_ledger_and_last_attempt() {
             &trace(),
         )
         .unwrap();
-        let json = serde_json::to_string(&report).unwrap();
-        for field in [
-            "Live",
-            "named-sink",
-            "possible",
-            "last_attempt",
-            "outcome-unknown: evidence-gap",
-            "https://sink.example/",
-        ] {
-            assert!(
-                json.contains(field) || field == "Live" && json.contains("live"),
-                "{json}"
-            );
-        }
+        let json = serde_json::to_value(&report).unwrap();
+        let kind = serde_json::to_value(item.target().kind()).unwrap();
+        let registration = &json["detail"][kind.as_str().unwrap()]["registration"];
+        assert_eq!(registration["state"], "live");
+        assert_eq!(registration["readers"], serde_json::json!(["named-sink"]));
+        assert_eq!(registration["ledger"][0]["state"], "possible");
+        assert_eq!(
+            registration["last_attempt"]["recovery"],
+            "outcome-unknown: evidence-gap"
+        );
+        assert_eq!(registration["redemptions"]["public"], 3);
     }
 }
 #[test]
@@ -677,6 +757,11 @@ fn visibility_and_opaque_failures_are_uniform() {
     );
     for item in all_items() {
         let kind = item.target().kind();
+        let expected = match kind {
+            ExplainKind::Locator => Outcome::NotVisible,
+            ExplainKind::JoinRequest => Outcome::NotAdmitted,
+            _ => Outcome::NotFound,
+        };
         assert_eq!(
             assemble(
                 SnapshotId([1; 32]),
@@ -685,8 +770,9 @@ fn visibility_and_opaque_failures_are_uniform() {
                 &item,
                 &trace()
             )
-            .unwrap_err(),
-            unavailable(kind)
+            .unwrap_err()
+            .outcome(),
+            expected
         );
         let public = assemble(
             SnapshotId([1; 32]),
@@ -705,7 +791,7 @@ fn visibility_and_opaque_failures_are_uniform() {
             assert!(public.trace().attempts.is_empty());
             assert!(public.trace().denials.is_empty());
         } else {
-            assert_eq!(public.unwrap_err(), unavailable(kind));
+            assert_eq!(public.unwrap_err().outcome(), expected);
         }
     }
     let item = Item::Locator(LocatorReport {
