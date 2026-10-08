@@ -1,6 +1,6 @@
 //! Deterministic delivery decisions for PRD §6.5–6.6, §6.9, §6.13, §10, §14, §15.1–15.2, §17.3, §17.6 and §18.2–18.5.
 //!
-//! `Sequencer` and `ClaimCoordinator` consume fenced storage projections. Mutations represent one transaction's proposed state: the driver persists acceptance, deduplication, scheduling and fence checks together, discards the snapshot on abort, and acknowledges only after the configured synchronous durability condition holds. Use `from_stored` to reconstruct these projections under the storage lock.
+//! `Sequencer` and `ClaimCoordinator` consume fenced storage projections. `Sequencer::accept` returns a proposal without mutation; `Sequencer::commit` applies it after the driver durably persists acceptance, deduplication, scheduling and fence checks together. Other transaction snapshots are discarded on abort, and acknowledgements wait for configured synchronous durability. Use `from_stored` to reconstruct these projections under the storage lock.
 //!
 //! `effect::EffectMachine` owns the journal-first external-call protocol. `prepare` emits the shared `EvidenceEvent`; only `JournalResult::DurableApplied` for that exact event permits `start_call`. `observe` and `record_outcome` create the signed coarse outcome append, and completion waits for its acknowledgement. `recover`, `restore_epochs`, E2 lookup, evidence-gap decisions and signed reconciliations govern restart. Persist local attempt copies and emit `attempt_copy` into the sender chain in the driver.
 //!
@@ -46,7 +46,7 @@ pub use delegation::{
 pub use effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectDeclaration, EffectMachine,
     EpochResolution, ExternalResult, JournalResult, LookupResult, ReconcilerDecision,
-    RecoveredOutcome, RecoveryAction, SignerBinding, classify_operation, derive_attempt_commitment,
+    RecoveredOutcome, RecoveryAction, SignerBinding, classify_operation,
 };
 pub use error::{DeliveryError, Result};
 pub use federation::{

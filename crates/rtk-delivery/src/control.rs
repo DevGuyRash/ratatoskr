@@ -55,7 +55,7 @@ impl Cancellation {
     pub fn stop(&mut self) -> Result<()> {
         self.transition(CancellationState::Stopped)
     }
-    pub fn complete_cleanup(&mut self, request: RequestId, now: Timestamp) -> Result<()> {
+    pub fn complete_cleanup(&mut self, request: RequestId) -> Result<()> {
         if self.state != CancellationState::Stopped {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -64,7 +64,6 @@ impl Cancellation {
             .iter_mut()
             .find(|s| s.request == request)
             .ok_or(Outcome::NotFound)?;
-        let _late = now >= s.deadline;
         s.complete = true;
         Ok(())
     }

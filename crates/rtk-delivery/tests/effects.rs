@@ -532,7 +532,7 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
         .record()
         .clone();
     assert_eq!(
-        derive_attempt_commitment(&ek, "op", &[1u8], &r(1), &effect(1)).unwrap(),
+        ArgsCommitment(args_commitment(&ek, "op", &[1u8], &r(1), &effect(1)).unwrap()),
         record.statement.args_commitment
     );
     let action = restored

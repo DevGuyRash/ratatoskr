@@ -287,7 +287,7 @@ fn authorized_expiry_waits_only_for_a_pending_attempt_append() {
         );
         if !pending {
             m.redrive(
-                RedriveMode::Manual { actor: d(1) },
+                RedriveMode::Manual,
                 AuthorizationDecision::Authorized,
                 m.effect().classification(),
                 now,
@@ -307,7 +307,7 @@ fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
     for (id, now) in [(a(1), first_dlq), (a(2), redrive)] {
         if id == a(2) {
             m.redrive(
-                RedriveMode::Manual { actor: d(1) },
+                RedriveMode::Manual,
                 AuthorizationDecision::Authorized,
                 m.effect().classification(),
                 now,
@@ -353,7 +353,7 @@ fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
     ] {
         assert_eq!(
             m.redrive(
-                RedriveMode::Manual { actor: d(1) },
+                RedriveMode::Manual,
                 AuthorizationDecision::Authorized,
                 m.effect().classification(),
                 now
@@ -423,7 +423,7 @@ fn dead_letter_reconciliation_exposes_terminal_results() {
         assert_eq!(m.state(), expected);
         if resolution == Resolution::ConfirmedNotDone {
             m.redrive(
-                RedriveMode::Manual { actor: d(1) },
+                RedriveMode::Manual,
                 AuthorizationDecision::Authorized,
                 m.effect().classification(),
                 now,
@@ -505,7 +505,7 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
     assert!(m.expire(dead));
     assert_eq!(
         m.redrive(
-            RedriveMode::Manual { actor: d(1) },
+            RedriveMode::Manual,
             AuthorizationDecision::Authorized,
             contract(EffectClass::E3, E3Stance::AtMostOnce),
             dead
@@ -517,7 +517,7 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
     let late = dead.saturating_add(DurationMs::from_days(8));
     assert_eq!(
         m.redrive(
-            RedriveMode::Manual { actor: d(1) },
+            RedriveMode::Manual,
             AuthorizationDecision::Authorized,
             contract(EffectClass::E3, E3Stance::AtMostOnce),
             late
@@ -603,7 +603,7 @@ fn manual_redrive_cannot_extend_the_original_dedup_horizon() {
     assert!(m.expire(dlq));
     let redrive = dlq.saturating_add(DurationMs::from_days(6));
     m.redrive(
-        RedriveMode::Manual { actor: d(1) },
+        RedriveMode::Manual,
         AuthorizationDecision::Authorized,
         contract,
         redrive,
@@ -613,7 +613,7 @@ fn manual_redrive_cannot_extend_the_original_dedup_horizon() {
     assert!(m.expire(end));
     assert!(
         m.redrive(
-            RedriveMode::Manual { actor: d(1) },
+            RedriveMode::Manual,
             AuthorizationDecision::Authorized,
             contract,
             end

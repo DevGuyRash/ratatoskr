@@ -316,18 +316,6 @@ impl Sequencer {
         Ok(())
     }
 
-    /// Convenience for a driver that has already obtained the same transaction's durability
-    /// result; callers that need a separate commit point should use `accept` then `commit`.
-    pub fn accept_and_commit(
-        &mut self,
-        now: Timestamp,
-        request: SendRequest,
-    ) -> Result<SequencerDecision> {
-        let decision = self.accept(now, request.clone())?;
-        self.commit(request, &decision)?;
-        Ok(decision)
-    }
-
     /// Mark an accepted entry as drained by the scheduler.
     pub fn drained(&mut self, count: usize) {
         for _ in 0..count.min(self.schedule.len()) {

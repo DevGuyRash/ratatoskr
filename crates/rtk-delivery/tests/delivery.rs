@@ -26,15 +26,21 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
         holder: d(1),
         header_digest: m(1).header_digest,
     };
-    assert!(
-        matches!(seq.accept_and_commit(t(1),send.clone()).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(1))
-    );
+    let proposal = seq.accept(t(1), send.clone()).unwrap();
+    assert!(matches!(proposal, SequencerDecision::Accepted(a) if a.seq == Seq(1)));
+    assert_eq!(seq.queue_depth(), 0);
+    assert_eq!(seq.next_seq(), Seq(1));
     assert!(matches!(
-        seq.accept_and_commit(t(2), send.clone()).unwrap(),
+        seq.accept(t(1), send.clone()).unwrap(),
+        SequencerDecision::Accepted(_)
+    ));
+    seq.commit(send.clone(), &proposal).unwrap();
+    assert!(matches!(
+        seq.accept(t(2), send.clone()).unwrap(),
         SequencerDecision::Deduplicated(_)
     ));
     assert_eq!(
-        seq.accept_and_commit(
+        seq.accept(
             t(2),
             SendRequest {
                 header_digest: m(99).header_digest,
@@ -45,14 +51,28 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
         .outcome(),
         Outcome::HeaderMismatch
     );
-    assert!(
-        matches!(seq.accept_and_commit(t(2),SendRequest{sender_device:d(2),..send.clone()}).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(2))
-    );
-    assert!(
-        matches!(seq.accept_and_commit(t(2),SendRequest{request:r(2),..send.clone()}).unwrap(),SequencerDecision::Accepted(a) if a.seq==Seq(3))
-    );
+    for (request, expected) in [
+        (
+            SendRequest {
+                sender_device: d(2),
+                ..send.clone()
+            },
+            Seq(2),
+        ),
+        (
+            SendRequest {
+                request: r(2),
+                ..send.clone()
+            },
+            Seq(3),
+        ),
+    ] {
+        let proposal = seq.accept(t(2), request.clone()).unwrap();
+        assert!(matches!(proposal, SequencerDecision::Accepted(a) if a.seq == expected));
+        seq.commit(request, &proposal).unwrap();
+    }
     assert!(matches!(
-        seq.accept_and_commit(
+        seq.accept(
             t(2),
             SendRequest {
                 idempotency_key: IdempotencyKey([2; 16]),
@@ -66,7 +86,7 @@ fn sequencer_deduplicates_all_scope_dimensions_fences_and_catches_up() {
     assert_eq!(seq.queue_depth(), 0);
     seq.advance_generation(Generation(2), d(2)).unwrap();
     assert_eq!(
-        seq.accept_and_commit(t(3), send).unwrap_err().outcome(),
+        seq.accept(t(3), send).unwrap_err().outcome(),
         Outcome::Fenced
     );
 }
@@ -488,7 +508,7 @@ fn locked_storage_projections_restore_dedup_scheduling_and_claim_generations() {
     assert_eq!(seq.next_seq(), Seq(10));
     assert_eq!(seq.scheduled().count(), 1);
     assert!(
-        matches!(seq.accept_and_commit(t(2),SendRequest{sender_device:key.sender_device,space:key.space,request:key.request,idempotency_key:key.idempotency_key,generation:Generation(3),holder:d(3),header_digest:accepted.header_digest}).unwrap(),SequencerDecision::Deduplicated(a) if a.seq==Seq(9))
+        matches!(seq.accept(t(2),SendRequest{sender_device:key.sender_device,space:key.space,request:key.request,idempotency_key:key.idempotency_key,generation:Generation(3),holder:d(3),header_digest:accepted.header_digest}).unwrap(),SequencerDecision::Deduplicated(a) if a.seq==Seq(9))
     );
     let mut claims =
         ClaimCoordinator::from_stored(r(1), Generation(12), None, BTreeSet::new(), BTreeSet::new())

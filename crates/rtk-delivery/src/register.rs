@@ -13,8 +13,6 @@ pub struct RegisterVersion {
     /// Raw RCE value.
     #[serde(with = "serde_bytes")]
     pub value: Vec<u8>,
-    /// Whether this version participates in conditional-write resolution. Burns do not change it.
-    pub cas_valid: bool,
     /// Whether this version is currently readable.
     pub burned: bool,
 }
@@ -72,10 +70,7 @@ impl Register {
     }
 
     fn cas_current(&self) -> Option<&RegisterVersion> {
-        self.history
-            .values()
-            .rev()
-            .find(|version| version.cas_valid)
+        self.history.values().next_back()
     }
 
     /// All versions in sequence order.
@@ -112,7 +107,6 @@ impl Register {
         let version = RegisterVersion {
             seq,
             value,
-            cas_valid: true,
             burned: false,
         };
         self.history.insert(seq, version.clone());

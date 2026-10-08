@@ -94,8 +94,9 @@ pub fn attempt(
         executor: d(1),
         time: t(1),
         disclosure_ref: disclosure.then_some(ledger(1)),
-        args_commitment: derive_attempt_commitment(&effect_key, "op", &args, &r(1), &effect(1))
-            .unwrap(),
+        args_commitment: ArgsCommitment(
+            args_commitment(&effect_key, "op", &args, &r(1), &effect(1)).unwrap(),
+        ),
     };
     let intent = disclosure.then(|| {
         Signed::sign(

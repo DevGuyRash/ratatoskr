@@ -831,15 +831,3 @@ impl EffectMachine {
         self.observed_duplicates = self.observed_duplicates.saturating_add(1)
     }
 }
-/// Compute commitments with the tier-0 primitive; never use a bare argument hash.
-pub fn derive_attempt_commitment<A: Serialize, T: Serialize>(
-    key: &EffectKey,
-    op: &str,
-    args: &A,
-    target: &T,
-    effect: &EffectId,
-) -> Result<ArgsCommitment> {
-    Ok(ArgsCommitment(rtk_crypto::args_commitment(
-        key, op, args, target, effect,
-    )?))
-}

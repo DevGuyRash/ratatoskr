@@ -160,19 +160,17 @@ fn sequencer_rewinds_dedup_and_schedule_to_the_verified_anchor() {
     let mut seq = Sequencer::new(s(1), Generation(1), d(1), SequencerConfig::default());
     seq.set_quorum(QuorumStatus::Established);
     for n in 1..=10 {
-        seq.accept_and_commit(
-            t(n),
-            SendRequest {
-                sender_device: d(1),
-                space: s(1),
-                request: r(n as u8),
-                idempotency_key: rtk_proto::IdempotencyKey([n as u8; 16]),
-                generation: Generation(1),
-                holder: d(1),
-                header_digest: m(n).header_digest,
-            },
-        )
-        .unwrap();
+        let request = SendRequest {
+            sender_device: d(1),
+            space: s(1),
+            request: r(n as u8),
+            idempotency_key: rtk_proto::IdempotencyKey([n as u8; 16]),
+            generation: Generation(1),
+            holder: d(1),
+            header_digest: m(n).header_digest,
+        };
+        let proposal = seq.accept(t(n), request.clone()).unwrap();
+        seq.commit(request, &proposal).unwrap();
     }
     let mut view = SequencerView::new(s(1), Generation(1), BrokerId([1; 32]));
     view.succeed(&statement, &votes, &policy).unwrap();
@@ -192,7 +190,7 @@ fn sequencer_rewinds_dedup_and_schedule_to_the_verified_anchor() {
     ));
     seq.set_quorum(QuorumStatus::Lost);
     assert_eq!(
-        seq.accept_and_commit(
+        seq.accept(
             t(11),
             SendRequest {
                 sender_device: d(1),

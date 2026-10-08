@@ -9,8 +9,8 @@ use crate::retry::{RetryDecision, RetryPolicy, retry_after};
 use rtk_crypto::{EffectKey, Rng};
 use rtk_proto::{ArgsCommitment, AttemptEvent, DedupKey, EvidenceEvent, OutcomeRecord, Signed};
 use rtk_types::{
-    DeviceId, E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq,
-    Timestamp, defaults,
+    E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq, Timestamp,
+    defaults,
 };
 use serde::Serialize;
 
@@ -176,7 +176,7 @@ pub enum OutboundState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedriveMode {
     Automatic,
-    Manual { actor: DeviceId },
+    Manual,
 }
 #[derive(Clone, Debug)]
 pub struct OutboundMachine {
@@ -560,8 +560,7 @@ impl OutboundMachine {
         current_class: EffectClassification,
         now: Timestamp,
     ) -> Result<()> {
-        if self.state != OutboundState::DeadLettered || !matches!(mode, RedriveMode::Manual { .. })
-        {
+        if self.state != OutboundState::DeadLettered || mode != RedriveMode::Manual {
             return Err(Outcome::PolicyDenied.into());
         }
         if self
