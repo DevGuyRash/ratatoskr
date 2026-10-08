@@ -218,7 +218,7 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
     assert!(rendered.declared_destinations.contains("missing"));
     assert_eq!(
         rendered.exported_objects,
-        "Objects shared outside this space: none. Historical: none, 0 host-readable disclosures."
+        "Objects shared outside this space: none. Historical: none."
     );
 }
 

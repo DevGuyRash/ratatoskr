@@ -1366,18 +1366,22 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
     );
     log.start(ledger_id, &mut hist, Generation(1), now).unwrap();
     assert!(log.entry(ledger_id).unwrap().counts_as_exposure());
+    let broker_key = SigningKey::generate(&mut rng, KeyClass::Broker);
     let receipt = Receipt::new(
         ReceiptKind::WebhookDelivered,
         ReceiptSubject::Effect {
             effect_id: effect,
             attempt_id: attempt,
         },
-        Issuer::Device(device),
+        Issuer::Broker(BrokerId::from_bytes([77; 32])),
         Timestamp::from_millis(10_500),
     )
     .unwrap();
-    log.observe(Signed::sign(receipt, &key).unwrap(), &key.verifying_key())
-        .unwrap();
+    log.observe(
+        Signed::sign(receipt, &broker_key).unwrap(),
+        &broker_key.verifying_key(),
+    )
+    .unwrap();
     assert_eq!(log.broker_observations().count(), 1);
     let out = OutcomeRecord {
         attempt_id: attempt,
@@ -1606,7 +1610,7 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
             )
             .unwrap_err()
             .outcome(),
-        rtk_types::Outcome::PolicyDenied
+        rtk_types::Outcome::NotFound
     );
 }
 
@@ -2583,6 +2587,14 @@ fn exported_objects_count_actual_live_expired_revoked_and_rejected_entries() {
             DisclosureState::Possible,
         ),
     ] {
+        let object = match &path {
+            DisclosurePath::Link(_) => {
+                ledger::ExportedObjectId::Link(LinkId::from_bytes([number; 16]))
+            }
+            _ => ledger::ExportedObjectId::Registration(rtk_types::RegistrationId::from_bytes(
+                [number; 16],
+            )),
+        };
         let event = disclosure_event(&key, number, space, path, host);
         let a = event.record().statement.clone();
         let mut intent = event.disclosure().unwrap().statement.clone();
@@ -2608,7 +2620,7 @@ fn exported_objects_count_actual_live_expired_revoked_and_rejected_entries() {
             .unwrap();
         ledger
             .apply(
-                authorized,
+                authorized.for_exported_object(object).unwrap(),
                 JournalAppend::Durable {
                     position: Seq(u64::from(number) * 2 - 1),
                     independent: true,
@@ -2668,7 +2680,7 @@ fn exported_objects_count_actual_live_expired_revoked_and_rejected_entries() {
     let objects = ledger.exported_objects(now);
     assert!(!objects.live.contains_key("sealed link"));
     assert_eq!(objects.historical["sealed link"], 2);
-    assert!(objects.render().contains("2 expired sealed links"));
+    assert!(objects.render().contains("1 expired link, 1 revoked link"));
 }
 
 #[test]
@@ -2766,4 +2778,295 @@ fn independent_destinations_gain_no_mark_when_attempt_outcome_and_reconciliation
             0
         );
     }
+}
+
+#[test]
+fn broker_observations_cannot_be_endpoint_claims() {
+    let mut rng = SeededRng::from_u64(401);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([1; 16]);
+    let event = disclosure_event(&key, 2, space, DisclosurePath::Webhook, true);
+    let a = event.record().statement.clone();
+    let mut ledger = DisclosureLedger::new(space);
+    ledger
+        .replay(
+            rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
+            Seq(1),
+            &mut LabelHistory::new(),
+        )
+        .unwrap();
+    let receipt = Signed::sign(
+        Receipt::new(
+            ReceiptKind::WebhookDelivered,
+            ReceiptSubject::Effect {
+                effect_id: a.effect_id,
+                attempt_id: a.attempt_id,
+            },
+            Issuer::Device(a.executor),
+            Timestamp::from_millis(2_000),
+        )
+        .unwrap(),
+        &key,
+    )
+    .unwrap();
+    assert_eq!(
+        ledger
+            .observe(receipt, &key.verifying_key())
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+    assert_eq!(ledger.broker_observations().count(), 0);
+}
+
+#[test]
+fn exported_object_identity_correlates_receipts_counts_and_visibility() {
+    use ledger::{DisclosureAccess, ExportedObjectId};
+    let mut rng = SeededRng::from_u64(402);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let broker_key = SigningKey::generate(&mut rng, KeyClass::Broker);
+    let space = SpaceId::from_bytes([1; 16]);
+    let object = ExportedObjectId::Registration(rtk_types::RegistrationId::from_bytes([3; 16]));
+    let mut ledger = DisclosureLedger::new(space);
+    let mut history = LabelHistory::new();
+    let mut input = base_input();
+    input.host_readable_exports_enabled = true;
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            Timestamp::from_millis(1_000),
+        )
+        .unwrap();
+    let mut restored = DisclosureLedger::new(space);
+    let mut restored_history = history.clone();
+    for number in 1..=14 {
+        let event = disclosure_event(&key, number, space, DisclosurePath::Webhook, true);
+        let id = event.disclosure().unwrap().statement.ledger_id;
+        let authorized = ledger
+            .authorize_intent(
+                event.clone(),
+                &key.verifying_key(),
+                &history,
+                Generation(1),
+                Timestamp::from_millis(1_000),
+                None,
+            )
+            .unwrap()
+            .for_exported_object(object)
+            .unwrap();
+        ledger
+            .apply(
+                authorized,
+                JournalAppend::Durable {
+                    position: Seq(u64::from(number)),
+                    independent: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .exported_objects(Timestamp::from_millis(1_000))
+                .host_readable_disclosures,
+            usize::from(number - 1)
+        );
+        ledger
+            .start(
+                id,
+                &mut history,
+                Generation(1),
+                Timestamp::from_millis(1_000),
+            )
+            .unwrap();
+        restored
+            .replay_for_exported_object(
+                event,
+                object,
+                Seq(u64::from(number)),
+                &mut restored_history,
+            )
+            .unwrap();
+    }
+    assert_eq!(ledger, restored);
+    assert_eq!(
+        ledger.exported_objects(Timestamp::from_millis(1_000)).live["egress webhook"],
+        1
+    );
+    let first = rtk_proto::LedgerId::from_bytes([1; 16]);
+    for access in [
+        DisclosureAccess::default(),
+        DisclosureAccess {
+            member: false,
+            object_visible: true,
+            inspect_disclosure: false,
+        },
+        DisclosureAccess {
+            member: true,
+            ..DisclosureAccess::default()
+        },
+    ] {
+        assert_eq!(
+            ledger.visible_entry(first, access).unwrap_err().outcome(),
+            rtk_types::Outcome::NotFound
+        );
+    }
+    for access in [
+        DisclosureAccess {
+            member: true,
+            object_visible: true,
+            inspect_disclosure: false,
+        },
+        DisclosureAccess {
+            inspect_disclosure: true,
+            ..DisclosureAccess::default()
+        },
+    ] {
+        let view = ledger.visible_entry(first, access).unwrap();
+        assert_eq!(view.state, DisclosureState::Possible);
+        assert_eq!(view.exported_object, Some(object));
+    }
+    ledger
+        .revoke_exported_object(object, Timestamp::from_millis(2_000))
+        .unwrap();
+    let counts = ledger.exported_objects(Timestamp::from_millis(2_000));
+    assert!(counts.live.is_empty());
+    assert_eq!(counts.historical["egress webhook"], 1);
+    assert_eq!(counts.host_readable_disclosures, 14);
+    assert_eq!(history.exposures().len(), 14);
+
+    let link = LinkId::from_bytes([8; 16]);
+    let event = disclosure_event(
+        &key,
+        15,
+        space,
+        DisclosurePath::Link(rtk_types::LinkLevel::L3),
+        true,
+    );
+    let id = event.disclosure().unwrap().statement.ledger_id;
+    ledger
+        .replay_for_exported_object(event, ExportedObjectId::Link(link), Seq(15), &mut history)
+        .unwrap();
+    let receipt = |link| {
+        Signed::sign(
+            Receipt::new(
+                ReceiptKind::LinkRedeemed,
+                ReceiptSubject::Link {
+                    link,
+                    ip_class: "public".into(),
+                },
+                Issuer::Broker(BrokerId::from_bytes([9; 32])),
+                Timestamp::from_millis(3_000),
+            )
+            .unwrap(),
+            &broker_key,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        ledger
+            .observe(
+                receipt(LinkId::from_bytes([99; 16])),
+                &broker_key.verifying_key()
+            )
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::NotFound
+    );
+    let r = receipt(link);
+    ledger
+        .observe(r.clone(), &broker_key.verifying_key())
+        .unwrap();
+    assert_eq!(ledger.entry(id).unwrap().state(), DisclosureState::Possible);
+    assert_eq!(ledger.broker_observations().count(), 1);
+    assert_eq!(
+        ledger
+            .observe(r, &broker_key.verifying_key())
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::CasConflict
+    );
+}
+
+#[test]
+fn cross_post_and_host_ingest_require_a_sequenced_downgrade() {
+    use labels::HostDisclosurePath;
+    let mut history = LabelHistory::new();
+    let mut input = base_input();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    let paths = [
+        HostDisclosurePath::TransparentCrossPost {
+            target: SpaceId::from_bytes([7; 16]),
+        },
+        HostDisclosurePath::HostTerminatedIngest,
+    ];
+    for path in paths {
+        assert_eq!(
+            history
+                .check_host_disclosure(path, Generation(1))
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "prohibited-combination:PC-05"
+        );
+    }
+    input.host_readable_exports_enabled = true;
+    assert!(
+        history
+            .advance(
+                Position {
+                    epoch: Epoch(2),
+                    seq: Seq(2)
+                },
+                Generation(1),
+                &input,
+                Timestamp::from_millis(2)
+            )
+            .is_err()
+    );
+    history
+        .advance(
+            Position {
+                epoch: Epoch(2),
+                seq: Seq(2),
+            },
+            Generation(2),
+            &input,
+            Timestamp::from_millis(2),
+        )
+        .unwrap();
+    for path in paths {
+        history.check_host_disclosure(path, Generation(2)).unwrap();
+    }
+}
+
+#[test]
+fn exported_objects_use_the_prd_example_wording() {
+    let objects = ledger::ExportedObjects {
+        live: BTreeMap::from([
+            ("sealed link".into(), 2),
+            ("egress webhook".into(), 1),
+            ("notify registration".into(), 1),
+        ]),
+        historical: BTreeMap::from([("sealed link".into(), 4)]),
+        revoked: BTreeMap::new(),
+        host_readable_disclosures: 1,
+    };
+    assert_eq!(
+        objects.render(),
+        "Objects shared outside this space: 2 live sealed links, 1 live egress webhook, 1 notify registration. Historical: 4 expired links, 1 host-readable disclosure."
+    );
 }

@@ -20,6 +20,24 @@ pub enum DisclosurePath {
     HostServedClient,
     HostOperatedPlaintextService,
 }
+
+/// Host-readable paths from §3.5 not yet representable by the core journal wire.
+/// `rtk-proto::DisclosurePath` needs `CrossPost { target: SpaceId }` and `HostIngest` variants.
+/// This gate is usable before that integration; it is not a journal acknowledgment or a
+/// substitute for the write-before-effect ledger. No exposure may start on this gate alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostDisclosurePath {
+    TransparentCrossPost { target: rtk_types::SpaceId },
+    HostTerminatedIngest,
+}
+impl HostDisclosurePath {
+    pub fn exposure_kind(self) -> crate::catalog::ExposureKind {
+        match self {
+            Self::TransparentCrossPost { .. } => crate::catalog::ExposureKind::TransparentCrossPost,
+            Self::HostTerminatedIngest => crate::catalog::ExposureKind::HostIngest,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionPolicy {
     HostIndependent,
@@ -438,6 +456,20 @@ impl LabelHistory {
             ));
         }
         Ok(())
+    }
+
+    pub fn check_host_disclosure(
+        &self,
+        path: HostDisclosurePath,
+        generation: Generation,
+    ) -> Result<(), Error> {
+        if !crate::catalog::EXPOSURE_PATHS
+            .iter()
+            .any(|entry| entry.kind == path.exposure_kind())
+        {
+            return Err(Error::invalid("unregistered disclosure path"));
+        }
+        self.check_disclosure(true, generation)
     }
     pub(crate) fn mark(&mut self, mark: ExposureMark) {
         let same = self.exposures.iter().rev().find_map(|entry| match entry {
