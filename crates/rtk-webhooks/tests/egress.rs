@@ -1035,7 +1035,7 @@ async fn e2_lookup_and_named_reconciliation_preserve_identity() {
         f.dispatcher
             .reconcile(
                 &mut job,
-                record,
+                record.clone(),
                 &binding,
                 rtk_delivery::ReconcilerDecision::Authorized,
                 &f.host,
@@ -1044,7 +1044,25 @@ async fn e2_lookup_and_named_reconciliation_preserve_identity() {
             .unwrap();
         assert_eq!(job.machine().state(), state);
         let snapshot = job.snapshot().unwrap();
-        job = dispatcher::DeliveryJob::restore(&reg, &snapshot, job.event().digest()).unwrap();
+        let epochs = if resolution == rtk_proto::Resolution::ConfirmedNotDone {
+            assert!(
+                dispatcher::DeliveryJob::restore(&reg, &snapshot, job.event().digest()).is_err()
+            );
+            vec![rtk_delivery::EpochResolution {
+                record,
+                binding,
+                decision: rtk_delivery::ReconcilerDecision::Authorized,
+            }]
+        } else {
+            vec![]
+        };
+        job = dispatcher::DeliveryJob::restore_with_epochs(
+            &reg,
+            &snapshot,
+            job.event().digest(),
+            &epochs,
+        )
+        .unwrap();
         assert_eq!(job.machine().state(), state);
         if state == OutboundState::Queued {
             assert_eq!(job.machine().effect().attempt_epoch(), 1);

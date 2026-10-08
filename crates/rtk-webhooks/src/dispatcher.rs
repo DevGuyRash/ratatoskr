@@ -193,11 +193,24 @@ impl DeliveryJob {
     /// Replay newer independent journal records before use. A Calling job without a saved
     /// observation requires `recover`; it cannot resend through `attempt`. If no outcome was
     /// journaled but an observation was saved, resume that observation through `attempt`.
+    /// A nonzero epoch requires `restore_with_epochs` and its independent reconciliation chain.
+    pub fn restore(registration: &Registration, snapshot: &[u8], digest: [u8; 32]) -> Result<Self> {
+        Self::restore_with_epochs(registration, snapshot, digest, &[])
+    }
+    /// Restore a checkpoint only after replaying the signed, authorized confirmed-not-done
+    /// records through its epoch. Obtain the records from the independent journal, with signer
+    /// bindings and reconciler decisions from the authority projection. Newer journaled
+    /// outcomes use `recover`; newer reconciliations use `Dispatcher::reconcile` (deduplicated).
     #[expect(
         clippy::type_complexity,
         reason = "matches the fixed local snapshot tuple"
     )]
-    pub fn restore(registration: &Registration, snapshot: &[u8], digest: [u8; 32]) -> Result<Self> {
+    pub fn restore_with_epochs(
+        registration: &Registration,
+        snapshot: &[u8],
+        digest: [u8; 32],
+        epochs: &[rtk_delivery::EpochResolution],
+    ) -> Result<Self> {
         let (
             id,
             generation,
@@ -230,7 +243,7 @@ impl DeliveryJob {
         let bytes = Zeroizing::new(bytes);
         let event = FrozenEvent::restore(&bytes, digest)?;
         let mut job = Self::new(registration, event, request, signing_generation, queued)?;
-        let machine = OutboundMachine::restore(&machine)?;
+        let machine = OutboundMachine::restore_with_epochs(&machine, epochs)?;
         if id != job.registration
             || generation != job.generation
             || machine.event_id() != job.machine.event_id()
