@@ -395,3 +395,48 @@ fn every_evidence_crash_replays_the_signed_attempt_atomically() {
         assert!(store.evidence_gap(request).unwrap());
     }
 }
+
+#[test]
+fn ciphertext_and_authority_share_space_without_confusing_journal_domains() {
+    let space = SpaceId::from_bytes([1; 16]);
+    let scope = Scope::Space(space);
+    let mut store = new_store(StoreModel::Sqlite, scope, scope);
+    let event = AuthorityEvent::PolicyGeneration {
+        space,
+        generation: Generation(2),
+        policy: vec![1],
+    };
+    let backup = store.backup().unwrap();
+    assert!(
+        store
+            .commit_authority(lease(), &event, CommitFault::AfterAppend)
+            .is_err()
+    );
+    let input = store
+        .restore_input(None, None, Timestamp::UNIX_EPOCH)
+        .unwrap();
+    store.load_backup(&backup).unwrap();
+    assert_eq!(store.restart(&input).unwrap(), RestoreDecision::Serve);
+    assert_eq!(store.applied(JournalKind::Authority).unwrap().len(), 1);
+    assert!(store.applied(JournalKind::Evidence).unwrap().is_empty());
+    let body = vec![1, 2, 3, 4];
+    let request = rtk_delivery::SendRequest {
+        sender_device: d(1),
+        space,
+        request: RequestId::from_bytes([53; 16]),
+        idempotency_key: IdempotencyKey([54; 16]),
+        generation: lease().generation,
+        holder: d(1),
+        header_digest: HeaderDigest::from_bytes(rtk_crypto::sha256(&body)),
+    };
+    store
+        .send(request.clone(), body.clone(), Timestamp::UNIX_EPOCH)
+        .unwrap();
+    store
+        .send(request, body.clone(), Timestamp::UNIX_EPOCH)
+        .unwrap();
+    let messages = store.messages().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].ciphertext, body);
+    assert_eq!(messages[0].seq, Seq(1));
+}

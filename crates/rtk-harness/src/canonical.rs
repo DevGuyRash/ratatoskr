@@ -468,7 +468,7 @@ impl World {
         };
         let send_key = input.key();
         let prior_acceptance = self.accepted.get(&send_key).copied();
-        let actual = self.store.send(input.clone(), self.clock.now())?;
+        let actual = self.store.send(input.clone(), body, self.clock.now())?;
         let replay = self.decision(Input::Sequencer(SequencerInput::Accept(input)))?;
         let acceptance = match actual {
             SequencerDecision::Accepted(a) | SequencerDecision::Deduplicated(a) => a,
@@ -1288,20 +1288,30 @@ impl World {
         Ok(())
     }
     fn messages_accounted(&self) -> Result<bool, Error> {
-        let rows = self.store.send_rows()?;
+        let messages = self.store.messages()?;
         Ok(!self.accepted.is_empty()
             && self.accepted.iter().all(|(key, acceptance)| {
-                rows.iter()
-                    .any(|r| r.key == *key && r.accepted == *acceptance)
-                    || self.lost_messages.get(key) == Some(&Outcome::BrokerRecordRegressed)
+                messages.iter().any(|m| {
+                    m.seq == acceptance.seq
+                        && m.generation == acceptance.generation
+                        && HeaderDigest::from_bytes(rtk_crypto::sha256(&m.ciphertext))
+                            == acceptance.header_digest
+                }) || self.lost_messages.get(key) == Some(&Outcome::BrokerRecordRegressed)
             }))
     }
     fn detect_regression(&mut self) -> Result<(), Error> {
-        let rows = self.store.send_rows()?;
+        let messages = self.store.messages()?;
         let missing: Vec<_> = self
             .accepted
             .iter()
-            .filter(|(key, a)| !rows.iter().any(|r| r.key == **key && r.accepted == **a))
+            .filter(|(_, a)| {
+                !messages.iter().any(|m| {
+                    m.seq == a.seq
+                        && m.generation == a.generation
+                        && HeaderDigest::from_bytes(rtk_crypto::sha256(&m.ciphertext))
+                            == a.header_digest
+                })
+            })
             .map(|(k, _)| *k)
             .collect();
         let evidence = self.store.applied(JournalKind::Evidence)?;

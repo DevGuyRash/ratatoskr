@@ -285,12 +285,12 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResu
 }
 /// Domain application only. The protocol owns chain verification, progress and transactions.
 fn apply_entry<'a, T: ApplyTxn>(
+    kind: JournalKind,
     tx: &'a mut T,
     entry: &'a JournalEntry,
 ) -> rtk_store::ApplyFuture<'a> {
     Box::pin(async move {
-        // Authority and evidence have different scopes in this fixture.
-        if matches!(entry.scope(), Scope::Space(_)) {
+        if kind == JournalKind::Evidence {
             let event = EvidenceEvent::from_body(entry.body())
                 .map_err(|e| StoreError::Invalid(e.to_string()))?;
             let fence = match &event {
@@ -453,7 +453,7 @@ impl SqliteHarnessStore {
             |_| Box::pin(async { Ok(()) }),
             &|tx, entry| {
                 Box::pin(async move {
-                    apply_entry(tx, entry).await?;
+                    apply_entry(JournalKind::Authority, tx, entry).await?;
                     if fault == CommitFault::DuringApply {
                         return Err(StoreError::Unavailable);
                     }
@@ -496,7 +496,7 @@ impl SqliteHarnessStore {
             },
             &|tx, entry| {
                 Box::pin(async move {
-                    apply_entry(tx, entry).await?;
+                    apply_entry(JournalKind::Evidence, tx, entry).await?;
                     if fault == CommitFault::DuringApply {
                         return Err(StoreError::Unavailable);
                     }
@@ -573,7 +573,7 @@ impl SqliteHarnessStore {
                     &MemoryJournal::new(self.journal(kind).clone()),
                     kind,
                     self.journal(kind).scope,
-                    &apply_entry,
+                    &|tx, entry| apply_entry(kind, tx, entry),
                 ))?;
             }
         }
@@ -761,9 +761,17 @@ impl SqliteHarnessStore {
                 .collect())
         })
     }
+    pub fn messages(&self) -> Result<Vec<rtk_store::SequencedItem>, Error> {
+        Ok(self.runtime.block_on(self.primary.read_space_from(
+            self.space()?,
+            Seq(1),
+            usize::MAX,
+        ))?)
+    }
     pub fn send(
         &mut self,
         request: SendRequest,
+        ciphertext: Vec<u8>,
         now: Timestamp,
     ) -> Result<SequencerDecision, Error> {
         self.ensure_serving()?;
@@ -804,10 +812,7 @@ impl SqliteHarnessStore {
             seq.commit(request.clone(), &result)?;
             if let SequencerDecision::Accepted(accepted) = result {
                 let item = tx
-                    .append_ciphertext(
-                        key(&encode(&request.key())?),
-                        request.header_digest.as_bytes().to_vec(),
-                    )
+                    .append_ciphertext(key(&encode(&request.key())?), ciphertext)
                     .await?;
                 if item.seq != accepted.seq {
                     return Err(Error::Malformed);
