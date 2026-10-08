@@ -19,7 +19,6 @@ zeroize.workspace = true
 precis-profiles.workspace = true
 unicode-security.workspace = true
 ed25519-dalek.workspace = true
-pgp.workspace = true
 
 [lints]
 workspace = true

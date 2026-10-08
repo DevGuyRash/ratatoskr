@@ -298,9 +298,7 @@ impl ExternalRoleBinding {
         root: &OrgRoot,
         now: Timestamp,
     ) -> Result<(), IdentityError> {
-        if principal.id() != self.principal()
-            || principal.org() != root.org()
-        {
+        if principal.id() != self.principal() || principal.org() != root.org() {
             return Err(IdentityError::PolicyDenied);
         }
         authority.verify(root, now)
@@ -327,7 +325,9 @@ impl ExternalRoleBinding {
         {
             return Err(IdentityError::PolicyDenied);
         }
-        if self.status_high_water().is_some_and(|at| status.polled_at < at)
+        if self
+            .status_high_water()
+            .is_some_and(|at| status.polled_at < at)
             || status.polled_at < self.validity_start()
             || status.polled_at > sequenced_at
             || sequenced_at > now
@@ -359,6 +359,16 @@ impl ExternalRoleBinding {
             None,
         )?;
         crate::check_external_binding_lifetime(self.validity_start(), self.expiry(), expiry)?;
+        if let Some(previous) = &self.openpgp_certificate {
+            let previous = rtk_crypto::OpenPgpCert::from_armored(previous)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            if certificate
+                .has_older_signing_metadata_than(&previous, fingerprint)
+                .map_err(|_| IdentityError::SignatureInvalid)?
+            {
+                return Err(IdentityError::PolicyInputStale);
+            }
+        }
         self.openpgp_certificate = Some(armored.to_owned());
         Ok(())
     }
@@ -372,12 +382,6 @@ pub fn verify_openpgp_revocation(
     revocation: &str,
     sequenced_at: Timestamp,
 ) -> Result<Option<Timestamp>, IdentityError> {
-    use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
-    use pgp::packet::{RevocationCode, SignatureType};
-    use pgp::types::KeyDetails;
-    if certificate.len() > 1024 * 1024 || revocation.len() > 1024 * 1024 {
-        return Err(IdentityError::Invalid("OpenPGP input size"));
-    }
     let KeyMaterial::OpenPgp {
         fingerprint,
         primary,
@@ -385,46 +389,23 @@ pub fn verify_openpgp_revocation(
     else {
         return Err(IdentityError::PolicyDenied);
     };
-    let (cert, _) =
-        SignedPublicKey::from_string(certificate).map_err(|_| IdentityError::SignatureInvalid)?;
-    if cert.primary_key.fingerprint().as_bytes() != primary {
-        return Err(IdentityError::PolicyDenied);
-    }
-    if cert.primary_key.fingerprint().as_bytes() != fingerprint
-        && !cert
-            .public_subkeys
-            .iter()
-            .any(|subkey| subkey.key.fingerprint().as_bytes() == fingerprint)
-    {
-        return Err(IdentityError::PolicyDenied);
-    }
-    // GnuPG uses PUBLIC KEY BLOCK armor for standalone revocation signatures. Let the
-    // adopted dearmorer decode that envelope, then require a signature packet below.
-    let armor = pgp::armor::Dearmor::new(revocation.as_bytes());
-    let revocation = DetachedSignature::from_bytes(std::io::BufReader::new(armor))
+    let certificate = rtk_crypto::OpenPgpCert::from_armored(certificate)
         .map_err(|_| IdentityError::SignatureInvalid)?;
-    let signature = revocation.signature;
-    let verified = match signature.typ() {
-        Some(SignatureType::KeyRevocation) => signature.verify_key(&cert.primary_key).is_ok(),
-        Some(SignatureType::SubkeyRevocation) => cert.public_subkeys.iter().any(|subkey| {
-            subkey.key.fingerprint().as_bytes() == fingerprint
-                && signature
-                    .verify_subkey_binding(&cert.primary_key, &subkey.key)
-                    .is_ok()
-        }),
-        _ => false,
-    };
-    if !verified {
-        return Err(IdentityError::SignatureInvalid);
+    if certificate.fingerprint() != *primary {
+        return Err(IdentityError::PolicyDenied);
     }
-    if signature.revocation_reason_code() == Some(&RevocationCode::KeyCompromised) {
-        let created = signature.created().ok_or(IdentityError::SignatureInvalid)?;
-        let at = Timestamp::from_millis(u64::from(created.as_secs()) * 1000);
-        if at > sequenced_at {
-            return Err(IdentityError::PolicyInputStale);
-        }
-        Ok(Some(at))
-    } else {
-        Ok(None)
+    let compromised = certificate
+        .verify_revocation(fingerprint, revocation)
+        .map_err(|_| IdentityError::SignatureInvalid)?
+        .map(|created| {
+            created
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| Timestamp::from_millis(duration.as_millis() as u64))
+                .map_err(|_| IdentityError::SignatureInvalid)
+        })
+        .transpose()?;
+    if compromised.is_some_and(|at| at > sequenced_at) {
+        return Err(IdentityError::PolicyInputStale);
     }
+    Ok(compromised)
 }

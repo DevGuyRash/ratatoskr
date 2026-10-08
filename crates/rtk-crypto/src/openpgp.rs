@@ -51,6 +51,97 @@ impl OpenPgpCert {
         Ok(OpenPgpCert(key))
     }
 
+    /// Verifies a self-authenticating primary-key revocation or a revocation of exactly
+    /// `signer`, using the adopted packet parser and verifier. A compromised-key reason
+    /// returns its signed creation time; sequencing and role authority belong to the caller.
+    pub fn verify_revocation(
+        &self,
+        signer: &[u8],
+        armored: &str,
+    ) -> Result<Option<SystemTime>, CryptoError> {
+        use pgp::packet::RevocationCode;
+        if armored.len() > MAX_ARMOR {
+            return Err(CryptoError::Malformed);
+        }
+        let cert = &self.0;
+        if cert.primary_key.fingerprint().as_bytes() != signer
+            && !cert
+                .public_subkeys
+                .iter()
+                .any(|subkey| subkey.key.fingerprint().as_bytes() == signer)
+        {
+            return Err(CryptoError::VerificationFailed);
+        }
+        // GnuPG also emits PUBLIC KEY BLOCK armor for standalone revocation signatures.
+        let armor = pgp::armor::Dearmor::new(armored.as_bytes());
+        let signature = DetachedSignature::from_bytes(std::io::BufReader::new(armor))
+            .map_err(|_| CryptoError::Malformed)?
+            .signature;
+        let verified = match signature.typ() {
+            Some(SignatureType::KeyRevocation) => signature.verify_key(&cert.primary_key).is_ok(),
+            Some(SignatureType::SubkeyRevocation) => cert.public_subkeys.iter().any(|subkey| {
+                subkey.key.fingerprint().as_bytes() == signer
+                    && signature
+                        .verify_subkey_binding(&cert.primary_key, &subkey.key)
+                        .is_ok()
+            }),
+            _ => false,
+        };
+        if !verified {
+            return Err(CryptoError::VerificationFailed);
+        }
+        if signature.revocation_reason_code() == Some(&RevocationCode::KeyCompromised) {
+            let created = signature.created().ok_or(CryptoError::VerificationFailed)?;
+            Ok(Some(
+                UNIX_EPOCH + Duration::from_secs(u64::from(created.as_secs())),
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Whether either the primary self-signature or this signer's subkey binding is older
+    /// than the previously observed certificate's corresponding valid signature.
+    pub fn has_older_signing_metadata_than(
+        &self,
+        previous: &Self,
+        signer: &[u8],
+    ) -> Result<bool, CryptoError> {
+        if self.fingerprint() != previous.fingerprint() {
+            return Err(CryptoError::VerificationFailed);
+        }
+        let revision = |cert: &SignedPublicKey| -> Result<(u32, Option<u32>), CryptoError> {
+            let primary = current_primary_signature(cert)
+                .and_then(|sig| sig.created())
+                .ok_or(CryptoError::VerificationFailed)?
+                .as_secs();
+            let binding = if cert.primary_key.fingerprint().as_bytes() == signer {
+                None
+            } else {
+                let subkey = cert
+                    .public_subkeys
+                    .iter()
+                    .find(|key| key.key.fingerprint().as_bytes() == signer)
+                    .ok_or(CryptoError::VerificationFailed)?;
+                Some(
+                    latest(subkey.signatures.iter().filter(|sig| {
+                        sig.typ() == Some(SignatureType::SubkeyBinding)
+                            && sig
+                                .verify_subkey_binding(&cert.primary_key, &subkey.key)
+                                .is_ok()
+                    }))
+                    .and_then(|sig| sig.created())
+                    .ok_or(CryptoError::VerificationFailed)?
+                    .as_secs(),
+                )
+            };
+            Ok((primary, binding))
+        };
+        let current = revision(&self.0)?;
+        let previous = revision(&previous.0)?;
+        Ok(current.0 < previous.0 || current.1 < previous.1)
+    }
+
     /// The primary key's fingerprint.
     pub fn fingerprint(&self) -> Vec<u8> {
         self.0.primary_key.fingerprint().as_bytes().to_vec()

@@ -1106,3 +1106,123 @@ fn omitted_binding_never_restores_an_external_ed25519_controller() {
     assert_eq!((f.binding, set), before);
 }
 
+#[test]
+fn subkey_revocation_cannot_revoke_a_different_signer() {
+    let armored = include_str!("fixtures/revision-old.asc");
+    let cert = rtk_crypto::OpenPgpCert::from_armored(armored).unwrap();
+    let keys = cert.subkey_fingerprints();
+    let key = |fingerprint| KeyMaterial::OpenPgp {
+        fingerprint,
+        primary: cert.fingerprint(),
+    };
+    let signature = include_str!("fixtures/subkey-revocation.asc");
+    assert!(
+        verify_openpgp_revocation(
+            &key(keys[0].clone()),
+            armored,
+            signature,
+            at(1_700_000_300_000)
+        )
+        .is_ok()
+    );
+    for other in [keys[1].clone(), cert.fingerprint()] {
+        let material = key(other);
+        let before = material.clone();
+        assert_eq!(
+            verify_openpgp_revocation(&material, armored, signature, at(1_700_000_300_000))
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "signature-invalid"
+        );
+        assert_eq!(material, before);
+    }
+}
+
+#[test]
+fn openpgp_certificate_metadata_cannot_roll_back() {
+    use serde::Serialize;
+    #[derive(Serialize)]
+    struct Body {
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: Timestamp,
+        expiry: Timestamp,
+        direction: &'static str,
+    }
+    let f = fixture();
+    let old = include_str!("fixtures/revision-old.asc");
+    let newer = include_str!("fixtures/revision-new.asc");
+    let cert = rtk_crypto::OpenPgpCert::from_armored(old).unwrap();
+    let key = KeyMaterial::OpenPgp {
+        fingerprint: cert.fingerprint(),
+        primary: cert.fingerprint(),
+    };
+    let body = Body {
+        principal: principal_id(),
+        key: key.clone(),
+        validity_start: at(1_700_000_000_000),
+        expiry: at(1_700_086_400_000),
+        direction: "controller-to-external",
+    };
+    let class = StatementClass::new(
+        "ratatoskr.identity.identity-attestation",
+        KeyClass::Controller,
+    );
+    let attestation = IdentityAttestation::from_signatures(
+        principal_id(),
+        key.clone(),
+        body.validity_start,
+        body.expiry,
+        AttestationSignature::Ed25519(f.controller.sign(class, &body).unwrap()),
+        AttestationSignature::OpenPgp {
+            signer: cert.fingerprint(),
+            armored: include_str!("fixtures/revision-attestation.asc").into(),
+        },
+        None,
+    )
+    .unwrap();
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: body.validity_start,
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                key: key.clone(),
+                role: BindingRole::Controller,
+                validity_start: body.validity_start,
+                expiry: body.expiry,
+                status_sources: vec![],
+            }),
+        },
+        &[&f.controller],
+    )
+    .unwrap();
+    let mut binding = ExternalRoleBinding::new_verified_external(
+        principal_id(),
+        BindingRole::Controller,
+        attestation,
+        &f.controllers,
+        &[],
+        &authorization,
+        Some((&cert, &cert.fingerprint())),
+        at(1_700_000_300_000),
+        at(1_700_000_300_000),
+        DurationMs::from_hours(1),
+        None,
+    )
+    .unwrap();
+    binding.attach_openpgp_certificate(old).unwrap();
+    binding.attach_openpgp_certificate(newer).unwrap();
+    let before = binding.clone();
+    assert_eq!(
+        binding
+            .attach_openpgp_certificate(old)
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-input-stale"
+    );
+    assert_eq!(binding, before);
+    binding.attach_openpgp_certificate(newer).unwrap();
+    assert_eq!(binding, before);
+}
