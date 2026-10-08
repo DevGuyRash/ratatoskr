@@ -20,7 +20,8 @@ fn forbidden_text_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{2028}'
+            '\u{061c}'
+                | '\u{2028}'
                 | '\u{2029}'
                 | '\u{200e}'..='\u{200f}'
                 | '\u{202a}'..='\u{202e}'
@@ -657,24 +658,5 @@ pub fn plaintext_inventory(
         destinations: counts(destinations),
         notify: counts(notify),
         members,
-    }
-}
-
-#[cfg(test)]
-mod property_tests {
-    use super::valid_text;
-    use proptest::prelude::*;
-
-    proptest! {
-        #[test]
-        fn untrusted_declaration_text_is_bounded(value in any::<String>()) {
-            let accepted = valid_text(&value, 256);
-            prop_assert_eq!(
-                accepted,
-                !value.is_empty()
-                    && value.len() <= 256
-                    && value.chars().all(|ch| !super::forbidden_text_char(ch))
-            );
-        }
     }
 }

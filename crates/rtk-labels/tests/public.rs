@@ -739,7 +739,7 @@ fn combination_predicates_use_snapshot_facts_and_delegate_unknown_rules() {
         combinations::validate(&ConfigFacts::default())
             .not_evaluated
             .iter()
-            .any(|id| id == "PC-09")
+            .any(|id| id == "PC-23")
     );
 }
 
@@ -781,18 +781,22 @@ proptest! {
         retention_days in 1u64..30,
     ) {
         let now = Timestamp::from_millis(20_000);
-        let entries = [RetentionEntry {
+        let mut entries = [RetentionEntry {
             ledger: rtk_proto::LedgerId::from_bytes([90; 16]),
             final_at: Some(Timestamp::from_millis(final_at)),
             exposure_end: Some(Timestamp::from_millis(exposure_end)),
             cohort: None,
         }];
         let retention = rtk_types::DurationMs::from_days(retention_days);
-        prop_assert_eq!(
-            ledger::plan_retention(&entries, &BTreeSet::new(), retention, now),
-            ledger::plan_retention(&entries, &BTreeSet::new(), retention, now)
-        );
+        let plan = ledger::plan_retention(&entries, &BTreeSet::new(), retention, now).unwrap();
+        prop_assert_eq!(plan.rewrap.len(), 1);
+        entries[0].cohort = Some(plan.rewrap[0].cohort);
+        let cohorts = BTreeSet::from([plan.rewrap[0].cohort]);
+        let after = ledger::plan_retention(&entries, &cohorts, retention, now).unwrap();
+        prop_assert!(after.rewrap.is_empty());
+        prop_assert_eq!(after.destroy, plan.destroy);
     }
+
 }
 
 #[test]
@@ -1519,20 +1523,6 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
             .unwrap_err()
             .outcome(),
         rtk_types::Outcome::PolicyDenied
-    );
-}
-
-#[test]
-fn exported_object_line_uses_registration_counts_and_singular_words() {
-    let rendered = ledger::ExportedObjects {
-        live: BTreeMap::from([("egress webhook".into(), 1)]),
-        historical: BTreeMap::new(),
-        host_readable_disclosures: 1,
-    }
-    .render();
-    assert_eq!(
-        rendered,
-        "Objects shared outside this space: 1 live egress webhook. Historical: none, 1 host-readable disclosure."
     );
 }
 
@@ -2343,4 +2333,160 @@ fn capability_gates_use_verified_build_evidence() {
         .verify(&key.verifying_key(), &[7; 32], "sqlite")
         .unwrap();
     assert!(rtk_labels::require_capability("reach.r0", Some(&changed)).is_err());
+}
+
+#[test]
+fn exported_objects_count_actual_live_expired_revoked_and_rejected_entries() {
+    let mut rng = SeededRng::from_u64(904);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([11; 16]);
+    let mut input = base_input();
+    input.host_readable_exports_enabled = true;
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            Timestamp::from_millis(1_000),
+        )
+        .unwrap();
+    let local = Destination {
+        id: DestinationId([1; 16]),
+        name: "local".into(),
+        kind: DestinationKind::EgressWebhook,
+        placement: Placement::EndpointLocal,
+    };
+    let mut ledger = DisclosureLedger::new(space);
+    for (number, path, host, expiry, status, state) in [
+        (
+            1,
+            DisclosurePath::Link(rtk_types::LinkLevel::L1),
+            false,
+            None,
+            OutcomeStatus::Done,
+            DisclosureState::EndpointClaimed,
+        ),
+        (
+            2,
+            DisclosurePath::Link(rtk_types::LinkLevel::L2),
+            false,
+            Some(Timestamp::from_millis(5_000)),
+            OutcomeStatus::Done,
+            DisclosureState::EndpointClaimed,
+        ),
+        (
+            3,
+            DisclosurePath::Webhook,
+            true,
+            None,
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+        ),
+        (
+            4,
+            DisclosurePath::Webhook,
+            true,
+            None,
+            OutcomeStatus::FailedDefinite,
+            DisclosureState::Rejected,
+        ),
+        (
+            5,
+            DisclosurePath::Notify("digest".into()),
+            false,
+            None,
+            OutcomeStatus::Unknown,
+            DisclosureState::Possible,
+        ),
+    ] {
+        let event = disclosure_event(&key, number, space, path, host);
+        let a = event.record().statement.clone();
+        let mut intent = event.disclosure().unwrap().statement.clone();
+        intent.expiry = expiry;
+        let id = intent.ledger_id;
+        let event = AttemptEvent::new(
+            event.record().clone(),
+            Some(Signed::sign(intent, &key).unwrap()),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let parties = BTreeSet::new();
+        let destination = (!host).then_some((&local, &parties));
+        let authorized = ledger
+            .authorize_intent(
+                event,
+                &key.verifying_key(),
+                &history,
+                Generation(1),
+                a.time,
+                destination,
+            )
+            .unwrap();
+        ledger
+            .apply(
+                authorized,
+                JournalAppend::Durable {
+                    position: Seq(u64::from(number) * 2 - 1),
+                    independent: true,
+                },
+            )
+            .unwrap();
+        ledger
+            .start(id, &mut history, Generation(1), a.time)
+            .unwrap();
+        let outcome = Signed::sign(
+            OutcomeRecord {
+                attempt_id: a.attempt_id,
+                effect_id: a.effect_id,
+                request_id: a.request_id,
+                claim_generation: a.claim_generation,
+                executor: a.executor,
+                time: Timestamp::from_millis(2_000),
+                status,
+                details_seq: None,
+                disclosure_state: Some(state),
+            },
+            &key,
+        )
+        .unwrap();
+        ledger
+            .record_outcome(
+                outcome,
+                &key.verifying_key(),
+                JournalAppend::Durable {
+                    position: Seq(u64::from(number) * 2),
+                    independent: true,
+                },
+                &mut history,
+            )
+            .unwrap();
+    }
+    let now = Timestamp::from_millis(6_000);
+    let objects = ledger.exported_objects(now);
+    assert_eq!(
+        objects.live,
+        BTreeMap::from([
+            ("sealed link".into(), 1),
+            ("egress webhook".into(), 1),
+            ("notify registration".into(), 1)
+        ])
+    );
+    assert_eq!(
+        objects.historical,
+        BTreeMap::from([("sealed link".into(), 1)])
+    );
+    assert_eq!(objects.host_readable_disclosures, 1);
+    assert!(objects.render().contains("1 live egress webhook"));
+    assert!(objects.render().ends_with("1 host-readable disclosure."));
+    ledger
+        .revoke(rtk_proto::LedgerId::from_bytes([1; 16]), now)
+        .unwrap();
+    let objects = ledger.exported_objects(now);
+    assert!(!objects.live.contains_key("sealed link"));
+    assert_eq!(objects.historical["sealed link"], 2);
+    assert!(objects.render().contains("2 expired sealed links"));
 }
