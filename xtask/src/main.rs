@@ -1,4 +1,4 @@
-//! `cargo xtask <ci|tiers|unsafe|deps|minimal>`: workspace checks (see the library docs).
+//! `cargo xtask <ci|tiers|unsafe|deps|secrets|minimal>`: workspace checks (see the library docs).
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xtask::{deps, forbid_unsafe, minimal, results, tiers, workspace};
+use xtask::{deps, forbid_unsafe, minimal, results, secrets, tiers, workspace};
 
 const USAGE: &str = "usage: cargo xtask <command>
 
@@ -20,6 +20,8 @@ commands:
   deps     every [workspace.dependencies] entry has a complete docs/DEPENDENCIES.md
            section; members take external crates only from the root, whose entries
            they use set default-features = false
+  secrets  no tracked file holds a secret-shaped literal (token formats hosted
+           scanners flag, PEM private keys)
   minimal  rtkd --no-default-features builds and carries no optional surface";
 
 type Step = Result<(), String>;
@@ -31,6 +33,7 @@ fn main() -> ExitCode {
         (Some("tiers"), None) => check_tiers(),
         (Some("unsafe"), None) => check_unsafe(),
         (Some("deps"), None) => check_deps(),
+        (Some("secrets"), None) => check_secrets(),
         (Some("minimal"), None) => check_minimal(),
         _ => Err(USAGE.to_owned()),
     };
@@ -48,6 +51,7 @@ fn ci() -> Step {
     check_tiers()?;
     check_unsafe()?;
     check_deps()?;
+    check_secrets()?;
     cargo(&[
         "deny",
         "--locked",
@@ -113,6 +117,10 @@ fn check_deps() -> Step {
         "deps",
         deps::check_workspace(&workspace::root(), &workspace::packages()?)?,
     )
+}
+
+fn check_secrets() -> Step {
+    report("secrets", secrets::check(&workspace::root())?)
 }
 
 fn check_minimal() -> Step {
