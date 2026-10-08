@@ -1055,8 +1055,8 @@ fn evidence_gates_interpreter_replacement_and_vetting() {
     };
     rtk_labels::VettingRecord::require("wasmi", Some(&record)).unwrap();
     assert!(rtk_labels::VettingRecord::require("wasmtime", Some(&record)).is_err());
-    assert!(rtk_labels::require_capability("call.sframe").is_err());
-    assert!(rtk_labels::require_capability("unlisted-capability").is_ok());
+    assert!(rtk_labels::require_capability("call.sframe", None).is_err());
+    assert!(rtk_labels::require_capability("unlisted-capability", None).is_err());
     let mut manifest = EvidenceManifest::new([8; 32], "sqlite");
     let id = "reach.r0".parse().unwrap();
     manifest.replace_security_provider(std::slice::from_ref(&id));
@@ -2274,4 +2274,73 @@ fn bridge_assurance_names_each_property_for_each_mode() {
             ),
         }
     }
+}
+
+#[test]
+fn capability_gate_rejects_unknown_identifiers() {
+    assert_eq!(
+        rtk_labels::require_capability("unlisted-capability", None)
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::CapabilityAbsent
+    );
+}
+
+#[test]
+fn capability_gates_use_verified_build_evidence() {
+    let mut rng = SeededRng::from_u64(207);
+    let key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let mut manifest = EvidenceManifest::new([7; 32], "sqlite");
+    let ids = [
+        "reach.r0",
+        "reach.r1",
+        "reach.r2",
+        "call.sframe",
+        "secret.s2.bound",
+        "bridge.email.relay-sealed.hp",
+    ];
+    sign_manifest(&mut manifest, &key);
+    let unproven = manifest
+        .verify(&key.verifying_key(), &[7; 32], "sqlite")
+        .unwrap();
+    for id in ids {
+        assert!(rtk_labels::require_capability(id, Some(&unproven)).is_err());
+        for status in [
+            EvidenceStatus::Rehearsed,
+            EvidenceStatus::ImplementationTested,
+            EvidenceStatus::Reviewed,
+        ] {
+            manifest.set_status(&id.parse().unwrap(), status).unwrap();
+        }
+    }
+    sign_manifest(&mut manifest, &key);
+    let proven = manifest
+        .verify(&key.verifying_key(), &[7; 32], "sqlite")
+        .unwrap();
+    for id in ids {
+        rtk_labels::require_capability(id, Some(&proven)).unwrap();
+    }
+    for id in ["pairing", "long-term-confidential", "unknown"] {
+        assert!(rtk_types::capabilities::lookup(id).is_none());
+        assert_eq!(
+            rtk_labels::require_capability(id, Some(&proven))
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::CapabilityAbsent
+        );
+    }
+    assert_eq!(
+        rtk_labels::require_capability("bridge.notify", Some(&proven))
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::CapabilityWithdrawn {
+            id: "bridge.notify".parse().unwrap()
+        }
+    );
+    manifest.replace_security_provider(&["reach.r0".parse().unwrap()]);
+    sign_manifest(&mut manifest, &key);
+    let changed = manifest
+        .verify(&key.verifying_key(), &[7; 32], "sqlite")
+        .unwrap();
+    assert!(rtk_labels::require_capability("reach.r0", Some(&changed)).is_err());
 }

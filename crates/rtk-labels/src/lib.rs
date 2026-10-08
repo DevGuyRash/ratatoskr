@@ -29,9 +29,8 @@ pub use catalog::{
 
 pub use combinations::{CombinationReport, ConfigFacts, LabelReduction, Rule, RuleViolation};
 pub use evidence::{
-    CapabilityEvidence, EvidenceManifest, EvidenceRequirement, GATED_CAPABILITIES, GatedCapability,
-    InterpreterGateProperty, InterpreterSwapGate, REVIEW_GATED, VerifiedManifest, VettingRecord,
-    require_capability,
+    CapabilityEvidence, EvidenceManifest, EvidenceRequirement, InterpreterGateProperty,
+    InterpreterSwapGate, REVIEW_GATED, VerifiedManifest, VettingRecord, require_capability,
 };
 pub use guarantees::{
     AssuranceLevel, AssuranceProperty, Bounds, BridgeAssurance, ConditionId, ExternalKeyAssurance,

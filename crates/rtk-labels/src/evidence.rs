@@ -242,51 +242,36 @@ impl VettingRecord {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GatedCapability {
-    pub id: &'static str,
-    pub reason: &'static str,
-}
-pub const GATED_CAPABILITIES: &[GatedCapability] = &[
-    GatedCapability {
-        id: "pairing",
-        reason: "no-vetting-record:pairing-pake",
-    },
-    GatedCapability {
-        id: "secret.s2.bound",
-        reason: "unreviewed",
-    },
-    GatedCapability {
-        id: "bridge.email.relay-sealed.hp",
-        reason: "unreviewed",
-    },
-    GatedCapability {
-        id: "reach.r0",
-        reason: "unproven in this build",
-    },
-    GatedCapability {
-        id: "reach.r1",
-        reason: "unproven in this build",
-    },
-    GatedCapability {
-        id: "reach.r2",
-        reason: "unproven in this build",
-    },
-    GatedCapability {
-        id: "call.sframe",
-        reason: "unproven in this build",
-    },
-    GatedCapability {
-        id: "long-term-confidential",
-        reason: "capability-absent",
-    },
-];
-
-pub fn require_capability(id: &str) -> Result<(), Error> {
-    if let Some(gated) = GATED_CAPABILITIES.iter().find(|entry| entry.id == id) {
-        Err(Error::new(Outcome::CapabilityAbsent, gated.reason))
-    } else {
+/// Require a registered capability proven by this build's verified manifest. This is the
+/// evidence gate; runtime availability and deployment conditions are checked by the driver.
+pub fn require_capability(id: &str, manifest: Option<&VerifiedManifest>) -> Result<(), Error> {
+    let definition = rtk_types::capabilities::lookup(id)
+        .ok_or_else(|| Error::new(Outcome::CapabilityAbsent, "unregistered capability"))?;
+    if definition.is_withdrawn() {
+        return Err(Error::new(
+            Outcome::CapabilityWithdrawn {
+                id: definition.capability_id(),
+            },
+            "capability withdrawn",
+        ));
+    }
+    let (status, proven) = manifest.map_or((EvidenceStatus::Unimplemented, false), |manifest| {
+        manifest.evidence_for(id, EvidenceRequirement::SecurityGuarantee)
+    });
+    if proven
+        && !matches!(
+            status,
+            EvidenceStatus::Unimplemented
+                | EvidenceStatus::ImplementedUnproven
+                | EvidenceStatus::Unreviewed
+        )
+    {
         Ok(())
+    } else {
+        Err(Error::new(
+            Outcome::CapabilityAbsent,
+            "unproven in this build",
+        ))
     }
 }
 
