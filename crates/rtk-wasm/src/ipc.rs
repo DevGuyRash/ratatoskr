@@ -1,7 +1,7 @@
 //! The `rtkd ext-host` protocol over authenticated `rtk-ipc`.
 //!
 //! One instance per connection/process. Invoke acknowledges admission; Collect
-//! joins a ticket. Thus a supervisor can send Swap while an invocation is running.
+//! collects a completed ticket or returns Pending. Thus a supervisor can send Swap while an invocation is running.
 //! No generic system calls, key files, device keys or MLS state cross this interface.
 use crate::*;
 use rtk_crypto::VerifyingKey;
@@ -58,6 +58,8 @@ pub enum Response {
     Installed(Declaration),
     Ok,
     Started(RequestId),
+    /// The invocation still owns its ticket; control commands remain serviceable.
+    Pending(RequestId),
     Completed(InvocationResult),
     Swapped(SwapReport),
     Refused(Error),
@@ -204,6 +206,7 @@ pub async fn run_host_loop(
                                 }
                             }
                         }
+                        Command::Collect { request } if tasks.get(&request).is_some_and(|task| !task.is_finished()) => Response::Pending(request),
                         Command::Collect { request } => match tasks.remove(&request) {
                             None => Response::Refused(Error::Refused(Outcome::NotFound)),
                             Some(task) => match task.await.map_err(|_| Error::Host)? {
