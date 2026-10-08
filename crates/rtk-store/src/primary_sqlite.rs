@@ -451,7 +451,14 @@ impl JournalApplier for SqlitePrimaryStore {
         })
     }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
-        self.database.read(move |db| applied(db, kind, scope)).await
+        self.database
+            .read(move |db| {
+                if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
+                }
+                applied(db, kind, scope)
+            })
+            .await
     }
     async fn state(
         &self,
@@ -461,6 +468,9 @@ impl JournalApplier for SqlitePrimaryStore {
     ) -> StoreResult<Option<Vec<u8>>> {
         self.database
             .read(move |db| {
+                if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
+                }
                 db.query_row(
                     "SELECT value FROM journal_state WHERE kind=?1 AND scope=?2 AND key=?3",
                     params![kind.name(), encode_scope(scope)?, key.0],
@@ -770,6 +780,7 @@ impl crate::LabelRecordStore for SqlitePrimaryStore {
         max: usize,
     ) -> StoreResult<Vec<crate::LabelRecord>> {
         self.database.read(move |db| {
+            check_active_space(db, space)?;
             let table = StateTable::from(kind).name();
             let mut query = db.prepare(&format!("SELECT position,key,value FROM {table} WHERE space_id=?1 AND position>=?2 ORDER BY position LIMIT ?3")).map_err(sqlite_error)?;
             let rows = query.query_map(params![space.as_bytes(), u64_i64(from,"label position")?, i64::try_from(max).unwrap_or(i64::MAX)], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?))).map_err(sqlite_error)?;

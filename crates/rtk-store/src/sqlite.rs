@@ -58,6 +58,7 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub(crate) struct Database {
     owner: Arc<Owner>,
+    path: Option<std::path::PathBuf>,
     readers: Arc<Vec<Mutex<Connection>>>,
     reader_slots: Arc<Semaphore>,
 }
@@ -88,7 +89,9 @@ impl Database {
         migrate: fn(&Connection) -> StoreResult<()>,
     ) -> StoreResult<Self> {
         connection
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
+            )
             .map_err(error)?;
         connection
             .busy_timeout(Duration::from_secs(5))
@@ -109,6 +112,7 @@ impl Database {
             .spawn(move || writer(connection, receiver))
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Self {
+            path: path.map(Path::to_owned),
             owner: Arc::new(Owner {
                 sender: Some(sender),
                 thread: Some(thread),
@@ -116,6 +120,25 @@ impl Database {
             readers: Arc::new(readers),
             reader_slots: Arc::new(Semaphore::new(READERS)),
         })
+    }
+
+    pub async fn checkpoint(&self) -> StoreResult<()> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || {
+            let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(error)?;
+            connection
+                .busy_timeout(Duration::from_secs(5))
+                .map_err(error)?;
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .map_err(error)
+        })
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))??;
+        Ok(())
     }
 
     async fn submit(&self, work: Work) -> StoreResult<()> {

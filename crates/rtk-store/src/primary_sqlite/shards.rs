@@ -314,8 +314,14 @@ impl SqlitePrimaryStore {
         }).await?;
         // A fixed database lock order also covers concurrent moves in opposite directions.
         let source_lock = || {
-            self.database
-                .isolated_session(Scope::Space(space), move |db| check_lease(db, space, lease))
+            let target_for_check = target.clone();
+            self.database.isolated_session(Scope::Space(space), move |db| {
+                let prior: Option<(String, String)> = db.query_row("SELECT phase,target FROM space_moves WHERE space_id=?1", [space.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(sqlite_error)?;
+                if matches!(prior, Some((ref phase, ref recorded)) if phase == "retired" && recorded == &target_for_check) {
+                    return Ok(());
+                }
+                check_lease(db, space, lease)
+            })
         };
         let target_lock = || {
             destination
@@ -360,21 +366,49 @@ impl SqlitePrimaryStore {
                 .map_err(|_| StoreError::Backend("space move interrupted before cutover".into()))?;
             let from = source.clone();
             let to = target.clone();
-            locked.call(move|db| {
-                db.execute("INSERT INTO space_moves VALUES(?1,?2,?3,'retired') ON CONFLICT(space_id) DO UPDATE SET source=excluded.source,target=excluded.target,phase='retired'",params![space.as_bytes(),from,to]).map_err(sqlite_error)?;
+            locked.call(move |db| {
+                db.execute("INSERT INTO space_moves VALUES(?1,?2,?3,'retired') ON CONFLICT(space_id) DO UPDATE SET source=excluded.source,target=excluded.target,phase='retired'", params![space.as_bytes(), from, to]).map_err(sqlite_error)?;
+                purge_moved_space(db, space)?;
                 Ok(())
             }).await?;
         } else {
             drop(incoming);
         }
         locked.commit().await?;
+        self.database.checkpoint().await?;
         rtk_env::failpoint!("sqlite.move_after_retire").map_err(|_| StoreError::CommitUnknown)?;
         destination.database.write_isolated(Scope::Space(space),move|db| {
             let changed=db.execute("UPDATE space_moves SET phase='active' WHERE space_id=?1 AND source=?2 AND target=?3 AND phase IN ('incoming','active')",params![space.as_bytes(),source,target]).map_err(sqlite_error)?;
             if changed!=1 {return Err(StoreError::Invalid("space move destination is not prepared".into()));}
             Ok(())
-        }).await.map_err(|_|StoreError::CommitUnknown)
+        }).await
     }
+}
+
+fn purge_moved_space(db: &Connection, space: SpaceId) -> StoreResult<()> {
+    for table in [
+        "space_log",
+        "queue_pointers",
+        "cursors",
+        "receipts",
+        "claims",
+        "ledger_slices",
+        "registers",
+        "sequenced_dedup",
+        "sequencer",
+    ] {
+        db.execute(
+            &format!("DELETE FROM {table} WHERE space_id=?1"),
+            [space.as_bytes()],
+        )
+        .map_err(sqlite_error)?;
+    }
+    let scope = encode_scope(Scope::Space(space))?;
+    for table in ["journal_progress", "journal_state"] {
+        db.execute(&format!("DELETE FROM {table} WHERE scope=?1"), [&scope])
+            .map_err(sqlite_error)?;
+    }
+    Ok(())
 }
 
 fn copy_space(

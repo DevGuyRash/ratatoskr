@@ -109,6 +109,28 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     source.move_space_to(&target, space, lease).await.unwrap();
     assert!(
         source
+            .label_records(space, LabelRecordKind::Exposure, 0, 10)
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .applied_head(JournalKind::Authority, Scope::Space(space))
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .state(
+                JournalKind::Authority,
+                Scope::Space(space),
+                DedupKey([7; 32])
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        source
             .advance_generation(space, Generation(2), lease.holder)
             .await
             .is_err()
@@ -302,4 +324,63 @@ async fn changed_initial_shard_layout_is_refused_after_restart() {
         .route(space)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn retired_source_has_no_ciphertext_after_destination_burn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.db");
+    let source = SqlitePrimaryStore::open(&path).unwrap();
+    let target = SqlitePrimaryStore::open(dir.path().join("target.db")).unwrap();
+    let space = SpaceId::from_bytes([1; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    source
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let canary = b"SEALED-PAYLOAD-f02467e3-purge-on-retire";
+    let mut tx = source.sequenced(space, lease).await.unwrap();
+    tx.append_ciphertext(DedupKey([1; 32]), canary.to_vec())
+        .await
+        .unwrap();
+    for table in [
+        StateTable::Receipts,
+        StateTable::Registers,
+        StateTable::LedgerSlices,
+    ] {
+        tx.put(table, DedupKey([1; 32]), canary.to_vec())
+            .await
+            .unwrap();
+    }
+    tx.put_dedup(DedupKey([1; 32]), canary.to_vec())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = source
+        .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+        .await
+        .unwrap();
+    tx.put(DedupKey([1; 32]), canary.to_vec()).await.unwrap();
+    tx.commit().await.unwrap();
+    source.move_space_to(&target, space, lease).await.unwrap();
+    let mut burn = target
+        .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+        .await
+        .unwrap();
+    burn.burn_ciphertext(Seq(1)).await.unwrap();
+    burn.commit().await.unwrap();
+    for name in ["source.db", "source.db-wal"] {
+        let bytes = std::fs::read(dir.path().join(name)).unwrap_or_default();
+        assert!(
+            !bytes.windows(canary.len()).any(|w| w == canary),
+            "retired source retains ciphertext in {name}"
+        );
+    }
+    // A corrupt activation target is a definite error, even when retirement already committed.
+    rusqlite::Connection::open(dir.path().join("target.db"))
+        .unwrap()
+        .execute("DELETE FROM space_moves", [])
+        .unwrap();
+    let result = source.move_space_to(&target, space, lease).await;
+    assert!(matches!(result, Err(StoreError::Invalid(_))));
 }
