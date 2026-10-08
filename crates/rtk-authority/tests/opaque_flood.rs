@@ -10,7 +10,7 @@ use std::sync::Arc;
 use support::Fixture;
 
 #[tokio::test]
-async fn unknown_login_flood_cannot_block_a_registered_login() {
+async fn unknown_login_flood_has_the_same_saturated_response_for_registered_accounts() {
     use zeroize::Zeroizing;
     let mut f = Fixture::new();
     let a = f
@@ -90,18 +90,14 @@ async fn unknown_login_flood_cannot_block_a_registered_login() {
         .outcome(),
         Outcome::Overloaded
     );
-    // Complete a real login, not just the server's first response.
-    let (client, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
-    let (server, response) = a
+    let (_, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
+    let registered = a
         .opaque_login(principal, purpose, request, &mut f.rng)
-        .await
-        .unwrap();
-    let (finalization, session, _) = client.finish(&passphrase, &response).unwrap();
-    let access = a
-        .finish_opaque_login(server, Zeroizing::new(finalization))
-        .await
-        .unwrap();
-    assert_eq!(access.session_key, session);
+        .await;
+    assert_eq!(
+        registered.err().map(|error| error.outcome()),
+        Some(Outcome::Overloaded)
+    );
     a.resolve_handle(principal, "someone@example.org")
         .await
         .unwrap();

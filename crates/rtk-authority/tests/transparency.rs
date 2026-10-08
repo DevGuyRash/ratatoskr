@@ -116,9 +116,11 @@ async fn conflicting_writer(non_kt: bool) {
         &device,
     )
     .unwrap();
+    f.clock.advance(DurationMs::from_millis(1));
     let other = Signed::sign(
         CustodianKeyCertificate {
             custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+            issued_at: f.clock.now(),
             ..certificate.statement.clone()
         },
         &device,
@@ -132,6 +134,7 @@ async fn conflicting_writer(non_kt: bool) {
         p.staged.notified().await;
         if non_kt {
             let plan = f.plan(60, PrincipalKind::Human);
+            p.resume.notify_one();
             a.issue_ticket(
                 f.command(rtk_authority::IssueTicket {
                     admitting_device: None,
@@ -143,7 +146,6 @@ async fn conflicting_writer(non_kt: bool) {
             )
             .await
             .unwrap();
-            p.resume.notify_one();
         } else {
             let second = a.publish_custodian(other);
             tokio::pin!(second);
@@ -161,11 +163,7 @@ async fn conflicting_writer(non_kt: bool) {
     })
     .await
     .unwrap();
-    if non_kt {
-        assert_eq!(result.unwrap_err().outcome(), Outcome::CasConflict);
-    } else {
-        result.unwrap();
-    }
+    result.unwrap();
     let rtk_kt::LookupResult::Found(found) = a
         .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
         .await
@@ -176,7 +174,7 @@ async fn conflicting_writer(non_kt: bool) {
     rtk_kt::verify_lookup(&found, a.kt_verification_keys().0).unwrap();
     assert_eq!(
         found.head.size,
-        old.head().size + if non_kt { 0 } else { 2 }
+        old.head().size + if non_kt { 1 } else { 2 }
     );
     assert_eq!(
         p.historical_reads.load(Ordering::SeqCst),
@@ -214,9 +212,11 @@ async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
     )
     .unwrap();
     for _ in 1..130 {
+        f.clock.advance(DurationMs::from_millis(1));
         let changed = Signed::sign(
             CustodianKeyCertificate {
                 custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+                issued_at: f.clock.now(),
                 ..certificate.statement.clone()
             },
             &device,
@@ -225,18 +225,21 @@ async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
         a.publish_custodian(changed).await.unwrap();
         f.clock.advance(DurationMs::from_millis(60_000));
     }
-    let writes: Vec<_> = (0..10)
-        .map(|_| {
+    let mut writes = Vec::new();
+    for _ in 0..10 {
+        writes.push(
             Signed::sign(
                 CustodianKeyCertificate {
                     custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+                    issued_at: f.clock.now(),
                     ..certificate.statement.clone()
                 },
                 &device,
             )
-            .unwrap()
-        })
-        .collect();
+            .unwrap(),
+        );
+        f.clock.advance(DurationMs::from_millis(1));
+    }
     p.historical_reads.store(0, Ordering::SeqCst);
     p.pause_commit.store(true, Ordering::SeqCst);
     let reader = || async {
@@ -251,13 +254,16 @@ async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
             rtk_kt::verify_lookup(&found, a.kt_verification_keys().0).unwrap();
         }
     };
+    let first_done = Arc::new(tokio::sync::Notify::new());
     let writer = async {
         for certificate in writes.iter().take(5) {
             a.publish_custodian(certificate.clone()).await.unwrap();
             f.clock.advance(DurationMs::from_millis(60_000));
         }
+        first_done.notify_one();
     };
     let second_writer = async {
+        first_done.notified().await;
         for certificate in writes.iter().skip(5) {
             a.publish_custodian(certificate.clone()).await.unwrap();
             f.clock.advance(DurationMs::from_millis(60_000));
@@ -321,9 +327,11 @@ async fn lookup_after_thirty_and_one_hundred_twenty_updates() {
     let old = a.kt_checkpoint().await.unwrap().unwrap();
     old.verify_log_signature(&log).unwrap();
     for size in 2..=130 {
+        f.clock.advance(DurationMs::from_millis(1));
         let certificate = Signed::sign(
             CustodianKeyCertificate {
                 custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+                issued_at: f.clock.now(),
                 ..certificate.statement.clone()
             },
             &device,

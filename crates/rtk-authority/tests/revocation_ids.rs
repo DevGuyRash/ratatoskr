@@ -106,8 +106,9 @@ async fn collision<P: JournalApplier, J: JournalStore>(
         .unwrap();
         // The enrolled successor floods KT while the old device vetoes it. All
         // streams are bounded and joined; one revocation must complete without retry.
-        let certificates: Vec<_> = (0..5)
-            .map(|_| {
+        let mut certificates = Vec::new();
+        for _ in 0..4 {
+            certificates.push(
                 Signed::sign(
                     CustodianKeyCertificate {
                         device: new_device,
@@ -117,16 +118,28 @@ async fn collision<P: JournalApplier, J: JournalStore>(
                     },
                     &key,
                 )
-                .unwrap()
-            })
-            .collect();
-        for certificate in &certificates {
+                .unwrap(),
+            );
+            f.clock.advance(DurationMs::from_millis(1));
+        }
+        let next = Signed::sign(
+            CustodianKeyCertificate {
+                device: new_device,
+                custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+                custodian_class: CustodianClass::Sc2,
+                issued_at: f.clock.now(),
+            },
+            &key,
+        )
+        .unwrap();
+        certificates.push(next);
+        for certificate in certificates.iter().take(4) {
             a.publish_custodian(certificate.clone()).await.unwrap();
         }
         let flood = || async {
             for _ in 0..20 {
                 let error = a
-                    .publish_custodian(certificates[0].clone())
+                    .publish_custodian(certificates[4].clone())
                     .await
                     .unwrap_err();
                 assert!(matches!(

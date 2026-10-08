@@ -66,12 +66,11 @@ async fn a_forward_clock_excursion_does_not_poison_a_rate_bucket() {
         for _ in 0..60 {
             a.resolve_handle(principal, "x@example.org").await.unwrap();
         }
-        assert_eq!(
-            a.resolve_handle(principal, "x@example.org")
-                .await
-                .unwrap_err()
-                .outcome(),
-            Outcome::Overloaded
-        );
+        let error = a
+            .resolve_handle(principal, "x@example.org")
+            .await
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Overloaded);
+        assert!(error.retry_after().is_some());
     }
 }

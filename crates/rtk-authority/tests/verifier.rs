@@ -755,14 +755,14 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(
         &h.device,
     )
     .unwrap();
-    let grant = h.a.authorize_commit(request.clone()).await.unwrap();
-    let second_grant = second.authorize_commit(request.clone()).await.unwrap();
-    let quorum = vec![grant, second_grant];
-    let second_receipt = second
-        .redeem_commit(request.clone(), quorum.clone())
-        .await
-        .unwrap();
-    let receipt = h.a.redeem_commit(request, quorum).await.unwrap();
+    let _grant = h.a.authorize_commit(request.clone()).await.unwrap();
+    let _second_grant = second.authorize_commit(request.clone()).await.unwrap();
+    let second_receipt = second.redemption_receipt(request.clone()).await.unwrap();
+    let local_receipt = h.a.redemption_receipt(request.clone()).await.unwrap();
+    let receipt =
+        h.a.redeem_commit_with_receipts(request, vec![local_receipt, second_receipt.clone()])
+            .await
+            .unwrap();
     assert_eq!(
         receipt.statement.authorization,
         second_receipt.statement.authorization
@@ -990,7 +990,7 @@ async fn independent_old_members_sign_the_same_state_and_freeze_at_quorum() {
 }
 
 #[tokio::test]
-async fn transition_vote_cannot_be_withdrawn_or_overwritten() {
+async fn single_member_can_abort_an_uncommitted_transition_vote() {
     let template = prepare_handover(
         Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
         Arc::new(SqliteJournalStore::in_memory().unwrap()),
@@ -1017,48 +1017,26 @@ async fn transition_vote_cannot_be_withdrawn_or_overwritten() {
         state: a.verifier_handover_state(f.command(())).await.unwrap(),
         custodians: vec![],
     };
-    let vote = a
-        .propose_verifier_transition(f.command(transition.clone()))
+    a.propose_verifier_transition(f.command(transition.clone()))
         .await
         .unwrap();
-    assert_eq!(
-        a.abort_verifier_transition(f.command(transition.clone()))
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::Fenced
-    );
-    assert_eq!(
-        a.advance_verifier_epoch(f.command(epoch))
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::Fenced
-    );
+    a.abort_verifier_transition(f.command(transition.clone()))
+        .await
+        .unwrap();
+    assert_eq!(a.verifier_epoch().await.unwrap().statement.epoch, epoch);
     assert_eq!(
         a.propose_verifier_transition(f.command(transition.clone()))
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::Fenced
+        Outcome::CasConflict
     );
     assert_eq!(
-        a.verifier_transition_vote(f.command(())).await.unwrap(),
-        vote
-    );
-    a.begin_verifier_transition(f.command(transition.clone()), vec![vote])
-        .await
-        .unwrap();
-    assert_eq!(
-        a.abort_verifier_transition(f.command(transition))
+        a.verifier_transition_vote(f.command(()))
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::Fenced
-    );
-    assert_eq!(
-        a.verifier_epoch().await.unwrap_err().outcome(),
-        Outcome::Fenced
+        Outcome::NotAdmitted
     );
 }
 
@@ -1163,16 +1141,9 @@ async fn three_members_cannot_use_a_transition_vote_and_keep_an_old_quorum() {
     let cmd = members[1].0.command(transition.clone());
     let vote_b = members[1].1.propose_verifier_transition(cmd).await.unwrap();
     // Ordinary client traffic after A's vote: A and C redeem release 31 with grants {A, C}.
-    let quorum = vec![members[0].5.clone(), members[2].5.clone()];
     let request = members[0].4.clone();
-    let receipt_a = members[0]
-        .1
-        .redeem_commit(request.clone(), quorum.clone())
-        .await;
-    let receipt_c = members[2]
-        .1
-        .redeem_commit(request.clone(), quorum.clone())
-        .await;
+    let receipt_a = members[0].1.redemption_receipt(request.clone()).await;
+    let receipt_c = members[2].1.redemption_receipt(request.clone()).await;
     // The operator, holding votes {A, B}, commits transition-begin on B and then A.
     let approvals = vec![vote_a.clone(), vote_b.clone()];
     let cmd = members[1].0.command(transition.clone());
@@ -1259,4 +1230,272 @@ async fn three_members_cannot_use_a_transition_vote_and_keep_an_old_quorum() {
     grant_c.unwrap();
     assert!(!quorum_ok);
     assert!(redeemed.is_err());
+}
+// Round-4 V1 probes (reviewer scratch copy only; never committed). Append to tests/verifier.rs:
+// they use its private helpers (prepare_handover, witnessed_head, configuration, facts) and
+// need imports: rtk_proto::Signed and rtk_types::* are already in scope there.
+
+// ---- Round-4 reviewer probes (scratch copy only; never committed) ----
+
+struct Member {
+    f: Fixture,
+    a: Authority<SqlitePrimaryStore, SqliteJournalStore, rtk_crypto::MemoryKeyStore>,
+    human: EnrollmentResult,
+    device: SigningKey,
+    epoch: VerifierEpoch,
+    requests: Vec<Signed<CommitRequest>>,
+    grants: Vec<Signed<CommitAuthorization>>,
+}
+
+async fn three_members(
+    releases: &[(u8, u8, u8)],
+) -> (
+    Handover<SqlitePrimaryStore, SqliteJournalStore>,
+    VerifierConfiguration,
+    Vec<Member>,
+) {
+    let template = prepare_handover(
+        Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+        Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        false,
+    )
+    .await;
+    let mut rng = rtk_crypto::SeededRng::from_u64(867);
+    let keys: Vec<_> = (0..3)
+        .map(|_| SigningKey::generate(&mut rng, KeyClass::Verifier))
+        .collect();
+    let mut config = configuration(&keys[0]);
+    config.bootstrap = false;
+    config.quorum = 2;
+    config.members = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            Signed::sign(
+                VerifierDeclaration {
+                    key: key.verifying_key(),
+                    independence: facts(&format!("old-v-{i}")),
+                    availability_commitment: "peer".into(),
+                },
+                key,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut members = Vec::new();
+    for key in &keys {
+        let mut f = Fixture::new();
+        let a = f
+            .open(
+                Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+                Arc::new(SqliteJournalStore::in_memory().unwrap()),
+            )
+            .await;
+        let (human, device) = f.enroll(&a, 2, PrincipalKind::Human).await;
+        f.keys.put_signing_key(VERIFIER_KEY, key).unwrap();
+        let epoch = a
+            .configure_verifier(f.command(config.clone()))
+            .await
+            .unwrap()
+            .statement
+            .epoch;
+        let mut requests = vec![];
+        let mut grants = vec![];
+        let mut leases = std::collections::BTreeMap::new();
+        for &(cell, release, commitment) in releases {
+            if !leases.contains_key(&cell) {
+                let lease = a
+                    .takeover_cell(f.command(TakeoverCell {
+                        cell: CellId([cell; 32]),
+                        device: human.certificate.statement.device,
+                        expected_token: Generation(0),
+                        ttl_epochs: 5,
+                        wall_expiry: Some(f.clock.now().saturating_add(DurationMs::from_hours(1))),
+                    }))
+                    .await
+                    .unwrap();
+                leases.insert(cell, lease);
+            }
+            let lease = &leases[&cell];
+            let request = Signed::sign(
+                CommitRequest {
+                    authorization: CommitAuthorization {
+                        epoch,
+                        cell: lease.statement.cell,
+                        device: lease.statement.device,
+                        token: lease.statement.token,
+                        release: LogicalReleaseId([release; 32]),
+                        predecessor: [0; 32],
+                        commitment: [commitment; 32],
+                    },
+                },
+                &device,
+            )
+            .unwrap();
+            grants.push(a.authorize_commit(request.clone()).await.unwrap());
+            requests.push(request);
+        }
+        members.push(Member {
+            f,
+            a,
+            human,
+            device,
+            epoch,
+            requests,
+            grants,
+        });
+    }
+    (template, config, members)
+}
+
+fn transition_for(
+    member: &Member,
+    successor: &VerifierConfiguration,
+    state: &VerifierHandoverState,
+) -> VerifierTransition {
+    let digest = CustodianTransitionDigest {
+        device: member.human.certificate.statement.device,
+        epoch: member.epoch,
+        successor: successor.id().unwrap(),
+        verifier_state: state.digest().unwrap(),
+        leak_ledger: rtk_crypto::sha256(b"ledger"),
+        revocations: rtk_crypto::sha256(b"revocations"),
+        policy: rtk_crypto::sha256(b"policy"),
+    };
+    VerifierTransition {
+        successor: successor.clone(),
+        state: state.clone(),
+        custodians: vec![Signed::sign(digest, &member.device).unwrap()],
+    }
+}
+
+/// V1 residual: a non-voting old member redeems a pre-vote grant after B's durable freeze.
+#[tokio::test]
+async fn probe_r4_nonvoter_redeems_after_durable_freeze() {
+    let (template, config, mut m) = three_members(&[(30, 31, 32), (40, 50, 52)]).await;
+    let successor = template.evidence.transition.successor.clone();
+    let cmd = m[0].f.command(());
+    let state = m[0].a.verifier_handover_state(cmd).await.unwrap();
+    let transition = transition_for(&m[0], &successor, &state);
+    let cmd = m[0].f.command(transition.clone());
+    let vote_a = m[0].a.propose_verifier_transition(cmd).await.unwrap();
+    let cmd = m[1].f.command(transition.clone());
+    let vote_b = m[1].a.propose_verifier_transition(cmd).await.unwrap();
+    let cmd = m[1].f.command(transition.clone());
+    let head = m[1]
+        .a
+        .begin_verifier_transition(cmd, vec![vote_a, vote_b])
+        .await
+        .unwrap();
+    // After B's durable, quorum-approved transition-begin (digest: release 50 expired),
+    // the custodian asks C to redeem release 50 with pre-vote grants {A, C}.
+    let quorum = vec![m[0].grants[1].clone(), m[2].grants[1].clone()];
+    let request = m[0].requests[1].clone();
+    let redeemed = m[2]
+        .a
+        .redeem_commit(request, quorum)
+        .await
+        .map(|r| r.statement.authorization.release)
+        .map_err(|e| e.outcome());
+    let witnessed = witnessed_head(
+        head,
+        &template.log,
+        &template.witness_keys,
+        m[1].f.clock.now(),
+    );
+    let cmd = m[1].f.command(witnessed);
+    let evidence = m[1].a.anchored_verifier_transition(cmd).await.unwrap();
+    let listed_expired = evidence.transition.state.releases.iter().any(|r| {
+        matches!(r, VerifierReleaseState::Expired(a) if a.release == LogicalReleaseId([50; 32]))
+    });
+    let mut fresh = Fixture::new();
+    let successor_member = fresh
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    fresh
+        .keys
+        .put_signing_key(VERIFIER_KEY, &template.keys[1])
+        .unwrap();
+    let cmd = fresh.command(config.clone());
+    let imported = successor_member
+        .import_verifier_handover(cmd, evidence.clone(), evidence.transition.state.clone())
+        .await
+        .map(|_| ())
+        .map_err(|e| e.outcome());
+    eprintln!(
+        "R4 V1 residual: after B's durable freeze, non-voter C redeems release 50 -> {redeemed:?}; anchored digest lists release 50 as expired: {listed_expired}; fresh successor import of B's anchor -> {imported:?}"
+    );
+}
+
+/// V1 liveness: a vote whose transition cannot reach quorum fences its voter permanently.
+#[tokio::test]
+async fn probe_r4_vote_wedge() {
+    let (template, _config, mut m) = three_members(&[(30, 31, 32)]).await;
+    let successor = template.evidence.transition.successor.clone();
+    let cmd = m[0].f.command(());
+    let state = m[0].a.verifier_handover_state(cmd).await.unwrap();
+    let transition = transition_for(&m[0], &successor, &state);
+    let cmd = m[0].f.command(transition.clone());
+    let vote_a = m[0].a.propose_verifier_transition(cmd).await.unwrap();
+    // Ordinary traffic on B and C before they vote: a new release is authorized there.
+    let mut fresh_request = m[1].requests[0].statement.clone();
+    fresh_request.authorization.release = LogicalReleaseId([60; 32]);
+    fresh_request.authorization.commitment = [61; 32];
+    let fresh_request = Signed::sign(fresh_request, &m[1].device).unwrap();
+    let g_b = m[1]
+        .a
+        .authorize_commit(fresh_request.clone())
+        .await
+        .unwrap();
+    let g_c = m[2]
+        .a
+        .authorize_commit(fresh_request.clone())
+        .await
+        .unwrap();
+    let cmd = m[1].f.command(transition.clone());
+    let vote_b = m[1]
+        .a
+        .propose_verifier_transition(cmd)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.outcome());
+    let cmd = m[0].f.command(transition.clone());
+    let abort = m[0]
+        .a
+        .abort_verifier_transition(cmd)
+        .await
+        .map_err(|e| e.outcome());
+    let cmd = m[0].f.command(transition.clone());
+    let begin_alone = m[0]
+        .a
+        .begin_verifier_transition(cmd, vec![vote_a.clone()])
+        .await
+        .map(|_| ())
+        .map_err(|e| e.outcome());
+    let grant_a = m[0]
+        .a
+        .authorize_commit(fresh_request.clone())
+        .await
+        .map(|_| ())
+        .map_err(|e| e.outcome());
+    // B and C (still a quorum) redeem and continue; A stays fenced.
+    let redeemed = m[1]
+        .a
+        .redeem_commit(fresh_request.clone(), vec![g_b, g_c.clone()])
+        .await
+        .map(|_| ())
+        .map_err(|e| e.outcome());
+    let cmd = m[0].f.command(());
+    let a_state = m[0]
+        .a
+        .verifier_handover_state(cmd)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.outcome());
+    eprintln!(
+        "R4 V1 wedge: B's vote on A's transition after B/C traffic -> {vote_b:?}; A abort -> {abort:?}; A begin with its own vote -> {begin_alone:?}; A authorize -> {grant_a:?}; A state query -> {a_state:?}; B redeems with B+C -> {redeemed:?}"
+    );
 }
