@@ -399,26 +399,47 @@ impl Registration {
     }
     /// Apply an authenticated authority-feed removal/revocation, including after restore.
     pub fn apply_authority(&mut self, event: &AuthorityEvent) {
-        let revoke = match event {
-            AuthorityEvent::RegistrationRemoved { registration, .. } => {
-                *registration == self.config.id
-            }
-            AuthorityEvent::DeviceRemoval { principal, device } => {
-                *principal == self.config.registrant && *device == self.config.device
-            }
-            AuthorityEvent::Revocation { target, .. } => match target {
-                rtk_proto::RevocationTarget::Principal(p) => *p == self.config.registrant,
-                rtk_proto::RevocationTarget::Device { principal, device } => {
-                    *principal == self.config.registrant && *device == self.config.device
-                }
-                _ => false,
-            },
-            _ => false,
-        };
+        let revoke = removes_registration(
+            event,
+            self.config.id,
+            self.config.space,
+            self.config.registrant,
+            self.config.device,
+        );
         if revoke {
             self.removed = true;
             self.pending = None;
         }
+    }
+}
+pub(crate) fn removes_registration(
+    event: &AuthorityEvent,
+    id: RegistrationId,
+    space: SpaceId,
+    registrant: PrincipalId,
+    device_id: DeviceId,
+) -> bool {
+    match event {
+        AuthorityEvent::RegistrationRemoved {
+            registration,
+            space: removed_space,
+            kind,
+        } => {
+            *registration == id
+                && *removed_space == space
+                && *kind == rtk_proto::RegistrationKind::Webhook
+        }
+        AuthorityEvent::DeviceRemoval { principal, device } => {
+            *principal == registrant && *device == device_id
+        }
+        AuthorityEvent::Revocation { target, .. } => match target {
+            rtk_proto::RevocationTarget::Principal(p) => *p == registrant,
+            rtk_proto::RevocationTarget::Device { principal, device } => {
+                *principal == registrant && *device == device_id
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 #[derive(Clone, Serialize, Deserialize)]

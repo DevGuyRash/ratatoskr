@@ -236,15 +236,30 @@ pub enum Forgeability {
     SourceAndMember,
     Host,
 }
+/// Registration identity and capability lineage, retained for authority-feed removals.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IngestConfig {
+    pub id: rtk_types::RegistrationId,
+    pub registrant: rtk_types::PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub space: rtk_types::SpaceId,
+    pub capability: rtk_proto::CapabilityRef,
+    /// Origin only. The callback path is derived from `id`; source credentials never enter it.
+    pub origin: String,
+}
 #[derive(Clone)]
 pub struct IngestRegistration {
+    config: IngestConfig,
+    removed: bool,
     profile: VerifiedProfile,
     placement: Placement,
     retention: DurationMs,
     keys: Vec<TrustedKey>,
 }
 impl IngestRegistration {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        config: IngestConfig,
         profile: VerifiedProfile,
         placement: Placement,
         host_confidential: bool,
@@ -253,6 +268,12 @@ impl IngestRegistration {
         keys: Vec<TrustedKey>,
     ) -> Result<Self> {
         right.map_err(|o| Error::new(o, "webhook:register:ingest"))?;
+        let destination = crate::registration::https(&config.origin)?;
+        if config.origin.trim_end_matches('/') != destination.origin().as_str() {
+            return Err(Error::policy(
+                "ingest callback must be a credential-free origin",
+            ));
+        }
         match placement {
             Placement::Host if host_confidential => return Err(Error::prohibited("PC-75")),
             Placement::Member {
@@ -292,11 +313,63 @@ impl IngestRegistration {
         )
         .map_err(|o| Error::new(o, "ingest retention"))?;
         Ok(Self {
+            config,
+            removed: false,
             profile,
             placement,
             retention,
             keys,
         })
+    }
+    pub fn config(&self) -> &IngestConfig {
+        &self.config
+    }
+    pub fn url(&self) -> String {
+        format!(
+            "{}/ratatoskr-ingest/{}",
+            self.config.origin.trim_end_matches('/'),
+            self.config.id
+        )
+    }
+    /// Display the authenticated provider contract before registration is accepted.
+    pub fn declaration_text(&self) -> String {
+        let p = &self.profile.0;
+        format!(
+            "source: {}; signature: {:?}; secret holder: {:?}; event ID: {:?}; freshness: {:?}; retry/redrive horizon: {}; max body: {} bytes; {}",
+            p.source,
+            p.scheme,
+            p.secret_holder,
+            p.event_id,
+            p.freshness,
+            p.retry_and_redrive_horizon.map_or_else(
+                || "retry horizon unknown".into(),
+                |h| format!("{} ms", h.as_millis())
+            ),
+            p.max_body,
+            self.disclosure()
+        )
+    }
+    pub async fn remove(
+        &mut self,
+        journal: &impl crate::registration::RegistrationJournal,
+    ) -> Result<()> {
+        let event = rtk_proto::AuthorityEvent::RegistrationRemoved {
+            space: self.config.space,
+            registration: self.config.id,
+            kind: rtk_proto::RegistrationKind::Webhook,
+        };
+        journal.remove(&event).await?;
+        self.removed = true;
+        Ok(())
+    }
+    pub fn apply_authority(&mut self, event: &rtk_proto::AuthorityEvent) {
+        self.removed |= crate::registration::removes_registration(
+            event,
+            self.config.id,
+            self.config.space,
+            self.config.registrant,
+            self.config.device,
+        );
     }
     pub fn retention(&self) -> DurationMs {
         self.retention
@@ -340,6 +413,9 @@ impl IngestRegistration {
         mac: &impl MacAdapter,
         compute: &rtk_crypto::ComputePool,
     ) -> Result<VerifiedIngest> {
+        if self.removed {
+            return Err(Error::policy("ingest registration removed"));
+        }
         let p = &self.profile.0;
         if body.len() as u64 > p.max_body {
             return Err(Error::bound(Param::IngestBodyMaxSize));

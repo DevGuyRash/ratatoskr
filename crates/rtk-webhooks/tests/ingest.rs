@@ -100,6 +100,16 @@ proptest::proptest! {
         });
     }
 }
+fn ingest_config() -> IngestConfig {
+    IngestConfig {
+        id: rtk_types::RegistrationId::from_bytes([1; 16]),
+        registrant: common::driver::principal(),
+        device: common::driver::device(),
+        space: common::driver::space(),
+        capability: rtk_proto::CapabilityRef(vec![1]),
+        origin: "https://member.example".into(),
+    }
+}
 fn member() -> Placement {
     Placement::Member {
         member_controlled_domain: true,
@@ -113,6 +123,7 @@ fn registration(
     key: TrustedKey,
 ) -> IngestRegistration {
     IngestRegistration::new(
+        ingest_config(),
         profile,
         placement,
         false,
@@ -541,6 +552,7 @@ fn profile_provenance_placement_and_retention_cannot_be_downgraded() {
     let key = TrustedKey::Ed25519(common::key().verifying_key());
     assert!(
         IngestRegistration::new(
+            ingest_config(),
             profile(),
             Placement::Host,
             true,
@@ -552,6 +564,7 @@ fn profile_provenance_placement_and_retention_cannot_be_downgraded() {
     );
     assert!(
         IngestRegistration::new(
+            ingest_config(),
             profile(),
             Placement::Member {
                 member_controlled_domain: false,
@@ -567,6 +580,7 @@ fn profile_provenance_placement_and_retention_cannot_be_downgraded() {
     );
     assert!(
         IngestRegistration::new(
+            ingest_config(),
             profile(),
             member(),
             false,
@@ -631,4 +645,92 @@ async fn ack_deadline_never_claims_an_unfinished_durable_accept() {
     assert_eq!(error.outcome(), Outcome::TimedOut);
     assert!(!store.0.load(Ordering::SeqCst));
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn ingest_registration_removal_revocation_and_declaration_are_concrete() {
+    let f = common::driver::Fixture::new().await;
+    let mut reg = registration(
+        profile(),
+        member(),
+        TrustedKey::Ed25519(common::key().verifying_key()),
+    );
+    let display = reg.declaration_text();
+    for required in [
+        "signature:",
+        "secret holder:",
+        "event ID:",
+        "freshness:",
+        "retry/redrive horizon:",
+    ] {
+        assert!(display.contains(required));
+    }
+    assert!(reg.url().ends_with(&reg.config().id.to_string()));
+    let bytes = body();
+    let headers = signed(&bytes).await;
+    f.host.unavailable.store(true, Ordering::SeqCst);
+    assert!(reg.remove(&f.host).await.is_err());
+    reg.verify(
+        &headers,
+        Zeroizing::new(bytes.clone()),
+        common::now(),
+        &NoMac,
+        &common::compute(),
+    )
+    .await
+    .unwrap();
+    f.host.unavailable.store(false, Ordering::SeqCst);
+    reg.remove(&f.host).await.unwrap();
+    assert!(
+        reg.verify(
+            &headers,
+            Zeroizing::new(bytes.clone()),
+            common::now(),
+            &NoMac,
+            &common::compute()
+        )
+        .await
+        .is_err()
+    );
+    let mut reg = registration(
+        profile(),
+        member(),
+        TrustedKey::Ed25519(common::key().verifying_key()),
+    );
+    reg.apply_authority(&rtk_proto::AuthorityEvent::DeviceRemoval {
+        principal: reg.config().registrant,
+        device: reg.config().device,
+    });
+    assert!(
+        reg.verify(
+            &headers,
+            Zeroizing::new(bytes),
+            common::now(),
+            &NoMac,
+            &common::compute()
+        )
+        .await
+        .is_err()
+    );
+    for origin in [
+        "https://member.example?secret=value",
+        "https://member.example/secret-value",
+        "https://user:pass@member.example",
+        "https://member.example/#credential",
+    ] {
+        let mut cfg = ingest_config();
+        cfg.origin = origin.into();
+        assert!(
+            IngestRegistration::new(
+                cfg,
+                profile(),
+                member(),
+                false,
+                Ok(()),
+                DurationMs::from_days(30),
+                vec![TrustedKey::Ed25519(common::key().verifying_key())]
+            )
+            .is_err()
+        );
+    }
 }
