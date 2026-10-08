@@ -673,7 +673,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Version · license:** 1.2.2 · `MIT`.
 - **Why:** derive deterministic JSON Schema 2020-12 from the local API DTOs; the operation registry feeds CLI JSON, OpenAPI 3.1 and MCP contracts without hand-maintained copies.
 - **Alternatives considered:** utoipa (centers OpenAPI rather than shared standalone JSON schemas); handwritten schemas (drift from serde DTOs).
-- **Attack surface:** schema generation from static Rust types; no network, credentials or dynamic plugins. The derive runs during compilation; generated schema data is public. Maintained by the schemars project; the implementation reuses serde metadata and adds no protocol or cryptographic primitive.
+- **Attack surface:** schema generation from static Rust types; no network, credentials or dynamic plugins. The derive runs during compilation; generated schema data is public. Unsafe/native — 0 executable unsafe sites in schemars and schemars_derive source; the derive is a proc macro. Publisher footprint — 16 unique transitive normal/build packages in the workspace-resolved graph (shared dependencies included), maintained by the schemars project. The implementation reuses serde metadata and adds no protocol or cryptographic primitive.
 - **Features:** `default-features = false`; `derive`, `std`.
 
 ### `jsonschema`
@@ -681,5 +681,5 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Version · license:** 0.58.6 · `MIT`.
 - **Why:** development-only validation of the generated schemas against real serialized requests, outcomes and responses, including schema references and refusal constraints.
 - **Alternatives considered:** snapshot comparison alone (cannot prove validity); writing a schema interpreter (unnecessary parser and standards work).
-- **Attack surface:** JSON Schema and regular-expression evaluation in tests, with local schemas generated from this crate; no production reachability. Maintained by the jsonschema project. External file/HTTP resolution is disabled, and no test schema retrieves external resources.
+- **Attack surface:** JSON Schema and regular-expression evaluation in tests, with local schemas generated from this crate; no production reachability. Unsafe/native — 0 executable unsafe sites in its source (the two unsafe examples are documentation for optional PostgreSQL integration). Publisher footprint — 90 unique transitive normal/build packages in the workspace-resolved graph (shared dependencies included), maintained by the jsonschema project. The validator accounts for approximately 24 of the original 30 newly locked packages; it remains justified by schema/serde agreement and official OpenAPI meta-schema tests. External file/HTTP resolution is disabled, and no test schema retrieves external resources.
 - **Features:** `default-features = false`; dev dependency only.
