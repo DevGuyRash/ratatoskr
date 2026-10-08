@@ -51,7 +51,6 @@ pub fn spec(n: u8, level: LinkLevel, verb: LinkVerb) -> CreateSpec {
         expiry: None,
         uses: None,
         sources: vec![],
-        grants: BTreeSet::new(),
         gateway: (level == LinkLevel::L3).then(|| NamedGateway {
             principal: PrincipalId::from_bytes([4; 16]),
             origin: "https://gateway.example".into(),
@@ -83,7 +82,7 @@ pub fn spec(n: u8, level: LinkLevel, verb: LinkVerb) -> CreateSpec {
 }
 pub fn authority() -> CreationAuthority {
     CreationAuthority {
-        rights: ["link:create:*", "declassify", "invite", "enroll"]
+        rights: ["link:create:*", "declassify", "invite"]
             .into_iter()
             .map(|s| Right::new(s).unwrap())
             .collect(),
@@ -95,7 +94,8 @@ pub fn authority() -> CreationAuthority {
         locked: false,
         gateway_accepted: true,
         approval_required: false,
-        approved_scope: None,
+        approved_scope: Some(rtk_proto::ApprovalScope::Resolved(vec![]).digest().unwrap()),
+        confirmed_scope: Some(rtk_proto::ApprovalScope::Resolved(vec![]).digest().unwrap()),
     }
 }
 pub fn facts() -> ActionFacts {
@@ -187,7 +187,8 @@ pub fn ledger_for(plan: &CreationPlan, n: u8) -> DisclosureLedger {
 }
 pub fn activate(spec: CreateSpec) -> (LedgeredLink, DisclosureLedger) {
     let n = spec.id.as_bytes()[0];
-    let plan = prepare(spec, &authority(), NOW, &registry()).unwrap();
+    let auth = authority_for(&spec);
+    let plan = prepare(spec, &auth, NOW, &registry()).unwrap();
     let ledger = ledger_for(&plan, n);
     (plan.activate(&ledger, &effect_key(), NOW).unwrap(), ledger)
 }
@@ -220,4 +221,20 @@ pub fn row(n: u8, level: LinkLevel, mode: RetrievalMode) -> (NewLink, Option<Gat
         NewLink::new(live, box_, cred.as_ref().map(|c| c.verifier())).unwrap(),
         cred,
     )
+}
+
+pub fn authority_for(spec: &CreateSpec) -> CreationAuthority {
+    let mut scope: Vec<_> = spec
+        .sources
+        .iter()
+        .filter(|s| s.derivative_allowed)
+        .map(|s| (s.message.seq, s.message.header_digest))
+        .collect();
+    scope.sort();
+    let digest = rtk_proto::ApprovalScope::Resolved(scope).digest().unwrap();
+    CreationAuthority {
+        approved_scope: Some(digest),
+        confirmed_scope: Some(digest),
+        ..authority()
+    }
 }

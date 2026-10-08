@@ -59,7 +59,6 @@ pub struct CreateSpec {
     /// download limit. Once and membership tickets always have exactly one use.
     pub uses: Option<u32>,
     pub sources: Vec<SnapshotSource>,
-    pub grants: BTreeSet<Right>,
     pub gateway: Option<NamedGateway>,
     pub shortener: Option<String>,
     pub approve_on_redeem: bool,
@@ -91,6 +90,8 @@ pub struct CreationAuthority {
     /// Verified approval over the exact immutable scope. The runner consumes it atomically
     /// at the creation commit; prepare/preflight never consumes an approval.
     pub approved_scope: Option<[u8; 32]>,
+    /// Scope of the completed human ceremony, verified by the endpoint runner.
+    pub confirmed_scope: Option<[u8; 32]>,
 }
 
 /// Sealed `link-created` control payload and room-indicator entry. No fragment or credential.
@@ -146,10 +147,14 @@ impl Declaration {
 pub struct CreationPlan {
     declaration: Declaration,
     pub decision: LinkDecision,
+    operation: rtk_policy::OperationDescriptor,
 }
 impl CreationPlan {
     pub fn declaration(&self) -> &Declaration {
         &self.declaration
+    }
+    pub fn operation(&self) -> &rtk_policy::OperationDescriptor {
+        &self.operation
     }
     /// Signed write-before-effect record for the existing evidence journal/EffectRunner.
     pub fn disclosure_event(
@@ -162,6 +167,7 @@ impl CreationPlan {
         if attempt.executor != d.device || attempt.time != d.created_at {
             return Err(Error::denied());
         }
+        attempt.effect_class = self.operation.effect_class;
         attempt.disclosure_ref = Some(d.ledger);
         attempt.args_commitment = rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
             effect_key,
@@ -239,9 +245,28 @@ pub fn prepare(
     now: Timestamp,
     registry: &OperationRegistry,
 ) -> Result<CreationPlan> {
-    let right = Right::new(format!("link:create:{:?}", spec.level))?;
-    let has = |required: &Right| authority.rights.iter().any(|r| r.covers(required));
-    if !authority.creator_active || !authority.level_enabled || !has(&right) {
+    let name = format!("link:create:{:?}", spec.level);
+    if !registry.contains(&name) {
+        return Err(Error::denied());
+    }
+    let operation = registry.resolve(&name);
+    let disclosure = spec.level != LinkLevel::L0 && spec.verb == LinkVerb::View;
+    // Effective, scope-filtered rights must name the actual operation. A right for an
+    // unrelated narrower namespace cannot satisfy the unqualified required right.
+    let has = |required: &Right| {
+        authority
+            .rights
+            .iter()
+            .any(|r| r == required || (r.as_str().ends_with(":*") && r.covers(required)))
+    };
+    if !authority.creator_active
+        || !authority.level_enabled
+        || !operation
+            .required_rights
+            .iter()
+            .filter(|r| disclosure || r.as_str() != "declassify")
+            .all(has)
+    {
         return Err(Error::denied());
     }
     if authority.creator_revocation_ids.is_empty()
@@ -254,16 +279,7 @@ pub fn prepare(
         return Err(Error::denied());
     }
     let ticket = matches!(spec.verb, LinkVerb::JoinGuest | LinkVerb::Enroll);
-    if spec.level != LinkLevel::L0 && !has(&Right::new("declassify")?) {
-        return Err(Error::denied());
-    }
-    if ticket
-        && !has(&Right::new(if spec.verb == LinkVerb::Enroll {
-            "enroll"
-        } else {
-            "invite"
-        })?)
-    {
+    if ticket && !registry.resolve("invite").required_rights.iter().all(has) {
         return Err(Error::denied());
     }
     if spec.sources.len() > 100_000 || spec.uses == Some(0) {
@@ -298,7 +314,7 @@ pub fn prepare(
     {
         return Err(Error::denied());
     }
-    if spec.level == LinkLevel::L0 && (!spec.sources.is_empty() || !spec.grants.is_empty()) {
+    if spec.level == LinkLevel::L0 && !spec.sources.is_empty() {
         return Err(Error::denied());
     }
     if (spec.level == LinkLevel::L0) != spec.admission_key.is_some() {
@@ -362,7 +378,14 @@ pub fn prepare(
         return Err(Error::malformed());
     }
     let scope = ApprovalScope::Resolved(scope);
-    if authority.approval_required && authority.approved_scope != Some(scope.digest()?) {
+    let scope_digest = scope.digest()?;
+    if (authority.approval_required || (disclosure && operation.approval_required))
+        && authority.approved_scope != Some(scope_digest)
+    {
+        return Err(Error::denied());
+    }
+    if disclosure && operation.ceremony_required && authority.confirmed_scope != Some(scope_digest)
+    {
         return Err(Error::denied());
     }
     let request = LinkRequest {
@@ -384,7 +407,7 @@ pub fn prepare(
         contains_secret,
         earliest_trigger: earliest,
         author_allows: true,
-        ceiling_rights: spec.grants,
+        ceiling_rights: BTreeSet::new(),
         gateway: spec.gateway.as_ref().map(|g| g.declaration.clone()),
         get_only_reader: spec.reader == ReachClass::R0,
         ..LinkRequest::default()
@@ -408,6 +431,7 @@ pub fn prepare(
     }
     Ok(CreationPlan {
         decision,
+        operation,
         declaration: Declaration {
             link: spec.id,
             space: spec.space,

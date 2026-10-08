@@ -21,7 +21,7 @@ fn public_wire_records_match_compatibility_vectors() {
     let mut spec = spec(70, LinkLevel::L3, LinkVerb::View);
     spec.sources.push(source(1));
     spec.shortener = Some("https://short.example".into());
-    let declaration = prepare(spec, &authority(), NOW, &registry()).unwrap();
+    let declaration = prepare(spec.clone(), &authority_for(&spec), NOW, &registry()).unwrap();
     let provenance = Signed::sign(
         Provenance {
             link: id(70),
@@ -80,7 +80,7 @@ fn public_wire_records_match_compatibility_vectors() {
             "3a13908becd2976e7ee9b4bf526ee39183b8f5d42c8c2e7bfba363c43e67f0ad",
             "ff774ee4d673c0cfa3ef03f51a0c7a3cd1af83adf421bf22627be8a0a7432575",
             "1de1226b58bed5833c3fd65842b2a6367a32bf4a7955640efd87271c9ba9af35",
-            "66cd3ed05904b2c5c58ece8c83a9130cc477f8e85a3b04a8e57f2566fb8372f0",
+            "f77211083f6e2a5e999cb59162a1b375aa9fc7e624240c46d50380a5f0bb511a",
         ]
     );
 }

@@ -322,7 +322,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
                 manifest_digest: [7; 32],
             });
         }
-        let plan = machine::prepare(s, &authority(), NOW, &registry()).unwrap();
+        let plan = machine::prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
         let d = plan.declaration();
         let redemption = ticket::Redemption::sign(
             d.link,
@@ -453,7 +453,7 @@ fn dropbox_external_and_secret_import_never_invoke_or_wake() {
             encryption_key: receiver.public_key(),
             secret,
         });
-        let plan = machine::prepare(s, &authority(), NOW, &registry()).unwrap();
+        let plan = machine::prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
         let d = plan.declaration();
         let deposit = if secret {
             let envelope = rtk_crypto::hpke_seal(
@@ -529,6 +529,25 @@ async fn paste_stores_attributed_note_and_ledgers_before_exposing_url() {
             .digest()
             .unwrap(),
     );
+    auth.confirmed_scope = auth.approved_scope;
+    assert!(
+        paste::prepare(
+            &notes,
+            s.clone(),
+            &auth,
+            Zeroizing::new(b"blocked".to_vec()),
+            None,
+            urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap()),
+            signer(),
+            &pool(),
+            NOW,
+            rates(),
+            &rtk_policy::OperationRegistry::default()
+        )
+        .await
+        .is_err()
+    );
+    assert!(notes.0.lock().unwrap().is_empty());
     let draft = paste::prepare(
         &notes,
         s,
@@ -540,6 +559,7 @@ async fn paste_stores_attributed_note_and_ledgers_before_exposing_url() {
         &pool(),
         NOW,
         rates(),
+        &registry(),
     )
     .await
     .unwrap();

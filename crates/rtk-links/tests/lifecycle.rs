@@ -64,7 +64,7 @@ fn c1_defaults_maxima_caps_and_modes() {
                 .saturating_add(DurationMs::from_millis(1)),
         );
         assert!(matches!(
-            prepare(s, &authority(), NOW, &registry())
+            prepare(s.clone(), &authority_for(&s), NOW, &registry())
                 .err()
                 .unwrap()
                 .outcome(),
@@ -83,7 +83,7 @@ fn c1_defaults_maxima_caps_and_modes() {
     let mut b = source(2);
     b.ceiling_at = Some(NOW.saturating_add(DurationMs::from_days(1)));
     s.sources = vec![a, b];
-    let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+    let plan = prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
     assert_eq!(
         plan.declaration().expiry,
         NOW.saturating_add(DurationMs::from_days(1))
@@ -105,11 +105,6 @@ fn creation_rights_ceiling_immutable_scope_and_denials() {
     ] {
         assert!(prepare(spec(1, level, verb), &authority(), NOW, &registry()).is_err());
     }
-    for right in rtk_policy::link_rights_ceiling(&registry()) {
-        let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
-        s.grants.insert(right);
-        assert!(prepare(s, &authority(), NOW, &registry()).is_err());
-    }
     for kind in [0, 1, 2] {
         let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
         let mut a = source(1);
@@ -119,13 +114,13 @@ fn creation_rights_ceiling_immutable_scope_and_denials() {
             a.per_principal_burn = true;
         }
         s.sources.push(a);
-        assert!(prepare(s, &authority(), NOW, &registry()).is_err());
+        assert!(prepare(s.clone(), &authority_for(&s), NOW, &registry()).is_err());
     }
     let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
     let mut denied = source(2);
     denied.derivative_allowed = false;
     s.sources = vec![source(1), denied];
-    let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+    let plan = prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
     assert_eq!(plan.declaration().skipped.len(), 1);
     assert_eq!(
         plan.declaration().scope,
@@ -170,7 +165,7 @@ fn sealed_drop_boxes_require_a_holder_factor() {
 fn ledger_precedes_activation_and_post_quota_is_enforced() {
     let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
     s.uses = Some(2);
-    let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+    let plan = prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
     assert!(
         plan.activate(
             &rtk_labels::DisclosureLedger::new(space()),
@@ -210,4 +205,53 @@ fn repeatable_view_posts_keep_constant_size_state() {
     assert_eq!(record.redemptions(), 100_001);
     assert_eq!(record.state(NOW), State::Live);
     assert!(rtk_codec::to_vec(&record).unwrap().len() < initial_size + 64);
+}
+
+#[test]
+fn creation_uses_registry_rights_and_binds_approval_to_immutable_scope() {
+    let mut auth = authority();
+    auth.rights.retain(|r| r.as_str() != "declassify");
+    auth.rights
+        .insert(rtk_policy::Right::new("declassify:another-object").unwrap());
+    assert!(
+        prepare(
+            spec(70, LinkLevel::L1, LinkVerb::View),
+            &auth,
+            NOW,
+            &registry()
+        )
+        .is_err()
+    );
+    auth.rights
+        .retain(|r| !r.as_str().starts_with("declassify"));
+    for verb in [LinkVerb::JoinGuest, LinkVerb::Enroll, LinkVerb::Post] {
+        assert!(prepare(spec(70, LinkLevel::L1, verb), &auth, NOW, &registry()).is_ok());
+    }
+    let s = spec(70, LinkLevel::L3, LinkVerb::View);
+    let mut auth = authority();
+    auth.approval_required = true;
+    auth.approved_scope = Some([55; 32]);
+    assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
+    auth.approved_scope = Some(rtk_proto::ApprovalScope::Resolved(vec![]).digest().unwrap());
+    assert!(prepare(s, &auth, NOW, &registry()).is_ok());
+    let mut ticket = spec(71, LinkLevel::L1, LinkVerb::JoinGuest);
+    ticket.shortener = Some("https://short.example".into());
+    assert!(prepare(ticket, &authority(), NOW, &registry()).is_err());
+}
+
+#[test]
+fn descriptor_approval_ceremony_and_effect_class_are_enforced() {
+    let s = spec(75, LinkLevel::L1, LinkVerb::View);
+    let mut auth = authority();
+    auth.approved_scope = None;
+    assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
+    auth = authority();
+    auth.confirmed_scope = None;
+    assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
+    let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+    assert_eq!(plan.operation().effect_class, EffectClass::E2);
+    let event = plan
+        .disclosure_event(attempt(75), &effect_key(), &signer())
+        .unwrap();
+    assert_eq!(event.record().statement.effect_class, EffectClass::E2);
 }

@@ -66,7 +66,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
         } else {
             RetrievalMode::Repeatable
         });
-        let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+        let plan = prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
         let declaration = plan.declaration().clone();
         let ledger = ledger_for(&plan, n);
         let live = plan.activate(&ledger, &effect_key(), NOW).unwrap();
