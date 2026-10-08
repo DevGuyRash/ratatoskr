@@ -129,7 +129,7 @@ landlock = "0.4"
 seccompiler = "0.5"
 nix = { version = "0.30", default-features = false, features = ["user", "socket"] }
 clap = { version = "4", features = ["derive", "env"] }
-toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde", "display"] }
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 signed_note = { version = "=0.2.0", default-features = false }
 ct-merkle = { version = "0.3", default-features = false }

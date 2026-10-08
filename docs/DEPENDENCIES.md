@@ -548,9 +548,9 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 - **Version · license:** 0.9.12 · `MIT OR Apache-2.0`
 - **Why:** the TOML configuration of `rtkd` (`rtkd-core`) and reading manifests in `xtask`.
-- **Alternatives considered:** JSON or YAML configuration (TOML is the Rust ecosystem's norm and has no implicit typing traps).
+- **Alternatives considered:** `toml_edit` (preserves formatting, not needed); JSON or YAML configuration (TOML is the Rust ecosystem's norm and has no implicit typing traps).
 - **Attack surface:** privileged position — parses operator-written configuration (never secrets, architecture §3.1 rule 10); unsafe/native — none (`#![forbid(unsafe_code)]`); reachable code — the parser; publishers — 10 crates beneath it; maintenance — active; ownership — toml-rs (Ed Page).
-- **Features:** `default-features = false`; `std`, `parse`, `serde`, `display` (parsing and rendering bounded operator configuration tables).
+- **Features:** `default-features = false`; `std`, `parse`, `serde` (parsing manifests into `toml::Table`). The default `display` (serializing) is unused.
 
 ### `data-encoding`
 
