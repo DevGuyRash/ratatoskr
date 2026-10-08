@@ -6,6 +6,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use rtk_proto::SendAccepted;
 use rtk_types::Outcome;
@@ -14,16 +16,84 @@ on_both! {
     a_deposed_sequencer_is_fenced_at_storage => deposed_sequencer;
 }
 
+/// The lease row's time to live in these tests.
+const TTL_MS: u64 = 1_500;
+
+fn lease_config(env: &Env) -> String {
+    let pg = env.pg.as_ref().unwrap();
+    format!(
+        "[lease]\ncoordinator = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\nttl_ms = {TTL_MS}\n",
+        pg.conninfo(&pg.leases)
+    )
+}
+
+/// Three brokers on one PostgreSQL deployment share the lease row (SEQ-18.3; the row stands in
+/// for the Raft coordinator): when the broker holding a space's lease is killed, another takes
+/// the space once the lease's time to live has passed, at a later generation and the next
+/// sequence number, while the third is refused `fenced` as long as that new lease is live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_brokers_move_the_lease_when_its_holder_dies() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let lease = lease_config(&env);
+    let mut holder = Process::spawn(&write_config(&env, &env.path("a"), &lease), None, false).await;
+    let next = Process::spawn(&write_config(&env, &env.path("b"), &lease), None, false).await;
+    let third = Process::spawn(&write_config(&env, &env.path("c"), &lease), None, false).await;
+
+    let alice_id = env.org.identity();
+    let mut alice = Client::connect(holder.addr, &env.ca, &alice_id).await;
+    let space = create_space(&mut alice).await;
+    let before = send_text(&mut alice, space, 0, b"from the holder").await;
+    alice.abort();
+    holder.signal("KILL");
+    holder.exit().await;
+    let killed = tokio::time::Instant::now();
+
+    let mut at_next = Client::connect(next.addr, &env.ca, &alice_id).await;
+    let taken = loop {
+        let reply = at_next
+            .call(&message(&alice_id, space, 0, &Spec::text(), b"moved"))
+            .await;
+        match open_or_refusal::<SendAccepted>(&reply) {
+            Ok(taken) => break taken,
+            Err(Outcome::Fenced) => {
+                assert!(killed.elapsed() < WAIT, "the lease moves");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(other) => panic!("unexpected refusal {other}"),
+        }
+    };
+    let moved = killed.elapsed();
+    assert!(
+        moved < Duration::from_millis(TTL_MS + 3_000),
+        "within the lease timeout ({moved:?})"
+    );
+    assert!(taken.annotation.statement.generation > before.annotation.statement.generation);
+    assert_eq!(
+        taken.annotation.statement.seq.0,
+        before.annotation.statement.seq.0 + 1
+    );
+    at_next.close().await;
+
+    let mut at_third = Client::connect(third.addr, &env.ca, &alice_id).await;
+    let reply = at_third
+        .call(&message(&alice_id, space, 0, &Spec::text(), b"too"))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::Fenced,
+        "the new holder's live lease refuses the third broker"
+    );
+    at_third.close().await;
+    next.stop().await;
+    third.stop().await;
+}
+
 async fn deposed_sequencer(env: Env) {
     let lease = match env.backend {
         Backend::Sqlite => String::new(),
-        Backend::Postgres => {
-            let pg = env.pg.as_ref().unwrap();
-            format!(
-                "[lease]\ncoordinator = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\nttl_ms = 1500\n",
-                pg.conninfo(&pg.leases)
-            )
-        }
+        Backend::Postgres => lease_config(&env),
     };
     // The first broker cannot renew its lease (as if partitioned from the lease store) and so
     // never learns that it lost it.
