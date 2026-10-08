@@ -185,13 +185,16 @@ where
 
 /// How long an actor with no subscribers and no requests stays up.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+/// How long the actor of an identifier that names no space stays up: a probe keeps nothing
+/// alive (§13.9).
+const PHANTOM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
 async fn run<P, J>(shared: Arc<Shared<P, J>>, space: SpaceId, mut rx: mpsc::Receiver<Command>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut actor = match Actor::load(shared, space).await {
+    let mut actor = match Actor::load(shared.clone(), space).await {
         Ok(actor) => actor,
         Err(error) => {
             // The space could not be loaded: answer what is queued, then stop.
@@ -203,9 +206,10 @@ where
         }
     };
     loop {
+        let idle = if actor.exists() { IDLE } else { PHANTOM_IDLE };
         let command = tokio::select! {
             command = rx.recv() => command,
-            () = tokio::time::sleep(IDLE), if actor.idle() => None,
+            () = tokio::time::sleep(idle), if actor.idle() => None,
         };
         let Some(command) = command else { break };
         let stop = matches!(command, Command::LeaseLost);
@@ -215,10 +219,23 @@ where
         }
     }
     rx.close();
-    while let Some(command) = rx.recv().await {
-        refuse(command, BrokerError::refused(Outcome::Fenced));
-    }
+    let deposed = actor.deposed;
     actor.stop().await;
+    let mut leftovers = Vec::new();
+    while let Some(command) = rx.recv().await {
+        leftovers.push(command);
+    }
+    if deposed {
+        for command in leftovers {
+            refuse(command, BrokerError::refused(Outcome::Fenced));
+        }
+    } else if !leftovers.is_empty() {
+        // Requests that raced an idle stop go to the space's next actor, which reloads it.
+        let next = handle(&shared, space);
+        for command in leftovers {
+            next.submit_wait(command).await;
+        }
+    }
 }
 
 fn refuse(command: Command, error: BrokerError) {
@@ -373,7 +390,10 @@ where
             }
         }
         if actor.policy.visibility == Discoverability::Listed {
-            actor.shared.directory.set(space, actor.policy.card.clone());
+            actor.shared.directory.set(
+                rtk_proto::CardSubject::Space(space),
+                actor.policy.card.clone(),
+            );
         }
         Ok(actor)
     }
@@ -726,7 +746,10 @@ where
         self.roster = roster;
         self.policy = policy;
         if self.policy.visibility == Discoverability::Listed {
-            shared.directory.set(self.space, self.policy.card.clone());
+            shared.directory.set(
+                rtk_proto::CardSubject::Space(self.space),
+                self.policy.card.clone(),
+            );
         }
         self.publish_notices().await?;
         tracing::info!(space = %self.space, "space created");
@@ -1150,6 +1173,16 @@ where
         let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
         if request.wake_requested() == WakeLevel::None {
             return Ok((BTreeMap::new(), None));
+        }
+        if caller.probationary && request.wake_targets().len() > 1 {
+            // A probationary identity never multicasts (§13.3): waking several principals with
+            // one message is refused for all of them, never silently trimmed.
+            return Ok((
+                BTreeMap::new(),
+                Some(Outcome::WakeDenied {
+                    reason: Some(rtk_types::WakeReason::NoRight),
+                }),
+            ));
         }
         let rights = wake_rights(role_rights, caller.probationary);
         let members = self.roster.principals();
@@ -1671,7 +1704,7 @@ where
         self.policy = policy;
         self.state.policy_generation = self.policy.generation;
         shared.directory.set(
-            self.space,
+            rtk_proto::CardSubject::Space(self.space),
             (self.policy.visibility == Discoverability::Listed)
                 .then(|| self.policy.card.clone())
                 .flatten(),
