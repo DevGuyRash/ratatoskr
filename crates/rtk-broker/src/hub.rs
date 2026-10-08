@@ -233,9 +233,10 @@ impl Hub {
     pub(crate) fn recorded(record: PathBuf) -> BrokerResult<Self> {
         let duplicates = match std::fs::read(&record) {
             Ok(bytes) if bytes.len() % 16 == 0 => bytes
-                .chunks_exact(16)
-                .filter_map(|chunk| <[u8; 16]>::try_from(chunk).ok())
-                .map(DeviceId::from_bytes)
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|chunk| DeviceId::from_bytes(*chunk))
                 .collect(),
             Ok(_) => {
                 return Err(BrokerError::Config(format!(
