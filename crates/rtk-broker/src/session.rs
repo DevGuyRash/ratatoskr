@@ -150,6 +150,8 @@ type NonceWindow = (BTreeSet<(Timestamp, [u8; 16])>, HashSet<[u8; 16]>);
 
 /// An established session.
 pub(crate) struct Session {
+    /// Admission lasts for every reference to the session, including an outstanding request.
+    _permit: tokio::sync::OwnedSemaphorePermit,
     pub(crate) id: SessionId,
     pub(crate) caller: Caller,
     /// The latest home-broker probation assertion for a proxied session.
@@ -176,10 +178,10 @@ pub(crate) struct Session {
 }
 
 /// Pending challenges and live sessions.
-#[derive(Default)]
 pub(crate) struct Sessions {
     pending: Mutex<HashMap<SessionId, Pending>>,
     live: Mutex<HashMap<SessionId, Arc<Session>>>,
+    admission: Arc<tokio::sync::Semaphore>,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -189,6 +191,41 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 impl Sessions {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            pending: Mutex::default(),
+            live: Mutex::default(),
+            admission: Arc::new(tokio::sync::Semaphore::new(capacity)),
+        }
+    }
+
+    fn reserve<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+    ) -> BrokerResult<tokio::sync::OwnedSemaphorePermit>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let ended: Vec<_> = self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|session| session.ended(shared.now()).is_some())
+            .cloned()
+            .collect();
+        for session in ended {
+            self.end(shared, &session);
+        }
+        self.admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
+            })
+    }
+
     /// Step 2: answer a hello with a signed challenge.
     pub(crate) fn hello<P, J>(
         &self,
@@ -339,6 +376,7 @@ impl Sessions {
         let closer = Arc::new(Closer::default());
         let liveness = Arc::new(liveness);
         let session = Arc::new(Session {
+            _permit: self.reserve(shared)?,
             id: verified.session,
             caller: caller.clone(),
             probationary: AtomicBool::new(caller.probationary),
@@ -471,6 +509,7 @@ impl Sessions {
             None => Liveness::passive(),
         });
         let session = Arc::new(Session {
+            _permit: self.reserve(shared)?,
             id: SessionId::from_bytes(random()),
             caller: caller.clone(),
             probationary: AtomicBool::new(caller.probationary),

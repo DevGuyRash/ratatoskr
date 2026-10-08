@@ -28,10 +28,53 @@ on_both! {
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
     https_holds_each_frame_to_the_frame_limit => https_frame_limit;
     an_established_websocket_keeps_its_place_under_the_connection_bound => connection_bound;
+    retained_https_sessions_have_bounded_admission => session_bound;
     stalled_and_slow_http_ends_within_its_deadlines_and_at_shutdown => stalls;
     nothing_runs_on_a_session_after_it_ends => ended_sessions;
     a_revoked_device_loses_its_sessions_and_its_claims => revocation;
     there_is_no_password_login => no_password;
+}
+
+async fn session_bound(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            limits: Limits {
+                max_connections: 2,
+                session_ttl_ms: 1_000,
+                ..Limits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let mut first = Https::new(broker.addr, &env.ca);
+    let mut second = Https::new(broker.addr, &env.ca);
+    let mut excess = Https::new(broker.addr, &env.ca);
+    first.establish(&env.org.identity()).await.unwrap();
+    second.establish(&env.org.identity()).await.unwrap();
+    assert_eq!(
+        excess.establish(&env.org.identity()).await.err(),
+        Some(Outcome::Overloaded)
+    );
+    first
+        .frames(vec![
+            Frame::wrap(1, &rtk_proto::SessionClose { reason: None }).unwrap(),
+        ])
+        .await;
+    excess.establish(&env.org.identity()).await.unwrap();
+    // Expiry reclaims admission even when a client never sends session.close.
+    clock.advance(DurationMs::from_millis(1_001));
+    let mut after_expiry = Https::new(broker.addr, &env.ca);
+    after_expiry.establish(&env.org.identity()).await.unwrap();
+    assert_eq!(
+        second
+            .authed("GET", "/v1/poll?wait_ms=1", Vec::new())
+            .await
+            .status,
+        401
+    );
+    broker.stop().await;
 }
 
 /// A batch the session key did not sign, a replayed batch number, a batch naming another

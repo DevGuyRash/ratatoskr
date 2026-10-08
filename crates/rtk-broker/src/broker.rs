@@ -267,7 +267,7 @@ where
         };
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
-        let sessions = Arc::new(Sessions::default());
+        let sessions = Arc::new(Sessions::new(self.limits.max_connections));
         let router = Arc::new(self.router);
         let federation = match self.federation {
             Some(settings) => {
