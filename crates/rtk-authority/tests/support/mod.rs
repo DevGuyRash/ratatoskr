@@ -15,6 +15,7 @@ pub struct Fixture {
     pub root: OrgRoot,
     pub config: Signed<OrgConfiguration>,
     pub operator: SigningKey,
+    pub feed_reader: SigningKey,
     pub clock: Arc<ManualClock>,
     pub compute: Arc<ComputePool>,
     pub rng: SeededRng,
@@ -28,6 +29,7 @@ impl Fixture {
         let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
         let authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
         let operator = SigningKey::generate(&mut rng, KeyClass::Controller);
+        let feed_reader = SigningKey::generate(&mut rng, KeyClass::Broker);
         let keys = Arc::new(MemoryKeyStore::new());
         keys.put_signing_key("authority", &authority).unwrap();
         keys.put_agreement_key(STORAGE_KEY, &X25519Secret::generate(&mut rng))
@@ -40,6 +42,7 @@ impl Fixture {
                 org,
                 namespace: "example.org".into(),
                 operators: vec![operator.verifying_key()],
+                feed_readers: vec![feed_reader.verifying_key()],
                 reidentification_threshold: 1,
                 authority: IdentityAuthorityKeyCertificate::sign(
                     org,
@@ -59,6 +62,7 @@ impl Fixture {
             root_signer: root_key,
             config,
             operator,
+            feed_reader,
             clock,
             compute: Arc::new(
                 ComputePool::new(
@@ -98,6 +102,21 @@ impl Fixture {
             self.compute.clone(),
         )
         .await
+        .unwrap()
+    }
+    pub fn feed_request(&self, from: u64, max: usize) -> Signed<AuthorityFeedRequest> {
+        Signed::sign(
+            AuthorityFeedRequest {
+                reader: self.feed_reader.verifying_key(),
+                from,
+                max,
+                expiry: self
+                    .clock
+                    .now()
+                    .saturating_add(DurationMs::from_millis(60_000)),
+            },
+            &self.feed_reader,
+        )
         .unwrap()
     }
     pub fn command<T: serde::Serialize>(&mut self, action: T) -> Signed<OperatorCommand<T>> {

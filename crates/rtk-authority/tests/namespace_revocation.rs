@@ -116,6 +116,17 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let a = f.open(p.clone(), j.clone()).await;
     let (user, device_key) = f.enroll(&a, 2, PrincipalKind::Human).await;
     let principal = user.credential.statement.principal_id;
+    let before_reads = a.journal_head().await.unwrap();
+    for _ in 0..3 {
+        a.resolve_handle(principal, "unknown@example.org")
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        a.journal_head().await.unwrap(),
+        before_reads,
+        "lookups must not append to the authority journal"
+    );
     let custodian = rtk_crypto::X25519Secret::generate(&mut f.rng);
     let certificate = Signed::sign(
         CustodianKeyCertificate {
@@ -231,9 +242,10 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         Outcome::NotAdmitted
     );
     assert!(
-        a.revocation_feed(1, 128)
+        a.authority_feed(f.feed_request(1, 128))
             .await
             .unwrap()
+            .events
             .iter()
             .any(|(_, event)| event == &revoked)
     );

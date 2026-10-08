@@ -217,7 +217,7 @@ mod server {
             self.db.commit(tx).await
         }
         /// The transport owns the exchange until completion, with its ordinary connection
-        /// quota. A persistent per-principal budget limits online guesses across restarts.
+        /// quota. A bounded per-principal process-local budget limits online guesses.
         pub async fn backup_login(
             &self,
             principal: PrincipalId,
@@ -228,20 +228,25 @@ mod server {
             if request.len() > 4096 {
                 return Err(Error::Refused(Outcome::Malformed));
             }
-            let mut tx = self.db.begin().await?;
+            self.db.sync().await?;
             let now = self.clock.now();
-            let rate_key = key("opaque-guesses", &principal)?;
-            let mut rate: (Timestamp, u32) = self.db.read(rate_key).await?.unwrap_or((now, 0));
-            if now.saturating_since(rate.0) >= DurationMs::from_millis(60_000) {
-                rate = (now, 0);
-            }
-            if rate.1 >= 5 {
-                return Err(Error::Refused(Outcome::Overloaded));
-            }
-            rate.1 += 1;
-            tx.changes.push(self.db.change(rate_key, &rate).await?);
-            let setup = self.opaque_setup(&mut tx).await?;
             let stored: Option<StoredBackup> = self.db.read(key("backup", &principal)?).await?;
+            let bucket = if stored.is_some() {
+                key("opaque-guesses", &principal)?
+            } else {
+                key("opaque-unknown-guesses", &())?
+            };
+            self.rate_limit(bucket, 5).await?;
+            let envelope: HpkeEnvelope = self
+                .db
+                .read(key("opaque-setup", &())?)
+                .await?
+                .ok_or_else(missing)?;
+            let bytes = self.unseal(b"opaque-setup".to_vec(), envelope).await?;
+            let setup = self
+                .compute
+                .submit(move || OpaqueServerSetup::from_bytes(&bytes))?
+                .await??;
             let version = stored.as_ref().map(|b| b.version);
             let bytes = match stored {
                 Some(backup) => Some(
@@ -254,8 +259,7 @@ mod server {
                 None => None,
             };
             let credential = encode(&(self.config.org, principal))?;
-            // Consume the guess allowance even if the OPAQUE message proves malformed.
-            self.db.commit(tx).await?;
+            // The bounded process-local allowance is consumed before parsing the message.
             let (state, response) = self
                 .compute
                 .submit(move || {

@@ -66,6 +66,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         plan: EnrollmentPlan,
         rng: &mut dyn Rng,
     ) -> Result<DeviceCode> {
+        self.rate_limit(key("device-code-begins", &())?, 5).await?;
         self.validate_plan(&plan)?;
         if plan.kind != PrincipalKind::Agent {
             return Err(denied());
@@ -141,7 +142,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.commit(tx).await
     }
     pub async fn device_code_proposal(&self, selection: Signed<CodeSelection>) -> Result<Proposal> {
-        let mut tx = self.db.begin().await?;
+        self.db.sync().await?;
         let public = self.active_device(selection.statement.approver).await?;
         selection.verify(&public)?;
         let now = self.clock.now();
@@ -164,17 +165,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         // Authenticated per-human probing bound. A failed probe still consumes its allowance.
-        let rate_key = key("code-probes", &principal)?;
-        let mut attempts: (Timestamp, u32) = self.db.read(rate_key).await?.unwrap_or((now, 0));
-        if now.saturating_since(attempts.0) >= DurationMs::from_millis(60_000) {
-            attempts = (now, 0);
-        }
-        if attempts.1 >= 5 {
-            return Err(Error::Refused(Outcome::Overloaded));
-        }
-        attempts.1 += 1;
-        tx.changes.push(self.db.change(rate_key, &attempts).await?);
-        self.db.commit(tx).await?;
+        self.rate_limit(key("code-probes", &principal)?, 5).await?;
         let mut tx = self.db.begin().await?;
         let id: EnrollmentTicketId = self
             .db

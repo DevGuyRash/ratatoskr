@@ -102,6 +102,20 @@ mod enabled {
         );
         drop(authority);
         let authority = f.open(p, j).await;
+        let before_guesses = authority.journal_head().await.unwrap();
+        for n in 80..90 {
+            assert!(
+                authority
+                    .backup_login(
+                        PrincipalId::from_bytes([n; 16]),
+                        OpaquePurpose::BackupRetrieval,
+                        vec![]
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(authority.journal_head().await.unwrap(), before_guesses);
         let (client, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
         let (server, response) = authority
             .backup_login(principal, OpaquePurpose::BackupRetrieval, request)

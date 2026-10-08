@@ -40,7 +40,7 @@ async fn crash<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let mut revoked = false;
     let mut enrolled = false;
     for _ in 0..12 {
-        let page = a.authority_feed(cursor, 1).await.unwrap();
+        let page = a.authority_feed(f.feed_request(cursor, 1)).await.unwrap();
         revoked |= page
             .events
             .iter()

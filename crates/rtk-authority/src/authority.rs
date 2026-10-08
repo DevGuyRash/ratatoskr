@@ -27,6 +27,8 @@ pub struct OrgConfiguration {
     pub org: OrgId,
     pub namespace: String,
     pub operators: Vec<VerifyingKey>,
+    /// Broker keys permitted to consume the private replication feed.
+    pub feed_readers: Vec<VerifyingKey>,
     /// Number of distinct configured operators attesting the out-of-band re-identification.
     pub reidentification_threshold: u8,
     pub authority: IdentityAuthorityKeyCertificate,
@@ -194,6 +196,19 @@ impl Statement for DeviceAdmissionProof {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityFeedRequest {
+    pub reader: VerifyingKey,
+    pub from: u64,
+    pub max: usize,
+    pub expiry: Timestamp,
+}
+impl Statement for AuthorityFeedRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.replication-feed", KeyClass::Broker)
+    }
+}
+
 /// One org authority. Storage types are the repository's existing backend seam.
 pub struct Authority<P, J, K> {
     pub(crate) db: Database<P, J>,
@@ -203,6 +218,7 @@ pub struct Authority<P, J, K> {
     pub(crate) authority_key: String,
     pub(crate) clock: Arc<dyn rtk_env::Clock>,
     pub(crate) compute: Arc<ComputePool>,
+    pub(crate) rates: tokio::sync::Mutex<std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>>,
     pub(crate) verifier_guard: tokio::sync::Mutex<()>,
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -285,6 +301,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             clock,
             compute,
             verifier_guard: tokio::sync::Mutex::new(()),
+            rates: tokio::sync::Mutex::new(Default::default()),
         })
     }
     pub fn configuration(&self) -> &OrgConfiguration {
@@ -841,16 +858,38 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)
     }
-    /// Cursor feed: consumers apply canonical authority events idempotently and persist position.
-    pub async fn revocation_feed(
+    /// Private broker replication. Public discovery uses exact KT/handle lookups.
+    pub async fn authority_feed(
         &self,
-        from: u64,
-        max: usize,
-    ) -> Result<Vec<(u64, rtk_proto::AuthorityEvent)>> {
-        self.db.feed(from, max).await
+        request: Signed<AuthorityFeedRequest>,
+    ) -> Result<AuthorityFeed> {
+        let r = request.verify(&request.statement.reader)?;
+        let now = self.clock.now();
+        if !self.config.feed_readers.contains(&r.reader)
+            || r.expiry <= now
+            || r.expiry.saturating_since(now) > DurationMs::from_millis(60_000)
+        {
+            return Err(denied());
+        }
+        self.db.notifications(r.from, r.max).await
     }
-    pub async fn authority_feed(&self, from: u64, max: usize) -> Result<AuthorityFeed> {
-        self.db.notifications(from, max).await
+    pub(crate) async fn rate_limit(&self, bucket: rtk_store::DedupKey, limit: u32) -> Result<()> {
+        let now = self.clock.now();
+        let mut rates = self.rates.lock().await;
+        rates
+            .retain(|_, (since, _)| now.saturating_since(*since) < DurationMs::from_millis(60_000));
+        if !rates.contains_key(&bucket.0) && rates.len() >= 4096 {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        let (since, count) = rates.entry(bucket.0).or_insert((now, 0));
+        if now < *since {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
+        if *count >= limit {
+            return Err(Error::Refused(Outcome::Overloaded));
+        }
+        *count += 1;
+        Ok(())
     }
     /// Publish the device-certified custodian key and class into the same KT state clients
     /// use for sealing. The custodian secret never passes through this service.

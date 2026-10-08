@@ -242,3 +242,62 @@ async fn recovery_veto_preserves_identity_and_requires_procedure_attestations() 
         Outcome::PolicyDenied
     );
 }
+
+#[tokio::test]
+async fn read_quotas_do_not_contend_with_revocation_and_feed_is_private() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (human, _) = f.enroll(&a, 30, PrincipalKind::Human).await;
+    let principal = human.credential.statement.principal_id;
+    let start = a.journal_head().await.unwrap();
+    let unknown = SigningKey::generate(&mut f.rng, KeyClass::Broker);
+    let mut request = f.feed_request(1, 128).statement;
+    request.reader = unknown.verifying_key();
+    assert_eq!(
+        a.authority_feed(Signed::sign(request, &unknown).unwrap())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let command = f.command(Revoke {
+        id: RevocationId::from_bytes([31; 16]),
+        target: RevocationTarget::Device {
+            principal,
+            device: human.certificate.statement.device,
+        },
+        compromised_since: None,
+    });
+    let (revoked, reads) = tokio::join!(a.revoke(command), async {
+        for _ in 0..60 {
+            a.resolve_handle(principal, "unknown@example.org")
+                .await
+                .unwrap();
+        }
+        a.resolve_handle(principal, "unknown@example.org")
+            .await
+            .unwrap_err()
+            .outcome()
+    });
+    revoked.unwrap();
+    assert_eq!(reads, Outcome::Overloaded);
+    assert_eq!(a.journal_head().await.unwrap().position, start.position + 1);
+    for i in 0..5 {
+        a.begin_device_code(f.plan(40 + i, PrincipalKind::Agent), &mut f.rng)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        a.begin_device_code(f.plan(49, PrincipalKind::Agent), &mut f.rng)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Overloaded
+    );
+}

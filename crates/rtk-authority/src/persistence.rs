@@ -24,11 +24,11 @@ pub(crate) fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T>
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Change {
     pub key: DedupKey,
-    pub before: Option<Vec<u8>>,
     pub after: Option<Vec<u8>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Transaction {
+    pub predecessor: rtk_store::JournalHead,
     pub changes: Vec<Change>,
     pub events: Vec<rtk_proto::AuthorityEvent>,
     pub notifications: Vec<crate::AuthorityNotification>,
@@ -85,22 +85,12 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
     }
     pub async fn begin(&self) -> Result<Transaction> {
         self.sync().await?;
-        let revision_key = key("revision", &())?;
-        let before = self.raw(revision_key).await?;
-        let revision = before
-            .as_deref()
-            .map(decode::<u64>)
-            .transpose()?
-            .unwrap_or(0);
-        let next = revision
-            .checked_add(1)
-            .ok_or(Error::Refused(Outcome::Fenced))?;
         Ok(Transaction {
-            changes: vec![Change {
-                key: revision_key,
-                before,
-                after: Some(encode(&next)?),
-            }],
+            predecessor: self
+                .primary
+                .applied_head(JournalKind::Authority, self.scope)
+                .await?,
+            changes: vec![],
             events: vec![],
             notifications: vec![],
         })
@@ -128,14 +118,13 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
     pub async fn change<T: Serialize>(&self, key: DedupKey, value: &T) -> Result<Change> {
         Ok(Change {
             key,
-            before: self.raw(key).await?,
             after: Some(encode(value)?),
         })
     }
     pub async fn commit(&self, transaction: Transaction) -> Result<()> {
         let body = encode(&transaction)?;
         let receipt = key("transaction", &body)?;
-        let checks = transaction.changes;
+        let predecessor = transaction.predecessor;
         rtk_store::commit_journal_first(
             self.primary.as_ref(),
             self.journal.as_ref(),
@@ -147,10 +136,8 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
                     if tx.get(receipt).await?.is_some() {
                         return Ok(());
                     }
-                    for change in checks {
-                        if tx.get(change.key).await? != change.before {
-                            return Err(StoreError::Refused(Outcome::CasConflict));
-                        }
+                    if tx.head() != predecessor {
+                        return Err(StoreError::Refused(Outcome::CasConflict));
                     }
                     Ok(())
                 })
@@ -159,22 +146,6 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
         )
         .await?;
         Ok(())
-    }
-    pub async fn feed(
-        &self,
-        from: u64,
-        max: usize,
-    ) -> Result<Vec<(u64, rtk_proto::AuthorityEvent)>> {
-        if max == 0 || max > 128 {
-            return Err(Error::Refused(Outcome::Malformed));
-        }
-        let entries = self.journal.read_from(self.scope, from.max(1), max).await?;
-        let mut result = Vec::new();
-        for e in entries {
-            let record: Transaction = decode(e.body())?;
-            result.extend(record.events.into_iter().map(|v| (e.position(), v)));
-        }
-        Ok(result)
     }
     pub async fn notifications(&self, from: u64, max: usize) -> Result<crate::AuthorityFeed> {
         if max == 0 || max > 128 {

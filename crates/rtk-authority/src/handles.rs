@@ -194,7 +194,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 for k in [hk, sk] {
                     tx.changes.push(crate::persistence::Change {
                         key: k,
-                        before: self.db.raw(k).await?,
+
                         after: None,
                     });
                 }
@@ -407,21 +407,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         self.db.commit(tx).await
     }
-    /// Caller quotas are persisted and consumed even for invalid/reserved/unissued probes.
+    /// Bounded process-local quotas never append to the authority journal.
     pub async fn resolve_handle(&self, caller: PrincipalId, raw: &str) -> Result<Resolution> {
-        let mut tx = self.db.begin().await?;
+        self.db.sync().await?;
         let now = self.clock.now();
-        let rk = key("handle-probes", &caller)?;
-        let mut rate: (Timestamp, u32) = self.db.read(rk).await?.unwrap_or((now, 0));
-        if now.saturating_since(rate.0) >= DurationMs::from_millis(60_000) {
-            rate = (now, 0);
+        if self.db.raw(key("principal", &caller)?).await?.is_none() {
+            return Ok(Resolution::NotFound);
         }
-        if rate.1 >= 60 {
-            return Err(Error::Refused(Outcome::Overloaded));
-        }
-        rate.1 += 1;
-        tx.changes.push(self.db.change(rk, &rate).await?);
-        self.db.commit(tx).await?;
+        self.rate_limit(key("handle-probes", &caller)?, 60).await?;
         let Ok(name) = self.own_handle(raw) else {
             return Ok(Resolution::NotFound);
         };

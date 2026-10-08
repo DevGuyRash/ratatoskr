@@ -380,7 +380,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let outgoing = key("outgoing-reissue", &notice.old)?;
         tx.changes.push(crate::persistence::Change {
             key: outgoing,
-            before: self.db.raw(outgoing).await?,
+
             after: None,
         });
         tx.changes.push(
