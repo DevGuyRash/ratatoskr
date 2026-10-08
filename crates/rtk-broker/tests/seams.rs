@@ -24,6 +24,7 @@ use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 on_both! {
     links_are_served_through_the_link_service_behind_one_uniform_not_found => links;
     every_locator_opens_one_static_page => locator_page;
+    a_registered_service_is_negotiated_and_reached => frame_service;
     a_socketless_member_gets_its_frames_through_a_sink => socketless_member;
     failing_sinks_hold_only_their_share_of_their_own_pool => pool_isolation;
 }
@@ -71,6 +72,94 @@ async fn locator_page(env: Env) {
         assert_eq!(reply.status, 404, "{method} {path}");
         assert_eq!(reply.body, not_found.body);
     }
+    broker.stop().await;
+}
+
+/// A frame service double for `link.l1` `link.create`: answers with the capabilities its
+/// request's session selected, and counts its calls.
+#[derive(Default)]
+struct Creator {
+    calls: AtomicUsize,
+}
+
+impl rtk_broker::FrameService for Creator {
+    fn handle(
+        &self,
+        request: rtk_broker::ServiceRequest,
+    ) -> Pin<Box<dyn Future<Output = Vec<Frame>> + Send + '_>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.frame.op, "link.create");
+            let selected: Vec<String> = request
+                .selection
+                .ids
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect();
+            vec![Frame {
+                cap: request.frame.cap.clone(),
+                op: "link.created".into(),
+                corr: 0,
+                body: rtk_codec::to_vec(&(request.caller.device, selected)).unwrap(),
+            }]
+        })
+    }
+}
+
+/// A service registered for an optional capability (§23.4) is offered by the broker, so a
+/// session that offers it too selects it and reaches the service through it; a session that did
+/// not select it gets `capability-absent` and the service is not called. A capability that is
+/// not registered and active cannot be registered for a service at all.
+async fn frame_service(env: Env) {
+    let l1: rtk_types::CapabilityId = "link.l1".parse().unwrap();
+    let creator = Arc::new(Creator::default());
+    let broker = env
+        .start(Start {
+            services: vec![(l1.clone(), "link.create", creator.clone())],
+            ..Start::default()
+        })
+        .await;
+    let request = |client: &mut Client| {
+        client.corr_frame(Frame {
+            cap: "link.l1".parse().unwrap(),
+            op: "link.create".into(),
+            corr: 0,
+            body: Vec::new(),
+        })
+    };
+    let id = env.org.identity();
+    let mut selecting =
+        Client::connect_offering(broker.addr, &env.ca, &id, std::slice::from_ref(&l1)).await;
+    let frame = request(&mut selecting);
+    let reply = selecting.call_frame(frame).await;
+    assert_eq!(reply.op, "link.created");
+    let (device, selected): (DeviceId, Vec<String>) = rtk_codec::from_slice(&reply.body).unwrap();
+    assert_eq!(
+        device, id.device,
+        "the service sees the authenticated caller"
+    );
+    assert!(selected.contains(&"link.l1".to_owned()), "{selected:?}");
+    assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+    selecting.close().await;
+
+    let mut plain = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let frame = request(&mut plain);
+    let reply = plain.call_frame(frame).await;
+    assert_eq!(refused(&reply), Outcome::CapabilityAbsent);
+    assert_eq!(
+        creator.calls.load(Ordering::SeqCst),
+        1,
+        "not reached without selection"
+    );
+    plain.close().await;
+
+    let mut router = rtk_broker::Router::default();
+    let unknown: rtk_types::CapabilityId = "no.such.capability".parse().unwrap();
+    assert!(
+        router.register(unknown, "op", creator.clone()).is_err(),
+        "an unregistered capability is never offered"
+    );
+    router.register(l1, "op", creator.clone()).unwrap();
     broker.stop().await;
 }
 

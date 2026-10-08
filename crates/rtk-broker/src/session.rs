@@ -90,10 +90,15 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
 }
 
 /// The capabilities this broker offers: every active mandatory-security capability, plus the
-/// optional ones it implements.
-pub(crate) fn broker_offer(postgres: bool) -> CapabilityOffer {
+/// optional ones it implements: PostgreSQL fencing on that backend, and the capabilities its
+/// registered services handle (each one registered and active, checked at registration).
+pub(crate) fn broker_offer(
+    postgres: bool,
+    services: impl IntoIterator<Item = rtk_types::CapabilityId>,
+) -> CapabilityOffer {
     let mut ids: Vec<rtk_types::CapabilityId> = rtk_proto::mandatory()
         .map(|def| def.capability_id())
+        .chain(services)
         .collect();
     if postgres && let Ok(id) = "store.postgres.fenced".parse() {
         ids.push(id);
@@ -177,7 +182,7 @@ impl Sessions {
         J: JournalStore + Clone + 'static,
     {
         let now = shared.now();
-        let offer = broker_offer(shared.postgres);
+        let offer = shared.offer.clone();
         let selection = rtk_proto::negotiate(&offer, &hello.offer)?;
         let session = SessionId::from_bytes(random());
         let challenge = BrokerChallenge {
@@ -433,7 +438,7 @@ impl Sessions {
             credential,
         };
         let selection = rtk_proto::negotiate(
-            &broker_offer(shared.postgres),
+            &shared.offer,
             &CapabilityOffer::local(rtk_proto::mandatory().map(|def| def.capability_id()))?,
         )?;
         let (tx, rx) = mpsc::channel(shared.limits.subscription_buffer);

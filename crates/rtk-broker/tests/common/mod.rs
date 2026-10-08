@@ -291,6 +291,12 @@ pub struct Start {
     pub clock: Option<Arc<rtk_env::ManualClock>>,
     /// The link service serving `/l/<id>`.
     pub links: Option<Arc<dyn rtk_broker::LinkService>>,
+    /// Frame services by `(capability, op)`.
+    pub services: Vec<(
+        rtk_types::CapabilityId,
+        &'static str,
+        Arc<dyn rtk_broker::FrameService>,
+    )>,
 }
 
 impl Default for Start {
@@ -306,6 +312,7 @@ impl Default for Start {
             trust: None,
             clock: None,
             links: None,
+            services: Vec::new(),
         }
     }
 }
@@ -568,10 +575,13 @@ impl Env {
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
         .postgres(postgres);
-        let broker = match options.links {
+        let mut broker = match options.links {
             Some(links) => broker.links(links),
             None => broker,
         };
+        for (cap, op, service) in options.services {
+            broker = broker.service(cap, op, service).unwrap();
+        }
         let broker = match federation {
             Some(settings) => broker.federation(settings),
             None => broker,
@@ -919,12 +929,45 @@ impl Client {
         Self::establish_with(addr, ca, id, binding, None).await
     }
 
+    /// Connect offering `extra` optional capabilities besides the mandatory ones.
+    pub async fn connect_offering(
+        addr: SocketAddr,
+        ca: &TestCa,
+        id: &Identity,
+        extra: &[rtk_types::CapabilityId],
+    ) -> Client {
+        let ids = rtk_proto::mandatory()
+            .map(|def| def.capability_id())
+            .chain(extra.iter().cloned());
+        Self::establish_offer(
+            addr,
+            ca,
+            id,
+            Binding::Exporter,
+            None,
+            CapabilityOffer::local(ids).unwrap(),
+        )
+        .await
+        .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+    }
+
     async fn establish_with(
         addr: SocketAddr,
         ca: &TestCa,
         id: &Identity,
         binding: Binding,
         receive_buffer: Option<u32>,
+    ) -> Result<Client, Outcome> {
+        Self::establish_offer(addr, ca, id, binding, receive_buffer, offer()).await
+    }
+
+    async fn establish_offer(
+        addr: SocketAddr,
+        ca: &TestCa,
+        id: &Identity,
+        binding: Binding,
+        receive_buffer: Option<u32>,
+        offer: CapabilityOffer,
     ) -> Result<Client, Outcome> {
         let tls = tls_connect_buffered(addr, ca, receive_buffer).await;
         let bound = match binding {
@@ -956,7 +999,7 @@ impl Client {
             device: id.device,
             session_key: session_key.verifying_key(),
             nonce: rtk_crypto::sha256(&random16()),
-            offer: offer(),
+            offer,
         };
         send_frame(&mut ws, &Frame::wrap(1, &hello).unwrap()).await;
         let reply = recv_frame(&mut ws)
@@ -1058,6 +1101,23 @@ impl Client {
     pub fn frame<B: FrameBody>(&mut self, body: &B) -> Frame {
         self.corr += 1;
         Frame::wrap(self.corr, body).unwrap()
+    }
+
+    /// `frame` with a fresh correlation.
+    pub fn corr_frame(&mut self, mut frame: Frame) -> Frame {
+        self.corr += 1;
+        frame.corr = self.corr;
+        frame
+    }
+
+    /// Send a prepared frame and wait for its response.
+    pub async fn call_frame(&mut self, frame: Frame) -> Frame {
+        let corr = frame.corr;
+        let bytes = self.batch(vec![frame]);
+        self.send_raw(bytes).await;
+        self.response(corr)
+            .await
+            .expect("the connection ended before the response")
     }
 
     /// Send `body` and wait for its response, panicking if the connection ends first.

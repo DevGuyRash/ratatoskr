@@ -67,6 +67,12 @@ impl Router {
                 "({cap}, {op}) is a core broker operation"
             )));
         }
+        if rtk_types::capabilities::check_required(&cap).is_err() {
+            // An unregistered (gated) or withdrawn capability is never offered (§23.4).
+            return Err(BrokerError::Config(format!(
+                "{cap} is not an active registered capability"
+            )));
+        }
         let key = (cap, op.to_owned());
         if self.routes.contains_key(&key) {
             return Err(BrokerError::Config(format!(
@@ -81,6 +87,11 @@ impl Router {
     /// The service for `(cap, op)`, if one is registered.
     pub fn route(&self, cap: &CapabilityId, op: &str) -> Option<Arc<dyn FrameService>> {
         self.routes.get(&(cap.clone(), op.to_owned())).cloned()
+    }
+
+    /// The capabilities the registered services handle.
+    pub(crate) fn capabilities(&self) -> std::collections::BTreeSet<CapabilityId> {
+        self.routes.keys().map(|(cap, _)| cap.clone()).collect()
     }
 }
 

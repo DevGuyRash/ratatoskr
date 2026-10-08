@@ -167,7 +167,9 @@ where
         self
     }
 
-    /// Register a service for `(cap, op)` (links, webhooks, federation).
+    /// Register a service for `(cap, op)` (links, webhooks, federation). The capability must be
+    /// registered and active (§23.4); the broker then offers it in negotiation, and the service
+    /// receives the frames of sessions that selected it.
     pub fn service(
         mut self,
         cap: CapabilityId,
@@ -249,7 +251,7 @@ where
                 self.limits.pool_per_sink,
                 DurationMs::from_millis(self.limits.retry_after_ms),
             ),
-            postgres: self.postgres,
+            offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
         rebuild_directory(&shared).await;
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));

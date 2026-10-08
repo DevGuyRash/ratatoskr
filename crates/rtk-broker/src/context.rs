@@ -68,7 +68,8 @@ pub(crate) struct Shared<P, J> {
     pub(crate) blobs: crate::blob::BlobStore,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
     pub(crate) pools: crate::pool::Pools,
-    pub(crate) postgres: bool,
+    /// What the broker offers in capability negotiation (§23.4).
+    pub(crate) offer: rtk_proto::CapabilityOffer,
 }
 
 impl<P, J> Shared<P, J>
