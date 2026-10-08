@@ -257,13 +257,20 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let ticket_acquisition =
             matches!(row.declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
                 && request.method == Method::Post;
-        if row.declaration.verb != LinkVerb::View && !ticket_acquisition {
+        let deposit_descriptor = row.declaration.verb == LinkVerb::Post
+            && matches!(row.declaration.level, LinkLevel::L1 | LinkLevel::L2);
+        let descriptor_acquisition = ticket_acquisition || deposit_descriptor;
+        if row.declaration.verb != LinkVerb::View && !descriptor_acquisition {
             return Ok(instructions(&row));
         }
-        if ticket_acquisition && request.fresh_key.is_none_or(|key| key == [0; 32]) {
+        if descriptor_acquisition
+            && request.method == Method::Post
+            && request.fresh_key.is_none_or(|key| key == [0; 32])
+        {
             return Err(Error::malformed());
         }
-        row.authorize_header(request.authorization, request.gateway)?;
+        // Authentication already passed on the small projection above. The same storage
+        // fence protects that projection and this row throughout the response transaction.
         let body = if row.declaration.level == LinkLevel::L3 {
             let read = gateway_read
                 .filter(|r| r.link == request.link && r.expiry > now && r.space == self.space)
@@ -292,7 +299,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 Zeroizing::new(ciphertext)
             }
         };
-        if request.method == Method::Post && !ticket_acquisition {
+        if request.method == Method::Post && !descriptor_acquisition {
             row.redeem(
                 request.fresh_key.ok_or_else(Error::malformed)?,
                 request.ip,
@@ -307,7 +314,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             tx.delete(box_key(request.link)).await?;
         }
         // Consumption and its receipt commit together. GET changes observation records only.
-        if request.method == Method::Post && !ticket_acquisition {
+        if request.method == Method::Post && !descriptor_acquisition {
             tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
                 .await?;
             tx.put(gate_key(request.link), encode(&row.serving_gate())?)
@@ -485,6 +492,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         request: ServeRequest<'_>,
         deposit: &crate::dropbox::Deposit,
         screened: crate::dropbox::ScreenedDeposit,
+        credential: Option<&crate::dropbox::DepositCredential>,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
     ) -> Result<u32> {
@@ -503,6 +511,13 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         )?;
         row.check(facts, now)?;
         row.authorize_header(request.authorization, request.gateway)?;
+        if matches!(row.declaration.level, LinkLevel::L1 | LinkLevel::L2)
+            && row
+                .credential_hash
+                .is_none_or(|hash| credential.is_none_or(|c| !c.matches(&hash)))
+        {
+            return Err(Error::hidden());
+        }
         if !pages::supports(request.reader, row.declaration.level, LinkVerb::Post) {
             return Err(Error::new(
                 Outcome::UnsupportedForReachClass,

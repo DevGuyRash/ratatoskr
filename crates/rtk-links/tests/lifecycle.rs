@@ -70,7 +70,9 @@ fn c1_defaults_maxima_caps_and_modes() {
                 .outcome(),
             Outcome::BoundViolated { .. }
         ));
-        if matches!(verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+        if matches!(verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+            || (level == LinkLevel::L3 && verb == LinkVerb::View)
+        {
             assert_eq!(plan.declaration().mode, RetrievalMode::Once);
             assert_eq!(plan.declaration().uses, Some(1));
         }
@@ -156,6 +158,12 @@ fn enrollment_links_cannot_unlock_membership() {
         s.approve_on_redeem = true;
         assert!(prepare(s, &a, NOW, &registry()).is_err());
     }
+}
+
+#[test]
+fn sealed_drop_boxes_require_a_holder_factor() {
+    let (live, _) = activate(spec(24, LinkLevel::L1, LinkVerb::Post));
+    assert!(NewLink::new(live, Some(cipher()), None).is_err());
 }
 
 #[test]

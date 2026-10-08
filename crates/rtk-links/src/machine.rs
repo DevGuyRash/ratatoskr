@@ -549,10 +549,26 @@ impl NewLink {
         ciphertext: Option<Vec<u8>>,
         credential: Option<CredentialHash>,
     ) -> Result<Self> {
-        if matches!(link.0.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+        if matches!(link.0.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+            || (link.0.verb == LinkVerb::Post
+                && matches!(link.0.level, LinkLevel::L1 | LinkLevel::L2))
+        {
             return Err(Error::denied());
         }
         Self::construct(link, ciphertext, credential.map(|c| c.0))
+    }
+    pub fn dropbox(link: LedgeredLink, descriptor: crate::dropbox::SealedDropBox) -> Result<Self> {
+        if link.0.verb != LinkVerb::Post
+            || !matches!(link.0.level, LinkLevel::L1 | LinkLevel::L2)
+            || link.0.link != descriptor.link
+            || link.0.level != descriptor.level
+            || link.0.receiver.as_ref() != Some(&descriptor.receiver)
+        {
+            return Err(Error::denied());
+        }
+        let mut row = Self::construct(link, Some(descriptor.ciphertext), None)?;
+        row.0.credential_hash = Some(descriptor.credential_hash);
+        Ok(row)
     }
     pub fn ticket(link: LedgeredLink, ticket: crate::ticket::SealedTicket) -> Result<Self> {
         if !matches!(link.0.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)

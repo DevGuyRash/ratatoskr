@@ -527,7 +527,18 @@ async fn paste_stores_attributed_note_and_ledgers_before_exposing_url() {
     );
 }
 
-proptest::proptest! {#[test] fn hostile_ticket_and_airlock_inputs_are_bounded(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2048)){let s=String::from_utf8_lossy(&bytes);let _=ticket::TicketCredential::parse(&s);let _=rtk_codec::from_slice::<SealedJoinRequest>(&bytes);}}
+proptest::proptest! {
+    #[test]
+    fn hostile_ticket_and_airlock_inputs_are_bounded(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2048)) {
+        let s=String::from_utf8_lossy(&bytes);
+        let _=ticket::TicketCredential::parse(&s);
+        let _=rtk_codec::from_slice::<SealedJoinRequest>(&bytes);
+        let _=rtk_codec::from_slice::<rtk_proto::Signed<ticket::Redemption>>(&bytes);
+        let _=rtk_codec::from_slice::<Deposit>(&bytes);
+        let _=rtk_codec::from_slice::<Declaration>(&bytes);
+        let _=rtk_codec::from_slice::<LinkRecord>(&bytes);
+    }
+}
 
 #[tokio::test]
 async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
@@ -728,51 +739,4 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 .is_err()
         );
     }
-    let mut s = spec(62, LinkLevel::L1, LinkVerb::Post);
-    s.uses = Some(1);
-    let (link, _) = activate(s);
-    let declaration = link.declaration().clone();
-    store
-        .create(NewLink::new(link, Some(cipher()), None).unwrap(), vec![1])
-        .await
-        .unwrap();
-    let deposit = Deposit::seal_external(&declaration, creator(), b"untrusted data").unwrap();
-    let screened =
-        ScreenedDeposit::accept(&declaration, &deposit, true, None, vec![2, 3], None).unwrap();
-    let request = || ServeRequest {
-        link: id(62),
-        method: Method::Post,
-        fresh_key: Some([8; 32]),
-        authorization: None,
-        gateway: None,
-        reader: ReachClass::R2,
-        ip: IpClass::Public,
-    };
-    assert_eq!(
-        store
-            .deposit(request(), &deposit, screened, &facts(), &broker)
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        store.deposit_outbox(id(62), 1).await.unwrap(),
-        Some(vec![2, 3])
-    );
-    let receipt = store.redemption_receipt(id(62), 1).await.unwrap().unwrap();
-    receipt.verify(&broker_key.verifying_key()).unwrap();
-    assert_eq!(
-        receipt.statement.kind(),
-        rtk_proto::ReceiptKind::LinkRedeemed
-    );
-    let screened =
-        ScreenedDeposit::accept(&declaration, &deposit, true, None, vec![4], None).unwrap();
-    assert_eq!(
-        store
-            .deposit(request(), &deposit, screened, &facts(), &broker)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::NotFound
-    );
 }

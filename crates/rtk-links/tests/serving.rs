@@ -47,6 +47,23 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         compute: pool(),
     };
     let f = facts();
+    // A crash after the disclosure gate but before row creation cannot expose a live link
+    // or a declaration. The same fence and rollback behavior applies on both backends.
+    rtk_env::failpoints::set("links.before_create", rtk_env::failpoints::Action::Error);
+    let interrupted = store
+        .create(row(25, LinkLevel::L1, RetrievalMode::Repeatable).0, vec![1])
+        .await;
+    rtk_env::failpoints::remove("links.before_create");
+    assert_eq!(
+        interrupted.unwrap_err().outcome(),
+        Outcome::JournalUnavailable
+    );
+    assert_eq!(
+        store.inspect(id(25)).await.err().unwrap().outcome(),
+        Outcome::NotFound
+    );
+    assert!(store.declaration_outbox(id(25)).await.unwrap().is_none());
+    exercise_deposits(&store, &broker).await;
     let (live, _) = activate(spec(18, LinkLevel::L1, LinkVerb::View));
     let identity = age::x25519::Identity::generate();
     let large = age::encrypt(&identity.to_public(), &vec![42u8; 2 * 1024 * 1024]).unwrap();
@@ -274,6 +291,26 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         NOW,
     )
     .unwrap();
+    for denied in [0, 1, 2, 3] {
+        let mut stale = facts();
+        match denied {
+            0 => stale.burned = true,
+            1 => stale.delegate_authorized = false,
+            2 => stale.author_allows = false,
+            _ => stale.burn_synchronized = false,
+        }
+        let mut rq = request(6, Method::Post, 1);
+        rq.authorization = Some(&authorization);
+        rq.gateway = declaration.gateway.as_ref().map(|g| g.principal);
+        assert_eq!(
+            store
+                .serve(rq, &stale, &broker, Some(&read))
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
     let mut rq = request(6, Method::Post, 1);
     rq.authorization = Some(&authorization);
     rq.gateway = declaration.gateway.as_ref().map(|g| g.principal);
@@ -285,6 +322,21 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .body()
             .as_slice(),
         body
+    );
+    let mut again = request(6, Method::Post, 2);
+    again.authorization = Some(&authorization);
+    again.gateway = declaration.gateway.as_ref().map(|g| g.principal);
+    assert_eq!(
+        store
+            .serve(again, &f, &broker, Some(&read))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        store.inspect(id(6)).await.unwrap().state(NOW),
+        State::Consumed
     );
     // Journal commit precedes a crash, replay closes serving before the next request.
     store
@@ -354,6 +406,320 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         closed_store.inspect(id(5)).await.err().unwrap().outcome(),
         Outcome::JournalUnavailable
     );
+}
+
+async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
+    store: &LinkStore<'_, P, J>,
+    broker: &BrokerSigner<'_>,
+) {
+    use rtk_links::dropbox::{self, Deposit, DepositCredential};
+    let certificate = rtk_proto::DeviceCertificate {
+        principal: creator(),
+        device: device(),
+        device_key: signer().verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: rtk_proto::Admitter::Device(device()),
+        issued_at: NOW,
+    };
+    for (n, level, mode) in [
+        (20, LinkLevel::L1, RetrievalMode::Repeatable),
+        (21, LinkLevel::L2, RetrievalMode::Once),
+        (22, LinkLevel::L3, RetrievalMode::Repeatable),
+    ] {
+        let mut spec = spec(n, level, LinkVerb::Post);
+        spec.receiver.as_mut().unwrap().secret = level == LinkLevel::L2;
+        spec.mode = Some(mode);
+        spec.uses = Some(if mode == RetrievalMode::Once { 1 } else { 2 });
+        let (live, _) = activate(spec);
+        let d = live.declaration().clone();
+        let credential = (level == LinkLevel::L3)
+            .then(|| GatewayCredential::generate(&mut SeededRng::from_u64(77)));
+        let authorization = credential.as_ref().map(GatewayCredential::authorization);
+        let fragment = rtk_links::urls::Fragment::generate(
+            rtk_net::Origin::parse("https://broker.example").unwrap(),
+        );
+        let new = if let Some(credential) = &credential {
+            NewLink::new(live, None, Some(credential.verifier())).unwrap()
+        } else {
+            let sealing_declaration = d.clone();
+            let (fragment, descriptor) = pool()
+                .submit(move || {
+                    let pass = rtk_crypto::Passphrase::new("local dropbox factor".into());
+                    let params = rtk_crypto::Argon2Params {
+                        memory_kib: 65536,
+                        ..Default::default()
+                    };
+                    let descriptor = dropbox::seal_box(
+                        &sealing_declaration,
+                        &fragment,
+                        (level == LinkLevel::L2).then_some((&pass, params)),
+                        &signer(),
+                        &mut SeededRng::from_u64(33),
+                    )
+                    .unwrap();
+                    (fragment, descriptor)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let row = NewLink::dropbox(live, descriptor).unwrap();
+            // Retain the client's fragment for opening below, never send it to storage.
+            store.create(row, vec![1]).await.unwrap();
+            let mut metadata = request(n, Method::Get, 1);
+            metadata.reader = ReachClass::R0;
+            assert!(
+                String::from_utf8_lossy(
+                    store
+                        .serve(metadata, &facts(), broker, None)
+                        .await
+                        .unwrap()
+                        .body()
+                )
+                .contains("R0 gets discovery")
+            );
+            let acquisition = if mode == RetrievalMode::Once {
+                Method::Post
+            } else {
+                Method::Get
+            };
+            let ciphertext = store
+                .serve(request(n, acquisition, 1), &facts(), broker, None)
+                .await
+                .unwrap()
+                .into_body();
+            assert_eq!(store.inspect(id(n)).await.unwrap().redemptions(), 0);
+            let cert = certificate.clone();
+            let opened = pool()
+                .submit(move || {
+                    let pass = rtk_crypto::Passphrase::new("local dropbox factor".into());
+                    if level == LinkLevel::L2 {
+                        assert!(
+                            dropbox::open_box(&ciphertext, &fragment, None, &cert, id(n)).is_err()
+                        );
+                    }
+                    dropbox::open_box(
+                        &ciphertext,
+                        &fragment,
+                        (level == LinkLevel::L2).then_some(&pass),
+                        &cert,
+                        id(n),
+                    )
+                    .unwrap()
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let deposit = if opened.receiver.secret {
+                // The posting/receiving custodian owns this value; the endpoint-facing API
+                // receives only HPKE ciphertext and later a handle.
+                let envelope = rtk_crypto::hpke_seal(
+                    &opened.receiver.encryption_key,
+                    Deposit::hpke_info(),
+                    &opened.associated_data(creator()).unwrap(),
+                    b"custodian input",
+                )
+                .unwrap();
+                opened.from_custodian(creator(), envelope).unwrap()
+            } else {
+                opened
+                    .seal_external(creator(), b"untrusted deposit data")
+                    .unwrap()
+            };
+            let bogus = DepositCredential::generate(&mut SeededRng::from_u64(101));
+            for factor in [None, Some(&bogus)] {
+                let screen = screen_deposit(&d, &deposit, vec![1]);
+                assert_eq!(
+                    store
+                        .deposit(
+                            request(n, Method::Post, 1),
+                            &deposit,
+                            screen,
+                            factor,
+                            &facts(),
+                            broker
+                        )
+                        .await
+                        .unwrap_err()
+                        .outcome(),
+                    Outcome::NotFound
+                );
+            }
+            deposit_checks(
+                store,
+                broker,
+                n,
+                &d,
+                &deposit,
+                Some(&opened.credential),
+                None,
+            )
+            .await;
+            continue;
+        };
+        store.create(new, vec![1]).await.unwrap();
+        let deposit = Deposit::seal_external(&d, creator(), b"gateway deposit").unwrap();
+        deposit_checks(
+            store,
+            broker,
+            n,
+            &d,
+            &deposit,
+            None,
+            authorization.as_ref().map(|a| a.as_str()),
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deposit_checks<P: JournalApplier, J: JournalStore>(
+    store: &LinkStore<'_, P, J>,
+    broker: &BrokerSigner<'_>,
+    n: u8,
+    d: &Declaration,
+    deposit: &rtk_links::dropbox::Deposit,
+    credential: Option<&rtk_links::dropbox::DepositCredential>,
+    authorization: Option<&str>,
+) {
+    let request = |key| ServeRequest {
+        link: id(n),
+        method: Method::Post,
+        fresh_key: Some([key; 32]),
+        authorization,
+        gateway: d.gateway.as_ref().map(|g| g.principal),
+        reader: if d.level == LinkLevel::L3 {
+            ReachClass::R1
+        } else {
+            ReachClass::R2
+        },
+        ip: IpClass::Public,
+    };
+    let screen = || screen_deposit(d, deposit, vec![n; 10]);
+    for denied in [0, 1, 2, 3] {
+        let mut f = facts();
+        match denied {
+            0 => f.burned = true,
+            1 => f.author_allows = false,
+            2 => f.creator_authorized = false,
+            _ => f.rate_allowed = false,
+        };
+        assert_eq!(
+            store
+                .deposit(request(1), deposit, screen(), credential, &f, broker)
+                .await
+                .unwrap_err()
+                .outcome(),
+            if denied == 3 {
+                Outcome::Overloaded
+            } else {
+                Outcome::NotFound
+            }
+        );
+    }
+    assert!(store.deposit_outbox(id(n), 1).await.unwrap().is_none());
+    for key in 1..=d.uses.unwrap() as u8 {
+        assert_eq!(
+            store
+                .deposit(
+                    request(key),
+                    deposit,
+                    screen(),
+                    credential,
+                    &facts(),
+                    broker
+                )
+                .await
+                .unwrap(),
+            u32::from(key)
+        );
+        assert_eq!(
+            store
+                .deposit_outbox(id(n), key.into())
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![n; 10]
+        );
+        let receipt = store
+            .redemption_receipt(id(n), key.into())
+            .await
+            .unwrap()
+            .unwrap();
+        receipt.verify(&broker.key.verifying_key()).unwrap();
+        assert_eq!(
+            receipt.statement.kind(),
+            rtk_proto::ReceiptKind::LinkRedeemed
+        );
+        assert_eq!(
+            store
+                .deposit(
+                    request(key),
+                    deposit,
+                    screen(),
+                    credential,
+                    &facts(),
+                    broker
+                )
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotFound
+        );
+    }
+    assert_eq!(
+        store
+            .deposit(request(9), deposit, screen(), credential, &facts(), broker)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    assert_eq!(
+        store.inspect(id(n)).await.unwrap().state(NOW),
+        State::Consumed
+    );
+    assert!(!store.inspect(id(n)).await.unwrap().ciphertext_present());
+    assert!(
+        store
+            .deposit_outbox(id(n), d.uses.unwrap() + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn screen_deposit(
+    d: &Declaration,
+    deposit: &rtk_links::dropbox::Deposit,
+    message: Vec<u8>,
+) -> rtk_links::dropbox::ScreenedDeposit {
+    let handle = deposit.secret.then(|| {
+        SecretHandle::new(
+            SecretHandleId::from_bytes([61; 16]),
+            "custodian import".into(),
+            SecretKind::Token,
+            vec![],
+            None,
+            d.expiry,
+            vec![],
+        )
+    });
+    let screen = rtk_links::dropbox::ScreenedDeposit::accept(
+        d,
+        deposit,
+        true,
+        Some(creator()),
+        message,
+        handle,
+    )
+    .unwrap();
+    if deposit.secret {
+        assert_eq!(screen.kind, Kind::Secret);
+        assert_eq!(screen.importer, Some(creator()));
+        assert_eq!(screen.origin, Some(rtk_proto::IngestOrigin::Import));
+    }
+    screen
 }
 
 #[tokio::test]
