@@ -216,10 +216,10 @@ fn record_mention_result(
     let Some(plaintext) = receive::message_body(tx, message.space, message.seq)? else {
         return Ok(());
     };
-    let mentioned = SealedBody::from_plaintext(&plaintext)?
-        .mentions
-        .iter()
-        .any(|mention| mention.target == MentionTarget::Principal(reporter));
+    let mut mentioned = false;
+    for mention in &SealedBody::from_plaintext(&plaintext)?.mentions {
+        mentioned |= crate::mention::members(tx, space, &mention.target)?.contains(&reporter);
+    }
     if !mentioned {
         return Ok(());
     }
@@ -298,6 +298,9 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::mention::CONTROL if !history_only => {
+                crate::mention::apply(ctx, record, sender, bytes)?;
+            }
             crate::verification::CONTROL if !history_only => {
                 crate::verification::observe(ctx, rtk_codec::from_slice(bytes)?)?;
             }
@@ -511,21 +514,20 @@ fn undelivered_mentions(
     message: MessageRef,
 ) -> Result<()> {
     for mention in &body.mentions {
-        let MentionTarget::Principal(target) = mention.target else {
-            continue;
-        };
-        let delivered = match &header.audience {
-            Audience::Principals(principals) => principals.contains(&target),
-            Audience::ThreadSubscribers => subscribed(tx, header.space, header.thread, target)?,
-        };
-        if !delivered {
-            let mut key = seq_key(message.space, message.seq);
-            key.extend_from_slice(target.as_bytes());
-            tx.put(
-                kind::MENTION_RESULT,
-                &key,
-                &MentionResult::ValidNotDelivered,
-            )?;
+        for target in crate::mention::members(tx, message.space, &mention.target)? {
+            let delivered = match &header.audience {
+                Audience::Principals(principals) => principals.contains(&target),
+                Audience::ThreadSubscribers => subscribed(tx, header.space, header.thread, target)?,
+            };
+            if !delivered {
+                let mut key = seq_key(message.space, message.seq);
+                key.extend_from_slice(target.as_bytes());
+                tx.put(
+                    kind::MENTION_RESULT,
+                    &key,
+                    &MentionResult::ValidNotDelivered,
+                )?;
+            }
         }
     }
     Ok(())
@@ -994,7 +996,7 @@ impl Endpoint {
             let body = SealedBody::from_plaintext(&body)?;
             let mut results = Vec::new();
             for mention in &body.mentions {
-                if let MentionTarget::Principal(target) = mention.target {
+                for target in crate::mention::members(ctx.tx, message.space, &mention.target)? {
                     let mut key = seq_key(message.space, message.seq);
                     key.extend_from_slice(target.as_bytes());
                     let result = ctx

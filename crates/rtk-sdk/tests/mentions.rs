@@ -1,0 +1,188 @@
+//! Role epochs, group rights, and scoped target resolution through public SDK operations.
+mod common;
+use common::{Member, Pki, WAIT, eventually, introduce, join};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{Mention, MentionTarget, PrincipalKind};
+use rtk_sdk::{BrokerClient, MentionResult, SpaceKind};
+use rtk_types::{HasOutcome, Outcome};
+use std::collections::BTreeSet;
+
+async fn roles<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 4801, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 4802, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    assert_eq!(
+        bob.endpoint
+            .publish_role(space, "reviewers".into(), BTreeSet::from([bob.principal]))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        bob.endpoint
+            .publish_role(
+                space,
+                rtk_sdk::ALL_MEMBERS_ROLE.into(),
+                BTreeSet::from([alice.principal, bob.principal])
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = alice
+        .endpoint
+        .publish_role(space, "reviewers".into(), BTreeSet::from([bob.principal]))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .role_membership(space, "reviewers".into(), 1)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let id = alice
+        .endpoint
+        .publish_role(space, "reviewers".into(), BTreeSet::new())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    // Historical role addressing continues to name Bob after the role's membership changes.
+    let id = alice
+        .endpoint
+        .send_role_mention(
+            space,
+            thread,
+            "reviewers".into(),
+            Mention {
+                target: MentionTarget::Role {
+                    role: "reviewers".into(),
+                    membership_epoch: 1,
+                },
+                start: 0,
+                end: 9,
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    assert_eq!(
+        alice.endpoint.mention_results(message).await.unwrap(),
+        vec![(bob.principal, MentionResult::Valid)]
+    );
+    assert_eq!(
+        bob.endpoint
+            .resolve_scoped_mention(space, BTreeSet::new(), alice.principal)
+            .await
+            .unwrap(),
+        MentionResult::Unresolved
+    );
+    assert_eq!(
+        bob.endpoint
+            .resolve_scoped_mention(space, BTreeSet::from([thread]), alice.principal)
+            .await
+            .unwrap(),
+        MentionResult::Valid
+    );
+    assert_eq!(
+        bob.endpoint
+            .resolve_scoped_mention(
+                space,
+                BTreeSet::from([thread]),
+                rtk_types::PrincipalId::from_bytes([91; 16])
+            )
+            .await
+            .unwrap(),
+        MentionResult::Unresolved
+    );
+    // Pull needs explicit target permission and still applies only to an expanded audience.
+    bob.endpoint
+        .allow_mention_pull(space, alice.principal, true)
+        .await
+        .unwrap();
+    let id = bob
+        .endpoint
+        .set_subscription(space, thread, false)
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "reviewers".into(),
+            supersedes: None,
+        }),
+    );
+    compose.audience = rtk_proto::Audience::Principals(BTreeSet::from([bob.principal]));
+    compose.mentions.push(Mention {
+        target: MentionTarget::Role {
+            role: "reviewers".into(),
+            membership_epoch: 1,
+        },
+        start: 0,
+        end: 9,
+    });
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    a.close().await;
+    b.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mention_roles_on_sqlite() {
+    let pki = common::system_pki();
+    roles(&pki, &pki.sqlite_broker()).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mention_roles_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    roles(&pki, &broker).await;
+}

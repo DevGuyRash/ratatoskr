@@ -298,12 +298,13 @@ fn mention_flag(
     mentions: &[rtk_proto::Mention],
 ) -> Result<bool> {
     let me = ctx.principal()?;
-    let mine = mentions
-        .iter()
-        .any(|m| matches!(m.target, rtk_proto::MentionTarget::Principal(p) if p == me));
-    if !mine {
-        // A role mention resolves against the role's membership at its recorded epoch; this
-        // build keeps no role memberships, so it notifies no one (plain text).
+    let mut mine = Vec::new();
+    for mention in mentions {
+        if crate::mention::members(ctx.tx, record.space, &mention.target)?.contains(&me) {
+            mine.push(&mention.target);
+        }
+    }
+    if mine.is_empty() {
         return Ok(false);
     }
     let consent = crate::consent::decide(
@@ -327,40 +328,58 @@ fn mention_flag(
         in_roster: true,
         subscribed: crate::ops::subscribed(ctx.tx, record.space, header.thread, me)?,
         // Default mention consent: allowed within the space, no pull (§6.8).
-        pull_allowed: false,
+        pull_allowed: crate::mention::may_pull(ctx.tx, record.space, sender)?,
         max_level,
         policy_allows: consent.is_allow(),
     };
     let wake = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
-    let resolution = {
-        let mut limiter = ctx
-            .inner
-            .wake
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        rtk_wake::resolve_mention(
-            ctx.now,
-            &rtk_wake::MentionRequest {
-                target: rtk_wake::MentionTarget::Principal(me),
-                recipients: &[recipient],
-                mention_all_right: false,
-                multicast_right: false,
-                wake: &wake,
-                claimant: None,
+    let mut notified = false;
+    for target in mine {
+        let target = match target {
+            rtk_proto::MentionTarget::Principal(p) => rtk_wake::MentionTarget::Principal(*p),
+            rtk_proto::MentionTarget::Role { role, .. }
+                if role == crate::mention::ALL_MEMBERS_ROLE =>
+            {
+                rtk_wake::MentionTarget::Group
+            }
+            rtk_proto::MentionTarget::Role {
+                membership_epoch, ..
+            } => rtk_wake::MentionTarget::Role {
+                membership_epoch: rtk_types::Generation(*membership_epoch),
             },
-            &mut limiter.mentions,
-            1,
-        )?
-    };
-    let status = resolution
-        .statuses
-        .get(&me)
-        .copied()
-        .unwrap_or(rtk_wake::MentionStatus::NotNotified);
-    if status != rtk_wake::MentionStatus::Notified {
-        crate::ops::report_mention(ctx, record, sender, message, status)?;
+        };
+        let resolution = {
+            let mut limiter = ctx
+                .inner
+                .wake
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rtk_wake::resolve_mention(
+                ctx.now,
+                &rtk_wake::MentionRequest {
+                    target,
+                    recipients: std::slice::from_ref(&recipient),
+                    mention_all_right: record.policy.holds(sender, "mention:all"),
+                    multicast_right: record.policy.holds(sender, "wake:multicast"),
+                    wake: &wake,
+                    claimant: None,
+                },
+                &mut limiter.mentions,
+                1,
+            )
+        };
+        let status = resolution
+            .ok()
+            .as_ref()
+            .and_then(|resolution| resolution.statuses.get(&me))
+            .copied()
+            .unwrap_or(rtk_wake::MentionStatus::NotNotified);
+        if status != rtk_wake::MentionStatus::Notified {
+            crate::ops::report_mention(ctx, record, sender, message, status)?;
+        }
+        notified |= status == rtk_wake::MentionStatus::Notified;
     }
-    Ok(status == rtk_wake::MentionStatus::Notified)
+    Ok(notified)
 }
 
 /// A burn removed this message: its entry and flags go with it.

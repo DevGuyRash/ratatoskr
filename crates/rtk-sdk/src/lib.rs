@@ -61,6 +61,7 @@ mod error;
 mod evidence;
 mod facts;
 mod keys;
+mod mention;
 mod ops;
 mod outbox;
 mod posture;
@@ -100,6 +101,7 @@ pub use facts::{
     RecoveryChange,
 };
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
+pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
     ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
