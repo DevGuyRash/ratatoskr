@@ -483,3 +483,59 @@ fn specific_combination_outcomes_leave_other_clauses_generic() {
         "prohibited-combination:PC-79"
     );
 }
+
+#[test]
+fn pc80_stale_authority_without_an_effect_is_allowed() {
+    let facts = ConfigFacts {
+        authority_stale: true,
+        ..neutral()
+    };
+    assert!(
+        validate(&facts)
+            .prohibited
+            .iter()
+            .all(|violation| violation.id.as_str() != "PC-80")
+    );
+}
+
+#[test]
+fn pc75_and_pc52_only_apply_to_host_confidential_spaces() {
+    let ingest = ConfigFacts {
+        host_confidential: false,
+        host_terminated_ingest: true,
+        ..neutral()
+    };
+    assert!(
+        validate(&ingest)
+            .prohibited
+            .iter()
+            .all(|violation| violation.id.as_str() != "PC-75")
+    );
+
+    let join = ConfigFacts {
+        host_confidential: false,
+        approving_join_request: true,
+        ..neutral()
+    };
+    assert!(
+        validate(&join)
+            .prohibited
+            .iter()
+            .all(|violation| violation.id.as_str() != "PC-52")
+    );
+}
+
+#[test]
+fn pc10_zero_retention_floor_is_not_a_conflict() {
+    let facts = ConfigFacts {
+        retention_floor: Some(DurationMs::ZERO),
+        trigger_may_fire_before_floor: true,
+        ..neutral()
+    };
+    assert!(
+        validate(&facts)
+            .prohibited
+            .iter()
+            .all(|violation| violation.id.as_str() != "PC-10")
+    );
+}
