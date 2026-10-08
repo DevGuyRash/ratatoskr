@@ -40,6 +40,26 @@ async fn scenario(env: Env) {
         ..Spec::text()
     };
 
+    // A status committed before its session-close effect failed must restrict the still-live
+    // session at the next action boundary, including principal operations outside space actors.
+    let status = env.org.principal_status(member_id.principal, 1, true);
+    failpoints::set("broker.after_authority_commit", Action::Error);
+    assert_eq!(
+        refused(&owner.call(&status).await),
+        Outcome::JournalUnavailable
+    );
+    failpoints::remove("broker.after_authority_commit");
+    assert_eq!(
+        refused(
+            &member
+                .call(&rtk_broker::wire::CardPublish {
+                    card: principal_card(&member_id, 1, rtk_types::WakeTier::D, "Restricted"),
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+
     // The append lands and its application fails: the event is committed (the append is the
     // commit point), so it is answered as committed and in force at once.
     failpoints::set("journal.after_append", Action::Error);

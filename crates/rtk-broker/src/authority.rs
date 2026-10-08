@@ -125,10 +125,13 @@ where
             })
         })
         .await?;
-    shared
-        .hub
-        .close_all(sessions.devices_of(principal), &Outcome::PolicyInputStale);
-    Ok(ack(&result))
+    let ack = ack(&result);
+    if !ack.deduplicated {
+        shared
+            .hub
+            .close_all(sessions.devices_of(principal), &Outcome::PolicyInputStale);
+    }
+    Ok(ack)
 }
 
 /// Revoke a device or the whole principal. A principal's own device may revoke another of its

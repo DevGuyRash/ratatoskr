@@ -94,6 +94,7 @@ async fn pump<P, J>(
     J: JournalStore + Clone + 'static,
 {
     let device = session.caller.device;
+    let mut delivery_changed = session.delivery_changed.subscribe();
     let key = sink.key();
     let expiry = Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
     let expired = tokio::time::sleep(expiry);
@@ -122,6 +123,7 @@ async fn pump<P, J>(
             continue;
         }
         tokio::select! {
+            _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,
                 None => break Outcome::Failed,

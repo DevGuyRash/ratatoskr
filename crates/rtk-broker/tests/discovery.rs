@@ -268,34 +268,6 @@ async fn directory(env: Env) {
     broker.stop().await;
 }
 
-fn principal_card(id: &Identity, version: u64, tier: WakeTier, name: &str) -> Signed<Card> {
-    Signed::sign(
-        Card {
-            subject: CardSubject::Principal(id.principal),
-            version,
-            name: name.into(),
-            description: "an agent".into(),
-            capabilities: Vec::new(),
-            accepted_operations: vec!["review".into()],
-            join_mode: None,
-            admission_key: None,
-            label: rtk_types::ConfidentialityLabel::Sealed,
-            label_history: String::new(),
-            owner: id.principal,
-            egress: rtk_proto::EgressSummary::default(),
-            availability: Some(CardAvailability {
-                accepts_introductions: true,
-                wake_tier: tier,
-            }),
-            gateway: None,
-            handle: None,
-            issued_at: now(),
-        },
-        &id.key,
-    )
-    .unwrap()
-}
-
 /// A principal lists itself by publishing its own card (DISC-13.1-AVAILABILITY): the entry
 /// carries only the wake tier class; a second availability change inside an hour is refused
 /// and succeeds after it (T-DIR-4); starting and stopping the agent changes nothing published
@@ -400,18 +372,27 @@ async fn principal_probation(env: Env) {
         Outcome::PolicyDenied,
         "journal replay retains probation"
     );
-    open_or_refusal::<AuthorityAck>(
-        &issuer
-            .call(&env.org.principal_status(linked_id.principal, 2, false))
-            .await,
-    )
-    .unwrap();
+    let release = env.org.principal_status(linked_id.principal, 2, false);
+    open_or_refusal::<AuthorityAck>(&issuer.call(&release).await).unwrap();
     assert_eq!(
         linked.ended(WAIT).await,
         Some(Some(Outcome::PolicyInputStale))
     );
     let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
     open_or_refusal::<CardAck>(&linked.call(&publish).await).unwrap();
+    let replay: AuthorityAck = open_or_refusal(&issuer.call(&release).await).unwrap();
+    assert!(
+        replay.deduplicated,
+        "an exact retry returns its earlier result"
+    );
+    open_or_refusal::<CardAck>(
+        &linked
+            .call(&CardPublish {
+                card: principal_card(&linked_id, 2, WakeTier::D, "Still connected"),
+            })
+            .await,
+    )
+    .expect("a status retry must not end a fresh session");
     assert_eq!(
         refused(
             &issuer

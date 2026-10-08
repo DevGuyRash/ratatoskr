@@ -2568,3 +2568,37 @@ impl Process {
         assert!(status.success(), "kill -s {name} {pid}");
     }
 }
+
+/// A signed directory card used by public-surface scenarios.
+pub fn principal_card(
+    id: &Identity,
+    version: u64,
+    tier: rtk_types::WakeTier,
+    name: &str,
+) -> Signed<rtk_proto::Card> {
+    Signed::sign(
+        rtk_proto::Card {
+            subject: rtk_proto::CardSubject::Principal(id.principal),
+            version,
+            name: name.into(),
+            description: "an agent".into(),
+            capabilities: Vec::new(),
+            accepted_operations: vec!["review".into()],
+            join_mode: None,
+            admission_key: None,
+            label: rtk_types::ConfidentialityLabel::Sealed,
+            label_history: String::new(),
+            owner: id.principal,
+            egress: rtk_proto::EgressSummary::default(),
+            availability: Some(rtk_proto::CardAvailability {
+                accepts_introductions: true,
+                wake_tier: tier,
+            }),
+            gateway: None,
+            handle: None,
+            issued_at: now(),
+        },
+        &id.key,
+    )
+    .unwrap()
+}

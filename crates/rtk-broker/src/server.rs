@@ -757,6 +757,7 @@ where
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
     let page = shared.limits.catch_up_page;
     let _open = session.liveness.stream();
+    let mut delivery_changed = session.delivery_changed.subscribe();
     loop {
         let frames = match session.ready_frames(&shared, page).await {
             Ok(frames) => frames,
@@ -772,6 +773,7 @@ where
             continue;
         }
         tokio::select! {
+            _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,
                 None => return frames_response(&[]),
@@ -822,6 +824,7 @@ where
             })
         };
         let _open = session.liveness.stream();
+        let mut delivery_changed = session.delivery_changed.subscribe();
         loop {
             let frames = match session.ready_frames(&shared, page).await {
                 Ok(frames) => frames,
@@ -843,6 +846,7 @@ where
                 continue;
             }
             tokio::select! {
+                _ = delivery_changed.changed() => {}
                 live = session.next_live() => match live {
                     Some(live) => session.absorb(live).await,
                     None => return,
@@ -1407,6 +1411,7 @@ where
     let idle = Duration::from_millis(limits.idle_timeout_ms);
     let mut last_heard = tokio::time::Instant::now();
     let mut probes: Probes = Vec::new();
+    let mut delivery_changed = session.delivery_changed.subscribe();
     loop {
         if session.ended(shared.now()).is_some() {
             return Ok(());
@@ -1435,6 +1440,7 @@ where
                 last_heard = tokio::time::Instant::now();
                 handle_message(server, ws, session, message, &mut probes).await?;
             }
+            _ = delivery_changed.changed() => {}
             live = session.next_live() => {
                 match live {
                     Some(live) => session.absorb(live).await,

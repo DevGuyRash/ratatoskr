@@ -152,6 +152,8 @@ type NonceWindow = (BTreeSet<(Timestamp, [u8; 16])>, HashSet<[u8; 16]>);
 pub(crate) struct Session {
     pub(crate) id: SessionId,
     pub(crate) caller: Caller,
+    /// The latest home-broker probation assertion for a proxied session.
+    pub(crate) probationary: AtomicBool,
     /// For a proxied session, the peer homing the device (its requests are never forwarded);
     /// `None` for a session of a device homed here, connected or socketless.
     pub(crate) origin: Option<rtk_proto::BrokerId>,
@@ -165,6 +167,8 @@ pub(crate) struct Session {
     /// The session's bounded live channel. Whoever pumps deliveries holds this lock while it
     /// waits; subscribing needs only the outbox, so a waiting pump never blocks a resume.
     pub(crate) live: tokio::sync::Mutex<mpsc::Receiver<Live>>,
+    /// One coalesced notification slot: new catch-up work wakes every delivery consumer.
+    pub(crate) delivery_changed: tokio::sync::watch::Sender<()>,
     /// The spaces subscribed, for unsubscribing when the session ends.
     subscribed: Mutex<BTreeSet<SpaceId>>,
     pub(crate) closer: Arc<Closer>,
@@ -337,6 +341,7 @@ impl Sessions {
         let session = Arc::new(Session {
             id: verified.session,
             caller: caller.clone(),
+            probationary: AtomicBool::new(caller.probationary),
             origin: None,
             session_key: verified.session_key,
             selection: pending.challenge.statement.selection.clone(),
@@ -345,6 +350,7 @@ impl Sessions {
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
             live: tokio::sync::Mutex::new(rx),
+            delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
             liveness: liveness.clone(),
@@ -467,6 +473,7 @@ impl Sessions {
         let session = Arc::new(Session {
             id: SessionId::from_bytes(random()),
             caller: caller.clone(),
+            probationary: AtomicBool::new(caller.probationary),
             origin,
             session_key: statement.device_key,
             selection,
@@ -477,6 +484,7 @@ impl Sessions {
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
             live: tokio::sync::Mutex::new(rx),
+            delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
             liveness: liveness.clone(),
@@ -909,6 +917,7 @@ impl Outbox {
                 burns: subscribed.burns,
             },
         );
+        session.delivery_changed.send_replace(());
         Ok(())
     }
 
@@ -1278,16 +1287,28 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let caller = session.caller.clone();
+    let mut caller = session.caller.clone();
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
+    // A committed status change can outlive an interrupted post-commit session close. Always
+    // derive restrictions again at the action boundary, including non-space services.
+    match shared.probationary(caller.org, caller.principal).await {
+        Ok(current) => {
+            caller.probationary = current
+                || (session.origin.is_some() && session.probationary.load(Ordering::Acquire))
+        }
+        Err(_) if is_read(&cap, &op) => {} // Recovery cursor reads do not exercise these rights.
+        Err(error) => return Err(error),
+    }
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
     if let Some((peer, space)) = remote_target(shared, session, &frame).await
         && let Some(federation) = &shared.federation
     {
-        return federation.forward(peer, space, session, frame).await;
+        return federation
+            .forward(peer, space, session, frame, caller.probationary)
+            .await;
     }
     match (cap.as_str(), op.as_str()) {
         (caps::SIGNATURE_BINDING, core_ops::SEND) => {
@@ -1415,7 +1436,9 @@ where
                     && let Some(federation) = &shared.federation
                 {
                     let frame = Frame::wrap(frame.corr, &Receipts { receipts })?;
-                    federation.forward(peer, space, session, frame).await?;
+                    federation
+                        .forward(peer, space, session, frame, caller.probationary)
+                        .await?;
                     continue;
                 }
                 let handle = handle(shared, space);
@@ -1462,7 +1485,10 @@ where
                             cursors: vec![cursor],
                         },
                     )?;
-                    for answer in federation.forward(peer, space, session, frame).await? {
+                    for answer in federation
+                        .forward(peer, space, session, frame, caller.probationary)
+                        .await?
+                    {
                         if answer.open::<wire::Accepted>().is_err() {
                             return Ok(vec![answer]);
                         }

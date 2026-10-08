@@ -707,6 +707,7 @@ impl Federation {
         space: SpaceId,
         session: &Session,
         frame: Frame,
+        probationary: bool,
     ) -> BrokerResult<Vec<Frame>> {
         let device = session.caller.device;
         let route = Route::new(
@@ -724,7 +725,7 @@ impl Federation {
         let origin = Box::new(Origin {
             certificate: session.caller.certificate.clone(),
             credential: session.caller.credential.clone(),
-            probationary: session.caller.probationary,
+            probationary,
         });
         self.forwarded
             .lock()
@@ -1915,6 +1916,10 @@ where
             && existing.session.closer.reason().is_none()
             && existing.session.expires > shared.now()
         {
+            existing
+                .session
+                .probationary
+                .store(origin.probationary, Ordering::Release);
             return Ok(existing.session);
         }
         federation
@@ -1972,6 +1977,7 @@ async fn pump<P, J>(
     J: JournalStore + Clone + 'static,
 {
     let device = session.caller.device;
+    let mut delivery_changed = session.delivery_changed.subscribe();
     let expiry = Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
     let expired = tokio::time::sleep(expiry);
     tokio::pin!(expired);
@@ -2009,6 +2015,7 @@ async fn pump<P, J>(
             continue;
         }
         tokio::select! {
+            _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,
                 None => break true,
