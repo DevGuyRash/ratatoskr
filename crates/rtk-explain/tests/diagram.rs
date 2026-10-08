@@ -40,6 +40,40 @@ fn diagram_is_local_deterministic_and_derived_from_the_filtered_trace() {
     assert!(first.contains("history"));
     assert!(!first.contains("click "));
 }
+
+#[test]
+fn large_traces_and_labels_fit_default_mermaid_limits_with_visible_omissions() {
+    let item = Item::Device(DeviceReport {
+        id: DeviceId::from_bytes([1; 16]),
+        principal: principal(1),
+        revoked_at: None,
+    });
+    let large = assemble(
+        SnapshotId([1; 32]),
+        now(),
+        Visibility::Object,
+        &item,
+        &Trace {
+            lifecycle: (0..1_000)
+                .map(|_| LifecycleEvent {
+                    stage: Stage::Delivered,
+                    at: now(),
+                    outcome: None,
+                })
+                .collect(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let source = mermaid(&large).unwrap();
+    assert!(source.matches(" --- ").count() <= 500);
+    assert!(source.len() <= 50_000);
+    assert!(source.contains("omitted"));
+    assert_eq!(source, mermaid(&large).unwrap());
+    let source = mermaid(&report("😈\"<>".repeat(50_000))).unwrap();
+    assert!(source.len() <= 50_000);
+    assert!(source.contains("truncated"));
+}
 proptest! {
     #[test]
     fn arbitrary_labels_cannot_inject_mermaid_statements(text in ".{0,256}") {
