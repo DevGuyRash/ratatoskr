@@ -317,6 +317,9 @@ impl TwinGate {
             && self.principal == owner
             && matches!(&clause.form, crate::policy::UseForm::Bound { adapter, operation, .. } if *adapter == self.adapter && *operation == self.operation)
     }
+    pub fn worst_bound(&self) -> Option<CollisionBound> {
+        self.schema.worst_bound()
+    }
     pub fn fallback(&self) -> bool {
         self.quarantined
     }

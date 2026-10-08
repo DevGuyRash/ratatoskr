@@ -126,7 +126,6 @@ pub struct HandleEvidence<'a> {
     pub recovery: Option<&'a crate::registry::Recovery>,
     pub version: Option<&'a crate::registry::VersionRecord>,
     pub authority_possibly_live: bool,
-    pub twin_bound: Option<&'a crate::twin::CollisionBound>,
 }
 pub const AUTHORITY_POSSIBLY_LIVE: &str = "authority possibly live.";
 pub const PROBE_EVIDENCED: &str = "probe-evidenced, not issuer-confirmed";
@@ -186,21 +185,6 @@ pub fn handle_panel(
             .and_then(|a| a.get(&u.name))
             .map_or(u.class, |a| a.effective_class(u, p.lineage, p.creator))
     };
-    if let Some(bound) = evidence.twin_bound
-        && !colluding
-        && p.uses.iter().any(|u| {
-            current_class(u) == UseClass::Mediated(MraClass::Mra2)
-                && evidence
-                    .adapters
-                    .and_then(|a| a.get(&u.name))
-                    .is_some_and(|a| a.reviewed && !a.quarantined(u))
-        })
-    {
-        labels.push(format!(
-            "worst admissible compared field p_f = {}",
-            bound.probability()
-        ));
-    }
     if l.tier() == crate::ledger::Tier::L {
         labels.push(format!(
             "whole-value comparison recovery bound N_try · 2^−H = {}",
@@ -214,6 +198,18 @@ pub fn handle_panel(
         let class = current_class(u);
         let adapter = evidence.adapters.and_then(|a| a.get(&u.name));
         if let Some(a) = adapter {
+            if class == UseClass::Mediated(MraClass::Mra2)
+                && a.reviewed
+                && !a.quarantined(u)
+                && !colluding
+                && let Some(bound) = a.twin.and_then(crate::twin::TwinGate::worst_bound)
+            {
+                labels.push(format!(
+                    "worst admissible compared field p_f = {}",
+                    bound.probability()
+                ));
+            }
+
             if a.key_bound
                 && let Some((objects, principal)) = &a.signing_authority
             {

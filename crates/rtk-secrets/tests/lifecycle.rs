@@ -451,7 +451,6 @@ fn handle_panel_uses_current_twin_and_adapter_quarantine_evidence() {
         let adapters = std::collections::BTreeMap::from([(p.uses[0].name.clone(), a.clone())]);
         let evidence = HandleEvidence {
             adapters: (status != 3).then_some(&adapters),
-            twin_bound: Some(&twin::CollisionBound::NearUniform { bits: 1 }),
             ..Default::default()
         };
         let panel = handle_panel(
@@ -890,5 +889,64 @@ fn grouped_recovery_term_keeps_the_weakest_live_death_evidence() {
     assert_eq!(
         r.recovery(registration(1).slot, now()).terms[0].2,
         Death::ProbeEvidenced
+    );
+}
+
+#[test]
+fn handle_twin_probability_is_derived_from_the_bound_gates_schema() {
+    use rtk_secrets::twin::*;
+    let mut p = policy();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra2);
+    p.uses[0].twin = Some(VersionId([2; 16]));
+    let gate = TwinGate::arm(
+        TwinMetadata {
+            primary: p.lineage,
+            twin: LineageId::from_bytes([2; 16]),
+            twin_version: VersionId([2; 16]),
+            same_principal: true,
+            same_issuer_scope: true,
+            distinct_fingerprints: true,
+            independent_minting: true,
+        },
+        "acme".into(),
+        "get".into(),
+        p.creator,
+        ProjectionSchema {
+            max_field_bytes: 16,
+            fields: std::collections::BTreeMap::from([(
+                "status".into(),
+                FieldRule::Compared {
+                    bound: CollisionBound::histogram(&[4, 12]).unwrap(),
+                },
+            )]),
+        },
+    )
+    .unwrap();
+    let mut a = adapter();
+    a.twin = Some(&gate);
+    let adapters = std::collections::BTreeMap::from([(p.uses[0].name.clone(), a)]);
+    let state = machine::UseState::new(&p, now()).unwrap();
+    let path = recipient_path();
+    let panel = handle_panel(
+        "key".into(),
+        &p,
+        &state,
+        &ledger(),
+        custody::CarryMode::S2Bound,
+        path.custody,
+        path.enforcement,
+        &operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
+        false,
+        &HandleEvidence {
+            adapters: Some(&adapters),
+            ..Default::default()
+        },
+    );
+    assert!(
+        panel
+            .handle
+            .labels()
+            .iter()
+            .any(|s| s == "worst admissible compared field p_f = 0.625")
     );
 }
