@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rtk_proto::DispatchableMessage;
 use rtk_types::{MessageRef, PrincipalId, SecretHandle, UseClass, WakeLevel};
@@ -224,7 +224,7 @@ pub struct ActivationRequest {
 #[derive(Debug)]
 pub struct Activation {
     agent: PrincipalId,
-    token: Arc<()>,
+    token: Arc<OnceLock<ExitStatus>>,
 }
 
 /// Tier D process owner. One run per principal, bounded globally; repeated wakes for a running
@@ -233,7 +233,7 @@ pub struct Activation {
 #[derive(Debug)]
 pub struct ActivationAdapter {
     concurrency_cap: usize,
-    running: BTreeMap<PrincipalId, (Arc<()>, Child)>,
+    running: BTreeMap<PrincipalId, (Arc<OnceLock<ExitStatus>>, Child)>,
 }
 
 impl ActivationAdapter {
@@ -263,6 +263,24 @@ impl ActivationAdapter {
         {
             return Err(AdapterError::NotValidated);
         }
+        // Reap before admission even when a caller lost its completion token. Status lives
+        // with any surviving token, so finishing an old run cannot release a newer run's slot.
+        let mut wait_error = None;
+        self.running
+            .retain(|_, (token, child)| match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = token.set(status);
+                    false
+                }
+                Ok(None) => true,
+                Err(error) => {
+                    wait_error.get_or_insert(error);
+                    true
+                }
+            });
+        if let Some(error) = wait_error {
+            return Err(error.into());
+        }
         if self.running.contains_key(&request.agent) {
             return Ok(None);
         }
@@ -277,14 +295,16 @@ impl ActivationAdapter {
         command
             .args(&request.command.args)
             .env_clear()
-            .stdin(Stdio::from(stdin));
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         for name in ["PATH", "HOME", "USER", "LANG", "LC_ALL"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
         }
         let child = command.spawn()?;
-        let token = Arc::new(());
+        let token = Arc::new(OnceLock::new());
         self.running
             .insert(request.agent, (Arc::clone(&token), child));
         Ok(Some(Activation {
@@ -296,6 +316,9 @@ impl ActivationAdapter {
     /// Waits for the exact owned child and consumes its slot once. A token from another adapter
     /// cannot release a slot here. Calling this twice for one activation is a compile-time error.
     pub fn finish(&mut self, activation: Activation) -> Result<ExitStatus, AdapterError> {
+        if let Some(status) = activation.token.get() {
+            return Ok(*status);
+        }
         let (token, child) = self
             .running
             .get_mut(&activation.agent)
@@ -304,6 +327,7 @@ impl ActivationAdapter {
             return Err(AdapterError::InvalidInput("foreign activation"));
         }
         let status = child.wait()?;
+        let _ = token.set(status);
         self.running.remove(&activation.agent);
         Ok(status)
     }

@@ -19,7 +19,18 @@ fn briefing() -> Briefing {
             name: "plan".to_owned(),
             value: "step one\nstep two".to_owned(),
         }],
-        secret_handles: Vec::new(),
+        secret_handles: vec![SecretHandleInfo {
+            handle: rtk_types::SecretHandle::new(
+                rtk_types::SecretHandleId::from_bytes([8; 16]),
+                "credential-metadata-sentinel".to_owned(),
+                rtk_types::SecretKind::Token,
+                Vec::new(),
+                None,
+                rtk_types::Timestamp::from_millis(100),
+                Vec::new(),
+            ),
+            use_class: rtk_types::UseClass::Veiled,
+        }],
         inherited_constraints: vec!["constraint\ncontinued".to_owned()],
         flags: NotificationFlags {
             mentioned: true,
@@ -58,7 +69,11 @@ fn process_receives_the_complete_multiline_briefing_on_stdin() {
         .unwrap()
         .unwrap();
     assert!(adapter.finish(run).unwrap().success());
-    assert_eq!(fs::read_to_string(output).unwrap(), expected);
+    let received = fs::read_to_string(output).unwrap();
+    assert_eq!(received, expected);
+    assert!(received.contains(&rtk_types::SecretHandleId::from_bytes([8; 16]).to_string()));
+    assert!(received.contains("use class: veiled"));
+    assert!(!received.contains("credential-metadata-sentinel"));
     let env = fs::read_to_string(dir.path().join("env")).unwrap();
     for line in env.lines() {
         let name = line.split_once('=').unwrap().0;
@@ -95,8 +110,15 @@ fn wake_evidence_target_cap_and_launch_failure_are_enforced() {
             .activate(request("/nonexistent/rtk-agent", vec![]), &wake)
             .is_err()
     );
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("hold");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
     let run = adapter
-        .activate(request("/bin/true", vec![]), &wake)
+        .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
         .unwrap()
         .unwrap();
     assert!(
@@ -111,6 +133,7 @@ fn wake_evidence_target_cap_and_launch_failure_are_enforced() {
         adapter.activate(other_agent, &wake).unwrap_err().outcome(),
         Outcome::Overloaded
     );
+    fs::write(&fifo, b"release").unwrap();
     assert!(adapter.finish(run).unwrap().success());
     let run = adapter
         .activate(request("/bin/true", vec![]), &wake)
@@ -131,12 +154,19 @@ fn completion_token_cannot_release_another_adapters_slot() {
     let wake = common::text("wake", WakeLevel::Normal);
     let mut first = ActivationAdapter::new(1);
     let mut second = ActivationAdapter::new(1);
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("hold");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
     let a = first
-        .activate(request("/bin/true", vec![]), &wake)
+        .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
         .unwrap()
         .unwrap();
     let b = second
-        .activate(request("/bin/true", vec![]), &wake)
+        .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
         .unwrap()
         .unwrap();
     assert!(second.finish(a).is_err());
@@ -146,6 +176,8 @@ fn completion_token_cannot_release_another_adapters_slot() {
             .unwrap()
             .is_none()
     );
+    drop(first);
+    fs::write(&fifo, b"release").unwrap();
     assert!(second.finish(b).unwrap().success());
 }
 
@@ -168,5 +200,86 @@ fn malformed_briefing_never_launches() {
         )
         .unwrap()
         .unwrap();
+    assert!(adapter.finish(run).unwrap().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exited_child_releases_capacity_even_when_its_token_is_lost() {
+    for keep_token in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut adapter = ActivationAdapter::new(1);
+        let wake = common::text("wake", WakeLevel::Normal);
+        let run = adapter
+            .activate(
+                request(
+                    "/bin/sh",
+                    vec![
+                        "-c".to_owned(),
+                        "echo $$ > \"$1\"".to_owned(),
+                        "agent".to_owned(),
+                        pid_file.display().to_string(),
+                    ],
+                ),
+                &wake,
+            )
+            .unwrap()
+            .unwrap();
+        let old = if keep_token {
+            Some(run)
+        } else {
+            drop(run);
+            None
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file) {
+                let pid: u32 = pid.trim().parse().unwrap();
+                if fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+                    status
+                        .lines()
+                        .any(|line| line.starts_with("State:") && line.contains("Z (zombie)"))
+                }) {
+                    break pid;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let fifo = dir.path().join("hold-new-run");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let next = adapter
+            .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
+            .unwrap();
+        assert!(next.is_some(), "an exited run still owns the agent slot");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "exited child was not reaped"
+        );
+        if let Some(old) = old {
+            assert!(adapter.finish(old).unwrap().success());
+        }
+        assert!(
+            adapter
+                .activate(request("/bin/true", vec![]), &wake)
+                .unwrap()
+                .is_none(),
+            "finishing the reaped run freed the new run's slot"
+        );
+        fs::write(&fifo, b"release").unwrap();
+        assert!(adapter.finish(next.unwrap()).unwrap().success());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_output_is_not_sent_to_daemon_streams() {
+    let mut adapter = ActivationAdapter::new(1);
+    let run = adapter.activate(request("/bin/sh", vec!["-c".to_owned(), "test \"$(readlink /proc/$$/fd/1)\" = /dev/null && test \"$(readlink /proc/$$/fd/2)\" = /dev/null".to_owned()]), &common::text("wake", WakeLevel::Normal)).unwrap().unwrap();
     assert!(adapter.finish(run).unwrap().success());
 }
