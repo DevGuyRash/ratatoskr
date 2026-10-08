@@ -819,13 +819,21 @@ struct Sub {
     lagged: Arc<AtomicBool>,
     catch_up: CatchUp,
     removed: bool,
+    burns: Arc<crate::hub::Burns>,
+}
+
+/// A frame waiting to be sent, with the space-log item it carries (its space, position, and
+/// the space's burn count when its content was produced), if it carries one.
+struct Ready {
+    frame: Frame,
+    item: Option<(SpaceId, Seq, u64)>,
 }
 
 /// A session's delivery state.
 pub(crate) struct Outbox {
     tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
-    ready: VecDeque<Frame>,
+    ready: VecDeque<Ready>,
 }
 
 impl Outbox {
@@ -884,6 +892,7 @@ impl Outbox {
                 lagged,
                 catch_up: CatchUp::Notices { from: after(start) },
                 removed: false,
+                burns: subscribed.burns,
             },
         );
         Ok(())
@@ -899,7 +908,7 @@ impl Outbox {
     /// Take in one live item or frame.
     fn absorb(&mut self, live: Live) {
         match live {
-            Live::Frame(frame) => self.ready.push_back(frame),
+            Live::Frame(frame) => self.ready.push_back(Ready { frame, item: None }),
             Live::Item(item) => {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
                     return;
@@ -916,7 +925,10 @@ impl Outbox {
                     return;
                 }
                 if let Some(frame) = item.frame_for(sub.recipient) {
-                    self.ready.push_back(frame.clone());
+                    self.ready.push_back(Ready {
+                        frame: frame.clone(),
+                        item: Some((item.space, item.seq, item.burns)),
+                    });
                 }
                 sub.delivered = item.seq;
                 if removes(&item.record, sub.recipient.device) {
@@ -956,18 +968,59 @@ impl Outbox {
                 self.catch_up_page(shared, space).await?;
             }
         }
-        // At most `max` frames and, past the first, a response body's worth of bytes.
+        // At most `max` frames and, past the first, a response body's worth of bytes; never a
+        // frame of an item burned since its content was produced.
         let budget = shared.limits.max_body_bytes;
         let mut size = 0usize;
-        let mut n = 0;
-        for frame in self.ready.iter().take(max) {
-            if n > 0 && size.saturating_add(frame.body.len()) > budget {
+        let mut out = Vec::new();
+        while out.len() < max {
+            let Some(next) = self.ready.front() else {
+                break;
+            };
+            if !out.is_empty() && size.saturating_add(next.frame.body.len()) > budget {
                 break;
             }
+            let Some(Ready { frame, item }) = self.ready.pop_front() else {
+                break;
+            };
+            if let Some((space, seq, then)) = item
+                && self.burned(shared, space, seq, then).await?
+            {
+                continue;
+            }
             size = size.saturating_add(frame.body.len());
-            n += 1;
+            out.push(frame);
         }
-        Ok(self.ready.drain(..n).collect())
+        Ok(out)
+    }
+
+    /// Whether the item at `seq` of `space`, produced at burn count `then`, was burned since.
+    async fn burned<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        space: SpaceId,
+        seq: Seq,
+        then: u64,
+    ) -> BrokerResult<bool>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let Some(sub) = self.spaces.get(&space) else {
+            return Ok(false);
+        };
+        Ok(match sub.burns.since(then, seq) {
+            crate::hub::Burned::No => false,
+            crate::hub::Burned::Yes => true,
+            // A burn removes the item's ciphertext from the log.
+            crate::hub::Burned::Unknown => !shared
+                .journals
+                .primary
+                .read_space_from(space, seq, 1)
+                .await?
+                .iter()
+                .any(|stored| stored.seq == seq),
+        })
     }
 
     async fn catch_up_page<P, J>(
@@ -994,6 +1047,8 @@ impl Outbox {
             CatchUp::Tail => after(sub.delivered),
             CatchUp::Live => return Ok(()),
         };
+        // The burn count before the read: a burn decided after it is caught at send time.
+        let burns = sub.burns.count();
         let items = shared
             .journals
             .primary
@@ -1037,7 +1092,10 @@ impl Outbox {
                 let mut frames = Vec::with_capacity(wanted.len());
                 for (seq, generation, record, class) in wanted.iter() {
                     if let Some(frame) = frame(&signer, space, *seq, *generation, record, *class)? {
-                        frames.push(frame);
+                        frames.push(Ready {
+                            frame,
+                            item: Some((space, *seq, burns)),
+                        });
                     }
                 }
                 Ok(frames)

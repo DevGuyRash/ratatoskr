@@ -23,8 +23,74 @@ use crate::wire::{LogRecord, Recipient, ViewClass, classify};
 pub(crate) struct LiveItem {
     pub(crate) space: SpaceId,
     pub(crate) seq: Seq,
+    /// The space's burn count when the item was committed (see [`Burns`]).
+    pub(crate) burns: u64,
     pub(crate) record: Arc<LogRecord>,
     pub(crate) frames: BTreeMap<ViewClass, Frame>,
+}
+
+/// How many recent burns a space keeps by position.
+const RECENT_BURNS: usize = 64;
+
+/// A space's burn decisions, as its sequencer makes them (§8.5): the per-recipient outcome is
+/// exactly one of delivered-then-burned or burned-before-delivery, and nothing is delivered after
+/// the burn decision. A frame of an item waits for its session to send it (in a session's live
+/// channel or its ready queue) holding the space's burn count from when its content was
+/// produced; before it is sent, a later burn of its position drops it. The recent burns are kept
+/// by position; a frame older than all of them is checked against the store, from which a burn
+/// removed the ciphertext.
+#[derive(Debug, Default)]
+pub(crate) struct Burns {
+    count: std::sync::atomic::AtomicU64,
+    recent: Mutex<std::collections::VecDeque<(u64, Seq)>>,
+}
+
+/// Whether an item produced at one burn count was burned since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Burned {
+    /// Not burned since.
+    No,
+    /// Burned since.
+    Yes,
+    /// More burns happened since than are kept: ask the store.
+    Unknown,
+}
+
+impl Burns {
+    /// The number of burns decided so far.
+    pub(crate) fn count(&self) -> u64 {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// Record the burn of `seq`, decided by the sequencer.
+    pub(crate) fn burn(&self, seq: Seq) {
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let count = self.count.load(Ordering::Acquire) + 1;
+        recent.push_back((count, seq));
+        if recent.len() > RECENT_BURNS {
+            recent.pop_front();
+        }
+        self.count.store(count, Ordering::Release);
+    }
+
+    /// Whether `seq`, produced when the count was `then`, was burned since.
+    pub(crate) fn since(&self, then: u64, seq: Seq) -> Burned {
+        if self.count() == then {
+            return Burned::No;
+        }
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        if recent
+            .iter()
+            .any(|(count, burned)| *count > then && *burned == seq)
+        {
+            return Burned::Yes;
+        }
+        match recent.front() {
+            // Every burn since `then` is still kept: none of them was this one.
+            Some((oldest, _)) if *oldest <= then.saturating_add(1) => Burned::No,
+            _ => Burned::Unknown,
+        }
+    }
 }
 
 impl LiveItem {

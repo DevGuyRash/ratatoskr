@@ -18,6 +18,7 @@ on_both! {
     a_reconnecting_client_resumes_from_its_cursor => reconnect_resumes_from_cursor;
     a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
     a_batch_of_reads_cannot_amplify_its_response => response_budget;
+    nothing_queued_is_delivered_after_its_burn => burn_after_queueing;
     https_long_poll_and_events_deliver_the_same_frames => https_fallback;
     a_flood_gets_overloaded_and_nothing_is_lost => backpressure;
     a_lagging_recipient_catches_up_by_cursor_with_burns_first => lagging_recipient;
@@ -321,6 +322,97 @@ async fn response_budget(env: Env) {
         after = end.through.0;
     }
     assert_eq!(seen, 10, "every message once across the reads");
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// A burn request for the message `accepted` of `space`, signed by `by`.
+fn burn_of(by: &Identity, space: rtk_types::SpaceId, accepted: &SendAccepted) -> BurnSubmit {
+    BurnSubmit {
+        request: Signed::sign(
+            BurnRequest {
+                target: MessageRef {
+                    space,
+                    seq: accepted.annotation.statement.seq,
+                    header_digest: accepted.annotation.statement.header_digest,
+                },
+                requester: by.device,
+                requested_at: now(),
+            },
+            &by.key,
+        )
+        .unwrap(),
+    }
+}
+
+/// Nothing is delivered after its burn is decided (§8.5, SEC-8.5-SEQUENCER-BURN): a recipient
+/// whose session holds messages it has not fetched yet (an HTTPS session between polls) never
+/// gets the ciphertext of one burned in the meantime, only the burn notice, whether the burn is
+/// among the space's recent burns or so many burns came after it that the broker checks the
+/// store; the messages not burned arrive.
+async fn burn_after_queueing(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&bob_id).await.unwrap();
+    https
+        .frames(vec![
+            Frame::wrap(
+                1,
+                &SessionResume {
+                    cursors: vec![Cursor {
+                        space,
+                        after: Seq(added),
+                    }],
+                },
+            )
+            .unwrap(),
+        ])
+        .await;
+    assert!(https.poll(200).await.is_empty(), "caught up");
+
+    let kept = send_text(&mut alice, space, 1, b"kept").await;
+    let early = send_text(&mut alice, space, 1, b"burned early").await;
+    let mut later = Vec::new();
+    for i in 0..70u8 {
+        later.push(send_text(&mut alice, space, 1, &[b'x', i]).await);
+    }
+    let last = send_text(&mut alice, space, 1, b"burned last").await;
+    // Every burn is acknowledged before Bob fetches anything.
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &early)).await).unwrap();
+    for accepted in &later {
+        open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, accepted)).await)
+            .unwrap();
+    }
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &last)).await).unwrap();
+
+    let mut bodies = Vec::new();
+    let mut notices = 0;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while notices < 72 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the burn notices arrive"
+        );
+        for frame in https.poll(1_000).await {
+            match Item::from_frame(&frame) {
+                Some(Item::Notice(_)) => notices += 1,
+                Some(item) => bodies.extend(item.body()),
+                None => {}
+            }
+        }
+    }
+    assert_eq!(
+        bodies,
+        vec![b"kept".to_vec()],
+        "no burned ciphertext was delivered after its burn"
+    );
+    let _ = kept;
     alice.close().await;
     broker.stop().await;
 }

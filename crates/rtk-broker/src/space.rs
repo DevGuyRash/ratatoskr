@@ -155,10 +155,12 @@ pub(crate) struct Feed {
 /// The most posts a feed shows.
 const FEED_POSTS: usize = 50;
 
-/// A subscription's starting point: the subscriber's place in the roster.
-#[derive(Clone, Copy, Debug)]
+/// A subscription's starting point: the subscriber's place in the roster, and the space's
+/// burn decisions its queued frames are checked against.
+#[derive(Clone, Debug)]
 pub(crate) struct Subscribed {
     pub(crate) recipient: Recipient,
+    pub(crate) burns: Arc<crate::hub::Burns>,
 }
 
 /// A handle to a running space actor.
@@ -362,6 +364,8 @@ struct Actor<P, J> {
     coalescer: WakeCoalescer,
     cycles: WakeCycleDetector,
     deposed: bool,
+    /// The burns decided here, which no queued frame of a burned item gets past.
+    burns: Arc<crate::hub::Burns>,
 }
 
 impl<P, J> Actor<P, J>
@@ -432,6 +436,7 @@ where
             coalescer: WakeCoalescer::new(DurationMs::from_millis(limits.wake_window_ms)),
             cycles: WakeCycleDetector::default(),
             deposed: false,
+            burns: Arc::default(),
             shared,
         };
         if actor.exists() && actor.shared.journals.mode() != crate::journal::ServingMode::FailClosed
@@ -1769,7 +1774,10 @@ where
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         self.subscribers += 1;
-        Ok(Subscribed { recipient })
+        Ok(Subscribed {
+            recipient,
+            burns: self.burns.clone(),
+        })
     }
 
     /// Record endpoint receipts (§9.2) and advance the recipient's cursor on
@@ -2000,12 +2008,15 @@ where
                 first
             }
         };
+        let seq = notice.seq;
         let outcome = shared
             .journals
             .commit_authority(lease, &rtk_proto::AuthorityEvent::Burn(notice), |_| {
                 Box::pin(async { Ok(()) })
             })
             .await?;
+        // Decided: no queued frame of the item is sent from now on.
+        self.burns.burn(seq);
         self.publish_notices().await?;
         Ok(ack(&outcome))
     }
@@ -2164,7 +2175,11 @@ where
                     rtk_proto::AuthorityEvent::PolicyGeneration { policy, .. } => {
                         Some(Notice::Policy(Box::new(decode(&policy)?)))
                     }
-                    rtk_proto::AuthorityEvent::Burn(notice) => Some(Notice::Burn(notice)),
+                    rtk_proto::AuthorityEvent::Burn(notice) => {
+                        // A burn applied by a replay is decided too.
+                        self.burns.burn(notice.seq);
+                        Some(Notice::Burn(notice))
+                    }
                     _ => None,
                 };
                 if let Some(notice) = notice {
@@ -2235,6 +2250,7 @@ where
         let item = Committed {
             seq,
             generation,
+            burns: self.burns.count(),
             record,
         };
         if self
@@ -2358,6 +2374,8 @@ pub(crate) enum Fanout {
 pub(crate) struct Committed {
     seq: Seq,
     generation: Generation,
+    /// The space's burn count at the commit.
+    burns: u64,
     record: LogRecord,
 }
 
@@ -2422,7 +2440,7 @@ where
     let record = Arc::new(committed.record);
     let shared_job = shared.clone();
     let job_record = record.clone();
-    let (seq, generation) = (committed.seq, committed.generation);
+    let (seq, generation, burns) = (committed.seq, committed.generation, committed.burns);
     let frames = run_compute(shared, move || {
         let signer = shared_job.signer();
         let mut frames = BTreeMap::new();
@@ -2437,6 +2455,7 @@ where
     Ok(LiveItem {
         space,
         seq,
+        burns,
         record,
         frames,
     })
