@@ -1421,6 +1421,20 @@ impl World {
             matches!(answer, Decision::Refused(Outcome::Fenced)),
         );
         self.initialize_effect(index)?;
+        let event = self.new_attempt(index, 0, &valid)?;
+        let answer = self.effect(
+            index,
+            EffectInput::Prepare {
+                event,
+                binding: self.fixtures.actors[0].binding(),
+                checks: valid.clone(),
+            },
+        )?;
+        self.check(
+            "non-holder at current generation cannot prepare",
+            matches!(answer, Decision::Refused(Outcome::Fenced)),
+        );
+        self.initialize_effect(index)?;
         let mut expired = valid.clone();
         expired.claim.lease_expires_at = self.clock.now();
         let event = self.new_attempt(index, 1, &expired)?;

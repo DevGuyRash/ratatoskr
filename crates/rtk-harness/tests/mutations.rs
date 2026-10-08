@@ -17,6 +17,14 @@ const RESTORE: &str = "crates/rtk-store/src/restore.rs";
 const APPLY: &str = "crates/rtk-store/src/apply.rs";
 const MUTATIONS: &[Mutation] = &[
     Mutation {
+        name: "M10-holder",
+        path: EFFECT,
+        function: "pub fn check_fence",
+        from: "if executor != self.current_holder\n            || generation != self.claim_generation",
+        to: "if false && executor != self.current_holder\n            || generation != self.claim_generation",
+        criterion: "non-holder at current generation cannot prepare",
+    },
+    Mutation {
         name: "X2",
         path: EFFECT,
         function: "fn check_policy",

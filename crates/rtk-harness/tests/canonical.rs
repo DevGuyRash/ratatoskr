@@ -246,6 +246,7 @@ fn machine_fences_and_regressed_records_are_observable_criteria() {
     .unwrap();
     for name in [
         "stale executor cannot prepare",
+        "non-holder at current generation cannot prepare",
         "stale executor cannot record outcome",
         "expired executor cannot prepare",
         "revoked executor cannot prepare",
