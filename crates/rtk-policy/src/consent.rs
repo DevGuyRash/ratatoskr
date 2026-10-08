@@ -788,46 +788,92 @@ pub fn validate_narrowing(old: &ConsentManifest, new: &ConsentManifest) -> Resul
 }
 
 /// Whether every node in `left` can get its own distinct node among `0..right_len`.
+/// Hopcroft-Karp over candidate lists built once: a crafted manifest costs one `adjacent`
+/// call per pair plus O(E * sqrt(V)) list steps, never a cubic path search.
 fn covers(left: &[usize], right_len: usize, adjacent: &dyn Fn(usize, usize) -> bool) -> bool {
     if left.len() > right_len {
         return false;
     }
-    let mut owner = vec![None; right_len];
-    let mut matched = vec![None; left.len()];
-    for start in 0..left.len() {
-        // Find an augmenting path without recursion: manifests do not bound the rule count.
-        let mut pending = vec![start];
-        let mut from = vec![None; right_len];
-        let mut cursor = 0;
-        let mut free = None;
-        'search: while cursor < pending.len() {
-            let node = pending[cursor];
-            cursor += 1;
-            for candidate in 0..right_len {
-                if from[candidate].is_some() || !adjacent(left[node], candidate) {
-                    continue;
-                }
-                from[candidate] = Some(node);
-                if let Some(holder) = owner[candidate] {
-                    pending.push(holder);
-                } else {
-                    free = Some(candidate);
-                    break 'search;
+    let lists: Vec<Vec<usize>> = left
+        .iter()
+        .map(|&node| {
+            (0..right_len)
+                .filter(|&candidate| adjacent(node, candidate))
+                .collect()
+        })
+        .collect();
+    let mut matched: Vec<Option<usize>> = vec![None; left.len()];
+    let mut owner: Vec<Option<usize>> = vec![None; right_len];
+    loop {
+        // Layer the nodes by their shortest alternating distance from an unmatched node.
+        let mut layer = vec![usize::MAX; left.len()];
+        let mut queue: Vec<usize> = (0..left.len()).filter(|&n| matched[n].is_none()).collect();
+        for &node in &queue {
+            layer[node] = 0;
+        }
+        let mut shortest = usize::MAX;
+        let mut head = 0;
+        while head < queue.len() {
+            let node = queue[head];
+            head += 1;
+            if layer[node] >= shortest {
+                continue;
+            }
+            for &candidate in &lists[node] {
+                match owner[candidate] {
+                    None => shortest = shortest.min(layer[node] + 1),
+                    Some(holder) if layer[holder] == usize::MAX => {
+                        layer[holder] = layer[node] + 1;
+                        queue.push(holder);
+                    }
+                    Some(_) => {}
                 }
             }
         }
-        let Some(mut candidate) = free else {
-            return false;
-        };
-        while let Some(node) = from[candidate] {
-            owner[candidate] = Some(node);
-            let Some(previous) = matched[node].replace(candidate) else {
-                break;
-            };
-            candidate = previous;
+        if shortest == usize::MAX {
+            break;
+        }
+        // Augment along vertex-disjoint shortest paths without recursion: manifests do not
+        // bound the rule count. `next` resumes each node's candidate list.
+        let mut next = vec![0; left.len()];
+        for start in 0..left.len() {
+            if matched[start].is_some() {
+                continue;
+            }
+            let mut path: Vec<(usize, usize)> = Vec::new();
+            let mut node = start;
+            loop {
+                let Some(&candidate) = lists[node].get(next[node]) else {
+                    // A dead end: retire the node for this phase and step back.
+                    layer[node] = usize::MAX;
+                    match path.pop() {
+                        Some((previous, _)) => {
+                            node = previous;
+                            continue;
+                        }
+                        None => break,
+                    }
+                };
+                next[node] += 1;
+                match owner[candidate] {
+                    None if layer[node] + 1 == shortest => {
+                        path.push((node, candidate));
+                        for &(n, c) in &path {
+                            matched[n] = Some(c);
+                            owner[c] = Some(n);
+                        }
+                        break;
+                    }
+                    Some(holder) if layer[holder] == layer[node].saturating_add(1) => {
+                        path.push((node, candidate));
+                        node = holder;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
-    true
+    matched.iter().all(Option::is_some)
 }
 
 /// Compare-and-set a controller-signed loosening against the manifest version it replaces.
@@ -1426,4 +1472,27 @@ pub fn validate_agent_bridge_opt_in(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::covers;
+    use std::cell::Cell;
+
+    #[test]
+    fn dense_2000_rule_coverage_bounds_candidate_evaluations() {
+        let count = 2_000;
+        let left: Vec<usize> = (0..count).collect();
+        let evaluations = Cell::new(0);
+        assert!(covers(&left, count, &|old, new| {
+            evaluations.set(evaluations.get() + 1);
+            assert!(
+                evaluations.get() <= count * count,
+                "coverage must evaluate each candidate at most once"
+            );
+            // The public regression's staircase: descending base expiries, ascending
+            // principal-specific replacements. Repeated augmenting searches are cubic.
+            old + new < count
+        }));
+    }
 }

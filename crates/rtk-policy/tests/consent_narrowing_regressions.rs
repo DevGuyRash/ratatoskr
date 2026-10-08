@@ -14,6 +14,51 @@ fn principal(n: u8) -> PrincipalId {
     PrincipalId::from_bytes([n; 16])
 }
 
+// A dense staircase of distinct expiries requires long alternating matching paths.
+// Spec 10 §3.8 kinds 4 and 5 permit each shorter, principal-specific replacement.
+#[test]
+fn dense_2000_rule_narrowing_is_valid_in_either_order() {
+    let mut base = manifest(
+        1,
+        None,
+        (1..=2_000u64)
+            .rev()
+            .map(|index| {
+                rule(
+                    Anyone,
+                    Mention,
+                    Allow,
+                    None,
+                    Global,
+                    Some(10 * index),
+                    false,
+                )
+            })
+            .collect(),
+    );
+    let mut narrowed = manifest(
+        2,
+        Some(1),
+        (1..=2_000u64)
+            .map(|index| {
+                rule(
+                    Principal(PrincipalId::from_bytes(u128::from(index).to_be_bytes())),
+                    Mention,
+                    Allow,
+                    None,
+                    Global,
+                    Some(10 * index - 5),
+                    false,
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(validate_narrowing(&base, &narrowed), Ok(()));
+    base.rules.reverse();
+    narrowed.rules.reverse();
+    assert_eq!(validate_narrowing(&base, &narrowed), Ok(()));
+}
+
 // Spec 10 §3.8 permits a replacement per old rule, not splitting one allow into
 // both an ask and a narrower allow. This requires reassigning a multi-step pairing path.
 #[test]
