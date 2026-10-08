@@ -251,17 +251,57 @@ pub fn approve_join(
         threads: d.guest_threads.clone(),
     })
 }
-/// Enrollment's device-code result comes from the identity authority. Human devices always
-/// need it; org-managed agents need it when required by the org's current policy.
-pub struct EnrollmentApproval {
-    /// Validated identity-authority result, bound to this specific device and org.
-    pub claim: rtk_identity::EnrollmentClaim,
-    /// Additional org-policy floor. HumanFirstDevice and DeviceCode always require
-    /// approval, even when this flag is false.
+/// The identity authority signs its device-code result for one specific link and device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentAuthorization {
+    pub link: LinkId,
+    pub org: OrgId,
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub device_key: rtk_crypto::VerifyingKey,
+    pub mode: rtk_identity::EnrollmentMode,
     pub device_code_required: bool,
     pub device_code_approved: bool,
     pub approver: PrincipalId,
-    pub authorized: bool,
+    pub issued_at: Timestamp,
+    pub expiry: Timestamp,
+}
+impl Statement for EnrollmentAuthorization {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.link.enrollment/1", KeyClass::IdentityAuthority)
+    }
+}
+pub struct EnrollmentApproval {
+    decision: EnrollmentAuthorization,
+}
+impl EnrollmentApproval {
+    pub fn verify(
+        signed: &Signed<EnrollmentAuthorization>,
+        authority: &rtk_identity::IdentityAuthorityKeyCertificate,
+        root: &rtk_identity::OrgRoot,
+        now: Timestamp,
+    ) -> Result<Self> {
+        authority.verify(root, now).map_err(|_| not_admitted())?;
+        let d = signed.verify(&authority.key).map_err(|_| not_admitted())?;
+        let needs_code = d.device_code_required
+            || matches!(
+                d.mode,
+                rtk_identity::EnrollmentMode::HumanFirstDevice
+                    | rtk_identity::EnrollmentMode::DeviceCode
+            );
+        if d.org != root.org()
+            || now < d.issued_at
+            || now >= d.expiry
+            || d.expiry > authority.expiry
+            || d.mode == rtk_identity::EnrollmentMode::LocalUp
+            || (needs_code && !d.device_code_approved)
+        {
+            return Err(not_admitted());
+        }
+        Ok(Self {
+            decision: d.clone(),
+        })
+    }
 }
 pub fn approve_enrollment(
     d: &Declaration,
@@ -270,24 +310,17 @@ pub fn approve_enrollment(
     ceremony: Option<&VerifiedCeremony>,
     now: Timestamp,
 ) -> Result<TicketGrant> {
-    let needs_code = approval.device_code_required
-        || matches!(
-            approval.claim.mode,
-            rtk_identity::EnrollmentMode::HumanFirstDevice
-                | rtk_identity::EnrollmentMode::DeviceCode
-        );
+    let approval = &approval.decision;
     if d.verb != LinkVerb::Enroll
         || redemption.link != d.link
+        || approval.link != d.link
         || now >= d.expiry
-        || Some(approval.claim.org) != d.enrollment_org
-        || approval.claim.device != redemption.device
-        || approval.claim.device_key != redemption.public_key
-        || approval
-            .claim
-            .principal
-            .is_some_and(|p| p != redemption.principal)
-        || !approval.authorized
-        || (needs_code && !approval.device_code_approved)
+        || now >= approval.expiry
+        || now < approval.issued_at
+        || Some(approval.org) != d.enrollment_org
+        || approval.device != redemption.device
+        || approval.device_key != redemption.public_key
+        || approval.principal != redemption.principal
     {
         return Err(not_admitted());
     }
@@ -302,7 +335,7 @@ pub fn approve_enrollment(
     }
     Ok(TicketGrant {
         redemption: redemption.clone(),
-        expiry: d.expiry,
+        expiry: d.expiry.min(approval.expiry),
         declaration_digest: rtk_proto::tagged_digest("ratatoskr.link.grant/1", d)?,
         consent: None,
         host_satisfiable_admission: !d.approve_on_redeem,

@@ -772,18 +772,43 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             let enrollment_proof =
                 EnrollmentProof::sign(&ticket, &token, proof.statement.device, &key).unwrap();
             let claim = ticket.redeem(&token, &enrollment_proof, NOW).unwrap();
-            let mut decision = ticket::EnrollmentApproval {
-                claim,
+            let authority_key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+            let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+            let root = rtk_identity::OrgRoot::new(org, root_key.verifying_key());
+            let authority_cert = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+                org,
+                authority_key.verifying_key(),
+                NOW,
+                declaration.expiry,
+                &root_key,
+            )
+            .unwrap();
+            let mut decision = ticket::EnrollmentAuthorization {
+                link: declaration.link,
+                org,
+                principal: pending.redemption.principal,
+                device: claim.device,
+                device_key: claim.device_key,
+                mode: claim.mode,
                 device_code_required: false,
                 device_code_approved: false,
                 approver: creator(),
-                authorized: true,
+                issued_at: NOW,
+                expiry: declaration.expiry,
             };
+            let denied = Signed::sign(decision.clone(), &authority_key).unwrap();
             assert!(
-                ticket::approve_enrollment(&declaration, &pending.redemption, &decision, None, NOW)
-                    .is_err()
+                ticket::EnrollmentApproval::verify(&denied, &authority_cert, &root, NOW).is_err()
             );
             decision.device_code_approved = true;
+            let signed = Signed::sign(decision, &authority_key).unwrap();
+            let mut tampered = signed.clone();
+            tampered.statement.device = device();
+            assert!(
+                ticket::EnrollmentApproval::verify(&tampered, &authority_cert, &root, NOW).is_err()
+            );
+            let decision =
+                ticket::EnrollmentApproval::verify(&signed, &authority_cert, &root, NOW).unwrap();
             let grant =
                 ticket::approve_enrollment(&declaration, &pending.redemption, &decision, None, NOW)
                     .unwrap();
