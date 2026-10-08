@@ -2496,11 +2496,11 @@ where
     J: JournalStore + Clone + 'static,
 {
     let record = Arc::new(committed.record);
-    let shared_job = shared.clone();
+    let keys = shared.keys.clone();
     let job_record = record.clone();
     let (seq, generation, burns) = (committed.seq, committed.generation, committed.burns);
     let frames = run_compute(shared, move || {
-        let signer = shared_job.signer();
+        let signer = keys.signer();
         let mut frames = BTreeMap::new();
         for class in classes(&job_record) {
             if let Some(frame) = frame(&signer, space, seq, generation, &job_record, class)? {

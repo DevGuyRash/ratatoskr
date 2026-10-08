@@ -1031,10 +1031,8 @@ where
             None => not_found(),
         };
     }
-    let lookup_shared = shared.clone();
-    let result =
-        crate::space::run_compute(&shared, move || lookup_shared.kt.lookup(identifier.clone()))
-            .await;
+    let kt = shared.kt.clone();
+    let result = crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
     match result {
         Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
             Ok(bytes) => respond(
@@ -1185,11 +1183,9 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
-    let job_shared = shared.clone();
-    let note = crate::space::run_compute(&shared, move || {
-        job_shared.kt.checkpoint(job_shared.keys.kt_log())
-    })
-    .await;
+    let kt = shared.kt.clone();
+    let keys = shared.keys.clone();
+    let note = crate::space::run_compute(&shared, move || kt.checkpoint(keys.kt_log())).await;
     match note {
         Ok(note) => respond(
             StatusCode::OK,

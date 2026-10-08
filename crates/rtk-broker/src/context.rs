@@ -45,7 +45,7 @@ pub struct Caller {
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
     pub(crate) journals: Journals<P, J>,
-    pub(crate) keys: BrokerKeys,
+    pub(crate) keys: Arc<BrokerKeys>,
     pub(crate) limits: Limits,
     pub(crate) rates: RateLimits,
     pub(crate) leases: Leases,
@@ -64,7 +64,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<ConsentManifest>>>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
-    pub(crate) kt: crate::kt::KtLog,
+    pub(crate) kt: Arc<crate::kt::KtLog>,
     pub(crate) blobs: crate::blob::BlobStore,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
     pub(crate) pools: crate::pool::Pools,
@@ -86,11 +86,7 @@ where
     }
 
     pub(crate) fn signer(&self) -> Signer<'_> {
-        Signer {
-            broker: self.keys.broker_id(),
-            key: self.keys.signing(),
-            franking: self.keys.franking(),
-        }
+        self.keys.signer()
     }
 
     /// The serialization lock of a non-space scope (authority events of one scope are

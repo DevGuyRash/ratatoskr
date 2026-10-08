@@ -293,7 +293,7 @@ where
         };
         let shared = Arc::new(Shared {
             journals,
-            keys: self.keys,
+            keys: Arc::new(self.keys),
             limits: self.limits,
             rates: self.rates,
             leases: self.leases,
@@ -312,7 +312,7 @@ where
             consent: Default::default(),
             scope_locks: Default::default(),
             spaces: Default::default(),
-            kt,
+            kt: Arc::new(kt),
             blobs,
             federation,
             pools: crate::pool::Pools::new(

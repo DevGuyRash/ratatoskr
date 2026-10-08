@@ -105,6 +105,10 @@ pub struct Identity {
 }
 
 impl Org {
+    /// Sign an enrollment certificate, including deliberately invalid issuer bindings in tests.
+    pub fn sign_enrollment(&self, certificate: DeviceCertificate) -> Signed<DeviceCertificate> {
+        Signed::sign(certificate, &self.authority).unwrap()
+    }
     pub fn principal_status(
         &self,
         principal: PrincipalId,

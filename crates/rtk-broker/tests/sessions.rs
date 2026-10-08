@@ -326,9 +326,15 @@ async fn channel_bindings(env: Env) {
 /// device ID is not that member.
 async fn device_authentication(env: Env) {
     let other_org = Org::new(false);
+    let mut anchor = env.org.anchor.clone();
+    // A bundle may contain another org's authority certificate. Its presence in the file
+    // must not confer authority under this org's pinned root.
+    anchor
+        .authorities
+        .extend(other_org.anchor.authorities.clone());
     let broker = env
         .start(Start {
-            trust: Some(vec![env.org.anchor.clone(), other_org.anchor.clone()]),
+            trust: Some(vec![anchor, other_org.anchor.clone()]),
             ..Start::default()
         })
         .await;
@@ -380,6 +386,19 @@ async fn device_authentication(env: Env) {
             .err(),
         Some(Outcome::NotAdmitted),
         "another org's enrollment service admits only its own principals"
+    );
+    let mut claimed = cross_org.certificate.statement.clone();
+    claimed.admitted_by = rtk_proto::Admitter::OrgEnrollment(env.org.id);
+    let false_issuer = Identity {
+        certificate: other_org.sign_enrollment(claimed),
+        ..same_device.clone()
+    };
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &false_issuer, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted),
+        "the device signer must be certified by the credential's org root"
     );
     let reply = member
         .call(&message(&member_id, space, 1, &Spec::text(), b"still ours"))

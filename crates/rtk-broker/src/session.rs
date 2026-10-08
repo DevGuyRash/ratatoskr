@@ -280,7 +280,7 @@ impl Sessions {
             Ok(statement.clone())
         })
         .await?;
-        let credential = verify_credential(shared, &prove.credential, now)?;
+        let credential = verify_credential(shared, &prove.credential, now).await?;
         if credential.principal_id != certificate.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
@@ -421,7 +421,7 @@ impl Sessions {
         J: JournalStore + Clone + 'static,
     {
         let now = shared.now();
-        let verified = verify_credential(shared, &credential, now)?;
+        let verified = verify_credential(shared, &credential, now).await?;
         let statement = certificate.statement.clone();
         if verified.principal_id != statement.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -549,7 +549,7 @@ impl Sessions {
     }
 }
 
-pub(crate) fn verify_credential<P, J>(
+pub(crate) async fn verify_credential<P, J>(
     shared: &Shared<P, J>,
     credential: &Signed<rtk_proto::PrincipalCredential>,
     now: Timestamp,
@@ -560,16 +560,21 @@ where
 {
     let anchor = shared
         .anchor(credential.statement.org)
+        .cloned()
         .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
-    let root = OrgRoot::new(anchor.org, anchor.root);
-    for authority in &anchor.authorities {
-        if let Ok(verified) =
-            rtk_identity::verify_principal_credential(credential, authority, &root, now)
-        {
-            return Ok(verified);
+    let credential = credential.clone();
+    run_compute(shared, move || {
+        let root = OrgRoot::new(anchor.org, anchor.root);
+        for authority in &anchor.authorities {
+            if let Ok(verified) =
+                rtk_identity::verify_principal_credential(&credential, authority, &root, now)
+            {
+                return Ok(verified);
+            }
         }
-    }
-    Err(BrokerError::refused(Outcome::NotAdmitted))
+        Err(BrokerError::refused(Outcome::NotAdmitted))
+    })
+    .await
 }
 
 /// Authenticate a device as one of its principal's admitted devices, with exactly the key its
@@ -598,71 +603,77 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let refused = || BrokerError::refused(Outcome::NotAdmitted);
-    let statement = &certificate.statement;
-    if statement.principal != credential.principal_id {
-        return Err(refused());
-    }
-    let principal = statement.principal;
-    let kt = shared.clone();
-    let entry = run_compute(shared, move || Ok(kt.kt.entry(principal))).await?;
-    if let Some(entry) = &entry
-        && !entry.devices.iter().any(|listed| listed == statement)
-    {
-        return Err(refused());
-    }
-    let listed = entry.is_some() || vouched;
-    match statement.admitted_by {
-        rtk_proto::Admitter::OrgEnrollment(org) => {
-            // The org's enrollment service admits only its own agents and services.
-            if org != credential.org
-                || !matches!(
-                    credential.kind,
-                    rtk_proto::PrincipalKind::Agent | rtk_proto::PrincipalKind::Service
-                )
-            {
-                return Err(refused());
-            }
-            let anchor = shared.anchor(org).ok_or_else(refused)?;
-            anchor
-                .authorities
-                .iter()
-                .any(|authority| {
-                    authority.issued_at <= now
-                        && now < authority.expiry
-                        && certificate.verify(&authority.key).is_ok()
-                })
-                .then_some(())
-                .ok_or_else(refused)
+    let kt = shared.kt.clone();
+    let anchor = shared.anchor(credential.org).cloned();
+    let certificate = certificate.clone();
+    let credential = credential.clone();
+    run_compute(shared, move || {
+        let refused = || BrokerError::refused(Outcome::NotAdmitted);
+        let statement = &certificate.statement;
+        if statement.principal != credential.principal_id {
+            return Err(refused());
         }
-        _ if !listed => Err(refused()),
-        rtk_proto::Admitter::Device(admitter) if admitter == statement.device => {
-            certificate.verify(&statement.device_key)?;
-            Ok(())
+        let principal = statement.principal;
+        let entry = kt.entry(principal);
+        if let Some(entry) = &entry
+            && !entry.devices.iter().any(|listed| listed == statement)
+        {
+            return Err(refused());
         }
-        rtk_proto::Admitter::Device(admitter) => {
-            let key = entry.as_ref().and_then(|entry| {
-                entry
-                    .devices
-                    .iter()
-                    .find(|cert| cert.device == admitter)
-                    .map(|cert| cert.device_key)
-            });
-            match key {
-                Some(key) => {
-                    certificate.verify(&key)?;
-                    Ok(())
+        let listed = entry.is_some() || vouched;
+        match statement.admitted_by {
+            rtk_proto::Admitter::OrgEnrollment(org) => {
+                // The org's enrollment service admits only its own agents and services.
+                if org != credential.org
+                    || !matches!(
+                        credential.kind,
+                        rtk_proto::PrincipalKind::Agent | rtk_proto::PrincipalKind::Service
+                    )
+                {
+                    return Err(refused());
                 }
-                // The home broker checked the admitter's signature against its KT.
-                None if vouched => Ok(()),
-                None => Err(refused()),
+                let anchor = anchor.as_ref().ok_or_else(refused)?;
+                let root = OrgRoot::new(org, anchor.root);
+                anchor
+                    .authorities
+                    .iter()
+                    .any(|authority| {
+                        authority.verify(&root, now).is_ok()
+                            && certificate.verify(&authority.key).is_ok()
+                    })
+                    .then_some(())
+                    .ok_or_else(refused)
             }
+            _ if !listed => Err(refused()),
+            rtk_proto::Admitter::Device(admitter) if admitter == statement.device => {
+                certificate.verify(&statement.device_key)?;
+                Ok(())
+            }
+            rtk_proto::Admitter::Device(admitter) => {
+                let key = entry.as_ref().and_then(|entry| {
+                    entry
+                        .devices
+                        .iter()
+                        .find(|cert| cert.device == admitter)
+                        .map(|cert| cert.device_key)
+                });
+                match key {
+                    Some(key) => {
+                        certificate.verify(&key)?;
+                        Ok(())
+                    }
+                    // The home broker checked the admitter's signature against its KT.
+                    None if vouched => Ok(()),
+                    None => Err(refused()),
+                }
+            }
+            // The recovery signer's key is not published; the KT listing (or the home broker)
+            // vouches for the admission.
+            rtk_proto::Admitter::RecoverySigner(signer) if signer == principal => Ok(()),
+            rtk_proto::Admitter::RecoverySigner(_) => Err(refused()),
         }
-        // The recovery signer's key is not published; the KT listing (or the home broker)
-        // vouches for the admission.
-        rtk_proto::Admitter::RecoverySigner(signer) if signer == principal => Ok(()),
-        rtk_proto::Admitter::RecoverySigner(_) => Err(refused()),
-    }
+    })
+    .await
 }
 
 impl Session {
@@ -1085,13 +1096,13 @@ impl Outbox {
             .iter()
             .find(|(_, _, record, _)| removes(record, recipient.device))
             .map(|(seq, ..)| *seq);
-        let signer_shared = shared.clone();
+        let keys = shared.keys.clone();
         let frames = if wanted.is_empty() {
             Vec::new()
         } else {
             let wanted = Arc::new(wanted);
             run_compute(shared, move || {
-                let signer = signer_shared.signer();
+                let signer = keys.signer();
                 let mut frames = Vec::with_capacity(wanted.len());
                 for (seq, generation, record, class) in wanted.iter() {
                     if let Some(frame) = frame(&signer, space, *seq, *generation, record, *class)? {
@@ -1863,10 +1874,10 @@ where
         }
     }
     let space = read.space;
-    let signer_shared = shared.clone();
+    let keys = shared.keys.clone();
     let wanted = Arc::new(wanted);
     let mut frames = run_compute(shared, move || {
-        let signer = signer_shared.signer();
+        let signer = keys.signer();
         let mut frames = Vec::new();
         for (seq, generation, record, class) in wanted.iter() {
             if let Some(frame) = frame(&signer, space, *seq, *generation, record, *class)? {

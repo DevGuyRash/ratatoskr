@@ -72,6 +72,14 @@ impl BrokerKeys {
         &self.signing
     }
 
+    pub(crate) fn signer(&self) -> crate::wire::Signer<'_> {
+        crate::wire::Signer {
+            broker: self.broker_id(),
+            key: self.signing(),
+            franking: self.franking(),
+        }
+    }
+
     pub(crate) fn franking(&self) -> &BrokerFrankingKey {
         &self.franking
     }
