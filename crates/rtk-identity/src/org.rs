@@ -36,6 +36,7 @@ pub struct OrgRoot {
     compromised_since: Option<Timestamp>,
     signer_threshold: u8,
     identity_authorities: BTreeMap<[u8; 32], IdentityAuthorityKeyCertificate>,
+    namespace: Option<String>,
 }
 
 impl OrgRoot {
@@ -49,12 +50,43 @@ impl OrgRoot {
             compromised_since: None,
             signer_threshold: 1,
             identity_authorities: BTreeMap::new(),
+            namespace: None,
         }
     }
 
     /// Organization identifier.
     pub fn org(&self) -> OrgId {
         self.org
+    }
+
+    /// Namespace cryptographically bound to this pinned org root (F4).
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
+    }
+
+    /// Pins an org's domain assertion under its already pinned root. A domain cannot be
+    /// relabeled by an online authority or a broker; changing orgs requires a new principal.
+    pub fn pin_namespace(
+        &mut self,
+        signed: &rtk_proto::Signed<OrgNamespace>,
+    ) -> Result<(), IdentityError> {
+        let binding = signed
+            .verify(&self.key)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        let normalized = crate::normalize_handle(&format!("namespace@{}", binding.domain))?;
+        if self.compromised
+            || binding.org != self.org
+            || binding.root_generation != self.generation
+            || normalized.org != binding.domain
+            || self
+                .namespace
+                .as_ref()
+                .is_some_and(|domain| *domain != binding.domain)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.namespace = Some(binding.domain.clone());
+        Ok(())
     }
 
     /// Pinned public key.
@@ -152,6 +184,22 @@ impl OrgRoot {
         self.compromised_since = None;
         self.identity_authorities.clear();
         Ok(())
+    }
+}
+
+pub const ORG_NAMESPACE: StatementClass =
+    StatementClass::new("ratatoskr.identity.org-namespace", KeyClass::OrgRoot);
+
+/// The org-ID/domain association verified against a client's pinned root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgNamespace {
+    pub org: OrgId,
+    pub domain: String,
+    pub root_generation: u64,
+}
+impl Statement for OrgNamespace {
+    fn statement_class(&self) -> StatementClass {
+        ORG_NAMESPACE
     }
 }
 

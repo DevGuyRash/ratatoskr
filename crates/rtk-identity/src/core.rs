@@ -678,6 +678,12 @@ pub fn verify_principal_credential(
     {
         return Err(IdentityError::NotAdmitted);
     }
+    if let Some(handle) = &credential.handle {
+        let handle = crate::normalize_handle(handle)?;
+        if root.namespace() != Some(handle.org.as_str()) {
+            return Err(IdentityError::PolicyDenied);
+        }
+    }
     Ok(credential)
 }
 

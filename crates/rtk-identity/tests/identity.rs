@@ -1355,7 +1355,17 @@ fn handles_are_bounded_org_pinned_and_never_reused() {
     let mut rng = SeededRng::from_u64(6);
     let org = rtk_types::OrgId::from_bytes([80; 16]);
     let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    let root = OrgRoot::new(org, root.verifying_key());
+    let namespace_binding = Signed::sign(
+        OrgNamespace {
+            org,
+            domain: "org.example".into(),
+            root_generation: 0,
+        },
+        &root,
+    )
+    .unwrap();
+    let mut root = OrgRoot::new(org, root.verifying_key());
+    root.pin_namespace(&namespace_binding).unwrap();
     let mut namespace = HandleNamespace::new("org.example", &root).unwrap();
     let principal = PrincipalId::from_bytes([40; 16]);
     namespace.issue("ALICE@org.example", principal).unwrap();

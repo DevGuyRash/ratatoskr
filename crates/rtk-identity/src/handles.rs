@@ -126,6 +126,17 @@ pub enum HandleResolution {
     Retired { forward: Option<HandleForward> },
 }
 
+impl HandleResolution {
+    /// Retired handles always expose the PRD's typed outcome, even when an explicitly opted-in
+    /// forward is attached. A forward is explanatory data, never a silent reassignment.
+    pub fn outcome(&self) -> Option<rtk_types::Outcome> {
+        match self {
+            Self::Retired { .. } => Some(rtk_types::Outcome::HandleRetired),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct HandleRecord {
     handle: Handle,
@@ -142,13 +153,13 @@ pub struct HandleNamespace<'a> {
 }
 
 impl<'a> HandleNamespace<'a> {
-    /// Creates a namespace after the caller has verified the org against its pinned root.
+    /// Creates a namespace only for the domain signed under the pinned root.
     pub fn new(org: impl Into<String>, org_root: &'a OrgRoot) -> Result<Self, IdentityError> {
         let org = org.into();
         if org.is_empty() || org.contains('@') || org != org.to_ascii_lowercase() {
             return Err(IdentityError::Invalid("handle org"));
         }
-        if org_root.is_compromised() {
+        if org_root.is_compromised() || org_root.namespace() != Some(org.as_str()) {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(Self {
@@ -235,8 +246,11 @@ impl<'a> HandleNamespace<'a> {
         let old_handle = self.parse_own(old)?;
         let new_handle = self.parse_own(new)?;
         let Some(old_record) = self.records.get(&old_handle.as_str()) else {
-            return Err(IdentityError::HandleRetired);
+            return Err(IdentityError::NotAdmitted);
         };
+        if matches!(old_record.status, HandleStatus::Retired { .. }) {
+            return Err(IdentityError::HandleRetired);
+        }
         if old_record.status != HandleStatus::Issued(principal) {
             return Err(IdentityError::PolicyDenied);
         }
@@ -288,7 +302,9 @@ impl<'a> HandleNamespace<'a> {
         now: Timestamp,
         duration: DurationMs,
     ) -> Result<(), IdentityError> {
-        if duration > DurationMs::from_days(90) || successor_org.is_empty() {
+        // Cross-org forwarding requires the two authenticated controller directions and the
+        // signed, absolute opt-in deadline supplied to publish_successor_forward.
+        if duration > DurationMs::from_days(90) || successor_org != self.org {
             return Err(IdentityError::PolicyDenied);
         }
         let handle = self.parse_own(old)?;
@@ -309,6 +325,49 @@ impl<'a> HandleNamespace<'a> {
             }
             _ => Err(IdentityError::PolicyDenied),
         }
+    }
+
+    /// Publishes a cross-org forward from a verified two-way successor statement. Replaying
+    /// the statement never extends its signed deadline; the old handle remains retired.
+    pub fn publish_successor_forward(
+        &mut self,
+        old: &str,
+        successor: &crate::successor::VerifiedSuccessorAttestation,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let statement = successor.statement();
+        let handle = self.parse_own(old)?;
+        let Some(until) = statement.forward_until else {
+            return Err(IdentityError::PolicyDenied);
+        };
+        if successor.verified_at() != now
+            || statement.from_org != self.org_root.org()
+            || statement.from_handle != handle.as_str()
+            || now >= until
+            || now >= statement.expiry
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let record = self
+            .records
+            .get_mut(&handle.as_str())
+            .ok_or(IdentityError::NotAdmitted)?;
+        let HandleStatus::Retired {
+            former_principal: Some(principal),
+            forward,
+        } = &mut record.status
+        else {
+            return Err(IdentityError::PolicyDenied);
+        };
+        if *principal != statement.from_principal {
+            return Err(IdentityError::PolicyDenied);
+        }
+        *forward = Some(HandleForward {
+            principal: statement.to_principal,
+            org: normalize_handle(&statement.to_handle)?.org,
+            until,
+        });
+        Ok(())
     }
 
     /// Resolves an exact handle.  Invalid, reserved and unissued values are uniform `NotFound`.

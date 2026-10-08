@@ -40,6 +40,7 @@ mod pairing;
 mod principal_key;
 mod recovery;
 mod rotation;
+mod successor;
 mod workspace;
 
 pub use admission::{
@@ -76,8 +77,8 @@ pub use handles::{
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use org::{
-    IdentityAuthorityKeyCertificate, OrgRoot, RootCompromiseStatement, SignedOrgRootRotation,
-    check_external_binding_lifetime,
+    IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, RootCompromiseStatement,
+    SignedOrgRootRotation, check_external_binding_lifetime,
 };
 pub use pairing::pairing;
 pub use principal_key::*;
@@ -93,6 +94,7 @@ pub use rotation::{
     RevocationEffects, RevocationRecord, RevocationTarget, StatementStatus, classify_statement,
     require_role, revocation_effects, role_allowed, verify_openpgp_binding_evidence,
 };
+pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};
 
 // Re-export the canonical wire records downstream identity consumers need.  The identity crate
