@@ -743,16 +743,18 @@ fn evaluate_kind(snapshot: &PolicySnapshot, action: &Action) -> KindResult {
             let result = evaluated.map_err(|e| e.outcome());
             let decision = match &result {
                 Ok(v) => match &v.verdict {
-                    rtk_policy::LinkVerdict::NotAvailable => {
+                    rtk_policy::LinkVerdict::NotAvailable
+                    | rtk_policy::LinkVerdict::NotHostProof => {
                         Decision::Refused(Outcome::UnsupportedForReachClass)
                     }
-                    rtk_policy::LinkVerdict::NotHostProof
+                    rtk_policy::LinkVerdict::PreferredHolderBound
                     | rtk_policy::LinkVerdict::NotProvided
                     | rtk_policy::LinkVerdict::Impossible
                     | rtk_policy::LinkVerdict::Forbidden(_) => {
                         Decision::Refused(Outcome::PolicyDenied)
                     }
-                    _ => Decision::Allowed,
+                    rtk_policy::LinkVerdict::SafeOnOpeningPath
+                    | rtk_policy::LinkVerdict::LabeledDowngrade(_) => Decision::Allowed,
                 },
                 Err(o) => Decision::Refused(o.clone()),
             };

@@ -45,11 +45,27 @@ fn approval_input(a: &Action) -> ApprovalInput {
     }
 }
 #[test]
-fn non_executable_link_verdicts_are_never_success() {
+fn link_creation_refusals_match_reader_capability_and_driver_contract() {
     for (request, expected) in [
         (
             LinkRequest {
                 reader: ReachClass::R0,
+                ..link()
+            },
+            Outcome::UnsupportedForReachClass,
+        ),
+        (
+            LinkRequest {
+                level: LinkLevel::L2,
+                reader: ReachClass::R1,
+                ..link()
+            },
+            Outcome::UnsupportedForReachClass,
+        ),
+        (
+            LinkRequest {
+                level: LinkLevel::L3,
+                holder_bound: true,
                 ..link()
             },
             Outcome::PolicyDenied,
@@ -82,6 +98,20 @@ fn non_executable_link_verdicts_are_never_success() {
         let report = evaluate(&snapshot(), &a);
         assert_eq!(report.decision, Decision::Refused(expected));
     }
+}
+
+#[test]
+fn link_expiry_is_checked_at_the_named_snapshot_time() {
+    let mut s = snapshot();
+    let mut a = action();
+    a.kind = ActionKind::Link(link());
+    s.now = Timestamp::from_millis(10_000);
+    let mut execution_request = link();
+    execution_request.now = s.now;
+    let expected = rtk_policy::evaluate_link(&s.registry, &execution_request)
+        .unwrap_err()
+        .outcome();
+    assert_eq!(evaluate(&s, &a).action, Decision::Refused(expected));
 }
 #[test]
 fn space_approval_requirement_is_not_ignored_by_an_ordinary_operation() {
