@@ -1303,7 +1303,7 @@ async fn three_members(
         let mut grants = vec![];
         let mut leases = std::collections::BTreeMap::new();
         for &(cell, release, commitment) in releases {
-            if !leases.contains_key(&cell) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = leases.entry(cell) {
                 let lease = a
                     .takeover_cell(f.command(TakeoverCell {
                         cell: CellId([cell; 32]),
@@ -1314,7 +1314,7 @@ async fn three_members(
                     }))
                     .await
                     .unwrap();
-                leases.insert(cell, lease);
+                entry.insert(lease);
             }
             let lease = &leases[&cell];
             let request = Signed::sign(
