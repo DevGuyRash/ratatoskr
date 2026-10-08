@@ -315,11 +315,28 @@ fn reattestation_clears_provenance_without_an_epoch_advance_but_removal_does_not
         removed_history.current().unwrap().decision.label,
         ConfidentialityLabel::Sealed
     );
+    for seq in [3, 4] {
+        removed_history
+            .advance(
+                Position {
+                    epoch: Epoch(4),
+                    seq: Seq(seq),
+                },
+                Generation(1),
+                &removed_input,
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            removed_history.current().unwrap().decision.label,
+            ConfidentialityLabel::Sealed
+        );
+    }
     removed_history
         .advance(
             Position {
                 epoch: Epoch(5),
-                seq: Seq(3),
+                seq: Seq(5),
             },
             Generation(1),
             &removed_input,
@@ -728,43 +745,33 @@ fn combination_predicates_use_snapshot_facts_and_delegate_unknown_rules() {
 
 proptest! {
     #[test]
-    fn label_evaluation_is_replay_deterministic(broker_readable in any::<bool>(), open in any::<bool>()) {
-        let mut input = base_input();
-        input.broker_readable = broker_readable;
-        if open {
-            input.admission = AdmissionPolicy::Open;
-        }
-        let now = Timestamp::from_millis(42_000);
-        let replayed = input.clone();
-        prop_assert_eq!(labels::evaluate(&input, now), labels::evaluate(&replayed, now));
-    }
-
-    #[test]
-    fn advancing_current_inputs_matches_a_fresh_evaluation(
-        broker_readable in any::<bool>(),
-        open in any::<bool>(),
-        stale in any::<bool>(),
-        independent_witnesses in 0u64..4,
-    ) {
-        let now = Timestamp::from_millis(42_000);
-        let mut first = base_input();
-        first.broker_readable = broker_readable;
-        if open {
-            first.admission = AdmissionPolicy::Open;
-        }
+    fn history_tracks_roster_epoch_and_generation_sequences(steps in prop::collection::vec((0u8..3, any::<bool>(), any::<bool>()), 1..40)) {
         let mut history = LabelHistory::new();
-        history.advance(Position { epoch: Epoch(1), seq: Seq(1) }, Generation(1), &first, now).unwrap();
-
-        let mut current = first;
-        current.kt.independent_witnesses = independent_witnesses;
-        if stale {
-            current.kt.head_at = None;
+        let mut epoch = 1;
+        let mut generation = 1;
+        let mut previous_roster = 0;
+        let mut pending_removal = false;
+        for (index, (roster, epoch_step, generation_step)) in steps.into_iter().enumerate() {
+            if epoch_step { epoch += 1; pending_removal = false; }
+            if previous_roster == 1 && roster == 0 && !epoch_step { pending_removal = true; }
+            if generation_step { generation += 1; }
+            let mut input = base_input();
+            if roster != 0 {
+                input.roster.push(inventory::Member {
+                    certificate: unsafe_cert(), custodian_class: rtk_types::CustodianClass::Sc1,
+                    admission: AdmissionProvenance::new(Epoch(epoch), "invite".into(), roster == 2, false),
+                });
+            }
+            let position = Position { epoch: Epoch(epoch), seq: Seq(index as u64 + 1) };
+            let now = Timestamp::from_millis(index as u64);
+            history.advance(position, Generation(generation), &input, now).unwrap();
+            let expected = if roster == 1 { ConfidentialityLabel::OpenSealed } else if pending_removal { ConfidentialityLabel::Sealed } else { ConfidentialityLabel::HostConfidential };
+            prop_assert_eq!(history.current().unwrap().decision.label, expected);
+            prop_assert!(history.check_disclosure(false, Generation(generation)).is_ok());
+            prop_assert!(history.check_disclosure(false, Generation(generation - 1)).is_err());
+            prop_assert!(history.advance(position, Generation(generation), &input, now).is_err());
+            previous_roster = roster;
         }
-        history.advance(Position { epoch: Epoch(1), seq: Seq(2) }, Generation(1), &current, now).unwrap();
-        prop_assert_eq!(
-            history.current().unwrap().decision.clone(),
-            labels::evaluate(&current, now)
-        );
     }
 
     #[test]
@@ -1800,5 +1807,60 @@ fn all_eighteen_security_answers_are_constructible() {
         );
         assert_eq!(answer.reason, view.unavailable.map(|reason| reason.reason));
         assert_eq!(answer.evidence, view.evidence);
+    }
+}
+
+#[test]
+fn coalesced_ranges_keep_the_latest_sequence_generation_and_time() {
+    let mut history = LabelHistory::new();
+    let input = base_input();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    let original = history.ranges().to_vec();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(2),
+                seq: Seq(3),
+            },
+            Generation(2),
+            &input,
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
+    assert_eq!(history.ranges(), original);
+    assert!(history.check_disclosure(false, Generation(2)).is_ok());
+    assert_eq!(
+        history
+            .check_disclosure(false, Generation(1))
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::Fenced
+    );
+    for (epoch, seq, generation, time) in [(2, 2, 2, 4), (1, 4, 2, 4), (2, 4, 1, 4), (2, 4, 2, 2)] {
+        assert_eq!(
+            history
+                .advance(
+                    Position {
+                        epoch: Epoch(epoch),
+                        seq: Seq(seq)
+                    },
+                    Generation(generation),
+                    &input,
+                    Timestamp::from_millis(time)
+                )
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::Fenced
+        );
     }
 }

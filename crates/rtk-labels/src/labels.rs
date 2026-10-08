@@ -319,6 +319,9 @@ pub enum ExposureRecord {
 pub struct LabelHistory {
     ranges: Vec<HistoryRecord>,
     exposures: Vec<ExposureRecord>,
+    /// Latest observed state, even when the label range coalesces.
+    last_advance: Option<(Position, Generation, Timestamp)>,
+    regain_after_epoch: Option<Epoch>,
 }
 impl LabelHistory {
     pub fn new() -> Self {
@@ -330,8 +333,12 @@ impl LabelHistory {
     pub fn exposures(&self) -> &[ExposureRecord] {
         &self.exposures
     }
+    /// The current range; its generation and position name the beginning of that range.
     pub fn current(&self) -> Option<&HistoryRecord> {
         self.ranges.last()
+    }
+    pub fn current_generation(&self) -> Option<Generation> {
+        self.last_advance.map(|(_, generation, _)| generation)
     }
     /// Apply an observed sequenced state. A driver cannot replace an earlier range through this API.
     pub fn advance(
@@ -343,21 +350,25 @@ impl LabelHistory {
     ) -> Result<&HistoryRecord, Error> {
         let mut decision = evaluate(input, now);
         let weakening_devices = weakening_devices(input);
-        if let Some(previous) = self.current() {
-            if from.seq <= previous.from.seq
-                || from.epoch < previous.from.epoch
-                || generation < previous.generation
-                || now < previous.at
+        let mut regain_after_epoch = self.regain_after_epoch.filter(|epoch| from.epoch <= *epoch);
+        if let Some((position, previous_generation, at)) = self.last_advance {
+            if from.seq <= position.seq
+                || from.epoch < position.epoch
+                || generation < previous_generation
+                || now < at
             {
                 return Err(Error::new(
                     Outcome::Fenced,
                     "label history must advance monotonically",
                 ));
             }
+            let previous = self
+                .current()
+                .ok_or_else(|| Error::invalid("empty label history"))?;
             if previous.decision.label == ConfidentialityLabel::HostConfidential
                 && decision.label != ConfidentialityLabel::HostConfidential
                 && input.host_readable_exports_enabled
-                && generation <= previous.generation
+                && generation <= previous_generation
             {
                 return Err(Error::prohibited("PC-05"));
             }
@@ -367,19 +378,20 @@ impl LabelHistory {
                     .iter()
                     .any(|member| member.certificate.device == *device)
             });
-            if decision.label == ConfidentialityLabel::HostConfidential
-                && previous.decision.label != ConfidentialityLabel::HostConfidential
-                && removed_weakening_device
-                && from.epoch <= previous.from.epoch
-            {
-                decision.label = ConfidentialityLabel::Sealed;
-                decision.open_paths.push(OpenPath {
-                    path: None,
-                    description: "MLS epoch must advance after removal of the weakening cause"
-                        .into(),
-                });
+            if removed_weakening_device && from.epoch == position.epoch {
+                regain_after_epoch = Some(from.epoch);
             }
         }
+        if decision.label == ConfidentialityLabel::HostConfidential && regain_after_epoch.is_some()
+        {
+            decision.label = ConfidentialityLabel::Sealed;
+            decision.open_paths.push(OpenPath {
+                path: None,
+                description: "MLS epoch must advance after removal of the weakening cause".into(),
+            });
+        }
+        self.last_advance = Some((from, generation, now));
+        self.regain_after_epoch = regain_after_epoch;
         let should_coalesce = self.current().is_some_and(|previous| {
             previous.decision == decision
                 && previous.host_exports_enabled == input.host_readable_exports_enabled
@@ -410,7 +422,7 @@ impl LabelHistory {
         let current = self
             .current()
             .ok_or_else(|| Error::new(Outcome::PolicyInputStale, "no sequenced label"))?;
-        if generation != current.generation {
+        if Some(generation) != self.current_generation() {
             return Err(Error::new(
                 Outcome::Fenced,
                 "disclosure uses another policy generation",
