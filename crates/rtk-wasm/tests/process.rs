@@ -6,7 +6,10 @@ use rtk_wasm::{ipc::*, *};
 use std::{process::Stdio, sync::Arc};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-struct ProjectionGate { count: std::sync::atomic::AtomicU8, signal: std::sync::Mutex<std::os::unix::net::UnixStream> }
+struct ProjectionGate {
+    count: std::sync::atomic::AtomicU8,
+    signal: std::sync::Mutex<std::os::unix::net::UnixStream>,
+}
 impl HostGateway for ProjectionGate {
     fn http_outcome(
         &self,
@@ -101,7 +104,9 @@ fn isolated_child() {
         let stream = stream.expect("authenticated supervisor");
         assert_ne!(stream.peer_credentials().pid, Some(std::process::id()));
         let signal = std::os::unix::net::UnixStream::connect("/ipc/signal").unwrap();
-        signal.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        signal
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
         let isolated = IsolatedProcess::from_authenticated_supervisor(&stream).unwrap();
         // These marker paths are deliberately bind-mounted into the child. The host's
         // own filter, not just bwrap hiding them, must refuse opening all of them.
@@ -109,14 +114,17 @@ fn isolated_child() {
             assert!(std::fs::read(path).is_err());
         }
         let services = HostServices {
-            gateway: Some(Arc::new(ProjectionGate { count: std::sync::atomic::AtomicU8::new(0), signal: std::sync::Mutex::new(signal) })),
+            gateway: Some(Arc::new(ProjectionGate {
+                count: std::sync::atomic::AtomicU8::new(0),
+                signal: std::sync::Mutex::new(signal),
+            })),
             async_runtime: Some(tokio::runtime::Handle::current()),
             ..HostServices::default()
         };
         run_host_loop(
             stream,
             tokens,
-            Arc::new(WasmiHost::new()),
+            Arc::from(select_runtime(&std::env::var("RTK_TEST_RUNTIME").unwrap()).unwrap()),
             signer().verifying_key(),
             services,
             isolated,
@@ -149,6 +157,7 @@ async fn collect(
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
+    for runtime in test_runtime_names() {
     let tmp = tempfile::tempdir().unwrap();
     let socket_dir = tmp.path().join("ipc");
     std::fs::create_dir(&socket_dir).unwrap();
@@ -165,6 +174,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         .join(":");
     let exe = std::env::current_exe().unwrap();
     let mut child = tokio::process::Command::new("bwrap")
+        .env("RTK_TEST_RUNTIME", runtime)
         .args([
             "--unshare-user",
             "--unshare-pid",
@@ -284,7 +294,10 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
     assert!(declaration.destinations.contains("logs.example"));
     let mut wrong_declaration = declaration.clone();
     wrong_declaration.destinations.clear();
-    assert!(matches!(exchange(&mut stream, Command::Declare(wrong_declaration)).await, Response::Refused(_)));
+    assert!(matches!(
+        exchange(&mut stream, Command::Declare(wrong_declaration)).await,
+        Response::Refused(_)
+    ));
     let body = || InvocationInput::Endpoint {
         header: None,
         plaintext: zeroize::Zeroizing::new(b"private message".to_vec()),
@@ -333,8 +346,14 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         Response::Completed(reply) => {
             assert_eq!(reply.value, 15);
             assert_eq!(reply.logs_for_export("logs.example").unwrap(), &["hello"]);
-            assert_eq!(reply.logs_for_export("other.example").unwrap_err().outcome(), Outcome::PolicyDenied);
-        },
+            assert_eq!(
+                reply
+                    .logs_for_export("other.example")
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+        }
         _ => panic!("invocation failed"),
     }
 
@@ -419,7 +438,10 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         Response::Started(_)
     ));
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(std::time::Duration::from_secs(2), signal.read_u8()).await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), signal.read_u8())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -451,6 +473,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         .unwrap()
         .unwrap();
     assert!(status.success());
+    }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_process_or_unavailable_sandbox_is_capability_absent() {

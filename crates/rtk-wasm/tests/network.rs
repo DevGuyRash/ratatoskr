@@ -278,8 +278,10 @@ async fn call(inst: &ExtensionInstance) -> Result<InvocationResult> {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn pinned_tls_request_is_journaled_and_dns_changes_are_revalidated() {
-    if !isolate_test("pinned_tls_request_is_journaled_and_dns_changes_are_revalidated").await { return; }
-    for host in runtimes() {
+    if !isolate_test("pinned_tls_request_is_journaled_and_dns_changes_are_revalidated").await {
+        return;
+    }
+    for host in [network_host()] {
         let tls = Tls::new();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!(
@@ -342,7 +344,9 @@ async fn pinned_tls_request_is_journaled_and_dns_changes_are_revalidated() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn origin_private_address_and_external_budgets_fail_closed() {
-    if !isolate_test("origin_private_address_and_external_budgets_fail_closed").await { return; }
+    if !isolate_test("origin_private_address_and_external_budgets_fail_closed").await {
+        return;
+    }
     let tls = Tls::new();
     let origin = "https://sink.test";
     let answers = dns(vec![vec!["127.0.0.1".parse().unwrap()]]);
@@ -353,7 +357,7 @@ async fn origin_private_address_and_external_budgets_fail_closed() {
         async_runtime: Some(tokio::runtime::Handle::current()),
         ..HostServices::default()
     };
-    let host = WasmiHost::new();
+    let host = network_host();
     for destination in [
         "https://other.test/api",
         "https://2130706433/api",
@@ -364,7 +368,7 @@ async fn origin_private_address_and_external_budgets_fail_closed() {
             body: vec![],
             response_limit: 128,
         };
-        let inst = instance(&host, origin, &req, services.clone(), Budgets::default());
+        let inst = instance(&*host, origin, &req, services.clone(), Budgets::default());
         assert!(call(&inst).await.is_err());
     }
     assert_eq!(answers.calls.load(Ordering::SeqCst), 1);
@@ -380,7 +384,7 @@ async fn origin_private_address_and_external_budgets_fail_closed() {
             body: vec![],
             response_limit: 128,
         };
-        let inst = instance(&host, origin, &req, services.clone(), b);
+        let inst = instance(&*host, origin, &req, services.clone(), b);
         assert_eq!(
             call(&inst).await.err().unwrap().outcome(),
             Outcome::ExtensionBudgetExceeded {
@@ -391,7 +395,9 @@ async fn origin_private_address_and_external_budgets_fail_closed() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redirects_and_oversized_responses_are_not_consumed() {
-    if !isolate_test("redirects_and_oversized_responses_are_not_consumed").await { return; }
+    if !isolate_test("redirects_and_oversized_responses_are_not_consumed").await {
+        return;
+    }
     for (response, response_limit) in [
         (
             b"HTTP/1.1 302 Found\r\nlocation: https://elsewhere.test/\r\ncontent-length: 0\r\n\r\n"
@@ -438,7 +444,7 @@ async fn redirects_and_oversized_responses_are_not_consumed() {
             response_limit,
         };
         let inst = instance(
-            &WasmiHost::new(),
+            &*network_host(),
             &origin,
             &req,
             services,
@@ -451,7 +457,9 @@ async fn redirects_and_oversized_responses_are_not_consumed() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swap_preserves_ambiguous_external_effect_and_cancels_socket() {
-    if !isolate_test("swap_preserves_ambiguous_external_effect_and_cancels_socket").await { return; }
+    if !isolate_test("swap_preserves_ambiguous_external_effect_and_cancels_socket").await {
+        return;
+    }
     let tls = Tls::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!(
@@ -484,14 +492,14 @@ async fn swap_preserves_ambiguous_external_effect_and_cancels_socket() {
         body: vec![],
         response_limit: 128,
     };
-    let host = WasmiHost::new();
-    let inst = instance(&host, &origin, &req, services, Budgets::default());
+    let host = network_host();
+    let inst = instance(&*host, &origin, &req, services, Budgets::default());
     let caller = inst.clone();
     let task = tokio::task::spawn_blocking(move || caller.invoke(scope(), InvocationInput::Empty));
     rx.await.unwrap();
     let mut m = manifest([]);
     m.side = Side::Broker;
-    let new = compiled(&host, m, &module(&[], "i32.const 1"));
+    let new = compiled(&*host, m, &module(&[], "i32.const 1"));
     let swapper = inst.clone();
     let report =
         tokio::task::spawn_blocking(move || swapper.hot_swap(new, vec![], None, DurationMs::ZERO))
@@ -511,7 +519,9 @@ async fn swap_preserves_ambiguous_external_effect_and_cancels_socket() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn per_destination_windows_persist_across_calls_and_reset_at_boundary() {
-    if !isolate_test("per_destination_windows_persist_across_calls_and_reset_at_boundary").await { return; }
+    if !isolate_test("per_destination_windows_persist_across_calls_and_reset_at_boundary").await {
+        return;
+    }
     let tls = Tls::new();
     let origin = "https://sink.test";
     let clock = Arc::new(rtk_env::ManualClock::new(Timestamp::UNIX_EPOCH));
@@ -533,7 +543,7 @@ async fn per_destination_windows_persist_across_calls_and_reset_at_boundary() {
         body: vec![],
         response_limit: 16,
     };
-    let inst = instance(&WasmiHost::new(), origin, &req, services, budgets);
+    let inst = instance(&*network_host(), origin, &req, services, budgets);
     assert_eq!(
         call(&inst).await.err().unwrap().outcome(),
         Outcome::JournalUnavailable
@@ -553,7 +563,9 @@ async fn per_destination_windows_persist_across_calls_and_reset_at_boundary() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_acknowledgment_does_not_establish_external_effect_completion() {
-    if !isolate_test("http_acknowledgment_does_not_establish_external_effect_completion").await { return; }
+    if !isolate_test("http_acknowledgment_does_not_establish_external_effect_completion").await {
+        return;
+    }
     let tls = Tls::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!(
@@ -589,7 +601,7 @@ async fn http_acknowledgment_does_not_establish_external_effect_completion() {
         response_limit: 16,
     };
     let instance = instance(
-        &WasmiHost::new(),
+        &*network_host(),
         &origin,
         &req,
         services,
@@ -605,7 +617,9 @@ async fn http_acknowledgment_does_not_establish_external_effect_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn report_slot_is_reserved_before_durable_begin() {
-    if !isolate_test("report_slot_is_reserved_before_durable_begin").await { return; }
+    if !isolate_test("report_slot_is_reserved_before_durable_begin").await {
+        return;
+    }
     let tls = Tls::new();
     let origin = "https://sink.test";
     let (tx, entered) = tokio::sync::oneshot::channel();
@@ -632,7 +646,7 @@ async fn report_slot_is_reserved_before_durable_begin() {
         body: vec![],
         response_limit: 16,
     };
-    let inst = instance(&WasmiHost::new(), origin, &request, services, budgets);
+    let inst = instance(&*network_host(), origin, &request, services, budgets);
     for _ in 0..255 {
         assert!(call(&inst).await.is_err());
     }
@@ -646,7 +660,7 @@ async fn report_slot_is_reserved_before_durable_begin() {
     assert_eq!(journal.next.load(Ordering::SeqCst), 256);
     let mut m = manifest([]);
     m.side = Side::Broker;
-    let new = compiled(&WasmiHost::new(), m, &module(&[], "i32.const 0"));
+    let new = compiled(&*network_host(), m, &module(&[], "i32.const 0"));
     let report = inst.hot_swap(new, vec![], None, DurationMs::ZERO).unwrap();
     assert_eq!(report.effects.len(), 256);
     assert!(inst.usage().unwrap().host_allocation > 0);
@@ -658,7 +672,11 @@ async fn report_slot_is_reserved_before_durable_begin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn uncooperative_native_service_leaves_instance_closed_after_quiesce_timeout() {
-    if !isolate_test("uncooperative_native_service_leaves_instance_closed_after_quiesce_timeout").await { return; }
+    if !isolate_test("uncooperative_native_service_leaves_instance_closed_after_quiesce_timeout")
+        .await
+    {
+        return;
+    }
     let tls = Tls::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!(
@@ -700,7 +718,7 @@ async fn uncooperative_native_service_leaves_instance_closed_after_quiesce_timeo
         response_limit: 16,
     };
     let inst = instance(
-        &WasmiHost::new(),
+        &*network_host(),
         &origin,
         &request,
         services,
@@ -712,7 +730,7 @@ async fn uncooperative_native_service_leaves_instance_closed_after_quiesce_timeo
     entered.await.unwrap();
     let mut m = manifest([]);
     m.side = Side::Broker;
-    let module = compiled(&WasmiHost::new(), m, &module(&[], "i32.const 0"));
+    let module = compiled(&*network_host(), m, &module(&[], "i32.const 0"));
     let swapper = inst.clone();
     let result = tokio::task::spawn_blocking(move || {
         swapper.hot_swap(module, vec![], None, DurationMs::ZERO)
@@ -733,14 +751,16 @@ async fn uncooperative_native_service_leaves_instance_closed_after_quiesce_timeo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn definitive_effects_release_report_slots_without_acknowledgment() {
-    if !isolate_test("definitive_effects_release_report_slots_without_acknowledgment").await { return; }
+    if !isolate_test("definitive_effects_release_report_slots_without_acknowledgment").await {
+        return;
+    }
     let tls = Tls::new();
     let origin = "https://sink.test";
     let journal = Arc::new(Journal::default());
     let mut budgets = Budgets::default();
     budgets.instance.external_requests = 400;
     let inst = instance(
-        &WasmiHost::new(),
+        &*network_host(),
         origin,
         &NetworkRequest {
             destination: format!("{origin}/api"),

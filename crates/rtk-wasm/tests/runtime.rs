@@ -147,7 +147,12 @@ fn handles_close_on_trap_and_logs_are_sanitized() {
         authorize(&instance, [Capability::Log]);
         let out = instance.invoke(scope(), InvocationInput::Empty).unwrap();
         assert_eq!(out.logs()[0].len(), 1024);
-        assert_eq!(out.logs_for_export("undeclared.example").unwrap_err().outcome(), Outcome::PolicyDenied);
+        assert_eq!(
+            out.logs_for_export("undeclared.example")
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
         assert!(!out.logs()[0].chars().any(char::is_control));
         assert!(out.logs()[0].starts_with("hello??"));
     }
@@ -437,19 +442,48 @@ fn compile_bytes(bytes: Vec<u8>) -> Result<CompiledExtension> {
 #[test]
 fn differential_structural_and_resource_corpus() {
     let cases = [
-        (r#"(module (func $f (param i32) (result i32) local.get 0 i32.eqz if (result i32) i32.const 7 else local.get 0 i32.const 1 i32.sub call $f end) (func (export "run") (result i32) i32.const 16 call $f))"#, Ok(7)),
-        (r#"(module (func $f (result i32) call $f) (func (export "run") (result i32) call $f))"#, Err(Outcome::Failed)),
-        (r#"(module (memory (export "memory") 1 2) (func (export "run") (result i32) i32.const 1 memory.grow drop memory.size))"#, Ok(2)),
-        (r#"(module (memory (export "memory") 1) (func (export "run") (result i32) i32.const 0 i32.const 42 i32.const 8 memory.fill i32.const 16 i32.const 0 i32.const 8 memory.copy i32.const 16 i32.load8_u))"#, Ok(42)),
-        (r#"(module (type $t (func (result i32))) (table 1 2 funcref) (func $f (result i32) i32.const 9) (elem (i32.const 0) $f) (func (export "run") (result i32) i32.const 1 ref.null func i32.const 1 table.fill i32.const 0 call_indirect (type $t)))"#, Err(Outcome::Failed)),
-        (r#"(module (type $t (func (result i32))) (table 1 funcref) (func $f (param i32) (result i32) local.get 0) (elem (i32.const 0) $f) (func (export "run") (result i32) i32.const 0 call_indirect (type $t)))"#, Err(Outcome::Failed)),
-        (r#"(module (table 1 2 funcref) (func (export "run") (result i32) ref.null func i32.const 1 table.grow drop table.size))"#, Ok(2)),
-        (r#"(module (func (export "run") (result i32) (loop $l br $l) i32.const 0))"#, Err(Outcome::ExtensionBudgetExceeded { axis: MeterAxis::Fuel })),
+        (
+            r#"(module (func $f (param i32) (result i32) local.get 0 i32.eqz if (result i32) i32.const 7 else local.get 0 i32.const 1 i32.sub call $f end) (func (export "run") (result i32) i32.const 16 call $f))"#,
+            Ok(7),
+        ),
+        (
+            r#"(module (func $f (result i32) call $f) (func (export "run") (result i32) call $f))"#,
+            Err(Outcome::Failed),
+        ),
+        (
+            r#"(module (memory (export "memory") 1 2) (func (export "run") (result i32) i32.const 1 memory.grow drop memory.size))"#,
+            Ok(2),
+        ),
+        (
+            r#"(module (memory (export "memory") 1) (func (export "run") (result i32) i32.const 0 i32.const 42 i32.const 8 memory.fill i32.const 16 i32.const 0 i32.const 8 memory.copy i32.const 16 i32.load8_u))"#,
+            Ok(42),
+        ),
+        (
+            r#"(module (type $t (func (result i32))) (table 1 2 funcref) (func $f (result i32) i32.const 9) (elem (i32.const 0) $f) (func (export "run") (result i32) i32.const 1 ref.null func i32.const 1 table.fill i32.const 0 call_indirect (type $t)))"#,
+            Err(Outcome::Failed),
+        ),
+        (
+            r#"(module (type $t (func (result i32))) (table 1 funcref) (func $f (param i32) (result i32) local.get 0) (elem (i32.const 0) $f) (func (export "run") (result i32) i32.const 0 call_indirect (type $t)))"#,
+            Err(Outcome::Failed),
+        ),
+        (
+            r#"(module (table 1 2 funcref) (func (export "run") (result i32) ref.null func i32.const 1 table.grow drop table.size))"#,
+            Ok(2),
+        ),
+        (
+            r#"(module (func (export "run") (result i32) (loop $l br $l) i32.const 0))"#,
+            Err(Outcome::ExtensionBudgetExceeded {
+                axis: MeterAxis::Fuel,
+            }),
+        ),
     ];
     for host in runtimes() {
         for (wat, expected) in &cases {
             let instance = install(&*host, manifest([]), wat, Budgets::default());
-            let actual = instance.invoke(scope(), InvocationInput::Empty).map(|v| v.value).map_err(|e| e.outcome());
+            let actual = instance
+                .invoke(scope(), InvocationInput::Empty)
+                .map(|v| v.value)
+                .map_err(|e| e.outcome());
             assert_eq!(&actual, expected, "{:?}: {wat}", host.runtime());
         }
     }

@@ -149,6 +149,7 @@ pub async fn isolate_test(name: &str) -> bool {
         assert!(SUPERVISOR.set(stream).is_ok());
         return true;
     }
+    for runtime in test_runtime_names() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("supervisor.sock");
     let listener = rtk_ipc::UnixIpcListener::bind(
@@ -160,6 +161,7 @@ pub async fn isolate_test(name: &str) -> bool {
     let child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env("RTK_ISOLATED_TEST_SOCKET", &path)
+        .env("RTK_TEST_RUNTIME", runtime)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -188,8 +190,16 @@ pub async fn isolate_test(name: &str) -> bool {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    }
     false
 }
 pub fn isolated_placement() -> Placement {
     Placement::Isolated(*ISOLATED.get().expect("test runs in confined child"))
+}
+
+pub fn test_runtime_names() -> &'static [&'static str] {
+    if cfg!(feature = "wasmtime") { &["wasmi", "wasmtime"] } else { &["wasmi"] }
+}
+pub fn network_host() -> Box<dyn ExtensionHost> {
+    select_runtime(&std::env::var("RTK_TEST_RUNTIME").unwrap()).unwrap()
 }

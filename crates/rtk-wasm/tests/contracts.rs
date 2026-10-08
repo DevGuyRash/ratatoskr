@@ -66,14 +66,35 @@ proptest! {
 fn all_in_process_egress_is_rejected_before_runtime_parsing() {
     for host in runtimes() {
         for (side, placement, caps) in [
-            (Side::Broker, Placement::Broker, vec![Capability::Network { origin: "https://example.com".into() }]),
-            (Side::Endpoint, Placement::Endpoint, vec![Capability::Plaintext, Capability::Output]),
+            (
+                Side::Broker,
+                Placement::Broker,
+                vec![Capability::Network {
+                    origin: "https://example.com".into(),
+                }],
+            ),
+            (
+                Side::Endpoint,
+                Placement::Endpoint,
+                vec![Capability::Plaintext, Capability::Output],
+            ),
         ] {
             let mut m = manifest(caps);
             m.side = side;
             assert!(m.has_egress());
             let package = ExtensionPackage::sign(m, vec![1, 2, 3], &signer()).unwrap();
-            assert_eq!(host.compile(&package, &signer().verifying_key(), sha256(&package.wasm), placement).err().unwrap().outcome(), Outcome::CapabilityAbsent);
+            assert_eq!(
+                host.compile(
+                    &package,
+                    &signer().verifying_key(),
+                    sha256(&package.wasm),
+                    placement
+                )
+                .err()
+                .unwrap()
+                .outcome(),
+                Outcome::CapabilityAbsent
+            );
         }
     }
 }
