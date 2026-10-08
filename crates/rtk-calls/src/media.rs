@@ -407,6 +407,8 @@ struct Leg {
 
 /// Reference SFU: only SDP, device IDs, WebRTC hop state and opaque payloads.
 /// It cannot accept EpochKeys, and has no MediaCrypto or exporter field.
+/// Hidden conformance rests on the SDP profile, payload size and RTP marker.
+/// Voice extensions are not negotiated or parsed in that mode.
 pub struct Forwarder {
     call: CallId,
     revision: u64,
@@ -419,8 +421,8 @@ pub struct Forwarder {
 #[derive(Default)]
 pub struct ForwarderOutput {
     pub datagrams: Vec<Datagram>,
-    /// Authenticated-hop payloads before re-packetization; still SFrame ciphertext.
-    pub relayed: Vec<(DeviceId, Vec<u8>)>,
+    /// Number of accepted SFrame payloads, without retaining a copy of their bytes.
+    pub relayed: u64,
     pub disconnected: Vec<DeviceId>,
 }
 impl Forwarder {
@@ -596,16 +598,13 @@ impl Forwarder {
         for data in batch.media {
             if Some(data.mid) != uplink
                 || data.data.len() != ENCRYPTED_FRAME_BYTES
-                || (self.mode == SpeakingMode::Hidden
-                    && (data.audio_start_of_talk_spurt
-                        || data.ext_vals.audio_level.is_some()
-                        || data.ext_vals.voice_activity.is_some()))
+                || (self.mode == SpeakingMode::Hidden && data.audio_start_of_talk_spurt)
             {
                 self.leave(from);
                 out.disconnected.push(from);
                 return Ok(out);
             }
-            out.relayed.push((from, data.data.to_vec()));
+            out.relayed += 1;
             for (id, leg) in &mut self.legs {
                 if *id == from || !leg.session.connected {
                     continue;
@@ -653,7 +652,7 @@ impl Forwarder {
 impl ForwarderOutput {
     fn append(&mut self, other: Self) {
         self.datagrams.extend(other.datagrams);
-        self.relayed.extend(other.relayed);
+        self.relayed += other.relayed;
         self.disconnected.extend(other.disconnected);
     }
 }

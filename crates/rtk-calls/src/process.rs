@@ -46,10 +46,7 @@ impl State {
         out.datagrams
     }
     fn collect_forwarder(&mut self, out: ForwarderOutput) -> Vec<Datagram> {
-        self.stats.forwarded = self
-            .stats
-            .forwarded
-            .saturating_add(out.relayed.len() as u64);
+        self.stats.forwarded = self.stats.forwarded.saturating_add(out.relayed);
         out.datagrams
     }
     fn tick(&mut self, now: Instant) -> Result<Vec<Datagram>, Error> {

@@ -22,7 +22,7 @@ struct Harness {
     now: Instant,
     base: Instant,
     media: Vec<Vec<ReceivedFrame>>,
-    relayed: Vec<Vec<u8>>,
+    relayed: u64,
     trace: Vec<(u64, usize)>,
 }
 impl Harness {
@@ -89,7 +89,7 @@ impl Harness {
             now,
             base: now,
             media: (0..3).map(|_| Vec::new()).collect(),
-            relayed: Vec::new(),
+            relayed: 0,
             trace: Vec::new(),
         }
     }
@@ -100,7 +100,7 @@ impl Harness {
     fn forwarder_output(&mut self, out: ForwarderOutput) {
         assert!(out.disconnected.is_empty());
         self.queue.extend(out.datagrams);
-        self.relayed.extend(out.relayed.into_iter().map(|(_, p)| p));
+        self.relayed += out.relayed;
     }
     fn step(&mut self, voice: Voice, udp: bool) {
         self.now += Duration::from_millis(1);
@@ -148,6 +148,14 @@ impl Harness {
     fn deliver(&mut self, i: usize, source: SocketAddr, bytes: &[u8]) {
         if i == 3 {
             // RTP and RTCP are visible in the SRTP/SRTCP header, voice remains sealed.
+            if bytes[0] >> 6 == 2 && !(64..=95).contains(&(bytes[1] & 0x7f)) {
+                assert!(bytes.len() >= ENCRYPTED_FRAME_BYTES + 12);
+                assert!(
+                    !bytes
+                        .windows(FRAME_BYTES)
+                        .any(|b| b == [0; FRAME_BYTES] || b == [0x55; FRAME_BYTES])
+                );
+            }
             if source == self.sockets[0].local_addr().unwrap() && bytes[0] >> 6 == 2 {
                 if bytes[1] & 0x7f < 64 || bytes[1] & 0x7f > 95 {
                     assert_eq!(bytes[1] & 0x80, 0, "hidden RTP marker");
@@ -175,15 +183,7 @@ fn three_endpoints_exchange_over_loopback_udp_without_forwarder_keys() {
     }
     assert!(h.endpoints.iter().all(Endpoint::is_connected));
     assert_eq!(h.forwarder.participant_count(), 3);
-    assert!(h.relayed.len() > 200);
-    for payload in &h.relayed {
-        assert_eq!(payload.len(), ENCRYPTED_FRAME_BYTES);
-        assert!(
-            !payload
-                .windows(FRAME_BYTES)
-                .any(|b| b == [0; FRAME_BYTES] || b == [0x55; FRAME_BYTES])
-        );
-    }
+    assert!(h.relayed > 200);
     for (i, frames) in h.media.iter().enumerate() {
         let senders: std::collections::BTreeSet<_> = frames.iter().map(|f| f.sender).collect();
         assert_eq!(senders.len(), 2);
@@ -287,9 +287,7 @@ fn forwarder_refuses_a_fourth_leg_without_changing_existing_legs_or_hidden_mode(
         call.join(
             BuildGate::for_test(),
             authority(device),
-            validate_offer(&offer, 3, SpeakingMode::Hidden)
-                .map(|_| SendProfile::HIDDEN_AUDIO)
-                .unwrap(),
+            validate_offer(&offer, 3, SpeakingMode::Hidden).unwrap(),
         )
         .unwrap();
         let result = forwarder.join(&call, device, &offer, now);
@@ -324,12 +322,12 @@ fn visible_mode_exposes_activity_only_after_explicit_policy_selection() {
     for _ in 0..1500 {
         silent.step(Voice::Silent, false);
     }
-    assert!(silent.relayed.is_empty());
+    assert_eq!(silent.relayed, 0);
     let mut speaking = Harness::with_mode(SpeakingMode::Visible);
     for _ in 0..1500 {
         speaking.step(Voice::Speaking, false);
     }
-    assert!(speaking.relayed.len() > 50);
+    assert!(speaking.relayed > 50);
     assert!(
         speaking.media[1]
             .iter()
