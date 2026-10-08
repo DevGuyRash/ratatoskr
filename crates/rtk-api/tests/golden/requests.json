@@ -712,18 +712,30 @@
         "max_relay_depth": 0,
         "budget": {
           "mode": "partitioned",
-          "uses": 5
+          "uses": 5,
+          "slices": [
+            {
+              "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "size": 5
+            }
+          ]
         },
         "expiry": 1000,
         "reveal": "never",
         "acknowledgments": [],
         "adapter_domain": null,
         "require_charged": true,
-        "q_l": 16
+        "q_l": 16,
+        "high_value": false,
+        "require_attested": false
       },
-      "recipients": [],
+      "recipients": [
+        "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "value_len": 0
+      "value_len": 0,
+      "production": false,
+      "creator_declares_minting": false
     }
   },
   "secret.relay": {

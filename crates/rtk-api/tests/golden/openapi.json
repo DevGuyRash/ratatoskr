@@ -12326,29 +12326,72 @@
         "enum": [
           "acknowledged: reveal-equivalent",
           "acknowledged: reviewed-not-tested",
-          "accept-unevidenced-recovery"
+          "accept-unevidenced-recovery",
+          "acknowledged: same-host-custody"
         ],
         "type": "string"
       },
       "SecretBudgetInput": {
-        "additionalProperties": false,
-        "properties": {
-          "mode": {
-            "$ref": "#/components/schemas/SecretBudgetMode"
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "const": "none",
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
           },
-          "uses": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+          {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "const": "sequenced",
+                "type": "string"
+              },
+              "uses": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "mode",
+              "uses"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "const": "partitioned",
+                "type": "string"
+              },
+              "slices": {
+                "items": {
+                  "$ref": "#/components/schemas/SecretBudgetSlice"
+                },
+                "type": "array"
+              },
+              "uses": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "mode",
+              "uses",
+              "slices"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "mode"
-        ],
-        "type": "object"
+        ]
       },
       "SecretBudgetMode": {
         "enum": [
@@ -12357,6 +12400,25 @@
           "sequenced"
         ],
         "type": "string"
+      },
+      "SecretBudgetSlice": {
+        "additionalProperties": false,
+        "description": "Creator-stated allocation; the endpoint resolves the recipient's custodian key.\nThe executor checks recipient coverage, unique custodians and the total use count.",
+        "properties": {
+          "recipient": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "recipient",
+          "size"
+        ],
+        "type": "object"
       },
       "SecretDestination": {
         "oneOf": [
@@ -12461,6 +12523,11 @@
         "additionalProperties": false,
         "description": "Metadata only; recipient custodian devices and keys are resolved and checked by the daemon.",
         "properties": {
+          "creator_declares_minting": {
+            "default": false,
+            "description": "Creator declaration that the issuer permits minting authority (F2 hard floor).",
+            "type": "boolean"
+          },
           "declared_entropy_bits": {
             "format": "uint32",
             "minimum": 0,
@@ -12481,6 +12548,11 @@
           "policy": {
             "$ref": "#/components/schemas/SecretPolicyInput",
             "description": "Creator intent; the custodian validates the clauses and mints the signed Biscuit policy."
+          },
+          "production": {
+            "default": false,
+            "description": "Creator tag used with org policy to determine the F2 custody floor.",
+            "type": "boolean"
           },
           "recipients": {
             "items": {
@@ -12543,6 +12615,7 @@
         "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets, acknowledgments and attenuation before minting or signing any policy.",
         "properties": {
           "acknowledgments": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/SecretAcknowledgment"
             },
@@ -12556,6 +12629,7 @@
             ]
           },
           "bound_uses": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/BoundUseInput"
             },
@@ -12565,6 +12639,7 @@
             "$ref": "#/components/schemas/SecretBudgetInput"
           },
           "contained_uses": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/ContainedUseInput"
             },
@@ -12573,14 +12648,21 @@
           "expiry": {
             "$ref": "#/components/schemas/Timestamp"
           },
+          "high_value": {
+            "default": false,
+            "type": "boolean"
+          },
           "max_relay_depth": {
+            "default": 0,
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "q_l": {
+            "default": null,
             "description": "Optional lower lifetime leakage ceiling; cannot mint budget.",
             "format": "uint32",
+            "maximum": 48,
             "minimum": 0,
             "type": [
               "integer",
@@ -12588,12 +12670,18 @@
             ]
           },
           "relay_to": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/RelayTarget"
             },
             "type": "array"
           },
+          "require_attested": {
+            "default": false,
+            "type": "boolean"
+          },
           "require_charged": {
+            "default": false,
             "type": "boolean"
           },
           "reveal": {
@@ -12601,6 +12689,7 @@
             "default": "never"
           },
           "veiled_uses": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/VeiledUseInput"
             },
@@ -12608,15 +12697,8 @@
           }
         },
         "required": [
-          "bound_uses",
-          "contained_uses",
-          "veiled_uses",
-          "relay_to",
-          "max_relay_depth",
           "budget",
-          "expiry",
-          "acknowledgments",
-          "require_charged"
+          "expiry"
         ],
         "type": "object"
       },
@@ -28741,7 +28823,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/6"
+                          "const": "cli.json.preflight/7"
                         }
                       }
                     }
@@ -28766,7 +28848,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/6",
+        "x-rtk-json-capability": "cli.json.preflight/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32930,7 +33012,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.put/2"
+                          "const": "cli.json.secret.put/3"
                         }
                       }
                     }
@@ -32955,7 +33037,7 @@
         },
         "summary": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.put/2",
+        "x-rtk-json-capability": "cli.json.secret.put/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -33087,7 +33169,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.relay/2"
+                          "const": "cli.json.secret.relay/3"
                         }
                       }
                     }
@@ -33112,7 +33194,7 @@
         },
         "summary": "Relay a handle with policy intersection and budget transfer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.relay/2",
+        "x-rtk-json-capability": "cli.json.secret.relay/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

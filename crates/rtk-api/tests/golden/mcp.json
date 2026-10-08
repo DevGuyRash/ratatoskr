@@ -9027,37 +9027,91 @@
           "enum": [
             "acknowledged: reveal-equivalent",
             "acknowledged: reviewed-not-tested",
-            "accept-unevidenced-recovery"
+            "accept-unevidenced-recovery",
+            "acknowledged: same-host-custody"
           ],
           "type": "string"
         },
         "SecretBudgetInput": {
-          "additionalProperties": false,
-          "properties": {
-            "mode": {
-              "$ref": "#/$defs/SecretBudgetMode"
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
             },
-            "uses": {
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "sequenced",
+                  "type": "string"
+                },
+                "uses": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "mode",
+                "uses"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "partitioned",
+                  "type": "string"
+                },
+                "slices": {
+                  "items": {
+                    "$ref": "#/$defs/SecretBudgetSlice"
+                  },
+                  "type": "array"
+                },
+                "uses": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "mode",
+                "uses",
+                "slices"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SecretBudgetSlice": {
+          "additionalProperties": false,
+          "description": "Creator-stated allocation; the endpoint resolves the recipient's custodian key.\nThe executor checks recipient coverage, unique custodians and the total use count.",
+          "properties": {
+            "recipient": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "size": {
               "format": "uint64",
               "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           },
           "required": [
-            "mode"
+            "recipient",
+            "size"
           ],
           "type": "object"
-        },
-        "SecretBudgetMode": {
-          "enum": [
-            "none",
-            "partitioned",
-            "sequenced"
-          ],
-          "type": "string"
         },
         "SecretDestination": {
           "oneOf": [
@@ -9136,6 +9190,11 @@
           "additionalProperties": false,
           "description": "Metadata only; recipient custodian devices and keys are resolved and checked by the daemon.",
           "properties": {
+            "creator_declares_minting": {
+              "default": false,
+              "description": "Creator declaration that the issuer permits minting authority (F2 hard floor).",
+              "type": "boolean"
+            },
             "declared_entropy_bits": {
               "format": "uint32",
               "minimum": 0,
@@ -9156,6 +9215,11 @@
             "policy": {
               "$ref": "#/$defs/SecretPolicyInput",
               "description": "Creator intent; the custodian validates the clauses and mints the signed Biscuit policy."
+            },
+            "production": {
+              "default": false,
+              "description": "Creator tag used with org policy to determine the F2 custody floor.",
+              "type": "boolean"
             },
             "recipients": {
               "items": {
@@ -9188,6 +9252,7 @@
           "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets, acknowledgments and attenuation before minting or signing any policy.",
           "properties": {
             "acknowledgments": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/SecretAcknowledgment"
               },
@@ -9201,6 +9266,7 @@
               ]
             },
             "bound_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/BoundUseInput"
               },
@@ -9210,6 +9276,7 @@
               "$ref": "#/$defs/SecretBudgetInput"
             },
             "contained_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/ContainedUseInput"
               },
@@ -9218,14 +9285,21 @@
             "expiry": {
               "$ref": "#/$defs/Timestamp"
             },
+            "high_value": {
+              "default": false,
+              "type": "boolean"
+            },
             "max_relay_depth": {
+              "default": 0,
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
             },
             "q_l": {
+              "default": null,
               "description": "Optional lower lifetime leakage ceiling; cannot mint budget.",
               "format": "uint32",
+              "maximum": 48,
               "minimum": 0,
               "type": [
                 "integer",
@@ -9233,12 +9307,18 @@
               ]
             },
             "relay_to": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/RelayTarget"
               },
               "type": "array"
             },
+            "require_attested": {
+              "default": false,
+              "type": "boolean"
+            },
             "require_charged": {
+              "default": false,
               "type": "boolean"
             },
             "reveal": {
@@ -9246,6 +9326,7 @@
               "default": "never"
             },
             "veiled_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/VeiledUseInput"
               },
@@ -9253,15 +9334,8 @@
             }
           },
           "required": [
-            "bound_uses",
-            "contained_uses",
-            "veiled_uses",
-            "relay_to",
-            "max_relay_depth",
             "budget",
-            "expiry",
-            "acknowledgments",
-            "require_charged"
+            "expiry"
           ],
           "type": "object"
         },
@@ -9899,7 +9973,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/6:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -13621,37 +13695,91 @@
           "enum": [
             "acknowledged: reveal-equivalent",
             "acknowledged: reviewed-not-tested",
-            "accept-unevidenced-recovery"
+            "accept-unevidenced-recovery",
+            "acknowledged: same-host-custody"
           ],
           "type": "string"
         },
         "SecretBudgetInput": {
-          "additionalProperties": false,
-          "properties": {
-            "mode": {
-              "$ref": "#/$defs/SecretBudgetMode"
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
             },
-            "uses": {
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "sequenced",
+                  "type": "string"
+                },
+                "uses": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "mode",
+                "uses"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "partitioned",
+                  "type": "string"
+                },
+                "slices": {
+                  "items": {
+                    "$ref": "#/$defs/SecretBudgetSlice"
+                  },
+                  "type": "array"
+                },
+                "uses": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "mode",
+                "uses",
+                "slices"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SecretBudgetSlice": {
+          "additionalProperties": false,
+          "description": "Creator-stated allocation; the endpoint resolves the recipient's custodian key.\nThe executor checks recipient coverage, unique custodians and the total use count.",
+          "properties": {
+            "recipient": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "size": {
               "format": "uint64",
               "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           },
           "required": [
-            "mode"
+            "recipient",
+            "size"
           ],
           "type": "object"
-        },
-        "SecretBudgetMode": {
-          "enum": [
-            "none",
-            "partitioned",
-            "sequenced"
-          ],
-          "type": "string"
         },
         "SecretDestination": {
           "oneOf": [
@@ -13730,6 +13858,11 @@
           "additionalProperties": false,
           "description": "Metadata only; recipient custodian devices and keys are resolved and checked by the daemon.",
           "properties": {
+            "creator_declares_minting": {
+              "default": false,
+              "description": "Creator declaration that the issuer permits minting authority (F2 hard floor).",
+              "type": "boolean"
+            },
             "declared_entropy_bits": {
               "format": "uint32",
               "minimum": 0,
@@ -13750,6 +13883,11 @@
             "policy": {
               "$ref": "#/$defs/SecretPolicyInput",
               "description": "Creator intent; the custodian validates the clauses and mints the signed Biscuit policy."
+            },
+            "production": {
+              "default": false,
+              "description": "Creator tag used with org policy to determine the F2 custody floor.",
+              "type": "boolean"
             },
             "recipients": {
               "items": {
@@ -13782,6 +13920,7 @@
           "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets, acknowledgments and attenuation before minting or signing any policy.",
           "properties": {
             "acknowledgments": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/SecretAcknowledgment"
               },
@@ -13795,6 +13934,7 @@
               ]
             },
             "bound_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/BoundUseInput"
               },
@@ -13804,6 +13944,7 @@
               "$ref": "#/$defs/SecretBudgetInput"
             },
             "contained_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/ContainedUseInput"
               },
@@ -13812,14 +13953,21 @@
             "expiry": {
               "$ref": "#/$defs/Timestamp"
             },
+            "high_value": {
+              "default": false,
+              "type": "boolean"
+            },
             "max_relay_depth": {
+              "default": 0,
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
             },
             "q_l": {
+              "default": null,
               "description": "Optional lower lifetime leakage ceiling; cannot mint budget.",
               "format": "uint32",
+              "maximum": 48,
               "minimum": 0,
               "type": [
                 "integer",
@@ -13827,12 +13975,18 @@
               ]
             },
             "relay_to": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/RelayTarget"
               },
               "type": "array"
             },
+            "require_attested": {
+              "default": false,
+              "type": "boolean"
+            },
             "require_charged": {
+              "default": false,
               "type": "boolean"
             },
             "reveal": {
@@ -13840,6 +13994,7 @@
               "default": "never"
             },
             "veiled_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/VeiledUseInput"
               },
@@ -13847,15 +14002,8 @@
             }
           },
           "required": [
-            "bound_uses",
-            "contained_uses",
-            "veiled_uses",
-            "relay_to",
-            "max_relay_depth",
             "budget",
-            "expiry",
-            "acknowledgments",
-            "require_charged"
+            "expiry"
           ],
           "type": "object"
         },
@@ -13980,7 +14128,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -14460,37 +14608,91 @@
           "enum": [
             "acknowledged: reveal-equivalent",
             "acknowledged: reviewed-not-tested",
-            "accept-unevidenced-recovery"
+            "accept-unevidenced-recovery",
+            "acknowledged: same-host-custody"
           ],
           "type": "string"
         },
         "SecretBudgetInput": {
-          "additionalProperties": false,
-          "properties": {
-            "mode": {
-              "$ref": "#/$defs/SecretBudgetMode"
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
             },
-            "uses": {
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "sequenced",
+                  "type": "string"
+                },
+                "uses": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "mode",
+                "uses"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "partitioned",
+                  "type": "string"
+                },
+                "slices": {
+                  "items": {
+                    "$ref": "#/$defs/SecretBudgetSlice"
+                  },
+                  "type": "array"
+                },
+                "uses": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "mode",
+                "uses",
+                "slices"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SecretBudgetSlice": {
+          "additionalProperties": false,
+          "description": "Creator-stated allocation; the endpoint resolves the recipient's custodian key.\nThe executor checks recipient coverage, unique custodians and the total use count.",
+          "properties": {
+            "recipient": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "size": {
               "format": "uint64",
               "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           },
           "required": [
-            "mode"
+            "recipient",
+            "size"
           ],
           "type": "object"
-        },
-        "SecretBudgetMode": {
-          "enum": [
-            "none",
-            "partitioned",
-            "sequenced"
-          ],
-          "type": "string"
         },
         "SecretDestination": {
           "oneOf": [
@@ -14556,6 +14758,7 @@
           "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets, acknowledgments and attenuation before minting or signing any policy.",
           "properties": {
             "acknowledgments": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/SecretAcknowledgment"
               },
@@ -14569,6 +14772,7 @@
               ]
             },
             "bound_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/BoundUseInput"
               },
@@ -14578,6 +14782,7 @@
               "$ref": "#/$defs/SecretBudgetInput"
             },
             "contained_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/ContainedUseInput"
               },
@@ -14586,14 +14791,21 @@
             "expiry": {
               "$ref": "#/$defs/Timestamp"
             },
+            "high_value": {
+              "default": false,
+              "type": "boolean"
+            },
             "max_relay_depth": {
+              "default": 0,
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
             },
             "q_l": {
+              "default": null,
               "description": "Optional lower lifetime leakage ceiling; cannot mint budget.",
               "format": "uint32",
+              "maximum": 48,
               "minimum": 0,
               "type": [
                 "integer",
@@ -14601,12 +14813,18 @@
               ]
             },
             "relay_to": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/RelayTarget"
               },
               "type": "array"
             },
+            "require_attested": {
+              "default": false,
+              "type": "boolean"
+            },
             "require_charged": {
+              "default": false,
               "type": "boolean"
             },
             "reveal": {
@@ -14614,6 +14832,7 @@
               "default": "never"
             },
             "veiled_uses": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/VeiledUseInput"
               },
@@ -14621,15 +14840,8 @@
             }
           },
           "required": [
-            "bound_uses",
-            "contained_uses",
-            "veiled_uses",
-            "relay_to",
-            "max_relay_depth",
             "budget",
-            "expiry",
-            "acknowledgments",
-            "require_charged"
+            "expiry"
           ],
           "type": "object"
         },
@@ -14754,7 +14966,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",

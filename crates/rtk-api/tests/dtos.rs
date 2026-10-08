@@ -104,24 +104,31 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
         kind: SecretKind::Token,
         origin: rtk_proto::IngestOrigin::Generate,
         declared_entropy_bits: None,
+        production: false,
+        creator_declares_minting: false,
         policy: SecretPolicyInput {
             bound_uses: vec![],
             contained_uses: vec![],
             veiled_uses: vec![],
             relay_to: vec![],
             max_relay_depth: 0,
-            budget: SecretBudgetInput {
-                mode: SecretBudgetMode::Partitioned,
-                uses: Some(5),
+            budget: SecretBudgetInput::Partitioned {
+                uses: 5,
+                slices: vec![SecretBudgetSlice {
+                    recipient: PrincipalId::from_bytes([2; 16]),
+                    size: 5,
+                }],
             },
             expiry: Timestamp::from_millis(5000),
             reveal: SecretRevealPolicy::Never,
             acknowledgments: vec![],
             adapter_domain: None,
             require_charged: true,
+            high_value: false,
+            require_attested: false,
             q_l: Some(16),
         },
-        recipients: vec![],
+        recipients: vec![PrincipalId::from_bytes([2; 16])],
         value_len: 32,
     };
     let record = metadata;

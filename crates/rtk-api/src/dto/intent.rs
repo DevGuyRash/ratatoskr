@@ -65,6 +65,12 @@ pub struct SecretMetadataInput {
     #[schemars(with = "Via<rtk_proto::IngestOrigin>")]
     pub origin: rtk_proto::IngestOrigin,
     pub declared_entropy_bits: Option<u32>,
+    /// Creator tag used with org policy to determine the F2 custody floor.
+    #[serde(default)]
+    pub production: bool,
+    /// Creator declaration that the issuer permits minting authority (F2 hard floor).
+    #[serde(default)]
+    pub creator_declares_minting: bool,
     /// Creator intent; the custodian validates the clauses and mints the signed Biscuit policy.
     pub policy: SecretPolicyInput,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
@@ -92,23 +98,44 @@ pub struct RelayInput {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretPolicyInput {
+    #[serde(default)]
     pub bound_uses: Vec<BoundUseInput>,
+    #[serde(default)]
     pub contained_uses: Vec<ContainedUseInput>,
+    #[serde(default)]
     pub veiled_uses: Vec<VeiledUseInput>,
+    #[serde(default)]
     #[schemars(with = "Vec<Via<rtk_proto::RelayTarget>>")]
     pub relay_to: Vec<rtk_proto::RelayTarget>,
+    #[serde(default)]
     pub max_relay_depth: u32,
     pub budget: SecretBudgetInput,
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
     #[serde(default)]
     pub reveal: SecretRevealPolicy,
+    #[serde(default)]
     pub acknowledgments: Vec<SecretAcknowledgment>,
     /// Exactly one registered adapter domain for a key secret.
     pub adapter_domain: Option<String>,
+    #[serde(default)]
     pub require_charged: bool,
+    #[serde(default)]
+    pub high_value: bool,
+    #[serde(default)]
+    pub require_attested: bool,
     /// Optional lower lifetime leakage ceiling; cannot mint budget.
+    #[serde(default, deserialize_with = "leakage_ceiling")]
+    #[schemars(range(max = 48))]
     pub q_l: Option<u32>,
+}
+
+fn leakage_ceiling<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let ceiling = Option::<u32>::deserialize(d)?;
+    if ceiling.is_some_and(|bits| bits > rtk_types::defaults::Q_L_CAP_BITS) {
+        return Err(serde::de::Error::custom("invalid lifetime leakage ceiling"));
+    }
+    Ok(ceiling)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -188,10 +215,26 @@ pub struct SecretUseRate {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecretBudgetInput {
+    None {},
+    Sequenced {
+        uses: u64,
+    },
+    Partitioned {
+        uses: u64,
+        slices: Vec<SecretBudgetSlice>,
+    },
+}
+
+/// Creator-stated allocation; the endpoint resolves the recipient's custodian key.
+/// The executor checks recipient coverage, unique custodians and the total use count.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SecretBudgetInput {
-    pub mode: SecretBudgetMode,
-    pub uses: Option<u64>,
+pub struct SecretBudgetSlice {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub recipient: PrincipalId,
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -211,6 +254,8 @@ pub enum SecretAcknowledgment {
     ReviewedNotTested,
     #[serde(rename = "accept-unevidenced-recovery")]
     AcceptUnevidencedRecovery,
+    #[serde(rename = "acknowledged: same-host-custody")]
+    SameHostCustody,
 }
 
 /// Lowercase hexadecimal text for the protocol's 16-byte RevocationId.

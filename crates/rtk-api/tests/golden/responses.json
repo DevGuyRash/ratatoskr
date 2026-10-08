@@ -7848,7 +7848,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/6"
+    "schema": "cli.json.preflight/7"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -8291,7 +8291,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/2"
+    "schema": "cli.json.secret.put/3"
   },
   "secret.relay": {
     "operation": "secret.relay",
@@ -8301,7 +8301,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.relay/2"
+    "schema": "cli.json.secret.relay/3"
   },
   "secret.reserve": {
     "operation": "secret.reserve",
