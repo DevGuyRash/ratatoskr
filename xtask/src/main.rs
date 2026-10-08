@@ -66,10 +66,25 @@ fn ci() -> Step {
         "-D",
         "warnings",
     ])?;
+    cargo(&[
+        "clippy",
+        "--locked",
+        "-p",
+        "rtk-calls",
+        "--all-targets",
+        "--all-features",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
     check_minimal()?;
     let results = fresh_results_dir()?;
     cargo_with(
         &["test", "--locked", "--workspace"],
+        &[(results::RESULTS_ENV, results.as_os_str())],
+    )?;
+    cargo_with(
+        &["test", "--locked", "-p", "rtk-calls", "--all-features"],
         &[(results::RESULTS_ENV, results.as_os_str())],
     )?;
     let unproven = results::unproven(&results)?;
