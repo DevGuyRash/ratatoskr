@@ -49,7 +49,7 @@ impl CreateRequest {
         let d = &request.record.declaration;
         if certificate.principal != d.creator
             || certificate.device != d.device
-            || now < d.created_at
+            || d.created_at > now.saturating_add(MAX_CLOCK_SKEW)
             || d.expiry <= now
             || request.sealed_declaration.is_empty()
             || request.sealed_declaration.len() > 1024 * 1024

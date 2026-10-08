@@ -158,7 +158,7 @@ impl Airlock {
         if !rates.allowed()
             || !probation_allows
             || visibility == Discoverability::Private
-            || request.at > now
+            || request.at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
             || request.envelope.ciphertext.len() > MAX_REQUEST
             || rtk_policy::evaluate_join_policy(policy, true).0
                 == rtk_policy::JoinDecision::NotAdmitted

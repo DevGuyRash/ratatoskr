@@ -17,6 +17,43 @@ fn wire_digest<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> 
 }
 
 #[test]
+fn creation_accepts_bounded_clock_skew_but_never_extends_expiry() {
+    let plan = prepare(
+        spec(230, LinkLevel::L0, LinkVerb::View),
+        &authority(),
+        NOW,
+        &registry(),
+    )
+    .unwrap();
+    let event = plan
+        .disclosure_event(attempt(230), &effect_key(), &signer())
+        .unwrap();
+    let ledger = ledger_from_event(event.clone());
+    let expiry = plan.declaration().expiry;
+    let frame = NewLink::new(
+        plan.activate(&ledger, &effect_key(), NOW).unwrap(),
+        None,
+        None,
+    )
+    .unwrap()
+    .into_request(vec![1], event, &signer())
+    .unwrap();
+    for millis in [1, 60_000] {
+        let now = Timestamp::from_millis(NOW.as_millis() - millis);
+        let (link, _) =
+            rtk_links::wire::CreateRequest::verify(frame.clone(), &certificate(), &ledger, now)
+                .unwrap();
+        link.check(&facts(), now).unwrap();
+    }
+    for now in [Timestamp::from_millis(NOW.as_millis() - 60_001), expiry] {
+        assert!(
+            rtk_links::wire::CreateRequest::verify(frame.clone(), &certificate(), &ledger, now)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn public_wire_records_match_compatibility_vectors() {
     let mut spec = spec(70, LinkLevel::L3, LinkVerb::View);
     spec.sources.push(source(1));

@@ -220,7 +220,7 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
             .pending(arrived.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW))
             .is_err()
     );
-    let future = seal_request(
+    let mut future = seal_request(
         sealed.id,
         space(),
         sealed.requester,
@@ -231,6 +231,30 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
         NOW.saturating_add(DurationMs::from_millis(1)),
     )
     .unwrap();
+    assert!(
+        Airlock::submit(
+            future.clone(),
+            Discoverability::Unlisted,
+            &policy,
+            rates(),
+            true,
+            NOW
+        )
+        .is_ok()
+    );
+    future.at = NOW.saturating_add(DurationMs::from_mins(1));
+    assert!(
+        Airlock::submit(
+            future.clone(),
+            Discoverability::Unlisted,
+            &policy,
+            rates(),
+            true,
+            NOW
+        )
+        .is_ok()
+    );
+    future.at = future.at.saturating_add(DurationMs::from_millis(1));
     assert!(
         Airlock::submit(
             future,

@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+/// Maximum accepted lead of a remote creation/request timestamp. Expiry is never extended.
+pub const MAX_CLOCK_SKEW: DurationMs = DurationMs::from_mins(1);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedGateway {
     pub principal: PrincipalId,
@@ -746,7 +749,7 @@ impl ServingGate {
     }
     pub fn check(&self, facts: &ActionFacts, now: Timestamp) -> Result<()> {
         if self.effective_state(facts, now) != State::Live
-            || now < self.created_at
+            || self.created_at > now.saturating_add(MAX_CLOCK_SKEW)
             || !facts.creator_authorized
             || !facts.visible
             || facts.burned
