@@ -155,7 +155,12 @@ fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
             rule(
                 ConsentSubject::Principal(principal(4)),
                 ConsentDecision::Deny,
-                None,
+                Some(expires),
+            ),
+            rule(
+                ConsentSubject::Principal(principal(5)),
+                ConsentDecision::Ask,
+                Some(expires),
             ),
             rule(
                 ConsentSubject::Anyone,
@@ -165,7 +170,7 @@ fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
         ],
     };
     let at_30 = issued_at.saturating_add(DurationMs::from_days(30));
-    let allowances = list(&manifest, at_30);
+    let allowances = list(&manifest, &[], at_30);
     assert_eq!(allowances.len(), 3);
     assert_eq!(
         allowances
@@ -183,14 +188,19 @@ fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
     );
     assert!(allowances.iter().all(|a| !a.older_than_30_days));
     assert!(
-        list(&manifest, at_30.saturating_add(DurationMs::from_millis(1)))
-            .iter()
-            .all(|a| a.older_than_30_days)
+        list(
+            &manifest,
+            &[],
+            at_30.saturating_add(DurationMs::from_millis(1))
+        )
+        .iter()
+        .all(|a| a.older_than_30_days)
     );
-    assert_eq!(list(&manifest, expires).len(), 3);
+    assert_eq!(list(&manifest, &[], expires).len(), 3);
     assert!(
         list(
             &manifest,
+            &[],
             expires.saturating_add(DurationMs::from_millis(1))
         )
         .is_empty()
@@ -234,4 +244,108 @@ fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn owner_listing_flags_every_audience_that_can_grow_without_a_rule_change() {
+    use rtk_proto::*;
+    use rtk_types::*;
+    let space = SpaceId::from_bytes([1; 16]);
+    for (subject, scope, grows) in [
+        (ConsentSubject::Anyone, ConsentScope::Global, true),
+        (ConsentSubject::Anyone, ConsentScope::Space(space), true),
+        (ConsentSubject::ViaBridge, ConsentScope::Global, true),
+        (ConsentSubject::Unknown, ConsentScope::Global, true),
+        (
+            ConsentSubject::Principal(principal(3)),
+            ConsentScope::Space(space),
+            false,
+        ),
+    ] {
+        let manifest = ConsentManifest {
+            principal: principal(2),
+            version: 1,
+            base_version: None,
+            issued_at: now(),
+            rules: vec![
+                ConsentRule::new(
+                    subject,
+                    ConsentAction::Contact,
+                    ConsentDecision::Allow,
+                    None,
+                    scope,
+                    Some(now().saturating_add(DurationMs::from_days(60))),
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            ],
+        };
+        let allowances = list(&manifest, &[], now());
+        assert_eq!(allowances.len(), 1);
+        assert_eq!(allowances[0].grows_with_membership, grows);
+    }
+}
+
+#[test]
+fn owner_listing_preserves_allowance_age_across_unchanged_manifest_versions() {
+    use rtk_proto::*;
+    use rtk_types::*;
+    let day = |days| Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_days(days));
+    let allow = |expiry| {
+        ConsentRule::new(
+            ConsentSubject::Principal(principal(3)),
+            ConsentAction::Contact,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            Some(expiry),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let original = ConsentManifest {
+        principal: principal(2),
+        version: 1,
+        base_version: None,
+        issued_at: day(1),
+        rules: vec![allow(day(120))],
+    };
+    let mut narrowed = original.clone();
+    narrowed.version = 2;
+    narrowed.base_version = Some(1);
+    narrowed.issued_at = day(70);
+    narrowed.rules.push(
+        ConsentRule::new(
+            ConsentSubject::Principal(principal(4)),
+            ConsentAction::Contact,
+            ConsentDecision::Deny,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let mut current = narrowed.clone();
+    current.version = 3;
+    current.base_version = Some(2);
+    current.issued_at = day(99);
+    let allowances = list(&current, &[original.clone(), narrowed.clone()], day(100));
+    assert_eq!(allowances.len(), 1);
+    assert!(allowances[0].older_than_30_days);
+
+    // A changed expiry is a renewed allowance; its age starts at that change.
+    current.rules[0] = allow(day(150));
+    assert!(!list(&current, &[original.clone(), narrowed.clone()], day(100))[0].older_than_30_days);
+
+    // Removing and then reintroducing an identical rule also starts a new allowance.
+    current.rules[0] = original.rules[0].clone();
+    narrowed.rules.remove(0);
+    assert!(!list(&current, &[original, narrowed], day(100))[0].older_than_30_days);
 }

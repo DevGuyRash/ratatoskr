@@ -34,18 +34,25 @@ impl PublishedRules {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct StandingAllowance {
     pub rule: rtk_proto::ConsentRule,
-    /// Role and org audiences may grow as membership changes without a manifest edit.
+    /// Non-principal audiences may grow as the world changes without a manifest edit.
     pub grows_with_membership: bool,
-    /// Age is measured from this manifest version's signed issuance time.
+    /// Age starts at the earliest consecutive manifest version containing this exact rule.
     pub older_than_30_days: bool,
 }
 
 /// Owner-authorized `consent ls`; unlike preflight, this accepts the private manifest.
+/// The caller supplies authenticated, consecutive prior versions for this principal, oldest
+/// first, reaching back through each live allowance's introduction or last change. Re-signing
+/// a manifest or narrowing another rule does not renew an unchanged allowance.
 /// Lists every unexpired allow, including allowances currently masked by an ask or deny.
 /// The current rule vocabulary has only expiry, not time-based widening predicates; expiry
 /// cannot enlarge the allowed set (expired denials/ceilings remain ask in the policy evaluator).
 /// World-dependent audience growth over time is flagged by `grows_with_membership`.
-pub fn list(manifest: &ConsentManifest, now: Timestamp) -> Vec<StandingAllowance> {
+pub fn list(
+    manifest: &ConsentManifest,
+    history: &[ConsentManifest],
+    now: Timestamp,
+) -> Vec<StandingAllowance> {
     manifest
         .rules
         .iter()
@@ -53,14 +60,22 @@ pub fn list(manifest: &ConsentManifest, now: Timestamp) -> Vec<StandingAllowance
             rule.decision() == rtk_proto::ConsentDecision::Allow
                 && rule.expiry().is_some_and(|expiry| now <= expiry)
         })
-        .map(|rule| StandingAllowance {
-            rule: rule.clone(),
-            grows_with_membership: matches!(
-                rule.subject(),
-                rtk_proto::ConsentSubject::Role { .. } | rtk_proto::ConsentSubject::Org(_)
-            ),
-            older_than_30_days: now.saturating_since(manifest.issued_at)
-                > rtk_types::DurationMs::from_days(30),
+        .map(|rule| {
+            let since = history
+                .iter()
+                .rev()
+                .take_while(|previous| previous.rules.contains(rule))
+                .last()
+                .map_or(manifest.issued_at, |previous| previous.issued_at);
+            StandingAllowance {
+                rule: rule.clone(),
+                grows_with_membership: !matches!(
+                    rule.subject(),
+                    rtk_proto::ConsentSubject::Principal(_)
+                ),
+                older_than_30_days: now.saturating_since(since)
+                    > rtk_types::DurationMs::from_days(30),
+            }
         })
         .collect()
 }
