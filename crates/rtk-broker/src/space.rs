@@ -1895,29 +1895,33 @@ where
             .find(|item| item.seq == target.seq)
             .map(|item| LogRecord::decode(&item.ciphertext))
             .transpose()?;
-        match found {
-            Some(record) if record.digest()? == target.header_digest => {}
+        let notice = match found {
+            Some(record) if record.digest()? == target.header_digest => BurnNotice {
+                space: self.space,
+                seq: target.seq,
+                header_digest: target.header_digest,
+                trigger_class: BurnTriggerClass::Explicit,
+                authorization_ref: BurnAuthorization::Explicit(request).digest()?,
+            },
             Some(_) => return Err(BrokerError::not_found()),
             None => {
-                // Already burned (or never existed): a retry gets the earlier result.
+                // Already burned (or never existed). The first burn decided it (a serial
+                // decision, §15.1): any later request, from anyone, gets that burn's result
+                // and never appends a second one.
                 let existing = shared
                     .journals
                     .authority_state(
                         Scope::Space(self.space),
                         crate::journal::burn_key(target.seq),
                     )
-                    .await?;
-                if existing.is_none() {
+                    .await?
+                    .ok_or_else(BrokerError::not_found)?;
+                let first: BurnNotice = decode(&existing)?;
+                if first.header_digest != target.header_digest {
                     return Err(BrokerError::not_found());
                 }
+                first
             }
-        }
-        let notice = BurnNotice {
-            space: self.space,
-            seq: target.seq,
-            header_digest: target.header_digest,
-            trigger_class: BurnTriggerClass::Explicit,
-            authorization_ref: BurnAuthorization::Explicit(request).digest()?,
         };
         let outcome = shared
             .journals
