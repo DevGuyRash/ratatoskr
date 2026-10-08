@@ -3,6 +3,36 @@ use rtk_harness::{
     canonical_scenario, check_case_trace, run_case, run_seeds, scenario_registry,
 };
 use rtk_types::{E3Stance, EvidenceStatus, HasOutcome, Outcome};
+
+#[test]
+fn confirmed_e3_outcomes_survive_completion_and_recovery() {
+    for boundary in [
+        PersistenceBoundary::Pb1,
+        PersistenceBoundary::Pb4,
+        PersistenceBoundary::Pb5,
+    ] {
+        let case = run_case(
+            StoreModel::Sqlite,
+            0,
+            FaultSchedule {
+                boundary,
+                stance: E3Stance::AtMostOnce,
+                restore: RestoreVariant::None,
+                ..FaultSchedule::for_seed(0)
+            },
+        )
+        .unwrap();
+        for name in [
+            "acknowledged done outcome has a done machine state",
+            "E3 confirmed outcome survives takeover",
+        ] {
+            assert_eq!(case.criteria.get(name), Some(&true), "{boundary:?}: {name}");
+        }
+        assert_eq!(case.effects[1].outcome, "confirmed-done");
+        assert!(!case.effects[1].handed_to_reconciler);
+        assert!(case.passed(), "{:?}", case.criteria);
+    }
+}
 #[test]
 fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
     let sqlite = canonical_scenario(StoreModel::Sqlite);

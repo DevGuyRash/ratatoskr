@@ -17,6 +17,22 @@ const RESTORE: &str = "crates/rtk-store/src/restore.rs";
 const APPLY: &str = "crates/rtk-store/src/apply.rs";
 const MUTATIONS: &[Mutation] = &[
     Mutation {
+        name: "X1",
+        path: EFFECT,
+        function: "pub fn recover",
+        from: "OutcomeStatus::Done => {\n                    self.state = AttemptState::Done;",
+        to: "OutcomeStatus::Done => {\n                    if self.contract.class == EffectClass::E3 && self.contract.stance == E3Stance::AtMostOnce {\n                        self.state = AttemptState::OutcomeUnknown;\n                        return Ok(RecoveryAction::Reconcile);\n                    }\n                    self.state = AttemptState::Done;",
+        criterion: "E3 confirmed outcome survives takeover",
+    },
+    Mutation {
+        name: "X5",
+        path: EFFECT,
+        function: "pub fn journal_result",
+        from: "ExternalResult::Done => AttemptState::Done,",
+        to: "ExternalResult::Done => AttemptState::FailedDefinite,",
+        criterion: "acknowledged done outcome has a done machine state",
+    },
+    Mutation {
         name: "M1",
         path: EFFECT,
         function: "pub fn recover",

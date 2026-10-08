@@ -844,7 +844,15 @@ impl World {
         )?;
         self.check(
             "journal acknowledgement advances effect",
-            matches!(ack, Decision::State(_)),
+            match &event {
+                EvidenceEvent::Attempt(_) => {
+                    matches!(ack, Decision::State(AttemptState::Journaled))
+                }
+                EvidenceEvent::Outcome(o) if o.statement.status == OutcomeStatus::Done => {
+                    matches!(ack, Decision::State(AttemptState::Done))
+                }
+                _ => false,
+            },
         );
         if let EvidenceEvent::Attempt(attempt) = &event {
             let record = attempt.record().clone();
@@ -954,7 +962,16 @@ impl World {
             },
         )?)?;
         self.persist(index, actor, event)?;
-        self.terminal[index] = "confirmed-done".into();
+        let state = self.state(index)?;
+        self.check(
+            "acknowledged done outcome has a done machine state",
+            state == AttemptState::Done,
+        );
+        self.terminal[index] = match state {
+            AttemptState::Done => "confirmed-done".into(),
+            AttemptState::FailedDefinite => "confirmed-not-done".into(),
+            _ => unknown(false).to_string(),
+        };
         Ok(())
     }
     fn recover(
@@ -1639,6 +1656,12 @@ impl World {
             "E3 ambiguity handed to reconciler",
             !ambiguous || (self.terminal[1] == unknown(false).to_string() && self.reconciler[1]),
         );
+        if self.schedule.stance == E3Stance::AtMostOnce && !ambiguous {
+            self.check(
+                "E3 confirmed outcome survives takeover",
+                self.terminal[1] == "confirmed-done" && !self.reconciler[1],
+            );
+        }
         self.check(
             "E3 at-most-once never silently retried",
             self.schedule.stance != E3Stance::AtMostOnce
