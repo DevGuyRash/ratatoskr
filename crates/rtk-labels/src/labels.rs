@@ -88,7 +88,8 @@ pub struct LabelInputs {
     pub release_trust_independent: bool,
     pub member_embedded_sequencer: bool,
     pub operator: OperatorStatementEffects,
-    /// Results from other §3.9 bound evaluators. Only security-bound parameters belong here.
+    /// Results from other §3.9 bound evaluators. Only parameters that affect the selected
+    /// host-confidentiality claim are consumed here.
     pub violated_bounds: BTreeSet<Param>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +261,7 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
         .violated_bounds
         .iter()
         .copied()
-        .filter(|p| p.spec().kind == rtk_types::defaults::BoundKind::Security)
+        .filter(|p| matches!(p, Param::KtMaxStaleness | Param::KtWitnessK))
         .collect::<BTreeSet<_>>();
     for (p, v) in [
         (
