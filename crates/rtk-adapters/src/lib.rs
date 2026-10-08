@@ -2,8 +2,8 @@
 //!
 //! PRD: §11.6, §11.7, §17.1, §17.2 and decision E2.
 //!
-//! File drop and activation consume the endpoint's dispatch typestate. Tier B installation is
-//! gated on the CLI hook-output path; Tier C is gated on release-log qualification. Tier E
+//! File drop and activation consume the endpoint's dispatch typestate. Tier B installs context
+//! hooks; Tier C verifies release-log qualification through `rtk-kt`. Tier E
 //! installs a polling skill without wake claims. See the crate README for owned-row status.
 #![forbid(unsafe_code)]
 

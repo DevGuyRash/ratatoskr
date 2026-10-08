@@ -5,9 +5,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rtk_crypto::{KeyClass, Signature, StatementClass, VerifyingKey};
+use rtk_kt::{ReleaseSignerSet, TestedListing, TransparencyPublicKey, WitnessPolicy};
 use rtk_proto::DispatchableMessage;
-use rtk_types::{Timestamp, WakeLevel};
+use rtk_types::{DurationMs, Timestamp, WakeLevel};
 use serde::{Deserialize, Serialize};
 
 use crate::AdapterError;
@@ -23,9 +23,6 @@ pub const REQUIRED_ROWS: u16 = 40;
 pub const BRACKETED_PASTE_BEGIN: &str = "\x1b[200~";
 /// Bracketed paste end sequence.
 pub const BRACKETED_PASTE_END: &str = "\x1b[201~";
-/// Domain-separated release statement for a Tier C listing.
-pub const TIER_C_LISTING_STATEMENT: StatementClass =
-    StatementClass::new("ratatoskr.tier-c-listing", KeyClass::ReleaseSigner);
 
 const MAX_HARNESS_FIELD: usize = 128;
 const MAX_PATTERN_FIELDS: usize = 8;
@@ -373,7 +370,7 @@ pub enum TierCDecision {
     Fallback,
 }
 
-/// A threshold-signed Tier C release listing.
+/// The adapter-specific fields bound to a threshold-signed `rtk_kt::TestedListing`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierCListing {
     /// Harness name, such as Claude Code or Codex CLI.
@@ -388,31 +385,17 @@ pub struct TierCListing {
     pub idle_screen: ScreenPattern,
     /// Date of the release-channel record.
     pub signed_at: Timestamp,
-    /// Release signatures over the unsigned listing fields.
-    pub signatures: Vec<ListingSignature>,
-}
-
-/// One release signature on a Tier C listing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListingSignature {
-    /// Release signer public key.
-    pub signer: VerifyingKey,
-    /// Signature over the listing payload.
-    pub signature: Signature,
 }
 
 impl TierCListing {
-    /// The canonical fields signed by release tooling. Signing keys and signing policy do not
-    /// belong in the runtime; trusted pins and the minimum threshold are supplied externally.
-    pub fn signing_payload(&self) -> impl Serialize + '_ {
-        ListingPayload {
-            harness: &self.harness,
-            version: &self.version,
-            build_digest: self.build_digest,
-            envelope: &self.envelope,
-            idle_screen: &self.idle_screen,
-            signed_at: self.signed_at,
-        }
+    /// Digest used as `TestedListing::envelope_digest` by release tooling. It binds the exact
+    /// version, argv, locale, terminal mode, whole-screen pattern, artifact and record date.
+    pub fn release_envelope_digest(&self) -> Result<[u8; 32], AdapterError> {
+        self.validate_unsigned()?;
+        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+            "ratatoskr.tier-c-listing",
+            self,
+        ))?))
     }
 
     fn validate_unsigned(&self) -> Result<(), AdapterError> {
@@ -427,45 +410,6 @@ impl TierCListing {
         }
         self.envelope.validate()?;
         self.idle_screen.validate()
-    }
-
-    /// Verifies signatures from distinct pinned release signers and rejects future records.
-    /// This verifies only signatures, not release-log inclusion: it cannot enable Tier C.
-    pub fn verify(
-        &self,
-        pins: &[VerifyingKey],
-        threshold: usize,
-        now: Timestamp,
-    ) -> Result<(), AdapterError> {
-        self.validate_unsigned()?;
-        if self.signed_at > now {
-            return Err(AdapterError::InvalidInput("future Tier C listing"));
-        }
-        if threshold == 0
-            || threshold > MAX_LISTING_SIGNATURES
-            || self.signatures.len() > MAX_LISTING_SIGNATURES
-        {
-            return Err(AdapterError::ListingThreshold);
-        }
-        let mut valid = BTreeSet::new();
-        for signature in &self.signatures {
-            if pins.contains(&signature.signer)
-                && signature
-                    .signer
-                    .verify(
-                        TIER_C_LISTING_STATEMENT,
-                        &self.signing_payload(),
-                        &signature.signature,
-                    )
-                    .is_ok()
-            {
-                valid.insert(signature.signer.to_bytes());
-            }
-        }
-        if valid.len() < threshold {
-            return Err(AdapterError::ListingSignatureInvalid);
-        }
-        Ok(())
     }
 
     /// Streams the digest from one open regular file and returns its canonical absolute path.
@@ -508,18 +452,7 @@ impl TierCListing {
     }
 }
 
-#[derive(Serialize)]
-struct ListingPayload<'a> {
-    harness: &'a str,
-    version: &'a str,
-    build_digest: [u8; 32],
-    envelope: &'a TierCEnvelope,
-    idle_screen: &'a ScreenPattern,
-    signed_at: Timestamp,
-}
-
-/// A wrapper whose qualification must include both pinned signatures and release-log evidence.
-/// Public construction fails closed in this build because `rtk-kt` has no release-log verifier.
+/// A wrapper qualified by a threshold-signed listing included in a fresh witnessed release log.
 #[derive(Clone, Debug)]
 pub struct TierCWrapper {
     listing: TierCListing,
@@ -528,22 +461,50 @@ pub struct TierCWrapper {
 }
 
 impl TierCWrapper {
+    /// Trust anchors and policy come from the release-channel configuration, never the listing.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         listing: TierCListing,
         artifact: impl AsRef<Path>,
-        pins: &[VerifyingKey],
-        threshold: usize,
+        release: &TestedListing,
+        signers: &ReleaseSignerSet,
+        witnesses: &WitnessPolicy,
+        release_origin: &str,
+        release_log_key: &TransparencyPublicKey,
         now: Timestamp,
+        max_staleness: DurationMs,
         wake_level: WakeLevel,
     ) -> Result<Self, AdapterError> {
         if wake_level == WakeLevel::Interrupt {
             return Err(AdapterError::InterruptNotSupported);
         }
-        listing.verify(pins, threshold, now)?;
-        listing.verify_artifact(artifact)?;
-        Err(AdapterError::CapabilityAbsent(
-            "Tier C release-log inclusion verification",
-        ))
+        if release.signatures.len() > MAX_LISTING_SIGNATURES {
+            return Err(AdapterError::RecordTooLarge);
+        }
+        if release.component != listing.harness
+            || release.build_digest != listing.build_digest
+            || release.envelope_digest != listing.release_envelope_digest()?
+            || release.last_pass != listing.signed_at
+            || release.hosted
+        {
+            return Err(AdapterError::EnvelopeMismatch);
+        }
+        release.verify(
+            signers,
+            witnesses,
+            now,
+            max_staleness,
+            release_origin,
+            release_log_key,
+        )?;
+        let artifact = listing.verify_artifact(artifact)?;
+        #[cfg(not(all(feature = "pty", unix)))]
+        let _ = artifact;
+        Ok(Self {
+            listing,
+            #[cfg(all(feature = "pty", unix))]
+            artifact,
+        })
     }
 
     pub fn listing(&self) -> &TierCListing {
@@ -868,9 +829,3 @@ mod runtime {
 
 #[cfg(all(feature = "pty", unix))]
 pub use runtime::PtySession;
-
-// Fixtures below are the sole way to instantiate an unlogged wrapper. They are not compiled
-// into the library. Production construction remains closed until rtk-kt supplies log evidence.
-#[cfg(all(test, feature = "pty", unix))]
-#[path = "../tests/pty_runtime/mod.rs"]
-mod runtime_tests;

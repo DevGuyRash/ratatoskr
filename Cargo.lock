@@ -3907,6 +3907,7 @@ dependencies = [
 name = "rtk-adapters"
 version = "0.1.0"
 dependencies = [
+ "ct-merkle",
  "data-encoding",
  "filedescriptor",
  "nix 0.30.1",
@@ -3915,6 +3916,7 @@ dependencies = [
  "rtk-codec",
  "rtk-crypto",
  "rtk-env",
+ "rtk-kt",
  "rtk-proto",
  "rtk-types",
  "rtk-wake",

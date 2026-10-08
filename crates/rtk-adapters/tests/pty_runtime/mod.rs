@@ -1,8 +1,11 @@
-// Production has no way to construct this unlogged wrapper. This fixture tests its runtime
-// mechanism with real terminal bytes while the public qualification gate is tested separately.
-use super::*;
+// Qualify the scripted TUI through the same release-log gate library consumers use.
+use rtk_adapters::pty::*;
+use rtk_types::{Timestamp, WakeLevel};
+use std::{fs, path::Path};
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../release/mod.rs"]
+mod release;
 use rtk_env::ManualClock;
 use rtk_types::DurationMs;
 use std::io::{BufRead, BufReader, Write};
@@ -36,12 +39,21 @@ impl Harness {
             .unwrap(),
             idle_screen: ScreenPattern::literal("READY").unwrap(),
             signed_at: Timestamp::from_millis(1),
-            signatures: Vec::new(),
         };
-        let wrapper = TierCWrapper {
+        let qualification = release::qualification(&listing);
+        let wrapper = TierCWrapper::new(
             listing,
-            artifact: program,
-        };
+            program,
+            &qualification,
+            &release::signers(),
+            &release::witnesses(),
+            release::ORIGIN,
+            &release::log_key().public_key(),
+            release::NOW,
+            DurationMs::from_hours(1),
+            WakeLevel::Normal,
+        )
+        .unwrap();
         let clock = ManualClock::new(Timestamp::from_millis(1));
         let session = wrapper.launch(Arc::new(clock.clone())).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

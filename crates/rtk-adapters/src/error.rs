@@ -26,12 +26,9 @@ pub enum AdapterError {
     /// An existing file or directory is not protected by the required owner permissions.
     #[error("adapter path permissions are insufficient")]
     PermissionDenied,
-    /// A signed Tier C listing failed signature verification.
-    #[error("Tier C listing signature is invalid")]
-    ListingSignatureInvalid,
-    /// A signed Tier C listing did not reach its signature threshold.
-    #[error("Tier C listing signature threshold is not met")]
-    ListingThreshold,
+    /// The release-channel qualification failed.
+    #[error("Tier C release qualification failed: {0}")]
+    ReleaseQualification(#[from] rtk_kt::KtError),
     /// The installed harness artifact does not have the listed digest.
     #[error("Tier C harness digest does not match its listing")]
     ArtifactDigestMismatch,
@@ -75,8 +72,7 @@ impl HasOutcome for AdapterError {
             | Self::InvalidConfiguration(_)
             | Self::RecordTooLarge => Outcome::Malformed,
             Self::PermissionDenied => Outcome::PolicyDenied,
-            Self::ListingSignatureInvalid => Outcome::SignatureInvalid,
-            Self::ListingThreshold => Outcome::SignatureInvalid,
+            Self::ReleaseQualification(error) => error.outcome(),
             Self::ArtifactDigestMismatch | Self::EnvelopeMismatch => Outcome::CapabilityAbsent,
             // The canonical prohibited-combination ID is owned by rtk-labels, which is not
             // implemented on this branch. Spec 13 OP-1 permits policy-denied meanwhile.

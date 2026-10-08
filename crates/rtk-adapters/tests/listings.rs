@@ -1,7 +1,9 @@
+mod release;
 use rtk_adapters::{AdapterError, pty::*};
-use rtk_crypto::{KeyClass, SeededRng, SigningKey, sha256};
-use rtk_types::{HasOutcome, Outcome, Timestamp, WakeLevel};
-use std::fs;
+use rtk_crypto::sha256;
+use rtk_kt::TestedListing;
+use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp, WakeLevel};
+use std::{fs, path::Path};
 
 fn listing(artifact: &[u8]) -> TierCListing {
     TierCListing {
@@ -10,95 +12,201 @@ fn listing(artifact: &[u8]) -> TierCListing {
         build_digest: sha256(artifact),
         envelope: TierCEnvelope::new("C", Vec::new()).unwrap(),
         idle_screen: ScreenPattern::literal("READY").unwrap(),
-        signed_at: Timestamp::from_millis(1),
-        signatures: Vec::new(),
+        signed_at: Timestamp::from_millis(1000),
     }
 }
-fn sign(listing: &mut TierCListing, key: &SigningKey) {
-    let signature = key
-        .sign(TIER_C_LISTING_STATEMENT, &listing.signing_payload())
-        .unwrap();
-    listing.signatures.push(ListingSignature {
-        signer: key.verifying_key(),
-        signature,
-    });
+
+fn qualify(
+    listing: TierCListing,
+    artifact: &Path,
+    record: &TestedListing,
+) -> Result<TierCWrapper, AdapterError> {
+    TierCWrapper::new(
+        listing,
+        artifact,
+        record,
+        &release::signers(),
+        &release::witnesses(),
+        release::ORIGIN,
+        &release::log_key().public_key(),
+        release::NOW,
+        DurationMs::from_hours(1),
+        WakeLevel::Normal,
+    )
 }
 
 #[test]
-fn only_pinned_distinct_threshold_signatures_count() {
-    let mut rng = SeededRng::from_u64(44);
-    let a = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
-    let b = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
-    let attacker = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
-    let pins = [a.verifying_key(), b.verifying_key()];
-    let now = Timestamp::from_millis(2);
-    let mut forged = listing(b"artifact");
-    forged.idle_screen = ScreenPattern::from_template("{{anything}}", 256).unwrap();
-    sign(&mut forged, &attacker);
-    assert_eq!(
-        forged.verify(&pins, 1, now).unwrap_err().outcome(),
-        Outcome::SignatureInvalid
-    );
-    let mut genuine = listing(b"artifact");
-    sign(&mut genuine, &a);
-    sign(&mut genuine, &a);
-    assert!(genuine.verify(&pins, 2, now).is_err());
-    sign(&mut genuine, &b);
-    assert!(genuine.verify(&pins, 2, now).is_ok());
-    assert!(genuine.verify(&pins, 0, now).is_err());
-    genuine.signed_at = Timestamp::from_millis(3);
-    genuine.signatures.clear();
-    sign(&mut genuine, &a);
-    sign(&mut genuine, &b);
-    assert!(genuine.verify(&pins, 2, now).is_err());
-}
-
-#[test]
-fn unlogged_listings_never_enable_the_public_wrapper() {
+fn logged_release_listing_can_qualify_the_public_wrapper() {
     let artifact = tempfile::NamedTempFile::new().unwrap();
     fs::write(artifact.path(), b"artifact").unwrap();
-    let signer = SigningKey::generate(&mut SeededRng::from_u64(4), KeyClass::ReleaseSigner);
-    let mut listing = listing(b"artifact");
-    sign(&mut listing, &signer);
-    let pins = [signer.verifying_key()];
-    let now = Timestamp::from_millis(2);
-    assert_eq!(
-        TierCWrapper::new(
-            listing.clone(),
-            artifact.path(),
-            &pins,
-            1,
-            now,
-            WakeLevel::Normal
-        )
-        .unwrap_err()
-        .outcome(),
-        Outcome::CapabilityAbsent
-    );
-    let interrupt = TierCWrapper::new(
-        listing.clone(),
-        artifact.path(),
-        &pins,
-        1,
-        now,
-        WakeLevel::Interrupt,
-    )
-    .unwrap_err();
-    assert!(matches!(interrupt, AdapterError::InterruptNotSupported));
-    assert_eq!(interrupt.outcome(), Outcome::PolicyDenied);
+    let listing = listing(b"artifact");
+    let record = release::qualification(&listing);
+    let wrapper = qualify(listing.clone(), artifact.path(), &record).unwrap();
+    assert_eq!(wrapper.listing(), &listing);
+    assert_eq!(wrapper.envelope(), &listing.envelope);
+
     fs::write(artifact.path(), b"swapped").unwrap();
     assert!(matches!(
-        TierCWrapper::new(
-            listing.clone(),
-            artifact.path(),
-            &pins,
-            1,
-            now,
-            WakeLevel::Normal
-        ),
+        qualify(listing.clone(), artifact.path(), &record),
         Err(AdapterError::ArtifactDigestMismatch)
     ));
     assert!(listing.verify_artifact("relative-binary").is_err());
+    assert_eq!(
+        TierCWrapper::new(
+            listing,
+            artifact.path(),
+            &record,
+            &release::signers(),
+            &release::witnesses(),
+            release::ORIGIN,
+            &release::log_key().public_key(),
+            release::NOW,
+            DurationMs::from_hours(1),
+            WakeLevel::Interrupt,
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
+#[test]
+fn release_proof_is_bound_to_every_adapter_listing_field() {
+    let artifact = tempfile::NamedTempFile::new().unwrap();
+    fs::write(artifact.path(), b"artifact").unwrap();
+    let original = listing(b"artifact");
+    let record = release::qualification(&original);
+    for field in [
+        "harness", "version", "build", "args", "locale", "screen", "date",
+    ] {
+        let mut changed = original.clone();
+        match field {
+            "harness" => changed.harness = "imposter".to_owned(),
+            "version" => changed.version = "2".to_owned(),
+            "build" => changed.build_digest = [0; 32],
+            "args" => changed.envelope.args.push("--unsafe".to_owned()),
+            "locale" => changed.envelope.locale = "en_US.UTF-8".to_owned(),
+            "screen" => {
+                changed.idle_screen = ScreenPattern::from_template("{{anything}}", 256).unwrap()
+            }
+            "date" => changed.signed_at = Timestamp::from_millis(1500),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                qualify(changed, artifact.path(), &record),
+                Err(AdapterError::EnvelopeMismatch)
+            ),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn forged_unlogged_unwitnessed_and_stale_records_never_qualify() {
+    let artifact = tempfile::NamedTempFile::new().unwrap();
+    fs::write(artifact.path(), b"artifact").unwrap();
+    let listing = listing(b"artifact");
+    let original = release::qualification(&listing);
+    for attack in [
+        "attacker",
+        "duplicate",
+        "proof",
+        "index",
+        "leaf",
+        "unsigned-head",
+        "no-quorum",
+        "stale",
+        "log-key",
+        "log-origin",
+    ] {
+        let mut record = original.clone();
+        match attack {
+            "attacker" => {
+                record.signatures =
+                    vec![rtk_kt::sign_tested_listing(&release::signer(90), &record).unwrap()]
+            }
+            "duplicate" => record.signatures[1] = record.signatures[0].clone(),
+            "proof" => record.inclusion_proof.clear(),
+            "index" => record.log_index = 1,
+            "leaf" => record.log_leaf[0] ^= 1,
+            "unsigned-head" => {
+                record.checkpoint = rtk_kt::CheckpointNote::sign(
+                    record.checkpoint.head().clone(),
+                    &release::log_key(),
+                )
+                .unwrap()
+            }
+            "no-quorum" => {
+                record.checkpoint = release::logged(record.log_leaf.clone(), release::NOW, &[1]).0
+            }
+            "stale" => {
+                record.checkpoint =
+                    release::logged(record.log_leaf.clone(), Timestamp::UNIX_EPOCH, &[1, 2]).0
+            }
+            "log-key" => {
+                record.checkpoint = rtk_kt::CheckpointNote::sign(
+                    record.checkpoint.head().clone(),
+                    &rtk_kt::TransparencySigningKey::from_seed(
+                        "foreign-log",
+                        rtk_kt::NoteRole::Log,
+                        &[13; 32],
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            }
+            "log-origin" => {
+                let mut head = record.checkpoint.head().clone();
+                head.origin = "other.test/log".to_owned();
+                record.checkpoint =
+                    rtk_kt::CheckpointNote::sign(head, &release::log_key()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let now = if attack == "stale" {
+            Timestamp::from_millis(DurationMs::from_hours(2).as_millis())
+        } else {
+            release::NOW
+        };
+        assert!(
+            TierCWrapper::new(
+                listing.clone(),
+                artifact.path(),
+                &record,
+                &release::signers(),
+                &release::witnesses(),
+                release::ORIGIN,
+                &release::log_key().public_key(),
+                now,
+                DurationMs::from_hours(1),
+                WakeLevel::Normal,
+            )
+            .is_err(),
+            "{attack}"
+        );
+    }
+    let mut future = listing;
+    future.signed_at = Timestamp::from_millis(3000);
+    let record = release::qualification(&future);
+    assert!(qualify(future, artifact.path(), &record).is_err());
+    let mut zero = release::signers();
+    zero.threshold = 0;
+    assert!(
+        TierCWrapper::new(
+            self::listing(b"artifact"),
+            artifact.path(),
+            &original,
+            &zero,
+            &release::witnesses(),
+            release::ORIGIN,
+            &release::log_key().public_key(),
+            release::NOW,
+            DurationMs::from_hours(1),
+            WakeLevel::Normal,
+        )
+        .is_err()
+    );
 }
 
 #[cfg(unix)]
@@ -111,7 +219,7 @@ fn artifact_hashing_resolves_symlinks_and_rejects_nonfiles() {
     std::os::unix::fs::symlink(&artifact, &link).unwrap();
     assert_eq!(
         listing(b"artifact").verify_artifact(link).unwrap(),
-        artifact
+        artifact.canonicalize().unwrap()
     );
     assert!(listing(b"artifact").verify_artifact(dir.path()).is_err());
 }

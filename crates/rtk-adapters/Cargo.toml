@@ -19,6 +19,7 @@ rtk-env = { workspace = true, optional = true }
 sha2.workspace = true
 rtk-types.workspace = true
 rtk-proto.workspace = true
+rtk-kt.workspace = true
 rtk-wake.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -32,6 +33,7 @@ filedescriptor = { workspace = true, optional = true }
 nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+ct-merkle.workspace = true
 data-encoding.workspace = true
 proptest.workspace = true
 
