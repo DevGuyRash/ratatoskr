@@ -729,15 +729,15 @@ pub(crate) fn recover_claims(tx: &Tx<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Receipts and typed denials waiting to be reported to the broker, oldest first. They are
-/// deleted only after the session has sent them.
-pub(crate) fn pending_reports(
-    tx: &Tx<'_>,
-    limit: usize,
-) -> Result<(
+/// Queued reports by their storage keys: receipts and typed denials.
+pub(crate) type PendingReports = (
     Vec<(Vec<u8>, Signed<rtk_proto::Receipt>)>,
     Vec<(Vec<u8>, rtk_proto::Denial)>,
-)> {
+);
+
+/// Receipts and typed denials waiting to be reported to the broker, oldest first. They are
+/// deleted only after the session has sent them.
+pub(crate) fn pending_reports(tx: &Tx<'_>, limit: usize) -> Result<PendingReports> {
     let mut denials: Vec<(Vec<u8>, rtk_proto::Denial)> = tx.scan(kind::DENIAL_OUT, &[])?;
     denials.truncate(limit);
     Ok((take_receipts(tx, limit)?, denials))

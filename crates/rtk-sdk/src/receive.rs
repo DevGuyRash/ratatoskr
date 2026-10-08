@@ -394,7 +394,7 @@ const MAX_AHEAD: u64 = 1024;
 pub(crate) enum Sequenced {
     /// A delivered item; a bundle import also says how fresh it is.
     Delivery {
-        deliver: Deliver,
+        deliver: Box<Deliver>,
         freshness: Option<Outcome>,
     },
     /// The acceptance of an outbox entry.
@@ -495,7 +495,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
-            match process_delivery(ctx, deliver) {
+            match process_delivery(ctx, *deliver) {
                 Ok(report) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
                     // The delivery's MLS state, history and cursor commit together or not at all.
@@ -1033,7 +1033,7 @@ impl Endpoint {
                 match take(
                     ctx,
                     Sequenced::Delivery {
-                        deliver,
+                        deliver: Box::new(deliver),
                         freshness: None,
                     },
                 )? {

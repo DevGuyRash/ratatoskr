@@ -225,7 +225,7 @@ fn apply_item(
     match receive::take(
         ctx,
         receive::Sequenced::Delivery {
-            deliver,
+            deliver: Box::new(deliver),
             freshness: freshness.cloned(),
         },
     )? {
