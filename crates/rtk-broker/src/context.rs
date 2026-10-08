@@ -38,6 +38,8 @@ pub struct Caller {
     pub probationary: bool,
     /// The device's certificate, as presented at session establishment.
     pub certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+    /// The principal's credential, as presented at session establishment.
+    pub credential: rtk_proto::Signed<rtk_proto::PrincipalCredential>,
 }
 
 /// Broker-wide state.
@@ -64,6 +66,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) kt: crate::kt::KtLog,
     pub(crate) blobs: crate::blob::BlobStore,
+    pub(crate) federation: Option<Arc<crate::federation::Federation>>,
     pub(crate) postgres: bool,
 }
 

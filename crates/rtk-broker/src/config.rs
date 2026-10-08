@@ -41,6 +41,8 @@ pub struct BrokerConfig {
     /// Content-free push providers.
     #[serde(default)]
     pub push: PushConfig,
+    /// Peering with other brokers (§18), when this broker federates.
+    pub federation: Option<FederationConfig>,
 }
 
 impl BrokerConfig {
@@ -425,6 +427,39 @@ pub struct OperatorConfig {
     /// Roles the operator plays (`release-signer`, `kt-witness`, `proxy`, …).
     #[serde(default)]
     pub roles: Vec<rtk_kt::OperatorRole>,
+}
+
+/// Peering with other brokers (§18).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationConfig {
+    /// Where the peer listener listens (it requires a peer's client certificate).
+    pub listen: SocketAddr,
+    /// This broker's federation certificate chain (PEM), valid for server and client use.
+    pub tls_cert: PathBuf,
+    /// Its PKCS#8 private key (PEM).
+    pub tls_key: PathBuf,
+    /// The pinned peers.
+    pub peers: Vec<PeerConfig>,
+}
+
+/// One pinned peer broker.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    /// The peer broker's signing key (64 hex digits).
+    pub key: String,
+    /// The DNS name its federation certificate is issued for.
+    pub name: String,
+    /// The address that name is pinned to.
+    pub address: SocketAddr,
+    /// The CA certificate (PEM) its certificates chain to.
+    pub ca: PathBuf,
+    /// The orgs it homes (`org:` IDs).
+    pub orgs: Vec<String>,
+    /// The handle domains whose KT it hosts.
+    #[serde(default)]
+    pub handle_domains: Vec<String>,
 }
 
 /// Push provider credentials. Without them, push registration answers `capability-absent`.

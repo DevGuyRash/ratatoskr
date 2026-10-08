@@ -75,6 +75,8 @@ pub mod ops {
     pub const CARD_UNLIST: &str = "authority.card-unlist";
     /// [`CardAck`](super::CardAck).
     pub const CARD_ACK: &str = "authority.card-ack";
+    /// [`ChildSend`](super::ChildSend).
+    pub const SEND_CHILD: &str = "send.child";
     /// [`TransparentPost`](super::TransparentPost).
     pub const POST: &str = "space.post";
     /// [`PostDeliver`](super::PostDeliver).
@@ -209,6 +211,26 @@ pub struct JoinRequestSubmit {
     /// The sealed request.
     #[serde(with = "serde_bytes")]
     pub sealed: Vec<u8>,
+}
+
+/// A sequenced parent request's proof, from the broker that sequenced it: its broker-signed
+/// annotation and its sender-signed header (§6.4: ancestry across brokers is checked against a
+/// signed receipt).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentProof {
+    /// The parent's delivery annotation, signed by its sequencer.
+    pub annotation: SignedAnnotation,
+    /// The parent's header.
+    pub header: SignedHeader,
+}
+
+/// A child request whose parent another broker sequenced, with the parent's proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSend {
+    /// The child request.
+    pub message: rtk_proto::SendMessage,
+    /// Its parent's proof.
+    pub parent: ParentProof,
 }
 
 /// A post into a transparent space (§6.2: broker-readable): the sender-signed header with the
@@ -355,6 +377,7 @@ frame_body!(
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
+frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);

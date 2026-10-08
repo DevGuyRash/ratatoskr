@@ -100,33 +100,165 @@ where
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
     let lease = scope_lease(shared, scope).await?;
+    let credential = encode(&caller.credential)?;
     let outcome = shared
         .journals
-        .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+        .commit_authority(lease, &event, move |tx| {
+            Box::pin(async move { tx.put(credential_key(), credential).await })
+        })
         .await?;
     // Committed and applied: now enforce. Its sessions end and its sends are denied until the
-    // members' MLS Removes land.
-    let devices = match &submit.target {
-        RevocationTarget::Device { device, .. } => {
-            shared
-                .revoked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((principal, Some(*device)));
-            vec![*device]
-        }
-        _ => {
-            shared
-                .revoked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((principal, None));
-            sessions.devices_of(principal)
-        }
-    };
-    shared.hub.close_all(devices, &Outcome::PolicyDenied);
+    // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
+    enforce(shared, sessions, &submit.target);
+    if let Some(federation) = &shared.federation {
+        federation.broadcast(&caller.credential, &event);
+    }
     tracing::info!(%principal, "revocation committed and enforced");
     Ok(ack(&outcome))
+}
+
+/// The state key of the credential of the principal a scope's authority events are about
+/// (which names its org).
+fn credential_key() -> rtk_proto::DedupKey {
+    crate::wire::state_key("credential", &[])
+}
+
+/// Enforce a committed revocation: the revoked device's (or principal's) sessions end, proxied
+/// ones included, and its later requests are refused.
+fn enforce<P, J>(shared: &Arc<Shared<P, J>>, sessions: &Sessions, target: &RevocationTarget)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let devices = match target {
+        RevocationTarget::Device { principal, device } => {
+            shared
+                .revoked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((*principal, Some(*device)));
+            vec![*device]
+        }
+        RevocationTarget::Principal(principal) => {
+            shared
+                .revoked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((*principal, None));
+            sessions.devices_of(*principal)
+        }
+        RevocationTarget::Secret { .. } | RevocationTarget::ExternalBinding { .. } => Vec::new(),
+    };
+    shared.hub.close_all(devices, &Outcome::PolicyDenied);
+}
+
+/// A peer's revocation of a principal it homes (§18.6). The principal's credential, verified
+/// under its org's pinned root, shows which org it belongs to (the caller checked the peer homes
+/// that org). The revocation is committed journal-first to this broker's own authority journal
+/// (deduplicated by the event, so a repeat after a partition is a no-op), then enforced here
+/// like a local one.
+pub(crate) async fn apply_foreign<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+    event: AuthorityEvent,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let AuthorityEvent::Revocation { target, .. } = &event else {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    };
+    let principal = match target {
+        RevocationTarget::Device { principal, .. } | RevocationTarget::Principal(principal) => {
+            *principal
+        }
+        RevocationTarget::Secret { .. } | RevocationTarget::ExternalBinding { .. } => {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+    };
+    let target = target.clone();
+    let verified = crate::session::verify_credential(shared, credential, shared.now())?;
+    if verified.principal_id != principal {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let scope = event.scope();
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    let lease = scope_lease(shared, scope).await?;
+    let credential = encode(credential)?;
+    shared
+        .journals
+        .commit_authority(lease, &event, move |tx| {
+            Box::pin(async move { tx.put(credential_key(), credential).await })
+        })
+        .await?;
+    enforce(shared, sessions, &target);
+    tracing::info!("a peer's revocation committed and enforced");
+    Ok(())
+}
+
+/// Every revocation of a principal this broker homes (an org no peer homes), with the
+/// principal's credential, to send a peer whose link just came up.
+pub(crate) async fn homed_revocations<P, J>(
+    shared: &Arc<Shared<P, J>>,
+) -> Vec<(
+    rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+    AuthorityEvent,
+)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut events = Vec::new();
+    let Ok(scopes) = shared.journals.authority.scopes().await else {
+        return events;
+    };
+    for scope in scopes {
+        let Scope::Principal(_) = scope else { continue };
+        let Ok(Some(bytes)) = shared
+            .journals
+            .authority_state(scope, credential_key())
+            .await
+        else {
+            continue;
+        };
+        let Ok(credential) = decode::<rtk_proto::Signed<rtk_proto::PrincipalCredential>>(&bytes)
+        else {
+            continue;
+        };
+        if shared
+            .federation
+            .as_ref()
+            .is_some_and(|federation| federation.home_of(credential.statement.org).is_some())
+        {
+            continue;
+        }
+        let mut position = 1;
+        loop {
+            let Ok(entries) = shared
+                .journals
+                .authority
+                .read_from(scope, position, shared.limits.catch_up_page)
+                .await
+            else {
+                break;
+            };
+            let Some(last) = entries.last().map(|entry| entry.position()) else {
+                break;
+            };
+            for entry in entries {
+                if let Ok(event @ AuthorityEvent::Revocation { .. }) =
+                    AuthorityEvent::from_body(entry.body())
+                {
+                    events.push((credential.clone(), event));
+                }
+            }
+            position = last + 1;
+        }
+    }
+    events
 }
 
 /// Publish (or replace) the caller's broker-enforced consent filter: the opted-in coarse rules

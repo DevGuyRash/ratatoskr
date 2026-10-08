@@ -53,6 +53,7 @@ pub struct BrokerBuilder<P, J> {
     restored: bool,
     postgres: bool,
     behind_proxy: bool,
+    federation: Option<crate::federation::FederationSettings>,
 }
 
 impl<P, J> BrokerBuilder<P, J>
@@ -97,7 +98,14 @@ where
             restored: false,
             postgres: false,
             behind_proxy: false,
+            federation: None,
         }
+    }
+
+    /// Peer with other brokers (§18).
+    pub fn federation(mut self, settings: crate::federation::FederationSettings) -> Self {
+        self.federation = Some(settings);
+        self
     }
 
     /// Operational limits.
@@ -190,6 +198,18 @@ where
             rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
+        let sessions = Arc::new(Sessions::default());
+        let router = Arc::new(self.router);
+        let federation = match self.federation {
+            Some(settings) => Some(Arc::new(crate::federation::Federation::new(
+                self.keys.broker_id(),
+                settings,
+                self.clock.clone(),
+                sessions.clone(),
+                router.clone(),
+            )?)),
+            None => None,
+        };
         let shared = Arc::new(Shared {
             journals,
             keys: self.keys,
@@ -213,6 +233,7 @@ where
             spaces: Default::default(),
             kt,
             blobs,
+            federation,
             postgres: self.postgres,
         });
         rebuild_directory(&shared).await;
@@ -249,18 +270,20 @@ where
             .map_err(|e| BrokerError::Config(e.to_string()))?;
         let server = Arc::new(Server {
             shared: shared.clone(),
-            sessions: Arc::new(Sessions::default()),
-            router: Arc::new(self.router),
+            sessions,
+            router,
             tls: self.tls,
             allowed_origins: self.allowed_origins,
             behind_proxy: self.behind_proxy,
             statement,
         });
         shared.tracker.spawn(serve(server, listener));
+        let federation_addr = crate::federation::start(&shared).await?;
         tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
         Ok(Broker {
             shared,
             local_addr,
+            federation_addr,
             report,
         })
     }
@@ -330,6 +353,7 @@ where
 pub struct Broker<P, J> {
     shared: Arc<Shared<P, J>>,
     local_addr: SocketAddr,
+    federation_addr: Option<SocketAddr>,
     report: RestoreReport,
 }
 
@@ -341,6 +365,19 @@ where
     /// The address it listens on.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The address its peer listener listens on, when it federates.
+    pub fn federation_addr(&self) -> Option<SocketAddr> {
+        self.federation_addr
+    }
+
+    /// Whether a link to `peer` is up.
+    pub fn peered(&self, peer: BrokerId) -> bool {
+        self.shared
+            .federation
+            .as_ref()
+            .is_some_and(|federation| federation.is_linked(peer))
     }
 
     /// Its broker ID.

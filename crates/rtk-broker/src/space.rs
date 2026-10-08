@@ -71,11 +71,17 @@ pub(crate) enum Command {
         caller: Caller,
         message: SendMessage,
         content: Content,
+        /// A parent sequenced by another broker, already proven.
+        parent: Option<ParentAncestry>,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
     },
     /// A Listed transparent space's feed source: its recent posts.
     Feed {
         reply: oneshot::Sender<BrokerResult<Feed>>,
+    },
+    /// Whether the space exists here (this broker sequences it).
+    Exists {
+        reply: oneshot::Sender<bool>,
     },
     Commit {
         caller: Caller,
@@ -182,6 +188,23 @@ impl SpaceHandle {
     }
 }
 
+/// Whether this broker sequences `space`.
+pub(crate) async fn exists<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> bool
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (reply, response) = oneshot::channel();
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    if handle(shared, space)
+        .submit(Command::Exists { reply }, retry)
+        .is_err()
+    {
+        return false;
+    }
+    response.await.unwrap_or(false)
+}
+
 /// Start (or find) the actor of `space`.
 pub(crate) fn handle<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> SpaceHandle
 where
@@ -272,6 +295,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Create { reply, .. } => drop(reply.send(Err(error))),
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Feed { reply } => drop(reply.send(Err(error))),
+        Command::Exists { reply } => drop(reply.send(false)),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
@@ -485,14 +509,18 @@ where
                 caller,
                 message,
                 content,
+                parent,
                 reply,
             } => {
-                let result = self.send(caller, message, content).await;
+                let result = self.send(caller, message, content, parent).await;
                 let result = self.fenced(result);
                 let _ = reply.send(result);
             }
             Command::Feed { reply } => {
                 let _ = reply.send(self.feed().await);
+            }
+            Command::Exists { reply } => {
+                let _ = reply.send(self.exists());
             }
             Command::Commit {
                 caller,
@@ -830,6 +858,7 @@ where
         caller: Caller,
         message: SendMessage,
         content: Content,
+        proven_parent: Option<ParentAncestry>,
     ) -> BrokerResult<SendAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -899,7 +928,7 @@ where
             )?;
         }
         if header.kind == Kind::Request {
-            self.check_request(&mut txn, &caller, &header, &role_rights, now)
+            self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
                 .await?;
         }
         if let Some(change) = header.claimed_state_change {
@@ -1072,6 +1101,7 @@ where
         header: &rtk_proto::PublicHeader,
         role_rights: &BTreeSet<rtk_policy::Right>,
         now: Timestamp,
+        proven_parent: Option<ParentAncestry>,
     ) -> BrokerResult<()> {
         if txn
             .get(StateTable::Registers, request_key(header.request_id))
@@ -1082,18 +1112,21 @@ where
         }
         let parent = match header.parent_request {
             None => None,
-            Some(parent) => {
-                let record: RequestRecord =
-                    match txn.get(StateTable::Registers, request_key(parent)).await? {
-                        Some(bytes) => decode(&bytes)?,
-                        None => return Err(BrokerError::refused(Outcome::PolicyDenied)),
-                    };
-                Some(ParentAncestry {
-                    request: parent,
-                    digest: record.digest,
-                    hop_count: record.hop_count,
-                })
-            }
+            Some(parent) => match txn.get(StateTable::Registers, request_key(parent)).await? {
+                Some(bytes) => {
+                    let record: RequestRecord = decode(&bytes)?;
+                    Some(ParentAncestry {
+                        request: parent,
+                        digest: record.digest,
+                        hop_count: record.hop_count,
+                    })
+                }
+                // A parent another broker sequenced counts only with its proof (§6.4).
+                None => match proven_parent {
+                    Some(proven) if proven.request == parent => Some(proven),
+                    _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+                },
+            },
         };
         let root_authorized = parent.is_some()
             || authorize(

@@ -107,6 +107,16 @@ impl Liveness {
         }
     }
 
+    /// A proxied session of a device homed at a peer: live while the peer link carries it.
+    pub(crate) fn proxied() -> Self {
+        Self {
+            probes: None,
+            open_streams: std::sync::atomic::AtomicUsize::new(1),
+            heard: Mutex::new(std::time::Instant::now()),
+            idle: std::time::Duration::ZERO,
+        }
+    }
+
     /// An HTTPS session, live for `idle` after its last request.
     pub(crate) fn https(idle: std::time::Duration) -> Self {
         Self {
@@ -301,12 +311,55 @@ impl Hub {
         }
     }
 
+    /// Offer a frame a peer delivered for `device` to its live sessions. A session whose channel
+    /// is full is closed (it resumes from its cursor, like any slow client); false when no
+    /// session took the frame.
+    pub(crate) fn offer(&self, device: DeviceId, frame: Frame) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(live) = sessions.get_mut(&device) else {
+            return false;
+        };
+        let mut delivered = false;
+        live.retain(|link| match link.tx.try_send(Live::Frame(frame.clone())) {
+            Ok(()) => {
+                delivered = true;
+                true
+            }
+            Err(_) => {
+                link.closer.close(Outcome::Overloaded);
+                false
+            }
+        });
+        if live.is_empty() {
+            sessions.remove(&device);
+        }
+        delivered
+    }
+
     /// End every live session of `device` with `outcome`.
     pub(crate) fn close(&self, device: DeviceId, outcome: &Outcome) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = sessions.remove(&device) {
             for link in live {
                 link.closer.close(outcome.clone());
+            }
+        }
+    }
+
+    /// End one session of `device` with `outcome`.
+    pub(crate) fn close_session(&self, device: DeviceId, session: SessionId, outcome: &Outcome) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = sessions.get_mut(&device) {
+            live.retain(|link| {
+                if link.session == session {
+                    link.closer.close(outcome.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if live.is_empty() {
+                sessions.remove(&device);
             }
         }
     }

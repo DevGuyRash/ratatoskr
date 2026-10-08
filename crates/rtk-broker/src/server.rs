@@ -751,6 +751,21 @@ where
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
     };
+    // A handle of a domain a peer hosts resolves through that peer's KT, by exact match
+    // (§18.1); its answer passes through unchanged and the client verifies it.
+    if let LookupIdentifier::Handle(handle) = &identifier
+        && let Some(federation) = &shared.federation
+        && let Some(peer) = federation.kt_home(handle)
+    {
+        return match federation.lookup(peer, identifier).await {
+            Some(bytes) => respond(
+                StatusCode::OK,
+                "application/vnd.ratatoskr.kt-lookup",
+                bytes.into(),
+            ),
+            None => not_found(),
+        };
+    }
     let lookup_shared = shared.clone();
     let result =
         crate::space::run_compute(&shared, move || lookup_shared.kt.lookup(identifier.clone()))

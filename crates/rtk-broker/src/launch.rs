@@ -118,6 +118,64 @@ fn tls_config(
         .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))
 }
 
+fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<CertificateDer<'static>>> {
+    let mut certificates = Vec::new();
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        certificates.push(cert.map_err(|_| BrokerError::Config(format!("malformed {what}")))?);
+    }
+    Ok(certificates)
+}
+
+/// The federation settings from the configuration's `[federation]` section.
+fn federation(
+    config: &BrokerConfig,
+) -> BrokerResult<Option<crate::federation::FederationSettings>> {
+    let Some(federation) = &config.federation else {
+        return Ok(None);
+    };
+    let chain = certificates(
+        &read(&config.state_path(&federation.tls_cert))?,
+        "federation certificate",
+    )?;
+    let key_pem = Zeroizing::new(read(&config.state_path(&federation.tls_key))?);
+    let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
+        .map_err(|_| BrokerError::Config("the federation key must be a PKCS#8 PEM key".into()))?;
+    let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
+        .map_err(|_| BrokerError::Config("unusable federation certificate or key".into()))?;
+    let mut peers = Vec::new();
+    for peer in &federation.peers {
+        let key = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(peer.key.as_bytes())
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
+            .ok_or_else(|| BrokerError::Config("a peer key must be 64 hex digits".into()))?;
+        let orgs = peer
+            .orgs
+            .iter()
+            .map(|org| org.parse::<rtk_types::OrgId>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| BrokerError::Config("a peer org must be an org: ID".into()))?;
+        peers.push(crate::federation::Peer {
+            key,
+            name: peer.name.clone(),
+            address: peer.address,
+            roots: certificates(&read(&config.state_path(&peer.ca))?, "peer CA certificate")?,
+            orgs,
+            handle_domains: peer
+                .handle_domains
+                .iter()
+                .map(|domain| domain.to_ascii_lowercase())
+                .collect(),
+        });
+    }
+    Ok(Some(crate::federation::FederationSettings {
+        listen: federation.listen,
+        identity,
+        peers,
+    }))
+}
+
 fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
     config
         .trust
@@ -261,7 +319,11 @@ where
     .behind_proxy(config.server.proxy_ca.is_some())
     .kt_origin(KT_ORIGIN)
     .restored(restored)
-    .postgres(postgres)
+    .postgres(postgres);
+    let broker = match federation(config)? {
+        Some(settings) => broker.federation(settings),
+        None => broker,
+    }
     .start()
     .await?;
     let local_addr = broker.local_addr();

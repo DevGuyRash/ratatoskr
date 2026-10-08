@@ -35,6 +35,7 @@ pub mod config;
 mod context;
 mod directory;
 mod error;
+pub mod federation;
 mod feed;
 mod hub;
 mod journal;
