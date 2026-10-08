@@ -7,6 +7,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+#[cfg(target_os = "linux")]
+#[path = "support/service_identity.rs"]
+mod service_identity;
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -23,6 +26,10 @@ fn main() {
         Err(e) => panic!("reexec: {e}"),
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if service_identity::dispatch(&args) {
+        return;
+    }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == "sandbox-parent") {
         let gate = std::os::unix::net::UnixStream::connect(&args[1]).unwrap();
@@ -84,6 +91,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         kernel_confinement();
+        service_identity::run();
         setup_failures_keep_their_outcomes();
         for layer in ["user", "landlock", "seccomp"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())

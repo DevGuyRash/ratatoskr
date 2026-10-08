@@ -197,8 +197,6 @@ pub struct HostProbe {
     pub sandbox: SandboxSupport,
     pub container_detected: bool,
     pub cgroup_delegated: bool,
-    /// Discovery only. Actual SC-2 also requires authenticated peer/key-store proof below.
-    pub separate_service_accounts: bool,
 }
 impl HostProbe {
     /// Describes an unsupported OS for UI/cross-platform matrix tests; it cannot mint a receipt.
@@ -211,7 +209,6 @@ impl HostProbe {
             },
             container_detected: false,
             cgroup_delegated: false,
-            separate_service_accounts: false,
         }
     }
 }
@@ -230,9 +227,6 @@ pub fn probe_host(launcher: &SandboxLauncher) -> Result<HostProbe> {
                     .any(|needle| s.contains(needle))
             });
         host.cgroup_delegated = probe_cgroup();
-        let endpoint = nix::unistd::User::from_name("rtk-endpoint").ok().flatten();
-        let custodian = nix::unistd::User::from_name("rtk-custodian").ok().flatten();
-        host.separate_service_accounts = matches!((endpoint,custodian),(Some(e),Some(c)) if e.uid != c.uid && !e.uid.is_root() && !c.uid.is_root());
     }
     #[cfg(not(target_os = "linux"))]
     let _ = launcher;
@@ -320,12 +314,15 @@ pub struct ServiceSeparation {
 }
 impl ServiceSeparation {
     /// The service's authenticated peer UID and private key-store directory must belong to a
-    /// distinct non-root account. No key values are opened, read, or serialized.
+    /// dedicated rtk-custodian account, distinct from the endpoint and root (§17.5 Linux system
+    /// row). No key values are opened, read, or serialized.
     #[cfg(unix)]
     pub fn observe(peer: &rtk_ipc::AuthenticatedUnixStream, key_store: &Path) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let uid = peer.peer_credentials().uid;
         let own = nix::unistd::geteuid().as_raw();
+        let custodian = nix::unistd::User::from_name("rtk-custodian")
+            .map_err(|_| Error::absent("dedicated custodian account lookup"))?;
         let md = std::fs::symlink_metadata(key_store)?;
         if !key_store.is_absolute()
             || !md.is_dir()
@@ -335,6 +332,7 @@ impl ServiceSeparation {
             || own == 0
             || uid == 0
             || uid == own
+            || custodian.is_none_or(|user| user.uid.as_raw() != uid)
         {
             return Err(Error::absent(
                 "separate service identity and private key store",

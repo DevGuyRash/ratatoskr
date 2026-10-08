@@ -218,7 +218,6 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
         let mut host = HostProbe::unsupported(row.platform);
         // Advertised/probed facilities never establish that this agent was actually confined.
         host.sandbox.complete_construction = true;
-        host.separate_service_accounts = true;
         let report = classify(
             &host,
             ClassContext {
