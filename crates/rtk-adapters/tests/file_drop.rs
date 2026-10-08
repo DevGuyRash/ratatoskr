@@ -98,6 +98,15 @@ fn sidecar_ownership_read_group_and_ancestors_are_checked() {
     let link = dir.path().join("link");
     symlink(dir.path(), &link).unwrap();
     assert!(FileDrop::open(link).is_err());
+    let target = dir.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let parent_link = dir.path().join("parent-link");
+    symlink(&target, &parent_link).unwrap();
+    let through_link = FileDrop::open(parent_link.join("inbox")).unwrap();
+    assert_eq!(
+        through_link.root().canonicalize().unwrap(),
+        target.join("inbox").canonicalize().unwrap()
+    );
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
     assert!(
         drop.write(

@@ -332,6 +332,7 @@ fn ensure_ancestors_protected(path: &Path) -> Result<(), AdapterError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let path = fs::canonicalize(path)?;
         let owner = nix::unistd::geteuid().as_raw();
         for ancestor in path.ancestors() {
             let metadata = fs::symlink_metadata(ancestor)?;
