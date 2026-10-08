@@ -26,6 +26,17 @@ commands:
 
 type Step = Result<(), String>;
 
+/// Packages whose optional features carry their own tests (adapters, engines, protocol
+/// surfaces), which the default workspace run never compiles; ci also lints and tests them with
+/// every feature on.
+const ALL_FEATURES_PACKAGES: &[&str] = &[
+    "rtk-calls",
+    "rtk-crypto",
+    "rtk-net",
+    "rtk-store",
+    "rtk-wasm",
+];
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let result = match (args.next().as_deref(), args.next()) {
@@ -70,27 +81,31 @@ fn ci() -> Step {
         "-D",
         "warnings",
     ])?;
-    cargo(&[
-        "clippy",
-        "--locked",
-        "-p",
-        "rtk-calls",
-        "--all-targets",
-        "--all-features",
-        "--",
-        "-D",
-        "warnings",
-    ])?;
+    for package in ALL_FEATURES_PACKAGES {
+        cargo(&[
+            "clippy",
+            "--locked",
+            "-p",
+            package,
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ])?;
+    }
     check_minimal()?;
     let results = fresh_results_dir()?;
     cargo_with(
         &["test", "--locked", "--workspace"],
         &[(results::RESULTS_ENV, results.as_os_str())],
     )?;
-    cargo_with(
-        &["test", "--locked", "-p", "rtk-calls", "--all-features"],
-        &[(results::RESULTS_ENV, results.as_os_str())],
-    )?;
+    for package in ALL_FEATURES_PACKAGES {
+        cargo_with(
+            &["test", "--locked", "-p", package, "--all-features"],
+            &[(results::RESULTS_ENV, results.as_os_str())],
+        )?;
+    }
     let unproven = results::unproven(&results)?;
     if unproven.is_empty() {
         println!("xtask ci: every check passed");
