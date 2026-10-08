@@ -3599,3 +3599,40 @@ fn secret_explanations_select_catalog_limits_and_residuals_by_configured_use_cla
     ];
     assert_eq!(secret_limits_for(&mixed).count(), 8);
 }
+
+#[test]
+fn object_counts_follow_identity_even_when_a_registration_path_changes() {
+    let mut rng = SeededRng::from_u64(406);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([1; 16]);
+    let mut ledger = DisclosureLedger::new(space);
+    let mut history = LabelHistory::new();
+    let registration =
+        ledger::ExportedObjectId::Registration(rtk_types::RegistrationId::from_bytes([2; 16]));
+    for (number, path, object) in [
+        (1, DisclosurePath::Webhook, registration),
+        (2, DisclosurePath::Notify("digest".into()), registration),
+        (
+            3,
+            DisclosurePath::Webhook,
+            ledger::ExportedObjectId::Registration(rtk_types::RegistrationId::from_bytes([3; 16])),
+        ),
+    ] {
+        ledger
+            .replay_for_exported_object(
+                disclosure_event(&key, number, space, path, false),
+                object,
+                Seq(u64::from(number)),
+                &mut history,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        ledger
+            .exported_objects(Timestamp::from_millis(1_000))
+            .live
+            .values()
+            .sum::<usize>(),
+        2
+    );
+}

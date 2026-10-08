@@ -842,7 +842,7 @@ impl DisclosureLedger {
         let mut historical = BTreeMap::new();
         let mut revoked = BTreeMap::new();
         let mut host_readable = 0;
-        let mut objects = BTreeMap::<_, (bool, bool)>::new();
+        let mut objects = BTreeMap::<_, (&str, bool, bool)>::new();
         for e in self.entries.values().filter(|e| e.counts_as_exposure()) {
             let name = match (&e.intent.path, e.exported_object) {
                 (DisclosurePath::Link(_), None) => "link disclosure",
@@ -866,26 +866,33 @@ impl DisclosureLedger {
             };
             // Object IDs aggregate repeated deliveries; absent IDs honestly count disclosures.
             let key = (
-                name.to_owned(),
                 e.exported_object,
                 e.exported_object.is_none().then_some(e.intent.ledger_id),
             );
-            let state = objects.entry(key).or_default();
-            state.0 |= e.live(now);
-            state.1 |= e
+            let state = objects.entry(key).or_insert((name, false, false));
+            if state.0 != name {
+                // A change in the recorded route must not create a second object.
+                state.0 = match e.exported_object {
+                    Some(ExportedObjectId::Link(_)) => "link",
+                    Some(ExportedObjectId::Registration(_)) => "registration",
+                    None => name,
+                };
+            }
+            state.1 |= e.live(now);
+            state.2 |= e
                 .revoked_at
                 .is_some_and(|at| e.intent.expiry.is_none_or(|expiry| at < expiry));
             if e.intent.host_operated {
                 host_readable += 1;
             }
         }
-        for ((name, _, _), (is_live, is_revoked)) in objects {
+        for (name, is_live, is_revoked) in objects.into_values() {
             if is_live {
-                *live.entry(name).or_insert(0) += 1;
+                *live.entry(name.to_owned()).or_insert(0) += 1;
             } else {
-                *historical.entry(name.clone()).or_insert(0) += 1;
+                *historical.entry(name.to_owned()).or_insert(0) += 1;
                 if is_revoked {
-                    *revoked.entry(name).or_insert(0) += 1;
+                    *revoked.entry(name.to_owned()).or_insert(0) += 1;
                 }
             }
         }
