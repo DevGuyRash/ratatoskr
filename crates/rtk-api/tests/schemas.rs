@@ -91,6 +91,78 @@ fn schemas_match_real_dtos_and_reject_wrong_ids_or_ceremony() {
 }
 
 #[test]
+fn integer_bounds_cover_responses_and_native_retention_durations() {
+    let api = openapi();
+    let tools = mcp_tools();
+    let beyond_u64: Value = serde_json::from_str("18446744073709551616").unwrap();
+    for spec in operations() {
+        let mime = if spec.streaming {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let content = &api["paths"][spec.path()]["post"]["responses"]["200"]["content"][mime];
+        let mut http = content[if spec.streaming {
+            "x-rtk-event-schema"
+        } else {
+            "schema"
+        }]
+        .clone();
+        http["components"] = api["components"].clone();
+        let schemas = [spec.response_schema(), http];
+        let validators: Vec<_> = schemas
+            .iter()
+            .map(|schema| jsonschema::validator_for(schema).unwrap())
+            .collect();
+        for (retry_after, valid) in [(json!(u64::MAX), true), (beyond_u64.clone(), false)] {
+            let reply = json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{
+                "status":"reported","outcome":spec.build_refusal().unwrap_or(Outcome::Overloaded),
+                "result":null,"proposal_id":null,"reason":spec.build_refusal_reason(),"retry_after":retry_after
+            }});
+            assert_eq!(
+                spec.validate_response(&serde_json::to_vec(&reply).unwrap())
+                    .is_ok(),
+                valid,
+                "{}",
+                spec.id
+            );
+            for validator in &validators {
+                assert_eq!(validator.is_valid(&reply), valid, "{}: {reply}", spec.id);
+            }
+        }
+    }
+    let spec = ops::SpaceCreate::spec();
+    let mut request = corpus::requests()["space.create"].clone();
+    let mut http = api["paths"][spec.path()]["post"]["requestBody"]["content"]["application/json"]
+        ["schema"]
+        .clone();
+    http["components"] = api["components"].clone();
+    let mcp = tools
+        .iter()
+        .find(|tool| tool.name == spec.mcp_name())
+        .unwrap()
+        .input_schema
+        .clone();
+    for schema in [spec.request_schema(), http, mcp] {
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for (retention, valid) in [
+            (json!({"floor":u64::MAX,"ceiling":null}), true),
+            (json!({"floor":0,"ceiling":u64::MAX}), true),
+            (json!({"floor":beyond_u64,"ceiling":null}), false),
+            (json!({"floor":0,"ceiling":beyond_u64}), false),
+        ] {
+            request["retention"] = retention;
+            assert_eq!(
+                spec.decode_request(&serde_json::to_vec(&request).unwrap())
+                    .is_ok(),
+                valid
+            );
+            assert_eq!(validator.is_valid(&request), valid, "{request}");
+        }
+    }
+}
+
+#[test]
 fn mcp_exposes_root_parameters_without_repeated_output_schemas() {
     let tools = mcp_tools();
     let ack = tools.iter().find(|t| t.name == "ack").unwrap();

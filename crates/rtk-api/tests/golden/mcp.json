@@ -8,7 +8,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.evidence/1:request",
+      "$id": "urn:ratatoskr:cli.json.evidence/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -40,6 +40,7 @@
                   "properties": {
                     "n": {
                       "format": "uint32",
+                      "maximum": 4294967295,
                       "minimum": 0,
                       "type": "integer"
                     }
@@ -112,6 +113,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -176,6 +178,7 @@
         },
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -187,6 +190,8 @@
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
             "ceiling": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": [
                 "integer",
@@ -194,6 +199,8 @@
               ]
             },
             "floor": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -210,11 +217,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.policy.set_envelope/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.policy.set_envelope/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -285,11 +293,13 @@
       "$defs": {
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -328,7 +338,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.legal_hold.apply/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.legal_hold.apply/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -370,6 +380,7 @@
       "$defs": {
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -398,7 +409,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.set_speaking_mode/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.set_speaking_mode/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -465,6 +476,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -473,7 +485,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.approval.revoke/1:request",
+      "$id": "urn:ratatoskr:cli.json.approval.revoke/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -528,7 +540,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.subscription.request/1:request",
+      "$id": "urn:ratatoskr:cli.json.subscription.request/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -595,7 +607,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reputation.inspect/1:request",
+      "$id": "urn:ratatoskr:cli.json.reputation.inspect/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -678,6 +690,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -686,7 +699,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reputation.respond/1:request",
+      "$id": "urn:ratatoskr:cli.json.reputation.respond/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -733,7 +746,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.issue/2:request",
+      "$id": "urn:ratatoskr:cli.json.handle.issue/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -795,11 +808,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.rename/2:request",
+      "$id": "urn:ratatoskr:cli.json.handle.rename/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -859,7 +873,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.up/1:request",
+      "$id": "urn:ratatoskr:cli.json.up/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Bootstrap a local identity and solo space. Recovery material is delivered on a separated channel.",
@@ -902,7 +916,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.install/1:request",
+      "$id": "urn:ratatoskr:cli.json.install/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Install the signed distribution; system installation requires OS consent.",
@@ -954,7 +968,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.start/1:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.start/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -1006,7 +1020,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.stop/1:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.stop/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -1033,7 +1047,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status/1:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -1107,7 +1121,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.run/1:request",
+      "$id": "urn:ratatoskr:cli.json.run/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",
@@ -1191,6 +1205,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -1226,6 +1241,8 @@
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
             "ceiling": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": [
                 "integer",
@@ -1233,6 +1250,8 @@
               ]
             },
             "floor": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -1343,6 +1362,7 @@
             "threshold": {
               "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -1441,6 +1461,7 @@
             "incident_retention_floor_days": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -1470,6 +1491,7 @@
             "probationary_member_limit": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -1486,6 +1508,7 @@
             "swarm_budget": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -1516,7 +1539,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create/2:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -1651,7 +1674,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -1710,7 +1733,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -1779,6 +1802,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -1792,6 +1816,7 @@
         },
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -1819,6 +1844,8 @@
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
             "ceiling": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": [
                 "integer",
@@ -1826,6 +1853,8 @@
               ]
             },
             "floor": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -1967,6 +1996,7 @@
             "threshold": {
               "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -2065,6 +2095,7 @@
             "incident_retention_floor_days": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -2094,6 +2125,7 @@
             "probationary_member_limit": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -2110,6 +2142,7 @@
             "swarm_budget": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -2140,7 +2173,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.update/2:request",
+      "$id": "urn:ratatoskr:cli.json.space.update/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Sequenced policy change; locked memberships cannot be unlocked here.",
@@ -2282,7 +2315,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.leave/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.leave/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -2330,7 +2363,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.invite/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.invite/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Scope membership decisions to one principal in a space.",
@@ -2383,7 +2416,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.remove/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.remove/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Scope membership decisions to one principal in a space.",
@@ -2457,6 +2490,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -2535,6 +2569,8 @@
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
             "ceiling": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": [
                 "integer",
@@ -2542,6 +2578,8 @@
               ]
             },
             "floor": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -2560,6 +2598,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -2661,6 +2700,7 @@
             "threshold": {
               "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -2759,6 +2799,7 @@
             "incident_retention_floor_days": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -2788,6 +2829,7 @@
             "probationary_member_limit": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -2804,6 +2846,7 @@
             "swarm_budget": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -2834,7 +2877,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/2:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -2868,6 +2911,8 @@
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
             "ceiling": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": [
                 "integer",
@@ -2875,6 +2920,8 @@
               ]
             },
             "floor": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -2917,7 +2964,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.create/1:request",
+      "$id": "urn:ratatoskr:cli.json.thread.create/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an opaque thread with sealed title and optional retention.",
@@ -2991,7 +3038,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.thread.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -3059,7 +3106,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.follow/1:request",
+      "$id": "urn:ratatoskr:cli.json.thread.follow/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address an existing thread.",
@@ -3112,7 +3159,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.unfollow/1:request",
+      "$id": "urn:ratatoskr:cli.json.thread.unfollow/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address an existing thread.",
@@ -3176,7 +3223,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.template.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -3238,7 +3285,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.template.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Inspect a registered, capability-identified space template.",
@@ -3308,6 +3355,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -3343,6 +3391,8 @@
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
             "ceiling": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": [
                 "integer",
@@ -3350,6 +3400,8 @@
               ]
             },
             "floor": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -3460,6 +3512,7 @@
             "threshold": {
               "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -3571,6 +3624,7 @@
             "incident_retention_floor_days": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -3600,6 +3654,7 @@
             "probationary_member_limit": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -3616,6 +3671,7 @@
             "swarm_budget": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -3646,7 +3702,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply/2:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -3743,7 +3799,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/1:request",
+      "$id": "urn:ratatoskr:cli.json.dm/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open or create a direct space, optionally replacing a bridged conversation without copying history.",
@@ -3785,7 +3841,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.pair/1:request",
+      "$id": "urn:ratatoskr:cli.json.pair/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Pairing is unavailable under D1. Discard arguments without retaining a pairing code.",
       "type": "object"
@@ -3851,6 +3907,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -3859,7 +3916,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.join/2:request",
+      "$id": "urn:ratatoskr:cli.json.join/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
@@ -3932,7 +3989,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.join.approve/1:request",
+      "$id": "urn:ratatoskr:cli.json.join.approve/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Approve or decline a pending join request with any required ceremony.",
@@ -4035,6 +4092,7 @@
               "properties": {
                 "index": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -4074,6 +4132,7 @@
                   "properties": {
                     "n": {
                       "format": "uint32",
+                      "maximum": 4294967295,
                       "minimum": 0,
                       "type": "integer"
                     }
@@ -4176,6 +4235,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -4215,11 +4275,13 @@
           "properties": {
             "end": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
             "start": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -4255,6 +4317,7 @@
                   "properties": {
                     "membership_epoch": {
                       "format": "uint64",
+                      "maximum": 18446744073709551615,
                       "minimum": 0,
                       "type": "integer"
                     },
@@ -4439,6 +4502,8 @@
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
             "ceiling": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": [
                 "integer",
@@ -4446,6 +4511,8 @@
               ]
             },
             "floor": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -4462,6 +4529,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -4475,6 +4543,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -4493,7 +4562,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.send/3:request",
+      "$id": "urn:ratatoskr:cli.json.message.send/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
@@ -4653,6 +4722,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -4661,7 +4731,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.read/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.read/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -4733,6 +4803,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -4741,7 +4812,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.edit/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.edit/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Text edits supersede an existing message; requests cannot be edited.",
@@ -4835,6 +4906,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -4847,7 +4919,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.cross-post/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.cross-post/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Re-encrypt selected messages into another space with provenance and author consent.",
@@ -4955,7 +5027,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.search/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.search/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Local authorized message search. This is never people or contact discovery.",
@@ -4998,6 +5070,7 @@
           "properties": {
             "index": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -5012,6 +5085,7 @@
             },
             "offset": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -5049,6 +5123,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -5057,13 +5132,14 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.attachment.read/2:request",
+      "$id": "urn:ratatoskr:cli.json.attachment.read/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a bounded attachment range after the domain burn/visibility gates.",
       "properties": {
         "index": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -5078,6 +5154,7 @@
         },
         "offset": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
@@ -5101,6 +5178,7 @@
       "$defs": {
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -5166,7 +5244,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox/1:request",
+      "$id": "urn:ratatoskr:cli.json.inbox/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -5203,6 +5281,7 @@
       "$defs": {
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -5268,7 +5347,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox.watch/1:request",
+      "$id": "urn:ratatoskr:cli.json.inbox.watch/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -5341,6 +5420,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -5349,7 +5429,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ack/1:request",
+      "$id": "urn:ratatoskr:cli.json.ack/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Record an explicit member acknowledgment.",
@@ -5464,6 +5544,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -5477,7 +5558,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.submit/1:request",
+      "$id": "urn:ratatoskr:cli.json.request.submit/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a named domain operation; args are checked by the domain registry, including extension schemas.",
@@ -5579,7 +5660,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.request.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -5635,7 +5716,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.cancel/1:request",
+      "$id": "urn:ratatoskr:cli.json.request.cancel/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Cancel a request tree with cooperative cleanup, not an assertion that effects were undone.",
@@ -5804,6 +5885,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -5812,7 +5894,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.dispute/1:request",
+      "$id": "urn:ratatoskr:cli.json.request.dispute/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open or resolve an accountable dispute.",
@@ -5988,6 +6070,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -5996,7 +6079,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.resolve/1:request",
+      "$id": "urn:ratatoskr:cli.json.request.resolve/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open or resolve an accountable dispute.",
@@ -6059,7 +6142,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.redrive/1:request",
+      "$id": "urn:ratatoskr:cli.json.request.redrive/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -6118,11 +6201,13 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -6135,7 +6220,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.claim/1:request",
+      "$id": "urn:ratatoskr:cli.json.claim/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Acquire, renew or release work under a fencing generation.",
@@ -6209,11 +6294,13 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -6226,7 +6313,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.claim.renew/1:request",
+      "$id": "urn:ratatoskr:cli.json.claim.renew/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Acquire, renew or release work under a fencing generation.",
@@ -6300,11 +6387,13 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -6317,7 +6406,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.claim.release/1:request",
+      "$id": "urn:ratatoskr:cli.json.claim.release/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Acquire, renew or release work under a fencing generation.",
@@ -6360,6 +6449,7 @@
       "$defs": {
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -6604,7 +6694,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.result/1:request",
+      "$id": "urn:ratatoskr:cli.json.result/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Return the canonical result payload under the claim generation.",
@@ -6769,6 +6859,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -6777,7 +6868,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.accept/1:request",
+      "$id": "urn:ratatoskr:cli.json.accept/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Requester or named authority accepts with evidence; acceptance does not prove correctness.",
@@ -6847,7 +6938,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.approve/1:request",
+      "$id": "urn:ratatoskr:cli.json.approve/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare or submit an approval; only canonical signed decisions authorize consumption.",
@@ -6917,7 +7008,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.confirm/1:request",
+      "$id": "urn:ratatoskr:cli.json.confirm/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -6969,7 +7060,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.proposal.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.proposal.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Fetch or act on a pending proposal; a proposal ID alone is never confirmation.",
@@ -7039,7 +7130,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reconcile/3:request",
+      "$id": "urn:ratatoskr:cli.json.reconcile/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve a request's outstanding attempt. An explicit attempt must belong to the request.\nThe endpoint derives the effect, next epoch, device and timestamp from authenticated\nstate and signs the reconciliation record.",
@@ -7148,6 +7239,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -7156,7 +7248,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reaction.send/1:request",
+      "$id": "urn:ratatoskr:cli.json.reaction.send/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical reaction; never carries operation authority.",
@@ -7224,7 +7316,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.progress.send/1:request",
+      "$id": "urn:ratatoskr:cli.json.progress.send/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Progress on a request; sealed content only.",
@@ -7679,6 +7771,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -7687,7 +7780,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.explain/2:request",
+      "$id": "urn:ratatoskr:cli.json.explain/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read-only explanation of any of the seventeen PRD target kinds.",
@@ -7780,6 +7873,7 @@
               "properties": {
                 "index": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -7911,6 +8005,7 @@
                   "properties": {
                     "n": {
                       "format": "uint32",
+                      "maximum": 4294967295,
                       "minimum": 0,
                       "type": "integer"
                     }
@@ -8197,6 +8292,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -8414,11 +8510,13 @@
           "properties": {
             "end": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
             "start": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -8454,6 +8552,7 @@
                   "properties": {
                     "membership_epoch": {
                       "format": "uint64",
+                      "maximum": 18446744073709551615,
                       "minimum": 0,
                       "type": "integer"
                     },
@@ -9022,6 +9121,8 @@
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
             "ceiling": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": [
                 "integer",
@@ -9029,6 +9130,8 @@
               ]
             },
             "floor": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -9084,6 +9187,7 @@
                 },
                 "uses": {
                   "format": "uint64",
+                  "maximum": 18446744073709551615,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -9109,6 +9213,7 @@
                 },
                 "uses": {
                   "format": "uint64",
+                  "maximum": 18446744073709551615,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -9131,6 +9236,7 @@
             },
             "size": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -9229,6 +9335,7 @@
             },
             "declared_entropy_bits": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -9264,6 +9371,7 @@
             },
             "value_len": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -9291,10 +9399,14 @@
                 },
                 "max": {
                   "format": "int64",
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
                   "type": "integer"
                 },
                 "min": {
                   "format": "int64",
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
                   "type": "integer"
                 }
               },
@@ -9314,6 +9426,7 @@
                 },
                 "max_bytes": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -9404,6 +9517,7 @@
             "max_relay_depth": {
               "default": 0,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -9480,6 +9594,7 @@
             },
             "uses": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             }
@@ -9523,6 +9638,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -9534,6 +9650,7 @@
             },
             "max_visits": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             },
@@ -9653,6 +9770,7 @@
             "threshold": {
               "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -9764,6 +9882,7 @@
             "incident_retention_floor_days": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -9793,6 +9912,7 @@
             "probationary_member_limit": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -9809,6 +9929,7 @@
             "swarm_budget": {
               "default": null,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -9839,6 +9960,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -10089,7 +10211,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/9:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -10133,6 +10255,7 @@
             },
             "runs": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -10141,6 +10264,7 @@
             },
             "seed": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -10154,7 +10278,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.rehearse/3:request",
+      "$id": "urn:ratatoskr:cli.json.rehearse/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Ask the harness for deterministic scenarios; execution belongs to rtk-harness.",
@@ -10164,6 +10288,7 @@
         },
         "runs": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -10172,6 +10297,7 @@
         },
         "seed": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
@@ -10230,7 +10356,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.role.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -10294,7 +10420,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.role.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read one role document.",
@@ -10323,6 +10449,7 @@
       "$defs": {
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -10383,11 +10510,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.create/1:request",
+      "$id": "urn:ratatoskr:cli.json.role.create/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -10444,6 +10572,7 @@
       "$defs": {
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -10504,11 +10633,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.edit/1:request",
+      "$id": "urn:ratatoskr:cli.json.role.edit/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -10565,6 +10695,7 @@
       "$defs": {
         "Generation": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -10625,11 +10756,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.replace-authority/1:request",
+      "$id": "urn:ratatoskr:cli.json.role.replace-authority/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -10760,11 +10892,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.issue/1:request",
+      "$id": "urn:ratatoskr:cli.json.grant.issue/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Issue a scoped grant; returned tokens use the credential channel and never JSON.",
@@ -10856,7 +10989,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.revoke/1:request",
+      "$id": "urn:ratatoskr:cli.json.grant.revoke/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Revoke an identified grant reference, not an exposed bearer value.",
@@ -10921,7 +11054,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.grant.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -10995,7 +11128,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.consent.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read the consent projection for a principal and optional space.",
@@ -11132,6 +11265,7 @@
                 },
                 "rule": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -11155,6 +11289,7 @@
                 },
                 "rule": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -11178,6 +11313,7 @@
                 },
                 "rule": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -11198,6 +11334,7 @@
                 },
                 "rule": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -11257,6 +11394,7 @@
           "properties": {
             "base_version": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             },
@@ -11406,6 +11544,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -11419,13 +11558,14 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.narrow/2:request",
+      "$id": "urn:ratatoskr:cli.json.consent.narrow/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Intent for the authenticated principal's endpoint to sign. Rule indices refer to\n`base_version`; the endpoint merges concurrent narrowings and checks monotonicity.",
       "properties": {
         "base_version": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -11473,7 +11613,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.loosen/1:request",
+      "$id": "urn:ratatoskr:cli.json.consent.loosen/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -11519,7 +11659,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.replace/1:request",
+      "$id": "urn:ratatoskr:cli.json.consent.replace/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -11565,7 +11705,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.bridge-opt-in/1:request",
+      "$id": "urn:ratatoskr:cli.json.consent.bridge-opt-in/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -11693,6 +11833,7 @@
                 },
                 "rule": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -11716,6 +11857,7 @@
                 },
                 "rule": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -11739,6 +11881,7 @@
                 },
                 "rule": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -11759,6 +11902,7 @@
                 },
                 "rule": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -11818,6 +11962,7 @@
           "properties": {
             "base_version": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             },
@@ -11967,6 +12112,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -11980,13 +12126,14 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.withdraw/2:request",
+      "$id": "urn:ratatoskr:cli.json.consent.withdraw/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Intent for the authenticated principal's endpoint to sign. Rule indices refer to\n`base_version`; the endpoint merges concurrent narrowings and checks monotonicity.",
       "properties": {
         "base_version": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -12034,7 +12181,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.answer/1:request",
+      "$id": "urn:ratatoskr:cli.json.consent.answer/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12080,7 +12227,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.derivative-relax/1:request",
+      "$id": "urn:ratatoskr:cli.json.consent.derivative-relax/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12121,7 +12268,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.controller.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -12165,7 +12312,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.change/1:request",
+      "$id": "urn:ratatoskr:cli.json.controller.change/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12211,7 +12358,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.veto/1:request",
+      "$id": "urn:ratatoskr:cli.json.controller.veto/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12257,7 +12404,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.revert/1:request",
+      "$id": "urn:ratatoskr:cli.json.controller.revert/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12420,6 +12567,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -12431,6 +12579,7 @@
             },
             "max_visits": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             },
@@ -12458,11 +12607,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.create/1:request",
+      "$id": "urn:ratatoskr:cli.json.link.create/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an authorized link; secrets and generated credentials are delivered separately.",
@@ -12563,7 +12713,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.link.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a link by its public non-credential ID.",
@@ -12623,7 +12773,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.link.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -12701,7 +12851,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open/1:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -12771,7 +12921,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem/1:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -12838,7 +12988,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.post/1:request",
+      "$id": "urn:ratatoskr:cli.json.link.post/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Deposit ciphertext in a drop box with scoped send idempotency.",
@@ -12890,7 +13040,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.revoke/1:request",
+      "$id": "urn:ratatoskr:cli.json.link.revoke/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a link by its public non-credential ID.",
@@ -12979,6 +13129,7 @@
               "properties": {
                 "index": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -13059,6 +13210,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -13068,6 +13220,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -13077,7 +13230,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste/2:request",
+      "$id": "urn:ratatoskr:cli.json.paste/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",
@@ -13173,6 +13326,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -13181,7 +13335,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locate/1:request",
+      "$id": "urn:ratatoskr:cli.json.locate/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Seal a locator to an object visible to this member.",
@@ -13230,7 +13384,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locator.resolve/1:request",
+      "$id": "urn:ratatoskr:cli.json.locator.resolve/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
@@ -13256,6 +13410,7 @@
       "$defs": {
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -13298,7 +13453,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.read/1:request",
+      "$id": "urn:ratatoskr:cli.json.state.read/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -13368,6 +13523,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -13393,7 +13549,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.write/1:request",
+      "$id": "urn:ratatoskr:cli.json.state.write/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Compare-and-set register write; the wire record owns the value and CAS token.",
@@ -13422,6 +13578,7 @@
       "$defs": {
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -13464,7 +13621,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.history/1:request",
+      "$id": "urn:ratatoskr:cli.json.state.history/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -13510,6 +13667,7 @@
       "$defs": {
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -13552,7 +13710,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.watch/1:request",
+      "$id": "urn:ratatoskr:cli.json.state.watch/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -13755,6 +13913,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -13844,6 +14003,7 @@
                 },
                 "uses": {
                   "format": "uint64",
+                  "maximum": 18446744073709551615,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -13869,6 +14029,7 @@
                 },
                 "uses": {
                   "format": "uint64",
+                  "maximum": 18446744073709551615,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -13891,6 +14052,7 @@
             },
             "size": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -13989,6 +14151,7 @@
             },
             "declared_entropy_bits": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -14024,6 +14187,7 @@
             },
             "value_len": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -14051,10 +14215,14 @@
                 },
                 "max": {
                   "format": "int64",
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
                   "type": "integer"
                 },
                 "min": {
                   "format": "int64",
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
                   "type": "integer"
                 }
               },
@@ -14074,6 +14242,7 @@
                 },
                 "max_bytes": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -14164,6 +14333,7 @@
             "max_relay_depth": {
               "default": 0,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -14240,6 +14410,7 @@
             },
             "uses": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             }
@@ -14256,6 +14427,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -14336,7 +14508,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/5:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -14396,7 +14568,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -14455,7 +14627,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -14522,11 +14694,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.use/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.use/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Invoke one named adapter operation by handle; policy refuses raw cryptographic oracles.",
@@ -14726,6 +14899,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -14758,6 +14932,7 @@
             },
             "uses": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": [
                 "integer",
@@ -14849,6 +15024,7 @@
                 },
                 "uses": {
                   "format": "uint64",
+                  "maximum": 18446744073709551615,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -14874,6 +15050,7 @@
                 },
                 "uses": {
                   "format": "uint64",
+                  "maximum": 18446744073709551615,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -14896,6 +15073,7 @@
             },
             "size": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             }
@@ -14981,10 +15159,14 @@
                 },
                 "max": {
                   "format": "int64",
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
                   "type": "integer"
                 },
                 "min": {
                   "format": "int64",
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
                   "type": "integer"
                 }
               },
@@ -15004,6 +15186,7 @@
                 },
                 "max_bytes": {
                   "format": "uint32",
+                  "maximum": 4294967295,
                   "minimum": 0,
                   "type": "integer"
                 }
@@ -15094,6 +15277,7 @@
             "max_relay_depth": {
               "default": 0,
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -15170,6 +15354,7 @@
             },
             "uses": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             }
@@ -15186,6 +15371,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -15266,7 +15452,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/5:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",
@@ -15309,6 +15495,7 @@
             },
             "slot": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             },
@@ -15317,6 +15504,7 @@
             },
             "uses": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             }
@@ -15349,6 +15537,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -15357,7 +15546,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.reserve/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.reserve/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical sequenced-budget reservation request.",
@@ -15410,7 +15599,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.policy/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.policy/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Replace public policy metadata using a signed controller decision.",
@@ -15455,7 +15644,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.revoke/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.revoke/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15503,7 +15692,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.reveal/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.reveal/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Propose a separated reveal; the result is a ceremony proposal, never JSON secret material.",
@@ -15542,6 +15731,7 @@
         },
         "DurationMs": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -15607,6 +15797,7 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -15762,7 +15953,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register/1:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -15876,7 +16067,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15935,7 +16126,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15994,7 +16185,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.remove/1:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.remove/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -16033,7 +16224,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.verify/1:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.verify/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -16120,7 +16311,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.rotate/2:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.rotate/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
@@ -16192,6 +16383,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -16217,7 +16409,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.redrive/1:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.redrive/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Deliberate redrive rechecks authority and burn; never an automatic retry.",
@@ -16332,7 +16524,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.attach/1:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.attach/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -16406,7 +16598,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.detach/1:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.detach/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -16465,7 +16657,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -16537,7 +16729,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.link/1:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.link/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare the two-sided platform-account-linking ceremony.",
@@ -16604,7 +16796,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.confirm/1:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.confirm/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -16744,7 +16936,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.add/1:request",
+      "$id": "urn:ratatoskr:cli.json.notify.add/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.",
@@ -16821,7 +17013,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.remove/1:request",
+      "$id": "urn:ratatoskr:cli.json.notify.remove/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -16880,7 +17072,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.notify.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -16954,7 +17146,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.gateway.start/2:request",
+      "$id": "urn:ratatoskr:cli.json.gateway.start/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start the reference gateway only with an explicit operator/infrastructure declaration.",
@@ -16995,7 +17187,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.gateway.status/1:request",
+      "$id": "urn:ratatoskr:cli.json.gateway.status/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -17012,7 +17204,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.gateway.stop/1:request",
+      "$id": "urn:ratatoskr:cli.json.gateway.stop/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -17082,11 +17274,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.delegate.create/1:request",
+      "$id": "urn:ratatoskr:cli.json.delegate.create/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a scoped delegate with explicit class; credentials use a separate handoff.",
@@ -17145,7 +17338,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.delegate.revoke/1:request",
+      "$id": "urn:ratatoskr:cli.json.delegate.revoke/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -17197,7 +17390,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/3:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -17266,6 +17459,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -17274,7 +17468,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/3:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -17335,6 +17529,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -17343,7 +17538,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/3:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -17404,6 +17599,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -17412,7 +17608,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/3:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -17485,6 +17681,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -17493,7 +17690,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/3:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -17588,6 +17785,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -17596,7 +17794,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.record/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.record/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Propose recording/transcription as declared plaintext reception.",
@@ -17652,6 +17850,7 @@
             },
             "offset": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             },
@@ -17673,7 +17872,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.write/2:request",
+      "$id": "urn:ratatoskr:cli.json.blob.write/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The ID is caller-chosen for idempotency, scoped to authenticated peer and client token.\nThe daemon accepts contiguous chunks, checks quotas, seals on `complete`, and expires\nabandoned transfers. It never interprets a transfer ID or payload as a filesystem path.",
@@ -17689,6 +17888,7 @@
         },
         "offset": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -17724,6 +17924,7 @@
             },
             "offset": {
               "format": "uint64",
+              "maximum": 18446744073709551615,
               "minimum": 0,
               "type": "integer"
             },
@@ -17744,7 +17945,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.read/2:request",
+      "$id": "urn:ratatoskr:cli.json.blob.read/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -17756,6 +17957,7 @@
         },
         "offset": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -17797,7 +17999,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.remove/2:request",
+      "$id": "urn:ratatoskr:cli.json.blob.remove/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -17856,6 +18058,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -17864,7 +18067,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.export/3:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.export/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",
@@ -17934,7 +18137,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.import/3:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.import/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.\nThe executor uses staging receipt times for the ten-minute reassembly timeout and\nvalidates part metadata, byte/item limits and completeness before applying anything.",
@@ -18034,6 +18237,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -18043,11 +18247,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.post/1:request",
+      "$id": "urn:ratatoskr:cli.json.notice.post/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Post a scoped, expiring notice or its superseding version.",
@@ -18111,7 +18316,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.notice.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -18232,7 +18437,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.andon/1:request",
+      "$id": "urn:ratatoskr:cli.json.andon/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
@@ -18319,11 +18524,12 @@
         },
         "Timestamp": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.interrupt/1:request",
+      "$id": "urn:ratatoskr:cli.json.interrupt/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Cooperative two-phase interrupt, with a required deadline.",
@@ -18388,6 +18594,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -18396,7 +18603,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.burn/1:request",
+      "$id": "urn:ratatoskr:cli.json.burn/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
@@ -18437,7 +18644,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.checkpoint/1:request",
+      "$id": "urn:ratatoskr:cli.json.checkpoint/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a signed chain checkpoint for the space.",
@@ -18506,7 +18713,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.enroll/1:request",
+      "$id": "urn:ratatoskr:cli.json.enroll/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
@@ -18583,7 +18790,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.device.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -18636,7 +18843,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.get/1:request",
+      "$id": "urn:ratatoskr:cli.json.device.get/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",
@@ -18677,7 +18884,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.revoke/1:request",
+      "$id": "urn:ratatoskr:cli.json.device.revoke/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",
@@ -18718,7 +18925,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.rotate/1:request",
+      "$id": "urn:ratatoskr:cli.json.device.rotate/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",
@@ -18771,7 +18978,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.key.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -18828,7 +19035,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.bind/1:request",
+      "$id": "urn:ratatoskr:cli.json.key.bind/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -18879,7 +19086,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.revoke/1:request",
+      "$id": "urn:ratatoskr:cli.json.key.revoke/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
@@ -18935,7 +19142,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.recover/1:request",
+      "$id": "urn:ratatoskr:cli.json.recover/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare recovery without accepting a recovery code in the endpoint API.",
@@ -19018,6 +19225,7 @@
         },
         "Seq": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -19026,7 +19234,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.report/1:request",
+      "$id": "urn:ratatoskr:cli.json.report/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Franked report, prepared by the endpoint and sent only to the named moderator.",
@@ -19094,7 +19302,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.introduction.send/1:request",
+      "$id": "urn:ratatoskr:cli.json.introduction.send/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Introduce one known principal to another without a people-search surface.",
@@ -19183,7 +19391,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.directory.search/1:request",
+      "$id": "urn:ratatoskr:cli.json.directory.search/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Search only published space cards, never people or contact discovery.",
@@ -19224,7 +19432,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.resolve/2:request",
+      "$id": "urn:ratatoskr:cli.json.handle.resolve/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Exact handle lookup only.",

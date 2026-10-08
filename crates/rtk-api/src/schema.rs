@@ -5,6 +5,29 @@ use rtk_types::*;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use std::{borrow::Cow, marker::PhantomData};
 
+/// JSON Schema formats are annotations; spell out the Rust integer bounds as constraints.
+pub(crate) fn bound_integers(schema: &mut Schema) {
+    use serde_json::json;
+    let bounds = match schema.get("format").and_then(serde_json::Value::as_str) {
+        Some("uint8") => Some((json!(u8::MIN), json!(u8::MAX))),
+        Some("uint16") => Some((json!(u16::MIN), json!(u16::MAX))),
+        Some("uint32") => Some((json!(u32::MIN), json!(u32::MAX))),
+        Some("uint64") => Some((json!(u64::MIN), json!(u64::MAX))),
+        Some("int8") => Some((json!(i8::MIN), json!(i8::MAX))),
+        Some("int16") => Some((json!(i16::MIN), json!(i16::MAX))),
+        Some("int32") => Some((json!(i32::MIN), json!(i32::MAX))),
+        Some("int64") => Some((json!(i64::MIN), json!(i64::MAX))),
+        _ => None,
+    };
+    if let Some((minimum, maximum)) = bounds {
+        // Explicit DTO bounds (e.g. Q_L <= 48) are already narrower than the type.
+        let object = schema.ensure_object();
+        object.entry("minimum").or_insert(minimum);
+        object.entry("maximum").or_insert(maximum);
+    }
+    schemars::transform::transform_subschemas(&mut bound_integers, schema);
+}
+
 pub(crate) struct Via<T>(PhantomData<T>);
 pub(crate) trait WireSchema {
     const NAME: &'static str;
@@ -587,7 +610,7 @@ impl WireSchema for BurnTrigger {
 impl WireSchema for RetentionClass {
     const NAME: &'static str = "RetentionClass";
     fn schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type":"object","properties":{"floor":{"type":"integer","minimum":0},"ceiling":{"type":["integer","null"],"minimum":0}},"required":["floor","ceiling"],"description":"Durations in milliseconds; floor must not exceed ceiling."})
+        json_schema!({"type":"object","properties":{"floor":{"type":"integer","format":"uint64","minimum":0},"ceiling":{"type":["integer","null"],"format":"uint64","minimum":0}},"required":["floor","ceiling"],"description":"Durations in milliseconds; floor must not exceed ceiling."})
     }
 }
 impl WireSchema for rtk_policy::Right {

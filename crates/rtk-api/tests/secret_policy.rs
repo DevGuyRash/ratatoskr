@@ -285,6 +285,59 @@ fn lifetime_leakage_ceiling_is_at_most_48_bits() {
 }
 
 #[test]
+fn integer_widths_match_the_policy_schema_on_every_surface() {
+    for (value, valid) in [
+        (json!(u32::MAX), true),
+        (json!(u64::from(u32::MAX) + 1), false),
+    ] {
+        let mut policy = policy();
+        policy["max_relay_depth"] = value;
+        check_policy(policy, valid);
+    }
+    let beyond_u64: Value = serde_json::from_str("18446744073709551616").unwrap();
+    for (value, valid) in [(json!(u64::MAX), true), (beyond_u64, false)] {
+        let mut policy = policy();
+        policy["budget"] = json!({"mode":"sequenced","uses":value});
+        check_policy(policy.clone(), valid);
+        policy["budget"] = json!({"mode":"partitioned","uses":value,"slices":[]});
+        check_policy(policy.clone(), valid);
+        policy["budget"] = json!({"mode":"partitioned","uses":u64::MAX,"slices":[
+            {"recipient":PrincipalId::from_bytes([2;16]),"size":value}
+        ]});
+        check_policy(policy, valid);
+    }
+    for (value, valid) in [
+        (json!(i64::MIN), true),
+        (json!(i64::MAX), true),
+        (json!(i64::MAX as u64 + 1), false),
+        // Representably below i64::MIN even in validators using floating point.
+        (serde_json::from_str("-9223372036854777856").unwrap(), false),
+    ] {
+        for field in ["min", "max"] {
+            let mut policy = policy();
+            let mut rule = json!({"kind":"integer","min":i64::MIN,"max":i64::MAX});
+            rule[field] = value.clone();
+            policy["bound_uses"] = json!([{"adapter":"http","operation":"get-record","parameters":{"offset":rule},"charged":true,"twin":null}]);
+            check_policy(policy, valid);
+        }
+    }
+    for (value, valid) in [
+        (json!(u32::MAX), true),
+        (json!(u64::from(u32::MAX) + 1), false),
+    ] {
+        for (id, mut args) in inputs(policy()) {
+            let metadata = match id {
+                "secret.put" => &mut args["metadata"],
+                "preflight" => &mut args["action"]["arguments"]["metadata"],
+                _ => continue,
+            };
+            metadata["declared_entropy_bits"] = value.clone();
+            check_input(id, &args, valid);
+        }
+    }
+}
+
+#[test]
 fn leakage_bound_rejections_keep_the_exact_outcome() {
     use rtk_types::{HasOutcome, Outcome, Param};
     let mut policy = policy();

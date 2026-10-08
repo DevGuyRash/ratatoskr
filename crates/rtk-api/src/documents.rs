@@ -42,6 +42,7 @@ pub fn mcp_tools() -> Vec<McpTool> {
 pub fn openapi() -> Value {
     let mut generator = SchemaSettings::draft2020_12()
         .with(|settings| settings.definitions_path = "#/components/schemas/".into())
+        .with_transform(crate::schema::bound_integers)
         .into_generator();
     let mut paths = Map::new();
     for spec in operations() {
@@ -91,7 +92,7 @@ pub fn openapi() -> Value {
         "info":{"title":"Ratatoskr local API", "version":"1", "description":"HTTP/1.1 JSON over a Unix socket in a protected directory. Every request requires authorized OS peer credentials; multi-agent installations also require each client's own Authorization bearer token. No TCP listener is enabled by this contract. Domain outcomes use HTTP 200; a transport failure after submission leaves the outcome unknown."},
         "servers":[{"url":"http://localhost", "description":"Logical HTTP authority only; connect through the configured Unix socket."}],
         "paths": paths,
-        "components":{"schemas":generator.definitions(), "securitySchemes":{"perClientToken":{"type":"http","scheme":"bearer","description":"Additional per-client credential for multi-agent hosts, never a URL parameter."}}},
+        "components":{"schemas":generator.take_definitions(true), "securitySchemes":{"perClientToken":{"type":"http","scheme":"bearer","description":"Additional per-client credential for multi-agent hosts, never a URL parameter."}}},
         "x-rtk-max-json-bytes": crate::dto::MAX_JSON_BYTES,
         "x-rtk-stream-protocol":"POST arguments with Accept: text/event-stream. event: response has one response envelope as data. event: end has {} as data. EOF without end is outcome-unknown. No automatic reconnection or mutation retry."
     })

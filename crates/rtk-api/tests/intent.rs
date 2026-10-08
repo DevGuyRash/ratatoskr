@@ -224,7 +224,7 @@ fn staged_transfers_and_exports_are_bounded_and_path_free() {
     );
     assert_ne!(
         operation("paste").unwrap().schema_id().as_str(),
-        "cli.json.paste/1"
+        "cli.json.paste/2"
     );
     assert!(
         operation("blob.remove")
