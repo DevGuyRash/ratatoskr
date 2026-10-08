@@ -117,7 +117,14 @@ fn malformed_or_mismatched_contracts_are_rejected() {
             .is_err()
     );
     assert!(ops::Pair::response(Reply::Completed { result: Empty {} }).is_err());
-    let refused = ops::Pair::response(Reply::refused(Outcome::CapabilityAbsent).unwrap()).unwrap();
+    let refused = ops::Pair::response(Reply::Reported {
+        outcome: Outcome::CapabilityAbsent,
+        result: None,
+        proposal_id: None,
+        retry_after: None,
+        reason: Some("no-vetting-record:cpace".into()),
+    })
+    .unwrap();
     ops::Pair::spec()
         .validate_response(&serde_json::to_vec(&refused).unwrap())
         .unwrap();
@@ -235,6 +242,7 @@ fn serialization_enforces_outcomes_and_mandatory_details() {
                 result: None,
                 proposal_id: None,
                 retry_after: None,
+                reason: None,
             },
         };
         assert!(serde_json::to_vec(&response).is_err());
@@ -261,4 +269,25 @@ fn serialization_enforces_outcomes_and_mandatory_details() {
         assert!(id.spec().allows(&Outcome::DurablyQueued), "{id}");
     }
     assert!(ops::StateWrite::spec().allows(&Outcome::EpochStale));
+}
+
+#[test]
+fn calls_are_executor_decisions_and_pair_arguments_reach_the_build_refusal() {
+    for spec in operations()
+        .iter()
+        .filter(|s| s.id.as_str().starts_with("call."))
+    {
+        assert!(
+            spec.build_refusal().is_none(),
+            "{} must reach the executor",
+            spec.id
+        );
+        assert!(spec.allows(&Outcome::CapabilityAbsent));
+        assert!(spec.allows(&Outcome::PolicyDenied));
+    }
+    assert!(
+        ops::Pair::spec()
+            .decode_request(br#"{"code":"123-456"}"#)
+            .is_ok()
+    );
 }

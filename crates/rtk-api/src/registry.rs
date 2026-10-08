@@ -250,7 +250,10 @@ impl OperationSpec {
     pub fn allows(&self, outcome: &Outcome) -> bool {
         outcomes::family(outcome).is_some_and(|family| self.outcomes().contains(&family))
     }
-    /// The D1 pairing and unreviewed call build gates are explicit contracts, never offers.
+    /// D1 pairing is unavailable; a missing media review record only affects call assurance.
+    pub fn build_refusal_reason(&self) -> Option<&'static str> {
+        (self.id == OperationId::Pair).then_some("no-vetting-record:cpace")
+    }
     pub fn build_refusal(&self) -> Option<Outcome> {
         matches!(self.profile, Profile::Gated).then_some(Outcome::CapabilityAbsent)
     }
@@ -303,7 +306,7 @@ impl OperationSpec {
                 }]}}
         }});
         if self.build_refusal().is_some() {
-            constraints["properties"]["reply"] = json!({"properties":{"status":{"const":"reported"},"outcome":{"const":"capability-absent"},"result":{"type":"null"}},"required":["status","outcome","result"]});
+            constraints["properties"]["reply"] = json!({"properties":{"status":{"const":"reported"},"outcome":{"const":"capability-absent"},"result":{"type":"null"},"reason":{"const":self.build_refusal_reason()}},"required":["status","outcome","result","reason"]});
         }
         schemars::json_schema!({"allOf":[native,constraints]})
     }
@@ -344,12 +347,14 @@ pub(crate) fn validate_response<T>(
             outcome,
             proposal_id,
             retry_after,
+            reason,
             result,
             ..
         } if !spec.allows(outcome)
             || (*outcome == Outcome::CeremonyRequired && proposal_id.is_none())
             || (*outcome == Outcome::Overloaded && retry_after.is_none())
-            || (spec.build_refusal().is_some() && result.is_some()) =>
+            || (spec.build_refusal().is_some()
+                && (result.is_some() || reason.as_deref() != spec.build_refusal_reason())) =>
         {
             return Err(ApiError::new(ErrorKind::InvalidResponse));
         }
@@ -453,7 +458,7 @@ catalogue! {
     TemplateGet: "template.get", TemplateRequest => TemplateView, Read, false, "Read a capability-identified template.";
     TemplateApply: "template.apply", TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
     Dm: "dm", DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent.";
-    Pair: "pair", Empty => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
+    Pair: "pair", PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", JoinRequest => RequestView, Identity, false, "Request admission with signed join consent.";
     JoinApprove: "join.approve", JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
     MessageSend: "message.send", MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
@@ -548,12 +553,12 @@ catalogue! {
     GatewayStop: "gateway.stop", Empty => Empty, Write, false, "Stop gateway service without weakening delegate isolation.";
     DelegateCreate: "delegate.create", DelegateCreateRequest => DelegateView, Identity, false, "Create a scoped delegate and separated credential handoff.";
     DelegateRevoke: "delegate.revoke", PrincipalRequest => Committed, Identity, false, "Revoke a delegate and its future actions.";
-    CallStart: "call.start", CallStartRequest => CallView, Gated, false, "Call media is unproven in this build; returns capability-absent.";
-    CallJoin: "call.join", CallRequest => CallView, Gated, false, "Call join is unavailable until the media review gate is satisfied.";
-    CallLeave: "call.leave", CallRequest => CallView, Gated, false, "Leave a call; unavailable in this gated media build.";
-    CallEnd: "call.end", CallRequest => CallView, Gated, false, "End a call; unavailable in this gated media build.";
-    CallMute: "call.mute", CallControlRequest => CallView, Gated, false, "Moderate a participant; unavailable in this gated media build.";
-    CallRecord: "call.record", CallRecordRequest => ProposalView, Gated, false, "Propose recording; unavailable in this gated media build.";
+    CallStart: "call.start", CallStartRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
+    CallJoin: "call.join", CallRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
+    CallLeave: "call.leave", CallRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
+    CallEnd: "call.end", CallRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
+    CallMute: "call.mute", CallControlRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
+    CallRecord: "call.record", CallRecordRequest => ProposalView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
     BundleExport: "bundle.export", BundleExportRequest => BundleResult, Bundle, false, "Export signed numbered bundles with freshness stamps.";
     BundleImport: "bundle.import", BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
     NoticePost: "notice.post", NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";

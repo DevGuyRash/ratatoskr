@@ -1671,14 +1671,14 @@
     "description": "Pairing is unproven in this build; returns capability-absent.",
     "inputSchema": {
       "$defs": {
-        "Empty": {
-          "additionalProperties": false,
+        "PairRequest": {
+          "description": "Pairing is unavailable under D1. Discard arguments without retaining a pairing code.",
           "type": "object"
         }
       },
       "$id": "urn:ratatoskr:cli.json.pair:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
+      "description": "Pairing is unavailable under D1. Discard arguments without retaining a pairing code.",
       "type": "object"
     },
     "annotations": {
@@ -10796,7 +10796,7 @@
   },
   {
     "name": "call_start",
-    "description": "Call media is unproven in this build; returns capability-absent.",
+    "description": "Execute the call operation; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallStartRequest": {
@@ -10857,7 +10857,7 @@
   },
   {
     "name": "call_join",
-    "description": "Call join is unavailable until the media review gate is satisfied.",
+    "description": "Execute the call operation; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -10926,7 +10926,7 @@
   },
   {
     "name": "call_leave",
-    "description": "Leave a call; unavailable in this gated media build.",
+    "description": "Execute the call operation; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -10995,7 +10995,7 @@
   },
   {
     "name": "call_end",
-    "description": "End a call; unavailable in this gated media build.",
+    "description": "Execute the call operation; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -11064,7 +11064,7 @@
   },
   {
     "name": "call_mute",
-    "description": "Moderate a participant; unavailable in this gated media build.",
+    "description": "Execute the call operation; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallControlRequest": {
@@ -11153,7 +11153,7 @@
   },
   {
     "name": "call_record",
-    "description": "Propose recording; unavailable in this gated media build.",
+    "description": "Execute the call operation; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRecordRequest": {

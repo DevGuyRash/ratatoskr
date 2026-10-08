@@ -480,3 +480,7 @@ pub enum RehearsalBackend {
     Postgres,
     Both,
 }
+
+/// Pairing is unavailable under D1. Discard arguments without retaining a pairing code.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PairRequest {}

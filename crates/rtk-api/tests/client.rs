@@ -195,7 +195,7 @@ async fn exact_ceremony_and_build_refusals() {
     let client = LocalClient::new("/nonexistent/ratatoskr/api.sock", 0);
     assert_eq!(
         client
-            .call::<ops::Pair>(&Empty {}, DEADLINE)
+            .call::<ops::Pair>(&PairRequest {}, DEADLINE)
             .await
             .unwrap()
             .reply
@@ -518,7 +518,8 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                         })
                                     }),
                                     proposal_id: None,
-                                    retry_after: None
+                                    retry_after: None,
+                                    reason: None
                                 })
                                 .unwrap()
                             )
@@ -607,4 +608,42 @@ async fn rejected_http_arguments_are_definitely_not_submitted() {
         assert_eq!(error.outcome(), Outcome::Malformed);
         server.finish().await;
     }
+}
+
+#[tokio::test]
+async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record() {
+    let announcement = rtk_types::MessageRef {
+        space: SpaceId::from_bytes([1; 16]),
+        seq: rtk_types::Seq(1),
+        header_digest: rtk_types::HeaderDigest::from_bytes([2; 32]),
+    };
+    let response = ops::CallJoin::response(Reply::Completed {
+        result: CallView {
+            announcement,
+            participants: vec![rtk_types::DeviceId::from_bytes([3; 16])],
+            active: true,
+            hidden_speaking: true,
+        },
+    })
+    .unwrap();
+    let server = Server::raw(wire(
+        200,
+        "application/json",
+        &serde_json::to_vec(&response).unwrap(),
+    ));
+    assert_eq!(
+        server
+            .client()
+            .call::<ops::CallJoin>(&CallRequest { announcement }, DEADLINE)
+            .await
+            .unwrap(),
+        response
+    );
+    server.finish().await;
+    let args: PairRequest = serde_json::from_value(json!({"code":"123-456"})).unwrap();
+    let reply = LocalClient::new("/nonexistent/api.sock", 0)
+        .call::<ops::Pair>(&args, DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(json!(reply)["reply"]["reason"], "no-vetting-record:cpace");
 }

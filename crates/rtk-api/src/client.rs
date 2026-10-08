@@ -63,7 +63,13 @@ impl LocalClient {
     ) -> Result<Response<O::Result>, ApiError> {
         let bytes = arguments(O::spec(), args)?;
         if let Some(outcome) = O::spec().build_refusal() {
-            return O::response(Reply::refused(outcome)?);
+            return O::response(Reply::Reported {
+                outcome,
+                result: None,
+                proposal_id: None,
+                retry_after: None,
+                reason: O::spec().build_refusal_reason().map(str::to_owned),
+            });
         }
         let bytes = self.unary(O::spec(), bytes, deadline).await?;
         serde_json::from_slice(&bytes).map_err(|_| invalid_response())

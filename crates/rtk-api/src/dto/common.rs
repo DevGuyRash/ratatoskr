@@ -117,6 +117,8 @@ pub enum Reply<T> {
         proposal_id: Option<ProposalId>,
         #[schemars(with = "Option<Via<DurationMs>>")]
         retry_after: Option<DurationMs>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 }
 impl<T> Reply<T> {
@@ -138,6 +140,7 @@ impl<T> Reply<T> {
             result: None,
             proposal_id: None,
             retry_after: None,
+            reason: None,
         })
     }
     pub fn ceremony(proposal_id: ProposalId) -> Self {
@@ -146,6 +149,7 @@ impl<T> Reply<T> {
             result: None,
             proposal_id: Some(proposal_id),
             retry_after: None,
+            reason: None,
         }
     }
 }
