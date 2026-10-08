@@ -469,21 +469,21 @@ fn has_authority_veto(
     )>,
     now: Timestamp,
     window: &Range<Timestamp>,
-) -> Result<bool, IdentityError> {
+) -> bool {
     let Some((signed, certificate, root, veto_at)) = authority_veto else {
-        return Ok(false);
+        return false;
     };
     if !window.contains(&veto_at)
         || veto_at > now
         || signed.statement.principal != principal
         || signed.statement.change != change_digest
     {
-        return Ok(false);
+        return false;
     }
     if certificate.verify(root, veto_at).is_err() {
-        return Ok(false);
+        return false;
     }
-    Ok(signed.verify(&certificate.key).is_ok())
+    signed.verify(&certificate.key).is_ok()
 }
 
 pub(crate) fn has_device_veto(
@@ -616,7 +616,7 @@ pub fn evaluate_controller_change(
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
     let window = sequenced_at..window_ends;
     let current_veto = if set.is_single_key() {
-        has_authority_veto(owner, change_digest, authority_veto, now, &window)?
+        has_authority_veto(owner, change_digest, authority_veto, now, &window)
     } else {
         has_controller_veto(
             set,
@@ -767,7 +767,7 @@ pub fn evaluate_high_risk_statement(
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
     let window = sequenced_at..window_ends;
     let vetoed = if set.is_single_key() {
-        has_authority_veto(owner, digest, authority_veto, now, &window)?
+        has_authority_veto(owner, digest, authority_veto, now, &window)
     } else {
         has_controller_veto(
             set,
