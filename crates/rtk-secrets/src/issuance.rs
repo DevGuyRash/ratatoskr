@@ -442,6 +442,11 @@ impl IssuanceBook {
         if !i.aborting {
             return Err(Error::denied("instance not aborting"));
         }
+        if i.unknown {
+            return Err(Error::denied(
+                "reconcile unknown outcome before sealing abort",
+            ));
+        }
         i.aborting = false;
         next.complete(id, emitted, consumed, now)?;
         if let Some(i) = next.instances.get_mut(&id) {

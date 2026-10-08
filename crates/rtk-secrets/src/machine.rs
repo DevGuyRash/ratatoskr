@@ -93,6 +93,8 @@ pub struct UseState {
     rotate_at_source: bool,
     write_residual: bool,
     used: BTreeSet<([u8; 32], [u8; 32])>,
+    /// Persist with the entire custodian snapshot and admitted use. IDs are never reusable
+    /// across rotations, restarts or sessions; this is not an in-memory cache.
     releases: BTreeSet<ReleaseId>,
 }
 impl UseState {
@@ -522,6 +524,7 @@ impl UseState {
         verified: &VerifiedPolicy<'_>,
         recipient: PrincipalId,
         path: RecipientPath,
+        observed: &crate::custody::CapabilityEvidence,
         grant: Option<&VerifiedControllerGrant>,
         now: Timestamp,
     ) -> Result<()> {
@@ -538,7 +541,7 @@ impl UseState {
         let mut path = path;
         path.mode = CarryMode::S3;
         path.agent = r.agent;
-        check_recipient(&p.evidence, path)?;
+        check_recipient(&p.evidence.with_observed(observed)?, path)?;
         match p.reveal {
             crate::policy::Reveal::Never => return Err(Error::denied("reveal never")),
             crate::policy::Reveal::HumanRecipient if r.agent => {
@@ -553,10 +556,12 @@ impl UseState {
                     || g.handle != p.handle
                     || g.generation != p.generation
                     || g.recipient != recipient
-                    || g.expires <= now
                     || g.use_name != "reveal"
                 {
-                    return Err(Outcome::CeremonyRequired.into());
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                if g.expires <= now {
+                    return Err(Error::denied("controller grant expired"));
                 }
             }
             _ => {}
@@ -606,7 +611,10 @@ impl UseState {
             return Err(Outcome::DeclinedByRecipientPolicy.into());
         }
         let policy = p.intersect(child, now)?;
-        if policy.recipients.len() != 1 || policy.recipients[0].custodian != input.grant.custodian {
+        if policy.recipients.len() != 1
+            || policy.recipients[0].agent != input.path.agent
+            || policy.recipients[0].custodian != input.grant.custodian
+        {
             return Err(Error::denied("relay recipient mismatch"));
         }
         if let RelayTarget::Principal(principal) = input.target

@@ -271,3 +271,58 @@ proptest::proptest! {
         if let Ok(p)=rtk_codec::from_slice::<UsePolicy>(&bytes) {let _=p.validate(now());let _=p.digest();}
     }
 }
+
+#[test]
+fn creator_cannot_relabel_an_agent_as_human_to_bypass_reveal_ceremony() {
+    let mut rng = SeededRng::from_u64(980);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let mut p = policy();
+    p.recipients[0].agent = false;
+    p.reveal = Reveal::HumanRecipient;
+    let credential = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(
+        credential
+            .verify(issuer.root().unwrap(), &verification(&key))
+            .is_err()
+    );
+    let mut human = verification(&key);
+    human.caller_is_agent = false;
+    let verified = credential.verify(issuer.root().unwrap(), &human).unwrap();
+    let mut state = UseState::new(&p, now()).unwrap();
+    state
+        .reveal(
+            &verified,
+            principal(2),
+            recipient_path(),
+            &p.evidence,
+            None,
+            now(),
+        )
+        .unwrap();
+    assert!(state.rotate_at_source());
+    let mut observed = p.evidence.clone();
+    observed.policy_decrypts = true;
+    assert_eq!(
+        state
+            .reveal(
+                &verified,
+                principal(2),
+                recipient_path(),
+                &observed,
+                None,
+                now()
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+}

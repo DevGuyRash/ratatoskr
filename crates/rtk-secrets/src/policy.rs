@@ -548,7 +548,7 @@ impl PolicyCredential {
                 .policy
                 .recipients
                 .iter()
-                .any(|r| r.principal == input.caller)
+                .any(|r| r.principal == input.caller && r.agent == input.caller_is_agent)
         {
             return Err(Error::denied("policy issuer or caller mismatch"));
         }
@@ -564,6 +564,8 @@ impl PolicyCredential {
 }
 /// Key bindings must come from authenticated KT, not from the relay certificate itself.
 pub struct PolicyVerification<'a> {
+    /// Current principal kind from identity evaluation, never the creator's self-declaration.
+    pub caller_is_agent: bool,
     pub relay_signers: &'a BTreeMap<CustodianId, VerifyingKey>,
     pub now: Timestamp,
     pub caller: PrincipalId,

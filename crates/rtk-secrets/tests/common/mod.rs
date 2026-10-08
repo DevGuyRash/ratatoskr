@@ -166,6 +166,7 @@ static RELAY_SIGNERS: std::sync::LazyLock<BTreeMap<CustodianId, rtk_crypto::Veri
     std::sync::LazyLock::new(BTreeMap::new);
 pub fn verification(key: &rtk_crypto::SigningKey) -> PolicyVerification<'static> {
     PolicyVerification {
+        caller_is_agent: true,
         relay_signers: &RELAY_SIGNERS,
         now: now(),
         caller: principal(2),
