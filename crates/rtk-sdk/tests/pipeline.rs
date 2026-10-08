@@ -101,6 +101,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         capability_ref: None,
         prev_link: rtk_proto::ChainLink::GENESIS,
     };
+    let header_template = header.clone();
     let body = SealedBody::new(
         Payload::Request(RequestPayload {
             op: "send".into(),
@@ -143,6 +144,57 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             member.endpoint.dispatch(message).await,
             Err(SdkError::Outcome(Outcome::NotFound))
         ));
+    }
+
+    // T-HON-1: a request whose registry `op_class` is `act` under a header saying `inform`.
+    let request = RequestId::from_bytes([4; 16]);
+    let header = PublicHeader {
+        kind: Kind::Request,
+        op_class: OpClass::Inform,
+        request_id: request,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        effect_class: Some(rtk_types::EffectClass::E2),
+        idempotency_key: IdempotencyKey([10; 16]),
+        ..header_template
+    };
+    let mut body = SealedBody::new(
+        Payload::Request(RequestPayload {
+            op: common::CHARGE_E2.into(),
+            args: Vec::new(),
+            deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
+        }),
+        raw.franking(),
+    );
+    body.effect_key = Some(rtk_crypto::EffectKey::from_bytes([3; 32]));
+    let send = raw.seal(&pki, space, header, &body);
+    let answer = broker.sequence_raw(raw.device, send).await;
+    let accepted: rtk_proto::SendAccepted = answer.open().unwrap();
+    let message = accepted.annotation.statement.message_ref();
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .history(space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.message == message)
+        })
+        .await;
+        let history = member.endpoint.history(space).await.unwrap();
+        let entry = history
+            .iter()
+            .find(|entry| entry.message == message)
+            .unwrap();
+        assert_eq!(entry.status, HistoryStatus::Denied(Outcome::HeaderMismatch));
+        assert!(
+            member
+                .endpoint
+                .inbox_entry(message)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     a.close().await;
     b.close().await;
@@ -282,4 +334,189 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
         Outcome::ViewConsumedUnconfirmed.to_string()
     );
     a.close().await;
+}
+
+/// Alice sends `op` under a token for `token_op`; returns the request's reference once Bob has
+/// processed it.
+async fn typed_request(
+    alice: &Member,
+    bob: &Member,
+    a: &BrokerClient,
+    space: rtk_types::SpaceId,
+    op: &str,
+    token_op: &str,
+) -> rtk_types::MessageRef {
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([rtk_policy::Right::new(token_op).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, _) = alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread,
+            op: op.into(),
+            args: vec![9],
+            capability,
+            deadline: alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .history(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.message == message)
+    })
+    .await;
+    message
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authority_and_consent_failures_are_refused_before_injection_and_the_sender_told() {
+    let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    // Step 4: the token does not cover the operation.
+    let message = typed_request(
+        &alice,
+        &bob,
+        &a,
+        space,
+        common::NOTIFY_E3,
+        common::CHARGE_E2,
+    )
+    .await;
+    let history = bob.endpoint.history(space).await.unwrap();
+    let entry = history.iter().find(|e| e.message == message).unwrap();
+    assert_eq!(entry.status, HistoryStatus::Denied(Outcome::PolicyDenied));
+    assert!(bob.endpoint.inbox_entry(message).await.unwrap().is_none());
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
+    })
+    .await;
+
+    // Step 5: the recipient's consent declines dispatch from Alice.
+    let now = pki.now();
+    let deny = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Principal(alice.principal),
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let allow = |action| {
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            action,
+            rtk_proto::ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            // No later than the rules it replaces: a narrowing never extends an allowance.
+            Some(now.saturating_add(DurationMs::from_days(29))),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    bob.endpoint
+        .configure_consent(
+            Some(rtk_proto::ConsentManifest {
+                principal: bob.principal,
+                version: 2,
+                base_version: Some(1),
+                rules: vec![
+                    deny,
+                    allow(rtk_proto::ConsentAction::Admission),
+                    allow(rtk_proto::ConsentAction::Dispatch),
+                    allow(rtk_proto::ConsentAction::Wake),
+                ],
+                issued_at: now,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let message = typed_request(
+        &alice,
+        &bob,
+        &a,
+        space,
+        common::NOTIFY_E3,
+        common::NOTIFY_E3,
+    )
+    .await;
+    let history = bob.endpoint.history(space).await.unwrap();
+    let entry = history.iter().find(|e| e.message == message).unwrap();
+    assert_eq!(
+        entry.status,
+        HistoryStatus::Denied(Outcome::DeclinedByRecipientPolicy)
+    );
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_sequenced_items_at_one_position_contradict_the_space() {
+    let (pki, alice, bob, a, b, space, broker) = burning_pair(Arc::new(SystemClock)).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "the real one".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    // The sequencer signs a different item at the same position for Bob (AT-BYZ-1).
+    let mut other = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == seq)
+        .unwrap();
+    let mut statement = other.annotation.statement.clone();
+    statement.header_digest = rtk_types::HeaderDigest::from_bytes([0x5A; 32]);
+    other.annotation = rtk_proto::Signed::sign(statement, &pki.broker).unwrap();
+    bob.endpoint.process_delivery(other).await.unwrap();
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.state, rtk_sdk::SpaceState::Contradicted);
+    // Sending stops and automation pauses there.
+    assert!(
+        bob.endpoint
+            .send_text(space, thread, "x".into())
+            .await
+            .is_err()
+    );
+    assert!(bob.endpoint.automation_paused(space).await.unwrap());
+    a.close().await;
+    b.close().await;
 }
