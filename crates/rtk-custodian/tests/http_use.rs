@@ -1211,3 +1211,238 @@ fn never_the_value(answer: &UseAnswer, value: &[u8]) -> bool {
     let encoded = rtk_codec::to_vec(answer).unwrap();
     !encoded.windows(value.len()).any(|w| w == value)
 }
+
+/// SEC-7.11-USE-PIPELINE: a failure at each step of `secret.use` yields that step's typed
+/// outcome, is recorded, and releases nothing; only admitted uses reach the destination.
+#[tokio::test]
+async fn each_step_of_the_use_pipeline_refuses_with_its_own_outcome() {
+    let world = World::start(true).await;
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(2))
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let now = world.env.now();
+    let call = |effect| {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            effect,
+            None,
+            now,
+        )
+    };
+    // 0. Path class: S2 toward an X0 path is unsupported for the recipient.
+    let mut x0 = call(journaled());
+    x0.facts.enforcement = rtk_types::EnforcementClass::X0;
+    // 2. Policy: a token bound to another holder does not verify.
+    let mut stolen = call(journaled());
+    let other = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::rand_core::OsRng,
+        rtk_crypto::KeyClass::Session,
+    );
+    stolen.token = world.creator.token(&policy, &other.verifying_key(), now);
+    // 3. Authority: the effective authority does not allow it.
+    let mut unauthorized = call(journaled());
+    unauthorized.facts.authority_allowed = false;
+    // 3. A stale revocation feed is not current enough to act on.
+    let mut stale = call(journaled());
+    stale.facts.revocation_as_of = rtk_types::Timestamp::from_millis(0);
+    // 4. Journal: an E3 operation without its journaled attempt.
+    let unjournaled = call(UseEffect::Internal);
+    let mut outcomes = Vec::new();
+    for c in [x0, stolen, unauthorized, stale, unjournaled] {
+        outcomes.push(refusal(&world.custodian.use_secret(c).await));
+    }
+    assert_eq!(outcomes[0], Outcome::UnsupportedForRecipient);
+    assert!(
+        matches!(
+            outcomes[1],
+            Outcome::PolicyDenied | Outcome::SecretUseDenied { .. } | Outcome::SignatureInvalid
+        ),
+        "{}",
+        outcomes[1]
+    );
+    assert_eq!(outcomes[2], Outcome::PolicyDenied);
+    assert_eq!(outcomes[3], Outcome::PolicyInputStale);
+    assert_eq!(outcomes[4], Outcome::JournalUnavailable);
+    assert!(
+        world.fake.seen().is_empty(),
+        "no refused use reached the destination"
+    );
+
+    // 6. Perform: the destination fails; the one fixed typed error, the use spent.
+    world.acme.lock().unwrap().keys.clear();
+    assert_eq!(
+        refusal(&world.custodian.use_secret(call(journaled())).await),
+        Outcome::Failed
+    );
+    let key = world.fake.seen()[0].authorization.clone().unwrap();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(key.trim_start_matches("Bearer ").to_owned());
+    done(&world.custodian.use_secret(call(journaled())).await);
+    // 5. Spend: the slice is empty.
+    assert_eq!(
+        refusal(&world.custodian.use_secret(call(journaled())).await),
+        Outcome::SecretBudgetExhausted
+    );
+    // 1. Live: a revoked handle is no longer usable.
+    world.custodian.revoke(policy.handle).await.unwrap();
+    assert_eq!(
+        refusal(&world.custodian.use_secret(call(journaled())).await),
+        Outcome::SecretUseDenied { reason: None }
+    );
+    assert_eq!(world.fake.seen().len(), 2);
+    // 8. Record: every admitted use and every admission refusal is in the use ledger.
+    let recorded: Vec<_> = world
+        .custodian
+        .ledger(policy.handle, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.statement.event == LedgerEvent::Use)
+        .map(|e| e.statement.outcome)
+        .collect();
+    assert!(recorded.contains(&Some(Outcome::Failed)));
+    assert!(recorded.contains(&None));
+    assert!(recorded.contains(&Some(Outcome::SecretBudgetExhausted)));
+}
+
+/// SEC-7.11-ROTATE: a non-independent rotation keeps the handle and its lineage ledger, the new
+/// generation's policy governs from then on, the old generation is unusable, and an older
+/// generation is never accepted again.
+#[tokio::test]
+async fn a_rotation_keeps_the_lineage_and_retires_the_old_generation() {
+    let world = World::start(true).await;
+    let value = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let now = world.env.now();
+    let first = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![create_order(world.fake.destination())],
+        Some(5),
+        now,
+    );
+    let first_payload = import_payload(&world.custodian, &world.creator, &first, &value, now).await;
+    world
+        .custodian
+        .accept(
+            first_payload.clone(),
+            world.creator.facts(IngestOrigin::Import),
+        )
+        .await
+        .unwrap();
+    let cell = Cell::register(&world.custodian, now).await;
+    done(
+        &world
+            .custodian
+            .use_secret(cell.call(
+                &world.creator,
+                &first,
+                "bound:acme-http:create_order",
+                &order(1),
+                journaled(),
+                None,
+                now,
+            ))
+            .await,
+    );
+    assert_eq!(
+        world
+            .custodian
+            .explain(first.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(4)
+    );
+
+    // The operator rotates the key at its source: generation 2, same handle and lineage.
+    let rotated_value = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(rotated_value.clone()).unwrap());
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    import(
+        &world.custodian,
+        &world.creator,
+        &second,
+        &rotated_value,
+        now,
+    )
+    .await;
+    let explanation = world.custodian.explain(first.handle).await.unwrap();
+    assert_eq!(
+        explanation.handle.budget_remaining(),
+        Some(5),
+        "use counts do not carry over unless the new policy says so"
+    );
+    assert!(
+        explanation
+            .ledger
+            .iter()
+            .any(|e| e.statement.event == LedgerEvent::Rotation)
+    );
+
+    // The old generation's token no longer verifies; the new one's does, with the new value.
+    let old = cell.call(
+        &world.creator,
+        &first,
+        "bound:acme-http:create_order",
+        &order(1),
+        journaled(),
+        None,
+        now,
+    );
+    assert!(matches!(
+        world.custodian.use_secret(old).await.result,
+        UseResult::Refused(_)
+    ));
+    done(
+        &world
+            .custodian
+            .use_secret(cell.call(
+                &world.creator,
+                &second,
+                "bound:acme-http:create_order",
+                &order(1),
+                journaled(),
+                None,
+                now,
+            ))
+            .await,
+    );
+    let last = world.fake.seen().pop().unwrap();
+    assert_eq!(
+        last.authorization.unwrap(),
+        ["Bearer ", std::str::from_utf8(&rotated_value).unwrap()].concat()
+    );
+
+    // Generation 1's message, delivered again, is refused as stale.
+    assert_eq!(
+        world
+            .custodian
+            .accept(first_payload, world.creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::EpochStale
+    );
+}

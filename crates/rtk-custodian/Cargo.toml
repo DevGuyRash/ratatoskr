@@ -83,5 +83,13 @@ required-features = ["adapter-reference"]
 name = "crypto"
 required-features = ["adapter-crypto", "adapter-decrypt"]
 
+[[test]]
+name = "postgres"
+required-features = ["postgres"]
+
+[[test]]
+name = "cells"
+required-features = ["cell-test-backend"]
+
 [lints]
 workspace = true

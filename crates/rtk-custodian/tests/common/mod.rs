@@ -380,15 +380,15 @@ pub fn sealed(answer: IngestAnswer) -> SecretPayload {
     }
 }
 
-/// Import `value` with `rtk secret put`'s path, activate it with the creator's ceremony, and
-/// accept the sealed message at the same custodian. Returns the policy and the handle.
-pub async fn import(
+/// Import `value` with `rtk secret put`'s path and activate it with the creator's ceremony;
+/// returns the sealed `secret` message.
+pub async fn import_payload(
     custodian: &Custodian,
     creator: &Creator,
     policy: &UsePolicy,
     value: &[u8],
     now: Timestamp,
-) -> SecretHandle {
+) -> SecretPayload {
     let key = custodian.identity().custodian_key;
     let request = creator.request(policy, IngestOrigin::Import, key, value.len(), now);
     let answer = custodian
@@ -400,7 +400,7 @@ pub async fn import(
     );
     let device = device_key();
     let confirmation = creator.confirm(&device, policy.handle, policy.generation, now);
-    let payload = sealed(
+    sealed(
         custodian
             .activate(
                 &creator.context(),
@@ -409,7 +409,18 @@ pub async fn import(
                 &device.verifying_key(),
             )
             .await,
-    );
+    )
+}
+
+/// Import `value`, activate it, and accept the sealed message at the same custodian.
+pub async fn import(
+    custodian: &Custodian,
+    creator: &Creator,
+    policy: &UsePolicy,
+    value: &[u8],
+    now: Timestamp,
+) -> SecretHandle {
+    let payload = import_payload(custodian, creator, policy, value, now).await;
     custodian
         .accept(payload, creator.facts(IngestOrigin::Import))
         .await
