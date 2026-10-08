@@ -21,7 +21,7 @@
 //! When its bounded live channel fills, the fan-out marks it lagging and it catches up again;
 //! its memory never grows with the backlog.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
-use crate::hub::{Closer, Live, SessionLink, Subscriber};
+use crate::hub::{Closer, Live, Liveness, SessionLink, Subscriber};
 use crate::mls::ContentType;
 use crate::router::{Router, ServiceRequest};
 use crate::space::{Command, handle, run_compute};
@@ -112,8 +112,15 @@ pub(crate) struct Session {
     pub(crate) expires: Timestamp,
     batch: AtomicU64,
     nonces: Mutex<NonceWindow>,
+    /// The subscriptions and the frames ready to send.
     pub(crate) outbox: tokio::sync::Mutex<Outbox>,
+    /// The session's bounded live channel. Whoever pumps deliveries holds this lock while it
+    /// waits; subscribing needs only the outbox, so a waiting pump never blocks a resume.
+    pub(crate) live: tokio::sync::Mutex<mpsc::Receiver<Live>>,
+    /// The spaces subscribed, for unsubscribing when the session ends.
+    subscribed: Mutex<BTreeSet<SpaceId>>,
     pub(crate) closer: Arc<Closer>,
+    pub(crate) liveness: Arc<Liveness>,
 }
 
 /// Pending challenges and live sessions.
@@ -180,6 +187,7 @@ impl Sessions {
         shared: &Arc<Shared<P, J>>,
         prove: SessionProve,
         exporter: Option<[u8; 32]>,
+        liveness: Liveness,
     ) -> BrokerResult<Arc<Session>>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -252,6 +260,7 @@ impl Sessions {
         };
         let (tx, rx) = mpsc::channel(shared.limits.subscription_buffer);
         let closer = Arc::new(Closer::default());
+        let liveness = Arc::new(liveness);
         let session = Arc::new(Session {
             id: verified.session,
             caller: caller.clone(),
@@ -260,8 +269,11 @@ impl Sessions {
             expires,
             batch: AtomicU64::new(0),
             nonces: Mutex::new((VecDeque::new(), HashSet::new())),
-            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone(), rx)),
+            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            live: tokio::sync::Mutex::new(rx),
+            subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
+            liveness: liveness.clone(),
         });
         shared
             .hub
@@ -271,8 +283,10 @@ impl Sessions {
                     session: session.id,
                     tx,
                     closer,
+                    liveness,
                 },
             )
+            .await
             .map_err(BrokerError::refused)?;
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         live.retain(|_, s| s.expires > now && s.closer.reason().is_none());
@@ -300,16 +314,16 @@ impl Sessions {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session.id);
         shared.hub.unregister(session.caller.device, session.id);
-        if let Ok(outbox) = session.outbox.try_lock() {
-            for space in outbox.spaces.keys() {
-                let handle = handle(shared, *space);
-                let id = session.id;
-                shared.tracker.spawn(async move {
-                    handle
-                        .submit_wait(Command::Unsubscribe { session: id })
-                        .await;
-                });
-            }
+        let spaces =
+            std::mem::take(&mut *session.subscribed.lock().unwrap_or_else(|e| e.into_inner()));
+        for space in spaces {
+            let handle = handle(shared, space);
+            let id = session.id;
+            shared.tracker.spawn(async move {
+                handle
+                    .submit_wait(Command::Unsubscribe { session: id })
+                    .await;
+            });
         }
     }
 
@@ -398,6 +412,38 @@ where
 }
 
 impl Session {
+    /// Up to `max` frames ready to send: live items already received, then at most one store
+    /// page of catch-up work.
+    pub(crate) async fn ready_frames<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        max: usize,
+    ) -> BrokerResult<Vec<Frame>>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let mut live = self.live.lock().await;
+        let mut outbox = self.outbox.lock().await;
+        outbox.fill(shared, &mut live, max).await
+    }
+
+    /// Whether any subscription still has catch-up work.
+    pub(crate) async fn catching_up(&self) -> bool {
+        self.outbox.lock().await.catching_up()
+    }
+
+    /// Wait for the next live item (cancellation-safe: nothing is taken from the channel unless
+    /// it is returned).
+    pub(crate) async fn next_live(&self) -> Option<Live> {
+        self.live.lock().await.recv().await
+    }
+
+    /// Take in a live item [`Session::next_live`] returned.
+    pub(crate) async fn absorb(&self, live: Live) {
+        self.outbox.lock().await.absorb(live);
+    }
+
     /// Verify a WSS frame batch: signed with the session key, for this session, and numbered
     /// above every batch before it (a replay is refused).
     pub(crate) async fn verify_batch<P, J>(
@@ -506,16 +552,14 @@ struct Sub {
 /// A session's delivery state.
 pub(crate) struct Outbox {
     tx: mpsc::Sender<Live>,
-    rx: mpsc::Receiver<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
     ready: VecDeque<Frame>,
 }
 
 impl Outbox {
-    fn new(tx: mpsc::Sender<Live>, rx: mpsc::Receiver<Live>) -> Self {
+    fn new(tx: mpsc::Sender<Live>) -> Self {
         Self {
             tx,
-            rx,
             spaces: BTreeMap::new(),
             ready: VecDeque::new(),
         }
@@ -552,6 +596,11 @@ impl Outbox {
         let subscribed = response
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
+        session
+            .subscribed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cursor.space);
         let start = Seq(subscribed.recipient.joined_at.0.saturating_sub(1)).max(cursor.after);
         self.spaces.insert(
             cursor.space,
@@ -569,19 +618,14 @@ impl Outbox {
     }
 
     /// Whether any subscription still has catch-up work.
-    pub(crate) fn catching_up(&self) -> bool {
+    fn catching_up(&self) -> bool {
         self.spaces.values().any(|sub| {
             !sub.removed && (sub.catch_up != CatchUp::Live || sub.lagged.load(Ordering::Acquire))
         })
     }
 
-    /// Wait for a live item or frame.
-    pub(crate) async fn recv(&mut self) -> Option<Live> {
-        self.rx.recv().await
-    }
-
     /// Take in one live item or frame.
-    pub(crate) fn absorb(&mut self, live: Live) {
+    fn absorb(&mut self, live: Live) {
         match live {
             Live::Frame(frame) => self.ready.push_back(frame),
             Live::Item(item) => {
@@ -611,9 +655,10 @@ impl Outbox {
     }
 
     /// Up to `max` frames ready to send, doing at most one store page of catch-up work.
-    pub(crate) async fn fill<P, J>(
+    async fn fill<P, J>(
         &mut self,
         shared: &Arc<Shared<P, J>>,
+        live: &mut mpsc::Receiver<Live>,
         max: usize,
     ) -> BrokerResult<Vec<Frame>>
     where
@@ -621,7 +666,7 @@ impl Outbox {
         J: JournalStore + Clone + 'static,
     {
         while self.ready.len() < max {
-            match self.rx.try_recv() {
+            match live.try_recv() {
                 Ok(live) => self.absorb(live),
                 Err(_) => break,
             }

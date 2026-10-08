@@ -43,6 +43,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
+use crate::hub::Liveness;
 use crate::limits::Subject;
 use crate::router::Router;
 use crate::session::{
@@ -290,9 +291,10 @@ where
         Ok(prove) => prove,
         Err(error) => return frame_response(&refusal(&error)),
     };
+    let idle = Duration::from_millis(server.shared.limits.long_poll_ms);
     match server
         .sessions
-        .prove(&server.shared, prove, Some(exporter))
+        .prove(&server.shared, prove, Some(exporter), Liveness::https(idle))
         .await
         .and_then(|session| ready_frame(&session))
     {
@@ -336,6 +338,7 @@ where
             &shared.limits,
         )
         .ok()?;
+    session.liveness.heard();
     Some(session)
 }
 
@@ -401,9 +404,9 @@ where
         .min(shared.limits.long_poll_ms);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
     let page = shared.limits.catch_up_page;
-    let mut outbox = session.outbox.lock().await;
+    let _open = session.liveness.stream();
     loop {
-        let frames = match outbox.fill(&shared, page).await {
+        let frames = match session.ready_frames(&shared, page).await {
             Ok(frames) => frames,
             Err(error) => return frames_response(&[refusal(&error)]),
         };
@@ -413,12 +416,12 @@ where
         if let Some(reason) = session.closer.reason() {
             return frames_response(&close_frame(reason).into_iter().collect::<Vec<_>>());
         }
-        if outbox.catching_up() {
+        if session.catching_up().await {
             continue;
         }
         tokio::select! {
-            live = outbox.recv() => match live {
-                Some(live) => outbox.absorb(live),
+            live = session.next_live() => match live {
+                Some(live) => session.absorb(live).await,
                 None => return frames_response(&[]),
             },
             () = tokio::time::sleep_until(deadline) => return frames_response(&[]),
@@ -443,10 +446,10 @@ where
     shared.tracker.spawn(async move {
         let shared = pump_shared;
         let page = shared.limits.catch_up_page;
-        let mut outbox = session.outbox.lock().await;
         let keepalive = Duration::from_secs(15);
+        let _open = session.liveness.stream();
         loop {
-            let frames = match outbox.fill(&shared, page).await {
+            let frames = match session.ready_frames(&shared, page).await {
                 Ok(frames) => frames,
                 Err(error) => vec![refusal(&error)],
             };
@@ -472,12 +475,12 @@ where
                 }
                 return;
             }
-            if !frames.is_empty() || outbox.catching_up() {
+            if !frames.is_empty() || session.catching_up().await {
                 continue;
             }
             tokio::select! {
-                live = outbox.recv() => match live {
-                    Some(live) => outbox.absorb(live),
+                live = session.next_live() => match live {
+                    Some(live) => session.absorb(live).await,
                     None => return,
                 },
                 () = tokio::time::sleep(keepalive) => {
@@ -760,6 +763,8 @@ where
     let shared = server.shared.clone();
     let limits = shared.limits;
     let write_timeout = Duration::from_millis(limits.write_timeout_ms);
+    // Liveness probes from the hub (§4.4) arrive here and are answered by pongs.
+    let (probes, mut probe_rx) = tokio::sync::mpsc::channel(4);
     // Establishment: hello and prove within the handshake deadline.
     let handshake = Duration::from_millis(limits.handshake_timeout_ms);
     let session = tokio::time::timeout(handshake, async {
@@ -786,7 +791,12 @@ where
                 }
                 core_ops::SESSION_PROVE => {
                     let prove = frame.open::<SessionProve>()?;
-                    match server.sessions.prove(&shared, prove, Some(exporter)).await {
+                    let liveness = Liveness::wss(probes.clone());
+                    match server
+                        .sessions
+                        .prove(&shared, prove, Some(exporter), liveness)
+                        .await
+                    {
                         Ok(session) => {
                             let mut ready = ready_frame(&session)?;
                             ready.corr = frame.corr;
@@ -807,7 +817,8 @@ where
     })
     .await
     .map_err(|_| BrokerError::Failed("session establishment deadline"))??;
-    let result = ws_serve(&server, &mut ws, &session).await;
+    drop(probes);
+    let result = ws_serve(&server, &mut ws, &session, &mut probe_rx).await;
     server.sessions.end(&shared, &session);
     if let Some(reason) = session.closer.reason()
         && let Some(frame) = close_frame(reason)
@@ -818,10 +829,14 @@ where
     result
 }
 
+/// Liveness probes waiting for the client's pong.
+type Probes = Vec<tokio::sync::oneshot::Sender<()>>;
+
 async fn ws_serve<P, J, S>(
     server: &Arc<Server<P, J>>,
     ws: &mut WebSocketStream<S>,
     session: &Arc<Session>,
+    probe_rx: &mut tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -833,21 +848,21 @@ where
     let write_timeout = Duration::from_millis(limits.write_timeout_ms);
     let idle = Duration::from_millis(limits.idle_timeout_ms);
     let mut last_heard = tokio::time::Instant::now();
+    let mut probes: Probes = Vec::new();
     loop {
         // Deliver what is ready, including at most one catch-up page.
-        let frames = {
-            let mut outbox = session.outbox.lock().await;
-            outbox.fill(&shared, limits.catch_up_page).await?
-        };
+        let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
         for frame in &frames {
             ws_send(ws, frame, write_timeout).await?;
         }
-        let catching_up = session.outbox.lock().await.catching_up();
-        if !frames.is_empty() || catching_up {
-            // Keep catching up, but stay responsive to the client.
+        if !frames.is_empty() || session.catching_up().await {
+            // Keep catching up, but stay responsive to the client and to probes.
+            if let Ok(probe) = probe_rx.try_recv() {
+                ping(ws, &mut probes, probe, write_timeout).await?;
+            }
             if let Some(Some(message)) = futures::FutureExt::now_or_never(ws.next()) {
                 last_heard = tokio::time::Instant::now();
-                handle_message(server, ws, session, message).await?;
+                handle_message(server, ws, session, message, &mut probes).await?;
             }
             continue;
         }
@@ -857,13 +872,16 @@ where
             message = ws.next() => {
                 let Some(message) = message else { return Ok(()) };
                 last_heard = tokio::time::Instant::now();
-                handle_message(server, ws, session, message).await?;
+                handle_message(server, ws, session, message, &mut probes).await?;
             }
-            live = async { session.outbox.lock().await.recv().await } => {
+            live = session.next_live() => {
                 match live {
-                    Some(live) => session.outbox.lock().await.absorb(live),
+                    Some(live) => session.absorb(live).await,
                     None => return Ok(()),
                 }
+            }
+            Some(probe) = probe_rx.recv() => {
+                ping(ws, &mut probes, probe, write_timeout).await?;
             }
             () = session.closer.closed() => return Ok(()),
             () = tokio::time::sleep_until(last_heard + idle) => {
@@ -878,11 +896,29 @@ where
     }
 }
 
+/// Probe the client: a WebSocket ping it must answer with a pong.
+async fn ping<S>(
+    ws: &mut WebSocketStream<S>,
+    probes: &mut Probes,
+    probe: tokio::sync::oneshot::Sender<()>,
+    timeout: Duration,
+) -> BrokerResult<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    probes.push(probe);
+    tokio::time::timeout(timeout, ws.send(Message::Ping(Bytes::from_static(b"rtk"))))
+        .await
+        .map_err(|_| BrokerError::Failed("slow client"))?
+        .map_err(|_| BrokerError::Failed("websocket write"))
+}
+
 async fn handle_message<P, J, S>(
     server: &Arc<Server<P, J>>,
     ws: &mut WebSocketStream<S>,
     session: &Arc<Session>,
     message: Result<Message, tokio_tungstenite::tungstenite::Error>,
+    probes: &mut Probes,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -932,7 +968,13 @@ where
                 .map_err(|_| BrokerError::Failed("slow client"))?
                 .map_err(|_| BrokerError::Failed("websocket write"))
         }
-        Message::Pong(_) | Message::Frame(_) => Ok(()),
+        Message::Pong(_) => {
+            for probe in probes.drain(..) {
+                let _ = probe.send(());
+            }
+            Ok(())
+        }
+        Message::Frame(_) => Ok(()),
         Message::Text(_) => Err(BrokerError::refused(Outcome::Malformed)),
         Message::Close(_) => {
             session.closer.close(Outcome::Failed);

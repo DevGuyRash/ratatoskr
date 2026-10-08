@@ -70,13 +70,95 @@ impl Subscriber {
     }
 }
 
-/// How the broker reaches one live session: its bounded live channel, and a close signal that
-/// cannot be lost to a full channel.
+/// How the broker reaches one live session: its bounded live channel, a close signal that
+/// cannot be lost to a full channel, and its liveness.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionLink {
     pub(crate) session: SessionId,
     pub(crate) tx: mpsc::Sender<Live>,
     pub(crate) closer: Arc<Closer>,
+    pub(crate) liveness: Arc<Liveness>,
+}
+
+/// How long a liveness probe waits for the client's answer.
+pub(crate) const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a session's client is still there (§4.4: only two *live* sessions are a clone).
+///
+/// A WSS session answers a probe with a WebSocket pong on its own connection; a session over
+/// HTTPS has no connection to probe and counts as live while a long-poll or event stream is
+/// open, or for one long-poll period after its last request.
+#[derive(Debug)]
+pub(crate) struct Liveness {
+    probes: Option<mpsc::Sender<tokio::sync::oneshot::Sender<()>>>,
+    open_streams: std::sync::atomic::AtomicUsize,
+    heard: Mutex<std::time::Instant>,
+    idle: std::time::Duration,
+}
+
+impl Liveness {
+    /// A WSS session: probes go to its connection task through `probes`.
+    pub(crate) fn wss(probes: mpsc::Sender<tokio::sync::oneshot::Sender<()>>) -> Self {
+        Self {
+            probes: Some(probes),
+            open_streams: std::sync::atomic::AtomicUsize::new(0),
+            heard: Mutex::new(std::time::Instant::now()),
+            idle: std::time::Duration::ZERO,
+        }
+    }
+
+    /// An HTTPS session, live for `idle` after its last request.
+    pub(crate) fn https(idle: std::time::Duration) -> Self {
+        Self {
+            probes: None,
+            open_streams: std::sync::atomic::AtomicUsize::new(0),
+            heard: Mutex::new(std::time::Instant::now()),
+            idle,
+        }
+    }
+
+    /// The client was just heard from.
+    pub(crate) fn heard(&self) {
+        *self.heard.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+    }
+
+    /// A long-poll or event stream opened; it counts as live until the guard drops.
+    pub(crate) fn stream(self: &Arc<Self>) -> StreamGuard {
+        self.open_streams.fetch_add(1, Ordering::AcqRel);
+        StreamGuard(self.clone())
+    }
+
+    /// Whether the client answers now (WSS) or is in contact (HTTPS).
+    async fn alive(&self) -> bool {
+        match &self.probes {
+            Some(probes) => {
+                let (answer, answered) = tokio::sync::oneshot::channel();
+                if probes.try_send(answer).is_err() {
+                    return false;
+                }
+                matches!(tokio::time::timeout(PROBE_WAIT, answered).await, Ok(Ok(())))
+            }
+            None => {
+                self.open_streams.load(Ordering::Acquire) > 0
+                    || self
+                        .heard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .elapsed()
+                        < self.idle
+            }
+        }
+    }
+}
+
+/// An open long-poll or event stream of an HTTPS session.
+pub(crate) struct StreamGuard(Arc<Liveness>);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.open_streams.fetch_sub(1, Ordering::AcqRel);
+        self.0.heard();
+    }
 }
 
 /// A session's close signal and the outcome it closes with.
@@ -123,35 +205,67 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    /// Register a live session of `device`. When another live session of the same device
-    /// exists, both are closed with `device-duplicate` and the device stays fail-closed: two
-    /// live copies of one device key mean a cloned workspace (§4.4).
-    pub(crate) fn register(&self, device: DeviceId, link: SessionLink) -> Result<(), Outcome> {
-        if self
-            .duplicates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&device)
-        {
-            return Err(Outcome::DeviceDuplicate);
-        }
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let live = sessions.entry(device).or_default();
-        live.retain(|other| !other.tx.is_closed() && other.closer.reason().is_none());
-        if !live.is_empty() {
-            for other in live.drain(..) {
-                other.closer.close(Outcome::DeviceDuplicate);
+    /// Register a live session of `device`. When another session of the same device is still
+    /// live (it answers a probe), every live session of the device is closed with
+    /// `device-duplicate` and the device stays refused: two live copies of one device key mean a
+    /// cloned workspace (§4.4). A session that no longer answers (a dropped connection the
+    /// broker has not noticed yet) is ended instead, so a reconnect is never mistaken for a
+    /// clone.
+    pub(crate) async fn register(
+        &self,
+        device: DeviceId,
+        link: SessionLink,
+    ) -> Result<(), Outcome> {
+        loop {
+            let others = {
+                if self
+                    .duplicates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&device)
+                {
+                    return Err(Outcome::DeviceDuplicate);
+                }
+                let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let live = sessions.entry(device).or_default();
+                live.retain(|other| !other.tx.is_closed() && other.closer.reason().is_none());
+                if live.is_empty() {
+                    live.push(link);
+                    return Ok(());
+                }
+                live.clone()
+            };
+            let mut any_alive = false;
+            for other in &others {
+                if other.liveness.alive().await {
+                    any_alive = true;
+                }
             }
-            sessions.remove(&device);
-            self.duplicates
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(device);
-            tracing::warn!(%device, "two live sessions present one device key; both closed");
-            return Err(Outcome::DeviceDuplicate);
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if any_alive {
+                if let Some(live) = sessions.remove(&device) {
+                    for other in live {
+                        other.closer.close(Outcome::DeviceDuplicate);
+                    }
+                }
+                self.duplicates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(device);
+                tracing::warn!(%device, "two live sessions present one device key; both closed");
+                return Err(Outcome::DeviceDuplicate);
+            }
+            // Every earlier session is gone: end them and try again.
+            if let Some(live) = sessions.get_mut(&device) {
+                live.retain(|other| {
+                    let stale = others.iter().any(|o| o.session == other.session);
+                    if stale {
+                        other.closer.close(Outcome::TimedOut);
+                    }
+                    !stale
+                });
+            }
         }
-        live.push(link);
-        Ok(())
     }
 
     /// Forget a session.

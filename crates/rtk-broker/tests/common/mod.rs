@@ -531,9 +531,13 @@ pub enum Binding {
     None,
 }
 
-/// A WSS client with an established session.
+/// A WSS client with an established session. A background task reads the connection (as a
+/// real endpoint does, so it answers the broker's liveness pings) into a bounded channel; a
+/// test that stops consuming the channel stops the reads, and TCP backpressure follows.
 pub struct Client {
-    ws: WebSocketStream<Tls>,
+    sink: futures::stream::SplitSink<WebSocketStream<Tls>, Message>,
+    incoming: tokio::sync::mpsc::Receiver<Frame>,
+    reader: tokio::task::JoinHandle<()>,
     pub id: Identity,
     pub session: SessionId,
     session_key: SigningKey,
@@ -541,6 +545,9 @@ pub struct Client {
     corr: u64,
     inbox: VecDeque<Frame>,
 }
+
+/// Frames the reader may hold before it stops reading the connection.
+const READ_AHEAD: usize = 16;
 
 impl Client {
     /// Connect and establish a session, panicking on refusal.
@@ -597,8 +604,27 @@ impl Client {
             .await
             .ok_or(Outcome::TargetUnavailable)?;
         let ready: SessionReady = open_or_refusal(&reply)?;
+        let (sink, mut stream) = ws.split();
+        let (tx, incoming) = tokio::sync::mpsc::channel(READ_AHEAD);
+        let reader = tokio::spawn(async move {
+            while let Some(message) = stream.next().await {
+                match message {
+                    Ok(Message::Binary(bytes)) => {
+                        let frame = Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN).unwrap();
+                        if tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => return,
+                    // Pings are answered by the WebSocket layer as the stream is read.
+                    Ok(_) => {}
+                }
+            }
+        });
         Ok(Client {
-            ws,
+            sink,
+            incoming,
+            reader,
             id: id.clone(),
             session: ready.session,
             session_key,
@@ -632,7 +658,12 @@ impl Client {
 
     /// Send raw bytes as one binary WebSocket message.
     pub async fn send_raw(&mut self, bytes: Vec<u8>) {
-        self.ws.send(Message::Binary(bytes.into())).await.unwrap();
+        self.sink.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+
+    /// Try to send raw bytes; false when the connection is gone.
+    pub async fn try_send_raw(&mut self, bytes: Vec<u8>) -> bool {
+        self.sink.send(Message::Binary(bytes.into())).await.is_ok()
     }
 
     /// Wrap `body` in a frame with a fresh correlation.
@@ -653,7 +684,7 @@ impl Client {
         let frame = self.frame(body);
         let corr = frame.corr;
         let bytes = self.batch(vec![frame]);
-        if self.ws.send(Message::Binary(bytes.into())).await.is_err() {
+        if !self.try_send_raw(bytes).await {
             return None;
         }
         self.response(corr).await
@@ -674,7 +705,7 @@ impl Client {
             return self.inbox.remove(i);
         }
         loop {
-            let frame = tokio::time::timeout(WAIT, recv_frame(&mut self.ws))
+            let frame = tokio::time::timeout(WAIT, self.incoming.recv())
                 .await
                 .expect("a response within the wait")?;
             if frame.corr == corr {
@@ -692,7 +723,7 @@ impl Client {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let frame = tokio::time::timeout(remaining, recv_frame(&mut self.ws))
+            let frame = tokio::time::timeout(remaining, self.incoming.recv())
                 .await
                 .ok()
                 .flatten()?;
@@ -708,21 +739,15 @@ impl Client {
     pub async fn ended(&mut self, wait: Duration) -> Option<Option<Outcome>> {
         let deadline = tokio::time::Instant::now() + wait;
         let mut reason = None;
+        for frame in self.inbox.drain(..) {
+            reason = close_reason(&frame).or(reason);
+        }
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(remaining, self.ws.next()).await {
+            match tokio::time::timeout(remaining, self.incoming.recv()).await {
                 Err(_) => return None,
-                Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => return Some(reason),
-                Ok(Some(Ok(Message::Binary(bytes)))) => {
-                    if let Ok(frame) = Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN) {
-                        if let Ok(close) = frame.open::<rtk_proto::SessionClose>() {
-                            reason = close.reason;
-                        } else if let Ok(refused) = frame.open::<rtk_proto::Refused>() {
-                            reason = Some(refused.outcome);
-                        }
-                    }
-                }
-                Ok(Some(Ok(_))) => {}
+                Ok(None) => return Some(reason),
+                Ok(Some(frame)) => reason = close_reason(&frame).or(reason),
             }
         }
     }
@@ -730,12 +755,29 @@ impl Client {
     /// Close the connection cleanly and wait for the broker to finish the close handshake (it
     /// ends the session before answering).
     pub async fn close(mut self) {
-        let _ = self.ws.close(None).await;
+        let _ = self.sink.send(Message::Close(None)).await;
         let _ = tokio::time::timeout(WAIT, async {
-            while let Some(Ok(_)) = self.ws.next().await {}
+            while self.incoming.recv().await.is_some() {}
         })
         .await;
+        let _ = tokio::time::timeout(WAIT, &mut self.reader).await;
     }
+
+    /// Drop the connection without a close handshake (a crashed or unplugged endpoint).
+    pub fn abort(self) {
+        self.reader.abort();
+    }
+}
+
+/// The reason a `session.close` or refusal frame gives.
+fn close_reason(frame: &Frame) -> Option<Outcome> {
+    if let Ok(close) = frame.open::<rtk_proto::SessionClose>() {
+        return close.reason;
+    }
+    frame
+        .open::<rtk_proto::Refused>()
+        .ok()
+        .map(|refused| refused.outcome)
 }
 
 pub async fn send_frame<S>(ws: &mut WebSocketStream<S>, frame: &Frame)
