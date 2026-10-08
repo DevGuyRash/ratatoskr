@@ -667,3 +667,19 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** a local confusables table (rejected: it would drift from UTS #39); Unicode normalization alone (does not detect cross-script confusables).
 - **Attack surface:** consumes untrusted Unicode but is a `no_std`, `unsafe_code`-free table lookup with no I/O; namespace code limits the input through PRECIS and stores only the normalized form/skeleton.
 - **Features:** `default-features = false`; skeleton and security-profile modules only.
+
+### `schemars`
+
+- **Version · license:** 1.2.2 · `MIT`.
+- **Why:** derive deterministic JSON Schema 2020-12 from the local API DTOs; the operation registry feeds CLI JSON, OpenAPI 3.1 and MCP contracts without hand-maintained copies.
+- **Alternatives considered:** utoipa (centers OpenAPI rather than shared standalone JSON schemas); handwritten schemas (drift from serde DTOs).
+- **Attack surface:** schema generation from static Rust types; no network, credentials or dynamic plugins. The derive runs during compilation; generated schema data is public. Maintained by the schemars project; the implementation reuses serde metadata and adds no protocol or cryptographic primitive.
+- **Features:** `default-features = false`; `derive`, `std`.
+
+### `jsonschema`
+
+- **Version · license:** 0.58.6 · `MIT`.
+- **Why:** development-only validation of the generated schemas against real serialized requests, outcomes and responses, including schema references and refusal constraints.
+- **Alternatives considered:** snapshot comparison alone (cannot prove validity); writing a schema interpreter (unnecessary parser and standards work).
+- **Attack surface:** JSON Schema and regular-expression evaluation in tests, with local schemas generated from this crate; no production reachability. Maintained by the jsonschema project. External file/HTTP resolution is disabled, and no test schema retrieves external resources.
+- **Features:** `default-features = false`; dev dependency only.

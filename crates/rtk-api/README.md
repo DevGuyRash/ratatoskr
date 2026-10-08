@@ -1,0 +1,30 @@
+# rtk-api
+
+The tier-2 surface contract for PRD §6.5, §17.2–17.5, §21.1, §21.5 and §23.4. `operations()` is the single catalogue; each entry defines its stable `OperationId`, CLI spelling, request and response schemas, outcome families, streaming contract and JSON capability ID. `Request` is the exhaustive daemon dispatch enum. `ops::*` markers pair request and result types through the sealed `Operation` trait. No operation executes here.
+
+DTO fields reuse `rtk-types` IDs, timestamps, classes and outcomes. `Rce<T>` transports existing canonical non-secret protocol records as JSON byte arrays and validates their canonical encoding on decode. It is used where signed bytes must be preserved and for foreign domain records that already own their serialization. This validation is structural; the daemon still verifies signatures, authority, freshness and all policy decisions. Extension arguments and projected bound-adapter outputs are explicitly JSON values because their declared schemas belong to their registered operations.
+
+All surfaces return `Response<T> { operation, schema, reply }`. A `completed` reply contains a typed result; a `reported` reply contains the exact `rtk_types::Outcome` string and optional typed result, proposal ID and retry delay. `ceremony-required` must include a proposal ID. Call `Operation::response` before emitting a response or `OperationSpec::validate_response` on encoded output. `OperationSpec::decode_request` and `Request::from_json` enforce the 8 MiB envelope limit, native ID parsing, closed DTO fields and structural bounds. Domain validation follows in the daemon.
+
+Schema identifiers have the `CapabilityId` grammar and permanent semantics: `cli.json.<operation-id>`. The existing `cli.json.inbox` entry comes from the tier-0 capability registry. Additional surface-schema IDs are owned by this catalogue; they identify contracts, not product releases or claims that an underlying operation is available. Changed schema semantics require a new capability ID. Pairing (D1) and current call-media operations expose only the exact `capability-absent` refusal with the description “unproven in this build”; schema discovery never advertises their underlying gated protocol capabilities.
+
+The endpoint API contains no secret value, recovery code, private key or bearer credential field. `secret.put` prepares a custodian ingestion plan; the CLI must stream the zeroizing value directly to that custodian. A completed plan does not mean ingestion completed. Reveal, enrollment, recovery and generated link/delegate credentials use separated ceremony or credential handoffs. A proposal ID never proves approval, and a signed confirmation still requires the daemon to authenticate the ceremony channel.
+
+`outcomes::exit_code_table()` publishes every current outcome family and its exact spellings. `outcomes::exit_code()` is the only mapping surfaces should use; `Reply::exit_code()` also handles completed replies. Codes are categories, so recovering an exact outcome requires parsing the JSON outcome string, not reversing a code. Parameterized forms retain the same code as their family. An unknown future variant maps to 6 and is refused by the current operation schema until its contract is added.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Completed result or fired condition |
+| 1 | Definite failure |
+| 2 | Malformed input, invalid binding, violated bound |
+| 3 | Policy, consent, authority or recipient refusal |
+| 4 | Target, capability, dependency or journal unavailable |
+| 5 | Conflict, stale epoch/generation, regression |
+| 6 | Unknown or unconfirmed; never success or definite failure |
+| 7 | Ceremony required, with proposal ID |
+| 8 | Pending, queued, overloaded or stale input; inspect the exact outcome |
+| 9 | Wake or notification denied/downgraded |
+| 10 | Burned or expired |
+| 11 | Extension meter exhausted |
+
+Production executors live in `rtkd-core` and the service/SDK crates. They authenticate the caller, map surface operations to `rtk-policy` descriptors, and execute the shared domain decisions. This registry does not duplicate rights, effect classification or policy evaluation. Local API, CLI, MCP and gateway adapters must preserve the response envelope and use the same registry; end-to-end execution parity belongs to the assembled surfaces and `rtk-e2e`.

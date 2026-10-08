@@ -1,0 +1,491 @@
+use super::*;
+use crate::schema::Via;
+use rtk_types::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Create an authorized link; secrets and generated credentials are delivered separately.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkCreateRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<LinkLevel>")]
+    pub level: LinkLevel,
+    #[schemars(with = "Via<rtk_policy::LinkVerb>")]
+    pub verb: rtk_policy::LinkVerb,
+    #[schemars(with = "Via<rtk_policy::RetrievalMode>")]
+    pub mode: rtk_policy::RetrievalMode,
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub messages: Vec<MessageRef>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    pub rights: Vec<String>,
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub gateway: Option<PrincipalId>,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub approval: Option<ProposalId>,
+}
+
+/// Address a link by its public non-credential ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkRequest {
+    #[schemars(with = "Via<LinkId>")]
+    pub link: LinkId,
+}
+
+/// Open by public ID with an existing local grant reference, never a credential in a URL.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkOpenRequest {
+    #[schemars(with = "Via<LinkId>")]
+    pub link: LinkId,
+    pub capability_ref: Option<Rce<rtk_proto::CapabilityRef>>,
+}
+
+/// Deposit ciphertext in a drop box with scoped send idempotency.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPostRequest {
+    #[schemars(with = "Via<LinkId>")]
+    pub link: LinkId,
+    pub ciphertext: Vec<u8>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
+/// Public link metadata. Key fragments and bearer credentials never enter this serializable type.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkView {
+    #[schemars(with = "Via<LinkId>")]
+    pub link: LinkId,
+    #[schemars(with = "Via<LinkLevel>")]
+    pub level: LinkLevel,
+    #[schemars(with = "Via<rtk_policy::LinkVerb>")]
+    pub verb: rtk_policy::LinkVerb,
+    #[schemars(with = "Via<rtk_policy::RetrievalMode>")]
+    pub mode: rtk_policy::RetrievalMode,
+    pub public_url: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub credential_proposal: Option<ProposalId>,
+    pub revoked: bool,
+}
+
+/// An authenticated paste built from a transient space and snapshot link.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasteRequest {
+    pub content: AttachmentInput,
+    pub once: bool,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub passphrase_proposal: Option<ProposalId>,
+}
+
+/// Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPutRequest {
+    pub metadata: Rce<rtk_proto::IngestRequest>,
+}
+
+/// Custodian handoff only. Completed means the plan exists, not that the value has been ingested.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretIngestPlan {
+    pub custodian_socket: String,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
+}
+
+/// The canonical non-secret handle, never its envelope or value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretView {
+    pub handle: Rce<SecretHandle>,
+}
+
+/// Invoke one named adapter operation by handle; policy refuses raw cryptographic oracles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretUseRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub handle: SecretHandleId,
+    pub use_name: String,
+    pub args: serde_json::Value,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+}
+
+/// Projected adapter output and accounted use class; values stay at the custodian.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretUseResult {
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub handle: SecretHandleId,
+    pub output: serde_json::Value,
+    pub use_class: String,
+    #[schemars(with = "Option<Via<AttemptId>>")]
+    pub attempt: Option<AttemptId>,
+    pub reveal_equivalent: bool,
+}
+
+/// Canonical relay request with recipient, narrowing and request ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRelayRequest {
+    pub relay: Rce<rtk_proto::RelayRequest>,
+}
+
+/// Canonical sequenced-budget reservation request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretReserveRequest {
+    pub reservation: Rce<rtk_proto::ReserveRequest>,
+}
+
+/// Replace public policy metadata using a signed controller decision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPolicyRequest {
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub handle: SecretHandleId,
+    pub statement: Rce<rtk_proto::SignedControllerStatement>,
+}
+
+/// Propose a separated reveal; the result is a ceremony proposal, never JSON secret material.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRevealRequest {
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub handle: SecretHandleId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub recipient: PrincipalId,
+}
+
+/// Register a specific webhook kind with its declared policy and effect scope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookRegisterRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub kind: WebhookKind,
+    pub sink_url: Option<String>,
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    pub device: Option<DeviceId>,
+    pub selector: Option<String>,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expiry: Option<Timestamp>,
+    pub scope: ExternalEffectScope,
+    pub stance: WebhookStance,
+    pub signing: WebhookSigning,
+    pub ingest: Option<IngestProfile>,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub approval: Option<ProposalId>,
+    pub age_recipient: Option<String>,
+}
+
+/// Published verifier profile reference and custodian-held signing secret handle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IngestProfile {
+    #[schemars(with = "Via<CapabilityId>")]
+    pub profile: CapabilityId,
+    pub placement: IngestPlacement,
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub verification_handle: Option<SecretHandleId>,
+    pub domain: String,
+}
+
+/// Public registration state, without signing secrets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub kind: WebhookKind,
+    pub sink_url: Option<String>,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    pub state: String,
+    pub scope: ExternalEffectScope,
+    pub stance: WebhookStance,
+}
+
+/// Deliberate redrive rechecks authority and burn; never an automatic retry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookRedriveRequest {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+}
+
+/// Rotate by existing secret handle or public key reference, never by secret value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookRotateRequest {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub signing_handle: Option<SecretHandleId>,
+    pub key: Rce<rtk_proto::KeyMaterial>,
+}
+
+/// Attach a declared bridge; authors still need their own opt-in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeAttachRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub platform: String,
+    #[schemars(with = "Via<rtk_proto::BridgeMode>")]
+    pub mode: rtk_proto::BridgeMode,
+    pub operator: String,
+    pub infrastructure: String,
+    #[schemars(with = "Via<E3Stance>")]
+    pub stance: E3Stance,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub approval: Option<ProposalId>,
+}
+
+/// A declared bridge attachment and its operator exposure.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub platform: String,
+    #[schemars(with = "Via<rtk_proto::BridgeMode>")]
+    pub mode: rtk_proto::BridgeMode,
+    pub operator: String,
+    pub infrastructure: String,
+}
+
+/// Prepare the two-sided platform-account-linking ceremony.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeLinkRequest {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub platform_account: String,
+}
+
+/// Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyAddRequest {
+    pub platform: String,
+    pub destinations: Vec<NotifySpace>,
+    pub mentions: bool,
+    pub replies: bool,
+    pub sender_alias: bool,
+    pub choice: DigestChoice,
+    pub cadence: DigestCadence,
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub credential: Option<SecretHandleId>,
+}
+
+/// A recipient-chosen local alias; never another principal's display name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotifySpace {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub space_alias: String,
+}
+
+/// Own notification registration and its visible space destinations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    pub platform: String,
+    pub destinations: Vec<NotifySpace>,
+    pub mentions: bool,
+    pub replies: bool,
+    pub sender_alias: bool,
+    pub cadence: DigestCadence,
+}
+
+/// Start the reference gateway only with an explicit operator/infrastructure declaration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayRequest {
+    pub operator: String,
+    pub infrastructure: String,
+    pub custodian: String,
+    pub listen: String,
+}
+
+/// Public gateway declaration and delegates, never their credentials.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub operator: String,
+    pub infrastructure: String,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub delegates: Vec<PrincipalId>,
+}
+
+/// Create a scoped delegate with explicit class; credentials use a separate handoff.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateCreateRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DelegateClass>")]
+    pub class: DelegateClass,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub rights: Vec<String>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+}
+
+/// Public delegate scope and the ceremony/credential handoff reference.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DelegateClass>")]
+    pub class: DelegateClass,
+    #[schemars(with = "Via<ProposalId>")]
+    pub credential_proposal: ProposalId,
+}
+
+/// Start a call in a space; production availability is governed by call.sframe.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallStartRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    pub hidden_speaking: bool,
+}
+
+/// The call announcement identifies the call without duplicating a tier-3 CallId.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub announcement: MessageRef,
+}
+
+/// Public call state, not media keys.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallView {
+    #[schemars(with = "Via<MessageRef>")]
+    pub announcement: MessageRef,
+    #[schemars(with = "Vec<Via<DeviceId>>")]
+    pub participants: Vec<DeviceId>,
+    pub active: bool,
+    pub hidden_speaking: bool,
+}
+
+/// Authorized participant moderation; no caller-provided authority proof booleans.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallControlRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub announcement: MessageRef,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    pub muted: bool,
+}
+
+/// Propose recording/transcription as declared plaintext reception.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallRecordRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub announcement: MessageRef,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub recorder: PrincipalId,
+    pub transcribe: bool,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub approval: Option<ProposalId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebhookKind {
+    MemberDelivery,
+    Ping,
+    Egress,
+    Ingest,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExternalEffectScope {
+    Notify,
+    Page,
+    Deploy,
+    Billing,
+    Unknown,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebhookSigning {
+    Ed25519,
+    CompatHmac,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum IngestPlacement {
+    I1,
+    I2,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DigestChoice {
+    EveryMessage,
+    MentionsAndReplies,
+    Summary,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DigestCadence {
+    Immediate,
+    Hourly,
+    Daily,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "class", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum WebhookStance {
+    E3AtMostOnce,
+    DuplicateTolerant,
+    E2 {
+        outcome_lookup_url: String,
+        #[schemars(with = "Via<DurationMs>")]
+        idempotency_window: DurationMs,
+    },
+}

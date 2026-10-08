@@ -1,0 +1,323 @@
+use super::*;
+use crate::schema::Via;
+use rtk_types::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Read-only explanation of any of the seventeen PRD target kinds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExplainRequest {
+    pub target: ExplainTarget,
+    pub diagram: bool,
+}
+
+/// Authorized trace and optional locally rendered Mermaid source; never a secret value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExplainResult {
+    pub target: ExplainTarget,
+    pub lifecycle: Vec<TraceStep>,
+    pub wake: Option<WakeTrace>,
+    pub denials: Vec<DenialTrace>,
+    pub budgets: Vec<BudgetTrace>,
+    pub attempts: Vec<Rce<rtk_proto::AttemptRecord>>,
+    pub outcomes: Vec<Rce<rtk_proto::OutcomeRecord>>,
+    pub authority: Vec<Rce<rtk_proto::JournalHead>>,
+    pub burns: Vec<Rce<rtk_proto::Signed<rtk_proto::BurnNotice>>>,
+    #[schemars(with = "Option<Via<Generation>>")]
+    pub generation: Option<Generation>,
+    #[schemars(with = "Option<Via<Generation>>")]
+    pub role_version: Option<Generation>,
+    pub registration: Option<RegistrationTrace>,
+    pub secret: Option<SecretTrace>,
+    pub controller: Option<ControllerTrace>,
+    pub bounds: Vec<UnavailableGuarantee>,
+    pub mermaid: Option<String>,
+}
+
+/// Observed lifecycle stage and timestamp, not an inferred success.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraceStep {
+    pub stage: TraceStage,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+}
+
+/// Requested and granted wake are never conflated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WakeTrace {
+    #[schemars(with = "Via<WakeLevel>")]
+    pub requested: WakeLevel,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub granted: WakeLevel,
+    #[schemars(with = "Option<Via<WakeTier>>")]
+    pub tier: Option<WakeTier>,
+}
+
+/// Reason is present only when the underlying consent rule permits disclosure.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DenialTrace {
+    #[schemars(with = "Via<Outcome>")]
+    pub outcome: Outcome,
+    pub published_reason: Option<String>,
+}
+
+/// Reserved and settled budget accounting.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetTrace {
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub reserved: u64,
+    pub settled: Option<u64>,
+    pub unit: String,
+}
+
+/// Registration lifecycle and observed disclosure detail.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationTrace {
+    #[schemars(with = "Option<Via<LinkLevel>>")]
+    pub level: Option<LinkLevel>,
+    pub kind: Option<String>,
+    pub mode: Option<String>,
+    pub declaration: String,
+    pub deliveries: Vec<TraceStep>,
+    pub notices: Vec<TraceStep>,
+    pub redemptions: u64,
+    pub fetches: u64,
+    pub coarse_ip_classes: Vec<String>,
+    pub revoked: bool,
+}
+
+/// Secret explanation is metadata only, including uses, relays, creation and echo records.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretTrace {
+    pub handle: Rce<SecretHandle>,
+    pub mode: String,
+    pub budget_mode: String,
+    pub spending: u64,
+    pub policy: Vec<u8>,
+    pub uses: Vec<SecretUseTrace>,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub relays: Vec<PrincipalId>,
+    pub creation_path: String,
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub echo_records: Vec<MessageRef>,
+}
+
+/// Accounted handle use without request/response secret bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretUseTrace {
+    #[schemars(with = "Via<AttemptId>")]
+    pub attempt: AttemptId,
+    pub use_class: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+}
+
+/// Canonical public controller set plus pending changes, vetoes and suspect ranges.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerTrace {
+    pub controller_set: Rce<rtk_proto::ControllerSet>,
+    #[schemars(with = "Vec<Via<ProposalId>>")]
+    pub pending: Vec<ProposalId>,
+    pub vetoes: Vec<Rce<rtk_proto::SignedControllerStatement>>,
+    pub suspect_ranges: Vec<SuspectRange>,
+}
+
+/// A declared suspect interval for a controller key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SuspectRange {
+    pub key: Rce<rtk_proto::ControllerKeyId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub start: Timestamp,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub end: Option<Timestamp>,
+}
+
+/// Name the bound or condition behind each unavailable guarantee.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableGuarantee {
+    #[schemars(with = "Via<CapabilityId>")]
+    pub capability: CapabilityId,
+    #[schemars(with = "Option<Via<Param>>")]
+    pub parameter: Option<Param>,
+    pub condition: String,
+    #[schemars(with = "Via<Outcome>")]
+    pub outcome: Outcome,
+}
+
+/// Full arguments of a proposed action; the daemon evaluates them without executing it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreflightRequest {
+    pub action: PreflightAction,
+    pub cached_only: bool,
+}
+
+/// Advisory, side-effect-free assessment of a named snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreflightResult {
+    pub snapshot: PolicySnapshotId,
+    pub cached_only: bool,
+    pub advisory: bool,
+    #[schemars(with = "Via<ConfidentialityLabel>")]
+    pub label: ConfidentialityLabel,
+    pub open_paths: Vec<String>,
+    pub label_history: Vec<LabelHistoryEntry>,
+    pub destinations: Vec<String>,
+    pub recipients: Vec<RecipientPrediction>,
+    #[schemars(with = "Vec<Via<Outcome>>")]
+    pub burn_conflicts: Vec<Outcome>,
+    pub registration: Option<RegistrationPrediction>,
+    pub secrets: Vec<SecretPrediction>,
+    pub aggregate_rate: Option<u64>,
+    #[schemars(with = "Via<EffectClass>")]
+    pub effect: EffectClass,
+    pub approval_required: bool,
+    pub ceremony_required: bool,
+    pub unavailable: Vec<UnavailableGuarantee>,
+}
+
+/// An earned label at a known sequenced point.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LabelHistoryEntry {
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    #[schemars(with = "Via<ConfidentialityLabel>")]
+    pub label: ConfidentialityLabel,
+    pub reasons: Vec<String>,
+}
+
+/// Unpublished consent produces unknown; no hidden-rule reason is exposed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecipientPrediction {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub reached: Prediction,
+    pub flagged: Prediction,
+    #[schemars(with = "Option<Via<WakeLevel>>")]
+    pub wake: Option<WakeLevel>,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+}
+
+/// Disclosure and author opt-in effects of a proposed registration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationPrediction {
+    #[schemars(with = "Option<Via<LinkLevel>>")]
+    pub level: Option<LinkLevel>,
+    pub kind: Option<String>,
+    pub mode: Option<String>,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub readers: Vec<PrincipalId>,
+    pub disclosure: String,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub withheld_authors: Vec<PrincipalId>,
+    pub forbidding_rule: Option<String>,
+}
+
+/// Recipient-specific use mode and refusal, never a value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPrediction {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub mode: String,
+    pub use_class: String,
+    pub reveal_equivalent: bool,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+}
+
+/// Digest of the authenticated policy snapshot used by an evaluator, not a timestamp.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct PolicySnapshotId(pub [u8; 32]);
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Prediction {
+    Yes,
+    No,
+    Unknown,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TraceStage {
+    Accepted,
+    Sequenced,
+    Delivered,
+    Validated,
+    Dispatched,
+    Injected,
+    Acknowledged,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    content = "id",
+    rename_all = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum ExplainTarget {
+    Request(#[schemars(with = "Via<RequestId>")] RequestId),
+    Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
+    Wake(#[schemars(with = "Via<MessageRef>")] MessageRef),
+    Revocation(Rce<rtk_proto::RevocationId>),
+    Device(#[schemars(with = "Via<DeviceId>")] DeviceId),
+    Controller(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
+    Key(Rce<rtk_proto::ControllerKeyId>),
+    Link(#[schemars(with = "Via<LinkId>")] LinkId),
+    Webhook(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
+    Bridge(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
+    Notify(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
+    Secret(#[schemars(with = "Via<SecretHandleId>")] SecretHandleId),
+    Locator(Rce<rtk_proto::Locator>),
+    JoinRequest(#[schemars(with = "Via<RequestId>")] RequestId),
+    Consent(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
+    Disclosure(Rce<rtk_proto::LedgerId>),
+    Bound(#[schemars(with = "Via<Param>")] Param),
+}
+/// Reuses the exact execution DTO. No second preflight argument grammar exists.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "operation", content = "arguments", deny_unknown_fields)]
+pub enum PreflightAction {
+    #[serde(rename = "message.send")]
+    Send(MessageSendRequest),
+    #[serde(rename = "link.create")]
+    Link(LinkCreateRequest),
+    #[serde(rename = "webhook.register")]
+    Webhook(WebhookRegisterRequest),
+    #[serde(rename = "bridge.attach")]
+    Bridge(BridgeAttachRequest),
+    #[serde(rename = "notify.add")]
+    Notify(NotifyAddRequest),
+    #[serde(rename = "secret.put")]
+    Secret(SecretPutRequest),
+    #[serde(rename = "secret.use")]
+    SecretUse(SecretUseRequest),
+    #[serde(rename = "space.create")]
+    Space(SpaceCreateRequest),
+    #[serde(rename = "template.apply")]
+    Template(TemplateApplyRequest),
+    #[serde(rename = "request.submit")]
+    Request(RequestSubmitRequest),
+}

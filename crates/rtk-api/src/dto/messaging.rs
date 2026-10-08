@@ -1,0 +1,587 @@
+use super::*;
+use crate::schema::Via;
+use rtk_types::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Create a space from a capability-identified template; policy is evaluated by the daemon.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceCreateRequest {
+    pub name: String,
+    #[schemars(with = "Via<CapabilityId>")]
+    pub template: CapabilityId,
+    #[schemars(with = "Via<Confidentiality>")]
+    pub confidentiality: Confidentiality,
+    #[schemars(with = "Via<Discoverability>")]
+    pub discoverability: Discoverability,
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_capabilities: Vec<CapabilityId>,
+    pub retention: Option<Rce<RetentionClass>>,
+}
+
+/// Current visible space and its earned label.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub name: String,
+    #[schemars(with = "Via<Confidentiality>")]
+    pub confidentiality: Confidentiality,
+    #[schemars(with = "Via<Discoverability>")]
+    pub discoverability: Discoverability,
+    #[schemars(with = "Via<ConfidentialityLabel>")]
+    pub label: ConfidentialityLabel,
+    #[schemars(with = "Via<Generation>")]
+    pub policy_generation: Generation,
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_capabilities: Vec<CapabilityId>,
+}
+
+/// Sequenced policy change; locked memberships cannot be unlocked here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceUpdateRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    #[schemars(with = "Option<Via<Confidentiality>>")]
+    pub confidentiality: Option<Confidentiality>,
+    #[schemars(with = "Option<Via<Discoverability>>")]
+    pub discoverability: Option<Discoverability>,
+    pub retention: Option<Rce<RetentionClass>>,
+    #[schemars(with = "Option<Vec<Via<CapabilityId>>>")]
+    pub required_capabilities: Option<Vec<CapabilityId>>,
+}
+
+/// Create an opaque thread with sealed title and optional retention.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadCreateRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub title: String,
+    pub retention: Option<Rce<RetentionClass>>,
+}
+
+/// Address an existing thread.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+}
+
+/// A thread visible to this member.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    pub title: String,
+}
+
+/// Open or create a direct space, optionally replacing a bridged conversation without copying history.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DmRequest {
+    pub target: PrincipalTarget,
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub from_bridged: Option<SpaceId>,
+}
+
+/// Plaintext attachment for endpoint encryption; bounded by the JSON envelope limit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentInput {
+    pub name: String,
+    pub media_type: String,
+    pub data: Vec<u8>,
+}
+
+/// Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageSendRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    pub text: String,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub reply_to: Option<MessageRef>,
+    pub quote: Option<Rce<rtk_proto::Quote>>,
+    pub mentions: Vec<Rce<rtk_proto::Mention>>,
+    pub refs: Vec<Rce<rtk_proto::Locator>>,
+    pub attachments: Vec<AttachmentInput>,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub wake_targets: Vec<PrincipalId>,
+    pub retention: Option<Rce<RetentionClass>>,
+    pub burn: Option<Rce<BurnClass>>,
+    pub derivative_policy: Option<Rce<rtk_proto::DerivativePolicy>>,
+}
+
+/// Sequenced message and the separately reported wake result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendResult {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub requested: WakeLevel,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub granted: WakeLevel,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub wake_outcome: Option<Outcome>,
+}
+
+/// Authorized rendered content. Secret messages carry a handle, never an envelope or value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageView {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub author: PrincipalId,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    #[schemars(with = "Via<Kind>")]
+    pub kind: Kind,
+    pub text: Option<String>,
+    pub secret: Option<Rce<SecretHandle>>,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub reply_to: Option<MessageRef>,
+    pub refs: Vec<Rce<rtk_proto::Locator>>,
+    pub attachments: Vec<AttachmentInfo>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+}
+
+/// Attachment metadata; content is read by message reference and index.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentInfo {
+    pub index: u32,
+    pub name: String,
+    pub media_type: String,
+    pub size: u64,
+}
+
+/// Read a bounded attachment range after the domain burn/visibility gates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentReadRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    pub index: u32,
+    pub offset: u64,
+    pub length: u32,
+}
+
+/// Decrypted attachment range; offset allows explicit caller-controlled continuation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentChunk {
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub complete: bool,
+}
+
+/// Text edits supersede an existing message; requests cannot be edited.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageEditRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    pub text: String,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
+/// Re-encrypt selected messages into another space with provenance and author consent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageCopyRequest {
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub sources: Vec<MessageRef>,
+    #[schemars(with = "Via<SpaceId>")]
+    pub destination: SpaceId,
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
+/// Create a derived space and re-encrypt selected source messages.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForkRequest {
+    pub create: SpaceCreateRequest,
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub sources: Vec<MessageRef>,
+}
+
+/// Record an explicit member acknowledgment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AckRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+}
+
+/// Read or long-poll a bounded page. A stream uses exactly these parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InboxRequest {
+    pub page: PageRequest,
+    #[schemars(with = "Via<DurationMs>")]
+    pub wait: DurationMs,
+    pub mentioned: bool,
+    pub replied_to: bool,
+}
+
+/// Validated inbox items; a cursor does not grant authority.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InboxPage {
+    pub messages: Vec<MessageView>,
+    pub next_cursor: Option<String>,
+}
+
+/// Submit a named domain operation; args are checked by the domain registry, including extension schemas.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestSubmitRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub operation: String,
+    pub args: serde_json::Value,
+    pub capability_ref: Option<Rce<rtk_proto::CapabilityRef>>,
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub parent_request: Option<RequestId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub targets: Vec<PrincipalId>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
+/// Operational lifecycle, acceptance and dispute are separate observations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub state: RequestStateView,
+    #[schemars(with = "Via<Timestamp>")]
+    pub deadline: Timestamp,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub result: Option<MessageRef>,
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+    pub accepted: bool,
+}
+
+/// Acquire, renew or release work under a fencing generation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Option<Via<Generation>>")]
+    pub generation: Option<Generation>,
+    #[schemars(with = "Via<DurationMs>")]
+    pub lease: DurationMs,
+}
+
+/// One valid claim generation, with an explicit lease expiry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimResult {
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub executor: PrincipalId,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+}
+
+/// Return the canonical result payload under the claim generation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResultRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    pub result: Rce<rtk_proto::ResultPayload>,
+}
+
+/// Requester or named authority accepts with evidence; acceptance does not prove correctness.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub evidence: Vec<EvidenceRef>,
+}
+
+/// Open or resolve an accountable dispute.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DisputeRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub reason: String,
+    pub evidence: Vec<EvidenceRef>,
+}
+
+/// Cancel a request tree with cooperative cleanup, not an assertion that effects were undone.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    pub reason: String,
+}
+
+/// Resolve an ambiguous attempt through the canonical signed reconciliation record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileRequest {
+    pub record: Rce<rtk_proto::Signed<rtk_proto::ReconciliationRecord>>,
+}
+
+/// Canonical reaction; never carries operation authority.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReactionRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub reaction: Rce<rtk_proto::Reaction>,
+}
+
+/// Progress on a request; sealed content only.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub progress: Rce<rtk_proto::ProgressPayload>,
+}
+
+/// Post a scoped, expiring notice or its superseding version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoticeRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub notice: Rce<rtk_proto::NoticePayload>,
+}
+
+/// Scoped pause/resume/force-close control interpreted by the domain evaluator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AndonRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub control: Rce<rtk_proto::AndonControl>,
+}
+
+/// Cooperative two-phase interrupt, with a required deadline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub interrupt: Rce<rtk_proto::InterruptPayload>,
+}
+
+/// Request burn with the canonical authorization; no deletion is claimed by this DTO.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BurnRequest {
+    pub request: Rce<rtk_proto::BurnRequest>,
+}
+
+/// Request a signed chain checkpoint for the space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+}
+
+/// Canonical signed checkpoint for independent verification.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointResult {
+    pub checkpoint: Rce<rtk_proto::Signed<rtk_proto::Checkpoint>>,
+}
+
+/// Read a followed register or its history.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StateReadRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub register: String,
+    #[schemars(with = "Option<Via<Seq>>")]
+    pub after: Option<Seq>,
+    #[serde(deserialize_with = "page_limit")]
+    #[schemars(range(min = 1, max = 256))]
+    pub limit: u32,
+}
+
+/// Compare-and-set register write; the wire record owns the value and CAS token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StateWriteRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub write: Rce<rtk_proto::RegisterWrite>,
+}
+
+/// Current or historical register version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StateValue {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub register: String,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub author: PrincipalId,
+    pub value: Vec<u8>,
+}
+
+/// Seal a locator to an object visible to this member.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocateRequest {
+    pub target: Rce<rtk_proto::LocatorTarget>,
+    pub web: bool,
+}
+
+/// Non-authorizing opaque locator and optional home-broker URL.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocateResult {
+    pub locator: Rce<rtk_proto::Locator>,
+    pub url: Option<String>,
+}
+
+/// Resolve uniformly; unknown or invisible targets both return not-visible.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocatorResolveRequest {
+    pub locator: Rce<rtk_proto::Locator>,
+}
+
+/// Export bounded numbered bundles to a local path or QR sequence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleExportRequest {
+    #[schemars(with = "Vec<Via<SpaceId>>")]
+    pub spaces: Vec<SpaceId>,
+    #[schemars(with = "Option<Via<Seq>>")]
+    pub after: Option<Seq>,
+    pub output_path: String,
+    pub qr: bool,
+    pub include_outbox: bool,
+}
+
+/// Import a file or QR parts through the normal validation pipeline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleImportRequest {
+    pub path: Option<String>,
+    pub qr_parts: Vec<String>,
+}
+
+/// Bundle progress and exact per-item outcomes, including stale history.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleResult {
+    pub paths: Vec<String>,
+    pub accepted: u64,
+    pub history: u64,
+    pub rejected: u64,
+    #[schemars(with = "Vec<Via<Outcome>>")]
+    pub outcomes: Vec<Outcome>,
+}
+
+/// Franked report, prepared by the endpoint and sent only to the named moderator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReportRequest {
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub messages: Vec<MessageRef>,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub moderator: PrincipalId,
+    pub reason: String,
+}
+
+/// Local authorized message search. This is never people or contact discovery.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub space: Option<SpaceId>,
+    pub query: String,
+    pub page: PageRequest,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestStateView {
+    Submitted,
+    OperationallyClosed,
+    Accepted,
+    Lapsed,
+    Disputed,
+    DisputeClosed,
+}
+pub type EvidenceRef = Rce<rtk_delivery::AcceptanceEvidence>;
+impl From<rtk_delivery::RequestState> for RequestStateView {
+    fn from(state: rtk_delivery::RequestState) -> Self {
+        match state {
+            rtk_delivery::RequestState::Submitted => Self::Submitted,
+            rtk_delivery::RequestState::OperationallyClosed => Self::OperationallyClosed,
+            rtk_delivery::RequestState::Accepted => Self::Accepted,
+            rtk_delivery::RequestState::Lapsed => Self::Lapsed,
+            rtk_delivery::RequestState::Disputed => Self::Disputed,
+            rtk_delivery::RequestState::DisputeClosed => Self::DisputeClosed,
+        }
+    }
+}
