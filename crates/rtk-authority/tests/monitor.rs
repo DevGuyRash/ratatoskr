@@ -193,7 +193,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let mut dual = BindingAuthorization::DeviceAndRecovery {
         statement: authorized.statement.clone(),
         device,
-        device_signature: device_signature.clone(),
+        device_signature,
         recovery_signature: device_signature,
     };
     assert!(
@@ -284,7 +284,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         .unwrap();
     let signed = Signed::sign(request, &dk).unwrap();
     assert!(
-        a.revoke_binding_by_device_and_recovery(signed.clone(), signed.signature.clone())
+        a.revoke_binding_by_device_and_recovery(signed.clone(), signed.signature)
             .await
             .is_err()
     );

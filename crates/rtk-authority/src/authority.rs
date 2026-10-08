@@ -342,16 +342,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let prior = db.read::<OrgConfiguration>(configuration_key).await?;
         if let Some(old) = &prior
             && *old != config
-        {
-            if config.version <= old.version
+            && (config.version <= old.version
                 || old.org != config.org
                 || old.namespace != config.namespace
                 || old.kt_vrf != config.kt_vrf
                 || old.kt_log != config.kt_log
-                || config.authority.issued_at < old.authority.issued_at
-            {
-                return Err(denied());
-            }
+                || config.authority.issued_at < old.authority.issued_at)
+        {
+            return Err(denied());
         }
         if prior.as_ref() != Some(&config)
             && let Some(mut tx) = tx.take()
@@ -383,7 +381,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     pub fn signed_configuration(&self) -> Signed<OrgConfiguration> {
         Signed {
             statement: self.config.clone(),
-            signature: self.configuration_signature.clone(),
+            signature: self.configuration_signature,
         }
     }
     /// Whether this startup permits only authenticated cursor reads.
@@ -420,11 +418,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             })?
             .await?
     }
-    pub(crate) async fn operator<T: Serialize + DeserializeOwned + Clone + Send + 'static>(
+    pub(crate) async fn verify_operator<
+        T: Serialize + DeserializeOwned + Clone + Send + 'static,
+    >(
         &self,
         command: &Signed<OperatorCommand<T>>,
-        tx: &mut Transaction,
-    ) -> Result<T> {
+    ) -> Result<()> {
         let c = &command.statement;
         if self
             .db
@@ -449,6 +448,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.compute
             .submit(move || owned.verify(&owned.statement.signer).map(|_| ()))?
             .await??;
+        Ok(())
+    }
+    pub(crate) async fn operator<T: Serialize + DeserializeOwned + Clone + Send + 'static>(
+        &self,
+        command: &Signed<OperatorCommand<T>>,
+        tx: &mut Transaction,
+    ) -> Result<T> {
+        self.verify_operator(command).await?;
+        let c = &command.statement;
         let nonce = key("operator-nonce", &(c.signer, c.nonce))?;
         if self.db.raw(nonce).await?.is_some() {
             return Err(Error::Refused(Outcome::CasConflict));

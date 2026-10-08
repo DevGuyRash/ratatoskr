@@ -33,6 +33,8 @@ opaque = ["rtk-crypto/opaque"]
 openpgp = ["rtk-crypto/openpgp", "dep:pgp"]
 
 [dev-dependencies]
+ct-merkle.workspace = true
+sha2.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rtk-store-pg.workspace = true

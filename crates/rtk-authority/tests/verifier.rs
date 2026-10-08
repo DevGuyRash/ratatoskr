@@ -32,6 +32,8 @@ fn configuration(key: &SigningKey) -> VerifierConfiguration {
         ],
         quorum: 1,
         witnesses: vec![],
+        release_log: None,
+        release_witness_quorum: 2,
         host: facts("host"),
         custodian: facts("custodian"),
         bootstrap: true,
@@ -271,4 +273,534 @@ fn quorum_counts_actual_independent_signatures() {
     member.independence.hosting_account = "v0".into();
     config.members[1] = Signed::sign(member, &keys[1]).unwrap();
     assert!(config.validate().is_err());
+}
+
+struct Handover<P, J> {
+    f: Fixture,
+    a: Authority<P, J, rtk_crypto::MemoryKeyStore>,
+    evidence: AnchoredVerifierTransition,
+    keys: Vec<SigningKey>,
+    device: SigningKey,
+    pending: Signed<CommitRequest>,
+    grant: Signed<CommitAuthorization>,
+    log: rtk_kt::TransparencySigningKey,
+}
+fn witnessed_head(
+    head: rtk_store::JournalHead,
+    log: &rtk_kt::TransparencySigningKey,
+    witnesses: &[rtk_kt::TransparencySigningKey],
+    now: Timestamp,
+) -> rtk_kt::WitnessedJournalHead {
+    let mut tree = ct_merkle::mem_backed_tree::MemoryBackedTree::<sha2::Sha256, Vec<u8>>::new();
+    tree.push(rtk_kt::encode_journal_head(&head).unwrap());
+    let mut root = [0; 32];
+    root.copy_from_slice(tree.root().as_bytes());
+    let mut checkpoint = rtk_kt::CheckpointNote::sign(
+        rtk_kt::LogHead {
+            origin: log.name().into(),
+            size: 1,
+            root,
+        },
+        log,
+    )
+    .unwrap();
+    for key in witnesses {
+        let signature = rtk_kt::Cosignature::sign(key, &checkpoint, now)
+            .unwrap()
+            .to_note_signature(&key.public_key());
+        checkpoint = checkpoint.with_signature(signature).unwrap();
+    }
+    rtk_kt::WitnessedJournalHead {
+        journal_head: head,
+        checkpoint,
+        kt_index: 0,
+        inclusion_proof: tree.prove_inclusion(0).as_bytes().to_vec(),
+    }
+}
+async fn prepare_handover<P: JournalApplier, J: JournalStore>(
+    p: Arc<P>,
+    j: Arc<J>,
+    alternate: bool,
+) -> Handover<P, J> {
+    let mut f = Fixture::new();
+    let a = f.open(p, j).await;
+    let (principal, device) = f.enroll(&a, 2, PrincipalKind::Agent).await;
+    let vkey = SigningKey::generate(&mut f.rng, KeyClass::Verifier);
+    f.keys.put_signing_key(VERIFIER_KEY, &vkey).unwrap();
+    let epoch = a
+        .configure_verifier(f.command(configuration(&vkey)))
+        .await
+        .unwrap()
+        .statement
+        .epoch;
+    let lease = a
+        .takeover_cell(f.command(TakeoverCell {
+            cell: CellId([20; 32]),
+            device: principal.certificate.statement.device,
+            expected_token: Generation(0),
+            ttl_epochs: 10,
+            wall_expiry: Some(f.clock.now().saturating_add(DurationMs::from_hours(1))),
+        }))
+        .await
+        .unwrap();
+    let first = CommitAuthorization {
+        epoch,
+        cell: lease.statement.cell,
+        device: lease.statement.device,
+        token: lease.statement.token,
+        release: LogicalReleaseId([21; 32]),
+        predecessor: [0; 32],
+        commitment: [22; 32],
+    };
+    let request = Signed::sign(
+        CommitRequest {
+            authorization: first.clone(),
+        },
+        &device,
+    )
+    .unwrap();
+    let grant = a.authorize_commit(request.clone()).await.unwrap();
+    a.redeem_commit(request, vec![grant]).await.unwrap();
+    let pending = Signed::sign(
+        CommitRequest {
+            authorization: CommitAuthorization {
+                release: LogicalReleaseId([23; 32]),
+                predecessor: first.commitment,
+                commitment: [24; 32],
+                ..first
+            },
+        },
+        &device,
+    )
+    .unwrap();
+    let grant = a.authorize_commit(pending.clone()).await.unwrap();
+    let keys: Vec<_> = (0..3)
+        .map(|_| SigningKey::generate(&mut f.rng, KeyClass::Verifier))
+        .collect();
+    let log = rtk_kt::TransparencySigningKey::generate(
+        "release.example.test/log",
+        rtk_kt::NoteRole::Log,
+        &mut f.rng,
+    )
+    .unwrap();
+    let mut witnesses = Vec::new();
+    let mut witness_keys = Vec::new();
+    for i in 0..2 {
+        let name = format!("witness-{i}");
+        let key = rtk_kt::TransparencySigningKey::generate(
+            name.clone(),
+            rtk_kt::NoteRole::Witness,
+            &mut f.rng,
+        )
+        .unwrap();
+        let declaration = SigningKey::generate(&mut f.rng, KeyClass::Witness);
+        witnesses.push(
+            rtk_kt::WitnessRecord {
+                name: name.clone(),
+                public_key: key.public_key(),
+                declared_operator: name.clone(),
+                declared_infrastructure: name.clone(),
+                cosigning_endpoint: format!("https://{name}.example.test"),
+                independence: facts(&name),
+                declaration_key: declaration.verifying_key(),
+                declaration_signature: None,
+            }
+            .sign_declaration(&declaration)
+            .unwrap(),
+        );
+        witness_keys.push(key);
+    }
+    let mut successor = configuration(&keys[0]);
+    successor.bootstrap = false;
+    successor.quorum = 2;
+    successor.witnesses = witnesses;
+    successor.release_log = Some(log.public_key());
+    successor.members = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            Signed::sign(
+                VerifierDeclaration {
+                    key: key.verifying_key(),
+                    independence: facts(&format!("independent-v-{i}")),
+                    availability_commitment: if alternate {
+                        "alternate".into()
+                    } else {
+                        "peer service".into()
+                    },
+                },
+                key,
+            )
+            .unwrap()
+        })
+        .collect();
+    successor.validate().unwrap();
+    let state = a.verifier_handover_state(f.command(())).await.unwrap();
+    assert_eq!(state.cells.len(), 1);
+    assert_eq!(state.releases.len(), 2);
+    assert!(matches!(
+        state.releases[0],
+        VerifierReleaseState::Redeemed(_)
+    ));
+    assert!(matches!(
+        state.releases[1],
+        VerifierReleaseState::Expired(_)
+    ));
+    let digest = CustodianTransitionDigest {
+        device: principal.certificate.statement.device,
+        epoch,
+        successor: successor.id().unwrap(),
+        verifier_state: state.digest().unwrap(),
+        leak_ledger: rtk_crypto::sha256(b"custodian ledger"),
+        revocations: rtk_crypto::sha256(b"custodian revocations"),
+        policy: rtk_crypto::sha256(b"custodian policy"),
+    };
+    let transition = VerifierTransition {
+        successor,
+        state,
+        custodians: vec![Signed::sign(digest, &device).unwrap()],
+    };
+    let approval = a
+        .propose_verifier_transition(f.command(transition.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        a.authorize_commit(pending.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(
+        a.verifier_transition_vote(f.command(())).await.unwrap(),
+        approval
+    );
+    let head = a
+        .begin_verifier_transition(f.command(transition), vec![approval])
+        .await
+        .unwrap();
+    assert_eq!(
+        a.authorize_commit(pending.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(
+        a.redeem_commit(pending.clone(), vec![grant.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(
+        a.advance_verifier_epoch(f.command(epoch))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    let witnessed = witnessed_head(head, &log, &witness_keys, f.clock.now());
+    let evidence = a
+        .anchored_verifier_transition(f.command(witnessed))
+        .await
+        .unwrap();
+    Handover {
+        f,
+        a,
+        evidence,
+        keys,
+        device,
+        pending,
+        grant,
+        log,
+    }
+}
+async fn handover_round_trip<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
+    let mut h = prepare_handover(p.clone(), j.clone(), false).await;
+    let old_epoch = h.pending.statement.authorization.epoch;
+    h.f.keys.put_signing_key(VERIFIER_KEY, &h.keys[0]).unwrap();
+    let accepted =
+        h.a.accept_verifier_transition(h.evidence.clone())
+            .await
+            .unwrap();
+    let approvals = vec![
+        accepted,
+        Signed::sign(h.evidence.transition.clone(), &h.keys[1]).unwrap(),
+    ];
+    let before = h.a.journal_head().await.unwrap();
+    let mut unwitnessed = h.evidence.clone();
+    unwitnessed.witnessed.checkpoint =
+        rtk_kt::CheckpointNote::sign(unwitnessed.witnessed.checkpoint.head().clone(), &h.log)
+            .unwrap();
+    assert!(
+        h.a.accept_verifier_transition(unwitnessed.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        h.a.adopt_verifier_transition(unwitnessed, approvals.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        h.a.adopt_verifier_transition(h.evidence.clone(), vec![])
+            .await
+            .is_err()
+    );
+    assert_eq!(h.a.journal_head().await.unwrap(), before);
+    let beacon =
+        h.a.adopt_verifier_transition(h.evidence.clone(), approvals)
+            .await
+            .unwrap();
+    assert_eq!(beacon.statement.epoch.counter, 0);
+    assert_ne!(beacon.statement.epoch.config, old_epoch.config);
+    assert!(!beacon.statement.bootstrap);
+    assert!(
+        h.a.redeem_commit(h.pending.clone(), vec![h.grant.clone()])
+            .await
+            .is_err()
+    );
+    let old = &h.pending.statement.authorization;
+    let lease =
+        h.a.takeover_cell(h.f.command(TakeoverCell {
+            cell: old.cell,
+            device: old.device,
+            expected_token: old.token,
+            ttl_epochs: 10,
+            wall_expiry: Some(h.f.clock.now().saturating_add(DurationMs::from_hours(1))),
+        }))
+        .await
+        .unwrap();
+    let mut changed = old.clone();
+    changed.epoch = beacon.statement.epoch;
+    changed.token = lease.statement.token;
+    changed.commitment = [99; 32];
+    assert_eq!(
+        h.a.authorize_commit(
+            Signed::sign(
+                CommitRequest {
+                    authorization: changed
+                },
+                &h.device
+            )
+            .unwrap()
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::CasConflict
+    );
+    let next = CommitAuthorization {
+        epoch: beacon.statement.epoch,
+        token: lease.statement.token,
+        release: LogicalReleaseId([25; 32]),
+        commitment: [26; 32],
+        ..old.clone()
+    };
+    let request = Signed::sign(
+        CommitRequest {
+            authorization: next.clone(),
+        },
+        &h.device,
+    )
+    .unwrap();
+    let grant = h.a.authorize_commit(request.clone()).await.unwrap();
+    let receipt =
+        h.a.redeem_commit(
+            request,
+            vec![grant, Signed::sign(next, &h.keys[1]).unwrap()],
+        )
+        .await
+        .unwrap();
+    assert!(!receipt.statement.bootstrap);
+    h.a = h.f.open(p, j).await;
+    assert_eq!(
+        h.a.verifier_epoch().await.unwrap().statement.epoch,
+        beacon.statement.epoch
+    );
+}
+#[tokio::test]
+async fn sqlite_witnessed_handover_expires_old_authorizations_and_resumes() {
+    handover_round_trip(
+        Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+        Arc::new(SqliteJournalStore::in_memory().unwrap()),
+    )
+    .await;
+}
+#[tokio::test]
+async fn postgres_witnessed_handover_expires_old_authorizations_and_resumes() {
+    let mut pg = rtk_testkit::PgCluster::start().await.unwrap();
+    let db = pg.create_database().await;
+    let tls = support::pg_tls::TlsPools::configure(&mut pg).await;
+    let p = Arc::new(
+        rtk_store_pg::PostgresPrimaryStore::from_pool(tls.pool(pg.config(&db), 4))
+            .await
+            .unwrap(),
+    );
+    let j = Arc::new(
+        rtk_store_pg::PostgresJournalStore::from_pool(tls.pool(pg.config(&db), 4), p.as_ref())
+            .await
+            .unwrap(),
+    );
+    handover_round_trip(p, j).await;
+}
+#[tokio::test]
+async fn conflicting_witnessed_freezes_halt_persistently() {
+    let p = Arc::new(SqlitePrimaryStore::in_memory().unwrap());
+    let j = Arc::new(SqliteJournalStore::in_memory().unwrap());
+    let mut first = prepare_handover(p.clone(), j.clone(), false).await;
+    let second = prepare_handover(
+        Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+        Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        true,
+    )
+    .await;
+    assert_ne!(first.evidence.entry.head(), second.evidence.entry.head());
+    first
+        .a
+        .observe_verifier_equivocation(first.evidence.clone(), second.evidence)
+        .await
+        .unwrap();
+    first.a = first.f.open(p, j).await;
+    assert_eq!(
+        first.a.verifier_epoch().await.unwrap_err().outcome(),
+        Outcome::Fenced
+    );
+    first
+        .f
+        .keys
+        .put_signing_key(VERIFIER_KEY, &first.keys[0])
+        .unwrap();
+    let acceptances = first.keys[..2]
+        .iter()
+        .map(|key| Signed::sign(first.evidence.transition.clone(), key).unwrap())
+        .collect();
+    assert_eq!(
+        first
+            .a
+            .adopt_verifier_transition(first.evidence, acceptances)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+}
+
+#[tokio::test]
+async fn independent_old_members_sign_the_same_state_and_freeze_before_voting() {
+    let template = prepare_handover(
+        Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+        Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        false,
+    )
+    .await;
+    let successor = template.evidence.transition.successor;
+    let mut rng = rtk_crypto::SeededRng::from_u64(867);
+    let keys: Vec<_> = (0..3)
+        .map(|_| SigningKey::generate(&mut rng, KeyClass::Verifier))
+        .collect();
+    let mut config = configuration(&keys[0]);
+    config.bootstrap = false;
+    config.quorum = 2;
+    config.members = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            Signed::sign(
+                VerifierDeclaration {
+                    key: key.verifying_key(),
+                    independence: facts(&format!("old-v-{i}")),
+                    availability_commitment: "peer".into(),
+                },
+                key,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut members = Vec::new();
+    let mut expected = None;
+    for key in &keys[..2] {
+        let mut f = Fixture::new();
+        let a = f
+            .open(
+                Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+                Arc::new(SqliteJournalStore::in_memory().unwrap()),
+            )
+            .await;
+        let (human, device) = f.enroll(&a, 2, PrincipalKind::Human).await;
+        f.keys.put_signing_key(VERIFIER_KEY, key).unwrap();
+        let epoch = a
+            .configure_verifier(f.command(config.clone()))
+            .await
+            .unwrap()
+            .statement
+            .epoch;
+        let lease = a
+            .takeover_cell(f.command(TakeoverCell {
+                cell: CellId([30; 32]),
+                device: human.certificate.statement.device,
+                expected_token: Generation(0),
+                ttl_epochs: 5,
+                wall_expiry: Some(f.clock.now().saturating_add(DurationMs::from_hours(1))),
+            }))
+            .await
+            .unwrap();
+        let request = Signed::sign(
+            CommitRequest {
+                authorization: CommitAuthorization {
+                    epoch,
+                    cell: lease.statement.cell,
+                    device: lease.statement.device,
+                    token: lease.statement.token,
+                    release: LogicalReleaseId([31; 32]),
+                    predecessor: [0; 32],
+                    commitment: [32; 32],
+                },
+            },
+            &device,
+        )
+        .unwrap();
+        a.authorize_commit(request.clone()).await.unwrap();
+        let state = a.verifier_handover_state(f.command(())).await.unwrap();
+        if let Some(prior) = &expected {
+            assert_eq!(&state, prior);
+        } else {
+            expected = Some(state.clone());
+        }
+        let digest = CustodianTransitionDigest {
+            device: human.certificate.statement.device,
+            epoch,
+            successor: successor.id().unwrap(),
+            verifier_state: state.digest().unwrap(),
+            leak_ledger: rtk_crypto::sha256(b"ledger"),
+            revocations: rtk_crypto::sha256(b"revocations"),
+            policy: rtk_crypto::sha256(b"policy"),
+        };
+        let transition = VerifierTransition {
+            successor: successor.clone(),
+            state,
+            custodians: vec![Signed::sign(digest, &device).unwrap()],
+        };
+        let vote = a
+            .propose_verifier_transition(f.command(transition.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            a.authorize_commit(request).await.unwrap_err().outcome(),
+            Outcome::Fenced
+        );
+        assert_eq!(
+            a.verifier_transition_vote(f.command(())).await.unwrap(),
+            vote
+        );
+        members.push((f, a, transition, vote));
+    }
+    assert_eq!(members[0].2, members[1].2);
+    let approvals: Vec<_> = members.iter().map(|member| member.3.clone()).collect();
+    for (mut f, a, transition, _) in members {
+        a.begin_verifier_transition(f.command(transition), approvals.clone())
+            .await
+            .unwrap();
+    }
 }

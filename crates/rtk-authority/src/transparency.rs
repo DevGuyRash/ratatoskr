@@ -243,9 +243,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         for (i, bytes) in new_leaves.iter().enumerate() {
             let index = count + i as u64;
             let page = index / LEAF_PAGE;
-            if !pages.contains_key(&page) {
-                pages.insert(
-                    page,
+            if let std::collections::btree_map::Entry::Vacant(entry) = pages.entry(page) {
+                entry.insert(
                     self.db
                         .read(key("kt-leaves-page", &page)?)
                         .await?
