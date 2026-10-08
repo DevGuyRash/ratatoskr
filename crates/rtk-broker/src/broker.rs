@@ -323,6 +323,22 @@ where
             ),
             offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
+        #[cfg(feature = "raft")]
+        if let Err(error) = shared
+            .leases
+            .start_raft(
+                shared.federation.as_ref(),
+                shared.journals.compute().clone(),
+                shared.tracker.clone(),
+                shared.cancel.clone(),
+            )
+            .await
+        {
+            shared.cancel.cancel();
+            shared.tracker.close();
+            shared.tracker.wait().await;
+            return Err(error);
+        }
         rebuild_directory(&shared).await;
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
         for _ in 0..PUSH_WORKERS {
@@ -452,6 +468,12 @@ pub struct Broker<P, J> {
     report: RestoreReport,
 }
 
+impl<P, J> Drop for Broker<P, J> {
+    fn drop(&mut self) {
+        self.shared.cancel.cancel();
+    }
+}
+
 impl<P, J> Broker<P, J>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -562,6 +584,7 @@ where
     /// none is left; a task still running after each ten seconds is reported.
     pub async fn shutdown(&self) {
         self.shared.cancel.cancel();
+        self.shared.leases.stop();
         self.shared.tracker.close();
         while tokio::time::timeout(
             std::time::Duration::from_secs(10),

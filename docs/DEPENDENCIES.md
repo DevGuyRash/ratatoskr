@@ -667,3 +667,11 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** a local confusables table (rejected: it would drift from UTS #39); Unicode normalization alone (does not detect cross-script confusables).
 - **Attack surface:** consumes untrusted Unicode but is a `no_std`, `unsafe_code`-free table lookup with no I/O; namespace code limits the input through PRECIS and stores only the normalized form/skeleton.
 - **Features:** `default-features = false`; skeleton and security-profile modules only.
+
+### `openraft`
+
+- **Version · license:** 0.9.25 · `MIT OR Apache-2.0`.
+- **Why:** adopted Raft for the majority-backed sequencer lease coordinator required by PRD §18.3 and §22.6. SQLite persists each node's vote, log, state machine and snapshots; the primary and journal fences remain separate write-safety checks.
+- **Alternatives considered:** PostgreSQL lease rows alone do not provide the specified broker-majority behavior; a local Raft implementation would duplicate a security-critical adopted protocol.
+- **Attack surface:** parses authenticated cluster RPCs, owns election/replication tasks and touches durable metadata. Broker admission bounds client writes, RPC sizes and snapshot offsets; outbound connections use rtk-net and pinned mutual TLS. The upstream dependency tree includes serialization, Tokio and command-configuration helpers; the broker does not expose an unauthenticated administrative API. No independent review status is claimed.
+- **Features:** `default-features = false`, `serde`, `storage-v2`; optional through rtk-broker's `raft` feature, absent from its minimal build.

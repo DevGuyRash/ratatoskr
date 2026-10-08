@@ -200,9 +200,14 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
             JournalTarget::Sqlite { path: a },
             JournalTarget::Sqlite { path: e },
         ) => {
-            let primary = SqlitePrimaryStore::open(config.state_path(path))?;
-            let authority = SqliteJournalStore::open(config.state_path(a))?;
-            let evidence = SqliteJournalStore::open(config.state_path(e))?;
+            let primary = open_sqlite(config.state_path(path), |path| {
+                SqlitePrimaryStore::open(path)
+            })
+            .await?;
+            let authority =
+                open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path)).await?;
+            let evidence =
+                open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path)).await?;
             start(config, primary, authority, evidence, false, restored).await
         }
         #[cfg(feature = "postgres")]
@@ -215,8 +220,12 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
                     start(config, primary, authority, evidence, true, restored).await
                 }
                 (JournalTarget::Sqlite { path: a }, JournalTarget::Sqlite { path: e }) => {
-                    let authority = SqliteJournalStore::open(config.state_path(a))?;
-                    let evidence = SqliteJournalStore::open(config.state_path(e))?;
+                    let authority =
+                        open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path))
+                            .await?;
+                    let evidence =
+                        open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path))
+                            .await?;
                     start(config, primary, authority, evidence, true, restored).await
                 }
                 _ => Err(BrokerError::Config(
@@ -231,6 +240,38 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
                 .into(),
         )),
     }
+}
+
+/// Serialize first-open WAL setup across broker processes sharing SQLite. SQLite's WAL-mode
+/// transition happens before the backend installs busy_timeout, so simultaneous first starts
+/// otherwise fail with SQLITE_BUSY before the sequencer's transaction fencing can run.
+async fn open_sqlite<T>(
+    path: std::path::PathBuf,
+    open: impl FnOnce(&std::path::Path) -> rtk_store::StoreResult<T>,
+) -> BrokerResult<T> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&path)
+        .map_err(|_| BrokerError::Failed("open SQLite database"))?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(_) => return Err(BrokerError::Failed("SQLite initialization lock")),
+        }
+    }
+    let store = open(&path)?;
+    drop(lock);
+    Ok(store)
 }
 
 #[cfg(feature = "postgres")]
@@ -273,6 +314,35 @@ where
     let holder = keys.broker_id();
     let leases = match &config.lease {
         LeaseConfig::Single => Leases::single(holder),
+        #[cfg(feature = "raft")]
+        LeaseConfig::Raft {
+            members,
+            path,
+            ttl_ms,
+        } => {
+            let members = members
+                .iter()
+                .map(|id| {
+                    let bytes = data_encoding::HEXLOWER.decode(id.as_bytes()).map_err(|_| {
+                        BrokerError::Config("a Raft member ID must be 64 hex digits".into())
+                    })?;
+                    Ok(rtk_proto::BrokerId::from_bytes(bytes.try_into().map_err(
+                        |_| BrokerError::Config("a Raft member ID must be 64 hex digits".into()),
+                    )?))
+                })
+                .collect::<BrokerResult<_>>()?;
+            Leases::raft(
+                holder,
+                clock.clone(),
+                config.state_path(path),
+                members,
+                rtk_types::DurationMs::from_millis(*ttl_ms),
+            )
+        }
+        #[cfg(not(feature = "raft"))]
+        LeaseConfig::Raft { .. } => {
+            return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+        }
         #[cfg(feature = "postgres")]
         LeaseConfig::Postgres {
             conninfo,

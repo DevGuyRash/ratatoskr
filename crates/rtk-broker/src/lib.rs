@@ -23,7 +23,7 @@
 //!
 //! - [`BrokerBuilder`] assembles a [`Broker`] over any `rtk-store` [`PrimaryStore`] and
 //!   [`JournalStore`]; [`launch`] builds one from a [`BrokerConfig`] (the `rtk-broker` binary).
-//! - [`BrokerKeys`] (one seed file), [`Leases`] (single node or a PostgreSQL lease row),
+//! - [`BrokerKeys`] (one seed file), [`Leases`] (single node, PostgreSQL row, or Raft cluster),
 //!   [`PushDispatcher`] ([`ProviderPush`], [`RecordingPush`]).
 //! - The service seams: [`Router`] and [`FrameService`] (frames by `(capability, op)`),
 //!   [`LinkService`] (link fetches on `/l/<id>`), [`FrameSink`] with [`Broker::attach_sink`]
@@ -62,6 +62,10 @@ pub mod pg;
 pub mod policy;
 mod pool;
 mod push;
+#[cfg(feature = "raft")]
+mod raft;
+#[cfg(feature = "raft")]
+mod raft_store;
 mod router;
 mod server;
 mod session;

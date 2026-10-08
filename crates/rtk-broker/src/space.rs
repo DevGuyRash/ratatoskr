@@ -535,6 +535,9 @@ where
     /// The lease, acquiring it (and advancing every store's fence) on first write.
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
         if let Some(lease) = self.lease {
+            if self.shared.leases.held(Scope::Space(self.space)) != Some(lease) {
+                return Err(BrokerError::refused(Outcome::Fenced));
+            }
             return Ok(lease);
         }
         let lease = acquire_space_lease(&self.shared, self.space).await?;

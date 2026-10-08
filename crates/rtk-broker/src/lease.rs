@@ -8,20 +8,23 @@
 //!
 //! - **Single node.** One broker sequences every scope it serves. Each start is a new
 //!   acquisition: the generation is one above the highest the stores have fenced.
+//! - **Raft cluster.** OpenRaft commits acquisitions and renewals to a majority of explicitly
+//!   pinned broker nodes, persisting votes, log entries, state and snapshots on each node.
+//!   Losing that majority removes every locally held lease before further sequencing.
 //! - **PostgreSQL lease row.** For a cluster, a `broker_leases` row per scope records the
 //!   generation, holder and expiry. An expired row (or one this broker already holds) is taken
 //!   over at the next generation; a live row held by another broker refuses with `fenced`.
 //!   Held leases are renewed every third of their TTL; a broker that cannot renew (for example
 //!   on the minority side of a partition) loses the lease and stops sequencing that scope.
-//!   Consensus comes from PostgreSQL's synchronous quorum (Appendix C3) rather than a separate
-//!   Raft group.
+//!   This is the separately named PostgreSQL coordinator; use `raft` for the §18.3 broker
+//!   majority contract.
 
 use std::collections::BTreeMap;
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "raft"))]
 use std::sync::Arc;
 use std::sync::Mutex;
 
-#[cfg(feature = "postgres")]
+#[cfg(any(feature = "postgres", feature = "raft"))]
 use rtk_env::Clock;
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::SequencerLease;
@@ -38,6 +41,14 @@ pub struct Leases {
 
 enum Backend {
     Single,
+    #[cfg(feature = "raft")]
+    Raft {
+        members: std::collections::BTreeSet<BrokerId>,
+        path: std::path::PathBuf,
+        ttl: DurationMs,
+        clock: Arc<dyn Clock>,
+        coordinator: Box<tokio::sync::OnceCell<crate::raft::Coordinator>>,
+    },
     #[cfg(feature = "postgres")]
     Postgres {
         pool: deadpool_postgres::Pool,
@@ -47,6 +58,100 @@ enum Backend {
 }
 
 impl Leases {
+    /// A durable Raft coordinator, activated by BrokerBuilder once its listeners are bound.
+    /// `members` is the explicitly configured cluster, including this broker; every other
+    /// member must also be a pinned peer. Federation peers outside this set cannot vote.
+    #[cfg(feature = "raft")]
+    pub fn raft(
+        holder: BrokerId,
+        clock: Arc<dyn Clock>,
+        path: std::path::PathBuf,
+        members: std::collections::BTreeSet<BrokerId>,
+        ttl: DurationMs,
+    ) -> Self {
+        Self {
+            holder,
+            backend: Backend::Raft {
+                members,
+                path,
+                ttl,
+                clock,
+                coordinator: Box::default(),
+            },
+            held: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) async fn start_raft(
+        &self,
+        federation: Option<&Arc<crate::federation::Federation>>,
+        compute: Arc<rtk_crypto::ComputePool>,
+        tracker: tokio_util::task::TaskTracker,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> BrokerResult<()> {
+        if let Backend::Raft {
+            members,
+            path,
+            ttl,
+            coordinator,
+            ..
+        } = &self.backend
+        {
+            let federation = federation.ok_or_else(|| {
+                BrokerError::Config("Raft requires pinned peer connections".into())
+            })?;
+            if members
+                .iter()
+                .any(|peer| *peer != self.holder && !federation.is_pinned(*peer))
+            {
+                return Err(BrokerError::Config(
+                    "each Raft member must be a pinned peer".into(),
+                ));
+            }
+            let running = crate::raft::Coordinator::start(
+                self.holder,
+                members.clone(),
+                path.clone(),
+                *ttl,
+                federation,
+                compute,
+                tracker,
+                cancel,
+            )
+            .await?;
+            if let Err(error) = coordinator.set(running) {
+                let running = match error {
+                    tokio::sync::SetError::AlreadyInitializedError(running)
+                    | tokio::sync::SetError::InitializingError(running) => running,
+                };
+                running.stop();
+                return Err(BrokerError::Failed("Raft coordinator already started"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) async fn raft_rpc(
+        &self,
+        peer: BrokerId,
+        request: crate::raft::Rpc,
+    ) -> Option<crate::raft::Answer> {
+        match &self.backend {
+            Backend::Raft { coordinator, .. } => coordinator.get()?.rpc(peer, request).await,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        #[cfg(feature = "raft")]
+        if let Backend::Raft { coordinator, .. } = &self.backend
+            && let Some(coordinator) = coordinator.get()
+        {
+            coordinator.stop();
+        }
+    }
     /// A single-node coordinator.
     pub fn single(holder: BrokerId) -> Self {
         Self {
@@ -101,6 +206,27 @@ impl Leases {
         let floor = fenced.next().ok_or(BrokerError::refused(Outcome::Fenced))?;
         let generation = match &self.backend {
             Backend::Single => floor,
+            #[cfg(feature = "raft")]
+            Backend::Raft {
+                coordinator,
+                clock,
+                ttl,
+                ..
+            } => {
+                coordinator
+                    .get()
+                    .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?
+                    .write(crate::raft::LeaseRequest {
+                        scope,
+                        holder: self.holder,
+                        fenced,
+                        renew: None,
+                        now: clock.now(),
+                        ttl: *ttl,
+                    })
+                    .await?
+                    .generation
+            }
             #[cfg(feature = "postgres")]
             Backend::Postgres { pool, ttl, clock } => {
                 let now = clock.now();
@@ -151,6 +277,54 @@ impl Leases {
     pub async fn renew(&self) -> Vec<Scope> {
         let lost = match &self.backend {
             Backend::Single => Vec::new(),
+            #[cfg(feature = "raft")]
+            Backend::Raft {
+                coordinator,
+                clock,
+                ttl,
+                ..
+            } => {
+                let held: Vec<_> = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .map(|(scope, lease)| (*scope, *lease))
+                    .collect();
+                let mut lost = Vec::new();
+                for chunk in held.chunks(crate::raft::MAX_BATCH) {
+                    let now = clock.now();
+                    let requests = chunk
+                        .iter()
+                        .map(|(scope, lease)| crate::raft::LeaseRequest {
+                            scope: *scope,
+                            holder: self.holder,
+                            fenced: lease.generation,
+                            renew: Some(lease.generation),
+                            now,
+                            ttl: *ttl,
+                        })
+                        .collect();
+                    let renewed = match coordinator.get() {
+                        Some(coordinator) => coordinator.write_batch(requests).await,
+                        None => Err(BrokerError::refused(Outcome::Fenced)),
+                    };
+                    match renewed {
+                        Ok(replies) => {
+                            lost.extend(chunk.iter().zip(replies).filter_map(
+                                |((scope, _), reply)| reply.is_err().then_some(*scope),
+                            ));
+                        }
+                        Err(_) => {
+                            // No quorum: stop every local sequencer after this one bounded
+                            // attempt, rather than waiting a timeout for each scope.
+                            lost = held.iter().map(|(scope, _)| *scope).collect();
+                            break;
+                        }
+                    }
+                }
+                lost
+            }
             #[cfg(feature = "postgres")]
             Backend::Postgres { pool, ttl, clock } => {
                 self.renew_rows(pool, *ttl, clock.now()).await
@@ -217,6 +391,8 @@ impl Leases {
     pub fn renew_interval(&self) -> Option<DurationMs> {
         match &self.backend {
             Backend::Single => None,
+            #[cfg(feature = "raft")]
+            Backend::Raft { ttl, .. } => Some(DurationMs::from_millis(ttl.as_millis() / 3)),
             #[cfg(feature = "postgres")]
             Backend::Postgres { ttl, .. } => {
                 Some(DurationMs::from_millis((ttl.as_millis() / 3).max(1)))

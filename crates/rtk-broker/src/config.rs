@@ -188,6 +188,17 @@ pub enum LeaseConfig {
     /// One broker sequences every space it serves; each start is a new acquisition.
     #[default]
     Single,
+    /// Consensus-backed leases over the pinned peer connections. Every node lists the same
+    /// broker IDs; the lexicographically first node initializes the durable group once.
+    Raft {
+        /// Hex broker IDs (SHA-256 of each member's broker signing key), including this broker.
+        members: Vec<String>,
+        /// Local durable Raft state; never shared between members.
+        path: PathBuf,
+        /// Lease duration; renewals require the Raft majority.
+        #[serde(default = "default_lease_ttl")]
+        ttl_ms: u64,
+    },
     /// A lease row per space in PostgreSQL, renewed while held.
     Postgres {
         /// A `tokio-postgres` connection string without a password.

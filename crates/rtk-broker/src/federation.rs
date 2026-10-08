@@ -194,6 +194,20 @@ pub struct Origin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PeerMessage {
+    /// Adopted Raft RPC for an explicitly configured cluster member, over this mutual-TLS link.
+    #[cfg(feature = "raft")]
+    RaftRequest {
+        id: u64,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
+    /// The answer to a cluster RPC.
+    #[cfg(feature = "raft")]
+    RaftAnswer {
+        id: u64,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
     /// The greeting, first in each direction.
     Hello(Signed<PeerHello>),
     /// Does the receiver sequence this space, or reach the broker that does?
@@ -412,6 +426,29 @@ impl rtk_net::Dns for PeerDns {
 }
 
 impl Federation {
+    #[cfg(feature = "raft")]
+    pub(crate) fn is_pinned(&self, peer: BrokerId) -> bool {
+        self.peers.contains_key(&peer)
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) async fn raft_call(
+        &self,
+        peer: BrokerId,
+        rpc: crate::raft::Rpc,
+    ) -> Option<crate::raft::Answer> {
+        let body = rtk_codec::to_vec(&rpc).ok()?;
+        if body.len() > MAX_MESSAGE / 2 {
+            return None;
+        }
+        match self
+            .ask(peer, |id| PeerMessage::RaftRequest { id, body })
+            .await
+        {
+            Some(PeerMessage::RaftAnswer { body, .. }) => crate::wire::decode(&body).ok(),
+            _ => None,
+        }
+    }
     /// Federation over `settings`, for the broker `id`.
     pub(crate) fn new(
         id: BrokerId,
@@ -583,12 +620,12 @@ impl Federation {
         .flatten()
     }
 
-    fn answer(&self, id: u64, message: PeerMessage) {
-        if let Some((_, reply)) = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id)
+    fn answer(&self, peer: BrokerId, id: u64, message: PeerMessage) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending
+            .get(&id)
+            .is_some_and(|(expected, _)| *expected == peer)
+            && let Some((_, reply)) = pending.remove(&id)
         {
             let _ = reply.send(message);
         }
@@ -1480,10 +1517,35 @@ where
     J: JournalStore + Clone + 'static,
 {
     match message {
+        #[cfg(feature = "raft")]
+        PeerMessage::RaftAnswer { id, .. } => federation.answer(peer, id, message),
+        #[cfg(feature = "raft")]
+        PeerMessage::RaftRequest { id, body } => {
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let Ok(request) = crate::wire::decode::<crate::raft::Rpc>(&body) else {
+                return false;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.tracker.clone().spawn(async move {
+                let response = tokio::select! {
+                    response = shared.leases.raft_rpc(peer, request) => response,
+                    () = shared.cancel.cancelled() => None,
+                };
+                if let Some(response) = response
+                    && let Ok(body) = rtk_codec::to_vec(&response)
+                {
+                    federation.notify(peer, PeerMessage::RaftAnswer { id, body });
+                }
+                drop(permit);
+            });
+        }
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
-        | PeerMessage::Found { id, .. } => federation.answer(id, message),
+        | PeerMessage::Found { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
             // A query along a looping or over-long path is not answered or passed on.
             if path.last() != Some(&peer)

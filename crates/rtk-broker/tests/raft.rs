@@ -1,0 +1,291 @@
+//! §18.3: three real broker processes, real mutual TLS, an isolated lease holder that can still
+//! reach the primary, majority takeover, healing and process restart on both primary backends.
+
+mod common;
+
+use common::peers::PeerCa;
+use common::*;
+use rtk_broker::wire::{SpaceCreate, SpaceCreated};
+use rtk_proto::{BrokerId, SendAccepted};
+use rtk_types::{Outcome, SpaceId};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+
+const TTL: u64 = 9_000;
+
+on_both! { a_minority_holder_stops_and_a_majority_takes_over => cluster; }
+
+/// A byte-transparent TCP gate. It changes connectivity, never the Raft or broker code.
+struct Gate {
+    address: std::net::SocketAddr,
+    open: Arc<AtomicBool>,
+    cut: tokio::sync::watch::Sender<u64>,
+    stop: tokio_util::sync::CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Gate {
+    async fn start(target: std::net::SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let open = Arc::new(AtomicBool::new(true));
+        let active = open.clone();
+        let (cut, cut_rx) = tokio::sync::watch::channel(0);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let cancelled = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut pipes = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut incoming, _)) = accepted else { break; };
+                        let mut cut_rx = cut_rx.clone();
+                        cut_rx.borrow_and_update();
+                        if !active.load(Ordering::Acquire) || pipes.len() >= 16 { continue; }
+                        pipes.spawn(async move {
+                            tokio::select! {
+                                _ = async {
+                                    let mut outgoing = TcpStream::connect(target).await?;
+                                    tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await
+                                } => {}
+                                _ = cut_rx.changed() => {}
+                            }
+                        });
+                    }
+                    _ = pipes.join_next(), if !pipes.is_empty() => {}
+                    () = cancelled.cancelled() => break,
+                }
+            }
+            pipes.abort_all();
+            while pipes.join_next().await.is_some() {}
+        });
+        Self {
+            address,
+            open,
+            cut,
+            stop,
+            task: Some(task),
+        }
+    }
+    fn partition(&self) {
+        self.open.store(false, Ordering::Release);
+        self.cut.send_modify(|version| *version += 1);
+    }
+    fn heal(&self) {
+        self.open.store(true, Ordering::Release);
+    }
+    async fn stop(mut self) {
+        self.stop.cancel();
+        self.task.take().unwrap().await.unwrap();
+    }
+}
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+async fn cluster(env: Env) {
+    let ca = PeerCa::new();
+    let mut sites = Vec::new();
+    for i in 0..3 {
+        let state = env.path(&format!("raft-{i}"));
+        std::fs::create_dir_all(&state).unwrap();
+        let name = format!("raft-{i}.peers.test");
+        let key = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt")
+            .unwrap()
+            .verifying_key();
+        let certificate = ca.issue(&name);
+        std::fs::write(state.join("peer-cert.pem"), &certificate.cert_pem).unwrap();
+        private_file(
+            &state.join("peer-key.pem"),
+            certificate.key_pem().as_bytes(),
+        );
+        std::fs::write(state.join("peer-ca.pem"), ca.root_pem()).unwrap();
+        sites.push((
+            BrokerId::from_key(&key),
+            state,
+            name,
+            key,
+            rtk_testkit::free_port(),
+        ));
+    }
+    sites.sort_by_key(|site| site.0);
+    let first_gate = Gate::start(([127, 0, 0, 1], sites[1].4).into()).await;
+    let second_gate = Gate::start(([127, 0, 0, 1], sites[2].4).into()).await;
+    let members = sites
+        .iter()
+        .map(|site| format!("\"{}\"", data_encoding::HEXLOWER.encode(site.0.as_bytes())))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut configs = Vec::new();
+    for own in 0..3 {
+        let port = sites[own].4;
+        let mut extra = format!(
+            "[rate.space_creation]\ncount = 1000\nper_ms = 60000\n\
+             [lease]\ncoordinator = \"raft\"\npath = \"raft.db\"\nmembers = [{members}]\nttl_ms = {TTL}\n\
+             [federation]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"peer-cert.pem\"\ntls_key = \"peer-key.pem\"\n"
+        );
+        for (peer, site) in sites.iter().enumerate() {
+            if peer == own {
+                continue;
+            }
+            let address = match (own, peer) {
+                (0, 1) => first_gate.address,
+                (0, 2) => second_gate.address,
+                _ => ([127, 0, 0, 1], site.4).into(),
+            };
+            extra.push_str(&format!(
+                "[[federation.peers]]\nkey = \"{}\"\nname = \"{}\"\naddress = \"{address}\"\nca = \"peer-ca.pem\"\norgs = []\n",
+                data_encoding::HEXLOWER.encode(&site.3.to_bytes()), site.2));
+        }
+        configs.push(write_config(&env, &sites[own].1, &extra));
+    }
+    let mut brokers = futures::future::join_all(
+        configs
+            .iter()
+            .map(|config| Process::spawn(config, None, false)),
+    )
+    .await;
+    let owner = env.org.identity();
+    let successor = env.org.device_of(owner.principal);
+    let mut first = Client::connect(brokers[0].addr, &env.ca, &owner).await;
+    let space = SpaceId::from_bytes(random16());
+    let create = SpaceCreate {
+        space,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(owner.principal),
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let reply = first.call(&create).await;
+        if reply.open::<SpaceCreated>().is_ok() {
+            break;
+        }
+        assert_eq!(refused(&reply), Outcome::Fenced);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Raft establishes a majority"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    add_members(&mut first, space, 0, &[&successor]).await;
+    let mut before = send_text(&mut first, space, 1, b"before partition").await;
+    first_gate.partition();
+    second_gate.partition();
+    let partitioned = tokio::time::Instant::now();
+    // No other node has attempted takeover yet: this refusal must come from losing the
+    // majority, not merely from the primary being fenced by the next holder.
+    loop {
+        let reply = first
+            .call(&message(
+                &owner,
+                space,
+                1,
+                &Spec::text(),
+                b"lease still valid?",
+            ))
+            .await;
+        match open_or_refusal::<SendAccepted>(&reply) {
+            Ok(accepted) => before = accepted,
+            Err(Outcome::Fenced) => break,
+            Err(other) => panic!("unexpected minority outcome: {other}"),
+        }
+        assert!(
+            partitioned.elapsed() < Duration::from_millis(TTL),
+            "minority stops within its lease timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut next = Client::connect(brokers[1].addr, &env.ca, &successor).await;
+    let request = message(&successor, space, 1, &Spec::text(), b"majority");
+    let after = loop {
+        let reply = next.call(&request).await;
+        if let Ok(after) = reply.open::<SendAccepted>() {
+            break after;
+        }
+        assert_eq!(refused(&reply), Outcome::Fenced);
+        assert!(
+            partitioned.elapsed() < WAIT,
+            "the majority obtains the lease"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(after.annotation.statement.generation > before.annotation.statement.generation);
+    assert_eq!(
+        after.annotation.statement.seq.0,
+        before.annotation.statement.seq.0 + 1
+    );
+    assert_eq!(
+        refused(
+            &first
+                .call(&message(&owner, space, 1, &Spec::text(), b"minority"))
+                .await
+        ),
+        Outcome::Fenced
+    );
+    // Advance beyond the configured Raft snapshot threshold while the first node is absent.
+    // Its return must support future quorum commits, including snapshot catch-up.
+    for _ in 0..160 {
+        create_space(&mut next).await;
+    }
+    first_gate.heal();
+    second_gate.heal();
+    first.abort();
+    brokers[0].signal("KILL");
+    brokers[0].exit().await;
+    brokers[0] = Process::spawn(&configs[0], None, false).await;
+    let mut restarted = Client::connect(brokers[0].addr, &env.ca, &owner).await;
+    assert_eq!(
+        refused(
+            &restarted
+                .call(&message(
+                    &owner,
+                    space,
+                    1,
+                    &Spec::text(),
+                    b"old holder restarted"
+                ))
+                .await
+        ),
+        Outcome::Fenced
+    );
+    brokers.pop().unwrap().stop().await;
+    let new_space = SpaceCreate {
+        space: SpaceId::from_bytes(random16()),
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(owner.principal),
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let reply = next.call(&new_space).await;
+        if reply.open::<SpaceCreated>().is_ok() {
+            break;
+        }
+        assert_eq!(refused(&reply), Outcome::Fenced);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the restarted member rejoins the quorum"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let last = send_text(&mut next, space, 1, b"majority continues").await;
+    assert_eq!(
+        last.annotation.statement.seq.0,
+        after.annotation.statement.seq.0 + 1
+    );
+    restarted.close().await;
+    next.close().await;
+    for broker in brokers {
+        broker.stop().await;
+    }
+    first_gate.stop().await;
+    second_gate.stop().await;
+}

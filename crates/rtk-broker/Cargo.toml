@@ -13,12 +13,14 @@ name = "rtk-broker"
 path = "src/bin/rtk-broker.rs"
 
 [features]
-default = ["postgres"]
+default = ["postgres", "raft"]
+raft = ["dep:openraft"]
 # PostgreSQL primary and journal stores and the PostgreSQL lease row. Off in the minimal daemon
 # build (`rtkd --no-default-features`), which embeds the broker over SQLite only.
 postgres = ["dep:rtk-store-pg", "dep:tokio-postgres", "dep:deadpool-postgres"]
 
 [dependencies]
+openraft = { workspace = true, optional = true }
 rtk-types.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
@@ -110,6 +112,10 @@ required-features = ["postgres"]
 [[test]]
 name = "repair"
 required-features = ["postgres"]
+
+[[test]]
+name = "raft"
+required-features = ["postgres", "raft"]
 
 [lints]
 workspace = true

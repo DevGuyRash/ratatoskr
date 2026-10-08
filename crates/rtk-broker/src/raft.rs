@@ -1,0 +1,514 @@
+//! Majority-backed sequencer leases (§18.3), over the broker's authenticated peer transport.
+//! The durable state machine only grants/renews leases after OpenRaft commits a quorum. Storage
+//! fences remain authoritative for every sequenced write; lease timing is never the fence.
+
+use std::collections::BTreeSet;
+use std::io::Cursor;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use openraft::error::{InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable};
+use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
+};
+use rtk_proto::{BrokerId, Scope};
+use rtk_types::{DurationMs, Generation, Outcome, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::federation::Federation;
+use crate::{BrokerError, BrokerResult};
+
+/// Node IDs are the already-pinned broker IDs, encoded as strings for adopted storage formats.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct NodeId([u8; 32]);
+
+impl std::fmt::Display for NodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&data_encoding::HEXLOWER.encode(&self.0))
+    }
+}
+
+impl From<NodeId> for String {
+    fn from(id: NodeId) -> Self {
+        id.to_string()
+    }
+}
+impl From<BrokerId> for NodeId {
+    fn from(id: BrokerId) -> Self {
+        Self(id.0)
+    }
+}
+impl From<NodeId> for BrokerId {
+    fn from(id: NodeId) -> Self {
+        Self(id.0)
+    }
+}
+impl TryFrom<String> for NodeId {
+    type Error = BrokerError;
+    fn try_from(text: String) -> BrokerResult<Self> {
+        let bytes = data_encoding::HEXLOWER
+            .decode(text.as_bytes())
+            .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+        Ok(Self(
+            bytes
+                .try_into()
+                .map_err(|_| BrokerError::refused(Outcome::Malformed))?,
+        ))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LeaseRequest {
+    pub(crate) scope: Scope,
+    pub(crate) holder: BrokerId,
+    pub(crate) fenced: Generation,
+    pub(crate) renew: Option<Generation>,
+    pub(crate) now: Timestamp,
+    pub(crate) ttl: DurationMs,
+}
+pub(crate) type LeaseReply = Result<rtk_store::SequencerLease, Outcome>;
+pub(crate) const MAX_BATCH: usize = 512;
+type BatchReply = Result<Vec<LeaseReply>, Outcome>;
+
+openraft::declare_raft_types!(
+    pub(crate) TypeConfig:
+        D = Vec<LeaseRequest>,
+        R = Vec<LeaseReply>,
+        NodeId = NodeId,
+        Node = openraft::EmptyNode,
+        SnapshotData = Cursor<Vec<u8>>,
+);
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Rpc {
+    Append(AppendEntriesRequest<TypeConfig>),
+    Vote(VoteRequest<NodeId>),
+    Snapshot(InstallSnapshotRequest<TypeConfig>),
+    Write(Vec<LeaseRequest>),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Answer {
+    Appended(Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>),
+    Voted(Result<VoteResponse<NodeId>, RaftError<NodeId>>),
+    Snapshotted(Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>),
+    Written(BatchReply),
+}
+
+fn requests_bounded(requests: &[LeaseRequest]) -> bool {
+    !requests.is_empty()
+        && requests.len() <= MAX_BATCH
+        && requests.iter().all(|request| {
+            request.fenced.0 < i64::MAX as u64
+                && request
+                    .renew
+                    .is_none_or(|generation| generation.0 < i64::MAX as u64)
+        })
+}
+
+fn log_bounded(log: Option<openraft::LogId<NodeId>>) -> bool {
+    log.is_none_or(|log| log.index < i64::MAX as u64 && log.leader_id.term < i64::MAX as u64)
+}
+
+fn vote_bounded(vote: openraft::Vote<NodeId>) -> bool {
+    vote.leader_id.term < i64::MAX as u64
+}
+
+impl Rpc {
+    fn bounded(&self) -> bool {
+        match self {
+            Self::Vote(request) => vote_bounded(request.vote) && log_bounded(request.last_log_id),
+            Self::Append(request) => {
+                let mut next = request
+                    .prev_log_id
+                    .map_or(0, |log| log.index.saturating_add(1));
+                vote_bounded(request.vote)
+                    && log_bounded(request.prev_log_id)
+                    && log_bounded(request.leader_commit)
+                    && request.entries.len() <= 64
+                    && request.entries.iter().all(|entry| {
+                        let valid = log_bounded(Some(entry.log_id))
+                            && entry.log_id.index == next
+                            && match &entry.payload {
+                                openraft::EntryPayload::Normal(requests) => {
+                                    requests_bounded(requests)
+                                }
+                                _ => true,
+                            };
+                        next = next.saturating_add(1);
+                        valid
+                    })
+            }
+            Self::Snapshot(request) => {
+                vote_bounded(request.vote)
+                    && log_bounded(request.meta.last_log_id)
+                    && log_bounded(*request.meta.last_membership.log_id())
+                    && request
+                        .offset
+                        .checked_add(request.data.len() as u64)
+                        .is_some_and(|end| end <= crate::raft_store::MAX_SNAPSHOT as u64)
+            }
+            Self::Write(requests) => requests_bounded(requests),
+        }
+    }
+}
+
+impl Answer {
+    fn bounded(&self) -> bool {
+        match self {
+            Self::Voted(Ok(response)) => {
+                vote_bounded(response.vote) && log_bounded(response.last_log_id)
+            }
+            Self::Appended(Ok(AppendEntriesResponse::PartialSuccess(log))) => log_bounded(*log),
+            Self::Appended(Ok(AppendEntriesResponse::HigherVote(vote))) => vote_bounded(*vote),
+            Self::Snapshotted(Ok(response)) => vote_bounded(response.vote),
+            Self::Written(Ok(replies)) => {
+                replies.len() <= MAX_BATCH
+                    && replies.iter().all(|reply| match reply {
+                        Ok(lease) => lease.generation.0 > 0 && lease.generation.0 < i64::MAX as u64,
+                        Err(_) => true,
+                    })
+            }
+            _ => true,
+        }
+    }
+}
+
+pub(crate) struct Coordinator {
+    raft: openraft::Raft<TypeConfig>,
+    id: NodeId,
+    members: BTreeSet<BrokerId>,
+    federation: Weak<Federation>,
+    ttl: DurationMs,
+    admission: tokio::sync::Semaphore,
+    _stop: Stop,
+}
+
+struct Stop(tokio_util::sync::CancellationToken);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl Coordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start(
+        holder: BrokerId,
+        members: BTreeSet<BrokerId>,
+        path: std::path::PathBuf,
+        ttl: DurationMs,
+        federation: &Arc<Federation>,
+        compute: Arc<rtk_crypto::ComputePool>,
+        tracker: tokio_util::task::TaskTracker,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> BrokerResult<Self> {
+        if members.len() < 3
+            || members.len() > 9
+            || !members.contains(&holder)
+            || ttl.as_millis() < 1_500
+        {
+            return Err(BrokerError::Config("Raft needs 3 to 9 pinned members including this broker and a lease TTL of at least 1500 ms".into()));
+        }
+        let interval = (ttl.as_millis() / 10).clamp(100, 1_000);
+        let config = openraft::Config {
+            cluster_name: "ratatoskr-sequencer".into(),
+            heartbeat_interval: interval,
+            election_timeout_min: interval * 3,
+            election_timeout_max: interval * 5,
+            max_payload_entries: 1,
+            snapshot_max_chunk_size: 32 * 1024,
+            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(128),
+            max_in_snapshot_log_to_keep: 64,
+            ..Default::default()
+        }
+        .validate()
+        .map_err(|_| BrokerError::Config("invalid Raft configuration".into()))?;
+        let storage = crate::raft_store::Storage::open(path, compute)
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+        let id = NodeId::from(holder);
+        let raft = openraft::Raft::new(
+            id,
+            Arc::new(config),
+            Factory(Arc::downgrade(federation)),
+            storage.clone(),
+            storage,
+        )
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+        let stop = Stop(cancel.child_token());
+        let shutdown = raft.clone();
+        let cancelled = stop.0.clone();
+        tracker.spawn(async move {
+            cancelled.cancelled().await;
+            if let Err(error) = shutdown.shutdown().await {
+                tracing::warn!(%error, "Raft coordinator shutdown failed");
+            }
+        });
+        let recorded: BTreeSet<BrokerId> = raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .map(BrokerId::from)
+            .collect();
+        if !recorded.is_empty() && recorded != members {
+            return Err(BrokerError::Config(
+                "configured Raft members differ from the durable membership".into(),
+            ));
+        }
+        // Only the agreed first member bootstraps. All subsequent starts recover the persisted
+        // vote/log and membership instead of inventing a new cluster.
+        if members.first() == Some(&holder) {
+            let initialized = raft
+                .is_initialized()
+                .await
+                .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable));
+            match initialized {
+                Ok(false) => {
+                    let voters: BTreeSet<NodeId> =
+                        members.iter().copied().map(NodeId::from).collect();
+                    if raft.initialize(voters).await.is_err() {
+                        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+                    }
+                }
+                Ok(true) => {}
+                Err(error) => {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Self {
+            raft,
+            id,
+            members,
+            federation: Arc::downgrade(federation),
+            ttl,
+            admission: tokio::sync::Semaphore::new(64),
+            _stop: stop,
+        })
+    }
+
+    pub(crate) async fn write(
+        &self,
+        request: LeaseRequest,
+    ) -> BrokerResult<rtk_store::SequencerLease> {
+        self.write_batch(vec![request])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?
+            .map_err(BrokerError::refused)
+    }
+
+    pub(crate) async fn write_batch(
+        &self,
+        requests: Vec<LeaseRequest>,
+    ) -> BrokerResult<Vec<LeaseReply>> {
+        if !requests_bounded(&requests) {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        let count = requests.len();
+        let _permit = self
+            .admission
+            .try_acquire()
+            .map_err(|_| BrokerError::refused(Outcome::Overloaded))?;
+        let deadline = Duration::from_millis(self.ttl.as_millis() / 3);
+        tokio::time::timeout(deadline, async {
+            let leader = self
+                .raft
+                .metrics()
+                .borrow()
+                .current_leader
+                .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+            let result = if leader == self.id {
+                self.local_write(requests).await
+            } else {
+                match self.federation.upgrade() {
+                    Some(federation) => match federation
+                        .raft_call(leader.into(), Rpc::Write(requests))
+                        .await
+                    {
+                        Some(Answer::Written(result)) => result,
+                        _ => Err(Outcome::Fenced),
+                    },
+                    None => Err(Outcome::Fenced),
+                }
+            };
+            let replies = result.map_err(BrokerError::refused)?;
+            if replies.len() != count {
+                return Err(BrokerError::refused(Outcome::Fenced));
+            }
+            Ok(replies)
+        })
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::Fenced))?
+    }
+
+    async fn local_write(&self, requests: Vec<LeaseRequest>) -> BatchReply {
+        if !requests_bounded(&requests)
+            || requests
+                .iter()
+                .any(|request| !self.members.contains(&request.holder) || request.ttl != self.ttl)
+        {
+            return Err(Outcome::PolicyDenied);
+        }
+        {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow();
+            let applied = metrics.last_applied.as_ref().map_or(0, |log| log.index);
+            if metrics.last_log_index.unwrap_or(0).saturating_sub(applied) >= 256 {
+                return Err(Outcome::Overloaded);
+            }
+        }
+        self.raft
+            .client_write(requests)
+            .await
+            .map(|response| response.data)
+            .map_err(|_| Outcome::Fenced)
+    }
+
+    pub(crate) async fn rpc(&self, peer: BrokerId, rpc: Rpc) -> Option<Answer> {
+        if !self.members.contains(&peer)
+            || !rpc.bounded()
+            || rtk_env::failpoint!("raft.rpc").is_err()
+        {
+            return None;
+        }
+        let membership_matches =
+            |membership: &openraft::Membership<NodeId, openraft::EmptyNode>| {
+                membership
+                    .voter_ids()
+                    .map(BrokerId::from)
+                    .collect::<BTreeSet<_>>()
+                    == self.members
+            };
+        match &rpc {
+            Rpc::Append(request) if request.entries.iter().any(|entry| {
+                matches!(&entry.payload, openraft::EntryPayload::Membership(membership) if !membership_matches(membership))
+            }) => return None,
+            Rpc::Snapshot(request) if !membership_matches(request.meta.last_membership.membership()) => return None,
+            _ => {}
+        }
+        match rpc {
+            Rpc::Append(request) => Some(Answer::Appended(self.raft.append_entries(request).await)),
+            Rpc::Vote(request) => Some(Answer::Voted(self.raft.vote(request).await)),
+            Rpc::Snapshot(request) => {
+                let end = request.offset.checked_add(request.data.len() as u64)?;
+                if end > crate::raft_store::MAX_SNAPSHOT as u64 {
+                    return None;
+                }
+                Some(Answer::Snapshotted(
+                    self.raft.install_snapshot(request).await,
+                ))
+            }
+            Rpc::Write(requests) => {
+                if requests.iter().any(|request| request.holder != peer) {
+                    return None;
+                }
+                let _permit = self.admission.try_acquire().ok()?;
+                Some(Answer::Written(self.local_write(requests).await))
+            }
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self._stop.0.cancel();
+    }
+}
+
+struct Factory(Weak<Federation>);
+struct Network {
+    federation: Weak<Federation>,
+    target: NodeId,
+}
+
+impl RaftNetworkFactory<TypeConfig> for Factory {
+    type Network = Network;
+    async fn new_client(&mut self, target: NodeId, _: &openraft::EmptyNode) -> Network {
+        Network {
+            federation: self.0.clone(),
+            target,
+        }
+    }
+}
+
+fn unreachable() -> RPCError<NodeId, openraft::EmptyNode, RaftError<NodeId>> {
+    RPCError::Unreachable(Unreachable::new(&std::io::Error::other(
+        "Raft peer unavailable",
+    )))
+}
+
+impl Network {
+    async fn call(&self, rpc: Rpc, options: RPCOption) -> Option<Answer> {
+        if rtk_env::failpoint!("raft.rpc").is_err() {
+            return None;
+        }
+        let federation = self.federation.upgrade()?;
+        tokio::time::timeout(
+            options.hard_ttl(),
+            federation.raft_call(self.target.into(), rpc),
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(Answer::bounded)
+    }
+}
+
+impl RaftNetwork<TypeConfig> for Network {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<TypeConfig>,
+        options: RPCOption,
+    ) -> Result<
+        AppendEntriesResponse<NodeId>,
+        RPCError<NodeId, openraft::EmptyNode, RaftError<NodeId>>,
+    > {
+        match self.call(Rpc::Append(rpc), options).await {
+            Some(Answer::Appended(result)) => {
+                result.map_err(|error| RPCError::RemoteError(RemoteError::new(self.target, error)))
+            }
+            _ => Err(unreachable()),
+        }
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<NodeId>,
+        options: RPCOption,
+    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, openraft::EmptyNode, RaftError<NodeId>>>
+    {
+        match self.call(Rpc::Vote(rpc), options).await {
+            Some(Answer::Voted(result)) => {
+                result.map_err(|error| RPCError::RemoteError(RemoteError::new(self.target, error)))
+            }
+            _ => Err(unreachable()),
+        }
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<TypeConfig>,
+        options: RPCOption,
+    ) -> Result<
+        InstallSnapshotResponse<NodeId>,
+        RPCError<NodeId, openraft::EmptyNode, RaftError<NodeId, InstallSnapshotError>>,
+    > {
+        match self.call(Rpc::Snapshot(rpc), options).await {
+            Some(Answer::Snapshotted(result)) => {
+                result.map_err(|error| RPCError::RemoteError(RemoteError::new(self.target, error)))
+            }
+            _ => Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other("Raft peer unavailable"),
+            ))),
+        }
+    }
+}
