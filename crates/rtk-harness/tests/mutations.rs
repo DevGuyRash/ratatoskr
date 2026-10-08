@@ -17,6 +17,14 @@ const RESTORE: &str = "crates/rtk-store/src/restore.rs";
 const APPLY: &str = "crates/rtk-store/src/apply.rs";
 const MUTATIONS: &[Mutation] = &[
     Mutation {
+        name: "X2",
+        path: EFFECT,
+        function: "fn check_policy",
+        from: "if !self.evidence_complete {",
+        to: "if false && !self.evidence_complete {",
+        criterion: "evidence policy blocks fresh attempts",
+    },
+    Mutation {
         name: "X1",
         path: EFFECT,
         function: "pub fn recover",

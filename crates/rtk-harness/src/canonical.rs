@@ -277,6 +277,7 @@ impl World {
             .err()
             .map(|e| e.outcome());
         checks.broker_regressed = self.broker_regressed;
+        checks.evidence_complete = !self.store.evidence_gap(claim.request_id)?;
         Ok(checks)
     }
     fn acquire(&mut self, request: RequestId, actor: usize) -> Result<Claim, Error> {
@@ -1275,6 +1276,31 @@ impl World {
             "restore preserves committed revocation",
             self.store.revocations()?.len() == 1,
         );
+        if !expected_complete {
+            for index in 0..2 {
+                // A fresh machine has no local gap state. Only the persisted policy input
+                // can refuse this otherwise authorized, current-holder attempt.
+                self.initialize_effect(index)?;
+                let mut checks = self.checks(index)?;
+                checks.authority = None;
+                checks.broker_regressed = false;
+                checks.claim.holder = self.fixtures.actors[0].device;
+                checks.claim.lease_expires_at = self.clock.now().saturating_add(LEASE);
+                let event = self.new_attempt(index, 0, &checks)?;
+                let answer = self.effect(
+                    index,
+                    EffectInput::Prepare {
+                        event,
+                        binding: self.fixtures.actors[0].binding(),
+                        checks,
+                    },
+                )?;
+                self.check(
+                    "evidence policy blocks fresh attempts",
+                    matches!(answer, Decision::Refused(ref o) if *o == unknown(true)),
+                );
+            }
+        }
         self.detect_regression()?;
         for index in 0..2 {
             self.recover(index, if complete { 1 } else { 0 }, complete, true)?;

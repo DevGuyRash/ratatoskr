@@ -222,6 +222,12 @@ fn canonical_criteria_observe_recovery_fences_and_machine_accounting() {
                 case.criteria
             );
         }
+        if restore == RestoreVariant::EvidenceJournalLost {
+            assert_eq!(
+                case.criteria.get("evidence policy blocks fresh attempts"),
+                Some(&true)
+            );
+        }
     }
 }
 
