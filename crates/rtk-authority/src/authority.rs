@@ -657,7 +657,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         proof: EnrollmentProof,
         certificate: Option<Signed<DeviceCertificate>>,
     ) -> Result<EnrollmentResult> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let mut record: TicketRecord = self
             .db
             .read(key("ticket", &id)?)
@@ -723,7 +723,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?;
         tx.changes
             .push(self.db.change(key("ticket", &id)?, &record).await?);
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(result)
     }
     /// The invitation identifies the human; only the first device can authorize its keys.
@@ -735,7 +735,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         confirmation: Signed<rtk_proto::CeremonyConfirmation>,
     ) -> Result<EnrollmentResult> {
         use rtk_proto::{CeremonyChannel, CeremonyDecision, KeyMaterial, rendered_digest};
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let value = &enrollment.statement;
         let mut record: TicketRecord = self
             .db
@@ -820,7 +820,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .change(key("ticket", &value.ticket)?, &record)
                 .await?,
         );
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(result)
     }
     pub(crate) fn check_certificate(
@@ -1072,7 +1072,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         certificate: Signed<rtk_proto::CustodianKeyCertificate>,
     ) -> Result<()> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let c = &certificate.statement;
         self.active_device(c.device).await?;
         if c.issued_at > self.clock.now() {
@@ -1107,7 +1107,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             vec![(rtk_kt::LookupIdentifier::Principal(principal), entry)],
         )
         .await?;
-        self.db.commit(tx).await
+        self.commit_kt(tx).await
     }
     /// Receives an authorized device-set admission. Native clients perform the off-broker
     /// linking ceremony; this boundary verifies both admitting signature and new-device PoP.
@@ -1116,7 +1116,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         certificate: Signed<DeviceCertificate>,
         proof: Signed<DeviceAdmissionProof>,
     ) -> Result<()> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let c = &certificate.statement;
         let pk = key("principal", &c.principal)?;
         let mut record: PrincipalRecord = self.db.read(pk).await?.ok_or_else(missing)?;
@@ -1169,7 +1169,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             )],
         )
         .await?;
-        self.db.commit(tx).await
+        self.commit_kt(tx).await
     }
 }
 pub const DEVICE_AUTHENTICATION: StatementClass = StatementClass::new(

@@ -132,7 +132,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         binding: rtk_identity::ExternalRoleBinding,
         authorization: BindingAuthorization,
     ) -> Result<()> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let registration = self.operator(&command, &mut tx).await?;
         poll_schedule(
             self.clock.now(),
@@ -268,7 +268,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             )],
         )
         .await?;
-        self.db.commit(tx).await
+        self.commit_kt(tx).await
     }
     pub async fn external_status(
         &self,
@@ -306,7 +306,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         id: ControllerKeyId,
         network: &rtk_net::Network,
     ) -> Result<Signed<StatusHighWater>> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         self.require_external_binding(principal, id).await?;
         let wk = key("monitor", &(principal, id))?;
         let mut watch: Watch = self.db.read(wk).await?.ok_or_else(missing)?;
@@ -389,7 +389,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     if let Some(revocation) = revoked {
                         self.record_external_revocation(principal, id, revocation, &mut tx)
                             .await?;
-                        self.db.commit(tx).await?;
+                        self.commit_kt(tx).await?;
                         return Err(denied());
                     }
                 }
@@ -416,7 +416,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .checked_add(watch.registration.polling)
             .ok_or_else(denied)?;
         tx.changes.push(self.db.change(wk, &watch).await?);
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(watermark)
     }
     async fn require_external_binding(

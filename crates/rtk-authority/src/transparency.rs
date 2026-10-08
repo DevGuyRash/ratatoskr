@@ -21,9 +21,7 @@ use zeroize::Zeroizing;
 pub const STORAGE_KEY: &str = "rtk-authority.storage";
 const LEAF_PAGE: u64 = 128;
 struct BufferedLeaves {
-    initial: Mutex<Vec<Vec<u8>>>,
-    length: u64,
-    appended: Arc<Mutex<Vec<Vec<u8>>>>,
+    leaves: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 impl LogStore for BufferedLeaves {
     fn visit_leaves(
@@ -31,9 +29,9 @@ impl LogStore for BufferedLeaves {
         _: &str,
         visit: &mut dyn FnMut(&[u8]) -> std::result::Result<(), KtError>,
     ) -> std::result::Result<(), KtError> {
-        let leaves = std::mem::take(&mut *self.initial.lock().map_err(|_| KtError::Storage)?);
-        for leaf in leaves {
-            visit(&leaf)?;
+        let leaves = self.leaves.lock().map_err(|_| KtError::Storage)?;
+        for leaf in leaves.iter() {
+            visit(leaf)?;
         }
         Ok(())
     }
@@ -43,20 +41,18 @@ impl LogStore for BufferedLeaves {
         position: u64,
         leaf: &[u8],
     ) -> std::result::Result<(), KtError> {
-        if self.length.checked_add(1) != Some(position) {
+        let mut leaves = self.leaves.lock().map_err(|_| KtError::Storage)?;
+        if (leaves.len() as u64).checked_add(1) != Some(position) {
             return Err(KtError::StorageConflict);
         }
-        self.appended
-            .lock()
-            .map_err(|_| KtError::Storage)?
-            .push(leaf.to_vec());
-        self.length = position;
+        leaves.push(leaf.to_vec());
         Ok(())
     }
 }
 pub(crate) struct CachedLog {
     log: TransparencyLog<BufferedLeaves>,
-    appended: Arc<Mutex<Vec<Vec<u8>>>>,
+    leaves: Arc<Mutex<Vec<Vec<u8>>>>,
+    committed: LogHead,
 }
 fn cached<'a>(
     slot: &'a mut Option<CachedLog>,
@@ -65,23 +61,44 @@ fn cached<'a>(
     vrf: &[u8; 32],
 ) -> Result<&'a mut CachedLog> {
     if slot.as_ref().is_none_or(|c| c.log.head() != *head) {
-        let initial = leaves.ok_or(Error::Refused(rtk_types::Outcome::CasConflict))?;
-        let appended = Arc::new(Mutex::new(Vec::new()));
+        // Failed or cancelled staging can be rolled back from the committed prefix in
+        // memory. Only a different authority instance requires reading durable leaves.
+        let initial = match leaves {
+            Some(leaves) => leaves,
+            None => {
+                let cached = slot
+                    .as_ref()
+                    .filter(|c| c.committed == *head)
+                    .ok_or(Error::Refused(rtk_types::Outcome::CasConflict))?;
+                cached
+                    .leaves
+                    .lock()
+                    .map_err(|_| missing())?
+                    .get(..usize::try_from(head.size).map_err(|_| missing())?)
+                    .ok_or_else(missing)?
+                    .to_vec()
+            }
+        };
+        let leaves = Arc::new(Mutex::new(initial));
         let log = TransparencyLog::open(
             head.origin.clone(),
             VrfKey::from_secret(vrf),
             BufferedLeaves {
-                length: initial.len() as u64,
-                initial: Mutex::new(initial),
-                appended: appended.clone(),
+                leaves: leaves.clone(),
             },
         )?;
         if log.head() != *head {
             return Err(Error::Refused(rtk_types::Outcome::PolicyInputStale));
         }
-        *slot = Some(CachedLog { log, appended });
+        *slot = Some(CachedLog {
+            log,
+            leaves,
+            committed: head.clone(),
+        });
     }
-    slot.as_mut().ok_or_else(missing)
+    let cached = slot.as_mut().ok_or_else(missing)?;
+    cached.committed = head.clone();
+    Ok(cached)
 }
 pub(crate) fn entry(record: &PrincipalRecord) -> KtEntry {
     KtEntry {
@@ -152,8 +169,29 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             })?
             .await?
     }
-    // Callers hold kt_guard through the lookup or staged transaction's commit. Only failed
-    // appends, cancellation or another authority instance can leave a different cached head.
+    pub(crate) async fn begin_kt(&self) -> Result<Transaction> {
+        let guard = self.kt_guard.clone().lock_owned().await;
+        let mut tx = self.db.begin().await?;
+        tx.kt_guard = Some(guard);
+        Ok(tx)
+    }
+    pub(crate) async fn commit_kt(&self, mut tx: Transaction) -> Result<()> {
+        // Retain the guard while restoring a rejected append, not only until db.commit.
+        let _guard = tx.kt_guard.take().ok_or_else(missing)?;
+        let result = self.db.commit(tx).await;
+        let (head, leaves) = self.kt_snapshot().await?;
+        let cache = self.kt_cache.clone();
+        let vrf = self.kt_seeds.0.clone();
+        self.compute
+            .submit(move || -> Result<()> {
+                let mut slot = cache.lock().map_err(|_| missing())?;
+                cached(&mut slot, &head, leaves, &vrf)?;
+                Ok(())
+            })?
+            .await??;
+        result
+    }
+    // Callers hold kt_guard from before begin through commit/cache reconciliation.
     async fn kt_snapshot(&self) -> Result<(LogHead, Option<Vec<Vec<u8>>>)> {
         let head = self
             .db
@@ -173,7 +211,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     .lock()
                     .map_err(|_| missing())?
                     .as_ref()
-                    .is_some_and(|c| c.log.head() == expected))
+                    .is_some_and(|c| c.log.head() == expected || c.committed == expected))
             })?
             .await??;
         if current {
@@ -204,7 +242,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         updates: Vec<(LookupIdentifier, KtEntry)>,
     ) -> Result<()> {
         if tx.kt_guard.is_none() {
-            tx.kt_guard = Some(self.kt_guard.clone().lock_owned().await);
+            return Err(missing());
         }
         for (id, entry) in &updates {
             if let LookupIdentifier::Principal(principal) = id {
@@ -246,7 +284,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     &log_seed,
                 )?;
                 let checkpoint = CheckpointNote::sign(cached.log.head(), &signer)?;
-                let output = std::mem::take(&mut *cached.appended.lock().map_err(|_| missing())?);
+                let output = cached
+                    .leaves
+                    .lock()
+                    .map_err(|_| missing())?
+                    .get(usize::try_from(count).map_err(|_| missing())?..)
+                    .ok_or_else(missing)?
+                    .to_vec();
                 Ok((output, checkpoint))
             })?
             .await??;

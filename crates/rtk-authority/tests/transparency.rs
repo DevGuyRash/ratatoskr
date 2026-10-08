@@ -78,6 +78,113 @@ impl JournalApplier for ObservedPrimary {
     }
 }
 
+// Round-3 reviewer probes, with assertions and explicit scheduling instead of sleeps.
+#[tokio::test]
+async fn two_writers_commit_without_replaying_history() {
+    conflicting_writer(false).await;
+}
+
+#[tokio::test]
+async fn failed_kt_commit_restores_cache_without_store_replay() {
+    conflicting_writer(true).await;
+}
+
+async fn conflicting_writer(non_kt: bool) {
+    let mut f = Fixture::new();
+    let p = Arc::new(ObservedPrimary {
+        inner: SqlitePrimaryStore::in_memory().unwrap(),
+        pause_commit: AtomicBool::new(false),
+        staged: Default::default(),
+        resume: Default::default(),
+        historical_reads: AtomicUsize::new(0),
+    });
+    let a = f
+        .open(
+            p.clone(),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (human, device) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let principal = human.credential.statement.principal_id;
+    let certificate = Signed::sign(
+        CustodianKeyCertificate {
+            device: human.certificate.statement.device,
+            custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+            custodian_class: CustodianClass::Sc2,
+            issued_at: f.clock.now(),
+        },
+        &device,
+    )
+    .unwrap();
+    let other = Signed::sign(
+        CustodianKeyCertificate {
+            custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+            ..certificate.statement.clone()
+        },
+        &device,
+    )
+    .unwrap();
+    let old = a.kt_checkpoint().await.unwrap().unwrap();
+    p.historical_reads.store(0, Ordering::SeqCst);
+    p.pause_commit.store(true, Ordering::SeqCst);
+    let writer = a.publish_custodian(certificate);
+    let contender = async {
+        p.staged.notified().await;
+        if non_kt {
+            let plan = f.plan(60, PrincipalKind::Human);
+            a.issue_ticket(
+                f.command(rtk_authority::IssueTicket {
+                    admitting_device: None,
+                    plan,
+                    mode: rtk_identity::EnrollmentMode::HumanFirstDevice,
+                    lifetime: DurationMs::from_hours(1),
+                }),
+                &mut f.rng,
+            )
+            .await
+            .unwrap();
+            p.resume.notify_one();
+        } else {
+            let second = a.publish_custodian(other);
+            tokio::pin!(second);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut second)
+                    .await
+                    .is_err()
+            );
+            p.resume.notify_one();
+            second.await.unwrap();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(writer, contender)
+    })
+    .await
+    .unwrap();
+    if non_kt {
+        assert_eq!(result.unwrap_err().outcome(), Outcome::CasConflict);
+    } else {
+        result.unwrap();
+    }
+    let rtk_kt::LookupResult::Found(found) = a
+        .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
+        .await
+        .unwrap()
+    else {
+        panic!("missing principal");
+    };
+    rtk_kt::verify_lookup(&found, a.kt_verification_keys().0).unwrap();
+    assert_eq!(
+        found.head.size,
+        old.head().size + if non_kt { 0 } else { 2 }
+    );
+    assert_eq!(
+        p.historical_reads.load(Ordering::SeqCst),
+        0,
+        "cache recovery reread KT history"
+    );
+}
+
 #[tokio::test]
 async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
     let mut f = Fixture::new();

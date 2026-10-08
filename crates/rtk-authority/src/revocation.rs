@@ -149,7 +149,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         request: BindingRevocation,
         signatures: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::Signature)>,
     ) -> Result<AuthorityEvent> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let principal = self.binding_revocation_principal(&request)?;
         if self.principal(principal).await?.revoked {
             return Err(denied());
@@ -159,7 +159,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let event = self
             .stage_revocation("revocation", request.revoke, &mut tx)
             .await?;
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(event)
     }
     pub async fn revoke_binding_by_device_and_recovery(
@@ -167,7 +167,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         request: Signed<DeviceBindingRevocation>,
         recovery: rtk_crypto::Signature,
     ) -> Result<AuthorityEvent> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let principal = self.binding_revocation_principal(&request.statement.request)?;
         request.verify(&self.active_device(request.statement.device).await?)?;
         if self
@@ -188,7 +188,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let event = self
             .stage_revocation("revocation", request.statement.request.revoke, &mut tx)
             .await?;
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(event)
     }
     /// A surviving principal device can remove another device without an operator.
@@ -197,7 +197,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         signer: DeviceId,
         request: Signed<rtk_identity::DeviceSetRemoval>,
     ) -> Result<AuthorityEvent> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let public = self.active_device(signer).await?;
         let removal = request.verify(&public)?;
         if self.db.read::<PrincipalId>(key("device", &signer)?).await? != Some(removal.principal)
@@ -236,21 +236,21 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .change(key("device-removal", &id)?, &request)
                 .await?,
         );
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(event)
     }
     pub async fn revoke(&self, command: Signed<OperatorCommand<Revoke>>) -> Result<AuthorityEvent> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let action = self.operator(&command, &mut tx).await?;
         let event = self.stage_revocation("revocation", action, &mut tx).await?;
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(event)
     }
     pub async fn remove_device_by_recovery(
         &self,
         request: Signed<rtk_identity::DeviceSetRecoveryRemoval>,
     ) -> Result<AuthorityEvent> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let record = self.principal(request.statement.principal).await?;
         let public = record.recovery_key.ok_or_else(missing)?;
         let removal = request.verify(&public)?;
@@ -290,7 +290,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .change(key("device-removal", &id)?, &request)
                 .await?,
         );
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(event)
     }
     // The origin is selected by the authenticated handler, never by a caller. System
@@ -381,7 +381,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         command: Signed<OperatorCommand<Reidentification>>,
         rng: &mut dyn Rng,
     ) -> Result<(IssuedTicket, ReissueNotice)> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let request = self.operator(&command, &mut tx).await?;
         self.validate_plan(&request.replacement)?;
         if request.old == request.replacement.principal
@@ -497,7 +497,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         );
         tx.notifications
             .push(crate::AuthorityNotification::Reidentified(notice.clone()));
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok((
             IssuedTicket {
                 ticket: record.ticket,
@@ -511,7 +511,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.read(key("reissue", &principal)?).await
     }
     pub async fn veto_reissue(&self, veto: Signed<ReissueVeto>) -> Result<()> {
-        let tx = self.db.begin().await?;
+        let tx = self.begin_kt().await?;
         let request = &veto.statement;
         let notice: ReissueNotice = self
             .db
@@ -545,7 +545,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.apply_reissue_veto(notice, tx).await
     }
     pub async fn veto_reissue_by_recovery(&self, veto: Signed<RecoveryReissueVeto>) -> Result<()> {
-        let tx = self.db.begin().await?;
+        let tx = self.begin_kt().await?;
         let notice: ReissueNotice = self
             .db
             .read(key("reissue", &veto.statement.new)?)
@@ -599,7 +599,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         tx.notifications
             .push(crate::AuthorityNotification::Reidentified(notice));
-        self.db.commit(tx).await
+        self.commit_kt(tx).await
     }
     pub async fn require_high_risk_identity(&self, principal: PrincipalId) -> Result<()> {
         if let Some(notice) = self.reissue_notice(principal).await? {
@@ -623,7 +623,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     }
     /// Safe to call on demand or at window close; the time and veto are checked under the journal fence.
     pub async fn finalize_reissue(&self, principal: PrincipalId) -> Result<()> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let mut notice: ReissueNotice = self
             .db
             .read(key("reissue", &principal)?)
@@ -659,7 +659,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .push(self.db.change(key("reissue", &principal)?, &notice).await?);
         tx.notifications
             .push(crate::AuthorityNotification::Reidentified(notice));
-        self.db.commit(tx).await
+        self.commit_kt(tx).await
     }
 }
 fn entry_position(count: Option<u64>) -> Result<u64> {

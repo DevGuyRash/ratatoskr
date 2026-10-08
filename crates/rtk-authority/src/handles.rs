@@ -138,10 +138,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         command: Signed<OperatorCommand<HandleAction>>,
     ) -> Result<Option<HandleEvent>> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let action = self.operator(&command, &mut tx).await?;
         let event = self.handle_action(action, true, &mut tx).await?;
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(event)
     }
     pub async fn request_handle(
@@ -149,7 +149,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         request: ControllerHandleRequest,
         signatures: Vec<(VerifyingKey, Signature)>,
     ) -> Result<HandleEvent> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         if request.issued_at > self.clock.now()
             || request.expiry <= self.clock.now()
             || request.expiry <= request.issued_at
@@ -177,7 +177,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .handle_action(request.action, false, &mut tx)
             .await?
             .ok_or_else(missing)?;
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         Ok(event)
     }
     async fn handle_action(
@@ -358,7 +358,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         request: ForwardRequest,
         signatures: Vec<(VerifyingKey, Signature)>,
     ) -> Result<()> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let now = self.clock.now();
         self.controller_signatures(request.principal, &request, &signatures, false)
             .await?;
@@ -411,7 +411,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             ],
         )
         .await?;
-        self.db.commit(tx).await
+        self.commit_kt(tx).await
     }
     /// Bounded process-local quotas never append to the authority journal.
     pub async fn resolve_handle(&self, caller: PrincipalId, raw: &str) -> Result<Resolution> {

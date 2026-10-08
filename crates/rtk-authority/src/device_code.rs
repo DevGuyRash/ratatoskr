@@ -221,7 +221,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         confirmation: Option<Signed<CeremonyConfirmation>>,
         certificate: Option<Signed<DeviceCertificate>>,
     ) -> Result<EnrollmentResult> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         let mut entries = self.pending_devices.lock().await;
         let memory = entries.get_mut(&id.0).ok_or_else(missing)?;
         let mut pending: PendingDevice = crate::persistence::decode(&encode(memory)?)?;
@@ -266,7 +266,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         pending.result = Some(result.clone());
         tx.changes
             .push(self.db.change(key("rendezvous", &id)?, &pending).await?);
-        self.db.commit(tx).await?;
+        self.commit_kt(tx).await?;
         *memory = pending;
         Ok(result)
     }
