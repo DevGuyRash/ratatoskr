@@ -1355,7 +1355,7 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     })
 }
 
-fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState> {
+pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState> {
     let held = receive::message(ctx.tx, reply.space, reply.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let plaintext = receive::message_body(ctx.tx, reply.space, reply.seq)?

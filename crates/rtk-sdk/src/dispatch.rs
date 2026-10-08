@@ -84,6 +84,10 @@ pub struct Dispatched {
     pub thread: ThreadId,
     /// The dispatched level.
     pub level: WakeLevel,
+    /// For a reply, how it resolves here (§6.7): a quoted excerpt is injected only from this
+    /// rendering, never from the body's raw quote, so a stale burn feed or a burned target
+    /// keeps the excerpt out of the context.
+    pub reply: Option<crate::ops::ReplyState>,
     /// The cleared message: content or, for a secret, its handle only.
     pub message_value: DispatchableMessage,
 }
@@ -433,6 +437,10 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
         Payload::Secret(secret) => Some(secret.handle.clone()),
         _ => None,
     };
+    let reply = match validated.body().reply_to {
+        Some(_) => Some(crate::ops::reply_state(ctx, message)?),
+        None => None,
+    };
     let gates = GatesPassed::attest(&validated, level);
     let sender_device = header.sender_device;
     let thread = header.thread;
@@ -443,6 +451,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
         sender_device,
         thread,
         level: value.level(),
+        reply,
         message_value: value,
     })))
 }
@@ -659,7 +668,11 @@ impl Endpoint {
             if held.header.statement.burn_class.is_per_principal() {
                 return Err(SdkError::Outcome(Outcome::NotVisible));
             }
-            Ok(SealedBodyView::of(&body))
+            let reply = match body.reply_to {
+                Some(_) => Some(crate::ops::reply_state(ctx, message)?),
+                None => None,
+            };
+            Ok(SealedBodyView::of(&body, reply))
         })
         .await
     }
@@ -672,8 +685,9 @@ pub struct SealedBodyView {
     pub payload: Payload,
     /// The replied-to message.
     pub reply_to: Option<MessageRef>,
-    /// The quote.
-    pub quote: Option<rtk_proto::Quote>,
+    /// How the reply resolves here, with its quote's rendering (§6.7). The raw excerpt is never
+    /// exposed: it shows only as this rendering allows.
+    pub reply: Option<crate::ops::ReplyState>,
     /// The claimed reply depth.
     pub reply_depth: u32,
     /// Mentions.
@@ -683,7 +697,7 @@ pub struct SealedBodyView {
 }
 
 impl SealedBodyView {
-    fn of(body: &SealedBody) -> Self {
+    fn of(body: &SealedBody, reply: Option<crate::ops::ReplyState>) -> Self {
         let payload = match &body.payload {
             Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
                 handle: secret.handle.clone(),
@@ -695,7 +709,7 @@ impl SealedBodyView {
         SealedBodyView {
             payload,
             reply_to: body.reply_to,
-            quote: body.quote.clone(),
+            reply,
             reply_depth: body.reply_depth,
             mentions: body.mentions.clone(),
             refs: body.refs.clone(),
