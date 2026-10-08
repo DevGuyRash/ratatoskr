@@ -737,6 +737,22 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 .await
                 .is_err()
         );
+        if verb == LinkVerb::JoinGuest {
+            let no_package = ticket::Redemption::sign(
+                proof.statement.link,
+                proof.statement.principal,
+                proof.statement.device,
+                None,
+                &key,
+            )
+            .unwrap();
+            assert!(
+                store
+                    .begin_ticket(&no_package, &credential, &facts(), &pool())
+                    .await
+                    .is_err()
+            );
+        }
         let pending = store
             .begin_ticket(&proof, &credential, &facts(), &pool())
             .await
@@ -815,8 +831,39 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             assert!(grant.probationary);
             grant
         };
+        let consume = grant.consumption_request(device(), &signer()).unwrap();
+        let mut wrong_scope = consume.statement.clone();
+        wrong_scope.declaration_digest = [99; 32];
+        assert!(
+            store
+                .finish_ticket(
+                    Signed::sign(wrong_scope, &signer()).unwrap(),
+                    certificate(),
+                    IpClass::Public,
+                    &facts(),
+                    &broker
+                )
+                .await
+                .is_err()
+        );
+        let wire = rtk_codec::to_vec(&consume).unwrap();
+        let decoded = rtk_codec::from_slice(&wire).unwrap();
         store
-            .finish_ticket(grant, IpClass::Public, &facts(), &broker)
+            .finish_ticket(
+                decoded,
+                rtk_proto::DeviceCertificate {
+                    principal: creator(),
+                    device: device(),
+                    device_key: signer().verifying_key(),
+                    client_class: ClientClass::Native,
+                    key_custody: KeyCustody::PrincipalHeld,
+                    admitted_by: rtk_proto::Admitter::Device(device()),
+                    issued_at: NOW,
+                },
+                IpClass::Public,
+                &facts(),
+                &broker,
+            )
             .await
             .unwrap();
         assert_eq!(

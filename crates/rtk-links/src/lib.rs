@@ -20,6 +20,7 @@ pub mod serving;
 pub mod shortener;
 pub mod ticket;
 pub mod urls;
+pub mod wire;
 
 pub use error::{Error, Result};
 pub use rtk_policy::{GatewayDeclaration, LinkVerb, RetrievalMode};

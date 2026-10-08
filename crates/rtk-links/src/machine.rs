@@ -518,7 +518,7 @@ pub enum State {
     Consumed,
     Revoked,
     Expired,
-    Burned,
+    ServingRevoked,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum IpClass {
@@ -605,7 +605,7 @@ impl NewLink {
         row.0.credential_hash = Some(ticket.credential_hash);
         Ok(row)
     }
-    fn construct(
+    pub(crate) fn construct(
         link: LedgeredLink,
         ciphertext: Option<Vec<u8>>,
         credential: Option<[u8; 32]>,
@@ -749,7 +749,7 @@ impl ServingGate {
     }
     pub fn effective_state(&self, facts: &ActionFacts, now: Timestamp) -> State {
         if facts.burned {
-            State::Burned
+            State::ServingRevoked
         } else if !facts.creator_authorized
             || !facts.author_allows
             || self
@@ -757,7 +757,7 @@ impl ServingGate {
                 .iter()
                 .any(|id| facts.revoked_capabilities.contains(id))
         {
-            State::Revoked
+            State::ServingRevoked
         } else {
             self.state(now)
         }

@@ -19,11 +19,26 @@ use zeroize::Zeroizing;
 /// handler refuses unfamiliar events, so a dedicated instance cannot silently skip authority.
 pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
     Box::pin(async move {
-        let event = AuthorityEvent::from_body(entry.body())
-            .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
-        let AuthorityEvent::LinkEnded { space, link, end } = event else {
-            return Err(StoreError::Refused(Outcome::PolicyDenied));
-        };
+        let (space, link, state) =
+            if let Some(body) = entry.body().strip_prefix(crate::wire::INVALIDATION_PREFIX) {
+                let e: crate::wire::InvalidateLink = decode(body)?;
+                (e.space, e.link, State::ServingRevoked)
+            } else {
+                let event = AuthorityEvent::from_body(entry.body())
+                    .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+                let AuthorityEvent::LinkEnded { space, link, end } = event else {
+                    return Err(StoreError::Refused(Outcome::PolicyDenied));
+                };
+                (
+                    space,
+                    link,
+                    if end == LinkEnd::Revoked {
+                        State::Revoked
+                    } else {
+                        State::Expired
+                    },
+                )
+            };
         if entry.scope() != Scope::Space(space) {
             return Err(StoreError::Refused(Outcome::Malformed));
         }
@@ -35,11 +50,7 @@ pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) 
             .await?
         {
             let mut row: LinkRecord = decode(&bytes)?;
-            row.end(if end == LinkEnd::Revoked {
-                State::Revoked
-            } else {
-                State::Expired
-            });
+            row.end(state);
             tx.put(gate_key(link), encode(&row.serving_gate())?).await?;
             tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
                 .await?;
@@ -99,6 +110,22 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             )
             .await?;
         }
+    }
+    /// Receive the creator's signed frame and verify it against the broker's evidence projection.
+    pub async fn create_request(
+        &self,
+        request: Signed<crate::wire::CreateRequest>,
+        certificate: rtk_proto::DeviceCertificate,
+        ledger: rtk_labels::DisclosureLedger,
+        compute: &ComputePool,
+    ) -> Result<()> {
+        let now = self.clock.now();
+        let (row, sealed) = compute
+            .submit(move || {
+                crate::wire::CreateRequest::verify(request, &certificate, &ledger, now)
+            })?
+            .await??;
+        self.create(row, sealed).await
     }
     /// The endpoint provides an MLS-sealed declaration. It is committed with the row as a
     /// durable outbox item; the broker sequences/fans it out using its normal message path.
@@ -347,16 +374,84 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         .await?;
         Ok(())
     }
-    /// The endpoint invokes this when its burn/consent/capability feeds invalidate a source.
-    /// The same authoritative revocation stops the broker and every gateway; there is no timer
-    /// or background poller here. Expiry remains an action-time check even before cleanup.
+    /// Receive a signed invalidation from the creator endpoint. Certificate provenance comes
+    /// from the broker's admitted device history; current loss of authority may itself be the cause.
+    pub async fn invalidate(
+        &self,
+        signed: Signed<crate::wire::InvalidateLink>,
+        certificate: rtk_proto::DeviceCertificate,
+        compute: &ComputePool,
+    ) -> Result<()> {
+        let event = compute
+            .submit(move || {
+                signed.verify(&certificate.device_key)?;
+                if signed.statement.device != certificate.device {
+                    return Err(Error::denied());
+                }
+                Ok::<_, Error>((signed.statement, certificate.principal))
+            })?
+            .await??;
+        let row = self.inspect(event.0.link).await?;
+        if event.0.space != self.space
+            || row.declaration.device != event.0.device
+            || row.declaration.creator != event.1
+        {
+            return Err(Error::denied());
+        }
+        self.end_serving(event.0).await
+    }
+    async fn end_serving(&self, event: crate::wire::InvalidateLink) -> Result<()> {
+        if !matches!(self.restore, rtk_store::RestoreDecision::Serve) {
+            return Err(Error::new(
+                Outcome::JournalUnavailable,
+                "authority restore incomplete",
+            ));
+        }
+        let id = event.link;
+        let mut body = crate::wire::INVALIDATION_PREFIX.to_vec();
+        body.extend_from_slice(&rtk_codec::to_vec(&event)?);
+        let key = DedupKey(rtk_crypto::sha256(&body));
+        rtk_store::commit_journal_first(
+            self.primary,
+            self.authority,
+            JournalKind::Authority,
+            self.lease,
+            (Scope::Space(self.space), key, body),
+            move |tx| {
+                Box::pin(async move {
+                    if tx
+                        .get_sequenced(StateTable::Registers, row_key(id))
+                        .await?
+                        .is_none()
+                    {
+                        return Err(StoreError::Refused(Outcome::NotFound));
+                    }
+                    Ok(())
+                })
+            },
+            &self.apply,
+        )
+        .await?;
+        Ok(())
+    }
+    /// Broker-local feed processing uses the same durable serving-revoked event as the wire path.
     pub async fn revoke_invalidated(&self, id: LinkId, facts: &ActionFacts) -> Result<bool> {
         let row = self.inspect(id).await?;
-        if matches!(
-            row.effective_state(facts, self.clock.now()),
-            State::Burned | State::Revoked
-        ) {
-            self.revoke(id, true, false).await?;
+        if row.effective_state(facts, self.clock.now()) == State::ServingRevoked {
+            let cause = if facts.burned {
+                crate::wire::InvalidationCause::Burn
+            } else if !facts.author_allows {
+                crate::wire::InvalidationCause::AuthorTightening
+            } else {
+                crate::wire::InvalidationCause::CreatorAuthorityLost
+            };
+            self.end_serving(crate::wire::InvalidateLink {
+                link: id,
+                space: self.space,
+                device: row.declaration.device,
+                cause,
+            })
+            .await?;
             Ok(true)
         } else {
             Ok(false)
@@ -425,16 +520,24 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// and ceremony. The committed receipt is the broker's observation, not MLS admission.
     pub async fn finish_ticket(
         &self,
-        grant: crate::ticket::TicketGrant,
+        signed: Signed<crate::wire::ConsumeTicket>,
+        certificate: rtk_proto::DeviceCertificate,
         ip: IpClass,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
-    ) -> Result<crate::ticket::TicketGrant> {
+    ) -> Result<()> {
         if !facts.rate_allowed {
             return Err(Error::new(Outcome::Overloaded, "link rate limit"));
         }
         let mut tx = self.current().await?;
         let now = self.clock.now();
+        let (grant, certificate) = broker
+            .compute
+            .submit(move || {
+                signed.verify(&certificate.device_key)?;
+                Ok::<_, Error>((signed.statement, certificate))
+            })?
+            .await??;
         let id = grant.redemption.link;
         let mut row: LinkRecord = decode(
             &tx.get_sequenced(StateTable::Registers, row_key(id))
@@ -442,10 +545,18 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 .ok_or_else(Error::hidden)?,
         )?;
         row.check(facts, now)?;
-        if grant.expiry <= now
+        let declaration = row.declaration.clone();
+        let digest = broker
+            .compute
+            .submit(move || rtk_proto::tagged_digest("ratatoskr.link.grant/1", &declaration))?
+            .await??;
+        if certificate.device != row.declaration.device
+            || certificate.principal != row.declaration.creator
+            || grant.device != certificate.device
+            || grant.space != self.space
+            || grant.expiry <= now
             || row.pending.as_ref() != Some(&grant.redemption)
-            || grant.declaration_digest
-                != rtk_proto::tagged_digest("ratatoskr.link.grant/1", &row.declaration)?
+            || grant.declaration_digest != digest
         {
             return Err(Error::hidden());
         }
@@ -457,7 +568,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .await?;
         tx.put(gate_key(id), encode(&row.serving_gate())?).await?;
         tx.commit().await?;
-        Ok(grant)
+        Ok(())
     }
     /// Atomically enqueue the receiving endpoint's screened, MLS-sealed message and consume
     /// the per-link quota. The endpoint's screen and current facts precede each deposit.

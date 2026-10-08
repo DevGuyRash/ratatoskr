@@ -158,11 +158,25 @@ pub fn history() -> LabelHistory {
     h
 }
 pub fn ledger_for(plan: &CreationPlan, n: u8) -> DisclosureLedger {
-    let mut ledger = DisclosureLedger::new(space());
-    let mut h = history();
     let event = plan
         .disclosure_event(attempt(n), &effect_key(), &signer())
         .unwrap();
+    ledger_from_event(event)
+}
+pub fn certificate() -> rtk_proto::DeviceCertificate {
+    rtk_proto::DeviceCertificate {
+        principal: creator(),
+        device: device(),
+        device_key: signer().verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: rtk_proto::Admitter::Device(device()),
+        issued_at: NOW,
+    }
+}
+pub fn ledger_from_event(event: rtk_proto::AttemptEvent) -> DisclosureLedger {
+    let mut ledger = DisclosureLedger::new(space());
+    let mut h = history();
     let auth = ledger
         .authorize_intent(
             event,

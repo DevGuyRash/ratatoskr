@@ -47,6 +47,86 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         compute: pool(),
     };
     let f = facts();
+    // Only RCE bytes cross from the separate creator process; the broker never receives its EffectKey.
+    let directory = tempfile::tempdir().unwrap();
+    let frame_path = directory.path().join("create.rce");
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "creator_exports_signed_frame"])
+        .env("RTK_LINKS_CREATION_FRAME", &frame_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let creation_request: rtk_proto::Signed<wire::CreateRequest> =
+        rtk_codec::from_slice(&std::fs::read(frame_path).unwrap()).unwrap();
+    assert!(
+        store
+            .create_request(
+                creation_request.clone(),
+                certificate(),
+                rtk_labels::DisclosureLedger::new(space()),
+                &pool()
+            )
+            .await
+            .is_err()
+    );
+    let projection = ledger_from_event(creation_request.statement.attempt.clone());
+    let mut forged = creation_request.clone();
+    forged.statement.sealed_declaration.push(9);
+    assert!(
+        store
+            .create_request(forged, certificate(), projection.clone(), &pool())
+            .await
+            .is_err()
+    );
+    store
+        .create_request(creation_request, certificate(), projection, &pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.declaration_outbox(id(82)).await.unwrap().unwrap(),
+        vec![82]
+    );
+    assert!(
+        store
+            .serve(request_for_child(), &f, &broker, None)
+            .await
+            .unwrap()
+            .body()
+            .starts_with(b"age-encryption.org")
+    );
+    let invalidation = rtk_proto::Signed::sign(
+        wire::InvalidateLink {
+            link: id(82),
+            space: space(),
+            device: device(),
+            cause: wire::InvalidationCause::AuthorTightening,
+        },
+        &signer(),
+    )
+    .unwrap();
+    let bytes = rtk_codec::to_vec(&invalidation).unwrap();
+    store
+        .invalidate(
+            rtk_codec::from_slice(&bytes).unwrap(),
+            certificate(),
+            &pool(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.inspect(id(82)).await.unwrap().state(NOW),
+        State::ServingRevoked
+    );
+    assert_eq!(
+        store
+            .serve(request_for_child(), &f, &broker, None)
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
     // A crash after the disclosure gate but before row creation cannot expose a live link
     // or a declaration. The same fence and rollback behavior applies on both backends.
     rtk_env::failpoints::set("links.before_create", rtk_env::failpoints::Action::Error);
@@ -197,7 +277,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
                     .await
                     .unwrap()
                     .effective_state(&invalid, NOW),
-                State::Burned
+                State::ServingRevoked
             );
         }
         assert_eq!(
@@ -711,4 +791,34 @@ async fn sqlite_and_postgres_serve_consume_revoke_and_replay() {
     .await
     .unwrap();
     exercise(&primary, &journal).await;
+}
+
+fn request_for_child() -> ServeRequest<'static> {
+    request(82, Method::Get, 0)
+}
+
+#[test]
+fn creator_exports_signed_frame() {
+    let Some(path) = std::env::var_os("RTK_LINKS_CREATION_FRAME") else {
+        return;
+    };
+    let plan = prepare(
+        spec(82, LinkLevel::L1, LinkVerb::View),
+        &authority(),
+        NOW,
+        &registry(),
+    )
+    .unwrap();
+    let event = plan
+        .disclosure_event(attempt(82), &effect_key(), &signer())
+        .unwrap();
+    let ledger = ledger_from_event(event.clone());
+    let row = NewLink::new(
+        plan.activate(&ledger, &effect_key(), NOW).unwrap(),
+        Some(cipher()),
+        None,
+    )
+    .unwrap();
+    let signed = row.into_request(vec![82], event, &signer()).unwrap();
+    std::fs::write(path, rtk_codec::to_vec(&signed).unwrap()).unwrap();
 }
