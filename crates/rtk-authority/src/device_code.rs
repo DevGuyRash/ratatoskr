@@ -16,6 +16,7 @@ use rtk_proto::{
 use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
+pub const DEVICE_CODE_LIFETIME: DurationMs = DurationMs::from_millis(600_000);
 
 /// Display the code only to the enrolling user. It is not written to storage or diagnostics.
 pub struct DeviceCode {
@@ -76,7 +77,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             Some(plan.principal),
             EnrollmentMode::DeviceCode,
             self.clock.now(),
-            DurationMs::from_millis(600_000),
+            DEVICE_CODE_LIFETIME,
             rng,
         )?;
         let mut bytes = [0; 5];
@@ -137,7 +138,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         selection.verify(&public)?;
         let now = self.clock.now();
         if selection.statement.expiry <= now
-            || selection.statement.expiry.saturating_since(now) > DurationMs::from_millis(600_000)
+            || selection.statement.expiry.saturating_since(now) > DEVICE_CODE_LIFETIME
         {
             return Err(missing());
         }

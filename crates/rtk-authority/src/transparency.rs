@@ -55,10 +55,15 @@ impl LogStore for BufferedLeaves {
 pub(crate) fn entry(record: &PrincipalRecord) -> KtEntry {
     KtEntry {
         principal: record.enrollment.credential.statement.principal_id,
-        devices: if record.revoked || !record.revoked_devices.is_empty() {
+        devices: if record.revoked {
             vec![]
         } else {
-            vec![record.enrollment.certificate.statement.clone()]
+            record
+                .devices
+                .iter()
+                .filter(|c| !record.revoked_devices.contains(&c.statement.device))
+                .map(|c| c.statement.clone())
+                .collect()
         },
         custodian_keys: vec![],
         credentials: vec![record.enrollment.credential.statement.clone()],
@@ -209,6 +214,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         for (i, bytes) in new_leaves.iter().enumerate() {
             tx.changes.push(
                 self.db
+                    .change(key("kt-at", &(count + i as u64 + 1))?, &now)
+                    .await?,
+            );
+            tx.changes.push(
+                self.db
                     .change(key("kt-leaf", &(count + i as u64 + 1))?, bytes)
                     .await?,
             );
@@ -226,6 +236,22 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             root_hash: checkpoint.head().root,
         });
         Ok(())
+    }
+    pub(crate) async fn kt_position_after(&self, time: rtk_types::Timestamp) -> Result<u64> {
+        let count: u64 = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
+        for position in 1..=count {
+            let at: rtk_types::Timestamp = self
+                .db
+                .read(key("kt-at", &position)?)
+                .await?
+                .ok_or_else(missing)?;
+            if at > time {
+                return Ok(position);
+            }
+        }
+        count
+            .checked_add(1)
+            .ok_or(Error::Refused(rtk_types::Outcome::Fenced))
     }
     /// Exact VRF lookup; no list/prefix API is provided. Broker bindings apply caller quotas.
     pub async fn kt_lookup(&self, identifier: LookupIdentifier) -> Result<LookupResult> {

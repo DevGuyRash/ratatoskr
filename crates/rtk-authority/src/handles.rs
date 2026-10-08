@@ -242,7 +242,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 handle: normalized.clone(),
                 principal,
                 status: HandleStatus::Active,
-                kt_position: position + 1,
+                kt_position: position
+                    .checked_add(identifiers.len() as u64 + 1)
+                    .ok_or_else(denied)?,
                 forward_until: None,
             };
             tx.changes.push(self.db.change(sk, &normalized).await?);
@@ -285,6 +287,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             organization_initiated: org_initiated,
             at: self.clock.now(),
         };
+        tx.notifications
+            .push(crate::AuthorityNotification::HandleChanged(event.clone()));
         tx.changes.push(
             self.db
                 .change(
@@ -318,11 +322,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         binding.forward_until = None;
         record.forward = None;
         for attr in &mut entry.attributes {
-            if let KtAttribute::Handle(b) = attr {
-                if b.handle == raw {
-                    b.status = HandleStatus::Retired;
-                    b.forward_until = None;
-                }
+            if let KtAttribute::Handle(b) = attr
+                && b.handle == raw
+            {
+                b.status = HandleStatus::Retired;
+                b.forward_until = None;
             }
         }
         tx.changes.push(self.db.change(hk, &record).await?);
@@ -362,10 +366,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .ok_or_else(missing)?;
         let mut entry = self.kt_entry(&principal).await?;
         for a in &mut entry.attributes {
-            if let KtAttribute::Handle(b) = a {
-                if b.handle == request.old_handle {
-                    b.forward_until = binding.forward_until;
-                }
+            if let KtAttribute::Handle(b) = a
+                && b.handle == request.old_handle
+            {
+                b.forward_until = binding.forward_until;
             }
         }
         tx.changes.push(self.db.change(hk, &record).await?);

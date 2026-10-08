@@ -166,3 +166,18 @@ async fn expired_ticket_wrong_proof_and_duplicate_device_are_refused() {
         Outcome::NotAdmitted
     );
 }
+
+#[tokio::test]
+async fn root_authorized_rotation_fences_old_service_configuration() {
+    let mut f=Fixture::new();let p=Arc::new(SqlitePrimaryStore::in_memory().unwrap());let j=Arc::new(SqliteJournalStore::in_memory().unwrap());
+    let old=f.open(p.clone(),j.clone()).await;
+    let next=SigningKey::generate(&mut f.rng,KeyClass::IdentityAuthority);
+    rtk_crypto::KeyStore::put_signing_key(f.keys.as_ref(),"authority",&next).unwrap();
+    let mut config=f.config.statement.clone();config.version+=1;
+    config.authority=rtk_identity::IdentityAuthorityKeyCertificate::sign(config.org,next.verifying_key(),f.clock.now(),f.clock.now().saturating_add(DurationMs::from_days(365)),&f.root_signer).unwrap();
+    f.config=Signed::sign(config,&f.root_signer).unwrap();
+    let current=f.open(p,j).await;
+    let plan=f.plan(6,PrincipalKind::Agent);let command=f.command(IssueTicket {plan,mode:EnrollmentMode::OrgManaged,lifetime:DurationMs::from_hours(1)});
+    let error=old.issue_ticket(command.clone(),&mut f.rng).await.err().unwrap();assert_eq!(error.outcome(),Outcome::PolicyInputStale);
+    current.issue_ticket(command,&mut f.rng).await.unwrap();
+}

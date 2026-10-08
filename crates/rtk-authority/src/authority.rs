@@ -22,6 +22,8 @@ use std::{collections::BTreeSet, sync::Arc};
 /// Root-certified namespace and the exact operator keys authorized to manage this authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgConfiguration {
+    /// Root-signed monotonic configuration version, including routine authority-key rotation.
+    pub version: u64,
     pub org: OrgId,
     pub namespace: String,
     pub operators: Vec<VerifyingKey>,
@@ -91,6 +93,35 @@ pub struct PrincipalRecord {
     pub revoked_devices: BTreeSet<DeviceId>,
     pub reissued_from: Option<PrincipalId>,
     pub high_risk_withheld_until: Option<Timestamp>,
+    /// Signed device admissions, including subsequently revoked devices.
+    pub devices: Vec<Signed<DeviceCertificate>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthorityNotification {
+    Enrolled(Box<EnrollmentResult>),
+    DeviceAdded(Box<Signed<DeviceCertificate>>),
+    HandleChanged(crate::HandleEvent),
+    Reidentified(crate::ReissueNotice),
+}
+/// Cursor pages advance even across journal entries containing no public notifications.
+/// Broker fanout persists `next_cursor` only after applying the complete page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityFeed {
+    pub next_cursor: u64,
+    pub events: Vec<(u64, rtk_proto::AuthorityEvent)>,
+    pub notifications: Vec<(u64, AuthorityNotification)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAdmissionProof {
+    pub certificate_digest: [u8; 32],
+}
+impl Statement for DeviceAdmissionProof {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.authority.device-admission-proof",
+            KeyClass::Device,
+        )
+    }
 }
 
 /// One org authority. Storage types are the repository's existing backend seam.
@@ -148,7 +179,18 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let configuration_key = key("configuration", &())?;
         let mut tx = db.begin().await?;
         match db.read::<OrgConfiguration>(configuration_key).await? {
-            Some(old) if old != config => return Err(denied()),
+            Some(old) if old != config => {
+                if config.version <= old.version
+                    || old.org != config.org
+                    || old.namespace != config.namespace
+                    || config.authority.issued_at < old.authority.issued_at
+                {
+                    return Err(denied());
+                }
+                tx.changes
+                    .push(db.change(configuration_key, &config).await?);
+                db.commit(tx).await?;
+            }
             Some(_) => (),
             None => {
                 tx.changes
@@ -177,6 +219,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         Ok(self.db.journal.head(self.db.scope).await?)
     }
     pub(crate) async fn sign<T: Statement + Send + 'static>(&self, value: T) -> Result<Signed<T>> {
+        if self
+            .db
+            .read::<OrgConfiguration>(key("configuration", &())?)
+            .await?
+            .as_ref()
+            != Some(&self.config)
+        {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
         self.config.authority.verify(&self.root, self.clock.now())?;
         let keys = self.keys.clone();
         let name = self.authority_key.clone();
@@ -193,6 +244,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         tx: &mut Transaction,
     ) -> Result<T> {
         let c = &command.statement;
+        if self
+            .db
+            .read::<OrgConfiguration>(key("configuration", &())?)
+            .await?
+            .as_ref()
+            != Some(&self.config)
+        {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
         let now = self.clock.now();
         if c.org != self.config.org
             || !self.config.operators.contains(&c.signer)
@@ -259,6 +319,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 request.plan.kind,
                 PrincipalKind::Agent | PrincipalKind::Service
             )
+        {
+            return Err(denied());
+        }
+        if (request.mode == EnrollmentMode::HumanFirstDevice)
+            != (request.plan.kind == PrincipalKind::Human)
         {
             return Err(denied());
         }
@@ -390,6 +455,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let pk = key("principal", &plan.principal)?;
         let dk = key("device", &certificate.statement.device)?;
         let public_key = key("device-public-key", &certificate.statement.device_key)?;
+        if plan
+            .controllers
+            .keys()
+            .contains(&rtk_proto::KeyMaterial::Ed25519(
+                certificate.statement.device_key,
+            ))
+        {
+            return Err(denied());
+        }
         if self.db.raw(pk).await?.is_some()
             || self.db.raw(dk).await?.is_some()
             || self.db.raw(public_key).await?.is_some()
@@ -429,6 +503,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             revoked_devices: BTreeSet::new(),
             reissued_from: None,
             high_risk_withheld_until: None,
+            devices: vec![result.certificate.clone()],
         };
         if let Some(notice) = self
             .db
@@ -453,6 +528,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         tx.changes.push(self.db.change(dk, &plan.principal).await?);
         tx.changes
             .push(self.db.change(public_key, &plan.principal).await?);
+        tx.notifications
+            .push(AuthorityNotification::Enrolled(Box::new(result.clone())));
         Ok(result)
     }
     pub async fn principal(&self, principal: PrincipalId) -> Result<PrincipalRecord> {
@@ -479,7 +556,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(missing());
         }
-        Ok(record.enrollment.certificate.statement.device_key)
+        record
+            .devices
+            .iter()
+            .find(|c| c.statement.device == device)
+            .map(|c| c.statement.device_key)
+            .ok_or_else(missing)
     }
     pub async fn authenticate_device(
         &self,
@@ -502,6 +584,67 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         max: usize,
     ) -> Result<Vec<(u64, rtk_proto::AuthorityEvent)>> {
         self.db.feed(from, max).await
+    }
+    pub async fn authority_feed(&self, from: u64, max: usize) -> Result<AuthorityFeed> {
+        self.db.notifications(from, max).await
+    }
+    /// Receives an authorized device-set admission. Native clients perform the off-broker
+    /// linking ceremony; this boundary verifies both admitting signature and new-device PoP.
+    pub async fn add_device(
+        &self,
+        certificate: Signed<DeviceCertificate>,
+        proof: Signed<DeviceAdmissionProof>,
+    ) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let c = &certificate.statement;
+        let pk = key("principal", &c.principal)?;
+        let mut record: PrincipalRecord = self.db.read(pk).await?.ok_or_else(missing)?;
+        if record.revoked
+            || self.clock.now() >= record.enrollment.credential.statement.expiry
+            || c.issued_at > self.clock.now()
+        {
+            return Err(missing());
+        }
+        let signer = match c.admitted_by {
+            Admitter::Device(d) if record.devices.iter().any(|c| c.statement.device == d) => {
+                self.active_device(d).await?
+            }
+            Admitter::RecoverySigner(p) if p == c.principal => {
+                record.recovery_key.ok_or_else(missing)?
+            }
+            _ => return Err(denied()),
+        };
+        certificate.verify(&signer)?;
+        proof.verify(&c.device_key)?;
+        if proof.statement.certificate_digest
+            != rtk_proto::tagged_digest("ratatoskr.authority.device-certificate", &certificate)?
+        {
+            return Err(denied());
+        }
+        let dk = key("device", &c.device)?;
+        let kk = key("device-public-key", &c.device_key)?;
+        if self.db.raw(dk).await?.is_some() || self.db.raw(kk).await?.is_some() {
+            return Err(Error::Refused(Outcome::DeviceDuplicate));
+        }
+        let mut entry = self.kt_entry(&record).await?;
+        entry.devices.push(c.clone());
+        record.devices.push(certificate.clone());
+        tx.changes.push(self.db.change(pk, &record).await?);
+        tx.changes.push(self.db.change(dk, &c.principal).await?);
+        tx.changes.push(self.db.change(kk, &c.principal).await?);
+        tx.notifications
+            .push(AuthorityNotification::DeviceAdded(Box::new(certificate)));
+        self.stage_kt(
+            &mut tx,
+            vec![(
+                rtk_kt::LookupIdentifier::Principal(
+                    record.enrollment.credential.statement.principal_id,
+                ),
+                entry,
+            )],
+        )
+        .await?;
+        self.db.commit(tx).await
     }
 }
 pub const DEVICE_AUTHENTICATION: StatementClass = StatementClass::new(

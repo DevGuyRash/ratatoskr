@@ -10,6 +10,7 @@ use rtk_types::*;
 use std::{num::NonZeroUsize, sync::Arc};
 
 pub struct Fixture {
+    pub root_signer: SigningKey,
     pub keys: Arc<MemoryKeyStore>,
     pub root: OrgRoot,
     pub config: Signed<OrgConfiguration>,
@@ -33,6 +34,7 @@ impl Fixture {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
         let config = Signed::sign(
             OrgConfiguration {
+                version: 1,
                 org,
                 namespace: "example.org".into(),
                 operators: vec![operator.verifying_key()],
@@ -51,6 +53,7 @@ impl Fixture {
         Self {
             keys,
             root: OrgRoot::new(org, root_key.verifying_key()),
+            root_signer: root_key,
             config,
             operator,
             clock,

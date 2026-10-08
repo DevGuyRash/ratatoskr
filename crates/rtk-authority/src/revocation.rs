@@ -46,6 +46,19 @@ pub struct ReissueVeto {
     pub new: PrincipalId,
     pub device: DeviceId,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReissueVeto {
+    pub old: PrincipalId,
+    pub new: PrincipalId,
+}
+impl Statement for RecoveryReissueVeto {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.authority.recovery-reissue-veto",
+            KeyClass::RecoverySigner,
+        )
+    }
+}
 impl Statement for ReissueVeto {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.authority.reissue-veto", KeyClass::Device)
@@ -60,7 +73,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.commit(tx).await?;
         Ok(event)
     }
-    async fn stage_revocation(
+    pub(crate) async fn stage_revocation(
         &self,
         action: Revoke,
         tx: &mut Transaction,
@@ -83,27 +96,33 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             RevocationTarget::Principal(_) => {
                 record.revoked = true;
                 entry.devices.clear();
+                entry.custodian_keys.clear();
                 if let Some(handle) = &record.enrollment.credential.statement.handle {
                     self.retire_handle(handle, tx, &mut entry).await?;
                     ids.push(rtk_kt::LookupIdentifier::Handle(handle.clone()));
                 }
             }
             RevocationTarget::Device { device, .. } => {
-                if record.enrollment.certificate.statement.device != *device {
+                if !record.devices.iter().any(|c| c.statement.device == *device) {
                     return Err(missing());
                 }
                 record.revoked_devices.insert(*device);
                 entry.devices.retain(|d| d.device != *device);
+                entry.custodian_keys.retain(|c| c.device != *device);
             }
             RevocationTarget::ExternalBinding { key: binding, .. } => {
                 let mut found = false;
                 for attr in &mut entry.attributes {
-                    if let rtk_kt::KtAttribute::ExternalKeyRole(b) = attr {
-                        if b.key_fingerprint == binding.0 {
-                            b.revoked_at =
-                                Some(entry_position(self.db.read(key("kt-count", &())?).await?)?);
-                            found = true;
-                        }
+                    if let rtk_kt::KtAttribute::ExternalKeyRole(b) = attr
+                        && b.key_fingerprint == binding.0
+                    {
+                        b.revoked_at =
+                            Some(entry_position(self.db.read(key("kt-count", &())?).await?)?);
+                        b.compromised_since = match action.compromised_since {
+                            Some(time) => Some(self.kt_position_after(time).await?),
+                            None => None,
+                        };
+                        found = true;
                     }
                 }
                 if !found {
@@ -203,6 +222,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .change(key("reissue", &notice.new)?, &notice)
                 .await?,
         );
+        tx.notifications
+            .push(crate::AuthorityNotification::Reidentified(notice.clone()));
         self.db.commit(tx).await?;
         Ok((
             IssuedTicket {
@@ -217,9 +238,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.read(key("reissue", &principal)?).await
     }
     pub async fn veto_reissue(&self, veto: Signed<ReissueVeto>) -> Result<()> {
-        let mut tx = self.db.begin().await?;
+        let tx = self.db.begin().await?;
         let request = &veto.statement;
-        let mut notice: ReissueNotice = self
+        let notice: ReissueNotice = self
             .db
             .read(key("reissue", &request.new)?)
             .await?
@@ -233,34 +254,70 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if notice.old != request.old
             || self.clock.now() >= notice.objection_until
             || old.revoked_devices.contains(&request.device)
-            || old.enrollment.certificate.statement.device != request.device
+            || !old
+                .devices
+                .iter()
+                .any(|c| c.statement.device == request.device)
         {
             return Err(denied());
         }
-        veto.verify(&old.enrollment.certificate.statement.device_key)?;
+        let public = old
+            .devices
+            .iter()
+            .find(|c| c.statement.device == request.device)
+            .map(|c| c.statement.device_key)
+            .ok_or_else(missing)?;
+        veto.verify(&public)?;
+        self.apply_reissue_veto(notice, tx).await
+    }
+    pub async fn veto_reissue_by_recovery(&self, veto: Signed<RecoveryReissueVeto>) -> Result<()> {
+        let tx = self.db.begin().await?;
+        let notice: ReissueNotice = self
+            .db
+            .read(key("reissue", &veto.statement.new)?)
+            .await?
+            .ok_or_else(missing)?;
+        let old: PrincipalRecord = self
+            .db
+            .read(key("principal", &veto.statement.old)?)
+            .await?
+            .ok_or_else(missing)?;
+        if notice.old != veto.statement.old || self.clock.now() >= notice.objection_until {
+            return Err(denied());
+        }
+        veto.verify(&old.recovery_key.ok_or_else(missing)?)?;
+        self.apply_reissue_veto(notice, tx).await
+    }
+    async fn apply_reissue_veto(
+        &self,
+        mut notice: ReissueNotice,
+        mut tx: Transaction,
+    ) -> Result<()> {
         notice.vetoed = true;
         tx.changes.push(
             self.db
-                .change(key("reissue", &request.new)?, &notice)
+                .change(key("reissue", &notice.new)?, &notice)
                 .await?,
         );
-        if let Some(mut replacement) = self
-            .db
-            .read::<PrincipalRecord>(key("principal", &request.new)?)
-            .await?
-        {
-            replacement.revoked = true;
-            tx.changes.push(
-                self.db
-                    .change(key("principal", &request.new)?, &replacement)
-                    .await?,
-            );
+        if self.db.raw(key("principal", &notice.new)?).await?.is_some() {
+            self.stage_revocation(
+                Revoke {
+                    id: RevocationId::from_bytes(*notice.new.as_bytes()),
+                    target: RevocationTarget::Principal(notice.new),
+                    compromised_since: None,
+                },
+                &mut tx,
+            )
+            .await?;
         }
+        tx.notifications
+            .push(crate::AuthorityNotification::Reidentified(notice));
         self.db.commit(tx).await
     }
     pub async fn require_high_risk_identity(&self, principal: PrincipalId) -> Result<()> {
         let record = self.principal(principal).await?;
         if record.revoked
+            || self.clock.now() >= record.enrollment.credential.statement.expiry
             || record
                 .high_risk_withheld_until
                 .is_some_and(|t| self.clock.now() < t)

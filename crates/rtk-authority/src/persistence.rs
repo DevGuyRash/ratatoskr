@@ -31,6 +31,7 @@ pub(crate) struct Change {
 pub(crate) struct Transaction {
     pub changes: Vec<Change>,
     pub events: Vec<rtk_proto::AuthorityEvent>,
+    pub notifications: Vec<crate::AuthorityNotification>,
 }
 fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &JournalEntry) -> ApplyFuture<'a> {
     // Decode before constructing the future to avoid tying its lifetime to `entry`.
@@ -101,6 +102,7 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
                 after: Some(encode(&next)?),
             }],
             events: vec![],
+            notifications: vec![],
         })
     }
     pub async fn sync(&self) -> Result<()> {
@@ -173,5 +175,36 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
             result.extend(record.events.into_iter().map(|v| (e.position(), v)));
         }
         Ok(result)
+    }
+    pub async fn notifications(&self, from: u64, max: usize) -> Result<crate::AuthorityFeed> {
+        if max == 0 || max > 128 {
+            return Err(Error::Refused(Outcome::Malformed));
+        }
+        let entries = self.journal.read_from(self.scope, from.max(1), max).await?;
+        let mut page = crate::AuthorityFeed {
+            next_cursor: from.max(1),
+            events: vec![],
+            notifications: vec![],
+        };
+        for entry in entries {
+            let record: Transaction = decode(entry.body())?;
+            page.next_cursor = entry
+                .position()
+                .checked_add(1)
+                .ok_or(Error::Refused(Outcome::Fenced))?;
+            page.events.extend(
+                record
+                    .events
+                    .into_iter()
+                    .map(|event| (entry.position(), event)),
+            );
+            page.notifications.extend(
+                record
+                    .notifications
+                    .into_iter()
+                    .map(|event| (entry.position(), event)),
+            );
+        }
+        Ok(page)
     }
 }
