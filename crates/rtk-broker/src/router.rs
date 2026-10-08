@@ -41,6 +41,20 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Clone)]
 pub struct Authority(pub(crate) Arc<dyn AuthorityOps>);
 
+/// One applied authority transition, suitable for a hosted service's durable replay cursor.
+#[derive(Clone, Debug)]
+pub struct CommittedAuthority {
+    pub head: rtk_proto::JournalHead,
+    pub change: AuthorityChange,
+}
+
+/// The core authority events and the broker's certified enrollment status extension.
+#[derive(Clone, Debug)]
+pub enum AuthorityChange {
+    Core(rtk_proto::AuthorityEvent),
+    PrincipalStatus(rtk_proto::Signed<crate::wire::PrincipalStatus>),
+}
+
 impl std::fmt::Debug for Authority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Authority")
@@ -56,12 +70,36 @@ pub(crate) trait AuthorityOps: Send + Sync {
     ) -> Pending<'_, BrokerResult<AuthorityAck>>;
     fn state(
         &self,
-        space: SpaceId,
+        scope: rtk_proto::Scope,
         key: rtk_proto::DedupKey,
     ) -> Pending<'_, BrokerResult<Option<Vec<u8>>>>;
+    fn committed(
+        &self,
+        scope: rtk_proto::Scope,
+        after: u64,
+        max: usize,
+    ) -> Pending<'_, BrokerResult<Vec<CommittedAuthority>>>;
 }
 
 impl Authority {
+    /// Replay up to 128 applied transitions after `after`. Services persist their last
+    /// processed head and resume after restart, including when several objects changed in
+    /// the same category. A scope awaiting journal repair is refused until it is applied.
+    pub async fn committed(
+        &self,
+        scope: rtk_proto::Scope,
+        after: u64,
+        max: usize,
+    ) -> BrokerResult<Vec<CommittedAuthority>> {
+        self.0.committed(scope, after, max.clamp(1, 128)).await
+    }
+
+    /// Revocation state for a device, principal, secret or external-key binding. A failed
+    /// lookup is not a negative answer; callers must keep the affected operation closed.
+    pub async fn revoked(&self, target: rtk_proto::RevocationTarget) -> BrokerResult<bool> {
+        let (scope, key) = crate::journal::revocation_state(&target);
+        Ok(self.0.state(scope, key).await?.is_some())
+    }
     /// End `link` of `space` (`revoked` or `expired`). The space must be one this broker
     /// sequences; any other is the uniform not-found.
     pub async fn end_link(
@@ -100,7 +138,10 @@ impl Authority {
     /// How `link` of `space` ended, if it did.
     pub async fn link_ended(&self, space: SpaceId, link: LinkId) -> BrokerResult<Option<LinkEnd>> {
         self.0
-            .state(space, crate::journal::link_ended_key(link))
+            .state(
+                rtk_proto::Scope::Space(space),
+                crate::journal::link_ended_key(link),
+            )
             .await?
             .map(|bytes| crate::wire::decode(&bytes))
             .transpose()
@@ -114,7 +155,7 @@ impl Authority {
     ) -> BrokerResult<Option<RegistrationKind>> {
         self.0
             .state(
-                space,
+                rtk_proto::Scope::Space(space),
                 crate::journal::registration_removed_key(registration),
             )
             .await?
@@ -244,5 +285,6 @@ pub trait FrameSink: Send + Sync {
         &self,
         device: DeviceId,
         frames: Vec<Frame>,
+        authority: Authority,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
 }

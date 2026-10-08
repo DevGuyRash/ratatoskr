@@ -209,14 +209,55 @@ where
 
     fn state(
         &self,
-        space: SpaceId,
+        scope: Scope,
         key: rtk_proto::DedupKey,
     ) -> crate::router::Pending<'_, BrokerResult<Option<Vec<u8>>>> {
+        Box::pin(async move { self.0.journals.authority_state(scope, key).await })
+    }
+
+    fn committed(
+        &self,
+        scope: Scope,
+        after: u64,
+        max: usize,
+    ) -> crate::router::Pending<'_, BrokerResult<Vec<crate::router::CommittedAuthority>>> {
         Box::pin(async move {
-            self.0
+            self.0.journals.require_not_fail_closed()?;
+            self.0.journals.settle(scope).await?;
+            let head = self
+                .0
                 .journals
-                .authority_state(Scope::Space(space), key)
-                .await
+                .primary
+                .applied_head(rtk_store::JournalKind::Authority, scope)
+                .await?;
+            if after >= head.position {
+                return Ok(Vec::new());
+            }
+            let entries = self
+                .0
+                .journals
+                .authority
+                .read_from(scope, after + 1, max)
+                .await?;
+            entries
+                .into_iter()
+                .take_while(|entry| entry.position() <= head.position)
+                .map(|entry| {
+                    let change = if let Ok(record) =
+                        decode::<crate::wire::PrincipalStatusSubmit>(entry.body())
+                    {
+                        crate::router::AuthorityChange::PrincipalStatus(record.status)
+                    } else {
+                        crate::router::AuthorityChange::Core(
+                            crate::journal::authority_record(entry.body())?.0,
+                        )
+                    };
+                    Ok(crate::router::CommittedAuthority {
+                        head: entry.head(),
+                        change,
+                    })
+                })
+                .collect()
         })
     }
 }

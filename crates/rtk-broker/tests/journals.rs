@@ -66,6 +66,7 @@ impl rtk_broker::FrameSink for Everything {
         &self,
         _: rtk_types::DeviceId,
         _: Vec<rtk_proto::Frame>,
+        _: rtk_broker::Authority,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { true })

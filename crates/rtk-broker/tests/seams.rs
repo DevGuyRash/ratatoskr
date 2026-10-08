@@ -198,6 +198,39 @@ impl rtk_broker::FrameService for Revocable {
         Box::pin(async move {
             let (space, id): (SpaceId, [u8; 16]) =
                 rtk_codec::from_slice(&request.frame.body).unwrap();
+            if request.frame.op == "registration.replay" {
+                let mut after = 0;
+                let mut found = None;
+                loop {
+                    let events = request
+                        .authority
+                        .committed(rtk_proto::Scope::Space(space), after, 1)
+                        .await
+                        .unwrap();
+                    if events.is_empty() {
+                        break;
+                    }
+                    for event in events {
+                        after = event.head.position;
+                        if matches!(event.change, rtk_broker::AuthorityChange::Core(rtk_proto::AuthorityEvent::RegistrationRemoved { registration, .. }) if registration.as_bytes() == &id)
+                        {
+                            found = Some(event.head.position);
+                        }
+                    }
+                }
+                let state = request
+                    .authority
+                    .registration_removed(space, rtk_types::RegistrationId::from_bytes(id))
+                    .await
+                    .unwrap();
+                assert_eq!(state.is_some(), found.is_some());
+                return vec![Frame {
+                    cap: request.frame.cap,
+                    op: "replayed".into(),
+                    corr: 0,
+                    body: rtk_codec::to_vec(&found).unwrap(),
+                }];
+            }
             let acked = match request.frame.op.as_str() {
                 "link.revoke" => {
                     request
@@ -257,6 +290,7 @@ async fn hosted_authority(env: Env) {
         services: vec![
             (l1.clone(), "link.revoke", service.clone()),
             (l1.clone(), "registration.remove", service.clone()),
+            (l1.clone(), "registration.replay", service.clone()),
         ],
         ..Start::default()
     };
@@ -299,6 +333,11 @@ async fn hosted_authority(env: Env) {
     let reply = owner.call_frame(frame).await;
     let removed: Option<u64> = rtk_codec::from_slice(&reply.body).unwrap();
     assert!(removed.is_some());
+    let other_registration = random16();
+    let frame = call(&mut owner, "registration.remove", space, other_registration);
+    let reply = owner.call_frame(frame).await;
+    let other_removed: Option<u64> = rtk_codec::from_slice(&reply.body).unwrap();
+    assert!(other_removed.is_some());
     let elsewhere = call(
         &mut owner,
         "link.revoke",
@@ -319,11 +358,23 @@ async fn hosted_authority(env: Env) {
             )],
         )
         .await;
-    assert_eq!(journaled, 3, "the policy, the link's end and the removal");
+    assert_eq!(journaled, 4, "the policy, the link's end and both removals");
     owner.close().await;
     broker.stop().await;
 
     let broker = env.start(start()).await;
+    let mut owner =
+        Client::connect_offering(broker.addr, &env.ca, &owner_id, std::slice::from_ref(&l1)).await;
+    for (id, position) in [(registration, removed), (other_registration, other_removed)] {
+        let frame = call(&mut owner, "registration.replay", space, id);
+        let reply = owner.call_frame(frame).await;
+        assert_eq!(
+            rtk_codec::from_slice::<Option<u64>>(&reply.body).unwrap(),
+            position,
+            "every independent removal survives service replay"
+        );
+    }
+    owner.close().await;
     let https = Https::new(broker.addr, &env.ca);
     assert_eq!(
         https
@@ -557,6 +608,7 @@ impl FrameSink for Recorder {
         &self,
         device: DeviceId,
         frames: Vec<Frame>,
+        _: rtk_broker::Authority,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
             if self.hang {

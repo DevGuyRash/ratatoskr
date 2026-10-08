@@ -810,6 +810,24 @@ pub(crate) fn revoked_principal_key() -> rtk_proto::DedupKey {
     state_key("revoked-principal", &[])
 }
 
+pub(crate) fn revocation_state(target: &RevocationTarget) -> (Scope, rtk_proto::DedupKey) {
+    let key = match target {
+        RevocationTarget::Device { device, .. } => revoked_device_key(*device),
+        RevocationTarget::Principal(_) => revoked_principal_key(),
+        RevocationTarget::Secret { handle, .. } => state_key("revoked-secret", handle.as_bytes()),
+        RevocationTarget::ExternalBinding { key, .. } => {
+            state_key("revoked-binding", key.as_bytes())
+        }
+    };
+    let scope = match target {
+        RevocationTarget::Device { principal, .. }
+        | RevocationTarget::ExternalBinding { principal, .. }
+        | RevocationTarget::Principal(principal) => Scope::Principal(*principal),
+        RevocationTarget::Secret { space, .. } => Scope::Space(*space),
+    };
+    (scope, key)
+}
+
 /// The state key of a space's current broker-enforced policy.
 pub(crate) fn policy_key() -> rtk_proto::DedupKey {
     state_key("policy", &[])
@@ -918,16 +936,7 @@ fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> A
         }
         match &event {
             AuthorityEvent::Revocation { target, at, .. } => {
-                let key = match target {
-                    RevocationTarget::Device { device, .. } => revoked_device_key(*device),
-                    RevocationTarget::Principal(_) => revoked_principal_key(),
-                    RevocationTarget::Secret { handle, .. } => {
-                        state_key("revoked-secret", handle.as_bytes())
-                    }
-                    RevocationTarget::ExternalBinding { key, .. } => {
-                        state_key("revoked-binding", key.as_bytes())
-                    }
-                };
+                let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
             }
             AuthorityEvent::Burn(notice) => {
@@ -975,12 +984,10 @@ fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> A
                 tx.put(state_key("device-removed", device.as_bytes()), Vec::new())
                     .await
             }
-            other => {
-                // Every other category is retained as the latest event of its kind, so the
-                // derived view holds what restore needs to rebuild it.
-                let label = format!("latest:{:?}", other.category());
-                tx.put(state_key(&label, &[]), entry.body().to_vec()).await
-            }
+            // Hosted services replay every event through Authority::committed. The journal
+            // retains independent objects and their ordering; a latest-per-category row
+            // cannot represent that state and must not be treated as a restore projection.
+            _ => Ok(()),
         }
     })
 }

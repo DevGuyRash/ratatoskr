@@ -109,7 +109,7 @@ async fn pump<P, J>(
         };
         if !frames.is_empty() {
             let delivered = tokio::select! {
-                delivered = pool.run(&key, sink.deliver(device, frames)) => delivered,
+                delivered = pool.run(&key, sink.deliver(device, frames, crate::context::authority(&shared))) => delivered,
                 () = session.closer.closed() => break Outcome::Failed,
                 () = shared.cancel.cancelled() => break Outcome::Failed,
             };
