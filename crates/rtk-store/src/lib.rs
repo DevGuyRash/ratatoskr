@@ -102,6 +102,8 @@ pub enum StoreError {
     CommitUnknown,
     /// The endpoint transaction committed; only WAL cleanup failed or was busy. Do not
     /// retry the mutation. A subsequent transaction (including a read) retries the cleanup.
+    /// `HasOutcome` reports `outcome-unknown` for the incomplete operation, never `failed`;
+    /// matching this variant additionally establishes that the transaction committed.
     #[error("committed; endpoint WAL checkpoint pending")]
     CommittedCheckpointPending,
     /// E1 exactly-once is unavailable on asynchronous replication (§19).
@@ -143,14 +145,13 @@ impl HasOutcome for StoreError {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
             },
             Self::Unavailable => Outcome::JournalUnavailable,
-            Self::CommitUnknown => Outcome::OutcomeUnknown { reason: None },
+            Self::CommitUnknown | Self::CommittedCheckpointPending => {
+                Outcome::OutcomeUnknown { reason: None }
+            }
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            // For CommittedCheckpointPending this is the cleanup's outcome, not the write's.
-            Self::Invalid(_) | Self::Backend(_) | Self::CommittedCheckpointPending => {
-                Outcome::Failed
-            }
+            Self::Invalid(_) | Self::Backend(_) => Outcome::Failed,
         }
     }
 }

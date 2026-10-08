@@ -139,7 +139,8 @@ fn reopening_an_existing_endpoint_tightens_legacy_wal_and_shm_permissions() {
 }
 
 #[test]
-fn checkpoint_failure_after_commit_is_definite_and_names_the_committed_write() {
+fn checkpoint_failure_after_commit_is_outcome_unknown_and_preserves_the_write() {
+    use rtk_types::{HasOutcome, Outcome};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("busy.db");
     let store = EndpointStore::open(&path).unwrap();
@@ -165,10 +166,10 @@ fn checkpoint_failure_after_commit_is_definite_and_names_the_committed_write() {
         .map_err(sql)?;
         Ok(())
     });
-    assert!(matches!(
-        result,
-        Err(StoreError::CommittedCheckpointPending)
-    ));
+    let error = result.unwrap_err();
+    assert!(matches!(error, StoreError::CommittedCheckpointPending));
+    assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+    assert_eq!(error.outcome().to_string(), "outcome-unknown");
     reader.execute_batch("ROLLBACK").unwrap();
     assert_eq!(
         store
