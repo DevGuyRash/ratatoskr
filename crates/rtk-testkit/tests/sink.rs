@@ -62,6 +62,11 @@ async fn delay_holds_the_response_after_recording_the_delivery() {
             _ = sink.wait_for(1, WAIT) => {}
         }
         tokio::time::advance(delay - Duration::from_millis(1)).await;
+        // Let an early reply cross the real TLS socket while Tokio time stays frozen.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_pending(&mut sending).await;
         // Tokio rounds timer deadlines up to a millisecond: cross the budget strictly.
         tokio::time::advance(Duration::from_millis(2)).await;
@@ -94,7 +99,14 @@ async fn slow_reply_sends_headers_at_once_and_trickles_the_body() {
                 std::future::poll_fn(|cx| std::pin::Pin::new(response.body_mut()).poll_frame(cx));
             tokio::pin!(next);
             assert_pending(&mut next).await;
-            tokio::time::advance(every + Duration::from_millis(1)).await;
+            tokio::time::advance(every - Duration::from_millis(1)).await;
+            // Give any prematurely released chunk time to reach the real client.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_pending(&mut next).await;
+            tokio::time::advance(Duration::from_millis(2)).await;
             let frame = next.await.unwrap().unwrap();
             assert_eq!(frame.into_data().unwrap().as_ref(), b".");
         }
