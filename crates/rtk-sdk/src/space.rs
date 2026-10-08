@@ -296,6 +296,20 @@ pub struct JoinOffer {
     pub certificate: Signed<DeviceCertificate>,
 }
 
+/// What `rtk dm` opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectSpace {
+    /// The pair's most recent direct space, reused.
+    Existing(SpaceId),
+    /// A new direct space and the invitation for the peer.
+    Created {
+        /// The space.
+        space: SpaceId,
+        /// The invitation the peer answers.
+        invitation: Signed<Invitation>,
+    },
+}
+
 /// The invitee manifest's decision on an invitation (§12.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JoinDecision {
@@ -405,6 +419,26 @@ impl Endpoint {
     ) -> Result<SpaceId> {
         self.run_changed(move |ctx| create_space(ctx, template, kind))
             .await
+    }
+
+    /// `rtk dm <peer>` (§6.11): the pair's most recent direct space, or, when there is none or
+    /// `new` asks for another (one per topic), a new direct space from the signed `direct`
+    /// template with the invitation the peer answers under its `contact` consent (allow: a
+    /// join-consent; ask: its airlock; deny: `declined-by-recipient-policy`).
+    pub async fn open_direct(
+        &self,
+        template: TemplateDocument,
+        peer: PrincipalId,
+        new: bool,
+    ) -> Result<DirectSpace> {
+        if !new && let Some(space) = self.direct_space(peer).await? {
+            return Ok(DirectSpace::Existing(space));
+        }
+        let space = self
+            .create_space(template, SpaceKind::Direct { peer })
+            .await?;
+        let invitation = self.invite(space, peer).await?;
+        Ok(DirectSpace::Created { space, invitation })
     }
 
     /// The most recent active direct space with `peer`, if one exists (`rtk dm` reuses it,
@@ -944,12 +978,17 @@ fn admission_consent(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<rtk_proto
     };
     let kind = identity.credential.statement.kind;
     // Without a manifest the §12.9 defaults apply; an agent's allowances also need its
-    // operator's policy (F3).
+    // operator's policy (F3). Opening a direct space is contact from the inviter (§6.11);
+    // anything else is admission to a space.
+    let action = match invitation.policy.kind {
+        SpaceKind::Direct { .. } => ConsentAction::Contact,
+        SpaceKind::Group | SpaceKind::Solo => ConsentAction::Admission,
+    };
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     let result = rtk_policy::evaluate_private_consent(
         ctx.now,
         manifest.as_ref(),
-        ConsentAction::Admission,
+        action,
         &world,
         kind,
         policy.as_ref(),

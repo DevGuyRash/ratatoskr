@@ -69,7 +69,7 @@ pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus};
 pub use rejoin::{RejoinState, StartupState};
 pub use space::{
-    Invitation, JoinDecision, JoinOffer, MembershipChanges, PendingAdmission, SpaceInfo, SpaceKind,
-    SpaceState, Welcome,
+    DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges, PendingAdmission,
+    SpaceInfo, SpaceKind, SpaceState, Welcome,
 };
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};
