@@ -640,7 +640,7 @@ impl World {
                 }),
             );
         }
-        self.capture("restore-report", &format!("{actual:?}"))?;
+        self.capture("restore-report", &crate::trace::restore_result(actual))?;
         Ok(serving)
     }
     fn revocation(&mut self) -> Result<(), Error> {

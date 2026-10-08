@@ -318,3 +318,133 @@ proptest! {
         prop_assert!(check_trace(&[record],&ReplaySecrets::new()).is_err());
     }
 }
+
+#[test]
+fn restore_trace_uses_explicit_stable_failure_codes() {
+    use rtk_harness::store::{JournalImage, RestoreInput};
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId([3; 32]));
+    let mut authority =
+        JournalImage::empty(Scope::Principal(PrincipalId::from_bytes([3; 16])), lease);
+    authority.available = false;
+    let evidence = JournalImage::empty(Scope::Space(SpaceId::from_bytes([3; 16])), lease);
+    let input = Input::Restore(Box::new(RestoreInput {
+        authority,
+        evidence,
+        authority_applied: 0,
+        evidence_applied: 0,
+        authority_witness: None,
+        evidence_witness: None,
+        claims: vec![],
+        witnessed_at: Timestamp::UNIX_EPOCH,
+    }));
+    let answer = TraceDriver::new()
+        .apply(input, Timestamp::UNIX_EPOCH, &ReplaySecrets::new())
+        .unwrap();
+    let Decision::Restore { failures, .. } = answer else {
+        panic!("restore decision");
+    };
+    assert_eq!(
+        failures,
+        vec![("authority".to_owned(), "unavailable".to_owned())]
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    #[test]
+    fn structurally_valid_extreme_machine_inputs_reach_the_evaluator(
+        n in prop_oneof![Just(0u64), Just(1), Just(u64::MAX), any::<u64>()],
+        which in 0u8..4,
+    ) {
+        let input = match which {
+            0 => Input::Claim { request: RequestId::from_bytes([5;16]), input: ClaimInput::Init { last: Generation(n), claim: None, eligible: Default::default(), declined: Default::default(), quorum: true } },
+            1 => Input::Sequencer(SequencerInput::Init { space: SpaceId::from_bytes([5;16]), generation: Generation(n), holder: d(1), next: Seq(n), config: rtk_delivery::SequencerConfig::default(), rows: vec![], quorum: true }),
+            2 => Input::WakeInit { capacity: u32::MAX, window: DurationMs::from_millis(n), coalesce: DurationMs::from_millis(n) },
+            _ => {
+                let mut contract = Contract::rehearsal(EffectClass::E2, E3Stance::AtMostOnce);
+                contract.retry_horizon = DurationMs::from_millis(n);
+                contract.redrive_horizon = DurationMs::from_millis(n);
+                Input::Effect { effect: EffectId::from_bytes([5;32]), input: Box::new(EffectInput::Init { request: RequestId::from_bytes([5;16]), contract }) }
+            }
+        };
+        let bytes = rtk_codec::to_vec(&input).unwrap();
+        prop_assert!(rtk_codec::from_slice::<Input>(&bytes).is_ok());
+        let record = TraceRecord::new(input.machine(), bytes, vec![], Timestamp::from_millis(n));
+        // An intentionally absent decision must diverge after evaluation, not just fail decoding.
+        let result = check_trace(&[record], &ReplaySecrets::new());
+        prop_assert!(matches!(result, Err(Error::Trace { kind: TraceFailure::Decision, .. })), "structured input reached evaluator: {:?}", result);
+    }
+}
+
+#[test]
+fn structured_restore_positions_and_large_row_vectors_are_bounded() {
+    use rtk_harness::store::{JournalImage, RestoreInput};
+    let lease = rtk_store::SequencerLease::new(Generation(u64::MAX), BrokerId([7; 32]));
+    let mut authority =
+        JournalImage::empty(Scope::Principal(PrincipalId::from_bytes([7; 16])), lease);
+    authority.head.position = u64::MAX;
+    let evidence = JournalImage::empty(Scope::Space(SpaceId::from_bytes([7; 16])), lease);
+    let input = Input::Restore(Box::new(RestoreInput {
+        authority,
+        evidence,
+        authority_applied: u64::MAX,
+        evidence_applied: u64::MAX,
+        authority_witness: None,
+        evidence_witness: None,
+        claims: vec![],
+        witnessed_at: Timestamp::from_millis(u64::MAX),
+    }));
+    let record = TraceRecord::new(
+        input.machine(),
+        rtk_codec::to_vec(&input).unwrap(),
+        vec![],
+        Timestamp::UNIX_EPOCH,
+    );
+    assert!(matches!(
+        check_trace(&[record], &ReplaySecrets::new()),
+        Err(Error::Trace {
+            kind: TraceFailure::Decision,
+            ..
+        })
+    ));
+    let rows = (0..65_536u64)
+        .map(|n| StoredSend {
+            key: rtk_delivery::SendKey {
+                sender_device: d(1),
+                space: SpaceId::from_bytes([7; 16]),
+                request: RequestId::from_bytes((n as u128).to_be_bytes()),
+                idempotency_key: IdempotencyKey((n as u128).to_be_bytes()),
+            },
+            accepted: rtk_delivery::Acceptance {
+                seq: Seq(n),
+                generation: Generation(1),
+                header_digest: HeaderDigest::from_bytes([1; 32]),
+                accepted_at: Timestamp::UNIX_EPOCH,
+            },
+            scheduled: true,
+        })
+        .collect();
+    let input = Input::Sequencer(SequencerInput::Init {
+        space: SpaceId::from_bytes([7; 16]),
+        generation: Generation(1),
+        holder: d(1),
+        next: Seq(u64::MAX),
+        config: rtk_delivery::SequencerConfig::default(),
+        rows,
+        quorum: true,
+    });
+    let record = TraceRecord::new(
+        input.machine(),
+        rtk_codec::to_vec(&input).unwrap(),
+        vec![],
+        Timestamp::UNIX_EPOCH,
+    );
+    assert!(record.input.len() > rtk_proto::MAX_FRAME_LEN);
+    assert!(matches!(
+        check_trace(&[record], &ReplaySecrets::new()),
+        Err(Error::Trace {
+            kind: TraceFailure::Input,
+            ..
+        })
+    ));
+}
