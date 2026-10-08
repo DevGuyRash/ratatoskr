@@ -90,6 +90,83 @@ pub fn detail_view(
     })
 }
 impl LedgerEntry {
+    fn outcome_state(&self, r: &OutcomeRecord) -> Result<DisclosureState, Error> {
+        if r.effect_id != self.attempt.effect_id
+            || r.request_id != self.attempt.request_id
+            || r.executor != self.attempt.executor
+            || r.claim_generation != self.attempt.claim_generation
+            || r.time < self.last_at
+        {
+            return Err(Error::new(
+                Outcome::Fenced,
+                "outcome does not match attempt",
+            ));
+        }
+        let next = r
+            .disclosure_state
+            .ok_or_else(|| Error::invalid("missing disclosure state"))?;
+        let allowed = matches!(
+            (self.state, next, r.status),
+            (
+                DisclosureState::Authorized,
+                DisclosureState::Rejected,
+                OutcomeStatus::FailedDefinite
+            ) | (
+                DisclosureState::Possible,
+                DisclosureState::Acknowledged | DisclosureState::EndpointClaimed,
+                OutcomeStatus::Done
+            ) | (
+                DisclosureState::Possible,
+                DisclosureState::Rejected,
+                OutcomeStatus::FailedDefinite
+            ) | (
+                DisclosureState::Possible,
+                DisclosureState::Possible,
+                OutcomeStatus::Unknown
+            )
+        );
+        if !allowed || self.resolution.is_some() {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "invalid disclosure state transition",
+            ));
+        }
+        Ok(next)
+    }
+    fn apply_outcome(&mut self, r: &OutcomeRecord) -> Result<DisclosureState, Error> {
+        let next = self.outcome_state(r)?;
+        self.state = next;
+        self.last_at = r.time;
+        if next != DisclosureState::Possible {
+            self.final_at = Some(r.time);
+        }
+        Ok(next)
+    }
+    fn reconciliation_state(&self, r: &ReconciliationRecord) -> Result<DisclosureState, Error> {
+        if self.state != DisclosureState::Possible
+            || self.resolution.is_some()
+            || r.effect_id != self.attempt.effect_id
+            || r.request_id != self.attempt.request_id
+            || r.time < self.last_at
+        {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "reconciliation is not for an unresolved attempt",
+            ));
+        }
+        Ok(match r.resolution {
+            Resolution::ConfirmedDone => DisclosureState::EndpointClaimed,
+            Resolution::ConfirmedNotDone => DisclosureState::NotOccurred,
+            Resolution::Abandoned => DisclosureState::Possible,
+        })
+    }
+    fn apply_reconciliation(&mut self, r: &ReconciliationRecord) -> Result<(), Error> {
+        self.state = self.reconciliation_state(r)?;
+        self.resolution = Some(r.resolution);
+        self.final_at = Some(r.time);
+        self.last_at = r.time;
+        Ok(())
+    }
     pub fn intent(&self) -> &DisclosureIntent {
         &self.intent
     }
@@ -293,7 +370,8 @@ impl DisclosureLedger {
     }
 
     /// Replay a journal event after restore. Replay trusts the already-journaled event and does
-    /// not rerun live expiry, label-generation, or disclosure-path gates.
+    /// not rerun live expiry, label-generation, or disclosure-path gates. Record identity and
+    /// state transitions are still checked. An attempt with no outcome is conservatively possible.
     pub fn replay(&mut self, event: EvidenceEvent, position: Seq) -> Result<(), Error> {
         self.position(position)?;
         match event {
@@ -321,7 +399,7 @@ impl DisclosureLedger {
                     LedgerEntry {
                         intent,
                         attempt: attempt.clone(),
-                        state: DisclosureState::Authorized,
+                        state: DisclosureState::Possible,
                         final_at: None,
                         revoked_at: None,
                         last_at: attempt.time,
@@ -337,13 +415,7 @@ impl DisclosureLedger {
                     .values_mut()
                     .find(|entry| entry.intent.attempt_id == outcome.attempt_id)
                     .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
-                if let Some(next) = outcome.disclosure_state {
-                    entry.state = next;
-                    entry.last_at = outcome.time;
-                    if next != DisclosureState::Possible {
-                        entry.final_at = Some(outcome.time);
-                    }
-                }
+                entry.apply_outcome(&outcome)?;
             }
             EvidenceEvent::Reconciliation(record) => {
                 let reconciliation = record.statement.clone();
@@ -352,14 +424,7 @@ impl DisclosureLedger {
                     .values_mut()
                     .find(|entry| entry.intent.attempt_id == reconciliation.attempt_id)
                     .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
-                entry.state = match reconciliation.resolution {
-                    Resolution::ConfirmedDone => DisclosureState::EndpointClaimed,
-                    Resolution::ConfirmedNotDone => DisclosureState::NotOccurred,
-                    Resolution::Abandoned => DisclosureState::Possible,
-                };
-                entry.resolution = Some(reconciliation.resolution);
-                entry.final_at = Some(reconciliation.time);
-                entry.last_at = reconciliation.time;
+                entry.apply_reconciliation(&reconciliation)?;
             }
             EvidenceEvent::ApprovalConsumption(_) => {}
         }
@@ -367,8 +432,8 @@ impl DisclosureLedger {
         Ok(())
     }
 
-    /// Start an authorized attempt before the external effect. A restart driver can conservatively
-    /// leave the entry authorized and use the replayed evidence to reconcile it.
+    /// Start an authorized attempt before the external effect. On restart, replay restores a
+    /// journaled attempt as possible, since it may already have performed the effect (§7.10).
     pub fn start(
         &mut self,
         id: LedgerId,
@@ -409,6 +474,38 @@ impl DisclosureLedger {
         Ok(())
     }
 
+    /// Validate under the driver's fence before appending an outcome to the journal (§19).
+    pub fn check_outcome(
+        &self,
+        record: &Signed<OutcomeRecord>,
+        key: &VerifyingKey,
+    ) -> Result<(), Error> {
+        let r = record
+            .verify(key)
+            .map_err(|e| Error::new(e.outcome(), "outcome signature"))?;
+        let entry = self
+            .entries
+            .values()
+            .find(|e| e.intent.attempt_id == r.attempt_id)
+            .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
+        entry.outcome_state(r).map(|_| ())
+    }
+    /// Validate under the driver's fence before appending a reconciliation to the journal (§19).
+    pub fn check_reconciliation(
+        &self,
+        record: &Signed<ReconciliationRecord>,
+        key: &VerifyingKey,
+    ) -> Result<(), Error> {
+        let r = record
+            .verify(key)
+            .map_err(|e| Error::new(e.outcome(), "reconciliation signature"))?;
+        let entry = self
+            .entries
+            .values()
+            .find(|e| e.intent.attempt_id == r.attempt_id)
+            .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
+        entry.reconciliation_state(r).map(|_| ())
+    }
     pub fn record_outcome(
         &mut self,
         record: Signed<OutcomeRecord>,
@@ -426,63 +523,19 @@ impl DisclosureLedger {
             .values_mut()
             .find(|e| e.intent.attempt_id == r.attempt_id)
             .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
-        if r.effect_id != entry.attempt.effect_id
-            || r.request_id != entry.attempt.request_id
-            || r.executor != entry.attempt.executor
-            || r.claim_generation != entry.attempt.claim_generation
-            || r.time < entry.last_at
-        {
-            return Err(Error::new(
-                Outcome::Fenced,
-                "outcome does not match attempt",
-            ));
-        }
-        let next = r
-            .disclosure_state
-            .ok_or_else(|| Error::invalid("missing disclosure state"))?;
-        let allowed = matches!(
-            (entry.state, next, r.status),
-            (
-                DisclosureState::Authorized,
-                DisclosureState::Rejected,
-                OutcomeStatus::FailedDefinite
-            ) | (
-                DisclosureState::Possible,
-                DisclosureState::Acknowledged | DisclosureState::EndpointClaimed,
-                OutcomeStatus::Done
-            ) | (
-                DisclosureState::Possible,
-                DisclosureState::Rejected,
-                OutcomeStatus::FailedDefinite
-            ) | (
-                DisclosureState::Possible,
-                DisclosureState::Possible,
-                OutcomeStatus::Unknown
+        let next = entry.apply_outcome(r)?;
+        if entry.intent.host_operated
+            && matches!(
+                next,
+                DisclosureState::Acknowledged | DisclosureState::EndpointClaimed
             )
-        );
-        if !allowed || entry.resolution.is_some() {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "invalid disclosure state transition",
-            ));
-        }
-        entry.state = next;
-        entry.last_at = r.time;
-        if next != DisclosureState::Possible {
-            entry.final_at = Some(r.time);
-            if entry.intent.host_operated
-                && matches!(
-                    next,
-                    DisclosureState::Acknowledged | DisclosureState::EndpointClaimed
-                )
-            {
-                history.mark(ExposureMark {
-                    ledger: entry.intent.ledger_id,
-                    object: entry.intent.object.clone(),
-                    time: r.time,
-                    possible: false,
-                });
-            }
+        {
+            history.mark(ExposureMark {
+                ledger: entry.intent.ledger_id,
+                object: entry.intent.object.clone(),
+                time: r.time,
+                possible: false,
+            });
         }
         self.last_position = Some(position);
         Ok(())
@@ -504,25 +557,7 @@ impl DisclosureLedger {
             .values_mut()
             .find(|e| e.intent.attempt_id == r.attempt_id)
             .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
-        if entry.state != DisclosureState::Possible
-            || entry.resolution.is_some()
-            || r.effect_id != entry.attempt.effect_id
-            || r.request_id != entry.attempt.request_id
-            || r.time < entry.last_at
-        {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "reconciliation is not for an unresolved attempt",
-            ));
-        }
-        entry.state = match r.resolution {
-            Resolution::ConfirmedDone => DisclosureState::EndpointClaimed,
-            Resolution::ConfirmedNotDone => DisclosureState::NotOccurred,
-            Resolution::Abandoned => DisclosureState::Possible,
-        };
-        entry.resolution = Some(r.resolution);
-        entry.final_at = Some(r.time);
-        entry.last_at = r.time;
+        entry.apply_reconciliation(r)?;
         if entry.intent.host_operated && r.resolution == Resolution::ConfirmedNotDone {
             history.not_occurred(entry.intent.ledger_id, r.time);
         }

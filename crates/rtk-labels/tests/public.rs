@@ -1262,7 +1262,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         .unwrap();
     assert_eq!(
         replayed.entry(ledger_id).unwrap().state(),
-        DisclosureState::Authorized
+        DisclosureState::Possible
     );
     log.apply(
         authorized,
@@ -1954,4 +1954,253 @@ fn rejected_disclosures_never_claim_delivery() {
             0
         );
     }
+}
+
+#[test]
+fn replay_rejects_mismatched_outcomes_and_terminal_transitions() {
+    use rtk_proto::EvidenceEvent;
+    let mut rng = SeededRng::from_u64(203);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([203; 16]);
+    let event = disclosure_event(&key, 204, space, DisclosurePath::Webhook, true);
+    let attempt = event.record().statement.clone();
+    let id = event.disclosure().unwrap().statement.ledger_id;
+    let mut replayed = DisclosureLedger::new(space);
+    replayed
+        .replay(EvidenceEvent::Attempt(Box::new(event)), Seq(1))
+        .unwrap();
+    let outcome = OutcomeRecord {
+        attempt_id: attempt.attempt_id,
+        effect_id: EffectId::from_bytes([99; 32]),
+        request_id: attempt.request_id,
+        claim_generation: attempt.claim_generation,
+        executor: attempt.executor,
+        time: Timestamp::from_millis(2_000),
+        status: OutcomeStatus::Done,
+        details_seq: None,
+        disclosure_state: Some(DisclosureState::Acknowledged),
+    };
+    let before = replayed.clone();
+    assert!(
+        replayed
+            .replay(
+                EvidenceEvent::Outcome(Signed::sign(outcome.clone(), &key).unwrap()),
+                Seq(2)
+            )
+            .is_err()
+    );
+    assert_eq!(replayed, before);
+    let good = OutcomeRecord {
+        effect_id: attempt.effect_id,
+        ..outcome
+    };
+    replayed
+        .replay(
+            EvidenceEvent::Outcome(Signed::sign(good.clone(), &key).unwrap()),
+            Seq(2),
+        )
+        .unwrap();
+    assert_eq!(
+        replayed.entry(id).unwrap().state(),
+        DisclosureState::Acknowledged
+    );
+    let rejected = OutcomeRecord {
+        status: OutcomeStatus::FailedDefinite,
+        disclosure_state: Some(DisclosureState::Rejected),
+        ..good
+    };
+    let before = replayed.clone();
+    assert!(
+        replayed
+            .replay(
+                EvidenceEvent::Outcome(Signed::sign(rejected, &key).unwrap()),
+                Seq(3)
+            )
+            .is_err()
+    );
+    assert_eq!(replayed, before);
+}
+
+#[test]
+fn live_and_replayed_outcomes_and_reconciliations_agree() {
+    use rtk_proto::EvidenceEvent;
+    let mut rng = SeededRng::from_u64(205);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([205; 16]);
+    let event = disclosure_event(&key, 206, space, DisclosurePath::Webhook, true);
+    let a = event.record().statement.clone();
+    let id = event.disclosure().unwrap().statement.ledger_id;
+    let mut input = base_input();
+    input.host_readable_exports_enabled = true;
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            a.time,
+        )
+        .unwrap();
+    let mut live = DisclosureLedger::new(space);
+    let authorized = live
+        .authorize_intent(
+            event.clone(),
+            &key.verifying_key(),
+            &history,
+            Generation(1),
+            a.time,
+            None,
+        )
+        .unwrap();
+    live.apply(
+        authorized,
+        JournalAppend::Durable {
+            position: Seq(1),
+            independent: true,
+        },
+    )
+    .unwrap();
+    live.start(id, &mut history, Generation(1), a.time).unwrap();
+    let mut replayed = DisclosureLedger::new(space);
+    replayed
+        .replay(EvidenceEvent::Attempt(Box::new(event)), Seq(1))
+        .unwrap();
+    assert_eq!(live, replayed);
+    for (status, state) in [
+        (OutcomeStatus::Done, DisclosureState::Acknowledged),
+        (OutcomeStatus::Done, DisclosureState::EndpointClaimed),
+        (OutcomeStatus::FailedDefinite, DisclosureState::Rejected),
+        (OutcomeStatus::Unknown, DisclosureState::Possible),
+    ] {
+        let mut live = live.clone();
+        let mut replayed = replayed.clone();
+        let record = Signed::sign(
+            OutcomeRecord {
+                attempt_id: a.attempt_id,
+                effect_id: a.effect_id,
+                request_id: a.request_id,
+                claim_generation: a.claim_generation,
+                executor: a.executor,
+                time: Timestamp::from_millis(2_000),
+                status,
+                details_seq: None,
+                disclosure_state: Some(state),
+            },
+            &key,
+        )
+        .unwrap();
+        let before = live.clone();
+        live.check_outcome(&record, &key.verifying_key()).unwrap();
+        assert_eq!(live, before);
+        live.record_outcome(
+            record.clone(),
+            &key.verifying_key(),
+            JournalAppend::Durable {
+                position: Seq(2),
+                independent: true,
+            },
+            &mut history.clone(),
+        )
+        .unwrap();
+        replayed
+            .replay(EvidenceEvent::Outcome(record), Seq(2))
+            .unwrap();
+        assert_eq!(live, replayed);
+        for resolution in [
+            Resolution::ConfirmedDone,
+            Resolution::ConfirmedNotDone,
+            Resolution::Abandoned,
+        ] {
+            let mut live = live.clone();
+            let mut replayed = replayed.clone();
+            let rec = Signed::sign(
+                ReconciliationRecord {
+                    attempt_id: a.attempt_id,
+                    effect_id: a.effect_id,
+                    request_id: a.request_id,
+                    resolution,
+                    reconciler: a.executor,
+                    time: Timestamp::from_millis(3_000),
+                    next_attempt_epoch: None,
+                },
+                &key,
+            )
+            .unwrap();
+            let before = live.clone();
+            let check = live.check_reconciliation(&rec, &key.verifying_key());
+            assert_eq!(live, before);
+            assert_eq!(check.is_ok(), state == DisclosureState::Possible);
+            let applied = live.reconcile(
+                rec.clone(),
+                &key.verifying_key(),
+                JournalAppend::Durable {
+                    position: Seq(3),
+                    independent: true,
+                },
+                &mut history.clone(),
+            );
+            let restored = replayed.replay(EvidenceEvent::Reconciliation(rec.clone()), Seq(3));
+            assert_eq!(applied, restored);
+            assert_eq!(live, replayed);
+            if state == DisclosureState::Possible {
+                assert!(
+                    live.check_reconciliation(&rec, &key.verifying_key())
+                        .is_err()
+                );
+                assert!(
+                    replayed
+                        .replay(EvidenceEvent::Reconciliation(rec), Seq(4))
+                        .is_err()
+                );
+                assert_eq!(live, replayed);
+            }
+        }
+    }
+    let invalid = Signed::sign(
+        OutcomeRecord {
+            attempt_id: a.attempt_id,
+            effect_id: a.effect_id,
+            request_id: a.request_id,
+            claim_generation: Generation(99),
+            executor: a.executor,
+            time: Timestamp::from_millis(2_000),
+            status: OutcomeStatus::Done,
+            details_seq: None,
+            disclosure_state: Some(DisclosureState::Acknowledged),
+        },
+        &key,
+    )
+    .unwrap();
+    assert_eq!(
+        live.check_outcome(&invalid, &key.verifying_key())
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::Fenced
+    );
+    let mismatched = Signed::sign(
+        ReconciliationRecord {
+            attempt_id: a.attempt_id,
+            effect_id: EffectId::from_bytes([99; 32]),
+            request_id: a.request_id,
+            resolution: Resolution::ConfirmedDone,
+            reconciler: a.executor,
+            time: Timestamp::from_millis(3_000),
+            next_attempt_epoch: None,
+        },
+        &key,
+    )
+    .unwrap();
+    assert!(
+        live.check_reconciliation(&mismatched, &key.verifying_key())
+            .is_err()
+    );
+    assert!(
+        replayed
+            .replay(EvidenceEvent::Reconciliation(mismatched), Seq(2))
+            .is_err()
+    );
+    assert_eq!(live, replayed);
 }
