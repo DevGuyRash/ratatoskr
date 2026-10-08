@@ -60,6 +60,57 @@ pub enum RestoreDecision {
     },
 }
 
+impl RestoreDecision {
+    /// Exact refusal used by live storage operations and the broker's dispatch/read gates.
+    /// An unreachable journal is `journal-unavailable`; an unprovable history is an evidence gap.
+    pub fn refusal(&self) -> Option<rtk_types::Outcome> {
+        match self {
+            Self::Serve => None,
+            Self::FailClosed { failures, .. } => Some(
+                if failures
+                    .iter()
+                    .any(|(_, f)| *f == RestoreFailure::Unavailable)
+                {
+                    rtk_types::Outcome::JournalUnavailable
+                } else {
+                    rtk_types::Outcome::OutcomeUnknown {
+                        reason: Some(UnknownReason::EvidenceGap),
+                    }
+                },
+            ),
+        }
+    }
+}
+
+/// Durable broker-wide restore gate. The restore driver records its decision before serving.
+/// Changing it serializes with live transactions; clones and reopened stores see the same gate.
+/// Only the operator's restore/reconciliation driver may record `Serve`, after inspecting and
+/// replaying both journals. Per-request evidence-gap marks still require reconciliation.
+pub trait RestoreStore: crate::PrimaryStore {
+    fn set_restore_decision(
+        &self,
+        decision: &RestoreDecision,
+    ) -> impl std::future::Future<Output = crate::StoreResult<()>> + Send;
+    /// Also gates dispatch, admissions, links, webhooks, bridges and notices in the assembler.
+    fn restore_refusal(
+        &self,
+    ) -> impl std::future::Future<Output = crate::StoreResult<Option<rtk_types::Outcome>>> + Send;
+}
+
+/// Decode the closed database representation, never treating corrupt state as permission.
+pub fn restore_refusal_from_record(
+    value: Option<&str>,
+) -> crate::StoreResult<Option<rtk_types::Outcome>> {
+    match value {
+        None => Ok(None),
+        Some("journal-unavailable") => Ok(Some(rtk_types::Outcome::JournalUnavailable)),
+        Some("outcome-unknown: evidence-gap") => Ok(Some(rtk_types::Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap),
+        })),
+        Some(_) => Err(crate::StoreError::Invalid("invalid restore gate".into())),
+    }
+}
+
 /// Verify from genesis in bounded pages, including the exact witnessed hash even when the
 /// current head is later. An empty or shortened suffix cannot prove a nonempty head complete.
 pub async fn inspect_journal<J: JournalStore>(

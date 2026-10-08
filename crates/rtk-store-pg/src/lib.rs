@@ -237,6 +237,8 @@ impl PostgresPrimaryStore {
             .await
             .map_err(pg_error)?;
         client.batch_execute("SET default_transaction_isolation = 'read committed';
+            CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
+            INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
             CREATE TABLE IF NOT EXISTS sequencer(space_id BYTEA PRIMARY KEY, generation BIGINT NOT NULL, holder_id BYTEA NOT NULL, next_seq BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS space_log(space_id BYTEA NOT NULL, seq BIGINT NOT NULL, generation BIGINT NOT NULL, dedup_key BYTEA NOT NULL, ciphertext BYTEA NOT NULL, burned BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY(space_id,seq), UNIQUE(space_id,dedup_key));
             CREATE TABLE IF NOT EXISTS queue_pointers(space_id BYTEA NOT NULL, recipient BYTEA NOT NULL, seq BIGINT NOT NULL, PRIMARY KEY(space_id,recipient,seq));
@@ -334,6 +336,7 @@ impl PrimaryStore for PostgresPrimaryStore {
             let _ = client.batch_execute("ROLLBACK").await;
             return Err(StoreError::Fenced);
         }
+        check_restore(&client).await?;
         Ok(PgSequencedTxn {
             client: Some(client),
             space,
@@ -842,6 +845,9 @@ impl JournalApplier for PostgresPrimaryStore {
             .map_err(pg_error)?;
         let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
         let head = progress_head(scope, row)?;
+        if lease.is_some() {
+            check_restore(&client).await?;
+        }
         Ok(PgApplyTxn {
             client: Some(client),
             kind,
@@ -1301,4 +1307,37 @@ async fn write_state(
         client.execute(&format!("INSERT INTO {name} VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value"), &[&space_bytes(space),&key.0.as_slice(),&value]).await.map_err(pg_error)?;
     }
     Ok(())
+}
+
+async fn check_restore(client: &TransactionClient) -> StoreResult<()> {
+    // Shared until commit; setting a fail-closed decision waits for every prior live writer.
+    let value: Option<String> = client
+        .query_one("SELECT refusal FROM restore_gate WHERE id=1 FOR SHARE", &[])
+        .await
+        .map_err(pg_error)?
+        .get(0);
+    match rtk_store::restore_refusal_from_record(value.as_deref())? {
+        Some(outcome) => Err(StoreError::Refused(outcome)),
+        None => Ok(()),
+    }
+}
+impl rtk_store::RestoreStore for PostgresPrimaryStore {
+    async fn set_restore_decision(&self, decision: &rtk_store::RestoreDecision) -> StoreResult<()> {
+        let value = decision.refusal().map(|o| o.to_string());
+        let client = TransactionClient::begin(self.client().await?).await?;
+        client
+            .execute("UPDATE restore_gate SET refusal=$1 WHERE id=1", &[&value])
+            .await
+            .map_err(pg_error)?;
+        client.commit().await
+    }
+    async fn restore_refusal(&self) -> StoreResult<Option<rtk_types::Outcome>> {
+        let client = self.client().await?;
+        let value: Option<String> = client
+            .query_one("SELECT refusal FROM restore_gate WHERE id=1", &[])
+            .await
+            .map_err(pg_error)?
+            .get(0);
+        rtk_store::restore_refusal_from_record(value.as_deref())
+    }
 }

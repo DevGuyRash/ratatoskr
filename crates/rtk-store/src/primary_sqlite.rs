@@ -140,7 +140,8 @@ impl PrimaryStore for SqlitePrimaryStore {
         let session = self
             .database
             .session(Scope::Space(space), weight, move |db| {
-                check_fence(db, space, lease)
+                check_fence(db, space, lease)?;
+                check_restore(db)
             })
             .await?;
         Ok(SqliteSequencedTxn {
@@ -407,6 +408,9 @@ impl JournalApplier for SqlitePrimaryStore {
                 if let (Scope::Space(space), Some(lease)) = (scope, lease) {
                     check_fence(db, space, lease)?;
                 }
+                if lease.is_some() {
+                    check_restore(db)?;
+                }
                 Ok(())
             })
             .await?;
@@ -643,7 +647,9 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
             .map_err(sqlite_error)?;
     let connection = &transaction;
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);
+        "CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
+         INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
+         CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS space_log(space_id BLOB NOT NULL, seq INTEGER NOT NULL, generation INTEGER NOT NULL, dedup_key BLOB NOT NULL, ciphertext BLOB NOT NULL, burned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(space_id, seq), UNIQUE(space_id, dedup_key));
          CREATE TABLE IF NOT EXISTS queue_pointers(space_id BLOB NOT NULL, recipient BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(space_id, recipient, seq));
          CREATE TABLE IF NOT EXISTS cursors(space_id BLOB NOT NULL, recipient BLOB NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(space_id, recipient));
@@ -768,4 +774,40 @@ fn write_state(
         db.execute(&format!("INSERT INTO {name} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value"),params![space.as_bytes(),key.0,value]).map_err(sqlite_error)?;
     }
     Ok(())
+}
+
+fn check_restore(db: &Connection) -> StoreResult<()> {
+    let value: Option<String> = db
+        .query_row("SELECT refusal FROM restore_gate WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .map_err(sqlite_error)?;
+    match crate::restore_refusal_from_record(value.as_deref())? {
+        Some(outcome) => Err(StoreError::Refused(outcome)),
+        None => Ok(()),
+    }
+}
+impl crate::RestoreStore for SqlitePrimaryStore {
+    async fn set_restore_decision(&self, decision: &crate::RestoreDecision) -> StoreResult<()> {
+        let value = decision.refusal().map(|o| o.to_string());
+        self.database
+            .write(Scope::Deployment, move |db| {
+                db.execute("UPDATE restore_gate SET refusal=?1 WHERE id=1", [value])
+                    .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
+    async fn restore_refusal(&self) -> StoreResult<Option<rtk_types::Outcome>> {
+        self.database
+            .read(|db| {
+                let value: Option<String> = db
+                    .query_row("SELECT refusal FROM restore_gate WHERE id=1", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(sqlite_error)?;
+                crate::restore_refusal_from_record(value.as_deref())
+            })
+            .await
+    }
 }

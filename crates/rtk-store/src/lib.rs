@@ -32,8 +32,9 @@ pub use label_records::{LabelRecord, LabelRecordKind, LabelRecordStore};
 pub use object_journal::ObjectJournalStore;
 pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn};
 pub use restore::{
-    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, decide_restore, evidence_gap_id,
-    evidence_gap_requests, inspect_journal, mark_evidence_gaps,
+    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, decide_restore,
+    evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
+    restore_refusal_from_record,
 };
 
 /// A holder of a sequencer lease. `BrokerId` is the protocol's stable broker identity and is
