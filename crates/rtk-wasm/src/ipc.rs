@@ -8,35 +8,17 @@ use rtk_crypto::VerifyingKey;
 use rtk_types::{DurationMs, HasOutcome, Outcome, RegistrationId, RequestId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-#[derive(Serialize, Deserialize)]
-pub enum InputRecord {
-    Empty,
-    Broker(Box<rtk_proto::PublicHeader>),
-    Endpoint {
-        header: Option<Box<rtk_proto::PublicHeader>>,
-        #[serde(with = "serde_bytes")]
-        plaintext: Vec<u8>,
-    },
-}
-impl InputRecord {
-    fn into_input(mut self) -> InvocationInput {
-        match &mut self {
-            Self::Empty => InvocationInput::Empty,
-            Self::Broker(h) => InvocationInput::Broker((**h).clone()),
-            Self::Endpoint { header, plaintext } => InvocationInput::Endpoint {
-                header: header.take().map(|h| *h),
-                plaintext: Zeroizing::new(std::mem::take(plaintext)),
-            },
-        }
+// Serde constructs sensitive byte vectors directly into an erasing owner.
+pub(crate) mod erased_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+    pub fn serialize<S: Serializer>(bytes: &Zeroizing<Vec<u8>>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
     }
-}
-impl Drop for InputRecord {
-    fn drop(&mut self) {
-        if let Self::Endpoint { plaintext, .. } = self {
-            plaintext.zeroize();
-        }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Zeroizing<Vec<u8>>, D::Error> {
+        serde_bytes::ByteBuf::deserialize(deserializer).map(|bytes| Zeroizing::new(bytes.into_vec()))
     }
 }
 
@@ -56,7 +38,7 @@ pub enum Command {
     Revoke(Capability),
     Invoke {
         scope: InvocationScope,
-        input: InputRecord,
+        input: InvocationInput,
     },
     Collect {
         request: RequestId,
@@ -72,38 +54,11 @@ pub enum Command {
     Shutdown,
 }
 #[derive(Serialize, Deserialize)]
-pub struct OutputRecord {
-    pub provenance: Provenance,
-    pub trust_floor: TrustFloor,
-    pub kind: Option<rtk_types::ExtensionKind>,
-    #[serde(with = "serde_bytes")]
-    pub bytes: Vec<u8>,
-}
-impl Drop for OutputRecord {
-    fn drop(&mut self) {
-        self.bytes.zeroize();
-    }
-}
-#[derive(Serialize, Deserialize)]
-pub struct InvocationReply {
-    pub value: i32,
-    pub output: Vec<OutputRecord>,
-    pub logs: Vec<String>,
-    pub usage: Usage,
-}
-impl Drop for InvocationReply {
-    fn drop(&mut self) {
-        for log in &mut self.logs {
-            log.zeroize();
-        }
-    }
-}
-#[derive(Serialize, Deserialize)]
 pub enum Response {
     Installed(Declaration),
     Ok,
     Started(RequestId),
-    Completed(InvocationReply),
+    Completed(InvocationResult),
     Swapped(SwapReport),
     Refused(Error),
     Stopped,
@@ -235,7 +190,7 @@ pub async fn run_host_loop(
                             } else {
                                 let request = scope.request;
                                 let inst = inst.clone();
-                                match inst.prepare(scope, input.into_input()) {
+                                match inst.prepare(scope, input) {
                                     Ok(prepared) => {
                                         tasks.insert(
                                             request,
@@ -252,21 +207,7 @@ pub async fn run_host_loop(
                         Command::Collect { request } => match tasks.remove(&request) {
                             None => Response::Refused(Error::Refused(Outcome::NotFound)),
                             Some(task) => match task.await.map_err(|_| Error::Host)? {
-                                Ok(out) => Response::Completed(InvocationReply {
-                                    value: out.value,
-                                    output: out
-                                        .output
-                                        .into_iter()
-                                        .map(|mut o| OutputRecord {
-                                            provenance: o.provenance,
-                                            trust_floor: o.trust_floor,
-                                            kind: o.kind,
-                                            bytes: std::mem::take(&mut *o.bytes),
-                                        })
-                                        .collect(),
-                                    logs: out.logs,
-                                    usage: out.usage,
-                                }),
+                                Ok(out) => Response::Completed(out),
                                 Err(e) => Response::Refused(e),
                             },
                         },

@@ -44,9 +44,6 @@ impl IsolatedProcess {
             supervisor_pid: pid,
         })
     }
-    pub fn supervisor_pid(self) -> u32 {
-        self.supervisor_pid
-    }
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Placement {
@@ -67,11 +64,13 @@ impl Placement {
 
 /// The broker variant has no body field or generic byte input. Endpoint plaintext
 /// is erased on drop and never formatted as Debug or logged by this crate.
+#[derive(Serialize, Deserialize)]
 pub enum InvocationInput {
     Empty,
     Broker(PublicHeader),
     Endpoint {
         header: Option<PublicHeader>,
+        #[serde(with = "crate::ipc::erased_bytes")]
         plaintext: Zeroizing<Vec<u8>>,
     },
 }
@@ -87,12 +86,15 @@ pub struct Provenance {
 pub enum TrustFloor {
     External,
 }
+#[derive(Serialize, Deserialize)]
 pub struct ExtensionOutput {
     pub provenance: Provenance,
     pub trust_floor: TrustFloor,
     pub kind: Option<rtk_types::ExtensionKind>,
+    #[serde(with = "crate::ipc::erased_bytes")]
     pub bytes: Zeroizing<Vec<u8>>,
 }
+#[derive(Serialize, Deserialize)]
 pub struct InvocationResult {
     pub value: i32,
     pub output: Vec<ExtensionOutput>,

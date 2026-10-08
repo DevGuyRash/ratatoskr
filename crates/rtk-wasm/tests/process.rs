@@ -261,9 +261,9 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         Response::Installed(d) => d,
         _ => panic!("install failed"),
     };
-    let body = || InputRecord::Endpoint {
+    let body = || InvocationInput::Endpoint {
         header: None,
-        plaintext: b"private message".to_vec(),
+        plaintext: zeroize::Zeroizing::new(b"private message".to_vec()),
     };
     assert!(matches!(
         exchange(
@@ -374,7 +374,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
             &mut stream,
             Command::Invoke {
                 scope: scope(),
-                input: InputRecord::Empty
+                input: InvocationInput::Empty
             }
         )
         .await,
@@ -388,7 +388,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
     )
     .await
     {
-        Response::Completed(reply) => assert_eq!(reply.output[0].bytes, b"handle:ok"),
+        Response::Completed(reply) => assert_eq!(&*reply.output[0].bytes, b"handle:ok"),
         _ => panic!("gate invocation failed"),
     }
     let mut second = scope();
@@ -398,7 +398,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
             &mut stream,
             Command::Invoke {
                 scope: second,
-                input: InputRecord::Empty
+                input: InvocationInput::Empty
             }
         )
         .await,
