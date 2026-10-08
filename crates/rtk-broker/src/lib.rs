@@ -45,6 +45,7 @@ pub mod blob;
 mod broker;
 pub mod config;
 mod context;
+mod delivery_outcome;
 mod directory;
 mod error;
 pub mod federation;

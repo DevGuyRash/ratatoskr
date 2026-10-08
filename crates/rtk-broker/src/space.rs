@@ -67,6 +67,16 @@ pub(crate) enum Command {
         session: Arc<crate::session::Session>,
         command: Box<Command>,
     },
+    Deliver {
+        recipient: Recipient,
+        seq: Seq,
+        reply: oneshot::Sender<BrokerResult<bool>>,
+    },
+    DeliveryState {
+        target: rtk_types::MessageRef,
+        device: DeviceId,
+        reply: oneshot::Sender<BrokerResult<Option<rtk_retention::copy::CopyState>>>,
+    },
     Create {
         caller: Caller,
         create: SpaceCreate,
@@ -327,6 +337,8 @@ where
 
 fn refuse(command: Command, error: BrokerError) {
     match command {
+        Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
+        Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
         Command::Session { command, .. } => refuse(*command, error),
         Command::Create { reply, .. } => drop(reply.send(Err(error))),
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
@@ -636,6 +648,22 @@ where
             return;
         }
         match command {
+            Command::Deliver {
+                recipient,
+                seq,
+                reply,
+            } => {
+                let result = self.deliver(recipient, seq).await;
+                let _ = reply.send(self.fenced(result).await);
+            }
+            Command::DeliveryState {
+                target,
+                device,
+                reply,
+            } => {
+                let result = self.delivery_state(target, device).await;
+                let _ = reply.send(result);
+            }
             Command::Session { command, .. } => {
                 refuse(*command, BrokerError::refused(Outcome::Malformed))
             }
@@ -2035,6 +2063,74 @@ where
     /// An explicit burn by a holder of `burn` (§8.4): committed journal-first as a burn-feed
     /// entry, whose application removes the ciphertext and its queue pointers; its notice is
     /// then sequenced so members delete their copies, before anything later in catch-up.
+    async fn deliver(&mut self, recipient: Recipient, seq: Seq) -> BrokerResult<bool> {
+        self.shared.journals.require_not_fail_closed()?;
+        let lease = self.writable().await?;
+        let shared = self.shared.clone();
+        let mut tx = shared.journals.primary.sequenced(self.space, lease).await?;
+        let rows = shared
+            .journals
+            .primary
+            .read_space_from(self.space, seq, 1)
+            .await?;
+        let Some(item) = rows.into_iter().find(|item| item.seq == seq) else {
+            return Ok(false);
+        };
+        let record = LogRecord::decode(&item.ciphertext)?;
+        if crate::wire::classify(&record, seq, recipient) == crate::wire::ViewClass::Skip {
+            return Ok(false);
+        }
+        if !matches!(record, LogRecord::Message(_)) {
+            return Ok(true);
+        }
+        let target = rtk_types::MessageRef {
+            space: self.space,
+            seq,
+            header_digest: record.digest()?,
+        };
+        let key = crate::delivery_outcome::key(seq);
+        let mut history = tx
+            .get(StateTable::Registers, key)
+            .await?
+            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+            .transpose()?
+            .unwrap_or_else(|| crate::delivery_outcome::DeliveryHistory::new(target));
+        if history.target != target || history.burned {
+            return Ok(false);
+        }
+        if history.delivered.insert(recipient.device) {
+            tx.put(StateTable::Registers, key, encode(&history)?)
+                .await?;
+            tx.commit().await?;
+        }
+        Ok(true)
+    }
+
+    async fn delivery_state(
+        &self,
+        target: rtk_types::MessageRef,
+        device: DeviceId,
+    ) -> BrokerResult<Option<rtk_retention::copy::CopyState>> {
+        let mut tx = self
+            .shared
+            .journals
+            .primary
+            .begin_apply(JournalKind::Authority, Scope::Space(self.space), None)
+            .await?;
+        let value = rtk_store::ApplyTxn::get_sequenced(
+            &mut tx,
+            StateTable::Registers,
+            crate::delivery_outcome::key(target.seq),
+        )
+        .await?;
+        let history = value
+            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+            .transpose()?;
+        Ok(history
+            .filter(|history| history.target == target)
+            .map(|history| history.state(device)))
+    }
+
     async fn burn(
         &mut self,
         caller: Caller,
@@ -2098,11 +2194,45 @@ where
             }
         };
         let seq = notice.seq;
+        let history_key = crate::delivery_outcome::key(seq);
+        let mut tx = shared.journals.primary.sequenced(self.space, lease).await?;
+        let prior = tx.get(StateTable::Registers, history_key).await?;
+        let mut history = prior
+            .as_ref()
+            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(bytes))
+            .transpose()?
+            .unwrap_or_else(|| crate::delivery_outcome::DeliveryHistory::new(target));
+        history.burned = true;
+        drop(tx);
+        let event = rtk_proto::AuthorityEvent::Burn(notice);
         let outcome = shared
             .journals
-            .commit_authority(lease, &rtk_proto::AuthorityEvent::Burn(notice), |_| {
-                Box::pin(async { Ok(()) })
-            })
+            .commit_authority_data(
+                lease,
+                &event,
+                event.dedup_key()?,
+                crate::journal::AuthorityData {
+                    delivery: Some(history),
+                    ..Default::default()
+                },
+                move |tx| {
+                    Box::pin(async move {
+                        // Re-read under the journal transaction's fence: the journal records exactly
+                        // the delivery decisions that preceded its burn, including after restore.
+                        if rtk_store::ApplyTxn::get_sequenced(
+                            tx,
+                            StateTable::Registers,
+                            history_key,
+                        )
+                        .await?
+                            != prior
+                        {
+                            return Err(rtk_store::StoreError::Refused(Outcome::CasConflict));
+                        }
+                        Ok(())
+                    })
+                },
+            )
             .await?;
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);

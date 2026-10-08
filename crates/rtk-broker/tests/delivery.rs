@@ -383,6 +383,7 @@ async fn burn_after_queueing(env: Env) {
         later.push(send_text(&mut alice, space, 1, &[b'x', i]).await);
     }
     let last = send_text(&mut alice, space, 1, b"burned last").await;
+    items_through(&mut alice, last.annotation.statement.seq.0, WAIT).await;
     // Every burn is acknowledged before Bob fetches anything.
     open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &early)).await).unwrap();
     for accepted in &later {
@@ -412,8 +413,66 @@ async fn burn_after_queueing(env: Env) {
         vec![b"kept".to_vec()],
         "no burned ciphertext was delivered after its burn"
     );
-    let _ = kept;
+    use rtk_retention::copy::CopyState;
+    let target = |sent: &SendAccepted| sent.annotation.statement.message_ref();
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&early), bob_id.device)
+            .await,
+        Some(CopyState::BurnedBeforeDelivery)
+    );
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&early), alice_id.device)
+            .await,
+        Some(CopyState::Burned)
+    );
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&kept), bob_id.device)
+            .await,
+        Some(CopyState::Delivered)
+    );
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &kept)).await).unwrap();
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&kept), bob_id.device)
+            .await,
+        Some(CopyState::Burned)
+    );
     alice.close().await;
+    broker.stop().await;
+    let mut restored = Stores::main(&env);
+    // The journal must retain the decision even if the primary backup predates delivery.
+    restored.primary = Stores::named(&env, "before-delivery").await.primary;
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&early), bob_id.device)
+            .await,
+        Some(CopyState::BurnedBeforeDelivery)
+    );
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&early), alice_id.device)
+            .await,
+        Some(CopyState::Burned)
+    );
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&kept), bob_id.device)
+            .await,
+        Some(CopyState::Burned)
+    );
     broker.stop().await;
 }
 

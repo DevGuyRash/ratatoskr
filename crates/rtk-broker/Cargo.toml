@@ -28,6 +28,7 @@ rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-identity.workspace = true
 rtk-policy.workspace = true
+rtk-retention.workspace = true
 rtk-wake.workspace = true
 rtk-delivery.workspace = true
 rtk-net.workspace = true

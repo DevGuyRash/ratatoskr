@@ -482,6 +482,27 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    /// The sequencer's persisted transport outcome for one device's copy (§8.5). Intended for
+    /// trusted service/report assembly; a cursor recovery read does not claim a live delivery.
+    pub async fn delivery_outcome(
+        &self,
+        target: rtk_types::MessageRef,
+        device: rtk_types::DeviceId,
+    ) -> BrokerResult<Option<rtk_retention::copy::CopyState>> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        crate::space::handle(&self.shared, target.space).submit(
+            crate::space::Command::DeliveryState {
+                target,
+                device,
+                reply,
+            },
+            rtk_types::DurationMs::from_millis(self.shared.limits.retry_after_ms),
+        )?;
+        response
+            .await
+            .map_err(|_| BrokerError::refused(rtk_types::Outcome::TargetUnavailable))?
+    }
+
     /// The durable head to checkpoint or mirror through `rtk-kt`. The witness driver retains
     /// the resulting `WitnessedJournalHead` outside this primary and supplies it through
     /// `BrokerBuilder::witnessed_heads` when starting a restored broker.

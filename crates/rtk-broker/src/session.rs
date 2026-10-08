@@ -1071,18 +1071,10 @@ impl Outbox {
         let Some(sub) = self.spaces.get(&space) else {
             return Ok(false);
         };
-        Ok(match sub.burns.since(then, seq) {
-            crate::hub::Burned::No => false,
-            crate::hub::Burned::Yes => true,
-            // A burn removes the item's ciphertext from the log.
-            crate::hub::Burned::Unknown => !shared
-                .journals
-                .primary
-                .read_space_from(space, seq, 1)
-                .await?
-                .iter()
-                .any(|stored| stored.seq == seq),
-        })
+        if sub.burns.since(then, seq) == crate::hub::Burned::Yes {
+            return Ok(true);
+        }
+        Ok(!delivery_allowed(shared, space, seq, sub.recipient).await?)
     }
 
     async fn catch_up_page<P, J>(
@@ -1325,6 +1317,29 @@ async fn ask<T>(
     response
         .await
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+}
+
+async fn delivery_allowed<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    seq: Seq,
+    recipient: Recipient,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (reply, response) = oneshot::channel();
+    let handle = handle(shared, space);
+    // Each session owns at most one delivery decision at a time. Internal fan-out waits for
+    // the bounded mailbox instead of closing an otherwise healthy sender under pressure.
+    tokio::select! {
+        () = shared.cancel.cancelled() => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+        result = async {
+            handle.submit_wait(Command::Deliver { seq, recipient, reply }).await;
+            response.await.map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+        } => result,
+    }
 }
 
 async fn ask_session<T>(
@@ -1960,6 +1975,11 @@ where
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
+            if shared.journals.mode() != crate::journal::ServingMode::FailClosed
+                && !delivery_allowed(shared, read.space, item.seq, recipient).await?
+            {
+                continue;
+            }
             wanted.push((item.seq, item.generation, record, class));
         }
     }

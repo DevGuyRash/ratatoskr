@@ -4840,6 +4840,7 @@ dependencies = [
  "rtk-net",
  "rtk-policy",
  "rtk-proto",
+ "rtk-retention",
  "rtk-store",
  "rtk-store-pg",
  "rtk-testkit",

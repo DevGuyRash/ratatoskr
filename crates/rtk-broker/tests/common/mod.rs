@@ -447,6 +447,11 @@ pub struct Env {
 
 /// A broker running in this process, its store types erased.
 pub trait Running: Send + Sync {
+    fn delivery_outcome(
+        &self,
+        target: rtk_types::MessageRef,
+        device: DeviceId,
+    ) -> Pin<Box<dyn Future<Output = Option<rtk_retention::copy::CopyState>> + Send + '_>>;
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn tasks(&self) -> usize;
     fn peered(&self, peer: BrokerId) -> bool;
@@ -471,6 +476,17 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    fn delivery_outcome(
+        &self,
+        target: rtk_types::MessageRef,
+        device: DeviceId,
+    ) -> Pin<Box<dyn Future<Output = Option<rtk_retention::copy::CopyState>> + Send + '_>> {
+        Box::pin(async move {
+            Broker::delivery_outcome(self, target, device)
+                .await
+                .unwrap()
+        })
+    }
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(self.shutdown())
     }

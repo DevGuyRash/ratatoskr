@@ -47,9 +47,11 @@ use crate::wire::{decode, encode, state_key};
 /// Broker data needed to replay an authority event from the journal alone. Core events that
 /// need no supplement retain their original wire encoding; earlier entries remain readable.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct AuthorityData {
     pub(crate) card: Option<crate::authority::StoredCard>,
     pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
+    pub(crate) delivery: Option<crate::delivery_outcome::DeliveryHistory>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -340,7 +342,7 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
     {
-        let body = if data.card.is_none() && data.credential.is_none() {
+        let body = if data.card.is_none() && data.credential.is_none() && data.delivery.is_none() {
             event.to_body()?
         } else {
             encode(&AuthorityRecord {
@@ -963,6 +965,14 @@ fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> A
             tx.put(
                 crate::authority::credential_key(),
                 store_encode(&credential)?,
+            )
+            .await?;
+        }
+        if let Some(delivery) = data.delivery {
+            tx.put_sequenced(
+                StateTable::Registers,
+                crate::delivery_outcome::key(delivery.target.seq),
+                store_encode(&delivery)?,
             )
             .await?;
         }
