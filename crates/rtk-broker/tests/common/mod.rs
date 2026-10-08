@@ -288,6 +288,8 @@ pub struct Start {
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
     pub clock: Option<Arc<rtk_env::ManualClock>>,
+    /// The link service serving `/l/<id>`.
+    pub links: Option<Arc<dyn rtk_broker::LinkService>>,
 }
 
 impl Default for Start {
@@ -302,6 +304,7 @@ impl Default for Start {
             push: None,
             trust: None,
             clock: None,
+            links: None,
         }
     }
 }
@@ -324,6 +327,13 @@ pub trait Running: Send + Sync {
     fn tasks(&self) -> usize;
     fn peered(&self, peer: BrokerId) -> bool;
     fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry);
+    fn attach_sink(
+        &self,
+        class: rtk_broker::PoolClass,
+        id: &Identity,
+        cursors: Vec<rtk_proto::Cursor>,
+        sink: Arc<dyn rtk_broker::FrameSink>,
+    ) -> Pin<Box<dyn Future<Output = Result<rtk_broker::SinkSession, Outcome>> + Send + '_>>;
 }
 
 impl<P, J> Running for Broker<P, J>
@@ -345,6 +355,22 @@ where
 
     fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry) {
         Broker::kt_append(self, identifier, entry, now()).unwrap();
+    }
+
+    fn attach_sink(
+        &self,
+        class: rtk_broker::PoolClass,
+        id: &Identity,
+        cursors: Vec<rtk_proto::Cursor>,
+        sink: Arc<dyn rtk_broker::FrameSink>,
+    ) -> Pin<Box<dyn Future<Output = Result<rtk_broker::SinkSession, Outcome>> + Send + '_>> {
+        let certificate = id.certificate.clone();
+        let credential = id.credential.clone();
+        Box::pin(async move {
+            Broker::attach_sink(self, class, certificate, credential, cursors, sink)
+                .await
+                .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+        })
     }
 }
 
@@ -541,6 +567,10 @@ impl Env {
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
         .postgres(postgres);
+        let broker = match options.links {
+            Some(links) => broker.links(links),
+            None => broker,
+        };
         let broker = match federation {
             Some(settings) => broker.federation(settings),
             None => broker,

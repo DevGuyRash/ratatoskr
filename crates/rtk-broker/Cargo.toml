@@ -94,5 +94,9 @@ required-features = ["postgres"]
 name = "federation"
 required-features = ["postgres"]
 
+[[test]]
+name = "seams"
+required-features = ["postgres"]
+
 [lints]
 workspace = true
