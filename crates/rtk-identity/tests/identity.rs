@@ -1553,6 +1553,30 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
     .unwrap();
     assert!(set.apply_device_key_rotation(forged).is_err());
 
+    let fresh = SigningKey::generate(&mut rng, KeyClass::Device);
+    let backdated = DeviceKeyRotation::sign(
+        device,
+        &new,
+        fresh.verifying_key(),
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    assert_eq!(
+        set.apply_device_key_rotation(backdated),
+        Err(IdentityError::DeviceSetConflict)
+    );
+    let same_timestamp = DeviceKeyRotation::sign(
+        device,
+        &new,
+        fresh.verifying_key(),
+        Timestamp::from_millis(2),
+    )
+    .unwrap();
+    assert_eq!(
+        set.apply_device_key_rotation(same_timestamp),
+        Err(IdentityError::DeviceSetConflict)
+    );
+
     let backward =
         DeviceKeyRotation::sign(device, &new, old.verifying_key(), Timestamp::from_millis(3))
             .unwrap();
