@@ -19,26 +19,16 @@ use zeroize::Zeroizing;
 /// handler refuses unfamiliar events, so a dedicated instance cannot silently skip authority.
 pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
     Box::pin(async move {
-        let (space, link, state) =
-            if let Some(body) = entry.body().strip_prefix(crate::wire::INVALIDATION_PREFIX) {
-                let e: crate::wire::InvalidateLink = decode(body)?;
-                (e.space, e.link, State::ServingRevoked)
-            } else {
-                let event = AuthorityEvent::from_body(entry.body())
-                    .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
-                let AuthorityEvent::LinkEnded { space, link, end } = event else {
-                    return Err(StoreError::Refused(Outcome::PolicyDenied));
-                };
-                (
-                    space,
-                    link,
-                    if end == LinkEnd::Revoked {
-                        State::Revoked
-                    } else {
-                        State::Expired
-                    },
-                )
-            };
+        let event = AuthorityEvent::from_body(entry.body())
+            .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+        let AuthorityEvent::LinkEnded { space, link, end } = event else {
+            return Err(StoreError::Refused(Outcome::PolicyDenied));
+        };
+        let state = match end {
+            LinkEnd::Revoked => State::Revoked,
+            LinkEnd::Expired => State::Expired,
+            LinkEnd::ServingRevoked => State::ServingRevoked,
+        };
         if entry.scope() != Scope::Space(space) {
             return Err(StoreError::Refused(Outcome::Malformed));
         }
@@ -50,7 +40,9 @@ pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) 
             .await?
         {
             let mut row: LinkRecord = decode(&bytes)?;
-            row.end(state);
+            if row.state == State::Live {
+                row.end(state);
+            }
             tx.put(gate_key(link), encode(&row.serving_gate())?).await?;
             tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
                 .await?;
@@ -437,6 +429,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 LinkEnd::Revoked
             },
         };
+        let now = self.clock.now();
         rtk_store::commit_authority_event(
             self.primary,
             self.authority,
@@ -444,11 +437,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             &event,
             move |tx| {
                 Box::pin(async move {
-                    if tx
+                    let bytes = tx
                         .get_sequenced(StateTable::Registers, row_key(id))
                         .await?
-                        .is_none()
-                    {
+                        .ok_or(StoreError::Refused(Outcome::NotFound))?;
+                    let row: LinkRecord = decode(&bytes)?;
+                    if row.state != State::Live || (!expired && row.state(now) != State::Live) {
                         return Err(StoreError::Refused(Outcome::NotFound));
                     }
                     Ok(())
@@ -493,22 +487,25 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             ));
         }
         let id = event.link;
-        let mut body = crate::wire::INVALIDATION_PREFIX.to_vec();
-        body.extend_from_slice(&rtk_codec::to_vec(&event)?);
-        let key = DedupKey(rtk_crypto::sha256(&body));
-        rtk_store::commit_journal_first(
+        let now = self.clock.now();
+        let event = AuthorityEvent::LinkEnded {
+            space: self.space,
+            link: id,
+            end: LinkEnd::ServingRevoked,
+        };
+        rtk_store::commit_authority_event(
             self.primary,
             self.authority,
-            JournalKind::Authority,
             self.lease,
-            (Scope::Space(self.space), key, body),
+            &event,
             move |tx| {
                 Box::pin(async move {
-                    if tx
+                    let bytes = tx
                         .get_sequenced(StateTable::Registers, row_key(id))
                         .await?
-                        .is_none()
-                    {
+                        .ok_or(StoreError::Refused(Outcome::NotFound))?;
+                    let row: LinkRecord = decode(&bytes)?;
+                    if row.state(now) != State::Live {
                         return Err(StoreError::Refused(Outcome::NotFound));
                     }
                     Ok(())

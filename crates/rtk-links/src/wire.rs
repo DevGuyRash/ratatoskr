@@ -143,4 +143,3 @@ impl Statement for InvalidateLink {
         StatementClass::new("ratatoskr.link.invalidate/1", KeyClass::Device)
     }
 }
-pub(crate) const INVALIDATION_PREFIX: &[u8] = b"ratatoskr.link.serving-revoked/1\n";

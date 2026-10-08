@@ -766,6 +766,9 @@ impl ServingGate {
         Ok(())
     }
     pub fn effective_state(&self, facts: &ActionFacts, now: Timestamp) -> State {
+        if self.state(now) != State::Live {
+            return self.state(now);
+        }
         if facts.burned
             || !facts.creator_authorized
             || !facts.author_allows

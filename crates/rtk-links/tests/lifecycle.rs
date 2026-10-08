@@ -322,3 +322,17 @@ fn l3_bearer_is_bound_to_the_named_gateway_principal() {
         Outcome::NotFound
     );
 }
+
+#[test]
+fn consumed_and_expired_links_keep_their_history_after_source_invalidation() {
+    let mut once = row(78, LinkLevel::L1, RetrievalMode::Once).0.into_record();
+    once.redeem(IpClass::Public, &facts(), NOW).unwrap();
+    let mut burned = facts();
+    burned.burned = true;
+    assert_eq!(once.effective_state(&burned, NOW), State::Consumed);
+    let live = row(79, LinkLevel::L1, RetrievalMode::Repeatable).0;
+    assert_eq!(
+        live.effective_state(&burned, live.declaration().expiry),
+        State::Expired
+    );
+}

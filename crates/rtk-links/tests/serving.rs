@@ -152,9 +152,12 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .read_from(Scope::Space(space()), 0, 1)
         .await
         .unwrap();
-    let mut expected = b"ratatoskr.link.serving-revoked/1\n".to_vec();
-    expected.extend(rtk_codec::to_vec(&invalidation.statement).unwrap());
-    assert_eq!(events[0].body(), expected);
+    let core = rtk_proto::AuthorityEvent::from_body(events[0].body()).unwrap();
+    assert_eq!(core.category(), rtk_proto::AuthorityCategory::LinkEnd);
+    assert_eq!(
+        serde_json::to_value(&core).unwrap()["link-ended"]["end"],
+        "serving-revoked"
+    );
 
     assert_eq!(
         store
@@ -264,6 +267,29 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     assert_eq!(statuses, [200, 404]);
     assert!(!store.inspect(id(4)).await.unwrap().ciphertext_present());
     assert_eq!(store.inspect(id(4)).await.unwrap().redemptions(), 1);
+    let prior = journal.head(Scope::Space(space())).await.unwrap();
+    let late = rtk_proto::Signed::sign(
+        wire::InvalidateLink {
+            link: id(4),
+            space: space(),
+            device: device(),
+            cause: wire::InvalidationCause::Burn,
+        },
+        &signer(),
+    )
+    .unwrap();
+    assert!(
+        store
+            .invalidate(late, certificate(), &pool())
+            .await
+            .is_err()
+    );
+    assert!(store.revoke(id(4), true, false).await.is_err());
+    assert_eq!(
+        store.inspect(id(4)).await.unwrap().state(NOW),
+        State::Consumed
+    );
+    assert_eq!(journal.head(Scope::Space(space())).await.unwrap(), prior);
     // Action-time loss of authority, author consent, burn, visibility and expiry.
     store
         .create(row(5, LinkLevel::L1, RetrievalMode::Repeatable).0, vec![1])
@@ -553,7 +579,13 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         store.revoke(id(9), true, false),
         store.serve(request(9, Method::Post, 1), ready_facts(&f), &broker)
     );
-    rev.unwrap();
+    if let Err(error) = rev {
+        assert_eq!(error.outcome(), Outcome::NotFound);
+        assert_eq!(
+            store.inspect(id(9)).await.unwrap().state(NOW),
+            State::Consumed
+        );
+    }
     assert!([200, 404].contains(&post.unwrap().status().as_u16()));
     assert_eq!(
         store
