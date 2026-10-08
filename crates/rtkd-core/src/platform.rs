@@ -56,13 +56,13 @@ pub struct ClassReport<T> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Unavailable {
     pub outcome: Outcome,
-    pub reason: &'static str,
+    pub reason: String,
 }
 impl Unavailable {
-    fn new(reason: &'static str) -> Self {
+    fn new(reason: impl Into<String>) -> Self {
         Self {
             outcome: Outcome::CapabilityAbsent,
-            reason,
+            reason: reason.into(),
         }
     }
 }
@@ -273,7 +273,6 @@ pub enum AgentPlacement<'a> {
 pub enum ControllerLocation {
     Reachable,
     SeparateDeviceOrService,
-    SameHostHardwareRequested,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum DelegatePlacement {
@@ -356,6 +355,7 @@ pub struct PlatformReport {
     pub x2_unavailable: Option<Unavailable>,
     pub cc2_unavailable: Option<Unavailable>,
     pub d1_unavailable: Option<Unavailable>,
+    pub s2_guidance: Option<&'static str>,
 }
 impl PlatformReport {
     pub fn require_x2(&self) -> Result<()> {
@@ -443,6 +443,37 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
             "parent-state delegate; attribution only, no confidentiality separation",
         ),
     };
+    let x2_reason = if row.is_some_and(|row| row.sandbox_built) {
+        match &host.sandbox.failed_layer {
+            Some(layer) => format!("Linux sandbox construction failed at {layer}"),
+            None => "no completed Linux sandbox launch for this agent".into(),
+        }
+    } else {
+        match host.platform {
+            Platform::MacOs => "macOS Virtualization framework agent VM is not built",
+            Platform::Windows => "Windows Hyper-V/WSL2 agent confinement is not built",
+            Platform::FreeBsd => {
+                "FreeBSD jail/VNET agent confinement is not built (next-tier platform)"
+            }
+            _ => "agent confinement is not built for this platform",
+        }
+        .into()
+    };
+    let sc2_reason: String = match (host.platform, install) {
+        (_, InstallType::Container) => "separate-container custodian construction is not built".into(),
+        (Platform::Linux, InstallType::User) => x2_reason.clone(),
+        (Platform::Linux, InstallType::System) => "dedicated rtk-custodian peer and private key store not established; system installation is gated in this build".into(),
+        (Platform::MacOs, InstallType::User) => "macOS user installs cannot separate custody from same-user agents".into(),
+        (Platform::Windows, InstallType::User) => "Windows user installs cannot separate custody from same-user agents".into(),
+        (Platform::MacOs, _) => "macOS dedicated launchd custodian construction is not built".into(),
+        (Platform::Windows, _) => "Windows virtual service account custodian construction is not built".into(),
+        (Platform::FreeBsd, _) => "FreeBSD dedicated-user/Capsicum custodian construction is not built (next-tier platform)".into(),
+        _ => "local custodian separation is not built for this platform".into(),
+    };
+    let s2_guidance = (install == InstallType::User
+        && matches!(host.platform, Platform::MacOs | Platform::Windows | Platform::FreeBsd)
+        && sc.class == CustodianClass::Sc3)
+        .then_some("rtk install --system (when supported) or a remote custodian (SC-1) provides S2. System installation is unavailable in this build; use a remote custodian through its use API.");
     PlatformReport {
         platform: host.platform,
         install,
@@ -461,13 +492,12 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
         x,
         cc,
         delegate,
-        sc2_unavailable: (!isolated)
-            .then(|| Unavailable::new("local SC-2 construction not established")),
-        x2_unavailable: (!confined)
-            .then(|| Unavailable::new("no completed sandbox launch for this agent")),
+        sc2_unavailable: (!isolated).then(|| Unavailable::new(sc2_reason)),
+        x2_unavailable: (!confined).then(|| Unavailable::new(x2_reason.clone())),
         cc2_unavailable: Some(Unavailable::new(
             "same-host protected ceremony client not built",
         )),
-        d1_unavailable: (!confined).then(|| Unavailable::new("no isolated local delegate launch")),
+        d1_unavailable: (!confined).then(|| Unavailable::new(x2_reason)),
+        s2_guidance,
     }
 }

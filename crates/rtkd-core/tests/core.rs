@@ -254,16 +254,8 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
                 Platform::Linux | Platform::MacOs | Platform::Windows
             )
         );
-        let hardware = classify(
-            &host,
-            ClassContext {
-                controller: ControllerLocation::SameHostHardwareRequested,
-                ..Default::default()
-            },
-        );
-        assert_eq!(hardware.cc.class, ControllerSeparation::Cc3);
         assert_eq!(
-            hardware.cc2_unavailable.unwrap().outcome,
+            report.cc2_unavailable.unwrap().outcome,
             Outcome::CapabilityAbsent
         );
         let remote = classify(
@@ -278,6 +270,13 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
         );
         assert_eq!(remote.sc.class, CustodianClass::Sc1);
         assert_eq!(remote.sc.basis, Basis::Declared);
+        let json = serde_json::to_value(&remote).unwrap();
+        for class in ["sc", "x", "cc", "delegate"] {
+            assert_eq!(
+                json[class]["basis"], "declared",
+                "F2 requires every class's evidence basis"
+            );
+        }
         assert_eq!(remote.x.class, EnforcementClass::X1);
         assert_eq!(remote.cc.class, ControllerSeparation::Cc1);
         assert_eq!(remote.delegate.class, DelegateClass::Gd);
@@ -310,6 +309,79 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
             Outcome::UnsupportedForRecipient
         );
     }
+}
+
+#[test]
+fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
+    for (platform, construction) in [
+        (Platform::MacOs, "Virtualization"),
+        (Platform::Windows, "Hyper-V/WSL2"),
+        (Platform::FreeBsd, "jail/VNET"),
+    ] {
+        let host = HostProbe::unsupported(platform);
+        let report = classify(&host, ClassContext::default());
+        let guidance = report.s2_guidance.unwrap();
+        assert!(guidance.contains("rtk install --system"));
+        assert!(guidance.contains("remote custodian (SC-1) provides S2"));
+        assert!(guidance.contains("unavailable in this build"));
+        assert_eq!(
+            report.require_s2().unwrap_err().outcome(),
+            Outcome::UnsupportedForRecipient
+        );
+        assert!(report.x2_unavailable.unwrap().reason.contains(construction));
+        assert!(
+            report
+                .sc2_unavailable
+                .unwrap()
+                .reason
+                .contains(match platform {
+                    Platform::MacOs => "macOS",
+                    Platform::Windows => "Windows",
+                    _ => "FreeBSD",
+                })
+        );
+    }
+    let mut host = HostProbe::unsupported(Platform::Linux);
+    host.sandbox.failed_layer = Some("Landlock FullyEnforced".into());
+    let report = classify(&host, ClassContext::default());
+    for unavailable in [
+        report.sc2_unavailable,
+        report.x2_unavailable,
+        report.d1_unavailable,
+    ] {
+        let unavailable = unavailable.unwrap();
+        assert_eq!(unavailable.outcome, Outcome::CapabilityAbsent);
+        assert!(unavailable.reason.contains("Landlock FullyEnforced"));
+    }
+    let system = classify(
+        &host,
+        ClassContext {
+            install: InstallType::System,
+            ..Default::default()
+        },
+    );
+    assert!(
+        system
+            .sc2_unavailable
+            .unwrap()
+            .reason
+            .contains("rtk-custodian")
+    );
+    host.container_detected = true;
+    let container = classify(
+        &host,
+        ClassContext {
+            install: InstallType::System,
+            ..Default::default()
+        },
+    );
+    assert!(
+        container
+            .sc2_unavailable
+            .unwrap()
+            .reason
+            .contains("separate-container")
+    );
 }
 
 #[test]
