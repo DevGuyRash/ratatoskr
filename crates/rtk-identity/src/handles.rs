@@ -981,7 +981,13 @@ impl ExternalRoleBinding {
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<(), IdentityError> {
-        if validity_start >= self.expiry {
+        if validity_start >= self.expiry
+            || now >= self.expiry
+            || self.revoked_at.is_some()
+            || validity_start != attestation.validity_start
+            || expiry != attestation.expiry
+            || attestation.key != KeyMaterial::Ed25519(*external_key)
+        {
             return Err(IdentityError::PolicyDenied);
         }
         check_external_binding_lifetime(validity_start, expiry, external_key_expiry)?;
