@@ -94,6 +94,7 @@ struct Reservation {
 /// One lineage across all versions, custodians, relays, and authority slots. The authoritative
 /// state is sealed and anchored by the driver; never reconstruct it from a handle display.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawLeakageLedger")]
 pub struct LeakageLedger {
     id: LineageId,
     h: u32,
@@ -101,6 +102,7 @@ pub struct LeakageLedger {
     cap: u32,
     spent: u64,
     status: LedgerStatus,
+    withdrawn: bool,
     slices: BTreeMap<SliceId, LeakSlice>,
     reservations: BTreeMap<ReleaseId, Reservation>,
     consumed: BTreeMap<ReleaseId, Reservation>,
@@ -119,6 +121,7 @@ impl LeakageLedger {
             cap,
             spent: 1,
             status: LedgerStatus::Active,
+            withdrawn: false,
             slices: BTreeMap::new(),
             reservations: BTreeMap::new(),
             consumed: BTreeMap::new(),
@@ -140,6 +143,9 @@ impl LeakageLedger {
     }
     pub fn tier(&self) -> Tier {
         tier(self.h, self.margin)
+    }
+    pub fn guarantee_available(&self) -> bool {
+        !self.withdrawn
     }
     pub fn status(&self) -> LedgerStatus {
         self.status
@@ -316,6 +322,8 @@ impl LeakageLedger {
         );
         Ok(())
     }
+    /// Pauses the lineage. Resolve all outstanding reservations (cancel only with proof
+    /// of no disclosure), then call `reconcile_slices` before further charged releases.
     pub fn lower_cap(&mut self, cap: u32) -> Result<()> {
         self.ensure_active()?;
         defaults::check_q_l(cap, Some(self.cap), self.h, self.margin)?;
@@ -345,6 +353,7 @@ impl LeakageLedger {
         self.lower_entropy(h);
         if h < self.margin || !entropy_covers(self.spent, h - self.margin) {
             self.status = LedgerStatus::Unavailable;
+            self.withdrawn = true;
         }
         Ok(())
     }
@@ -450,4 +459,117 @@ fn product(mut values: impl Iterator<Item = u64>) -> Result<u64> {
             .filter(|n| *n <= MAX_FACTOR)
             .ok_or_else(|| Error::bound(Param::QL))
     })
+}
+
+#[derive(Deserialize)]
+struct RawLeakageLedger {
+    id: LineageId,
+    h: u32,
+    margin: u32,
+    cap: u32,
+    spent: u64,
+    status: LedgerStatus,
+    withdrawn: bool,
+    slices: BTreeMap<SliceId, LeakSlice>,
+    reservations: BTreeMap<ReleaseId, Reservation>,
+    consumed: BTreeMap<ReleaseId, Reservation>,
+    candidate_attempts: u64,
+    n_try: u64,
+}
+
+impl TryFrom<RawLeakageLedger> for LeakageLedger {
+    type Error = Error;
+    fn try_from(r: RawLeakageLedger) -> Result<Self> {
+        let l = Self {
+            id: r.id,
+            h: r.h,
+            margin: r.margin,
+            cap: r.cap,
+            spent: r.spent,
+            status: r.status,
+            withdrawn: r.withdrawn,
+            slices: r.slices,
+            reservations: r.reservations,
+            consumed: r.consumed,
+            candidate_attempts: r.candidate_attempts,
+            n_try: r.n_try,
+        };
+        Param::ResidualSecurityMargin.check(defaults::Value::Bits(l.margin))?;
+        defaults::check_q_l(l.cap, None, l.h, l.margin)?;
+        Param::NTry.check(defaults::Value::Count(l.n_try))?;
+        if !(1..=MAX_FACTOR).contains(&l.spent)
+            || l.candidate_attempts > 10
+            || l.slices
+                .values()
+                .any(|s| s.cap > 48 || !(1..=MAX_FACTOR).contains(&s.spent))
+        {
+            return Err(Error::malformed("invalid ledger snapshot"));
+        }
+        if l.slices
+            .values()
+            .try_fold(0u32, |a, s| a.checked_add(s.cap))
+            .is_none_or(|n| n > 48)
+            || product(l.consumed.values().map(|r| r.charge.factor()))? != l.spent
+            || product(l.slices.values().map(|s| s.spent))? != l.spent
+        {
+            return Err(Error::malformed("inconsistent ledger totals"));
+        }
+        for (id, r) in &l.reservations {
+            if l.consumed.contains_key(id) || !l.slices.contains_key(&r.slice) {
+                return Err(Error::malformed("invalid reservation snapshot"));
+            }
+        }
+        if l.consumed
+            .values()
+            .any(|r| !l.slices.contains_key(&r.slice))
+        {
+            return Err(Error::malformed("orphaned consumption"));
+        }
+        for (id, s) in &l.slices {
+            if product(
+                l.consumed
+                    .values()
+                    .filter(|r| r.slice == *id)
+                    .map(|r| r.charge.factor()),
+            )? != s.spent
+            {
+                return Err(Error::malformed("inconsistent slice spend"));
+            }
+            fits(
+                s.spent,
+                product(
+                    l.reservations
+                        .values()
+                        .filter(|r| r.slice == *id)
+                        .map(|r| r.charge.factor()),
+                )?,
+                1,
+                48,
+            )?;
+        }
+        fits(l.spent, l.reserved_factor(), 1, 48)?;
+        if l.withdrawn && !matches!(l.status, LedgerStatus::Unavailable | LedgerStatus::Frozen) {
+            return Err(Error::malformed("withdrawn guarantee revived"));
+        }
+        if l.status == LedgerStatus::Unavailable && !l.withdrawn {
+            return Err(Error::malformed("inconsistent guarantee"));
+        }
+        if l.status == LedgerStatus::Active {
+            fits(l.spent, l.reserved_factor(), 1, l.cap)?;
+            for (id, s) in &l.slices {
+                fits(
+                    s.spent,
+                    product(
+                        l.reservations
+                            .values()
+                            .filter(|r| r.slice == *id)
+                            .map(|r| r.charge.factor()),
+                    )?,
+                    1,
+                    s.cap,
+                )?;
+            }
+        }
+        Ok(l)
+    }
 }

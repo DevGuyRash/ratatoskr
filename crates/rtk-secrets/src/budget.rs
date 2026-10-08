@@ -124,8 +124,7 @@ impl CountBudget {
                 self.slices
                     .values()
                     .filter(|s| s.owner == custodian)
-                    .map(|s| s.remaining)
-                    .sum(),
+                    .fold(0u64, |n, s| n.saturating_add(s.remaining)),
             ),
             BudgetMode::Sequenced => self.count.map(|c| c.saturating_sub(self.next_slot)),
         }

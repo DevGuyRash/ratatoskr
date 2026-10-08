@@ -283,3 +283,27 @@ proptest! {
         if let Ok(c)=rtk_codec::from_slice::<Charge>(&bytes) {prop_assert!((1..=1u64<<48).contains(&c.factor()));}
     }
 }
+
+#[test]
+fn malformed_ledger_snapshot_cannot_zero_counters_or_expand_caps() {
+    let good = rtk_codec::to_vec(&ledger()).unwrap();
+    for (field, replacement) in [(b"spent".as_slice(), 0u8), (b"cap".as_slice(), 64)] {
+        let mut bytes = good.clone();
+        let offset = bytes.windows(field.len()).position(|w| w == field).unwrap() + field.len();
+        bytes[offset] = replacement;
+        assert!(rtk_codec::from_slice::<LeakageLedger>(&bytes).is_err());
+    }
+}
+proptest! {
+    #[test]
+    fn ledger_parser_preserves_security_invariants(mutations in prop::collection::vec((any::<usize>(),any::<u8>()),0..15)) {
+        let mut bytes=rtk_codec::to_vec(&ledger()).unwrap();
+        for (at,value) in mutations {let n=bytes.len();bytes[at%n]=value;}
+        if let Ok(mut l)=rtk_codec::from_slice::<LeakageLedger>(&bytes) {
+            prop_assert!(l.cap()<=48);
+            prop_assert!((1..=1u64<<48).contains(&l.spent_factor()));
+            let _=l.require_veiled();let _=l.candidate_comparison();
+            let _=l.reserve(ReleaseId([90;16]),SliceId([1;16]),CustodianId([1;32]),Charge::bits(48).unwrap());
+        }
+    }
+}
