@@ -64,7 +64,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         self.database
             .read(move |db| {
                 let mut q = db
-                    .prepare("SELECT space_id,key,generation,value FROM claims WHERE NOT EXISTS(SELECT 1 FROM space_moves WHERE space_moves.space_id=claims.space_id AND phase!='active')")
+                    .prepare("SELECT space_id,key,generation,value FROM claims WHERE NOT EXISTS(SELECT 1 FROM space_moves WHERE space_moves.space_id=claims.space_id AND phase='retired')")
                     .map_err(sqlite_error)?;
                 let rows = q
                     .query_map([], |r| {
@@ -423,7 +423,11 @@ impl JournalApplier for SqlitePrimaryStore {
             .database
             .session(scope, 1, move |db| {
                 if let Scope::Space(space) = scope {
-                    check_active_space(db, space)?;
+                    if lease.is_some() { check_active_space(db, space)?; }
+                    else {
+                        let retired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM space_moves WHERE space_id=?1 AND phase='retired')", [space.as_bytes()], |r|r.get(0)).map_err(sqlite_error)?;
+                        if retired { return Err(StoreError::Fenced); }
+                    }
                     db.execute(
                         "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
                         params![space.as_bytes(), [0u8; 32]],

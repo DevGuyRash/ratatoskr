@@ -1,5 +1,6 @@
 //! Space routing and fenced, resumable movement to a dedicated SQLite database (§15.2).
 use super::*;
+use crate::{RestoreDecision, RestoreStore};
 
 /// Stable initial shard order is deployment configuration. Per-space moves are durable in
 /// the source database; route again after `fenced` instead of retaining a stale shard handle.
@@ -89,23 +90,9 @@ impl SqliteShardRouter {
             let Some(path) = shard.relocated_to(space).await? else {
                 return Ok(shard);
             };
-            let mut opened = self.opened.lock().await;
-            if let Some(next) = opened.get(&path) {
-                shard = next.clone();
-                continue;
-            }
-            let location = path.clone();
-            let next = tokio::task::spawn_blocking(move || {
-                let database = Database::open_existing(&location, migrate)?;
-                Ok::<_, StoreError>(SqlitePrimaryStore {
-                    database,
-                    path: Some(location),
-                    weights: Arc::default(),
-                })
-            })
-            .await
-            .map_err(|e| StoreError::Backend(e.to_string()))??;
-            next.database
+            shard = self.open_shard(path).await?;
+            shard
+                .database
                 .read(move |db| {
                     let recorded: bool = db
                         .query_row(
@@ -122,9 +109,149 @@ impl SqliteShardRouter {
                     Ok(())
                 })
                 .await?;
-            opened.insert(path, next.clone());
-            shard = next;
         }
+    }
+    async fn open_shard(&self, path: PathBuf) -> StoreResult<SqlitePrimaryStore> {
+        let mut opened = self.opened.lock().await;
+        if let Some(shard) = opened.get(&path) {
+            return Ok(shard.clone());
+        }
+        let location = path.clone();
+        let shard = tokio::task::spawn_blocking(move || {
+            let database = Database::open_existing(&location, migrate)?;
+            Ok::<_, StoreError>(SqlitePrimaryStore {
+                database,
+                path: Some(location),
+                weights: Arc::default(),
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))??;
+        opened.insert(path, shard.clone());
+        Ok(shard)
+    }
+    // Write the decision BEFORE reading outgoing moves. A later move copies the decision
+    // under the source lock; an earlier move is traversed here, including prepared copies.
+    async fn shards(
+        &self,
+        decision: Option<&RestoreDecision>,
+    ) -> StoreResult<Vec<SqlitePrimaryStore>> {
+        self.check_layout().await?;
+        let mut pending = self.initial.as_ref().clone();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut shards = Vec::new();
+        while let Some(shard) = pending.pop() {
+            if !seen.insert(shard.file_path()?.to_owned()) {
+                continue;
+            }
+            if let Some(decision) = decision {
+                shard.set_restore_decision(decision).await?;
+            }
+            let paths = shard
+                .database
+                .read(|db| {
+                    let mut query = db
+                        .prepare("SELECT DISTINCT target FROM space_moves")
+                        .map_err(sqlite_error)?;
+                    query
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(sqlite_error)?
+                        .map(|r| r.map(PathBuf::from).map_err(sqlite_error))
+                        .collect::<StoreResult<Vec<_>>>()
+                })
+                .await?;
+            for path in paths {
+                if !seen.contains(&path) {
+                    pending.push(self.open_shard(path).await?);
+                }
+            }
+            shards.push(shard);
+        }
+        Ok(shards)
+    }
+    /// Mark every surviving claim copy, including a prepared destination interrupted mid-move.
+    pub async fn mark_evidence_gaps<J: crate::JournalStore>(
+        &self,
+        journal: &J,
+        space: SpaceId,
+        since: rtk_types::Timestamp,
+        witness: Option<JournalHead>,
+    ) -> StoreResult<Vec<crate::EvidenceGap>> {
+        let mut gaps = BTreeMap::new();
+        for shard in self.shards(None).await? {
+            if shard
+                .claims_since(since)
+                .await?
+                .iter()
+                .any(|(s, _)| *s == space)
+            {
+                for gap in crate::mark_evidence_gaps(&shard, journal, space, since, witness).await?
+                {
+                    gaps.insert(gap.request_id, gap);
+                }
+            }
+        }
+        Ok(gaps.into_values().collect())
+    }
+}
+impl PrimaryStore for SqliteShardRouter {
+    type Txn = SqliteSequencedTxn;
+    async fn claims_since(
+        &self,
+        since: rtk_types::Timestamp,
+    ) -> StoreResult<Vec<(SpaceId, SeqClaim)>> {
+        let mut claims = Vec::new();
+        for shard in self.shards(None).await? {
+            claims.extend(shard.claims_since(since).await?);
+        }
+        claims.sort_by_key(|(space, c)| (*space, c.request, c.generation));
+        claims.dedup();
+        Ok(claims)
+    }
+    async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
+        self.route(space).await?.ensure_space(space).await
+    }
+    async fn advance_generation(
+        &self,
+        space: SpaceId,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> StoreResult<()> {
+        self.route(space)
+            .await?
+            .advance_generation(space, generation, holder)
+            .await
+    }
+    async fn read_space_from(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+    ) -> StoreResult<Vec<SequencedItem>> {
+        self.route(space)
+            .await?
+            .read_space_from(space, from, max)
+            .await
+    }
+    async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
+        self.route(space).await?.sequenced(space, lease).await
+    }
+}
+impl RestoreStore for SqliteShardRouter {
+    async fn set_restore_decision(&self, decision: &RestoreDecision) -> StoreResult<()> {
+        self.shards(Some(decision)).await.map(|_| ())
+    }
+    async fn restore_refusal(&self) -> StoreResult<Option<rtk_types::Outcome>> {
+        let mut refusal = None;
+        for shard in self.shards(None).await? {
+            if let Some(outcome) = shard.restore_refusal().await? {
+                if outcome == rtk_types::Outcome::JournalUnavailable {
+                    return Ok(Some(outcome));
+                }
+                refusal = Some(outcome);
+            }
+        }
+        Ok(refusal)
     }
 }
 
@@ -173,6 +300,18 @@ impl SqlitePrimaryStore {
         if source == target {
             return Err(StoreError::Invalid("space already uses this shard".into()));
         }
+        let from = source.clone();
+        let to = target.clone();
+        self.database.write_isolated(Scope::Space(space), move |db| {
+            let prior: Option<(String,String)> = db.query_row("SELECT phase,target FROM space_moves WHERE space_id=?1", [space.as_bytes()], |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sqlite_error)?;
+            if let Some((phase,target)) = prior {
+                if phase == "retired" && target == to { return Ok(()); }
+                if phase != "active" || (target != from && target != to) { return Err(StoreError::Fenced); }
+            }
+            check_fence(db,space,lease)?;
+            db.execute("INSERT INTO space_moves VALUES(?1,?2,?3,'active') ON CONFLICT(space_id) DO UPDATE SET source=excluded.source,target=excluded.target", params![space.as_bytes(),from,to]).map_err(sqlite_error)?;
+            Ok(())
+        }).await?;
         // A fixed database lock order also covers concurrent moves in opposite directions.
         let source_lock = || {
             self.database
