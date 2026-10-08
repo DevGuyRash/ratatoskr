@@ -666,9 +666,6 @@ fn registrations_show_state_recipients_ledger_and_last_attempt() {
                 "{json}"
             );
         }
-        if let Some(Item::Link(link)) = report.detail() {
-            assert!(!link.successful_decryption_observable());
-        }
     }
 }
 #[test]

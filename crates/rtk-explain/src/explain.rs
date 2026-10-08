@@ -529,7 +529,8 @@ pub struct RegistrationReport {
     pub revoked_at: Option<Timestamp>,
     pub expiry: Option<Timestamp>,
 }
-#[derive(Clone, Debug)]
+/// Fetch and redemption observations cannot establish successful decryption.
+#[derive(Clone, Debug, Serialize)]
 pub struct LinkReport {
     pub id: LinkId,
     pub level: LinkLevel,
@@ -537,29 +538,6 @@ pub struct LinkReport {
     pub retrieval: rtk_policy::RetrievalMode,
     pub registration: RegistrationReport,
     pub fetches: BTreeMap<CoarseIpClass, u64>,
-}
-impl LinkReport {
-    /// The broker's fetch/redemption records cannot observe whether decryption succeeded.
-    pub const fn successful_decryption_observable(&self) -> bool {
-        false
-    }
-}
-impl Serialize for LinkReport {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut record = serializer.serialize_struct("LinkReport", 7)?;
-        record.serialize_field("id", &self.id)?;
-        record.serialize_field("level", &self.level)?;
-        record.serialize_field("verb", &self.verb)?;
-        record.serialize_field("retrieval", &self.retrieval)?;
-        record.serialize_field("registration", &self.registration)?;
-        record.serialize_field("fetches", &self.fetches)?;
-        record.serialize_field(
-            "successful_decryption_observable",
-            &self.successful_decryption_observable(),
-        )?;
-        record.end()
-    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct WebhookReport {
