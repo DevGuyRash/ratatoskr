@@ -221,16 +221,67 @@ pub fn probe_host(launcher: &SandboxLauncher) -> Result<HostProbe> {
             || Path::new("/run/.containerenv").exists()
             || std::fs::read_to_string("/run/systemd/container")
                 .is_ok_and(|s| !s.trim().is_empty())
-            || std::fs::read_to_string("/proc/1/cgroup").is_ok_and(|s| {
-                ["docker", "kubepods", "containerd", "lxc"]
-                    .iter()
-                    .any(|needle| s.contains(needle))
-            });
+            || container_evidence(
+                &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
+                &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+                &std::fs::read_to_string("/proc/1/comm").unwrap_or_default(),
+            );
         host.cgroup_delegated = probe_cgroup();
     }
     #[cfg(not(target_os = "linux"))]
     let _ = launcher;
     Ok(host)
+}
+#[cfg(target_os = "linux")]
+fn container_evidence(cgroup: &str, mountinfo: &str, pid_one: &str) -> bool {
+    ["docker", "kubepods", "containerd", "cri-o", "crio", "lxc"]
+        .iter()
+        .any(|needle| cgroup.contains(needle))
+        // cgroup v2 may expose only "0::/". Inspect the root mount, not an unrelated overlay
+        // mounted by a host-side container runtime. These are conservative deployment hints.
+        || mountinfo.lines().any(|line| {
+            line.split_once(" - ").is_some_and(|(mount, filesystem)| {
+                mount.split_whitespace().nth(4) == Some("/")
+                    && matches!(filesystem.split_whitespace().next(), Some("overlay" | "virtiofs"))
+            })
+        })
+        || !matches!(pid_one.trim(), "" | "init" | "systemd")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod container_tests {
+    use super::container_evidence;
+
+    #[test]
+    fn cgroup_v2_containers_do_not_need_a_marker_file() {
+        let disk = "20 1 8:1 / / rw - ext4 /dev/root rw";
+        assert!(!container_evidence("0::/", disk, "systemd\n"));
+        assert!(!container_evidence(
+            "0::/",
+            &format!("{disk}\n21 20 0:1 / /var/lib/images rw - overlay overlay rw"),
+            "init"
+        ));
+        for filesystem in ["overlay", "virtiofs"] {
+            assert!(container_evidence(
+                "0::/",
+                &format!("20 1 0:1 / / rw - {filesystem} root rw"),
+                "systemd"
+            ));
+        }
+        for init in ["tini", "dumb-init", "rtkd", "bash"] {
+            assert!(container_evidence("0::/", disk, init));
+        }
+        assert!(container_evidence("0::/kubepods/crio-pod", disk, "systemd"));
+        assert!(!container_evidence("", "truncated -", ""));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+        #[test]
+        fn malformed_proc_text_is_bounded_and_never_panics(text in ".{0,4096}") {
+            let _ = container_evidence(&text, &text, &text);
+        }
+    }
 }
 #[cfg(target_os = "linux")]
 fn probe_cgroup() -> bool {
