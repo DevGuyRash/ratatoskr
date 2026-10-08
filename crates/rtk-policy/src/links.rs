@@ -346,6 +346,13 @@ pub fn evaluate_link(
             LinkForbiddenReason::ConsumingGet,
         ));
     }
+    // §13.5: R2 can decrypt object boxes; membership and enrollment require the native R3 path.
+    if matches!(request.level, LinkLevel::L1 | LinkLevel::L2)
+        && matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+        && request.reader < ReachClass::R3
+    {
+        return Err(PolicyError::UnsupportedForReachClass);
+    }
     if request.level == LinkLevel::L2 && request.passphrase_checked_by_server {
         return Ok(LinkDecision {
             verdict: LinkVerdict::LabeledDowngrade("access control only".to_owned()),

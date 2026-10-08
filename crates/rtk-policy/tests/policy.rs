@@ -1214,6 +1214,60 @@ fn link_verdicts_and_template_floor() {
 }
 
 #[test]
+fn membership_links_require_r3_while_r2_can_open_and_post_boxes() {
+    let registry = OperationRegistry::core();
+    for level in [LinkLevel::L1, LinkLevel::L2] {
+        let request = LinkRequest {
+            level,
+            reader: ReachClass::R2,
+            expiry: Some(Timestamp::from_millis(86_400_000)),
+            now: Timestamp::UNIX_EPOCH,
+            author_allows: true,
+            approve_on_redeem: true,
+            ..Default::default()
+        };
+        for verb in [LinkVerb::JoinGuest, LinkVerb::Enroll] {
+            for passphrase_checked_by_server in [false, true] {
+                for reader in [ReachClass::R0, ReachClass::R1, ReachClass::R2] {
+                    let membership = LinkRequest {
+                        verb,
+                        reader,
+                        passphrase_checked_by_server,
+                        ..request.clone()
+                    };
+                    let error = evaluate_link(&registry, &membership).unwrap_err();
+                    assert_eq!(error, PolicyError::UnsupportedForReachClass);
+                    assert_eq!(error.outcome().to_string(), "unsupported-for-reach-class");
+                }
+                let native = LinkRequest {
+                    verb,
+                    reader: ReachClass::R3,
+                    passphrase_checked_by_server,
+                    ..request.clone()
+                };
+                let verdict = evaluate_link(&registry, &native).unwrap().verdict;
+                let expected = if level == LinkLevel::L2 && passphrase_checked_by_server {
+                    LinkVerdict::LabeledDowngrade("access control only".to_owned())
+                } else {
+                    LinkVerdict::SafeOnOpeningPath
+                };
+                assert_eq!(verdict, expected);
+            }
+        }
+        for verb in [LinkVerb::View, LinkVerb::Post] {
+            let object = LinkRequest {
+                verb,
+                ..request.clone()
+            };
+            assert_eq!(
+                evaluate_link(&registry, &object).unwrap().verdict,
+                LinkVerdict::SafeOnOpeningPath
+            );
+        }
+    }
+}
+
+#[test]
 fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
     let l3 = LinkRequest {
         level: LinkLevel::L3,
@@ -1232,7 +1286,7 @@ fn link_lifetimes_use_registry_maxima_and_distinguish_host_confidentiality() {
     let join = LinkRequest {
         level: LinkLevel::L1,
         verb: LinkVerb::JoinGuest,
-        reader: ReachClass::R2,
+        reader: ReachClass::R3,
         expiry: Some(Timestamp::from_millis(86_400_000)),
         now: Timestamp::UNIX_EPOCH,
         author_allows: true,
@@ -1409,7 +1463,7 @@ fn link_verdict_table_covers_all_normative_cells() {
     base = LinkRequest {
         level: LinkLevel::L1,
         verb: LinkVerb::JoinGuest,
-        reader: ReachClass::R2,
+        reader: ReachClass::R3,
         expiry: Some(day),
         now,
         author_allows: true,
