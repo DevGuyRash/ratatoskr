@@ -308,6 +308,8 @@ async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
         Err(SdkError::Outcome(Outcome::PolicyInputStale))
     ));
     bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    assert!(bob.endpoint.complete_resync().await.is_err());
+    broker.replay_evidence(&bob.endpoint, space).await;
     bob.endpoint.complete_resync().await.unwrap();
     assert!(!bob.endpoint.resync_pending().await.unwrap());
     a.close().await;

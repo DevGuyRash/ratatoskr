@@ -217,6 +217,51 @@ where
             .collect()
     }
 
+    /// Serve the actual journal, page by page, followed by its challenge-bound completeness
+    /// statement. The same helper exercises SQLite and PostgreSQL journal implementations.
+    pub async fn replay_evidence(&self, endpoint: &rtk_sdk::Endpoint, space: SpaceId) {
+        let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
+        let head = self.inner.journal.head(Scope::Space(space)).await.unwrap();
+        let mut position = 1;
+        while position <= head.position {
+            let entries = self
+                .inner
+                .journal
+                .read_from(Scope::Space(space), position, 128)
+                .await
+                .unwrap();
+            assert!(!entries.is_empty());
+            position = entries.last().unwrap().position() + 1;
+            endpoint.replay_evidence(space, entries).await.unwrap();
+        }
+        let claims = self
+            .inner
+            .state
+            .lock()
+            .await
+            .spaces
+            .get(&space)
+            .map(|log| {
+                log.claims
+                    .iter()
+                    .map(|(request, claim)| (*request, claim.next_generation()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let proof = Signed::sign(
+            rtk_sdk::EvidenceHead {
+                space,
+                nonce,
+                head,
+                at: self.inner.clock.now(),
+                claims,
+            },
+            &self.inner.key,
+        )
+        .unwrap();
+        endpoint.finish_evidence_replay(proof, None).await.unwrap();
+    }
+
     /// Sequence a raw send as if a session of `device` had submitted it (a hostile or
     /// non-SDK sender). Returns the broker's answer.
     pub async fn sequence_raw(&self, device: DeviceId, send: SendMessage) -> Frame {

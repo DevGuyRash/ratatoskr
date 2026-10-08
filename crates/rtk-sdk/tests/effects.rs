@@ -45,6 +45,88 @@ use rtk_types::{
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+async fn authenticated_replay<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 3951, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 3952, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    let request = effect_request(&alice, &[&bob], &a, space, NOTIFY_E3, 7).await;
+    let runner = EffectRunner::new(bob.endpoint.clone());
+    runner
+        .claim(&b, space, request, Generation(1))
+        .await
+        .unwrap();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let system = HttpSystem::new(
+        loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]),
+        Limits::default(),
+        e3_target(&fake),
+    );
+    assert!(matches!(
+        runner.run(&b, space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    let nonce = bob.endpoint.begin_evidence_replay(space).await.unwrap();
+    let mut head = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space));
+    head.position = 1;
+    head.hash = rtk_proto::EntryHash([7; 32]);
+    let incomplete = rtk_proto::Signed::sign(
+        rtk_sdk::EvidenceHead {
+            space,
+            nonce,
+            head,
+            at: pki.now(),
+            claims: [(request, Generation(1))].into_iter().collect(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .finish_evidence_replay(incomplete, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        }
+    );
+    broker.replay_evidence(&bob.endpoint, space).await;
+    assert!(
+        matches!(runner.run(&b, space, request, &system).await.unwrap(), EffectOutcome::Recovered { record } if record.statement.status == rtk_proto::OutcomeStatus::Done)
+    );
+    assert_eq!(fake.counts().requests, 1);
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_evidence_replay_on_sqlite() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    authenticated_replay(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_evidence_replay_on_postgresql() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    authenticated_replay(&pki, &broker).await;
+}
+
 const BOUNDARIES: [&str; 5] = [
     "executor.pb1",
     "executor.pb2",
@@ -453,6 +535,7 @@ fn e3_tolerant_target(fake: &ExternalFake) -> EffectTarget {
 /// A direct space of Alice and Bob, connected, with Alice's `op` request held by Bob and claimed
 /// by him at the first generation.
 struct Pair {
+    broker: common::SqliteBroker,
     pki: Pki,
     alice: Member,
     bob: Member,
@@ -478,9 +561,8 @@ async fn pair(op: &str, seed: u64) -> Pair {
         .claim(&b, space, request, Generation(1))
         .await
         .unwrap();
-    // Keep the broker alive as long as the clients.
-    std::mem::forget(broker);
     Pair {
+        broker,
         pki,
         alice,
         bob,
@@ -611,22 +693,24 @@ async fn a_restored_executor_never_re_executes_an_effect_it_touched_before_the_r
         rtk_sdk::StartupState::Restored
     );
     p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
+    assert!(
+        p.bob.endpoint.complete_resync().await.is_err(),
+        "feed freshness does not establish execution-evidence recovery"
+    );
+    p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
     p.bob.endpoint.complete_resync().await.unwrap();
     let broker = p.pki.sqlite_broker();
     let b = BrokerClient::start(p.bob.endpoint.clone(), broker.connector());
     let runner = EffectRunner::new(p.bob.endpoint.clone());
     let outcome = runner.run(&b, p.space, p.request, &system).await.unwrap();
-    assert_eq!(
-        outcome,
-        EffectOutcome::OutcomeUnknown {
-            reason: Some(UnknownReason::EvidenceGap)
-        }
+    assert!(
+        matches!(outcome, EffectOutcome::Recovered { record } if record.statement.status == rtk_proto::OutcomeStatus::Done)
     );
     assert_eq!(fake.counts().requests, 1, "never executed again");
     assert_eq!(
         p.bob.endpoint.unknown_effects().await.unwrap(),
-        vec![(p.space, p.request, true)],
-        "the reconciliation inbox lists it"
+        Vec::new(),
+        "the complete journal resolves the lost local outcome"
     );
     p.a.close().await;
     b.close().await;

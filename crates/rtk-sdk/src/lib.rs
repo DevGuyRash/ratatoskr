@@ -57,6 +57,7 @@ mod dispatch;
 mod effect;
 mod endpoint;
 mod error;
+mod evidence;
 mod facts;
 mod keys;
 mod ops;
@@ -85,6 +86,7 @@ pub use effect::{
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
+pub use evidence::EvidenceHead;
 pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
 };

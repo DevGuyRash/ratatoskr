@@ -295,6 +295,12 @@ impl ExternalSystem for HttpSystem {
 /// How an effect ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectOutcome {
+    /// A completed effect recovered from the authenticated journal. Its original sealed
+    /// response/result may be unavailable after restoration; no external call is repeated.
+    Recovered {
+        /// The authenticated original outcome, including its details sequence reference.
+        record: Signed<OutcomeRecord>,
+    },
     /// It happened; the request's result is sequenced.
     Done {
         /// The external response.
@@ -664,6 +670,43 @@ impl EffectRunner {
             return Err(SdkError::Outcome(Outcome::BundleStale));
         }
         let mut log = self.log(space, request).await?;
+        let claim = log.claim_generation;
+        let complete = self
+            .endpoint
+            .run(move |ctx| crate::evidence::covers(ctx, space, request, claim))
+            .await?;
+        if complete {
+            log.evidence_gap = false;
+            for record in self.attempt_copies(log.effect).await? {
+                let attempt = record.statement.attempt_id;
+                let outcome: Option<Signed<OutcomeRecord>> = self
+                    .endpoint
+                    .run(move |ctx| {
+                        ctx.tx.get(
+                            crate::evidence::OUTCOME,
+                            &crate::evidence::outcome_key(space, attempt),
+                        )
+                    })
+                    .await?;
+                if let Some(outcome) = outcome {
+                    outcome.verify(&self.binding(record.statement.executor).await?.key)?;
+                    if outcome.statement.effect_id != log.effect
+                        || outcome.statement.request_id != request
+                        || outcome.statement.attempt_id != attempt
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    if outcome.statement.status != OutcomeStatus::Unknown {
+                        log.record = Some(record);
+                        log.record_acked = true;
+                        log.outcome = Some(outcome.clone());
+                        log.outcome_acked = true;
+                        self.save(&log).await?;
+                        return Ok(EffectOutcome::Recovered { record: outcome });
+                    }
+                }
+            }
+        }
         self.adopt_resolutions(&mut log).await?;
         let classification = self.classification(&held.op, system.declaration())?;
         if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
@@ -769,7 +812,7 @@ impl EffectRunner {
             let mut action = RecoveryAction::Reconcile;
             for record in &copies {
                 let signer = self.binding(record.statement.executor).await?;
-                // Copies are not the journal: the evidence they give is never complete.
+                // Only the authenticated complete replay can establish completeness.
                 action = machine.recover(
                     record.clone(),
                     None,
@@ -777,7 +820,7 @@ impl EffectRunner {
                     &run.held.op,
                     args.as_slice(),
                     system.target(),
-                    false,
+                    complete,
                     &run.effect_key,
                 )?;
                 if action == RecoveryAction::Contradicted {
@@ -786,11 +829,11 @@ impl EffectRunner {
             }
             log.record = copies.last().cloned();
             log.record_acked = true;
-            log.evidence_gap = true;
+            log.evidence_gap = !complete;
             self.save(&log).await?;
             return run.recovered(log, machine, action).await;
         }
-        if log.claim_generation > Generation(1) || log.evidence_gap {
+        if (log.claim_generation > Generation(1) && !complete) || log.evidence_gap {
             // An earlier claim holder may have attempted the effect, and nothing here proves
             // otherwise: missing copies are not evidence of no attempt (§10.4).
             tracing::warn!(target: "rtk_sdk", "effect evidence incomplete; no re-execution");

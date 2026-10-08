@@ -248,6 +248,13 @@ impl Endpoint {
             {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
+            for space in space::all(ctx.tx)? {
+                if !crate::evidence::complete(ctx, space.space, since)? {
+                    return Err(SdkError::Outcome(Outcome::OutcomeUnknown {
+                        reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                    }));
+                }
+            }
             // The execution-evidence journal cannot be read back from the broker by this
             // library, so it cannot be shown complete: every effect this endpoint touched without
             // a recorded outcome is an evidence gap (§4.6 rules 97–98, spec 02 §4.5 step 10). E3

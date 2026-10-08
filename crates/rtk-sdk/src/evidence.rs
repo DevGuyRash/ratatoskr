@@ -1,0 +1,263 @@
+//! Bounded replay of authenticated execution evidence (§10.3–§10.4, §19).
+use crate::endpoint::{Ctx, Endpoint};
+use crate::{Result, SdkError};
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed, Statement};
+use rtk_types::{Generation, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const CURSOR: &str = "evidence-cursor";
+const NONCE: &str = "evidence-challenge";
+const COMPLETE: &str = "evidence-complete";
+const LAST_COMPLETE: &str = "evidence-last-complete";
+const PENDING: &str = "evidence-pending";
+pub(crate) const OUTCOME: &str = "recovered-outcome";
+pub(crate) fn outcome_key(space: SpaceId, attempt: rtk_types::AttemptId) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(attempt.as_bytes());
+    key
+}
+
+/// The journal service's authenticated, challenge-bound completeness statement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceHead {
+    /// Space whose independent execution-evidence journal was read.
+    pub space: SpaceId,
+    /// Endpoint's fresh replay challenge.
+    pub nonce: [u8; 32],
+    /// Complete journal head, including scope, generation and chain hash.
+    pub head: JournalHead,
+    /// Read time; old snapshots cannot complete a new restore.
+    pub at: Timestamp,
+    /// Claim generations under which the journal was read. A takeover may start a fresh
+    /// attempt only if its current claim appears here and no earlier attempt was found.
+    pub claims: BTreeMap<RequestId, Generation>,
+}
+impl Statement for EvidenceHead {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.evidence-head", KeyClass::Broker)
+    }
+}
+fn gap() -> SdkError {
+    SdkError::Outcome(Outcome::OutcomeUnknown {
+        reason: Some(UnknownReason::EvidenceGap),
+    })
+}
+pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
+    let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
+    Ok(proof.is_some_and(|head| head.at >= since && head.at <= ctx.now))
+}
+pub(crate) fn covers(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    claim: Generation,
+) -> Result<bool> {
+    let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
+    Ok(proof.is_some_and(|head| head.claims.get(&request) == Some(&claim) && head.at <= ctx.now))
+}
+fn historical_key(ctx: &Ctx<'_>, device: rtk_types::DeviceId) -> Result<rtk_crypto::VerifyingKey> {
+    let principal = crate::facts::principal_of(ctx.tx, device)
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    Ok(facts
+        .entry(device)
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+        .certificate
+        .statement
+        .device_key)
+}
+impl Endpoint {
+    /// Begin a complete replay. The returned challenge is bound into the service's final
+    /// signed head; pages begin at genesis and contain at most 128 entries each.
+    pub async fn begin_evidence_replay(&self, space: SpaceId) -> Result<[u8; 32]> {
+        self.run(move |ctx| {
+            crate::space::load(ctx.tx, space)?;
+            let nonce = ctx.random();
+            ctx.tx.delete_prefix(PENDING, space.as_bytes())?;
+            ctx.tx.delete(COMPLETE, space.as_bytes())?;
+            ctx.tx.put(NONCE, space.as_bytes(), &nonce)?;
+            ctx.tx.put(
+                CURSOR,
+                space.as_bytes(),
+                &JournalHead::genesis(Scope::Space(space)),
+            )?;
+            Ok(nonce)
+        })
+        .await
+    }
+    /// Verify and apply the next bounded journal page. Signatures are checked against the
+    /// historical device chain, so subsequent revocation cannot erase execution evidence.
+    pub async fn replay_evidence(
+        &self,
+        space: SpaceId,
+        entries: Vec<JournalEntry>,
+    ) -> Result<JournalHead> {
+        if entries.len() > 128 {
+            return Err(Outcome::Overloaded.into());
+        }
+        self.run(move |ctx| {
+            if !ctx.tx.exists(NONCE, space.as_bytes())? {
+                return Err(gap());
+            }
+            let cursor = ctx.tx.get(CURSOR, space.as_bytes())?.ok_or_else(gap)?;
+            let next = rtk_proto::verify_chain(&cursor, &entries)?;
+            for entry in &entries {
+                let event: EvidenceEvent = rtk_codec::from_slice(entry.body())?;
+                if event.dedup_key()? != entry.dedup_key() {
+                    return Err(gap());
+                }
+                ctx.tx.put(
+                    PENDING,
+                    &crate::store::seq_key(space, rtk_types::Seq(entry.position())),
+                    entry,
+                )?;
+            }
+            ctx.tx.put(CURSOR, space.as_bytes(), &next)?;
+            Ok(next)
+        })
+        .await
+    }
+    /// Complete replay only at the authenticated head, at or beyond every locally retained
+    /// head. Optional independently witnessed evidence is verified through `rtk-kt`.
+    pub async fn finish_evidence_replay(
+        &self,
+        signed: Signed<EvidenceHead>,
+        witnessed: Option<rtk_kt::WitnessedJournalHead>,
+    ) -> Result<()> {
+        let value = self
+            .run(move |ctx| {
+                let value = signed.verify(&ctx.inner.trust.broker)?;
+                let nonce: Option<[u8; 32]> = ctx.tx.get(NONCE, value.space.as_bytes())?;
+                let cursor: JournalHead = ctx
+                    .tx
+                    .get(CURSOR, value.space.as_bytes())?
+                    .ok_or_else(gap)?;
+                if nonce != Some(value.nonce)
+                    || value.head.scope != Scope::Space(value.space)
+                    || cursor.position != value.head.position
+                    || cursor.hash != value.head.hash
+                    || cursor.generation > value.head.generation
+                    || value.at > ctx.now
+                    || ctx.now.saturating_since(value.at)
+                        > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+                    || value.claims.len() > 4096
+                {
+                    return Err(gap());
+                }
+                if let Some(old) = ctx
+                    .tx
+                    .get::<EvidenceHead>(LAST_COMPLETE, value.space.as_bytes())?
+                {
+                    if old.head.position > value.head.position
+                        || old.head.generation > value.head.generation
+                        || (old.head.position == value.head.position
+                            && old.head.hash != value.head.hash)
+                    {
+                        return Err(gap());
+                    }
+                }
+                if let Some(witnessed) = witnessed {
+                    let trust = &ctx.inner.trust.kt;
+                    rtk_kt::check_journal_mirror(
+                        &witnessed,
+                        &value.head,
+                        &trust.witnesses,
+                        &trust.origin,
+                        &trust.log_key,
+                        ctx.now,
+                    )?;
+                }
+                Ok(value.clone())
+            })
+            .await?;
+        let mut after = None;
+        loop {
+            let value = value.clone();
+            let from = after.take();
+            let next = self
+                .run(move |ctx| {
+                    let nonce: Option<[u8; 32]> = ctx.tx.get(NONCE, value.space.as_bytes())?;
+                    if nonce != Some(value.nonce) {
+                        return Err(gap());
+                    }
+                    let page = ctx.tx.scan_after::<JournalEntry>(
+                        PENDING,
+                        value.space.as_bytes(),
+                        from.as_deref(),
+                        128,
+                    )?;
+                    if page.is_empty() {
+                        ctx.tx.put(COMPLETE, value.space.as_bytes(), &value)?;
+                        ctx.tx.put(LAST_COMPLETE, value.space.as_bytes(), &value)?;
+                        ctx.tx.delete(NONCE, value.space.as_bytes())?;
+                        ctx.tx.delete_prefix(PENDING, value.space.as_bytes())?;
+                        return Ok(None);
+                    }
+                    let mut last = None;
+                    for (key, entry) in page {
+                        apply_event(ctx, value.space, EvidenceEvent::from_body(entry.body())?)?;
+                        last = Some(key);
+                    }
+                    Ok(last)
+                })
+                .await?;
+            match next {
+                Some(key) => after = Some(key),
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+// No event leaves staging until its containing hash chain and signed head have verified.
+fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()> {
+    match event {
+        EvidenceEvent::Attempt(event) => {
+            let record = event.record();
+            record.verify(&historical_key(ctx, record.statement.executor)?)?;
+            if record.statement.effect_id
+                != rtk_crypto::effect_id(&space, &record.statement.request_id, b"")
+            {
+                return Err(gap());
+            }
+            if let Some(intent) = event.disclosure() {
+                intent.verify(&historical_key(ctx, record.statement.executor)?)?;
+            }
+            crate::effect::record_attempt_copy(ctx, record)?;
+            crate::approval::restore_consumption(
+                ctx.tx,
+                event.approvals(),
+                space,
+                record.statement.request_id,
+            )?;
+        }
+        EvidenceEvent::Outcome(outcome) => {
+            outcome.verify(&historical_key(ctx, outcome.statement.executor)?)?;
+            if outcome.statement.effect_id
+                != rtk_crypto::effect_id(&space, &outcome.statement.request_id, b"")
+            {
+                return Err(gap());
+            }
+            ctx.tx.put(
+                OUTCOME,
+                &outcome_key(space, outcome.statement.attempt_id),
+                &outcome,
+            )?;
+        }
+        EvidenceEvent::Reconciliation(record) => {
+            crate::effect::record_reconciliation(ctx, space, &rtk_codec::to_vec(&record)?)?;
+        }
+        EvidenceEvent::ApprovalConsumption(consumption) => {
+            crate::approval::restore_consumption(
+                ctx.tx,
+                &[consumption.approval].into_iter().collect(),
+                space,
+                consumption.request_id,
+            )?;
+        }
+    }
+    Ok(())
+}

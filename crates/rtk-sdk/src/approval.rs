@@ -248,3 +248,22 @@ pub(crate) fn consume(
     }
     Ok(())
 }
+
+/// Restore an already journaled consumption idempotently, without consuming it a second time.
+pub(crate) fn restore_consumption(
+    tx: &Tx<'_>,
+    digests: &BTreeSet<ApprovalDigest>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<()> {
+    for digest in digests {
+        if let Some(old) = tx.get::<(SpaceId, RequestId)>(kind::APPROVAL_CONSUMED, &digest.0)? {
+            if old != (space, request) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        } else {
+            tx.put(kind::APPROVAL_CONSUMED, &digest.0, &(space, request))?;
+        }
+    }
+    Ok(())
+}
