@@ -231,10 +231,7 @@ fn all_items() -> Vec<Item> {
                 hide_until_floor: false,
             },
         }),
-        Item::Wake(WakeReport {
-            message: message(),
-            recipients: trace().wake,
-        }),
+        Item::Wake(WakeReport { message: message() }),
         Item::Revocation(revocation()),
         Item::Device(DeviceReport {
             id: DeviceId::from_bytes([1; 16]),

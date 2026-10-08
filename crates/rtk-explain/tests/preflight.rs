@@ -239,14 +239,15 @@ fn reports_labels_history_destinations_combinations_and_bound_causes() {
                     parameter: Param::KtWitnessK
                 }))
     );
-    assert!(r.label.presentable_label().is_none());
+    assert!(r.labels.decision.presentable_label().is_none());
     assert!(
-        r.label_lines
+        r.labels
+            .lines
             .declared_destinations
             .contains("Members declare")
     );
-    assert!(r.label_lines.history.contains("history"));
-    assert_eq!(r.label, {
+    assert!(r.labels.lines.history.contains("history"));
+    assert_eq!(r.labels.decision, {
         let mut l = rtk_labels::labels::evaluate(&s.labels.inputs, s.now);
         rtk_labels::combinations::apply_reductions(&mut l, &s.combinations);
         l

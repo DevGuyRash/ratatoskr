@@ -339,9 +339,7 @@ pub struct PreflightReport {
     /// Conjunction of the required gates; wake downgrade is separate from message delivery.
     pub decision: Decision,
     pub authority: Decision,
-    pub label: rtk_labels::LabelDecision,
-    pub label_lines: rtk_labels::RenderedLabel,
-    pub history: LabelHistory,
+    pub labels: crate::explain::LabelTrace,
     pub destinations: PlaintextInventory,
     pub recipients: Vec<RecipientReport>,
     pub burn_conflicts: Vec<Outcome>,
@@ -487,17 +485,11 @@ pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
         .collect();
     let (action_decision, link, secret, template) = evaluate_kind(snapshot, action);
     let combinations = rtk_labels::combinations::validate(&snapshot.combinations);
-    let mut label = rtk_labels::labels::evaluate(&snapshot.labels.inputs, snapshot.now);
-    rtk_labels::combinations::apply_reductions(&mut label, &snapshot.combinations);
-    let label_lines = label.render_lines(
-        &snapshot.labels.history,
-        &snapshot.labels.inventory,
-        &snapshot.labels.exported_objects,
-    );
+    let labels = crate::explain::LabelTrace::evaluate(snapshot);
     let mut bounds = snapshot.bounds.clone();
     bounds
         .violated
-        .extend(label.unavailable_bounds.iter().copied());
+        .extend(labels.decision.unavailable_bounds.iter().copied());
     let unavailable_guarantees = evaluate_bounds(&bounds, &snapshot.unmet_conditions);
     let mut decision = authority.clone();
     for recipient in &recipients {
@@ -525,9 +517,7 @@ pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
         advisory: true,
         decision,
         authority,
-        label,
-        label_lines,
-        history: snapshot.labels.history.clone(),
+        labels,
         destinations: snapshot.labels.inventory.clone(),
         recipients,
         burn_conflicts,

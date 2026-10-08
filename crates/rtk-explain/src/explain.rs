@@ -293,7 +293,6 @@ pub struct MessageReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct WakeReport {
     pub message: MessageRef,
-    pub recipients: Vec<WakeTrace>,
 }
 
 /// Observed scope, rather than a claim that asynchronous propagation already completed.

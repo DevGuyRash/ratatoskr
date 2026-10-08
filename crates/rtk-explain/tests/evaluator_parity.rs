@@ -364,7 +364,13 @@ fn label_evaluator_bound_failures_also_name_unavailable_guarantees() {
     let mut s = snapshot();
     s.labels.inputs.kt.required_witnesses = 1;
     let report = evaluate(&s, &action());
-    assert!(report.label.unavailable_bounds.contains(&Param::KtWitnessK));
+    assert!(
+        report
+            .labels
+            .decision
+            .unavailable_bounds
+            .contains(&Param::KtWitnessK)
+    );
     assert!(
         report
             .unavailable_guarantees
