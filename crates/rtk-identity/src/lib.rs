@@ -39,7 +39,6 @@ mod join;
 mod markings;
 mod org;
 mod pairing;
-mod principal_key;
 mod recovery;
 mod rotation;
 mod successor;
@@ -61,9 +60,10 @@ pub use controller::{
     valid_controller_signature_count,
 };
 pub use core::{
-    DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device, DeviceSet, DeviceSetEntry,
-    DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval, Principal, RecoveryKeyRotation,
-    verify_custodian_key_certificate, verify_principal_credential,
+    DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
+    DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
+    Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryKeyRotation, verify_custodian_key_certificate,
+    verify_principal_credential,
 };
 pub use enrollment::{
     DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentClaim, EnrollmentMode, EnrollmentProof,
@@ -85,7 +85,6 @@ pub use org::{
     SignedOrgRootRotation, check_external_binding_lifetime,
 };
 pub use pairing::pairing;
-pub use principal_key::*;
 pub use recovery::{
     KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore, RecoveryDecision,
     RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner, RecoverySignerId,
@@ -125,6 +124,7 @@ mod invariants {
             crate::core::DEVICE_SET_REMOVAL,
             crate::core::DEVICE_SET_RECOVERY_REMOVAL,
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            crate::core::RECOVERY_SIGNER_KEY_ROTATION,
             crate::enrollment::ENROLLMENT_PROOF,
             crate::external::BINDING_REVOCATION,
             crate::external::DEVICE_BINDING_REVOCATION,
@@ -142,14 +142,11 @@ mod invariants {
             crate::org::ORG_NAMESPACE,
             crate::successor::SUCCESSOR_FROM,
             crate::successor::SUCCESSOR_TO,
-            crate::principal_key::PRINCIPAL_KEY_CERTIFICATE,
-            crate::principal_key::PRINCIPAL_KEY_DEVICE_APPROVAL,
         ];
         let tags = classes
             .into_iter()
             .map(|class| class.tag())
-            .chain(std::iter::once(crate::principal_key::ROTATION_DOMAIN))
             .collect::<BTreeSet<_>>();
-        assert_eq!(tags.len(), classes.len() + 1);
+        assert_eq!(tags.len(), classes.len());
     }
 }

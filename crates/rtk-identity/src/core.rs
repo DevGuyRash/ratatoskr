@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_crypto::{KeyClass, Signature, StatementClass, VerifyingKey};
 use rtk_proto::{
     Admitter, CustodianKeyCertificate, DeviceCertificate, PrincipalCredential, PrincipalKind,
     Signed, Statement,
@@ -22,10 +22,17 @@ pub const DEVICE_SET_RECOVERY_REMOVAL: StatementClass = StatementClass::new(
     "ratatoskr.identity.device-set-removal.recovery",
     KeyClass::RecoverySigner,
 );
-/// Device-signed recovery-verifier rotation entry.
+/// Existing-device approval of a recovery-signer rotation.
+/// Both signatures cover the identical rotation under distinct statement classes.
 pub const DEVICE_SET_RECOVERY_KEY_ROTATION: StatementClass = StatementClass::new(
     "ratatoskr.identity.device-set-recovery-key-rotation",
     KeyClass::Device,
+);
+
+/// Old recovery signer's authorization of its replacement (§4.5, T-ROT-2).
+pub const RECOVERY_SIGNER_KEY_ROTATION: StatementClass = StatementClass::new(
+    "ratatoskr.identity.recovery-signer-key-rotation",
+    KeyClass::RecoverySigner,
 );
 
 /// A removal from a device set.  Device sets remain append-only: the record is retained with an
@@ -77,7 +84,7 @@ pub struct RecoveryKeyRotation {
 
 impl Statement for RecoveryKeyRotation {
     fn statement_class(&self) -> StatementClass {
-        DEVICE_SET_RECOVERY_KEY_ROTATION
+        RECOVERY_SIGNER_KEY_ROTATION
     }
 }
 
@@ -131,8 +138,11 @@ pub enum DeviceSetEntryKind {
     Removal(Signed<DeviceSetRemoval>),
     /// A removal signed by the recovery signer.
     RecoveryRemoval(Signed<DeviceSetRecoveryRemoval>),
-    /// A recovery-key rotation signed by an active device.
-    RecoveryKeyRotation(Signed<RecoveryKeyRotation>),
+    /// A recovery-key rotation authorized by the old recovery signer and an active device.
+    RecoveryKeyRotation {
+        recovery: Signed<RecoveryKeyRotation>,
+        device_signature: Signature,
+    },
     /// A device-key continuity rotation, authenticated by the old key.
     DeviceKeyRotation(crate::rotation::DeviceKeyRotation),
 }
@@ -485,16 +495,14 @@ impl DeviceSet {
         Ok(())
     }
 
-    /// Rotates the recovery verifier through an authenticated device-set entry.
+    /// Rotates the principal's recovery signer with both its old key and an active device.
     pub fn rotate_recovery_key(
         &mut self,
         signed: Signed<RecoveryKeyRotation>,
+        device_signature: Signature,
         signer: &VerifyingKey,
     ) -> Result<(), IdentityError> {
-        let rotation = signed
-            .verify(signer)
-            .map_err(|_| IdentityError::SignatureInvalid)?
-            .clone();
+        let rotation = &signed.statement;
         if rotation.principal != self.principal {
             return Err(IdentityError::NotAdmitted);
         }
@@ -506,16 +514,30 @@ impl DeviceSet {
             .ok_or(IdentityError::NotAdmitted)?;
         let reused = self.initial_recovery_key == Some(rotation.new_key)
             || self.entries.iter().any(|entry| {
-                matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation(previous)
+                matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation { recovery: previous, .. }
                     if previous.statement.rotated_at >= rotation.rotated_at
                         || previous.statement.new_key == rotation.new_key)
             });
         if reused {
             return Err(IdentityError::DeviceSetConflict);
         }
+        let recovery_key = self.recovery_key.ok_or(IdentityError::NotAdmitted)?;
+        signed
+            .verify(&recovery_key)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        signer
+            .verify(
+                DEVICE_SET_RECOVERY_KEY_ROTATION,
+                rotation,
+                &device_signature,
+            )
+            .map_err(|_| IdentityError::SignatureInvalid)?;
         self.recovery_key = Some(rotation.new_key);
         self.entries.push(DeviceSetEntry {
-            kind: DeviceSetEntryKind::RecoveryKeyRotation(signed),
+            kind: DeviceSetEntryKind::RecoveryKeyRotation {
+                recovery: signed,
+                device_signature,
+            },
             admitted_by,
             position: self.entries.len() as u64,
         });
