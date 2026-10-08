@@ -481,6 +481,7 @@ impl Cell {
     }
 
     /// A complete `secret.use` call for this cell.
+    #[allow(clippy::too_many_arguments)] // every field of the call the tests vary
     pub fn call(
         &self,
         creator: &Creator,

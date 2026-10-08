@@ -749,7 +749,7 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
                 .build()
                 .unwrap(),
         ]);
-    let secret_key = params.build().unwrap().generate(&mut OsRng).unwrap();
+    let secret_key = params.build().unwrap().generate(OsRng).unwrap();
     let armored = secret_key
         .to_armored_string(ArmorOptions::default())
         .unwrap();
@@ -768,7 +768,7 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     builder
         .encrypt_to_key(&mut OsRng, &public_key.public_subkeys[0])
         .unwrap();
-    let ciphertext = builder.to_vec(&mut OsRng).unwrap();
+    let ciphertext = builder.to_vec(OsRng).unwrap();
     let result = decrypt(
         &custodian,
         &cell,
