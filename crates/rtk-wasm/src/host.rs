@@ -448,7 +448,7 @@ impl HostContext {
             .gateway
             .clone()
             .ok_or(Error::Refused(Outcome::JournalUnavailable))?;
-        let response_limit = u64::from(request.response_limit);
+        let response_limit = u64::from(request.response_limit).min(rtk_types::defaults::RESPONSE_BODY_READ_MAX);
         if response_limit == 0 {
             return Err(Error::Invalid(Invalid::Limits));
         }
@@ -495,10 +495,10 @@ impl HostContext {
             .as_millis()
             .max(1) as u64;
         let limits = rtk_net::Limits {
-            absolute: rtk_types::DurationMs::from_millis(left),
-            connect_tls: rtk_types::DurationMs::from_millis(left),
+            absolute: rtk_types::DurationMs::from_millis(left.min(rtk_types::defaults::WEBHOOK_ATTEMPT_DEADLINE.as_millis())),
+            connect_tls: rtk_types::DurationMs::from_millis(left.min(rtk_types::defaults::WEBHOOK_CONNECT_DEADLINE.as_millis())),
             request_bytes: request.body.len().max(1),
-            response_bytes: request.response_limit as usize,
+            response_bytes: response_limit as usize,
             ..rtk_net::Limits::default()
         };
         let result = self.wait(async {

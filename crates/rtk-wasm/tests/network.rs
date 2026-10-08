@@ -386,10 +386,11 @@ async fn origin_private_address_and_external_budgets_fail_closed() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redirects_and_oversized_responses_are_not_consumed() {
-    for response in [
-        b"HTTP/1.1 302 Found\r\nlocation: https://elsewhere.test/\r\ncontent-length: 0\r\n\r\n"
-            .to_vec(),
-        b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n012345678901234567890123456789".to_vec(),
+    for (response, response_limit) in [
+        (b"HTTP/1.1 302 Found\r\nlocation: https://elsewhere.test/\r\ncontent-length: 0\r\n\r\n"
+            .to_vec(), 16),
+        (b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n012345678901234567890123456789".to_vec(), 16),
+        (b"HTTP/1.1 200 OK\r\ncontent-length: 65537\r\n\r\n".to_vec(), 131072),
     ] {
         let tls = Tls::new();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -418,7 +419,7 @@ async fn redirects_and_oversized_responses_are_not_consumed() {
         let req = NetworkRequest {
             destination: format!("{origin}/api"),
             body: vec![],
-            response_limit: 16,
+            response_limit,
         };
         let inst = instance(
             &WasmiHost::new(),
