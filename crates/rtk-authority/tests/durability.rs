@@ -297,8 +297,16 @@ async fn read_quotas_do_not_contend_with_revocation_and_feed_is_private() {
             .await
             .unwrap();
     }
+    a.begin_device_code(PrincipalId::from_bytes([49; 16]), &mut f.rng)
+        .await
+        .unwrap();
+    for _ in 1..5 {
+        a.begin_device_code(PrincipalId::from_bytes([40; 16]), &mut f.rng)
+            .await
+            .unwrap();
+    }
     assert_eq!(
-        a.begin_device_code(PrincipalId::from_bytes([49; 16]), &mut f.rng)
+        a.begin_device_code(PrincipalId::from_bytes([40; 16]), &mut f.rng)
             .await
             .err()
             .unwrap()
