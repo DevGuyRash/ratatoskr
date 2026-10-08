@@ -230,11 +230,11 @@ pub(super) fn run(
         ));
         let mut pre_call = machine.clone();
         pre_call.start(&effect_key, &checks, now)?;
-        let pre_outcome = pre_call.response(None, None, now)?;
+        let pre_outcome = pre_call.response(None, Some(Seq(6)), now)?;
         outcomes.push(check(
             "pre-byte failure is definite",
             pre_outcome.status == OutcomeStatus::FailedDefinite
-                && pre_outcome.details_seq.is_none(),
+                && pre_outcome.details_seq.is_some(),
         ));
         machine.start(&effect_key, &checks, now)?;
         machine.first_byte_written(now)?;
