@@ -33,12 +33,60 @@ fn split_prefixes_short_bodies_and_mid_word_matches_are_not_secrets() {
 }
 
 #[test]
-fn a_pem_private_key_counts_only_with_key_material() {
-    let header = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
-    let header_only = format!("assert!(pem.starts_with(\"{header}\"));\n");
-    assert!(secrets::scan(&header_only).is_empty());
-    let with_body = format!("{header}\n{}\n", "MC4CAQAwBQYDK2VwBCIEI".repeat(3));
-    assert_eq!(secrets::scan(&with_body), vec![(1, "PEM private key")]);
+fn a_private_key_header_counts_anywhere_on_a_line() {
+    let rsa = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+    let pgp = ["-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"].concat();
+    let text = format!("{rsa}\nlet k = r\"{pgp}\";\n");
+    assert_eq!(
+        secrets::scan(&text),
+        vec![(1, "PEM private key"), (2, "PEM private key")]
+    );
+    let certificate = ["-----BEGIN ", "CERTIFICATE-----"].concat();
+    assert!(secrets::scan(&certificate).is_empty());
+}
+
+#[test]
+fn a_webhook_public_key_format_is_found() {
+    let text = token(
+        &["wh", "pk_"],
+        "1SiA4o9hyqTCpIqC5V9HUakiiaeACeqfZTInDBbOir4=",
+    );
+    assert_eq!(secrets::scan(&text).len(), 1);
+}
+
+#[test]
+fn binary_files_and_non_utf8_names_are_scanned() {
+    let dir = std::env::temp_dir().join(format!("xtask-secrets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    let secret = token(&["gh", "p_"], &"Z9".repeat(20));
+    let mut binary = vec![0u8, 1, 2, b'\n'];
+    binary.extend_from_slice(secret.as_bytes());
+    std::fs::write(dir.join("blob.bin"), &binary).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"name-\xff.txt");
+        std::fs::write(dir.join(name), &secret).unwrap();
+    }
+    git(&["add", "-A"]);
+    let found = secrets::check(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        found.iter().any(|v| v.starts_with("blob.bin:2:")),
+        "{found:?}"
+    );
+    #[cfg(unix)]
+    assert_eq!(found.len(), 2, "{found:?}");
 }
 
 #[test]

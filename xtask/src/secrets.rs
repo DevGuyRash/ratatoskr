@@ -29,13 +29,17 @@ const TOKEN_FORMATS: &[(&str, usize, bool)] = &[
     ("sk-ant-", 20, false),
     ("whsec_", 16, false),
     ("whsk_", 16, false),
+    ("whpk_", 16, false),
     ("glpat-", 20, false),
     ("npm_", 36, false),
     ("pypi-", 50, false),
 ];
 
-/// Files larger than this are not scanned (no tracked text file comes close).
-const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+/// A PEM armor header opens with this; it names a private key when one of
+/// [`PEM_PRIVATE_LABELS`] follows on the same line. The two halves are kept apart so this file
+/// holds no header itself.
+const PEM_OPEN: &str = "-----BEGIN ";
+const PEM_PRIVATE_LABELS: &[&str] = &["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"];
 
 /// Every secret-shaped literal in the tracked files under `root`, as `path:line: kind` lines.
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
@@ -50,15 +54,13 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let mut violations = Vec::new();
     for name in output.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let relative = String::from_utf8_lossy(name);
-        let bytes = match std::fs::read(root.join(relative.as_ref())) {
+        let bytes = match std::fs::read(root.join(path_from_git(name))) {
             Ok(bytes) => bytes,
             // A tracked file deleted in the working tree has nothing to scan.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("{relative}: unreadable: {e}")),
         };
-        if bytes.len() > MAX_FILE_BYTES || bytes.contains(&0) {
-            continue;
-        }
+        // Binary and large files are scanned too: a token inside them is just as exposed.
         let text = String::from_utf8_lossy(&bytes);
         for (line, kind) in scan(&text) {
             violations.push(format!("{relative}:{line}: {kind}"));
@@ -69,20 +71,14 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
 
 /// The 1-based line number and kind of every secret-shaped literal in `text`.
 pub fn scan(text: &str) -> Vec<(usize, &'static str)> {
-    let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
+    for (index, line) in text.lines().enumerate() {
         for (prefix, min_body, upper_only) in TOKEN_FORMATS {
             if has_token(line, prefix, *min_body, *upper_only) {
                 found.push((index + 1, *prefix));
             }
         }
-        if line.trim_start().starts_with("-----BEGIN")
-            && line.contains("PRIVATE KEY-----")
-            && lines
-                .get(index + 1)
-                .is_some_and(|next| is_key_material(next))
-        {
+        if has_private_key_header(line) {
             found.push((index + 1, "PEM private key"));
         }
     }
@@ -109,10 +105,33 @@ fn has_token(line: &str, prefix: &str, min_body: usize, upper_only: bool) -> boo
     })
 }
 
-fn is_key_material(line: &str) -> bool {
-    let line = line.trim();
-    line.len() >= 40
-        && line
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+/// A private-key armor header anywhere on the line, with or without key material after it:
+/// scanners flag the header itself, and a key may sit in a raw or escaped string.
+fn has_private_key_header(line: &str) -> bool {
+    line.match_indices(PEM_OPEN).any(|(start, _)| {
+        let rest = &line[start + PEM_OPEN.len()..];
+        PEM_PRIVATE_LABELS.iter().any(|label| {
+            rest.find(label)
+                .is_some_and(|at| is_armor_words(&rest[..at]))
+        })
+    })
+}
+
+/// The words between the armor marker and its label (`RSA `, `OPENSSH `, `ENCRYPTED `, ...):
+/// upper-case ASCII and spaces only, so a literal split across a string boundary is not a header.
+fn is_armor_words(between: &str) -> bool {
+    between.chars().all(|c| c.is_ascii_uppercase() || c == ' ')
+}
+
+/// The path git printed, as raw bytes where the platform allows, so a non-UTF-8 file name is
+/// opened as itself rather than as a lossy look-alike that reads as missing.
+#[cfg(unix)]
+fn path_from_git(name: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(name))
+}
+
+#[cfg(not(unix))]
+fn path_from_git(name: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(name).into_owned())
 }
