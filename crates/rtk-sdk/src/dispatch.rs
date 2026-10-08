@@ -462,11 +462,27 @@ pub(crate) fn take_receipts(
     Ok(all)
 }
 
+/// Whether agent automation in a space is paused: a warning never coexists with unrestricted
+/// automation (§20). The space is contradicted, or its membership grew since this device last
+/// acknowledged it (the change is shown first).
+pub(crate) fn automation_paused(record: &SpaceRecord) -> bool {
+    record.state == SpaceState::Contradicted
+        || record.membership_generation > record.acknowledged_generation
+}
+
 /// Pick the next dispatchable message, settling every pending entry the gates hold or discard.
+/// Automation skips, without consuming, the entries of a space whose automation is paused.
 fn next(ctx: &mut Ctx<'_>, wake_only: bool) -> Result<Option<Dispatched>> {
     let pending: Vec<(Vec<u8>, InboxEntry)> = ctx.tx.scan(kind::INBOX, &[])?;
     for (_, mut entry) in pending {
         if entry.state != InboxState::Pending {
+            continue;
+        }
+        if wake_only
+            && let Some(record) = space::find(ctx.tx, entry.message.space)?
+            && record.state != SpaceState::Contradicted
+            && automation_paused(&record)
+        {
             continue;
         }
         match gate(ctx, &entry, !wake_only)? {
@@ -526,6 +542,52 @@ impl Endpoint {
         })
         .await?
         .map_err(SdkError::Outcome)
+    }
+
+    /// Whether agent automation in `space` is paused until its warning is resolved or the
+    /// change is acknowledged (§20).
+    pub async fn automation_paused(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| Ok(automation_paused(&space::load(ctx.tx, space)?)))
+            .await
+    }
+
+    /// The tool gate (§6.4, §12.6): a tool call is authorized only by the authority of the typed
+    /// request the agent is executing. That request is validated again from the held copy and
+    /// its capability token verified for the tool's operation at the tool-call boundary. Text,
+    /// mentions, replies, locators and register values carry no authority (P9), so a tool call
+    /// "authorized" by any of them is refused with `policy-denied`.
+    pub async fn authorize_tool(
+        &self,
+        executing: MessageRef,
+        op: String,
+        args: Vec<u8>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, executing.space)?;
+            if record.state == SpaceState::Contradicted {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let validated = revalidate(ctx, &record, executing).map_err(SdkError::Outcome)?;
+            if !matches!(validated.body().payload, Payload::Request(_)) {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let held = receive::message(ctx.tx, executing.space, executing.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let sender = held
+                .sender_certificate
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            receive::authority(
+                ctx,
+                &record,
+                &validated.header().statement,
+                &sender,
+                &op,
+                &args,
+                rtk_policy::Boundary::ToolCall,
+            )
+            .map_err(SdkError::Outcome)
+        })
+        .await
     }
 
     /// Every inbox entry, oldest first.

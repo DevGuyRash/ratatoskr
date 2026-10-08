@@ -182,6 +182,12 @@ pub(crate) struct SpaceRecord {
     pub membership_generation: u64,
     /// The membership generation this device last acknowledged before sending.
     pub acknowledged_generation: u64,
+    /// The roster this device last acknowledged, so the pre-send rule shows exactly what
+    /// changed.
+    pub acknowledged_devices: BTreeSet<DeviceId>,
+    /// When the membership last grew: the unacknowledged growth's ceremony proposal dates from
+    /// it.
+    pub grown_at: Option<Timestamp>,
     /// The newest invitation used to admit this device, for its policy.
     pub invitation: Option<Signed<Invitation>>,
 }
@@ -350,6 +356,8 @@ pub struct SpaceInfo {
     pub main_thread: ThreadId,
     /// The highest sequence processed.
     pub cursor: Seq,
+    /// The root key the space's capability tokens verify under.
+    pub capability_root: CapabilityRoot,
 }
 
 /// A thread's sealed title, announced to members inside the group.
@@ -517,11 +525,46 @@ impl Endpoint {
             .await
     }
 
-    /// Acknowledge the current membership before the next send (the pre-send rule, §4.3).
-    pub async fn acknowledge_membership(&self, space: SpaceId) -> Result<()> {
+    /// What changed in a space's membership since this device last acknowledged it: shown
+    /// before the next send (§4.3 rule 49). A new device of an existing principal is always its
+    /// own entry. Under `expansion: hold` it carries the ceremony proposal a human confirms.
+    pub async fn membership_changes(&self, space: SpaceId) -> Result<MembershipChanges> {
         self.run(move |ctx| {
+            let record = load(ctx.tx, space)?;
+            changes(ctx, &record)
+        })
+        .await
+    }
+
+    /// Acknowledge the current membership before the next send (the pre-send rule, §4.3). An
+    /// agent's endpoint acknowledges under its own policy. Under `expansion: hold` a human's
+    /// acknowledgment is a ceremony: without a confirmation of the growth proposal the answer is
+    /// `ceremony-required` with the proposal's ID (§20.1).
+    pub async fn acknowledge_membership(
+        &self,
+        space: SpaceId,
+        confirmation: Option<Signed<rtk_proto::CeremonyConfirmation>>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
             let mut record = load(ctx.tx, space)?;
+            let identity = ctx.identity()?;
+            let changes = changes(ctx, &record)?;
+            let human = identity.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+            if let Some(proposal) = &changes.proposal
+                && human
+            {
+                let facts = facts::load(ctx.tx, identity.certificate.statement.principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                rtk_identity::confirm_expansion(
+                    rtk_identity::PreSendDecision::Paused,
+                    proposal,
+                    &changes.rendered,
+                    confirmation.as_ref(),
+                    Some(&facts.device_set(ctx.now)?),
+                )?;
+            }
             record.acknowledged_generation = record.membership_generation;
+            record.acknowledged_devices = roster_devices(ctx, space)?;
             store(ctx.tx, &record)
         })
         .await
@@ -574,6 +617,97 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// What changed in a space's membership since this device last acknowledged it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MembershipChanges {
+    /// Devices added since, each its own event even for an existing principal.
+    pub added: Vec<DeviceCertificate>,
+    /// Devices removed since.
+    pub removed: Vec<DeviceId>,
+    /// Under `expansion: hold`, the proposal a human confirms in a ceremony before sending.
+    pub proposal: Option<rtk_proto::Proposal>,
+    /// Exactly what is shown; a ceremony confirmation's digest covers this text.
+    pub rendered: String,
+}
+
+/// The devices in the space's MLS roster now.
+fn roster_devices(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<DeviceId>> {
+    Ok(roster(ctx, space)?
+        .into_iter()
+        .map(|cert| cert.device)
+        .collect())
+}
+
+fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
+    with_mls(ctx, |p, v| {
+        Ok(Group::from_space(space)
+            .info(p, v)
+            .map(|snapshot| snapshot.members)
+            .unwrap_or_default())
+    })
+}
+
+/// The growth proposal of a space's current, unacknowledged membership generation: fixed by the
+/// space, the generation and the time the growth was recorded, so every rendering of it agrees.
+pub(crate) fn growth_proposal(
+    record: &SpaceRecord,
+    principal: PrincipalId,
+) -> Result<Option<rtk_proto::Proposal>> {
+    if !record.policy.policy.expansion_hold
+        || record.membership_generation <= record.acknowledged_generation
+    {
+        return Ok(None);
+    }
+    let created_at = record.grown_at.unwrap_or(Timestamp::from_millis(0));
+    let decision = rtk_codec::to_vec(&(record.space, record.membership_generation))?;
+    Ok(Some(rtk_proto::Proposal {
+        id: rtk_policy::proposal_id(&decision),
+        class: rtk_proto::CeremonyClass::DestinationGrowth,
+        principal,
+        decision,
+        created_at,
+        expiry: created_at.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+    }))
+}
+
+pub(crate) fn changes(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<MembershipChanges> {
+    let current = if record.state == SpaceState::Active {
+        roster(ctx, record.space)?
+    } else {
+        Vec::new()
+    };
+    let added: Vec<DeviceCertificate> = current
+        .iter()
+        .filter(|cert| !record.acknowledged_devices.contains(&cert.device))
+        .cloned()
+        .collect();
+    let removed: Vec<DeviceId> = record
+        .acknowledged_devices
+        .iter()
+        .filter(|device| !current.iter().any(|cert| cert.device == **device))
+        .copied()
+        .collect();
+    let mut rendered = format!(
+        "Membership of {} changed since you last sent:",
+        record.space
+    );
+    for cert in &added {
+        rendered.push_str(&format!(
+            "\n+ device {} of {} ({:?}, {:?})",
+            cert.device, cert.principal, cert.client_class, cert.key_custody
+        ));
+    }
+    for device in &removed {
+        rendered.push_str(&format!("\n- device {device}"));
+    }
+    Ok(MembershipChanges {
+        added,
+        removed,
+        proposal: growth_proposal(record, ctx.principal()?)?,
+        rendered,
+    })
 }
 
 pub(crate) fn thread_key(space: SpaceId, thread: ThreadId) -> Vec<u8> {
@@ -681,6 +815,8 @@ fn create_space(ctx: &mut Ctx<'_>, template: TemplateDocument, kind: SpaceKind) 
         issuer: Some(sealed_seed),
         membership_generation: 0,
         acknowledged_generation: 0,
+        acknowledged_devices: BTreeSet::from([ctx.inner.device]),
+        grown_at: None,
         invitation: None,
     };
     store(ctx.tx, &record)?;
@@ -737,6 +873,7 @@ fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
         policy_generation: record.policy.generation,
         main_thread: record.main_thread,
         cursor: record.cursor,
+        capability_root: record.policy.capability_root,
     })
 }
 
@@ -964,6 +1101,8 @@ pub(crate) fn check_admission(
 }
 
 fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
+    // Admitting a device is never done on stale authority (§5.1).
+    facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.clone();
     let space = offer.invitation.statement.space;
@@ -1148,6 +1287,7 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
     }
     ctx.tx
         .delete(kind::JOIN, &pending.consent.statement.key_package_ref.0)?;
+    let roster = roster_devices(ctx, space)?;
     let previous = find(ctx.tx, space)?;
     let record = SpaceRecord {
         space,
@@ -1165,6 +1305,8 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
         issuer: previous.and_then(|p| p.issuer),
         membership_generation: 0,
         acknowledged_generation: 0,
+        acknowledged_devices: roster,
+        grown_at: None,
         invitation: Some(invitation),
     };
     store(ctx.tx, &record)?;
@@ -1195,6 +1337,10 @@ pub(crate) fn commit_accepted(
     })?;
     record.pending_commit = None;
     record.cursor = record.cursor.max(seq);
+    // The committer saw exactly the change it made.
+    if !matches!(&**purpose, CommitPurpose::Remove { device } if *device == me.device) {
+        record.acknowledged_devices = roster_devices(ctx, space)?;
+    }
     match &**purpose {
         CommitPurpose::Add {
             welcome,
@@ -1291,6 +1437,7 @@ pub(crate) fn record_commit(
     let mut record = load(ctx.tx, space)?;
     if !summary.adds.is_empty() {
         record.membership_generation = record.membership_generation.saturating_add(1);
+        record.grown_at = Some(ctx.now);
         for added in &summary.adds {
             record
                 .policy

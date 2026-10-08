@@ -260,7 +260,35 @@ fn check_request(
         // No budget ledger is configured for this space: a claimed spend cannot be reserved.
         return Err(Outcome::BudgetDenied);
     }
-    // The capability token: holder-bound to the sender's device key, scoped to this space.
+    // The policy generation the sender acted under is newer than this endpoint's: the
+    // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
+    if header.policy_generation > record.policy.generation {
+        return Err(Outcome::PolicyInputStale);
+    }
+    authority(
+        ctx,
+        record,
+        header,
+        sender,
+        &payload.op,
+        &payload.args,
+        Boundary::Dispatch,
+    )
+}
+
+/// The authority of a typed request at one action boundary (§4.10 rule 144, §12.1): its
+/// capability token, holder-bound to the sender's device key and scoped to this space, verified
+/// for `op` and `args` now, against effective authority. The same check runs at dispatch and
+/// again at every tool call the request's execution makes.
+pub(crate) fn authority(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    header: &rtk_proto::PublicHeader,
+    sender: &DeviceCertificate,
+    op: &str,
+    args: &[u8],
+    boundary: Boundary,
+) -> std::result::Result<(), Outcome> {
     let token_bytes = header
         .capability_ref
         .as_ref()
@@ -273,7 +301,7 @@ fn check_request(
         space: Some(record.space),
         thread: Some(header.thread),
         wake_requested: header.wake_requested,
-        ..OperationRequest::new(payload.op.clone(), payload.args.clone())
+        ..OperationRequest::new(op.to_owned(), args.to_vec())
     };
     let audience = format!("space:{}", record.space.to_bare_string());
     let verification = verify_capability(
@@ -308,7 +336,7 @@ fn check_request(
         space_minimums: None,
         consent: None,
         revoked: false,
-        boundary: Boundary::Dispatch,
+        boundary,
         now: ctx.now,
     });
     if !decision.allowed {

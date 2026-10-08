@@ -369,16 +369,10 @@ fn pre_send(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
         policy,
     );
     if decision == rtk_identity::PreSendDecision::Paused {
-        let principal = ctx.principal()?;
-        let decision_bytes = rtk_codec::to_vec(&(record.space, record.membership_generation))?;
-        let proposal = rtk_proto::Proposal {
-            id: rtk_policy::proposal_id(&decision_bytes),
-            class: rtk_proto::CeremonyClass::DestinationGrowth,
-            principal,
-            decision: decision_bytes,
-            created_at: ctx.now,
-            expiry: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
-        };
+        // Paused until the growth is confirmed: `ceremony-required` names the proposal that
+        // [`Endpoint::membership_changes`] renders.
+        let proposal = space::growth_proposal(record, ctx.principal()?)?
+            .ok_or(SdkError::Invalid("paused without a growth proposal"))?;
         rtk_identity::confirm_expansion(decision, &proposal, "", None, None)?;
     }
     Ok(())

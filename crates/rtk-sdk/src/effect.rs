@@ -437,10 +437,10 @@ impl EffectRunner {
         effect_key: &EffectKey,
         target: &EffectTarget,
     ) -> Result<EffectOutcome> {
-        if self.endpoint.resync_pending().await? {
-            // A restored endpoint starts no new E2/E3 attempt until it has resynchronized.
-            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-        }
+        // Stale authority (or a restore not yet resynchronized) starts no new E2/E3 attempt.
+        self.endpoint
+            .run(|ctx| crate::facts::require_fresh_authority(ctx.tx, ctx.now))
+            .await?;
         let checks = self.checks(held, &log).await?;
         let now = self.endpoint.now();
         let attempt_id =

@@ -113,6 +113,8 @@ pub(crate) struct Marks {
     pub revoked: BTreeSet<Vec<u8>>,
     pub burn: Option<(FeedHead, Timestamp)>,
     pub kt: Option<KtTreeHead>,
+    /// When the KT head was obtained from an authoritative source.
+    pub kt_at: Option<Timestamp>,
     /// The highest sequencer generation seen in a verified annotation.
     pub sequencer_generation: Option<rtk_types::Generation>,
 }
@@ -284,6 +286,7 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, feeds: AuthorityFeeds) -> Result<()> {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
         marks.kt = Some(kt);
+        marks.kt_at = Some(ctx.now);
     }
     put_marks(ctx.tx, &marks)?;
     for tombstone in feeds.tombstones {
@@ -292,6 +295,30 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, feeds: AuthorityFeeds) -> Result<()> {
             ctx.tx
                 .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
         }
+    }
+    Ok(())
+}
+
+/// The stale-authority gate (§5.1, §23.3): while any of this endpoint's high-water marks is
+/// stale or missing, or a restored endpoint has not resynchronized, it may read, draft and queue
+/// sends, but it starts no E2 or E3 effect, uses no secret, admits no device, declassifies
+/// nothing and acts on no loosening. Every such action calls this first; the refusal is
+/// `policy-input-stale`.
+pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
+    let marks = marks(tx)?;
+    let fresh = |at: Option<Timestamp>, bound: rtk_types::DurationMs| {
+        at.is_some_and(|at| at <= now && now.saturating_since(at) <= bound)
+    };
+    let fresh = fresh(
+        marks.revocation.map(|(_, at)| at),
+        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+    ) && fresh(
+        marks.burn.map(|(_, at)| at),
+        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+    ) && fresh(marks.kt_at, rtk_types::defaults::KT_MAX_STALENESS);
+    if !fresh || crate::rejoin::rejoin_state(tx)?.resync_pending {
+        tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     Ok(())
 }
