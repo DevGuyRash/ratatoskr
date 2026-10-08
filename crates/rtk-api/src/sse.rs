@@ -4,6 +4,7 @@ use crate::{
     dto::{MAX_JSON_BYTES, Response},
 };
 use serde::Serialize;
+use std::sync::Arc;
 
 /// A clean local API stream ends explicitly; a socket close alone is ambiguous.
 pub const SSE_END: &str = "event: end\ndata: {}\n\n";
@@ -27,7 +28,8 @@ pub fn encode_sse_response<T: Serialize>(response: &Response<T>) -> Result<Strin
 pub struct SseEvent {
     pub event: String,
     pub data: String,
-    pub id: String,
+    /// Shared until the next id field, so repeated small events cannot amplify a large ID.
+    pub id: Arc<str>,
     pub retry: Option<u64>,
 }
 
@@ -39,7 +41,7 @@ pub struct SseDecoder {
     line: Vec<u8>,
     data: String,
     event: String,
-    id: String,
+    id: Arc<str>,
     retry: Option<u64>,
     block_bytes: usize,
     saw_first_line: bool,
@@ -116,8 +118,7 @@ impl SseDecoder {
                     self.event.push_str(value);
                 }
                 "id" if !value.contains('\0') => {
-                    self.id.clear();
-                    self.id.push_str(value);
+                    self.id = Arc::from(value);
                 }
                 "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
                     self.retry = value.parse().ok()
