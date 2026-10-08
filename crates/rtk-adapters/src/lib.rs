@@ -25,7 +25,16 @@ fn render_payload(message: &rtk_proto::DispatchableMessage) -> Result<String, Ad
         rtk_proto::DispatchPayload::Content(rtk_proto::Payload::Text(text)) => {
             Ok(text.text.clone())
         }
-        rtk_proto::DispatchPayload::Content(payload) => serde_json::to_string(payload)
+        rtk_proto::DispatchPayload::Content(
+            payload @ (rtk_proto::Payload::Progress(_)
+            | rtk_proto::Payload::Notice(_)
+            | rtk_proto::Payload::DefectReport(_)),
+        ) => serde_json::to_string(payload)
             .map_err(|_| AdapterError::InvalidInput("dispatch payload")),
+        // Control and opaque domain records belong to their endpoint state machines. A domain
+        // renderer must interpret RCE payloads before they can become model-facing content.
+        rtk_proto::DispatchPayload::Content(_) => Err(AdapterError::CapabilityAbsent(
+            "model-facing renderer for this message kind",
+        )),
     }
 }

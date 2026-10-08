@@ -224,3 +224,35 @@ fn retiring_a_copy_deletes_flags_and_returns_queue_capacity() {
     assert!(drop.remove(&new.message).unwrap());
     assert!(drop.write(&message, NotificationFlags::default()).is_ok());
 }
+
+#[test]
+fn domain_control_and_opaque_records_never_reach_model_outputs() {
+    use rtk_proto::ControlPayload;
+    use rtk_types::{HasOutcome, Outcome};
+    let dir = tempfile::tempdir().unwrap();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    for payload in [
+        Payload::Control(ControlPayload::Domain {
+            name: "admission-keys".to_owned(),
+            body: b"control-sentinel".to_vec(),
+        }),
+        Payload::Introduction(b"opaque-sentinel".to_vec()),
+        Payload::Report(b"report-sentinel".to_vec()),
+        Payload::JoinRequest(b"join-sentinel".to_vec()),
+    ] {
+        let message = common::dispatch(payload, WakeLevel::Normal);
+        assert_eq!(
+            drop.write(&message, NotificationFlags::default())
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+        assert_eq!(
+            rtk_adapters::pty::frame_quoted_message(&message)
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+    }
+    assert!(drop.records().unwrap().is_empty());
+}
