@@ -460,6 +460,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&digest[..16]);
         self.stage_revocation(
+            "external-revocation",
             crate::Revoke {
                 id: rtk_proto::RevocationId::from_bytes(bytes),
                 target: rtk_proto::RevocationTarget::ExternalBinding { principal, key: id },

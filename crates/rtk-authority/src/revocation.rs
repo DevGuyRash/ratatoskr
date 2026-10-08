@@ -156,7 +156,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         self.controller_signatures(principal, &request, &signatures, true)
             .await?;
-        let event = self.stage_revocation(request.revoke, &mut tx).await?;
+        let event = self
+            .stage_revocation("revocation", request.revoke, &mut tx)
+            .await?;
         self.db.commit(tx).await?;
         Ok(event)
     }
@@ -184,7 +186,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             &recovery,
         )?;
         let event = self
-            .stage_revocation(request.statement.request.revoke, &mut tx)
+            .stage_revocation("revocation", request.statement.request.revoke, &mut tx)
             .await?;
         self.db.commit(tx).await?;
         Ok(event)
@@ -217,6 +219,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         id.copy_from_slice(&digest[..16]);
         let event = self
             .stage_revocation(
+                "device-revocation",
                 Revoke {
                     id: RevocationId::from_bytes(id),
                     target: RevocationTarget::Device {
@@ -239,7 +242,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     pub async fn revoke(&self, command: Signed<OperatorCommand<Revoke>>) -> Result<AuthorityEvent> {
         let mut tx = self.db.begin().await?;
         let action = self.operator(&command, &mut tx).await?;
-        let event = self.stage_revocation(action, &mut tx).await?;
+        let event = self.stage_revocation("revocation", action, &mut tx).await?;
         self.db.commit(tx).await?;
         Ok(event)
     }
@@ -270,6 +273,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         id.copy_from_slice(&digest[..16]);
         let event = self
             .stage_revocation(
+                "recovery-device-revocation",
                 Revoke {
                     id: RevocationId::from_bytes(id),
                     target: RevocationTarget::Device {
@@ -289,8 +293,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.commit(tx).await?;
         Ok(event)
     }
+    // The origin is selected by the authenticated handler, never by a caller. System
+    // revocations must remain possible even if an operator consumes their public ID.
     pub(crate) async fn stage_revocation(
         &self,
+        origin: &str,
         action: Revoke,
         tx: &mut Transaction,
     ) -> Result<AuthorityEvent> {
@@ -356,15 +363,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             compromised_since: action.compromised_since,
             at: now,
         };
-        if self.db.raw(key("revocation", &action.id)?).await?.is_some() {
+        if self.db.raw(key(origin, &action.id)?).await?.is_some() {
             return Err(Error::Refused(Outcome::CasConflict));
         }
         tx.changes.push(self.db.change(pk, &record).await?);
-        tx.changes.push(
-            self.db
-                .change(key("revocation", &action.id)?, &event)
-                .await?,
-        );
+        tx.changes
+            .push(self.db.change(key(origin, &action.id)?, &event).await?);
         tx.events.push(event.clone());
         self.stage_kt(tx, ids.into_iter().map(|i| (i, entry.clone())).collect())
             .await?;
@@ -521,9 +525,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .ok_or_else(missing)?;
         // Revocation by this re-identification must not erase surviving devices' veto power.
         if notice.old != request.old
-            || notice.vetoed
             || notice.finalized
-            || self.clock.now() >= notice.objection_until
+            || (!notice.vetoed && self.clock.now() >= notice.objection_until)
             || old.revoked_devices.contains(&request.device)
             || !old
                 .devices
@@ -554,9 +557,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)?;
         if notice.old != veto.statement.old
-            || notice.vetoed
             || notice.finalized
-            || self.clock.now() >= notice.objection_until
+            || (!notice.vetoed && self.clock.now() >= notice.objection_until)
         {
             return Err(denied());
         }
@@ -568,6 +570,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         mut notice: ReissueNotice,
         mut tx: Transaction,
     ) -> Result<()> {
+        if notice.vetoed {
+            return Ok(());
+        }
         notice.vetoed = true;
         let outgoing = key("outgoing-reissue", &notice.old)?;
         tx.changes.push(crate::persistence::Change {
@@ -582,6 +587,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         );
         if self.db.raw(key("principal", &notice.new)?).await?.is_some() {
             self.stage_revocation(
+                "reissue-veto-revocation",
                 Revoke {
                     id: RevocationId::from_bytes(*notice.new.as_bytes()),
                     target: RevocationTarget::Principal(notice.new),
@@ -639,6 +645,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut id = [0; 16];
         id.copy_from_slice(&digest[..16]);
         self.stage_revocation(
+            "reissue-finalize-revocation",
             Revoke {
                 id: RevocationId::from_bytes(id),
                 target: RevocationTarget::Principal(notice.old),
