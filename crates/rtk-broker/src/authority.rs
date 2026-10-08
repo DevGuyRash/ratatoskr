@@ -72,11 +72,21 @@ where
     if principal != caller.principal || shared.is_revoked(caller.principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    let now = shared.now();
+    let skew = if submit.requested_at > now {
+        submit.requested_at.saturating_since(now)
+    } else {
+        now.saturating_since(submit.requested_at)
+    };
+    if skew.as_millis() > shared.limits.replay_window_ms {
+        // A request time outside the window would let a stale retry append a second event.
+        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+    }
     let event = AuthorityEvent::Revocation {
         id: submit.id,
         target: submit.target.clone(),
         compromised_since: submit.compromised_since,
-        at: shared.now(),
+        at: submit.requested_at,
     };
     let scope = event.scope();
     let lock = shared.scope_lock(scope);

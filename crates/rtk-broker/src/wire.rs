@@ -205,6 +205,10 @@ pub struct BurnSubmit {
 }
 
 /// A revocation submitted by a device of the revoked principal (§4.7).
+///
+/// The request is the authority event's whole content, so a retry of the same request (the
+/// same ID and request time) is the same event: the journal answers it with the earlier
+/// result instead of appending it twice (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokeSubmit {
     /// The revocation's ID.
@@ -213,6 +217,8 @@ pub struct RevokeSubmit {
     pub target: RevocationTarget,
     /// A declared compromise time, if any.
     pub compromised_since: Option<Timestamp>,
+    /// When the requester asked; within the broker's replay window of its own clock.
+    pub requested_at: Timestamp,
 }
 
 /// A principal's broker-enforced consent filter (§12.9): the opted-in coarse rules, published
