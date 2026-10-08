@@ -151,6 +151,29 @@ async fn gateway_authenticates_before_journaling_and_checks_each_permit() {
     );
     assert_eq!(calls.get(), 0);
 
+    let mut other_link = d.clone();
+    other_link.link = id(233);
+    assert_eq!(
+        gateway
+            .serve(
+                request(Some(&header)),
+                ready_facts(&facts()),
+                || async { read(&other_link, 233) },
+                &clock,
+                &pool(),
+                &authorize
+            )
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "a read for another link must not reach the broker"
+    );
+
     assert_eq!(
         gateway
             .serve(
@@ -210,4 +233,123 @@ fn gateway_installation_requires_the_named_principal() {
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn gateway_deposit_checks_method_current_facts_and_signed_permit_fields() {
+    let key = SigningKey::generate(&mut SeededRng::from_u64(3), KeyClass::Broker);
+    let credential = GatewayCredential::generate(&mut SeededRng::from_u64(240));
+    let header = credential.authorization();
+    let live = activate(spec(240, LinkLevel::L3, LinkVerb::Post)).0;
+    let d = live.declaration().clone();
+    let gateway = GatewayStore::new(
+        rtk_store::EndpointStore::in_memory().unwrap(),
+        NewLink::new(live, None, Some(credential.verifier())).unwrap(),
+        d.gateway.as_ref().unwrap().principal,
+        key.verifying_key(),
+    )
+    .unwrap();
+    let deposit = dropbox::Deposit::seal_external(&d, b"gateway post guard tests").unwrap();
+    let clock = rtk_env::ManualClock::new(NOW);
+    let request = |method| ServeRequest {
+        link: d.link,
+        method,
+        authorization: Some(&header),
+        gateway: None,
+        ip: IpClass::Public,
+    };
+    let calls = Cell::new(0);
+    let authorize = |claim| {
+        calls.set(calls.get() + 1);
+        std::future::ready(Ok(Signed::sign(
+            PostPermit {
+                request: claim,
+                redemption: 1,
+                at: NOW,
+            },
+            &key,
+        )
+        .unwrap()))
+    };
+    let rid = RequestId::from_bytes([240; 16]);
+    for denial in 0..6 {
+        let mut f = facts();
+        match denial {
+            1 => f.delegate_authorized = false,
+            2 => f.burn_synchronized = false,
+            3 => f.burned = true,
+            4 => f.creator_authorized = false,
+            5 => clock.set(d.expiry),
+            _ => {}
+        }
+        let method = if denial == 0 {
+            Method::Get
+        } else {
+            Method::Post
+        };
+        assert_eq!(
+            gateway
+                .deposit(
+                    request(method),
+                    rid,
+                    &deposit,
+                    ready_facts(&f),
+                    &clock,
+                    &pool(),
+                    &authorize
+                )
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotFound
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "inadmissible posts must not reach the broker"
+        );
+        clock.set(NOW);
+    }
+    for field in 0..3 {
+        let result = gateway
+            .deposit(
+                request(Method::Post),
+                rid,
+                &deposit,
+                ready_facts(&facts()),
+                &clock,
+                &pool(),
+                |claim| async {
+                    let mut permit = PostPermit {
+                        request: claim,
+                        redemption: 1,
+                        at: NOW,
+                    };
+                    match field {
+                        0 => permit.request.request = RequestId::from_bytes([241; 16]),
+                        1 => permit.at = d.expiry,
+                        _ => permit.redemption = 0,
+                    }
+                    Ok(Signed::sign(permit, &key).unwrap())
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err().outcome(), Outcome::NotFound);
+    }
+    assert_eq!(
+        gateway
+            .deposit(
+                request(Method::Post),
+                rid,
+                &deposit,
+                ready_facts(&facts()),
+                &clock,
+                &pool(),
+                &authorize
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(calls.get(), 1);
 }

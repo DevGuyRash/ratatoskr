@@ -321,6 +321,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .is_err()
     );
     assert!(store.revoke(id(4), true, false).await.is_err());
+    assert!(store.revoke(id(4), true, true).await.is_err());
     assert_eq!(
         store.inspect(id(4)).await.unwrap().state(NOW),
         State::Consumed
@@ -567,6 +568,19 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         method: Method::Get,
         ..foreign_claim
     };
+    let wrong_signer = SigningKey::generate(&mut SeededRng::from_u64(932), KeyClass::Device);
+    assert!(
+        store
+            .authorize_gateway(
+                rtk_proto::Signed::sign(repeat.clone(), &wrong_signer).unwrap(),
+                gateway_certificate.clone(),
+                ready_facts(&f),
+                &broker
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(store.inspect(id(84)).await.unwrap().fetches(), 0);
     for accepted in [true, false] {
         assert_eq!(
             store
@@ -674,6 +688,23 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         404
     );
     // Expired and consumed use precisely the same response as unknown.
+    let expiry = store.inspect(id(5)).await.unwrap().declaration().expiry;
+    clock.set(expiry);
+    let prior = journal.head(Scope::Space(space())).await.unwrap();
+    assert_eq!(
+        store
+            .revoke(id(5), true, false)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    assert_eq!(journal.head(Scope::Space(space())).await.unwrap(), prior);
+    store.revoke(id(5), true, true).await.unwrap();
+    assert_eq!(
+        store.inspect(id(5)).await.unwrap().state(expiry),
+        State::Expired
+    );
     clock.set(NOW.saturating_add(DurationMs::from_days(8)));
     for n in [4, 5, 250] {
         let response = store
@@ -1169,6 +1200,26 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
         let mut wrong_digest = claim.clone();
         wrong_digest.deposit_digest[0] ^= 1;
         assert!(authorize(wrong_digest).await.is_err());
+        let wrong_signer = SigningKey::generate(&mut SeededRng::from_u64(933), KeyClass::Device);
+        assert!(
+            store
+                .deposit_gateway(
+                    rtk_proto::Signed::sign(claim.clone(), &wrong_signer).unwrap(),
+                    gateway_cert.clone(),
+                    &deposit,
+                    &screen,
+                    ready_facts(&facts()),
+                    broker
+                )
+                .await
+                .is_err()
+        );
+        let mut wrong_space = claim.clone();
+        wrong_space.space = SpaceId::from_bytes([93; 16]);
+        assert!(authorize(wrong_space).await.is_err());
+        let mut late_expiry = claim.clone();
+        late_expiry.expiry = d.expiry.saturating_add(DurationMs::from_millis(1));
+        assert!(authorize(late_expiry).await.is_err());
         assert_eq!(screens.get(), 0);
         assert_eq!(
             gateway
