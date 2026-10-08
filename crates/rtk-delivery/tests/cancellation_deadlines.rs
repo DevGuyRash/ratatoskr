@@ -10,12 +10,12 @@ fn stopped() -> Cancellation {
             CleanupStep {
                 request: r(2),
                 deadline: t(10),
-                complete: false,
+                completed_at: None,
             },
             CleanupStep {
                 request: r(3),
                 deadline: t(20),
-                complete: false,
+                completed_at: None,
             },
         ],
     );
@@ -48,24 +48,11 @@ fn hanging_cleanup_times_out_at_its_deadline_and_force_close_keeps_it_undone() {
             .to_string(),
         "timed-out (state unknown)"
     );
-    assert_eq!(
-        cancellation
-            .complete_cleanup(r(2), t(10))
-            .unwrap_err()
-            .outcome(),
-        Outcome::TimedOut
-    );
-    assert_eq!(
-        cancellation
-            .complete_cleanup(r(2), t(11))
-            .unwrap_err()
-            .outcome(),
-        Outcome::TimedOut
-    );
     assert_eq!(cancellation.state(), CancellationState::Stopped);
     cancellation.complete_cleanup(r(3), t(19)).unwrap();
     let record = cancellation.force_close(Ok(()), t(21)).unwrap();
     assert_eq!(record.outstanding_cleanup, vec![r(2)]);
+    assert!(record.completed_late.is_empty());
     assert!(record.unknown_attempts.contains(&a(1)));
     assert_eq!(cancellation.state(), CancellationState::ForceClosed);
     assert_eq!(
@@ -93,6 +80,46 @@ fn timely_cleanup_can_finish_later_without_retiming_completed_steps() {
 }
 
 #[test]
+fn late_cleanup_is_recorded_without_claiming_timely_completion() {
+    for (completed_at, finish_other) in [(t(10), false), (t(11), true)] {
+        let mut cancellation = stopped();
+        cancellation.record_unknown_attempt(a(1)).unwrap();
+        assert_eq!(
+            cancellation
+                .complete_cleanup(r(2), completed_at)
+                .unwrap_err()
+                .outcome(),
+            Outcome::TimedOut
+        );
+        assert_eq!(cancellation.expired_cleanup(t(11)).count(), 0);
+        // Neither a later report nor a backdated duplicate may erase the missed deadline.
+        for replay in [t(9), t(12)] {
+            assert_eq!(
+                cancellation
+                    .complete_cleanup(r(2), replay)
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::TimedOut
+            );
+        }
+        if finish_other {
+            cancellation.complete_cleanup(r(3), t(19)).unwrap();
+        }
+        assert_eq!(
+            cancellation.cleanup(t(21)).unwrap_err().outcome(),
+            Outcome::TimedOut
+        );
+        let record = cancellation.force_close(Ok(()), t(21)).unwrap();
+        assert_eq!(
+            record.outstanding_cleanup,
+            if finish_other { vec![] } else { vec![r(3)] }
+        );
+        assert_eq!(record.completed_late, [(r(2), completed_at)].into());
+        assert!(record.unknown_attempts.contains(&a(1)));
+    }
+}
+
+#[test]
 fn propagated_child_deadlines_are_reported_independently() {
     let mut tree = CancellationTree::default();
     tree.add(r(1), None).unwrap();
@@ -103,7 +130,7 @@ fn propagated_child_deadlines_are_reported_independently() {
         CleanupStep {
             request: r(3),
             deadline: t(10),
-            complete: false,
+            completed_at: None,
         },
     )
     .unwrap();

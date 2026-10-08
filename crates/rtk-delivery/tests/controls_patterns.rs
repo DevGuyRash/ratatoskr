@@ -26,7 +26,7 @@ fn cancellation_propagates_and_force_close_records_unknown_work() {
         CleanupStep {
             request: r(2),
             deadline: t(1),
-            complete: false,
+            completed_at: None,
         },
     )
     .unwrap();
