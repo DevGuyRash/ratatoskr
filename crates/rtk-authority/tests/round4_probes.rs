@@ -1137,3 +1137,77 @@ async fn probe_n4_existence_oracle_under_saturation() {
     }
     eprintln!("R4 N4 oracle: filled unknown table in {fill:?}; {verdicts:?}");
 }
+
+/// Refused work must finish while an unrelated writer is held at its commit boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quota_and_signature_refusals_do_not_wait_for_the_writer() {
+    let mut f = Fixture::new();
+    let (a, p, enrolled) = observed_with(&mut f, 0, 1).await;
+    let device = enrolled[0].0.certificate.statement.device;
+    let principal = enrolled[0].0.credential.statement.principal_id;
+    let key = &enrolled[0].1;
+    for _ in 0..5 {
+        let cert = custodian(&mut f, device, key);
+        a.publish_custodian(cert).await.unwrap();
+        f.clock.advance(DurationMs::from_millis(1));
+    }
+    let over_quota = custodian(&mut f, device, key);
+    let wrong_key = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let invalid = custodian(&mut f, device, &wrong_key);
+    #[cfg(feature = "opaque")]
+    let registration = {
+        let password = Passphrase::generate(&mut f.rng, 96).unwrap();
+        let (_, request) = OpaqueClientRegistration::start(&mut f.rng, &password).unwrap();
+        let registration = Signed::sign(
+            OpaqueRegistration {
+                principal,
+                device,
+                purpose: OpaquePurpose::GatewaySession,
+                request,
+                expiry: f
+                    .clock
+                    .now()
+                    .saturating_add(DurationMs::from_millis(60_000)),
+            },
+            key,
+        )
+        .unwrap();
+        for _ in 0..5 {
+            a.opaque_registration(registration.clone(), &mut f.rng)
+                .await
+                .unwrap();
+        }
+        registration
+    };
+    let (other, other_key) = f.enroll(&a, 3, PrincipalKind::Human).await;
+    let other_certificate = custodian(&mut f, other.certificate.statement.device, &other_key);
+    p.pause_commit.store(true, Ordering::SeqCst);
+    let writer = tokio::spawn({
+        let a = a.clone();
+        async move { a.publish_custodian(other_certificate).await }
+    });
+    p.staged.notified().await;
+    let refusal = tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(
+            a.publish_custodian(over_quota).await.unwrap_err().outcome(),
+            Outcome::Overloaded
+        );
+        assert_ne!(
+            a.publish_custodian(invalid).await.unwrap_err().outcome(),
+            Outcome::Overloaded
+        );
+        #[cfg(feature = "opaque")]
+        assert_eq!(
+            a.opaque_registration(registration, &mut f.rng)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::Overloaded
+        );
+    })
+    .await;
+    p.resume.notify_one();
+    writer.await.unwrap().unwrap();
+    refusal.expect("refused requests queued behind the held writer");
+    assert!(!a.principal(principal).await.unwrap().revoked);
+}

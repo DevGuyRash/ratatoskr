@@ -729,6 +729,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         proof: EnrollmentProof,
         certificate: Option<Signed<DeviceCertificate>>,
     ) -> Result<EnrollmentResult> {
+        let mut presented: TicketRecord = self
+            .db
+            .read(key("ticket", &id)?)
+            .await?
+            .ok_or_else(missing)?;
+        presented.ticket.redeem(&token, &proof, self.clock.now())?;
         let mut tx = self.begin_kt().await?;
         let mut record: TicketRecord = self
             .db
@@ -807,6 +813,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         confirmation: Signed<rtk_proto::CeremonyConfirmation>,
     ) -> Result<EnrollmentResult> {
         use rtk_proto::{CeremonyChannel, CeremonyDecision, KeyMaterial, rendered_digest};
+        let mut presented: TicketRecord = self
+            .db
+            .read(key("ticket", &enrollment.statement.ticket)?)
+            .await?
+            .ok_or_else(missing)?;
+        let claim = presented.ticket.redeem(&token, &proof, self.clock.now())?;
+        enrollment.verify(&claim.device_key)?;
+        confirmation.verify(&claim.device_key)?;
         let mut tx = self.begin_kt().await?;
         let value = &enrollment.statement;
         let mut record: TicketRecord = self
@@ -1182,6 +1196,27 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         certificate: Signed<rtk_proto::CustodianKeyCertificate>,
     ) -> Result<()> {
+        let c = &certificate.statement;
+        certificate.verify(&self.active_device(c.device).await?)?;
+        if c.issued_at > self.clock.now() {
+            return Err(denied());
+        }
+        if let Some(old) = self
+            .db
+            .read::<Signed<rtk_proto::CustodianKeyCertificate>>(key(
+                "custodian-certificate",
+                &c.device,
+            )?)
+            .await?
+        {
+            if old == certificate {
+                return Ok(());
+            }
+            if c.issued_at <= old.statement.issued_at {
+                return Err(denied());
+            }
+        }
+        self.charge_device_write(c.device).await?;
         let mut tx = self.begin_kt().await?;
         let c = &certificate.statement;
         self.active_device(c.device).await?;
@@ -1217,7 +1252,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 return Err(denied());
             }
         }
-        self.charge_device_write(c.device).await?;
         entry.custodian_keys.retain(|old| old.device != c.device);
         entry.custodian_keys.push(c.clone());
         tx.changes.push(
@@ -1239,6 +1273,37 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         certificate: Signed<DeviceCertificate>,
         proof: Signed<DeviceAdmissionProof>,
     ) -> Result<()> {
+        let c = &certificate.statement;
+        let signer = match c.admitted_by {
+            Admitter::Device(device) => {
+                if self.db.read::<PrincipalId>(key("device", &device)?).await? != Some(c.principal)
+                {
+                    return Err(denied());
+                }
+                self.active_device(device).await?
+            }
+            Admitter::RecoverySigner(principal) if principal == c.principal => self
+                .db
+                .read::<PrincipalRecord>(key("principal", &principal)?)
+                .await?
+                .and_then(|record| record.recovery_key)
+                .ok_or_else(missing)?,
+            _ => return Err(denied()),
+        };
+        certificate.verify(&signer)?;
+        proof.verify(&c.device_key)?;
+        if c.issued_at > self.clock.now()
+            || proof.statement.certificate_digest
+                != rtk_proto::tagged_digest("ratatoskr.authority.device-certificate", &certificate)?
+        {
+            return Err(denied());
+        }
+        self.rate_limit(
+            RateTable::DeviceKt,
+            key("device-admissions", &c.admitted_by)?,
+            5,
+        )
+        .await?;
         let mut tx = self.begin_kt().await?;
         let c = &certificate.statement;
         let pk = key("principal", &c.principal)?;
@@ -1274,14 +1339,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(dk).await?.is_some() || self.db.raw(kk).await?.is_some() {
             return Err(Error::Refused(Outcome::DeviceDuplicate));
         }
-        // Admission belongs to the authenticated admitting device or recovery principal.
-        // Keep its budget separate from custodian rotations during device linking.
-        self.rate_limit(
-            RateTable::DeviceKt,
-            key("device-admissions", &c.admitted_by)?,
-            5,
-        )
-        .await?;
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
         record.devices.push(certificate.clone());

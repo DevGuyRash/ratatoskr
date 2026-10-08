@@ -161,25 +161,41 @@ mod server {
             request: Signed<OpaqueRegistration>,
             rng: &mut dyn rtk_crypto::Rng,
         ) -> Result<Vec<u8>> {
-            require_opaque(request.statement.purpose)?;
-            let mut tx = self.begin_write().await?;
             let r = &request.statement;
-            let request_bytes = r.request.clone();
-            let device = r.device;
+            require_opaque(r.purpose)?;
             self.registration_device(&request, r.principal, r.device, r.expiry)
                 .await?;
+            self.rate_limit(
+                crate::authority::RateTable::OpaqueWrite,
+                key("opaque-registration", &r.device)?,
+                5,
+            )
+            .await?;
+            let setup = if let Some(envelope) = self
+                .db
+                .read::<HpkeEnvelope>(key("opaque-setup", &())?)
+                .await?
+            {
+                let bytes = self.unseal(b"opaque-setup".to_vec(), envelope).await?;
+                self.compute
+                    .submit(move || OpaqueServerSetup::from_bytes(&bytes))?
+                    .await??
+            } else {
+                let mut tx = self.begin_write().await?;
+                self.registration_device(&request, r.principal, r.device, r.expiry)
+                    .await?;
+                let setup = self.opaque_setup(&mut tx, rng).await?;
+                if !tx.changes.is_empty() {
+                    self.db.commit(tx).await?;
+                }
+                setup
+            };
             let credential = encode(&(self.config.org, r.principal, r.purpose))?;
-            let setup = self.opaque_setup(&mut tx, rng).await?;
-            let response = self
+            let request_bytes = r.request.clone();
+            Ok(self
                 .compute
                 .submit(move || setup.registration_response(&request_bytes, &credential))?
-                .await??;
-            if tx.changes.is_empty() {
-                return Ok(response);
-            }
-            self.charge_opaque_write(device).await?;
-            self.db.commit(tx).await?;
-            Ok(response)
+                .await??)
         }
         pub async fn store_opaque_record(
             &self,
@@ -187,7 +203,6 @@ mod server {
             upload: Zeroizing<Vec<u8>>,
             encrypted_backup: Option<Vec<u8>>,
         ) -> Result<()> {
-            let mut tx = self.begin_write().await?;
             let a = &authorization.statement;
             require_opaque(a.purpose)?;
             self.registration_device(&authorization, a.principal, a.device, a.expiry)
@@ -211,6 +226,7 @@ mod server {
             {
                 return Err(denied());
             }
+            self.charge_opaque_write(a.device).await?;
             let bytes = self
                 .compute
                 .submit(move || OpaqueRecord::from_upload(&upload).map(|record| record.to_bytes()))?
@@ -229,13 +245,18 @@ mod server {
                     &authorization,
                 )?,
             };
+            let mut tx = self.begin_write().await?;
+            self.registration_device(&authorization, a.principal, a.device, a.expiry)
+                .await?;
+            if self.db.raw(nonce).await?.is_some() {
+                return Err(denied());
+            }
             tx.changes.push(
                 self.db
                     .change(key("opaque-record", &(a.principal, a.purpose))?, &backup)
                     .await?,
             );
             tx.changes.push(self.db.change(nonce, &true).await?);
-            self.charge_opaque_write(a.device).await?;
             self.db.commit(tx).await
         }
         /// Start a login using the broker's opaque connection identity for quota accounting.
