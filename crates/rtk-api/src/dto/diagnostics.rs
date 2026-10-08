@@ -1,3 +1,4 @@
+use super::intent::hex32;
 use super::*;
 use crate::schema::Via;
 use rtk_types::*;
@@ -26,6 +27,10 @@ pub struct ExplainResult {
     pub authority: Vec<Rce<rtk_proto::JournalHead>>,
     pub burns: Vec<Rce<rtk_proto::Signed<rtk_proto::BurnNotice>>>,
     pub delegations: Vec<DelegationTrace>,
+    #[schemars(with = "Option<Via<Generation>>")]
+    pub generation: Option<Generation>,
+    #[schemars(with = "Option<Via<Generation>>")]
+    pub role_version: Option<Generation>,
     pub registration: Option<RegistrationTrace>,
     pub secret: Option<SecretTrace>,
     pub controller: Option<ControllerTrace>,
@@ -268,7 +273,11 @@ pub struct EpochExposure {
 /// Digest of the authenticated policy snapshot used by an evaluator, not a timestamp.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
-pub struct PolicySnapshotId(pub [u8; 32]);
+pub struct PolicySnapshotId(
+    #[serde(with = "hex32")]
+    #[schemars(schema_with = "hex32::schema")]
+    pub [u8; 32],
+);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Prediction {

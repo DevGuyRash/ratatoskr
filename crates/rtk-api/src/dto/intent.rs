@@ -297,7 +297,7 @@ mod hex16 {
     }
 }
 
-mod hex32 {
+pub(super) mod hex32 {
     use serde::Deserialize;
     pub fn serialize<S: serde::Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&data_encoding::HEXLOWER.encode(bytes))

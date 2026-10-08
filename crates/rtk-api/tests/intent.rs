@@ -338,9 +338,20 @@ fn explain_carries_attempt_stance_and_each_delegations_generations() {
     let result = json!({"target":{"kind":"request","id":attempt.request_id},"lifecycle":[],"wake":null,"denials":[],"budgets":[],
         "attempts":[{"record":rtk_api::dto::Rce::new(&attempt).unwrap(),"stance":"at-most-once"}],"outcomes":[],"authority":[],"burns":[],
         "delegations":[{"request":RequestId::from_bytes([7;16]),"principal":PrincipalId::from_bytes([7;16]),"role_version":8,"generation":9},{"request":RequestId::from_bytes([8;16]),"principal":PrincipalId::from_bytes([8;16]),"role_version":10,"generation":11}],
-        "registration":null,"secret":null,"controller":null,"revocation":null,"key":null,"bounds":[],"mermaid":null});
+        "generation":12,"role_version":13,"registration":null,"secret":null,"controller":null,"revocation":null,"key":null,"bounds":[],"mermaid":null});
     let decoded: rtk_api::dto::ExplainResult = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(decoded.generation, Some(rtk_types::Generation(12)));
+    assert_eq!(decoded.role_version, Some(rtk_types::Generation(13)));
     assert_eq!(json!(decoded), result);
+    let spec = operation("explain").unwrap();
+    let response = json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}});
+    assert!(
+        jsonschema::validator_for(&spec.response_schema())
+            .unwrap()
+            .is_valid(&response)
+    );
+    spec.validate_response(&serde_json::to_vec(&response).unwrap())
+        .unwrap();
     let mut missing = result;
     missing["attempts"][0]["stance"] = Value::Null;
     assert!(serde_json::from_value::<rtk_api::dto::ExplainResult>(missing).is_err());
@@ -363,4 +374,18 @@ fn finite_values_rights_and_recipient_aliases_are_checked() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn snapshot_ids_use_canonical_hex_text() {
+    use rtk_api::dto::PolicySnapshotId;
+    let id = PolicySnapshotId([0xab; 32]);
+    assert_eq!(json!(id), json!("ab".repeat(32)));
+    assert_eq!(
+        serde_json::from_value::<PolicySnapshotId>(json!("ab".repeat(32))).unwrap(),
+        id
+    );
+    for invalid in [json!(vec![0xab; 32]), json!("AB".repeat(32)), json!("ab")] {
+        assert!(serde_json::from_value::<PolicySnapshotId>(invalid).is_err());
+    }
 }

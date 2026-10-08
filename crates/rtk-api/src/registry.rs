@@ -513,8 +513,8 @@ catalogue! {
     Reconcile: "reconcile", 2, ReconcileRequest => Committed, Request, false, "Record confirmed-done, confirmed-not-done or abandoned in the canonical signed record.";
     ReactionSend: "reaction.send", 1, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 1, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
-    Explain: "explain", 1, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    Preflight: "preflight", 3, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Explain: "explain", 2, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
+    Preflight: "preflight", 4, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 1, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 1, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 1, RoleRequest => RoleView, Read, false, "Read a role and version.";
