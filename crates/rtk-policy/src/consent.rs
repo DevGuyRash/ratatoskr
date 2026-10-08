@@ -354,7 +354,7 @@ pub fn evaluate_consent(
         if principal_kind == PrincipalKind::Agent
             && rule.decision() == ConsentDecision::Allow
             && matches!(action, ConsentAction::Contact | ConsentAction::Admission)
-            && !default_consent(action, principal_kind, world, policy).is_allow()
+            && !agent_allow_matches(action, world, policy)
         {
             continue;
         }
@@ -416,6 +416,39 @@ pub fn evaluate_private_consent(
     )
 }
 
+// F3 operator policy gates live allowances; it must not itself grant an expired allowance.
+fn agent_allow_matches(
+    action: ConsentAction,
+    world: &ConsentWorld,
+    policy: Option<&AgentConsentPolicy>,
+) -> bool {
+    let Some(policy) = policy else { return false };
+    if policy.own_org.is_none() || world.sender_org != policy.own_org {
+        return false;
+    }
+    match action {
+        ConsentAction::Contact => {
+            !world.via_bridge
+                && !world.unknown_sender
+                && world.sender.is_some()
+                && world.sender_roles.iter().any(|(_, role)| {
+                    policy
+                        .allowed_org_roles
+                        .iter()
+                        .any(|(org, allowed)| Some(*org) == world.sender_org && allowed == role)
+                })
+        }
+        ConsentAction::Admission => {
+            world.space_confidentiality == Some(Confidentiality::Sealed)
+                && world.sender_rights.iter().any(|right| {
+                    right.covers(&Right::literal("invite"))
+                        || right.covers(&Right::literal("admit"))
+                })
+        }
+        _ => true,
+    }
+}
+
 /// Apply the action defaults from §12.9 and F3.
 pub fn default_consent(
     action: ConsentAction,
@@ -440,7 +473,6 @@ pub fn default_consent(
         })
         .unwrap_or(false);
     let own_org_or_listed = sender_is_own_org || listed_org_role;
-    let sealed_or_stronger = world.space_confidentiality == Some(Confidentiality::Sealed);
     match action {
         ConsentAction::Contact => {
             if world.via_bridge || world.unknown_sender || world.sender.is_none() {
@@ -448,12 +480,8 @@ pub fn default_consent(
                     revealed_rule: None,
                 }
             } else if agent {
-                if sender_is_own_org && listed_org_role {
-                    ConsentResult::Allow { ceiling: None }
-                } else {
-                    ConsentResult::Deny {
-                        revealed_rule: None,
-                    }
+                ConsentResult::Deny {
+                    revealed_rule: None,
                 }
             } else if principal_kind == PrincipalKind::Human {
                 ConsentResult::Ask
@@ -465,13 +493,7 @@ pub fn default_consent(
         }
         ConsentAction::Admission => {
             if agent {
-                let holds_admission_right = world.sender_rights.iter().any(|right| {
-                    right.covers(&Right::literal("invite"))
-                        || right.covers(&Right::literal("admit"))
-                });
-                if sender_is_own_org && holds_admission_right && sealed_or_stronger {
-                    ConsentResult::Allow { ceiling: None }
-                } else if listed_org_role && !sender_is_own_org {
+                if listed_org_role && !sender_is_own_org {
                     ConsentResult::Ask
                 } else {
                     ConsentResult::Deny {
@@ -493,10 +515,10 @@ pub fn default_consent(
             });
             let other_org_e3 =
                 world.operation_effect_class == Some(EffectClass::E3) && !sender_is_own_org;
-            if allowed {
-                ConsentResult::Allow { ceiling: None }
-            } else if other_org_e3 {
+            if other_org_e3 {
                 ConsentResult::Ask
+            } else if allowed {
+                ConsentResult::Allow { ceiling: None }
             } else {
                 ConsentResult::Deny {
                     revealed_rule: None,

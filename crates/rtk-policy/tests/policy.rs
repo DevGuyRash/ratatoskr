@@ -712,7 +712,7 @@ fn consent_defaults_are_action_specific_and_missing_manifest_is_not_allow() {
             PrincipalKind::Agent,
             Some(&policy),
         ),
-        ConsentResult::Allow { .. }
+        ConsentResult::Deny { .. }
     ));
     assert!(matches!(
         evaluate_private_consent(
@@ -757,11 +757,14 @@ fn f3_defaults_enforce_admission_secret_dispatch_and_posture_inputs() {
         sender_rights: [right("invite")].into_iter().collect(),
         ..Default::default()
     };
+    let manifest = reference_agent_manifest(Timestamp::UNIX_EPOCH, sender, &policy).unwrap();
     assert!(
-        default_consent(
+        evaluate_private_consent(
+            Timestamp::UNIX_EPOCH,
+            Some(&manifest),
             ConsentAction::Admission,
-            PrincipalKind::Agent,
             &world,
+            PrincipalKind::Agent,
             Some(&policy)
         )
         .is_allow()
