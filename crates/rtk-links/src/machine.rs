@@ -95,7 +95,8 @@ pub struct CreationAuthority {
     /// Verified approval over the exact immutable scope. The runner consumes it atomically
     /// at the creation commit; prepare/preflight never consumes an approval.
     pub approved_scope: Option<[u8; 32]>,
-    /// Scope of the completed human ceremony, verified by the endpoint runner.
+    /// Completed ceremony over `Declaration::confirmation_scope()`, verified by the endpoint
+    /// runner. This binds the resolved declaration, including gateway, level and expiry.
     pub confirmed_scope: Option<[u8; 32]>,
 }
 
@@ -128,6 +129,16 @@ pub struct Declaration {
     pub admission_key: Option<rtk_crypto::X25519Public>,
 }
 impl Declaration {
+    /// Digest of the complete resolved decision, independent of preparation time. A caller
+    /// confirming a draft must retain its absolute expiry when retrying creation.
+    pub fn confirmation_scope(&self) -> Result<[u8; 32]> {
+        let mut decision = self.clone();
+        decision.created_at = Timestamp::from_millis(0);
+        Ok(rtk_proto::tagged_digest(
+            "ratatoskr.link.create-proposal/2",
+            &decision,
+        )?)
+    }
     pub fn control_message(&self) -> Result<rtk_proto::ControlPayload> {
         Ok(rtk_proto::ControlPayload::Domain {
             name: "link-created".into(),
@@ -393,19 +404,6 @@ pub fn prepare(
         return Err(Error::malformed());
     }
     let scope = ApprovalScope::Resolved(scope);
-    let scope_digest = scope.digest()?;
-    if operation.ceremony_required && authority.confirmed_scope != Some(scope_digest) {
-        let digest = rtk_proto::tagged_digest(
-            "ratatoskr.link.create-proposal/1",
-            &(spec.id, spec.space, spec.creator, spec.device, scope_digest),
-        )?;
-        let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        return Err(Error::ceremony(ProposalId::from_bytes(id)));
-    }
-    if operation.approval_required && authority.approved_scope != Some(scope_digest) {
-        return Err(Error::denied());
-    }
     let request = LinkRequest {
         level: spec.level,
         verb: spec.verb,
@@ -447,39 +445,51 @@ pub fn prepare(
             "reader cannot perform verb",
         ));
     }
+    let declaration = Declaration {
+        link: spec.id,
+        space: spec.space,
+        creator: spec.creator,
+        device: spec.device,
+        creator_revocation_ids: authority.creator_revocation_ids.clone(),
+        ledger: spec.ledger,
+        level: spec.level,
+        verb: spec.verb,
+        mode,
+        scope,
+        skipped,
+        created_at: now,
+        expiry,
+        uses: if mode == RetrievalMode::Once {
+            Some(1)
+        } else {
+            spec.uses
+        },
+        gateway: spec.gateway,
+        shortener: spec.shortener,
+        approve_on_redeem: spec.approve_on_redeem,
+        join_target: spec.join_target,
+        guest_threads: spec.guest_threads,
+        enrollment_org: spec.enrollment_org,
+        receiver: spec.receiver,
+        source_label: authority.source_label,
+        serving_only: earliest.is_some(),
+        admission_key: spec.admission_key,
+    };
+    let scope_digest = declaration.confirmation_scope()?;
+    if operation.ceremony_required && authority.confirmed_scope != Some(scope_digest) {
+        let digest = scope_digest;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        return Err(Error::ceremony(ProposalId::from_bytes(id)));
+    }
+    let scope_digest = declaration.scope.digest()?;
+    if operation.approval_required && authority.approved_scope != Some(scope_digest) {
+        return Err(Error::denied());
+    }
     Ok(CreationPlan {
         decision,
         operation,
-        declaration: Declaration {
-            link: spec.id,
-            space: spec.space,
-            creator: spec.creator,
-            device: spec.device,
-            creator_revocation_ids: authority.creator_revocation_ids.clone(),
-            ledger: spec.ledger,
-            level: spec.level,
-            verb: spec.verb,
-            mode,
-            scope,
-            skipped,
-            created_at: now,
-            expiry,
-            uses: if mode == RetrievalMode::Once {
-                Some(1)
-            } else {
-                spec.uses
-            },
-            gateway: spec.gateway,
-            shortener: spec.shortener,
-            approve_on_redeem: spec.approve_on_redeem,
-            join_target: spec.join_target,
-            guest_threads: spec.guest_threads,
-            enrollment_org: spec.enrollment_org,
-            receiver: spec.receiver,
-            source_label: authority.source_label,
-            serving_only: earliest.is_some(),
-            admission_key: spec.admission_key,
-        },
+        declaration,
     })
 }
 fn lifetime(level: LinkLevel, ticket: bool) -> (Param, DurationMs) {

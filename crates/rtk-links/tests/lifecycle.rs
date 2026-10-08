@@ -229,6 +229,13 @@ fn creation_uses_registry_rights_and_binds_approval_to_immutable_scope() {
     }
     let s = spec(70, LinkLevel::L3, LinkVerb::View);
     let mut auth = authority();
+    auth.confirmed_scope = Some(
+        prepare(s.clone(), &auth, NOW, &registry())
+            .unwrap()
+            .declaration()
+            .confirmation_scope()
+            .unwrap(),
+    );
     auth.approval_required = true;
     auth.approved_scope = Some([55; 32]);
     assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
@@ -297,7 +304,7 @@ fn only_policy_required_l3_creation_needs_approval_and_ceremony() {
             .outcome(),
         Outcome::CeremonyRequired
     );
-    auth.confirmed_scope = authority_for(&s).confirmed_scope;
+    auth.confirmed_scope = Some(plan.declaration().confirmation_scope().unwrap());
     assert_eq!(
         prepare(s.clone(), &auth, NOW, &registry())
             .err()
@@ -305,8 +312,90 @@ fn only_policy_required_l3_creation_needs_approval_and_ceremony() {
             .outcome(),
         Outcome::PolicyDenied
     );
-    auth.approved_scope = auth.confirmed_scope;
+    auth.approved_scope = Some(plan.declaration().scope.digest().unwrap());
     assert!(prepare(s, &auth, NOW, &registry()).is_ok());
+}
+
+#[test]
+fn forbidden_links_are_refused_before_requesting_a_ceremony() {
+    for forbidden in 0..3 {
+        let mut s = spec(80, LinkLevel::L3, LinkVerb::View);
+        let mut auth = authority();
+        auth.approval_required = true;
+        auth.approved_scope = None;
+        auth.confirmed_scope = None;
+        if forbidden == 2 {
+            auth.source_label = ConfidentialityLabel::HostConfidential;
+        } else {
+            let mut included = source(1);
+            included.kind = if forbidden == 0 {
+                Kind::Secret
+            } else {
+                Kind::Text
+            };
+            included.per_principal_burn = forbidden == 1;
+            s.sources.push(included);
+        }
+        let error = prepare(s, &auth, NOW, &registry()).err().unwrap();
+        assert_eq!(error.outcome(), Outcome::PolicyDenied);
+        assert_eq!(error.proposal, None);
+    }
+}
+
+#[test]
+fn creation_proposals_bind_the_gateway_and_absolute_expiry() {
+    let mut s = spec(81, LinkLevel::L3, LinkVerb::View);
+    s.expiry = Some(NOW.saturating_add(DurationMs::from_mins(30)));
+    let mut auth = authority();
+    auth.approval_required = true;
+    auth.confirmed_scope = None;
+    let original = prepare(s.clone(), &auth, NOW, &registry())
+        .err()
+        .unwrap()
+        .proposal
+        .unwrap();
+    let draft = prepare(s.clone(), &authority(), NOW, &registry()).unwrap();
+    auth.confirmed_scope = Some(draft.declaration().confirmation_scope().unwrap());
+    assert!(prepare(s.clone(), &auth, NOW, &registry()).is_ok());
+    let mut different_level = draft.declaration().clone();
+    different_level.level = LinkLevel::L2;
+    assert_ne!(
+        different_level.confirmation_scope().unwrap(),
+        auth.confirmed_scope.unwrap()
+    );
+    for field in 0..4 {
+        let mut changed = s.clone();
+        let gateway = changed.gateway.as_mut().unwrap();
+        match field {
+            0 => gateway.principal = PrincipalId::from_bytes([82; 16]),
+            1 => gateway.origin = "https://other-gateway.example".into(),
+            2 => gateway.declaration.operator = Some("another operator".into()),
+            _ => {
+                changed.expiry = Some(s.expiry.unwrap().saturating_add(DurationMs::from_millis(1)))
+            }
+        }
+        assert_ne!(
+            prepare(changed, &auth, NOW, &registry())
+                .err()
+                .unwrap()
+                .proposal,
+            Some(original)
+        );
+    }
+    auth.confirmed_scope = None;
+    // The wall clock is not part of the confirmed decision when the expiry is fixed.
+    assert_eq!(
+        prepare(
+            s,
+            &auth,
+            NOW.saturating_add(DurationMs::from_millis(1)),
+            &registry()
+        )
+        .err()
+        .unwrap()
+        .proposal,
+        Some(original)
+    );
 }
 
 #[test]
