@@ -1,5 +1,5 @@
-//! Bearer ticket redemption binds a fresh device proof before admission. The token is in
-//! the fragment, never the path; the broker stores only its hash and a pending device.
+//! Bearer ticket redemption binds a fresh device proof before admission. The token is sealed
+//! inside the age box, including L2's passphrase layer; the broker stores only its hash.
 use crate::{
     LinkVerb, Result,
     admission::{AdmissionContext, VerifiedCeremony, not_admitted, require_ceremony},
@@ -38,7 +38,8 @@ impl TicketCredential {
         let array = bytes.as_slice().try_into().map_err(|_| not_admitted())?;
         Ok(Self(Zeroizing::new(array)))
     }
-    pub fn expose_for_fragment(&self) -> Zeroizing<String> {
+    /// Explicit export into a TLS POST body, never a URL, log or shortener request.
+    pub fn expose_for_redemption(&self) -> Zeroizing<String> {
         Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(self.0.as_ref()))
     }
     pub(crate) fn hash(&self) -> [u8; 32] {
@@ -47,6 +48,76 @@ impl TicketCredential {
     pub(crate) fn matches(&self, hash: &[u8; 32]) -> bool {
         bool::from(self.hash().ct_eq(hash))
     }
+}
+/// A ticket box constructed with the exact same two layers as a view box. A typed constructor
+/// prevents a serving row from accidentally putting its admission secret outside L2's factor.
+pub struct SealedTicket {
+    pub(crate) link: LinkId,
+    pub(crate) level: LinkLevel,
+    pub(crate) ciphertext: Vec<u8>,
+    pub(crate) credential_hash: [u8; 32],
+}
+pub struct OpenedTicket {
+    pub credential: TicketCredential,
+    pub provenance: Signed<crate::linkbox::Provenance>,
+    pub content: Zeroizing<Vec<u8>>,
+}
+const TICKET_PREFIX: &[u8] = b"rtk-link-ticket/1\n";
+/// Run on ComputePool. The credential is generated here and is never exported in the URL.
+pub fn seal_box(
+    fragment: &crate::urls::Fragment,
+    passphrase: Option<(&rtk_crypto::Passphrase, rtk_crypto::Argon2Params)>,
+    provenance: crate::linkbox::Provenance,
+    content: &[u8],
+    signer: &SigningKey,
+    rng: &mut dyn Rng,
+) -> Result<SealedTicket> {
+    if content.len() > crate::linkbox::MAX_BOX_BYTES - 16384 {
+        return Err(crate::Error::malformed());
+    }
+    let credential = TicketCredential::generate(rng);
+    let mut plain = Zeroizing::new(TICKET_PREFIX.to_vec());
+    plain.extend_from_slice(credential.0.as_ref());
+    plain.extend_from_slice(content);
+    let ciphertext = crate::linkbox::seal(
+        fragment,
+        passphrase,
+        provenance.clone(),
+        &plain,
+        signer,
+        rng,
+    )?;
+    Ok(SealedTicket {
+        link: provenance.link,
+        level: provenance.level,
+        ciphertext,
+        credential_hash: credential.hash(),
+    })
+}
+/// Open locally after a non-consuming POST fetch. Only decryption of the complete signed
+/// container releases the bearer credential needed by LinkStore::begin_ticket.
+pub fn open_box(
+    ciphertext: &[u8],
+    fragment: &crate::urls::Fragment,
+    passphrase: Option<&rtk_crypto::Passphrase>,
+    certificate: &rtk_proto::DeviceCertificate,
+    expected_link: LinkId,
+) -> Result<OpenedTicket> {
+    let opened =
+        crate::linkbox::open(ciphertext, fragment, passphrase, certificate, expected_link)?;
+    let plain = opened
+        .content
+        .strip_prefix(TICKET_PREFIX)
+        .ok_or_else(not_admitted)?;
+    let bytes = plain.get(..16).ok_or_else(not_admitted)?;
+    let credential = TicketCredential(Zeroizing::new(
+        bytes.try_into().map_err(|_| not_admitted())?,
+    ));
+    Ok(OpenedTicket {
+        credential,
+        provenance: opened.provenance,
+        content: Zeroizing::new(plain[16..].to_vec()),
+    })
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redemption {

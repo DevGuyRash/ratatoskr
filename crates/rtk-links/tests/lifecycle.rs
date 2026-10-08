@@ -175,7 +175,9 @@ fn ledger_precedes_activation_and_n_times_replay_is_refused() {
     s.uses = Some(2);
     let (live, ledger) = activate(s);
     assert_eq!(ledger.entries().count(), 1);
-    let mut row = LinkRecord::new(live, Some(cipher()), None).unwrap();
+    let mut row = NewLink::new(live, Some(cipher()), None)
+        .unwrap()
+        .into_record();
     row.redeem([1; 32], IpClass::Public, &facts(), NOW).unwrap();
     assert!(row.redeem([1; 32], IpClass::Public, &facts(), NOW).is_err());
     assert_eq!(row.redemptions(), 1);

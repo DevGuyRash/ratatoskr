@@ -52,7 +52,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     let large = age::encrypt(&identity.to_public(), &vec![42u8; 2 * 1024 * 1024]).unwrap();
     let size = large.len();
     store
-        .create(LinkRecord::new(live, Some(large), None).unwrap(), vec![1])
+        .create(NewLink::new(live, Some(large), None).unwrap(), vec![1])
         .await
         .unwrap();
     assert_eq!(

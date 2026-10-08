@@ -40,6 +40,7 @@ pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) 
             } else {
                 State::Expired
             });
+            tx.put(gate_key(link), encode(&row.serving_gate())?).await?;
             tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
                 .await?;
         }
@@ -101,7 +102,8 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     }
     /// The endpoint provides an MLS-sealed declaration. It is committed with the row as a
     /// durable outbox item; the broker sequences/fans it out using its normal message path.
-    pub async fn create(&self, mut row: LinkRecord, sealed_declaration: Vec<u8>) -> Result<()> {
+    pub async fn create(&self, row: NewLink, sealed_declaration: Vec<u8>) -> Result<()> {
+        let mut row = row.0;
         if row.declaration.space != self.space
             || sealed_declaration.is_empty()
             || sealed_declaration.len() > 1024 * 1024
@@ -132,6 +134,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         tx.put_sequenced(StateTable::Registers, row_key(id), encode(&row)?)
             .await?;
+        tx.put(gate_key(id), encode(&row.serving_gate())?).await?;
         tx.put_sequenced(
             StateTable::Registers,
             declaration_key(id),
@@ -220,6 +223,19 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         let mut tx = self.current().await?;
         let now = self.clock.now();
+        let gate: ServingGate = decode(
+            &tx.get(gate_key(request.link))
+                .await?
+                .ok_or_else(Error::hidden)?,
+        )?;
+        gate.check(facts, now)?;
+        // GET for once links and R0 are intentionally metadata-only. A repeatable L3
+        // read must reject a bad header before decoding its potentially large scope.
+        if request.reader != rtk_types::ReachClass::R0
+            && (request.method == Method::Post || gate.mode == RetrievalMode::Repeatable)
+        {
+            gate.authorize_header(request.authorization, request.gateway)?;
+        }
         let bytes = tx
             .get_sequenced(StateTable::Registers, row_key(request.link))
             .await?
@@ -238,8 +254,14 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 "reader cannot retrieve content",
             ));
         }
-        if row.declaration.verb != LinkVerb::View {
+        let ticket_acquisition =
+            matches!(row.declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+                && request.method == Method::Post;
+        if row.declaration.verb != LinkVerb::View && !ticket_acquisition {
             return Ok(instructions(&row));
+        }
+        if ticket_acquisition && request.fresh_key.is_none_or(|key| key == [0; 32]) {
+            return Err(Error::malformed());
         }
         row.authorize_header(request.authorization, request.gateway)?;
         let body = if row.declaration.level == LinkLevel::L3 {
@@ -270,7 +292,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 Zeroizing::new(ciphertext)
             }
         };
-        if request.method == Method::Post {
+        if request.method == Method::Post && !ticket_acquisition {
             row.redeem(
                 request.fresh_key.ok_or_else(Error::malformed)?,
                 request.ip,
@@ -285,8 +307,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             tx.delete(box_key(request.link)).await?;
         }
         // Consumption and its receipt commit together. GET changes observation records only.
-        if request.method == Method::Post {
+        if request.method == Method::Post && !ticket_acquisition {
             tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
+                .await?;
+            tx.put(gate_key(request.link), encode(&row.serving_gate())?)
                 .await?;
         }
         tx.commit().await?;
@@ -450,6 +474,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         record_receipt(&mut tx, &row, ip, now, broker).await?;
         tx.put_sequenced(StateTable::Registers, row_key(id), encode(&row)?)
             .await?;
+        tx.put(gate_key(id), encode(&row.serving_gate())?).await?;
         tx.commit().await?;
         Ok(grant)
     }
@@ -502,6 +527,8 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .await?;
         record_receipt(&mut tx, &row, request.ip, now, broker).await?;
         tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
+            .await?;
+        tx.put(gate_key(request.link), encode(&row.serving_gate())?)
             .await?;
         tx.commit().await?;
         Ok(row.redemptions)
@@ -673,6 +700,7 @@ fn instructions(row: &LinkRecord) -> http::Response<Zeroizing<Vec<u8>>> {
         level: row.declaration.level,
         verb: row.declaration.verb,
         mode: row.declaration.mode,
+        admission_key: row.declaration.admission_key,
     }
     .render(pages::Format::PlainText)
 }
@@ -737,4 +765,7 @@ fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> St
 
 fn box_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.ciphertext/1", id)
+}
+fn gate_key(id: LinkId) -> DedupKey {
+    key(b"ratatoskr.link.serving-gate/1", id)
 }

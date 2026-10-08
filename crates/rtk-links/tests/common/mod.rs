@@ -77,6 +77,8 @@ pub fn spec(n: u8, level: LinkLevel, verb: LinkVerb) -> CreateSpec {
         },
         enrollment_org: (verb == LinkVerb::Enroll).then_some(OrgId::from_bytes([8; 16])),
         reader: ReachClass::R3,
+        admission_key: (level == LinkLevel::L0)
+            .then(|| rtk_crypto::X25519Secret::generate(&mut SeededRng::from_u64(19)).public_key()),
     }
 }
 pub fn authority() -> CreationAuthority {
@@ -207,11 +209,7 @@ pub fn cipher() -> Vec<u8> {
     let identity = age::x25519::Identity::generate();
     age::encrypt(&identity.to_public(), b"ciphertext fixture").unwrap()
 }
-pub fn row(
-    n: u8,
-    level: LinkLevel,
-    mode: RetrievalMode,
-) -> (LinkRecord, Option<GatewayCredential>) {
+pub fn row(n: u8, level: LinkLevel, mode: RetrievalMode) -> (NewLink, Option<GatewayCredential>) {
     let mut s = spec(n, level, LinkVerb::View);
     s.mode = Some(mode);
     let (live, _) = activate(s);
@@ -219,7 +217,7 @@ pub fn row(
         .then(|| GatewayCredential::generate(&mut SeededRng::from_u64(n.into())));
     let box_ = matches!(level, LinkLevel::L1 | LinkLevel::L2).then(cipher);
     (
-        LinkRecord::new(live, box_, cred.as_ref().map(|c| c.verifier())).unwrap(),
+        NewLink::new(live, box_, cred.as_ref().map(|c| c.verifier())).unwrap(),
         cred,
     )
 }

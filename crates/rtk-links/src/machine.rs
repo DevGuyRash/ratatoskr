@@ -68,6 +68,8 @@ pub struct CreateSpec {
     pub enrollment_org: Option<OrgId>,
     pub receiver: Option<DropReceiver>,
     pub reader: ReachClass,
+    /// Public admission key advertised by an L0 space handle.
+    pub admission_key: Option<rtk_crypto::X25519Public>,
 }
 #[derive(Clone)]
 pub struct CreationAuthority {
@@ -117,6 +119,7 @@ pub struct Declaration {
     pub receiver: Option<DropReceiver>,
     pub source_label: ConfidentialityLabel,
     pub serving_only: bool,
+    pub admission_key: Option<rtk_crypto::X25519Public>,
 }
 impl Declaration {
     pub fn control_message(&self) -> Result<rtk_proto::ControlPayload> {
@@ -298,6 +301,9 @@ pub fn prepare(
     if spec.level == LinkLevel::L0 && (!spec.sources.is_empty() || !spec.grants.is_empty()) {
         return Err(Error::denied());
     }
+    if (spec.level == LinkLevel::L0) != spec.admission_key.is_some() {
+        return Err(Error::denied());
+    }
     if spec.level == LinkLevel::L3 {
         let gateway = spec.gateway.as_ref().ok_or_else(Error::denied)?;
         if !authority.gateway_accepted {
@@ -430,6 +436,7 @@ pub fn prepare(
             receiver: spec.receiver,
             source_label: authority.source_label,
             serving_only: earliest.is_some(),
+            admission_key: spec.admission_key,
         },
     })
 }
@@ -521,7 +528,22 @@ pub struct LinkRecord {
     pub(crate) bound_keys: BTreeSet<[u8; 32]>,
     pub(crate) pending: Option<crate::ticket::Redemption>,
 }
-impl LinkRecord {
+/// An activated creation record. It cannot be decoded from wire/storage bytes: only a
+/// verified, journaled LedgeredLink can construct it. Restored LinkRecords cannot bypass
+/// the disclosure gate by being passed to LinkStore::create.
+pub struct NewLink(pub(crate) LinkRecord);
+impl std::ops::Deref for NewLink {
+    type Target = LinkRecord;
+    fn deref(&self) -> &LinkRecord {
+        &self.0
+    }
+}
+impl NewLink {
+    /// Consume the creation proof for a pure-machine simulation. The resulting record
+    /// can be persisted/replayed, but cannot be submitted as a fresh creation.
+    pub fn into_record(self) -> LinkRecord {
+        self.0
+    }
     pub fn new(
         link: LedgeredLink,
         ciphertext: Option<Vec<u8>>,
@@ -532,18 +554,16 @@ impl LinkRecord {
         }
         Self::construct(link, ciphertext, credential.map(|c| c.0))
     }
-    pub fn ticket(
-        link: LedgeredLink,
-        ciphertext: Vec<u8>,
-        credential: &crate::ticket::TicketCredential,
-    ) -> Result<Self> {
+    pub fn ticket(link: LedgeredLink, ticket: crate::ticket::SealedTicket) -> Result<Self> {
         if !matches!(link.0.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
             || !matches!(link.0.level, LinkLevel::L1 | LinkLevel::L2)
+            || link.0.link != ticket.link
+            || link.0.level != ticket.level
         {
             return Err(Error::denied());
         }
-        let mut row = Self::construct(link, Some(ciphertext), None)?;
-        row.credential_hash = Some(credential.hash());
+        let mut row = Self::construct(link, Some(ticket.ciphertext), None)?;
+        row.0.credential_hash = Some(ticket.credential_hash);
         Ok(row)
     }
     fn construct(
@@ -566,7 +586,7 @@ impl LinkRecord {
         if let Some(boxed) = &ciphertext {
             crate::linkbox::bounded_age(boxed)?;
         }
-        Ok(Self {
+        Ok(Self(LinkRecord {
             declaration: link.0,
             state: State::Live,
             ciphertext_digest: ciphertext.as_ref().map(|b| sha256(b)),
@@ -578,8 +598,10 @@ impl LinkRecord {
             ips: BTreeMap::new(),
             bound_keys: BTreeSet::new(),
             pending: None,
-        })
+        }))
     }
+}
+impl LinkRecord {
     pub fn declaration(&self) -> &Declaration {
         &self.declaration
     }
@@ -602,68 +624,30 @@ impl LinkRecord {
     pub fn ip_classes(&self) -> &BTreeMap<IpClass, u64> {
         &self.ips
     }
+    pub(crate) fn serving_gate(&self) -> ServingGate {
+        ServingGate {
+            level: self.declaration.level,
+            mode: self.declaration.mode,
+            created_at: self.declaration.created_at,
+            expiry: self.declaration.expiry,
+            state: self.state,
+            gateway: self.declaration.gateway.as_ref().map(|g| g.principal),
+            creator_revocation_ids: self.declaration.creator_revocation_ids.clone(),
+            credential_hash: self.credential_hash,
+        }
+    }
     pub fn check(&self, facts: &ActionFacts, now: Timestamp) -> Result<()> {
-        if self.effective_state(facts, now) != State::Live
-            || now < self.declaration.created_at
-            || !facts.creator_authorized
-            || !facts.visible
-            || facts.burned
-            || !facts.author_allows
-        {
-            return Err(Error::hidden());
-        }
-        if !facts.rate_allowed {
-            return Err(Error::new(Outcome::Overloaded, "link rate limit"));
-        }
-        if self.declaration.level == LinkLevel::L3
-            && (!facts.delegate_authorized || !facts.burn_synchronized)
-        {
-            return Err(Error::hidden());
-        }
-        Ok(())
+        self.serving_gate().check(facts, now)
     }
     pub fn effective_state(&self, facts: &ActionFacts, now: Timestamp) -> State {
-        if facts.burned {
-            State::Burned
-        } else if !facts.creator_authorized
-            || !facts.author_allows
-            || self
-                .declaration
-                .creator_revocation_ids
-                .iter()
-                .any(|id| facts.revoked_capabilities.contains(id))
-        {
-            State::Revoked
-        } else {
-            self.state(now)
-        }
+        self.serving_gate().effective_state(facts, now)
     }
     pub fn authorize_header(
         &self,
         authorization: Option<&str>,
         gateway: Option<PrincipalId>,
     ) -> Result<()> {
-        if self.declaration.level != LinkLevel::L3 {
-            return Ok(());
-        }
-        if gateway != self.declaration.gateway.as_ref().map(|g| g.principal) {
-            return Err(Error::hidden());
-        }
-        let supplied = authorization
-            .and_then(|a| a.strip_prefix("Bearer "))
-            .filter(|s| s.len() == 22)
-            .and_then(|s| data_encoding::BASE64URL_NOPAD.decode(s.as_bytes()).ok())
-            .map(Zeroizing::new);
-        let supplied = supplied
-            .filter(|b| b.len() == 16)
-            .ok_or_else(Error::hidden)?;
-        if !self
-            .credential_hash
-            .is_some_and(|expected| bool::from(expected.ct_eq(&sha256(&supplied))))
-        {
-            return Err(Error::hidden());
-        }
-        Ok(())
+        self.serving_gate().authorize_header(authorization, gateway)
     }
     /// Execute only on a transaction-local row; rollback discards all changes on any error.
     pub fn redeem(
@@ -698,6 +682,87 @@ impl LinkRecord {
         self.state = state;
         self.ciphertext = None;
         self.ciphertext_available = false;
+    }
+}
+/// Small serving projection: hidden responses never parse an unbounded snapshot scope.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ServingGate {
+    level: LinkLevel,
+    pub(crate) mode: RetrievalMode,
+    created_at: Timestamp,
+    expiry: Timestamp,
+    state: State,
+    gateway: Option<PrincipalId>,
+    creator_revocation_ids: Vec<Vec<u8>>,
+    credential_hash: Option<[u8; 32]>,
+}
+impl ServingGate {
+    fn state(&self, now: Timestamp) -> State {
+        if self.state == State::Live && now >= self.expiry {
+            State::Expired
+        } else {
+            self.state
+        }
+    }
+    pub fn check(&self, facts: &ActionFacts, now: Timestamp) -> Result<()> {
+        if self.effective_state(facts, now) != State::Live
+            || now < self.created_at
+            || !facts.creator_authorized
+            || !facts.visible
+            || facts.burned
+            || !facts.author_allows
+        {
+            return Err(Error::hidden());
+        }
+        if !facts.rate_allowed {
+            return Err(Error::new(Outcome::Overloaded, "link rate limit"));
+        }
+        if self.level == LinkLevel::L3 && (!facts.delegate_authorized || !facts.burn_synchronized) {
+            return Err(Error::hidden());
+        }
+        Ok(())
+    }
+    pub fn effective_state(&self, facts: &ActionFacts, now: Timestamp) -> State {
+        if facts.burned {
+            State::Burned
+        } else if !facts.creator_authorized
+            || !facts.author_allows
+            || self
+                .creator_revocation_ids
+                .iter()
+                .any(|id| facts.revoked_capabilities.contains(id))
+        {
+            State::Revoked
+        } else {
+            self.state(now)
+        }
+    }
+    pub fn authorize_header(
+        &self,
+        authorization: Option<&str>,
+        gateway: Option<PrincipalId>,
+    ) -> Result<()> {
+        if self.level != LinkLevel::L3 {
+            return Ok(());
+        }
+        if gateway != self.gateway {
+            return Err(Error::hidden());
+        }
+        let supplied = authorization
+            .and_then(|a| a.strip_prefix("Bearer "))
+            .filter(|s| s.len() == 22)
+            .and_then(|s| data_encoding::BASE64URL_NOPAD.decode(s.as_bytes()).ok())
+            .map(Zeroizing::new);
+        let supplied = supplied
+            .filter(|b| b.len() == 16)
+            .ok_or_else(Error::hidden)?;
+        if !self
+            .credential_hash
+            .is_some_and(|expected| bool::from(expected.ct_eq(&sha256(&supplied))))
+        {
+            return Err(Error::hidden());
+        }
+        Ok(())
     }
 }
 /// Computed by the serving assembler from current authenticated policy/burn projections.
