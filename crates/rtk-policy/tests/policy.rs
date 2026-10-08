@@ -68,7 +68,7 @@ proptest::proptest! {
         let issuer = CapabilityIssuer::from_bytes(&[93; 32]);
         if let Ok(token) = CapabilityToken::from_bytes(bytes) {
             let request = OperationRequest::new("send", vec![]);
-            let _ = verify_capability(
+            let _ = verify_capability(&OperationRegistry::core(),
                 &token,
                 issuer.root().unwrap(),
                 Timestamp::UNIX_EPOCH,
@@ -111,16 +111,38 @@ fn capability_mint_verify_and_bounds() {
         now.saturating_add(rtk_types::DurationMs::from_hours(2)),
     );
     let mut rng = SeededRng::from_u64(7);
-    let token = issuer.mint(now, &claims, &mut rng).unwrap();
+    let token = issuer
+        .mint(&OperationRegistry::core(), now, &claims, &mut rng)
+        .unwrap();
     let root = issuer.root().unwrap();
     let request = OperationRequest::new("send", vec![]);
-    let verified =
-        verify_capability(&token, root, now, &request, "endpoint", holder, &[], now).unwrap();
+    let verified = verify_capability(
+        &OperationRegistry::core(),
+        &token,
+        root,
+        now,
+        &request,
+        "endpoint",
+        holder,
+        &[],
+        now,
+    )
+    .unwrap();
     assert!(verified.rights.contains(&right("send")));
     assert_eq!(
-        verify_capability(&token, root, now, &request, "endpoint", [8; 32], &[], now)
-            .unwrap_err()
-            .outcome(),
+        verify_capability(
+            &OperationRegistry::core(),
+            &token,
+            root,
+            now,
+            &request,
+            "endpoint",
+            [8; 32],
+            &[],
+            now
+        )
+        .unwrap_err()
+        .outcome(),
         rtk_types::Outcome::PolicyDenied
     );
 
@@ -133,7 +155,7 @@ fn capability_mint_verify_and_bounds() {
         now.saturating_add(rtk_types::DurationMs::from_hours(2)),
     );
     assert!(matches!(
-        issuer.mint(now, &sensitive, &mut rng),
+        issuer.mint(&OperationRegistry::core(), now, &sensitive, &mut rng),
         Err(PolicyError::BoundViolated(
             rtk_types::Param::CapabilityTokenLifetimeSensitive
         ))
@@ -154,9 +176,12 @@ fn registry_rights_and_sensitive_lifetimes_follow_descriptors() {
         now,
         now.saturating_add(rtk_types::DurationMs::from_mins(30)),
     );
-    let token = issuer.mint(now, &secret, &mut rng).unwrap();
+    let token = issuer
+        .mint(&OperationRegistry::core(), now, &secret, &mut rng)
+        .unwrap();
     assert!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             issuer.root().unwrap(),
             now,
@@ -177,9 +202,12 @@ fn registry_rights_and_sensitive_lifetimes_follow_descriptors() {
         now,
         now.saturating_add(rtk_types::DurationMs::from_hours(2)),
     );
-    let token = issuer.mint(now, &send, &mut rng).unwrap();
+    let token = issuer
+        .mint(&OperationRegistry::core(), now, &send, &mut rng)
+        .unwrap();
     assert!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             issuer.root().unwrap(),
             now,
@@ -202,7 +230,7 @@ fn registry_rights_and_sensitive_lifetimes_follow_descriptors() {
             now.saturating_add(rtk_types::DurationMs::from_hours(2)),
         );
         assert!(matches!(
-            issuer.mint(now, &claims, &mut rng),
+            issuer.mint(&OperationRegistry::core(), now, &claims, &mut rng),
             Err(PolicyError::BoundViolated(
                 rtk_types::Param::CapabilityTokenLifetimeSensitive
             ))
@@ -232,7 +260,12 @@ fn delegate_scope_facts_cannot_widen_an_existing_scope() {
     );
     claims.scopes.insert(format!("space:{first}"));
     let token = issuer
-        .mint(now, &claims, &mut SeededRng::from_u64(68))
+        .mint(
+            &OperationRegistry::core(),
+            now,
+            &claims,
+            &mut SeededRng::from_u64(68),
+        )
         .unwrap();
     let delegate_holder = public([69; 32]);
     let child = token
@@ -271,6 +304,7 @@ fn delegate_scope_facts_cannot_widen_an_existing_scope() {
     request.space = Some(second);
     assert_eq!(
         verify_capability(
+            &OperationRegistry::core(),
             &forged,
             issuer.root().unwrap(),
             now,
@@ -303,10 +337,16 @@ fn unknown_constraints_fail_closed_and_member_constraints_wait_for_authority() {
         .constraints
         .insert(Constraint::Named("future".to_owned()));
     let token = issuer
-        .mint(now, &claims, &mut SeededRng::from_u64(74))
+        .mint(
+            &OperationRegistry::core(),
+            now,
+            &claims,
+            &mut SeededRng::from_u64(74),
+        )
         .unwrap();
     assert!(matches!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             issuer.root().unwrap(),
             now,
@@ -323,10 +363,16 @@ fn unknown_constraints_fail_closed_and_member_constraints_wait_for_authority() {
         .into_iter()
         .collect();
     let token = issuer
-        .mint(now, &claims, &mut SeededRng::from_u64(75))
+        .mint(
+            &OperationRegistry::core(),
+            now,
+            &claims,
+            &mut SeededRng::from_u64(75),
+        )
         .unwrap();
     assert!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             issuer.root().unwrap(),
             now,
@@ -355,7 +401,12 @@ fn bearer_class_cannot_carry_ceiling_rights() {
     )
     .with_bearer_class(BearerClass::Link);
     assert!(matches!(
-        issuer.mint(now, &claims, &mut SeededRng::from_u64(52)),
+        issuer.mint(
+            &OperationRegistry::core(),
+            now,
+            &claims,
+            &mut SeededRng::from_u64(52)
+        ),
         Err(PolicyError::PolicyDenied)
     ));
 }
@@ -374,7 +425,9 @@ fn attenuation_can_only_narrow() {
         now.saturating_add(rtk_types::DurationMs::from_hours(1)),
     );
     let mut rng = SeededRng::from_u64(8);
-    let token = issuer.mint(now, &claims, &mut rng).unwrap();
+    let token = issuer
+        .mint(&OperationRegistry::core(), now, &claims, &mut rng)
+        .unwrap();
     let delegator = PrivateKey::from_bytes(&[12; 32], Algorithm::Ed25519).unwrap();
     let child_holder = public([13; 32]);
     let child = token
@@ -391,6 +444,7 @@ fn attenuation_can_only_narrow() {
         .unwrap();
     let send = OperationRequest::new("send", vec![]);
     let child_send = verify_capability(
+        &OperationRegistry::core(),
         &child,
         issuer.root().unwrap(),
         now,
@@ -404,6 +458,7 @@ fn attenuation_can_only_narrow() {
     let claim = OperationRequest::new("claim", vec![]);
     assert_eq!(
         verify_capability(
+            &OperationRegistry::core(),
             &child,
             issuer.root().unwrap(),
             now,
@@ -452,7 +507,9 @@ fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
         now.saturating_add(rtk_types::DurationMs::from_mins(30)),
     );
     let mut rng = SeededRng::from_u64(101);
-    let root = issuer.mint(now, &claims, &mut rng).unwrap();
+    let root = issuer
+        .mint(&OperationRegistry::core(), now, &claims, &mut rng)
+        .unwrap();
     let first = root
         .attenuate_to(
             issuer.root().unwrap(),
@@ -476,6 +533,7 @@ fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
         )
         .unwrap();
     let twice_result = verify_capability(
+        &OperationRegistry::core(),
         &second,
         issuer.root().unwrap(),
         now,
@@ -504,6 +562,7 @@ fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
     ));
     assert_eq!(
         verify_capability(
+            &OperationRegistry::core(),
             &second,
             issuer.root().unwrap(),
             second_expiry.saturating_add(rtk_types::DurationMs::from_mins(1)),
@@ -526,6 +585,7 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
     let holder = public([104; 32]);
     let token = issuer
         .mint(
+            &OperationRegistry::core(),
             now,
             &CapabilityClaims::new(
                 "authority",
@@ -541,6 +601,7 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
     let ids = token.revocation_ids(issuer.root().unwrap()).unwrap();
     assert!(matches!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             issuer.root().unwrap(),
             now,
@@ -554,6 +615,7 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
     ));
     assert!(matches!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             issuer.root().unwrap(),
             now,
@@ -567,6 +629,7 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
     ));
     assert!(matches!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             issuer.root().unwrap(),
             now.saturating_add(rtk_types::DurationMs::from_mins(6)),
@@ -580,6 +643,7 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
     ));
     assert!(matches!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             issuer.root().unwrap(),
             now,
@@ -1605,6 +1669,7 @@ fn effective_authority_requires_all_six_terms() {
         unmediated_paths: BTreeSet::new(),
     };
     let input = AuthorityInput {
+        registry: &OperationRegistry::core(),
         principal: rtk_types::PrincipalId::from_bytes([3; 16]),
         operation: &operation,
         descriptor: &descriptor,
@@ -1836,6 +1901,7 @@ fn delegate_teardown_returns_revocation_ids_and_scoped_grants_bound_lifetime() {
     assert_eq!(delegate.teardown(), vec![vec![1, 2, 3]]);
     assert!(!delegate.active);
     let grant = ScopedGrant::new(
+        &OperationRegistry::core(),
         delegate.principal,
         right("send"),
         GrantTarget::Space(SpaceId::from_bytes([48; 16])),
@@ -1996,7 +2062,12 @@ fn regression_public_holder_is_not_a_delegation_signature() {
         now.saturating_add(rtk_types::DurationMs::from_mins(5)),
     );
     let token = issuer
-        .mint(now, &claims, &mut SeededRng::from_u64(10))
+        .mint(
+            &OperationRegistry::core(),
+            now,
+            &claims,
+            &mut SeededRng::from_u64(10),
+        )
         .unwrap();
     let attacker = PrivateKey::from_bytes(&[24; 32], Algorithm::Ed25519).unwrap();
     assert!(matches!(
@@ -2011,6 +2082,7 @@ fn regression_public_holder_is_not_a_delegation_signature() {
     ));
     assert!(
         verify_capability(
+            &OperationRegistry::core(),
             &token,
             root,
             now,
@@ -2032,6 +2104,7 @@ fn attacker_appended_third_party_block_does_not_bind_holder() {
     let victim = public([31; 32]);
     let token = issuer
         .mint(
+            &OperationRegistry::core(),
             now,
             &CapabilityClaims::new(
                 "authority",
@@ -2061,6 +2134,7 @@ fn attacker_appended_third_party_block_does_not_bind_holder() {
     let forged = CapabilityToken::from_bytes(forged.to_vec().unwrap()).unwrap();
     assert!(matches!(
         verify_capability(
+            &OperationRegistry::core(),
             &forged,
             root,
             now,
@@ -2086,6 +2160,7 @@ fn attenuation_scope_and_constraint_are_checked_at_the_boundary() {
         .unwrap();
     let token = issuer
         .mint(
+            &OperationRegistry::core(),
             now,
             &CapabilityClaims::new(
                 "authority",
@@ -2123,6 +2198,7 @@ fn attenuation_scope_and_constraint_are_checked_at_the_boundary() {
     allowed.wake_requested = WakeLevel::Normal;
     assert!(
         verify_capability(
+            &OperationRegistry::core(),
             &child,
             issuer.root().unwrap(),
             now,
@@ -2137,6 +2213,7 @@ fn attenuation_scope_and_constraint_are_checked_at_the_boundary() {
     allowed.wake_requested = WakeLevel::Interrupt;
     assert!(
         verify_capability(
+            &OperationRegistry::core(),
             &child,
             issuer.root().unwrap(),
             now,

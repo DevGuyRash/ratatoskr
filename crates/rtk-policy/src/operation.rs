@@ -160,22 +160,29 @@ impl OperationRegistry {
         }
     }
 
-    /// Whether a right is required by an operation whose effect class has the one-hour bound.
-    /// Unknown namespaced operations are E3 by default, so their operation right is sensitive too.
-    pub(crate) fn right_requires_sensitive_lifetime(right: &Right) -> bool {
-        let value = right.as_str();
-        let known_effect = core_descriptors().iter().find_map(|descriptor| {
-            descriptor
+    /// Whether any operation authorized by this right has the one-hour bound (§3.9).
+    pub(crate) fn right_requires_sensitive_lifetime(&self, right: &Right) -> bool {
+        if ["invite", "admit"]
+            .iter()
+            .any(|name| right.covers(&Right::literal(name)))
+        {
+            return true;
+        }
+        let mut known = false;
+        for descriptor in self.descriptors() {
+            if descriptor
                 .required_rights
                 .iter()
-                .find(|required| right.covers(required) || required.covers(right))
-                .map(|_| descriptor.effect_class)
-        });
-        value == "webhook:register"
-            || value.starts_with("webhook:register:")
-            || known_effect.is_some_and(|effect| effect != EffectClass::E1)
-            || known_effect.is_none()
-                && (!value.is_empty() && (value.contains('.') || value.contains(':')))
+                .any(|required| right.covers(required) || required.covers(right))
+            {
+                known = true;
+                if descriptor.effect_class != EffectClass::E1 {
+                    return true;
+                }
+            }
+        }
+        // An undeclared operation is E3 regardless of the spelling of its right.
+        !known
     }
 
     /// All registered descriptors in stable order.

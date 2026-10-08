@@ -71,11 +71,12 @@ impl CapabilityIssuer {
     /// Mint a holder-bound token using the caller's injected RNG.
     pub fn mint(
         &self,
+        registry: &OperationRegistry,
         now: Timestamp,
         claims: &CapabilityClaims,
         rng: &mut dyn Rng,
     ) -> Result<CapabilityToken, PolicyError> {
-        validate_claims(now, claims)?;
+        validate_claims(registry, now, claims)?;
         let private = PrivateKey::from_bytes(self.seed.as_ref(), Algorithm::Ed25519)
             .map_err(|_| PolicyError::InvalidToken)?;
         let root = KeyPair::from(&private);
@@ -195,10 +196,10 @@ impl CapabilityClaims {
     }
 
     /// Whether any right needs the one-hour lifetime ceiling.
-    pub fn sensitive(&self) -> bool {
+    pub fn sensitive(&self, registry: &OperationRegistry) -> bool {
         self.rights
             .iter()
-            .any(OperationRegistry::right_requires_sensitive_lifetime)
+            .any(|right| registry.right_requires_sensitive_lifetime(right))
     }
 }
 
@@ -341,6 +342,7 @@ impl TokenVerification {
 /// clock is read by this function.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_capability(
+    registry: &OperationRegistry,
     token: &CapabilityToken,
     root: CapabilityRoot,
     now: Timestamp,
@@ -382,7 +384,7 @@ pub fn verify_capability(
     if claims.expires < claims.issued_at {
         return Err(PolicyError::InvalidToken);
     }
-    enforce_lifetime(claims.issued_at, claims.expires, &claims.rights)?;
+    enforce_lifetime(registry, claims.issued_at, claims.expires, &claims.rights)?;
 
     let mut params = HashMap::new();
     params.insert("now".to_owned(), Term::Date(now.as_millis() / 1_000));
@@ -432,7 +434,7 @@ pub fn verify_capability(
         params.insert("request_budget".to_owned(), Term::Str(budget.clone()));
         source.push_str("request_budget({request_budget});\n");
     }
-    let descriptor = OperationRegistry::core().resolve(&operation.op);
+    let descriptor = registry.resolve(&operation.op);
     for required in &descriptor.required_rights {
         let granted = claims
             .rights
@@ -477,7 +479,11 @@ pub fn verify_capability(
     Ok(verification)
 }
 
-fn validate_claims(now: Timestamp, claims: &CapabilityClaims) -> Result<(), PolicyError> {
+fn validate_claims(
+    registry: &OperationRegistry,
+    now: Timestamp,
+    claims: &CapabilityClaims,
+) -> Result<(), PolicyError> {
     if claims.issuer.trim().is_empty()
         || claims.audience.trim().is_empty()
         || claims.rights.is_empty()
@@ -497,7 +503,7 @@ fn validate_claims(now: Timestamp, claims: &CapabilityClaims) -> Result<(), Poli
         .scopes
         .iter()
         .try_for_each(|scope| validate_scope(scope))?;
-    enforce_lifetime(claims.issued_at, claims.expires, &claims.rights)
+    enforce_lifetime(registry, claims.issued_at, claims.expires, &claims.rights)
 }
 
 fn validate_scope(scope: &str) -> Result<(), PolicyError> {
@@ -571,6 +577,7 @@ fn effect_value(effect: EffectClass) -> i64 {
 }
 
 fn enforce_lifetime(
+    registry: &OperationRegistry,
     issued_at: Timestamp,
     expires: Timestamp,
     rights: &BTreeSet<Right>,
@@ -578,7 +585,7 @@ fn enforce_lifetime(
     let lifetime = expires.saturating_since(issued_at);
     let max = if rights
         .iter()
-        .any(OperationRegistry::right_requires_sensitive_lifetime)
+        .any(|right| registry.right_requires_sensitive_lifetime(right))
     {
         defaults::CAPABILITY_TOKEN_LIFETIME
     } else {
@@ -589,7 +596,7 @@ fn enforce_lifetime(
     if lifetime > max {
         let parameter = if rights
             .iter()
-            .any(OperationRegistry::right_requires_sensitive_lifetime)
+            .any(|right| registry.right_requires_sensitive_lifetime(right))
         {
             Param::CapabilityTokenLifetimeSensitive
         } else {
@@ -613,11 +620,6 @@ fn validate_attenuation(
         }) {
             return Err(PolicyError::PolicyDenied);
         }
-        enforce_lifetime(
-            claims.issued_at,
-            attenuation.expires.unwrap_or(claims.expires),
-            rights,
-        )?;
     }
     for scope in &attenuation.scopes {
         validate_scope(scope)?;

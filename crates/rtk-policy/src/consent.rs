@@ -1,6 +1,7 @@
 use crate::authority::OperationRequest;
 use crate::authority::Right;
 use crate::error::PolicyError;
+use crate::operation::OperationRegistry;
 use crate::token::{
     CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken, verify_capability,
 };
@@ -245,6 +246,7 @@ impl BrokerConsentFilter {
         );
         let root = issuer.root()?;
         let token = issuer.mint(
+            &OperationRegistry::core(),
             now,
             &CapabilityClaims {
                 constraints,
@@ -286,6 +288,7 @@ impl BrokerConsentFilter {
         let mut operation = OperationRequest::new(action_operation(action)?, Vec::new());
         operation.wake_requested = wake;
         match verify_capability(
+            &OperationRegistry::core(),
             &self.token,
             self.root,
             now,

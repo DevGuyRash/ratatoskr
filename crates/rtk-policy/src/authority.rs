@@ -338,6 +338,7 @@ pub struct ScopedGrant {
 impl ScopedGrant {
     /// Construct a grant after enforcing its lifetime bound.
     pub fn new(
+        registry: &crate::operation::OperationRegistry,
         grantee: PrincipalId,
         right: Right,
         target: GrantTarget,
@@ -353,16 +354,18 @@ impl ScopedGrant {
             expiry,
             authority_generation,
         };
-        grant.validate_lifetime()?;
+        grant.validate_lifetime(registry)?;
         Ok(grant)
     }
 
-    fn validate_lifetime(&self) -> Result<(), PolicyError> {
+    fn validate_lifetime(
+        &self,
+        registry: &crate::operation::OperationRegistry,
+    ) -> Result<(), PolicyError> {
         if self.expiry < self.issued_at {
             return Err(PolicyError::PolicyDenied);
         }
-        let sensitive =
-            crate::operation::OperationRegistry::right_requires_sensitive_lifetime(&self.right);
+        let sensitive = registry.right_requires_sensitive_lifetime(&self.right);
         let max = if sensitive {
             rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
         } else {
@@ -381,11 +384,12 @@ impl ScopedGrant {
     /// Whether this grant covers a request at `now`.
     pub fn permits(
         &self,
+        registry: &crate::operation::OperationRegistry,
         now: Timestamp,
         principal: PrincipalId,
         operation: &OperationRequest,
     ) -> bool {
-        self.validate_lifetime().is_ok()
+        self.validate_lifetime(registry).is_ok()
             && self.grantee == principal
             && now >= self.issued_at
             && now <= self.expiry
@@ -620,6 +624,8 @@ pub enum AuthorityConjunct {
 /// A pure input snapshot for `effective_authority`.
 #[derive(Clone, Debug)]
 pub struct AuthorityInput<'a> {
+    /// Registry governing token and grant rights at this boundary.
+    pub registry: &'a crate::operation::OperationRegistry,
     /// Principal performing the operation.
     pub principal: PrincipalId,
     /// Request.
@@ -711,7 +717,7 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
                     .any(|granted| granted.covers(right))
             }) || required.iter().all(|right| {
                 input.grants.iter().any(|grant| {
-                    grant.permits(input.now, input.principal, input.operation)
+                    grant.permits(input.registry, input.now, input.principal, input.operation)
                         && grant.right.covers(right)
                 })
             })
