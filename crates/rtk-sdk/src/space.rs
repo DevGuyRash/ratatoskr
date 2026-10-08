@@ -555,9 +555,9 @@ impl Endpoint {
                 ctx.now,
                 expires,
             );
-            claims
-                .scopes
-                .insert(format!("space:{}", space.to_bare_string()));
+            // The scope names the space in its typed form (`space:<SpaceId>`), as rtk-policy
+            // matches it against the operation's space.
+            claims.scopes.insert(format!("space:{space}"));
             let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
             Ok(rtk_proto::CapabilityRef(token.to_bytes()))
         })
