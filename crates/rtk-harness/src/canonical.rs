@@ -69,6 +69,7 @@ struct Fixtures {
     e1_request: RequestId,
     canary: Canary,
     custody: [AeadKey; 2],
+    message_key: AeadKey,
     private: ReplaySecrets,
 }
 impl Fixtures {
@@ -126,6 +127,7 @@ impl Fixtures {
             e1_request: RequestId::from_bytes(draw(rng)),
             canary: Canary::generate(rng),
             custody: [AeadKey::generate(rng), AeadKey::generate(rng)],
+            message_key: AeadKey::generate(rng),
             private,
         })
     }
@@ -167,6 +169,7 @@ struct World {
     observed: [u64; 2],
     possible: [u64; 2],
     retry_faults_used: bool,
+    local_attempts: BTreeMap<AttemptId, Signed<AttemptRecord>>,
 }
 impl World {
     fn new(backend: StoreModel, seed: u64, schedule: FaultSchedule) -> Result<Self, Error> {
@@ -200,6 +203,7 @@ impl World {
             observed: [0; 2],
             possible: [0; 2],
             retry_faults_used: false,
+            local_attempts: BTreeMap::new(),
         })
     }
     fn check(&mut self, name: &str, yes: bool) {
@@ -303,32 +307,46 @@ impl World {
         to: DeviceId,
         faults: NetworkFaults,
     ) -> Result<usize, Error> {
-        let mut network = Network::new();
         let request = RequestId::from_bytes(draw(&mut self.rng));
-        network.send(
-            Packet {
-                request,
-                from,
-                to,
-                bytes,
-                deadline: self
-                    .clock
-                    .now()
-                    .saturating_add(DurationMs::from_millis(100)),
-            },
-            &self.clock,
-            &mut self.rng,
-            faults,
-        )?;
+        Ok(self
+            .route_packets(
+                vec![Packet {
+                    request,
+                    from,
+                    to,
+                    bytes,
+                    deadline: self
+                        .clock
+                        .now()
+                        .saturating_add(DurationMs::from_millis(100)),
+                }],
+                faults,
+            )?
+            .len())
+    }
+    fn route_packets(
+        &mut self,
+        packets: Vec<Packet>,
+        faults: NetworkFaults,
+    ) -> Result<Vec<Packet>, Error> {
+        let mut network = Network::new();
+        let requests: Vec<_> = packets.iter().map(|p| p.request).collect();
+        for packet in packets {
+            network.send(packet, &self.clock, &mut self.rng, faults)?;
+        }
         let events = network.finish(&self.clock);
-        let delivered = events
-            .iter()
-            .filter(|e| matches!(e,NetworkEvent::Delivered(p) if p.request==request))
-            .count();
-        let outcome = Network::outcome(&events, request).ok_or(Error::Malformed)?;
-        self.packets.insert(request, outcome);
+        for request in requests {
+            let outcome = Network::outcome(&events, request).ok_or(Error::Malformed)?;
+            self.packets.insert(request, outcome);
+        }
         self.capture("network", &events)?;
-        Ok(delivered)
+        Ok(events
+            .into_iter()
+            .filter_map(|e| match e {
+                NetworkEvent::Delivered(p) => Some(p),
+                _ => None,
+            })
+            .collect())
     }
     fn reliable(
         &mut self,
@@ -427,19 +445,63 @@ impl World {
             window: DurationMs::from_secs(60),
             coalesce: DurationMs::ZERO,
         })?)?;
-        for request in [
+        let requests = [
             self.fixtures.e1_request,
             self.fixtures.effects[0].request,
             self.fixtures.effects[1].request,
-        ] {
+        ];
+        let mut packets = Vec::new();
+        for request in requests {
+            packets.push(Packet {
+                request: RequestId::from_bytes(draw(&mut self.rng)),
+                from: self.fixtures.actors[0].device,
+                to: self.fixtures.broker_device,
+                bytes: rtk_codec::to_vec(&("sealed work", request))?,
+                deadline: self
+                    .clock
+                    .now()
+                    .saturating_add(DurationMs::from_millis(100)),
+            });
+        }
+        // All three logical requests share one virtual scheduler, so reordering changes
+        // actual sequencing decisions. Retries retain logical send-idempotency keys.
+        let mut delivered = self.route_packets(
+            packets.clone(),
+            NetworkFaults {
+                partition: false,
+                ..self.schedule.network
+            },
+        )?;
+        if delivered.is_empty() {
+            for p in &mut packets {
+                p.request = RequestId::from_bytes(draw(&mut self.rng));
+                p.deadline = self
+                    .clock
+                    .now()
+                    .saturating_add(DurationMs::from_millis(100));
+            }
+            delivered = self.route_packets(
+                packets,
+                NetworkFaults {
+                    drop: false,
+                    partition: false,
+                    delay: false,
+                    ..self.schedule.network
+                },
+            )?;
+        }
+        let mut seen = BTreeSet::new();
+        let mut order = Vec::new();
+        for packet in delivered {
+            let (_, request): (String, RequestId) = rtk_codec::from_slice(&packet.bytes)?;
             let bytes = rtk_codec::to_vec(&("sealed work", request))?;
-            let copies = self.reliable(bytes.clone(), 0, true, false)?;
             let id = IdempotencyKey(*request.as_bytes());
             let sender = self.fixtures.actors[0].device;
-            let mut seq = Seq(0);
-            for _ in 0..copies {
-                seq = self.sequence(request, sender, id, bytes.clone())?;
+            let seq = self.sequence(request, sender, id, bytes.clone())?;
+            if !seen.insert(request) {
+                continue;
             }
+            order.push(request);
             let envelope = rtk_retention::policy::Envelope::new(
                 DurationMs::ZERO,
                 rtk_retention::policy::Ceiling::Finite(DurationMs::from_days(1)),
@@ -492,6 +554,11 @@ impl World {
             );
             self.acquire(request, 0)?;
         }
+        self.capture("request-delivery-order", &(requests, order))?;
+        self.check(
+            "request batch delivered exactly once per endpoint",
+            seen == BTreeSet::from(requests),
+        );
         Ok(())
     }
     fn restore_input(&self) -> crate::store::RestoreInput {
@@ -763,6 +830,38 @@ impl World {
             "journal acknowledgement advances effect",
             matches!(ack, Decision::State(_)),
         );
+        if let EvidenceEvent::Attempt(attempt) = &event {
+            let record = attempt.record().clone();
+            self.local_attempts
+                .insert(record.statement.attempt_id, record.clone());
+            self.capture("local-attempt-log", &record)?;
+            let copy = self
+                .driver
+                .effect(self.fixtures.effects[index].id)
+                .and_then(|machine| machine.attempt_copy())
+                .ok_or(Error::Malformed)?;
+            let body = rtk_proto::SealedBody::new(
+                rtk_proto::Payload::Control(copy),
+                rtk_crypto::FrankingKey::generate(&mut self.rng),
+            );
+            let nonce = rtk_crypto::AeadNonce::random(&mut self.rng);
+            let ciphertext = self.fixtures.message_key.seal(
+                &nonce,
+                self.fixtures.space.as_bytes(),
+                &body.encode()?,
+            )?;
+            let bytes = rtk_codec::to_vec(&(nonce.0, ciphertext))?;
+            self.capture("sealed-attempt-copy", &bytes)?;
+            let copies = self.reliable(bytes.clone(), actor, false, false)?;
+            for _ in 0..copies {
+                self.sequence(
+                    record.statement.request_id,
+                    record.statement.executor,
+                    IdempotencyKey(*record.statement.attempt_id.as_bytes()),
+                    bytes.clone(),
+                )?;
+            }
+        }
         Ok(())
     }
     fn call(&mut self, index: usize, actor: usize) -> Result<(), Error> {
@@ -1061,6 +1160,10 @@ impl World {
         if self.schedule.restore == RestoreVariant::None {
             return Ok(());
         }
+        self.check(
+            "restore starts after an acknowledged E3 attempt and external effect",
+            !self.external[1].effects.is_empty(),
+        );
         let before: [usize; 2] = std::array::from_fn(|i| self.external[i].calls.len());
         let mut input = self.restore_input();
         self.store.load_backup(backup);
@@ -1371,6 +1474,9 @@ pub(crate) fn run(
     seed: u64,
     schedule: FaultSchedule,
 ) -> Result<CaseReport, Error> {
+    if !schedule.valid_restore_point() {
+        return Err(Error::Malformed);
+    }
     let mut world = World::new(backend, seed, schedule)?;
     if let Err(error) = world.execute() {
         world.check("driver completed every transition", false);

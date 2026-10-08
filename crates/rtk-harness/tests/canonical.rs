@@ -2,7 +2,7 @@ use rtk_harness::{
     ExternalFake, FaultSchedule, PersistenceBoundary, RestoreVariant, StoreModel,
     canonical_scenario, check_case_trace, run_case, run_seeds, scenario_registry,
 };
-use rtk_types::{E3Stance, EvidenceStatus};
+use rtk_types::{E3Stance, EvidenceStatus, HasOutcome, Outcome};
 #[test]
 fn canonical_whole_path_matrix_drives_both_stores_and_all_crashes() {
     let sqlite = canonical_scenario(StoreModel::Sqlite);
@@ -17,7 +17,7 @@ fn canonical_whole_path_matrix_drives_both_stores_and_all_crashes() {
             .collect::<Vec<_>>()
     );
     assert_eq!(sqlite.evidence, EvidenceStatus::Rehearsed);
-    assert_eq!(sqlite.cases.len(), 60);
+    assert_eq!(sqlite.cases.len(), 56);
     let pg = canonical_scenario(StoreModel::PostgreSql);
     assert!(pg.passed, "{:?}", pg.failures);
     assert_eq!(sqlite.trace_digest, pg.trace_digest);
@@ -53,6 +53,39 @@ fn canonical_whole_path_matrix_drives_both_stores_and_all_crashes() {
         check_case_trace(case).unwrap();
     }
 }
+
+#[test]
+fn restore_cases_require_a_completed_external_call_and_keep_attempt_copies() {
+    let schedule = FaultSchedule {
+        boundary: PersistenceBoundary::Pb2,
+        restore: RestoreVariant::EvidenceJournalLost,
+        stance: E3Stance::AtMostOnce,
+        ..FaultSchedule::for_seed(0)
+    };
+    assert_eq!(
+        run_case(StoreModel::Sqlite, 0, schedule)
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
+    let case = run_case(
+        StoreModel::Sqlite,
+        0,
+        FaultSchedule {
+            boundary: PersistenceBoundary::Pb3,
+            ..schedule
+        },
+    )
+    .unwrap();
+    assert!(case.passed(), "{:?}", case.criteria);
+    assert_eq!(case.effects[1].external_effects, 1);
+    assert!(case.captures.iter().any(|c| c.sink == "local-attempt-log"));
+    assert!(
+        case.captures
+            .iter()
+            .any(|c| c.sink == "sealed-attempt-copy")
+    );
+}
 #[test]
 fn seed_replay_preserves_full_faulted_transcript_and_detects_divergence() {
     let spec = FaultSchedule::for_seed(127);
@@ -86,6 +119,23 @@ fn thousands_of_parallel_seeds_are_reproducible_and_joined() {
             sequential.as_slice()
         );
     }
+    assert!(
+        reports.iter().any(|report| report.cases.iter().any(|case| {
+            case.schedule.network.reorder
+                && case
+                    .captures
+                    .iter()
+                    .filter(|c| c.sink == "request-delivery-order")
+                    .any(|capture| {
+                        let (submitted, delivered): (
+                            [rtk_types::RequestId; 3],
+                            Vec<rtk_types::RequestId>,
+                        ) = rtk_codec::from_slice(&capture.bytes).unwrap();
+                        delivered.as_slice() != submitted
+                    })
+        })),
+        "canonical reordering must change actual request arrival order"
+    );
     assert!(run_seeds([]).unwrap().is_empty());
 }
 #[test]

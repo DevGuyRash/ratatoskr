@@ -47,7 +47,7 @@ pub struct FaultSchedule {
 impl FaultSchedule {
     /// Sampling is stable for the full u64 seed domain, including MAX.
     pub fn for_seed(seed: u64) -> Self {
-        Self {
+        let mut schedule = Self {
             boundary: PersistenceBoundary::ALL[(seed % 5) as usize],
             broker: [
                 CommitFault::BeforeAppend,
@@ -77,7 +77,18 @@ impl FaultSchedule {
                 duplicate: seed & 32 != 0,
                 partition: seed & 64 != 0,
             },
+        };
+        // PB2 at-most-once intentionally loses work: no external call happened, so it
+        // cannot satisfy the older-backup restore experiment's required starting point.
+        if !schedule.valid_restore_point() {
+            schedule.restore = RestoreVariant::None;
         }
+        schedule
+    }
+    pub(crate) fn valid_restore_point(self) -> bool {
+        self.restore == RestoreVariant::None
+            || self.boundary != PersistenceBoundary::Pb2
+            || self.stance != E3Stance::AtMostOnce
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,7 +185,8 @@ fn report(
         trace_digest: digest,
     }
 }
-/// Full boundary × stance × provider × restore matrix, with all network fault classes combined.
+/// Boundary × stance × provider matrix, plus both restore variants whenever an E3 call occurred.
+/// PB2 at-most-once is rehearsed without restore: its surfaced lost work is the intended tradeoff.
 /// These are in-memory model results, never real database or runtime evidence.
 pub fn canonical_scenario(backend: StoreModel) -> Report {
     canonical_scenario_with_seed(backend, 0)
@@ -189,14 +201,17 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
                     RestoreVariant::JournalsIntact,
                     RestoreVariant::EvidenceJournalLost,
                 ] {
-                    schedules.push(FaultSchedule {
+                    let schedule = FaultSchedule {
                         boundary,
                         stance,
                         external,
                         restore,
                         broker: CommitFault::AfterAppend,
                         network: NetworkFaults::ALL,
-                    });
+                    };
+                    if schedule.valid_restore_point() {
+                        schedules.push(schedule);
+                    }
                 }
             }
         }
