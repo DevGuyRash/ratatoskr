@@ -596,3 +596,129 @@ fn issuer_expiry_frees_the_same_term_in_cap_and_display() {
         2
     );
 }
+
+#[test]
+fn colliding_imports_with_lower_entropy_keep_uniform_ack_and_import_debit() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    let first = LineageId::from_bytes([1; 16]);
+    let l = r.ledgers_mut().get_mut(&first).unwrap();
+    l.allocate(SliceId([1; 16]), CustodianId([1; 32]), 48)
+        .unwrap();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(10).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    for n in 2..=22 {
+        let mut entry = registration(n);
+        entry.slot = SecretHandleId::from_bytes([n; 16]);
+        entry.origin = rtk_proto::IngestOrigin::Import;
+        entry.independent = false;
+        entry.declared_entropy = Some(80);
+        let fp = Fingerprint::from_hmac([1; 32]);
+        let command = r.registration_command(&entry, &fp, v.epoch()).unwrap();
+        let proof = QuorumEvidence {
+            epoch: v.epoch(),
+            command,
+            signers: BTreeSet::from([principal(1)]),
+        };
+        let auth = v
+            .authorize(AuthorizationId([n; 16]), command, None, Some(&proof))
+            .unwrap();
+        let result = r.register(entry, &fp, &mut v, &auth, Some(&proof), now());
+        if n <= 21 {
+            assert_eq!(
+                result.unwrap(),
+                RegistrationResult::ImportedPendingActivation
+            );
+            assert!(r.usable(VersionId([n; 16]), now()).is_err());
+        } else {
+            assert_eq!(
+                result.unwrap_err().outcome(),
+                Outcome::BoundViolated {
+                    parameter: Param::NImport
+                }
+            );
+        }
+    }
+    assert_eq!(r.ledgers()[&first].entropy(), 80);
+    assert!(!r.ledgers()[&first].guarantee_available());
+}
+
+#[test]
+fn frozen_lineage_stays_frozen_after_entropy_revision_and_reimport() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    register(&mut r, &mut v, registration(2), 2).unwrap();
+    let first = LineageId::from_bytes([1; 16]);
+    r.ledgers_mut()
+        .get_mut(&first)
+        .unwrap()
+        .revise_entropy_down(79)
+        .unwrap();
+    assert_eq!(r.ledgers()[&first].status(), LedgerStatus::Frozen);
+    assert!(!r.ledgers()[&first].guarantee_available());
+    let mut again = registration(9);
+    again.slot = SecretHandleId::from_bytes([9; 16]);
+    again.independent = false;
+    let fp = Fingerprint::from_hmac([1; 32]);
+    let command = r.registration_command(&again, &fp, v.epoch()).unwrap();
+    let proof = QuorumEvidence {
+        epoch: v.epoch(),
+        command,
+        signers: BTreeSet::from([principal(1)]),
+    };
+    let auth = v
+        .authorize(AuthorizationId([9; 16]), command, None, Some(&proof))
+        .unwrap();
+    assert!(
+        r.register(again, &fp, &mut v, &auth, Some(&proof), now())
+            .is_err()
+    );
+    assert!(r.usable(VersionId([9; 16]), now()).is_err());
+}
+
+#[test]
+fn probe_death_requires_authentication_all_pins_and_propagation() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    for (authenticated, all_pins, propagation_elapsed) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        assert!(
+            r.record_death(
+                VersionId([1; 16]),
+                DeathEvidence::Probes {
+                    authenticated,
+                    all_pins,
+                    propagation_elapsed
+                },
+                now()
+            )
+            .is_err()
+        );
+        assert_eq!(r.version(VersionId([1; 16])).unwrap().death, Death::Live);
+    }
+    r.record_death(
+        VersionId([1; 16]),
+        DeathEvidence::Probes {
+            authenticated: true,
+            all_pins: true,
+            propagation_elapsed: true,
+        },
+        now(),
+    )
+    .unwrap();
+    let recovery = r.recovery(registration(1).slot, now());
+    assert_eq!(recovery.unevidenced_live_values, 1);
+    assert_eq!(recovery.terms[0].2, Death::ProbeEvidenced);
+}

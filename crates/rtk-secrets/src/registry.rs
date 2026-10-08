@@ -266,11 +266,16 @@ impl LineageRegistry {
                 .ledgers
                 .get_mut(&lineage)
                 .ok_or_else(|| Error::denied("register ledger missing"))?;
-            if ledger.status() == LedgerStatus::Frozen {
+            if imported && found.is_some() {
+                // The same value returning with a lower estimate is a revision, not a
+                // new lower-entropy rotation. Record the actual bound without exposing
+                // the collision in the import acknowledgment or refunding N_import.
+                if h < ledger.entropy() {
+                    ledger.revise_entropy_down(h)?;
+                }
+            } else if ledger.status() == LedgerStatus::Frozen {
                 return Err(Error::denied("frozen lineage cannot be reimported"));
-            }
-            // Re-importing the same Tier-L value must not reset N_try or receive a new lineage.
-            if h >= self.margin || old.is_some() {
+            } else if h >= self.margin || old.is_some() {
                 ledger.register_non_independent(h)?;
             } else if h < ledger.entropy() {
                 ledger.revise_entropy_down(h)?;

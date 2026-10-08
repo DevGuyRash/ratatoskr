@@ -352,7 +352,9 @@ impl LeakageLedger {
         }
         self.lower_entropy(h);
         if h < self.margin || !entropy_covers(self.spent, h - self.margin) {
-            self.status = LedgerStatus::Unavailable;
+            if self.status != LedgerStatus::Frozen {
+                self.status = LedgerStatus::Unavailable;
+            }
             self.withdrawn = true;
         }
         Ok(())
