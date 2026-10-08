@@ -64,6 +64,7 @@ mod keys;
 mod ops;
 mod outbox;
 mod posture;
+mod qr;
 mod read_claim;
 mod receive;
 mod recovery_evidence;
@@ -105,6 +106,7 @@ pub use ops::{
 };
 pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use posture::{ControllerLocation, MemberPosture};
+pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
 pub use recovery_evidence::{
