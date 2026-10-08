@@ -197,9 +197,6 @@ pub enum LookupResult {
 /// Authenticated signer binding of an outcome recorded by the original or a replacement executor.
 #[derive(Clone, Debug)]
 pub struct RecoveredOutcome {
-    /// Read from the authenticated sealed details referenced by `record.details_seq`.
-    /// Never infer this from a missing response or missing journal record.
-    pub pre_call_failure: bool,
     pub record: Signed<OutcomeRecord>,
     pub binding: SignerBinding,
 }
@@ -568,6 +565,34 @@ impl EffectMachine {
         evidence_complete: bool,
         effect_key: &EffectKey,
     ) -> Result<RecoveryAction> {
+        self.recover_with_pre_call_failure(
+            record,
+            outcome,
+            binding,
+            op,
+            args,
+            target,
+            evidence_complete,
+            effect_key,
+            false,
+        )
+    }
+    /// Recover with proof from the authenticated sealed outcome details that no call byte left.
+    /// `pre_call_failure` may be true only for the supplied outcome's `details_seq`; absent
+    /// evidence never proves non-execution. The ordinary `recover` remains conservative.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_with_pre_call_failure<A: Serialize + ?Sized, T: Serialize + ?Sized>(
+        &mut self,
+        record: Signed<AttemptRecord>,
+        outcome: Option<RecoveredOutcome>,
+        binding: &SignerBinding,
+        op: &str,
+        args: &A,
+        target: &T,
+        evidence_complete: bool,
+        effect_key: &EffectKey,
+        pre_call_failure: bool,
+    ) -> Result<RecoveryAction> {
         self.state = AttemptState::OutcomeUnknown;
         let r = record
             .verify(&binding.key)
@@ -593,12 +618,15 @@ impl EffectMachine {
             self.state = AttemptState::OutcomeUnknown;
             return Ok(RecoveryAction::Contradicted);
         }
+        if pre_call_failure && outcome.is_none() {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         if let Some(ref o) = outcome {
             o.record
                 .statement
                 .validate()
                 .map_err(|e| DeliveryError::from(e.outcome()))?;
-            if o.pre_call_failure && o.record.statement.status != OutcomeStatus::FailedDefinite {
+            if pre_call_failure && o.record.statement.status != OutcomeStatus::FailedDefinite {
                 return Err(Outcome::HeaderMismatch.into());
             }
             let signed_outcome = o;
@@ -644,7 +672,7 @@ impl EffectMachine {
                 OutcomeStatus::FailedDefinite => {
                     // The sealed details distinguish a retryable pre-call failure from a
                     // terminal provider refusal; both have a details sequence.
-                    if o.pre_call_failure {
+                    if pre_call_failure {
                         self.state = AttemptState::RetryReady;
                         return Ok(RecoveryAction::RetrySameKey);
                     }

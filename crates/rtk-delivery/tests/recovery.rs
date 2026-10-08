@@ -89,7 +89,6 @@ fn pb1_to_pb5_recovery_uses_only_durable_evidence_for_each_effect_contract() {
             });
             let outcome = journal.iter().find_map(|event| match event {
                 EvidenceEvent::Outcome(record) => Some(RecoveredOutcome {
-                    pre_call_failure: false,
                     record: record.clone(),
                     binding: binding(&key, d(1)),
                 }),
@@ -386,10 +385,9 @@ fn withheld_attempt_retries_only_after_its_outcome_is_durable_and_policy_recover
     let mut restored = EffectMachine::new(effect(1), r(1), machine.classification()).unwrap();
     assert_eq!(
         restored
-            .recover(
+            .recover_with_pre_call_failure(
                 attempt_record,
                 Some(RecoveredOutcome {
-                    pre_call_failure: true,
                     record,
                     binding: binding(&key, d(1))
                 }),
@@ -398,7 +396,8 @@ fn withheld_attempt_retries_only_after_its_outcome_is_durable_and_policy_recover
                 &[1u8],
                 &r(1),
                 true,
-                &ek
+                &ek,
+                true,
             )
             .unwrap(),
         RecoveryAction::RetrySameKey

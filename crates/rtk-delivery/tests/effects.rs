@@ -446,10 +446,9 @@ fn pre_call_and_definite_failure_records_recover_the_same_live_state() {
             .unwrap();
         let mut restored = EffectMachine::new(effect(1), r(1), live.classification()).unwrap();
         let action = restored
-            .recover(
+            .recover_with_pre_call_failure(
                 attempt,
                 Some(RecoveredOutcome {
-                    pre_call_failure: result == ExternalResult::PreCallFailure,
                     record: outcome,
                     binding: binding(&key, d(1)),
                 }),
@@ -459,6 +458,7 @@ fn pre_call_and_definite_failure_records_recover_the_same_live_state() {
                 &r(1),
                 true,
                 &ek,
+                result == ExternalResult::PreCallFailure,
             )
             .unwrap();
         assert_eq!(restored.state(), live.state());
@@ -571,7 +571,6 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
             .recover(
                 record,
                 Some(RecoveredOutcome {
-                    pre_call_failure: false,
                     record: signed,
                     binding: binding(&replacement_key, d(2))
                 }),

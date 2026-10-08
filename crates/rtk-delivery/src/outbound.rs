@@ -492,8 +492,37 @@ impl OutboundMachine {
         complete: bool,
         effect_key: &EffectKey,
     ) -> Result<crate::RecoveryAction> {
-        let action = self.effect.recover(
-            record, outcome, binding, op, args, target, complete, effect_key,
+        self.recover_with_pre_call_failure(
+            record, outcome, binding, op, args, target, complete, effect_key, false,
+        )
+    }
+    /// As `EffectMachine::recover_with_pre_call_failure`, using authenticated sealed details.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_with_pre_call_failure<
+        A: serde::Serialize + ?Sized,
+        T: serde::Serialize + ?Sized,
+    >(
+        &mut self,
+        record: Signed<rtk_proto::AttemptRecord>,
+        outcome: Option<crate::RecoveredOutcome>,
+        binding: &SignerBinding,
+        op: &str,
+        args: &A,
+        target: &T,
+        complete: bool,
+        effect_key: &EffectKey,
+        pre_call_failure: bool,
+    ) -> Result<crate::RecoveryAction> {
+        let action = self.effect.recover_with_pre_call_failure(
+            record,
+            outcome,
+            binding,
+            op,
+            args,
+            target,
+            complete,
+            effect_key,
+            pre_call_failure,
         )?;
         self.state = match self.effect.state() {
             AttemptState::Done => OutboundState::Acknowledged,

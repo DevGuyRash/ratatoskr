@@ -200,7 +200,6 @@ fn received_status_proves_the_call_started_without_a_byte_callback() {
             .recover(
                 attempt,
                 Some(RecoveredOutcome {
-                    pre_call_failure: false,
                     record,
                     binding: binding(&key, d(1)),
                 }),
