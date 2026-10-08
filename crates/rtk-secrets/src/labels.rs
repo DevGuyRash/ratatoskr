@@ -121,7 +121,8 @@ pub struct HandleEvidence<'a> {
     /// reflection quarantine and twin fallback replace the original admission claim.
     pub adapters:
         Option<&'a std::collections::BTreeMap<String, crate::machine::AdapterAdmission<'a>>>,
-    /// Select the custodian's last-known slice balance; None shows the complete snapshot.
+    /// Select the custodian's slice balance; None shows the complete snapshot. Sequenced
+    /// policies always show the shared count as this custodian last knew it.
     pub custodian: Option<crate::CustodianId>,
     pub recovery: Option<&'a crate::registry::Recovery>,
     pub version: Option<&'a crate::registry::VersionRecord>,
@@ -317,10 +318,7 @@ pub fn handle_panel(
                 enforcement,
             })
             .collect(),
-        evidence.custodian.map_or_else(
-            || state.counts().total_remaining(),
-            |owner| state.counts().remaining(owner),
-        ),
+        state.remaining_count(evidence.custodian),
         p.expires,
         labels,
     );

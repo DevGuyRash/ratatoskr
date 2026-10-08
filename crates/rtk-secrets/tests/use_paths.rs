@@ -955,6 +955,81 @@ fn sequenced_last_slot_is_shared_across_independent_custodian_states() {
 }
 
 #[test]
+fn sequenced_handles_show_last_known_count_across_out_of_order_winners() {
+    let mut p = policy();
+    p.budget = BudgetPolicy {
+        mode: BudgetMode::Sequenced,
+        count: Some(5),
+        slices: vec![],
+    };
+    let d = destination();
+    let a = adapter();
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    let mut register = SpendRegister::new(&p).unwrap();
+    let first = reserve_use(&mut register, &p, 1, CustodianId([1; 32])).unwrap();
+    let second = reserve_use(&mut register, &p, 2, CustodianId([1; 32])).unwrap();
+    let verifier = epoch::VerifierState::new(set()).unwrap();
+    let operator = epoch::operator_guarantee(&verifier, None, None);
+    for (nonce, won, expected) in [(0, None, 5), (2, Some(&second), 3), (1, Some(&first), 3)] {
+        let mut c = context(&d, &a);
+        if let Some(won) = won {
+            c.register = Some(won);
+            c.release = ReleaseId([nonce; 16]);
+            run(&p, &mut state, &mut l, &c, nonce, now()).unwrap();
+        }
+        let snapshot = rtk_codec::to_vec(&state).unwrap();
+        let restored: UseState = rtk_codec::from_slice(&snapshot).unwrap();
+        for view in [&state, &restored] {
+            for custodian in [None, Some(c.custodian)] {
+                let panel = labels::handle_panel(
+                    "ak1".into(),
+                    &p,
+                    view,
+                    &l,
+                    custody::CarryMode::S2Bound,
+                    c.custody,
+                    c.enforcement,
+                    &operator,
+                    false,
+                    &labels::HandleEvidence {
+                        custodian,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(panel.handle.budget_remaining(), Some(expected));
+            }
+        }
+    }
+    // Last-known display state never authorizes a use without a new register winner.
+    let mut c = context(&d, &a);
+    c.release = ReleaseId([3; 16]);
+    assert_eq!(
+        run(&p, &mut state, &mut l, &c, 3, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetUnreachable
+    );
+    assert_eq!(register.remaining(), 3);
+    p.generation = Generation(2);
+    p.budget.count = Some(7);
+    state.rotate_policy(&p, false, now()).unwrap();
+    let panel = labels::handle_panel(
+        "ak1".into(),
+        &p,
+        &state,
+        &l,
+        custody::CarryMode::S2Bound,
+        c.custody,
+        c.enforcement,
+        &operator,
+        false,
+        &labels::HandleEvidence::default(),
+    );
+    assert_eq!(panel.handle.budget_remaining(), Some(7));
+}
+
+#[test]
 fn sequenced_admission_preflights_before_writing_the_register() {
     let mut p = policy();
     p.budget = BudgetPolicy {
@@ -1178,6 +1253,25 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
     assert_eq!(decision.policy.budget.mode, BudgetMode::Partitioned);
     assert_eq!(decision.transferred, 2);
     assert_eq!(register.remaining(), 1);
+    let path = recipient_path();
+    for custodian in [None, Some(input.source_custodian)] {
+        let panel = labels::handle_panel(
+            "ak1".into(),
+            &p,
+            &state,
+            &l,
+            path.mode,
+            path.custody,
+            path.enforcement,
+            &epoch::operator_guarantee(&epoch::VerifierState::new(set()).unwrap(), None, None),
+            false,
+            &labels::HandleEvidence {
+                custodian,
+                ..Default::default()
+            },
+        );
+        assert_eq!(panel.handle.budget_remaining(), Some(1));
+    }
     let snapshot = rtk_codec::to_vec(&state).unwrap();
     let mut restored: UseState = rtk_codec::from_slice(&snapshot).unwrap();
     // Changing the leakage slice must not let the same count winner emit another child.

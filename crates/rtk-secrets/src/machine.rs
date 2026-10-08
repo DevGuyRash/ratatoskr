@@ -193,6 +193,8 @@ pub struct UseState {
     revoked: bool,
     burned: bool,
     counts: CountBudget,
+    /// Display evidence only; only the external spend register can grant allowance.
+    sequenced_remaining: Option<u64>,
     rates: BTreeMap<(CustodianId, String), RateWindow>,
     revealed_agents: BTreeSet<PrincipalId>,
     rotate_at_source: bool,
@@ -218,6 +220,9 @@ impl UseState {
                 &policy.budget,
                 policy.recipients.iter().map(|r| r.custodian).collect(),
             )?,
+            sequenced_remaining: (policy.budget.mode == BudgetMode::Sequenced)
+                .then_some(policy.budget.count)
+                .flatten(),
             rates: BTreeMap::new(),
             used: BTreeSet::new(),
             releases: BTreeSet::new(),
@@ -232,6 +237,26 @@ impl UseState {
     }
     pub fn counts(&self) -> &CountBudget {
         &self.counts
+    }
+    /// The count as this custodian last knew it, for handle display. A sequenced
+    /// balance is observational and cannot authorize spending, including after restore.
+    pub fn remaining_count(&self, custodian: Option<CustodianId>) -> Option<u64> {
+        if self.counts.mode() == BudgetMode::Sequenced {
+            self.sequenced_remaining
+        } else {
+            custodian.map_or_else(
+                || self.counts.total_remaining(),
+                |owner| self.counts.remaining(owner),
+            )
+        }
+    }
+    fn observe_sequenced_count(&mut self, policy: &UsePolicy, stamp: SpendStamp) {
+        if let (Some(count), Some(remaining), SpendStamp::Sequenced { slot, uses, .. }) =
+            (policy.budget.count, &mut self.sequenced_remaining, stamp)
+        {
+            // Winners may arrive out of order; an older one cannot raise the balance.
+            *remaining = (*remaining).min(count.saturating_sub(slot).saturating_sub(uses));
+        }
     }
     /// A detected restoration invalidates this custodian's partitioned use allowance.
     /// Persist the discard before serving requests. Sequenced count state is restored
@@ -291,6 +316,9 @@ impl UseState {
         };
         if let Some(counts) = replacement {
             self.counts = counts;
+            self.sequenced_remaining = (policy.budget.mode == BudgetMode::Sequenced)
+                .then_some(policy.budget.count)
+                .flatten();
         }
         self.generation = policy.generation;
         self.write_residual = false;
@@ -628,6 +656,7 @@ impl UseState {
                 .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
                 .validate(p, context.custodian, use_count_command(request)?, 1)?,
         };
+        self.observe_sequenced_count(p, stamp);
         self.counts = counts;
         self.used.insert(nonce);
         self.releases.insert(context.release);
@@ -886,10 +915,11 @@ impl UseState {
                 counts.export_slice(input.grant.id)?;
             }
             BudgetMode::Sequenced => {
-                input
+                let stamp = input
                     .register
                     .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
                     .validate(p, input.source_custodian, child_digest, input.grant.size)?;
+                self.observe_sequenced_count(p, stamp);
                 self.relayed.insert(child_digest);
             }
             BudgetMode::None => {}
