@@ -1432,3 +1432,26 @@ fn maximum_relay_depth_applies_even_when_child_disables_further_relay() {
     );
     assert_eq!(state.counts().total_remaining(), Some(100));
 }
+
+#[test]
+fn decryption_adapter_itself_establishes_the_sc1_capability_floor() {
+    let p = policy();
+    let d = destination();
+    let mut a = adapter();
+    a.crypto_output = Some(custody::CryptoOutput::PublicDecryption);
+    let mut c = context(&d, &a);
+    c.decryption = Some((custody::DecryptionFormat::Hpke, true, true));
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+}

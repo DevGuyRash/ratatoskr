@@ -324,7 +324,16 @@ impl UseState {
         } else {
             CarryMode::S2Bound
         };
-        let observed = p.evidence.with_observed(context.observed_capabilities)?;
+        let mut observed = p.evidence.with_observed(context.observed_capabilities)?;
+        observed.policy_decrypts |= context.adapter.is_some_and(|a| {
+            matches!(
+                a.crypto_output,
+                Some(
+                    crate::custody::CryptoOutput::Decryption
+                        | crate::custody::CryptoOutput::PublicDecryption
+                )
+            )
+        });
         check_recipient(
             &observed,
             RecipientPath {
