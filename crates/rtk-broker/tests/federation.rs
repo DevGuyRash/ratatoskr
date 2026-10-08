@@ -1,0 +1,804 @@
+//! Federation (§18.1, §18.6, §18.7, §6.4): brokers of two orgs peer over mutual TLS through
+//! pinned broker keys, CA and org roots; a space with members homed on both carries messages
+//! both ways through its one sequencer; a handle resolves through the KT of the peer hosting
+//! its domain, by exact match; a revocation crosses a link ahead of queued traffic, takes
+//! effect at the peer and reaches it after a partition; route headers stop loops and spent
+//! hops and every message ID is processed once; and a child request whose parent another
+//! broker sequenced needs the parent's signed receipt. Every scenario runs on SQLite and on
+//! PostgreSQL, over real TLS 1.3 on loopback.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use common::peers::{FakePeer, PeerCa, Site, peer_tls, upgrades, wait_peered};
+use common::*;
+use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
+use rtk_broker::wire::{Accepted, AuthorityAck, ChildSend, ParentProof, RevokeSubmit};
+use rtk_crypto::{KeyClass, OsRng, SigningKey};
+use rtk_proto::{
+    AuthorityEvent, BrokerId, Cursor, Frame, RevocationId, RevocationTarget, Scope, SendAccepted,
+    SessionId, SessionResume, Signed,
+};
+use rtk_types::{EffectClass, Outcome, Seq, SpaceId};
+
+on_both! {
+    peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
+    handles_resolve_through_the_hosting_peers_kt_by_exact_match => handle_resolution;
+    revocations_take_effect_at_peers_and_survive_a_partition => revocation_propagation;
+    revocations_cross_a_saturated_link_ahead_of_queued_traffic => revocation_priority;
+    route_headers_stop_loops_and_each_message_id_counts_once => routing;
+    a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
+}
+
+/// Two brokers: A (the world's, homing `env.org`, hosting `a.example`) and B (homing its own
+/// org, hosting `b.example`), each pinning the other and both org roots.
+struct Pair {
+    ca: PeerCa,
+    a_site: Site,
+    b_site: Site,
+    b_org: Org,
+    a: TestBroker,
+    b: TestBroker,
+}
+
+impl Pair {
+    async fn new(env: &Env) -> Self {
+        let ca = PeerCa::new();
+        let b_org = Org::new(false);
+        let a_site = Site::main(env, &ca, "a.peers.test", env.org.id, "a.example");
+        let b_site = Site::other(env, &ca, "b.peers.test", b_org.id, "b.example").await;
+        let a = a_site
+            .start(env, vec![b_site.as_peer(&ca)], Self::options(env, &b_org))
+            .await;
+        let b = b_site
+            .start(env, vec![a_site.as_peer(&ca)], Self::options(env, &b_org))
+            .await;
+        wait_peered(&a, b_site.id()).await;
+        wait_peered(&b, a_site.id()).await;
+        Self {
+            ca,
+            a_site,
+            b_site,
+            b_org,
+            a,
+            b,
+        }
+    }
+
+    fn options(env: &Env, b_org: &Org) -> Start {
+        Start {
+            trust: Some(vec![env.org.anchor.clone(), b_org.anchor.clone()]),
+            ..Start::default()
+        }
+    }
+
+    async fn stop(self) {
+        self.a.stop().await;
+        self.b.stop().await;
+    }
+}
+
+/// A broker A (the world's) pinning a scripted peer F that homes `f_org`; F connected.
+async fn with_fake_peer(
+    env: &Env,
+    f_org: &Org,
+    receive_buffer: Option<u32>,
+) -> (Site, TestBroker, FakePeer) {
+    let ca = PeerCa::new();
+    let a_site = Site::main(env, &ca, "a.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(a_site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [f_org.id].into(),
+        handle_domains: BTreeSet::new(),
+    };
+    let a = a_site
+        .start(
+            env,
+            vec![pin],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), f_org.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let fake = FakePeer::connect(&a_site, &ca, &cert, key, receive_buffer).await;
+    wait_peered(&a, fake.id).await;
+    (a_site, a, fake)
+}
+
+/// A request the scripted peer forwards for `origin`'s home session `home`.
+fn forwarded(
+    id: u64,
+    route: Route,
+    home: SessionId,
+    origin: &Identity,
+    frame: Frame,
+) -> PeerMessage {
+    PeerMessage::Request {
+        id,
+        route,
+        session: home,
+        origin: Box::new(Origin {
+            certificate: origin.certificate.clone(),
+            credential: origin.credential.clone(),
+        }),
+        frame,
+    }
+}
+
+fn route(from: BrokerId, message: u8) -> Route {
+    Route {
+        message: [message; 32],
+        path: vec![from],
+        hops_left: MAX_HOPS,
+    }
+}
+
+/// The frames of the response to request `id`, skipping anything else the broker sends.
+async fn response(fake: &mut FakePeer, id: u64) -> Vec<Frame> {
+    loop {
+        match fake.recv(WAIT).await {
+            Some(PeerMessage::Response {
+                id: answered,
+                frames,
+            }) if answered == id => {
+                return frames;
+            }
+            Some(_) => {}
+            None => panic!("no response to request {id}"),
+        }
+    }
+}
+
+/// Read for `wait`; panic if any response to one of `ids` arrives.
+async fn unanswered(fake: &mut FakePeer, ids: &[u64], wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match fake.recv(remaining).await {
+            Some(PeerMessage::Response { id, .. }) if ids.contains(&id) => {
+                panic!("request {id} was answered")
+            }
+            Some(_) => {}
+            None => return,
+        }
+    }
+}
+
+fn kt_entry(id: &Identity) -> rtk_kt::KtEntry {
+    rtk_kt::KtEntry {
+        principal: id.principal,
+        devices: vec![id.certificate.statement.clone()],
+        custodian_keys: Vec::new(),
+        credentials: vec![id.credential.statement.clone()],
+        controller_set: None,
+        attributes: Vec::new(),
+    }
+}
+
+fn revoke_device(principal: &Identity, device: &Identity) -> RevokeSubmit {
+    RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: principal.principal,
+            device: device.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    }
+}
+
+/// The authority-journal entries of `principal`'s scope in `stores`.
+async fn principal_events(env: &Env, stores: &Stores, principal: &Identity) -> i64 {
+    let scope = SqlParam::Bytes(rtk_codec::to_vec(&Scope::Principal(principal.principal)).unwrap());
+    env.query_count_in(
+        stores,
+        Db::Authority,
+        "SELECT count(*) FROM journal_entries WHERE scope = $1",
+        &[scope],
+    )
+    .await
+}
+
+/// Wait until `principal`'s scope in `stores` holds `count` authority events; how long it took.
+async fn await_events(env: &Env, stores: &Stores, principal: &Identity, count: i64) -> Duration {
+    let started = tokio::time::Instant::now();
+    while principal_events(env, stores, principal).await < count {
+        assert!(started.elapsed() < WAIT, "the revocation reached the peer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    started.elapsed()
+}
+
+/// Brokers of two orgs peer through pinned keys, CA and org roots (TRN-5-FED, FED-18.1-PEERING):
+/// Alice (homed at A) and Bob (homed at B) share a space A sequences; each one's messages reach
+/// the other, and every item carries A's signed annotation. Bob cannot bypass his home broker.
+/// A peer without a client certificate, with one from another CA, or with a hello signed by a
+/// key no one pinned is refused.
+async fn cross_org_space(env: Env) {
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    assert_eq!(
+        Client::establish(pair.a.addr, &env.ca, &bob_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted),
+        "a principal a peer homes connects to its home broker"
+    );
+
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let from_alice = send_text(&mut alice, space, 1, b"from alice").await;
+    let seq = from_alice.annotation.statement.seq.0;
+    let got = items_through(&mut bob, seq, WAIT).await;
+    assert_seqs(&got, &pair.a.key, &[seq]);
+    assert_eq!(got[0].body().unwrap(), b"from alice");
+    assert!(
+        got[0].annotation().verify(&pair.b.key).is_err(),
+        "the one sequencer annotates, not the home broker"
+    );
+
+    let from_bob = send_text(&mut bob, space, 1, b"from bob").await;
+    from_bob
+        .annotation
+        .verify(&pair.a.key)
+        .expect("sequenced by A");
+    let bob_seq = from_bob.annotation.statement.seq.0;
+    assert_eq!(bob_seq, seq + 1);
+    for client in [&mut alice, &mut bob] {
+        let got = items_through(client, bob_seq, WAIT).await;
+        let last = got.last().expect("Bob's message arrives");
+        assert_eq!(last.seq(), bob_seq);
+        assert_eq!(last.body().unwrap(), b"from bob");
+        last.annotation().verify(&pair.a.key).unwrap();
+    }
+    assert!(added < seq);
+
+    // No client certificate: the TLS handshake or the upgrade fails.
+    let refused = match peer_tls(&pair.a_site, pair.ca.root(), None, None).await {
+        Err(_) => true,
+        Ok(tls) => upgrades(&pair.a_site, tls).await.is_none(),
+    };
+    assert!(refused, "a peer without client authentication is refused");
+    // A certificate from a CA the broker does not pin.
+    let stranger = PeerCa::new().issue("x.peers.test");
+    let refused = match peer_tls(&pair.a_site, pair.ca.root(), Some(&stranger), None).await {
+        Err(_) => true,
+        Ok(tls) => upgrades(&pair.a_site, tls).await.is_none(),
+    };
+    assert!(
+        refused,
+        "a client certificate from an unpinned CA is refused"
+    );
+    // The pinned CA's certificate, but a broker key no one pinned: no hello comes back.
+    let unpinned = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let cert = pair.ca.issue("x.peers.test");
+    assert!(
+        FakePeer::try_connect(&pair.a_site, &pair.ca, &cert, unpinned, None)
+            .await
+            .is_none(),
+        "a hello signed by an unpinned key ends the link"
+    );
+
+    alice.close().await;
+    bob.close().await;
+    pair.stop().await;
+}
+
+/// `bob@b.example` asked of A resolves through B's KT (FED-18.1-HANDLE-RESOLVE): the answer
+/// verifies under B's KT keys. A prefix, a near miss, the same name at another domain and an
+/// unknown name all get A's uniform not-found, byte for byte.
+async fn handle_resolution(env: Env) {
+    let pair = Pair::new(&env).await;
+    let bob = pair.b_org.identity();
+    let mut entry = kt_entry(&bob);
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::Handle(rtk_kt::HandleBinding {
+            handle: "bob@b.example".into(),
+            principal: bob.principal,
+            status: rtk_kt::HandleStatus::Active,
+            kt_position: 0,
+            forward_until: None,
+        }));
+    pair.b.running.kt_append(
+        rtk_kt::LookupIdentifier::Handle("bob@b.example".into()),
+        entry,
+    );
+    let https = Https::new(pair.a.addr, &env.ca);
+    let lookup = |identifier: rtk_kt::LookupIdentifier| {
+        let https = &https;
+        async move {
+            https
+                .request(
+                    "POST",
+                    "/v1/kt/lookup",
+                    rtk_codec::to_vec(&identifier).unwrap(),
+                    &[],
+                )
+                .await
+        }
+    };
+    let found = lookup(rtk_kt::LookupIdentifier::Handle("bob@b.example".into())).await;
+    assert_eq!(found.status, 200);
+    let response: rtk_kt::LookupResponse = rtk_codec::from_slice(&found.body).unwrap();
+    let verified = rtk_kt::verify_lookup(&response, pair.b.kt_vrf).unwrap();
+    assert_eq!(verified.principal, bob.principal);
+
+    let baseline = lookup(rtk_kt::LookupIdentifier::Principal(
+        rtk_types::PrincipalId::from_bytes(random16()),
+    ))
+    .await;
+    assert_eq!(baseline.status, 404);
+    for handle in [
+        "bob@b.exampl",
+        "bo@b.example",
+        "bob@c.example",
+        "nobody@b.example",
+        "bob@a.example",
+    ] {
+        let reply = lookup(rtk_kt::LookupIdentifier::Handle(handle.into())).await;
+        assert_eq!(reply.status, 404, "{handle}");
+        assert_eq!(reply.body, baseline.body, "{handle}");
+        assert_eq!(
+            reply.headers.get("content-type"),
+            baseline.headers.get("content-type"),
+            "{handle}"
+        );
+    }
+    pair.stop().await;
+}
+
+/// Bob's laptop revokes his phone at B, its home (FED-18.6-REVOCATION-PRIORITY): the phone's
+/// session ends, and A, which sequences their shared space, commits the revocation to its own
+/// authority journal within seconds, far inside the revocation staleness bound. While A is
+/// down, a revocation of Bob's tablet waits at B; when the link comes back B sends it again and
+/// A commits it.
+async fn revocation_propagation(env: Env) {
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let laptop_id = pair.b_org.identity();
+    let phone_id = pair.b_org.device_of(laptop_id.principal);
+    let tablet_id = pair.b_org.device_of(laptop_id.principal);
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut laptop = Client::connect(pair.b.addr, &env.ca, &laptop_id).await;
+    let mut phone = Client::connect(pair.b.addr, &env.ca, &phone_id).await;
+    let (_space, _) = space_with(&mut alice, &mut [&mut laptop, &mut phone]).await;
+
+    let ack: AuthorityAck =
+        open_or_refusal(&laptop.call(&revoke_device(&laptop_id, &phone_id)).await).unwrap();
+    assert!(!ack.deduplicated);
+    assert_eq!(phone.ended(WAIT).await, Some(Some(Outcome::PolicyDenied)));
+    let took = await_events(&env, &pair.a_site.stores, &laptop_id, 1).await;
+    assert!(
+        took < Duration::from_secs(5)
+            && took.as_millis()
+                < u128::from(rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis()),
+        "in effect at the peer within the bound ({took:?})"
+    );
+
+    // A partition: A stops; Bob's devices that used it lose their sessions and come back.
+    let Pair {
+        ca,
+        a_site,
+        b_site,
+        b_org,
+        a,
+        b,
+    } = pair;
+    alice.close().await;
+    a.stop().await;
+    assert_eq!(
+        laptop.ended(WAIT).await,
+        Some(Some(Outcome::TargetUnavailable)),
+        "a session whose requests a lost peer served ends; it resumes from its cursors"
+    );
+    let mut laptop = Client::connect(b.addr, &env.ca, &laptop_id).await;
+    let ack: AuthorityAck =
+        open_or_refusal(&laptop.call(&revoke_device(&laptop_id, &tablet_id)).await).unwrap();
+    assert!(!ack.deduplicated);
+    assert_eq!(principal_events(&env, &a_site.stores, &laptop_id).await, 1);
+
+    let a = a_site
+        .start(&env, vec![b_site.as_peer(&ca)], Pair::options(&env, &b_org))
+        .await;
+    wait_peered(&a, b_site.id()).await;
+    await_events(&env, &a_site.stores, &laptop_id, 2).await;
+    assert_eq!(
+        Client::establish(b.addr, &env.ca, &tablet_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied)
+    );
+    laptop.close().await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A link saturated with ordinary traffic still carries a revocation first
+/// (FED-18.6-REVOCATION-PRIORITY): a scripted peer stops reading while A sends it a member's
+/// deliveries until A's queue for the link is full; a revocation committed then reaches the
+/// peer ahead of everything queued (behind only what was already on the wire), and the queued
+/// deliveries follow it.
+async fn revocation_priority(env: Env) {
+    let f_org = Org::new(false);
+    let (_a_site, a, mut fake) = with_fake_peer(&env, &f_org, Some(4_096)).await;
+    let alice_id = env.org.identity();
+    let dave = f_org.identity();
+    let erin_id = env.org.identity();
+    let erin_spare = env.org.device_of(erin_id.principal);
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&dave]).await;
+    let home = SessionId::from_bytes(random16());
+    let resume = Frame::wrap(
+        7,
+        &SessionResume {
+            cursors: vec![Cursor {
+                space,
+                after: Seq(0),
+            }],
+        },
+    )
+    .unwrap();
+    fake.send(&forwarded(1, route(fake.id, 1), home, &dave, resume))
+        .await;
+    let frames = response(&mut fake, 1).await;
+    assert!(
+        frames[0].open::<Accepted>().is_ok(),
+        "Dave's subscription runs at A"
+    );
+
+    // The peer stops reading; Alice's large messages back the link up.
+    const FLOOD: usize = 480;
+    let body = vec![0x5a; 64 * 1024];
+    for _ in 0..FLOOD {
+        send_text(&mut alice, space, 1, &body).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ack: AuthorityAck =
+        open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
+    assert!(!ack.deduplicated);
+
+    // Count the flood's messages (not Dave's Welcome) on each side of the revocation.
+    let mut before = 0usize;
+    let mut after = 0usize;
+    let mut revocation = None;
+    while revocation.is_none() || before + after < FLOOD {
+        match fake.recv(WAIT).await {
+            Some(PeerMessage::Deliver { frame, .. }) => {
+                if matches!(Item::from_frame(&frame), Some(Item::Message(_))) {
+                    if revocation.is_none() {
+                        before += 1;
+                    } else {
+                        after += 1;
+                    }
+                }
+            }
+            Some(PeerMessage::Authority {
+                credential, event, ..
+            }) => revocation = Some((credential, event)),
+            Some(_) => {}
+            None => panic!(
+                "the link went quiet: {before} before, {after} after, revocation {}",
+                revocation.is_some()
+            ),
+        }
+    }
+    let (credential, event) = revocation.unwrap();
+    assert_eq!(
+        *credential, erin_id.credential,
+        "it names the principal's org"
+    );
+    assert!(matches!(
+        *event,
+        AuthorityEvent::Revocation {
+            target: RevocationTarget::Device { device, .. },
+            ..
+        } if device == erin_spare.device
+    ));
+    assert!(
+        before < 128 && after >= 256,
+        "the revocation passed the queued deliveries ({before} before it, {after} after)"
+    );
+    alice.close().await;
+    erin.close().await;
+    a.stop().await;
+}
+
+/// Route headers and message IDs (FED-18.7-ROUTING), against a scripted peer F. As Dave's home
+/// broker F forwards his message, and A sequences it; the same message ID again, even carrying
+/// another frame, gets the first answer and sequences nothing; a route already through A (a
+/// loop), one with no hops left, one not ending at its sender and an over-long one are dropped.
+/// As a sequencer F is asked to locate a space, gets Alice's forwarded request with A's route,
+/// and delivers to her: each message ID once, never along a looping or spent route, and only to
+/// a device whose session forwarded to F; when F ends her proxied pairing, her session ends.
+async fn routing(env: Env) {
+    let f_org = Org::new(false);
+    let (a_site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let alice_id = env.org.identity();
+    let erin_id = env.org.identity();
+    let dave = f_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
+    let space = create_space(&mut alice).await;
+    let added = add_members(&mut alice, space, 0, &[&dave]).await;
+    resume(&mut alice, space, 0).await;
+    items_through(&mut alice, added, WAIT).await;
+
+    let home = SessionId::from_bytes(random16());
+    let send = |corr: u64, body: &[u8]| {
+        Frame::wrap(corr, &message(&dave, space, 1, &Spec::text(), body)).unwrap()
+    };
+    fake.send(&forwarded(
+        1,
+        route(fake.id, 1),
+        home,
+        &dave,
+        send(11, b"once"),
+    ))
+    .await;
+    let first = response(&mut fake, 1).await;
+    let accepted: SendAccepted = open_or_refusal(&first[0]).unwrap();
+    accepted.annotation.verify(&a.key).unwrap();
+    fake.send(&forwarded(
+        2,
+        route(fake.id, 1),
+        home,
+        &dave,
+        send(12, b"twice"),
+    ))
+    .await;
+    assert_eq!(
+        response(&mut fake, 2).await,
+        first,
+        "a duplicate gets the first answer"
+    );
+
+    let a_id = a_site.id();
+    let stranger =
+        BrokerId::from_key(&SigningKey::generate(&mut OsRng, KeyClass::Broker).verifying_key());
+    let bad_routes = [
+        (
+            3,
+            Route {
+                message: [3; 32],
+                path: vec![a_id, fake.id],
+                hops_left: MAX_HOPS,
+            },
+        ),
+        (
+            4,
+            Route {
+                message: [4; 32],
+                path: vec![fake.id],
+                hops_left: 0,
+            },
+        ),
+        (
+            5,
+            Route {
+                message: [5; 32],
+                path: vec![stranger],
+                hops_left: MAX_HOPS,
+            },
+        ),
+        (
+            6,
+            Route {
+                message: [6; 32],
+                path: [vec![stranger; 8], vec![fake.id]].concat(),
+                hops_left: MAX_HOPS,
+            },
+        ),
+    ];
+    for (id, route) in bad_routes {
+        fake.send(&forwarded(id, route, home, &dave, send(20 + id, b"looped")))
+            .await;
+    }
+    unanswered(&mut fake, &[3, 4, 5, 6], QUIET).await;
+    let seen = items(&mut alice, 3, QUIET).await;
+    assert_eq!(seen.len(), 1, "one message sequenced: {seen:?}");
+    assert_eq!(seen[0].seq(), accepted.annotation.statement.seq.0);
+    assert_eq!(seen[0].body().unwrap(), b"once");
+
+    // F as the sequencer of a space A does not have.
+    let remote = SpaceId::from_bytes(random16());
+    let remote_resume = SessionResume {
+        cursors: vec![Cursor {
+            space: remote,
+            after: Seq(0),
+        }],
+    };
+    let (reply, alice_home) = tokio::join!(alice.call(&remote_resume), async {
+        let mut located = false;
+        loop {
+            match fake.recv(WAIT).await.expect("A asks F") {
+                PeerMessage::Locate { id, space } => {
+                    assert_eq!(space, remote);
+                    fake.send(&PeerMessage::Located { id, found: true }).await;
+                    located = true;
+                }
+                PeerMessage::Request {
+                    id,
+                    route,
+                    session,
+                    origin,
+                    frame,
+                } => {
+                    assert!(located, "located first");
+                    assert_eq!(route.path, vec![a_id], "the route names A");
+                    assert_eq!(route.hops_left, MAX_HOPS);
+                    assert_eq!(origin.certificate, alice_id.certificate);
+                    assert_eq!(origin.credential, alice_id.credential);
+                    let accepted = Frame::wrap(frame.corr, &Accepted { seq: None }).unwrap();
+                    fake.send(&PeerMessage::Response {
+                        id,
+                        frames: vec![accepted],
+                    })
+                    .await;
+                    return session;
+                }
+                _ => {}
+            }
+        }
+    });
+    open_or_refusal::<Accepted>(&reply).unwrap();
+    assert_eq!(alice_home, alice.session);
+
+    let deliver = |device, message: u8, path: Vec<BrokerId>, hops_left: u8, marker: u64| {
+        PeerMessage::Deliver {
+            route: Route {
+                message: [message; 32],
+                path,
+                hops_left,
+            },
+            device,
+            frame: Frame::wrap(
+                0,
+                &Accepted {
+                    seq: Some(Seq(marker)),
+                },
+            )
+            .unwrap(),
+        }
+    };
+    let f = fake.id;
+    for message in [
+        deliver(alice_id.device, 41, vec![f], MAX_HOPS, 1),
+        deliver(alice_id.device, 41, vec![f], MAX_HOPS, 1),
+        deliver(alice_id.device, 42, vec![a_id, f], MAX_HOPS, 2),
+        deliver(alice_id.device, 43, vec![f], 0, 3),
+        deliver(erin_id.device, 44, vec![f], MAX_HOPS, 4),
+        deliver(alice_id.device, 45, vec![f], MAX_HOPS, 5),
+    ] {
+        fake.send(&message).await;
+    }
+    let mut markers = Vec::new();
+    while let Some(frame) = alice.next(QUIET).await {
+        if let Ok(accepted) = frame.open::<Accepted>() {
+            markers.extend(accepted.seq.map(|seq| seq.0));
+        }
+    }
+    assert_eq!(
+        markers,
+        vec![1, 5],
+        "once each, never along a loop or spent route"
+    );
+    assert!(
+        erin.next(QUIET).await.is_none(),
+        "nothing for a device that never forwarded to F"
+    );
+
+    fake.send(&PeerMessage::Ended {
+        device: alice_id.device,
+        session: alice_home,
+    })
+    .await;
+    assert_eq!(
+        alice.ended(WAIT).await,
+        Some(Some(Outcome::TargetUnavailable)),
+        "her proxied pairing ended, so her session ends and she resumes from her cursors"
+    );
+    erin.close().await;
+    a.stop().await;
+}
+
+/// A child request whose parent another broker sequenced (AUTH-6.4-ANCESTRY): Bob's child, sent
+/// at B in his own space, names Alice's root request sequenced at A; B accepts it with the
+/// parent's annotation signed by A and the parent's header, and refuses it without that proof,
+/// with an annotation signed by an unpinned key, with the receipt of another request, or with a
+/// wrong hop count.
+async fn cross_broker_ancestry(env: Env) {
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let alice_space = create_space(&mut alice).await;
+    let bob_space = create_space(&mut bob).await;
+
+    let root = Spec::request(EffectClass::E1);
+    let root_message = message(&alice_id, alice_space, 0, &root, b"root");
+    let parent_header = root_message.header.clone();
+    let accepted: SendAccepted = open_or_refusal(&alice.call(&root_message).await).unwrap();
+    let other = Spec::request(EffectClass::E1);
+    let other_message = message(&alice_id, alice_space, 0, &other, b"other");
+    let other_accepted: SendAccepted = open_or_refusal(&alice.call(&other_message).await).unwrap();
+
+    let child = |hops: u32| {
+        let mut spec = Spec::request(EffectClass::E1);
+        spec.parent = Some((root.request, parent_header.statement.ancestry_digest, hops));
+        message(&bob_id, bob_space, 0, &spec, b"child")
+    };
+    let proof = ParentProof {
+        annotation: accepted.annotation.clone(),
+        header: parent_header.clone(),
+    };
+
+    assert_eq!(
+        refused(&bob.call(&child(0)).await),
+        Outcome::PolicyDenied,
+        "without the parent's receipt"
+    );
+    let forged = ParentProof {
+        annotation: Signed::sign(
+            accepted.annotation.statement.clone(),
+            &SigningKey::generate(&mut OsRng, KeyClass::Broker),
+        )
+        .unwrap(),
+        header: parent_header.clone(),
+    };
+    let mismatched = ParentProof {
+        annotation: other_accepted.annotation.clone(),
+        header: parent_header.clone(),
+    };
+    for (what, parent) in [
+        ("forged", forged),
+        ("another request's receipt", mismatched),
+    ] {
+        let reply = bob
+            .call(&ChildSend {
+                message: child(0),
+                parent,
+            })
+            .await;
+        assert_eq!(refused(&reply), Outcome::PolicyDenied, "{what}");
+    }
+    let reply = bob
+        .call(&ChildSend {
+            message: child(1),
+            parent: proof.clone(),
+        })
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::PolicyDenied,
+        "hop count must be parent + 1"
+    );
+    let reply = bob
+        .call(&ChildSend {
+            message: child(0),
+            parent: proof,
+        })
+        .await;
+    let child_accepted: SendAccepted = open_or_refusal(&reply).unwrap();
+    child_accepted
+        .annotation
+        .verify(&pair.b.key)
+        .expect("sequenced by B, its space's sequencer");
+
+    alice.close().await;
+    bob.close().await;
+    pair.stop().await;
+}
