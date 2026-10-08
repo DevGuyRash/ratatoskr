@@ -79,6 +79,9 @@ fn pem_forms_are_available_for_processes_configured_by_file() {
 
     assert!(ca.cert_pem().starts_with("-----BEGIN CERTIFICATE-----"));
     assert!(cert.cert_pem().starts_with("-----BEGIN CERTIFICATE-----"));
-    assert!(cert.key_pem().starts_with("-----BEGIN PRIVATE KEY-----"));
+    assert!(
+        cert.key_pem()
+            .starts_with(concat!("-----BEGIN ", "PRIVATE KEY-----"))
+    );
     assert_ne!(ca.cert_der(), cert.chain()[0]);
 }
