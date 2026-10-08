@@ -29,6 +29,8 @@ on_both! {
     revocations_take_effect_at_peers_and_survive_a_partition => revocation_propagation;
     revocations_cross_a_saturated_link_ahead_of_queued_traffic => revocation_priority;
     route_headers_stop_loops_and_each_message_id_counts_once => routing;
+    a_forwarding_broker_carries_a_space_between_brokers_that_do_not_peer => relayed_space;
+    a_forwarding_broker_keeps_the_route_rules => relay_routes;
     a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
     broker_processes_federate_from_their_configuration => configured_processes;
     the_peer_listener_bounds_its_connections => peer_listener_bound;
@@ -273,6 +275,7 @@ async fn priority_lane_full(env: Env) {
     fake.send(&forwarded(
         1,
         route(fake.id, 1),
+        space,
         SessionId::from_bytes(random16()),
         &dave,
         resume,
@@ -383,10 +386,11 @@ async fn expired_credential(env: Env) {
     a.stop().await;
 }
 
-/// A request the scripted peer forwards for `origin`'s home session `home`.
+/// A request for `space` the scripted peer forwards for `origin`'s home session `home`.
 fn forwarded(
     id: u64,
     route: Route,
+    space: SpaceId,
     home: SessionId,
     origin: &Identity,
     frame: Frame,
@@ -394,6 +398,7 @@ fn forwarded(
     PeerMessage::Request {
         id,
         route,
+        space,
         session: home,
         origin: Box::new(Origin {
             certificate: origin.certificate.clone(),
@@ -413,6 +418,15 @@ fn route(from: BrokerId, message: u8) -> Route {
 
 /// The frames of the response to request `id`, skipping anything else the broker sends.
 async fn response(fake: &mut FakePeer, id: u64) -> Vec<Frame> {
+    response_keeping(fake, id, &mut Vec::new()).await
+}
+
+/// [`response`], keeping the deliveries that arrive meanwhile in `delivered`.
+async fn response_keeping(
+    fake: &mut FakePeer,
+    id: u64,
+    delivered: &mut Vec<PeerMessage>,
+) -> Vec<Frame> {
     loop {
         match fake.recv(WAIT).await {
             Some(PeerMessage::Response {
@@ -421,6 +435,7 @@ async fn response(fake: &mut FakePeer, id: u64) -> Vec<Frame> {
             }) if answered == id => {
                 return frames;
             }
+            Some(message @ PeerMessage::Deliver { .. }) => delivered.push(message),
             Some(_) => {}
             None => panic!("no response to request {id}"),
         }
@@ -721,7 +736,7 @@ async fn revocation_priority(env: Env) {
         },
     )
     .unwrap();
-    fake.send(&forwarded(1, route(fake.id, 1), home, &dave, resume))
+    fake.send(&forwarded(1, route(fake.id, 1), space, home, &dave, resume))
         .await;
     let frames = response(&mut fake, 1).await;
     assert!(
@@ -813,6 +828,7 @@ async fn routing(env: Env) {
     fake.send(&forwarded(
         1,
         route(fake.id, 1),
+        space,
         home,
         &dave,
         send(11, b"once"),
@@ -824,6 +840,7 @@ async fn routing(env: Env) {
     fake.send(&forwarded(
         2,
         route(fake.id, 1),
+        space,
         home,
         &dave,
         send(12, b"twice"),
@@ -873,8 +890,15 @@ async fn routing(env: Env) {
         ),
     ];
     for (id, route) in bad_routes {
-        fake.send(&forwarded(id, route, home, &dave, send(20 + id, b"looped")))
-            .await;
+        fake.send(&forwarded(
+            id,
+            route,
+            space,
+            home,
+            &dave,
+            send(20 + id, b"looped"),
+        ))
+        .await;
     }
     unanswered(&mut fake, &[3, 4, 5, 6], QUIET).await;
     let seen = items(&mut alice, 3, QUIET).await;
@@ -894,19 +918,26 @@ async fn routing(env: Env) {
         let mut located = false;
         loop {
             match fake.recv(WAIT).await.expect("A asks F") {
-                PeerMessage::Locate { id, space } => {
+                PeerMessage::Locate { id, space, path } => {
                     assert_eq!(space, remote);
-                    fake.send(&PeerMessage::Located { id, found: true }).await;
+                    assert_eq!(path, vec![a_id], "asked by A");
+                    fake.send(&PeerMessage::Located {
+                        id,
+                        relays: Some(0),
+                    })
+                    .await;
                     located = true;
                 }
                 PeerMessage::Request {
                     id,
                     route,
+                    space,
                     session,
                     origin,
                     frame,
                 } => {
                     assert!(located, "located first");
+                    assert_eq!(space, remote);
                     assert_eq!(route.path, vec![a_id], "the route names A");
                     assert_eq!(route.hops_left, MAX_HOPS);
                     assert_eq!(origin.certificate, alice_id.certificate);
@@ -982,6 +1013,307 @@ async fn routing(env: Env) {
     );
     erin.close().await;
     a.stop().await;
+}
+
+/// A home broker reaches the sequencer of a space through a forwarding broker when the two do
+/// not peer (FED-18.7-ROUTING, §18.7): Q sequences Alice's space and H homes Bob; only R peers
+/// with both, and Q pins R to speak for Bob's org. Bob's requests reach Q through R and Q's
+/// deliveries reach Bob through R, each item once and annotated by Q. A revocation of Bob's
+/// phone at H reaches Q through R, and Q commits it. When R goes down, Bob's session, which R
+/// carried, ends, and he resumes from his cursors.
+async fn relayed_space(env: Env) {
+    let ca = PeerCa::new();
+    let b_org = Org::new(false);
+    let r_org = Org::new(false);
+    let q_site = Site::main(&env, &ca, "q.peers.test", env.org.id, "q.example");
+    let r_site = Site::other(&env, &ca, "r.peers.test", r_org.id, "r.example").await;
+    let h_site = Site::other(&env, &ca, "h.peers.test", b_org.id, "h.example").await;
+    let options = || Start {
+        trust: Some(vec![
+            env.org.anchor.clone(),
+            b_org.anchor.clone(),
+            r_org.anchor.clone(),
+        ]),
+        ..Start::default()
+    };
+    let mut r_at_q = r_site.as_peer(&ca);
+    r_at_q.orgs.insert(b_org.id);
+    let q = q_site.start(&env, vec![r_at_q], options()).await;
+    let r = r_site
+        .start(
+            &env,
+            vec![q_site.as_peer(&ca), h_site.as_peer(&ca)],
+            options(),
+        )
+        .await;
+    let h = h_site
+        .start(&env, vec![r_site.as_peer(&ca)], options())
+        .await;
+    wait_peered(&q, r_site.id()).await;
+    wait_peered(&r, q_site.id()).await;
+    wait_peered(&r, h_site.id()).await;
+    wait_peered(&h, r_site.id()).await;
+
+    let alice_id = env.org.identity();
+    let bob_id = b_org.identity();
+    let phone_id = b_org.device_of(bob_id.principal);
+    let mut alice = Client::connect(q.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(h.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+
+    let from_alice = send_text(&mut alice, space, 1, b"from alice").await;
+    let seq = from_alice.annotation.statement.seq.0;
+    let got = items_through(&mut bob, seq, WAIT).await;
+    assert_seqs(&got, &q.key, &[seq]);
+    assert_eq!(got[0].body().unwrap(), b"from alice");
+    let from_bob = send_text(&mut bob, space, 1, b"from bob").await;
+    from_bob.annotation.verify(&q.key).expect("sequenced by Q");
+    let bob_seq = from_bob.annotation.statement.seq.0;
+    assert_eq!(bob_seq, seq + 1);
+    for client in [&mut alice, &mut bob] {
+        let got = items_through(client, bob_seq, WAIT).await;
+        let last = got.last().expect("Bob's message arrives");
+        assert_eq!(last.seq(), bob_seq);
+        assert_eq!(last.body().unwrap(), b"from bob");
+        last.annotation().verify(&q.key).unwrap();
+    }
+    assert!(
+        items(&mut bob, 1, QUIET).await.is_empty(),
+        "each item reaches Bob once"
+    );
+
+    let ack: AuthorityAck =
+        open_or_refusal(&bob.call(&revoke_device(&bob_id, &phone_id)).await).unwrap();
+    assert!(!ack.deduplicated);
+    await_events(&env, &q_site.stores, &bob_id, 1).await;
+
+    r.stop().await;
+    assert_eq!(
+        bob.ended(WAIT).await,
+        Some(Some(Outcome::TargetUnavailable)),
+        "a session whose requests a lost forwarding broker carried ends"
+    );
+    alice.close().await;
+    q.stop().await;
+    h.stop().await;
+}
+
+/// A forwarding broker keeps the route rules (AT-FED-9): A relays the requests a scripted peer
+/// F forwards for Dave, homed at F, to B, which sequences Bob's space, and B's deliveries back
+/// to F, extending the path and spending a hop each time; the same message ID again gets the
+/// first answer and B sequences it once. A request whose route already passed through B (a
+/// loop: A's only way on is back to B) and one with no hop left for B are refused at A and
+/// never reach B. When F ends Dave's pairing, A passes it on and B's deliveries to him stop.
+async fn relay_routes(env: Env) {
+    let ca = PeerCa::new();
+    let b_org = Org::new(false);
+    let f_org = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
+    let key = FakePeer::key_below(a_site.id());
+    let cert = ca.issue("f.peers.test");
+    let f_at_a = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [f_org.id].into(),
+        handle_domains: BTreeSet::new(),
+    };
+    let options = || Start {
+        trust: Some(vec![
+            env.org.anchor.clone(),
+            b_org.anchor.clone(),
+            f_org.anchor.clone(),
+        ]),
+        ..Start::default()
+    };
+    let mut a_at_b = a_site.as_peer(&ca);
+    a_at_b.orgs.insert(f_org.id);
+    let a = a_site
+        .start(&env, vec![b_site.as_peer(&ca), f_at_a], options())
+        .await;
+    let b = b_site.start(&env, vec![a_at_b], options()).await;
+    let mut fake = FakePeer::connect(&a_site, &ca, &cert, key, None).await;
+    wait_peered(&a, fake.id).await;
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+
+    let bob_id = b_org.identity();
+    let dave = f_org.identity();
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let space = create_space(&mut bob).await;
+    let added = add_members(&mut bob, space, 0, &[&dave]).await;
+    resume(&mut bob, space, 0).await;
+    items_through(&mut bob, added, WAIT).await;
+
+    let home = SessionId::from_bytes(random16());
+    let mut deliveries = Vec::new();
+    let a_id = a_site.id();
+    let b_id = b_site.id();
+    let resume_frame = Frame::wrap(
+        10,
+        &SessionResume {
+            cursors: vec![Cursor {
+                space,
+                after: Seq(0),
+            }],
+        },
+    )
+    .unwrap();
+    fake.send(&forwarded(
+        1,
+        route(fake.id, 1),
+        space,
+        home,
+        &dave,
+        resume_frame,
+    ))
+    .await;
+    open_or_refusal::<Accepted>(&response_keeping(&mut fake, 1, &mut deliveries).await[0]).unwrap();
+
+    let send = |corr: u64, body: &[u8]| {
+        Frame::wrap(corr, &message(&dave, space, 1, &Spec::text(), body)).unwrap()
+    };
+    fake.send(&forwarded(
+        2,
+        route(fake.id, 2),
+        space,
+        home,
+        &dave,
+        send(11, b"relayed"),
+    ))
+    .await;
+    let first = response_keeping(&mut fake, 2, &mut deliveries).await;
+    let accepted: SendAccepted = open_or_refusal(&first[0]).unwrap();
+    accepted.annotation.verify(&b.key).expect("sequenced by B");
+    fake.send(&forwarded(
+        3,
+        route(fake.id, 2),
+        space,
+        home,
+        &dave,
+        send(12, b"again"),
+    ))
+    .await;
+    assert_eq!(
+        response_keeping(&mut fake, 3, &mut deliveries).await,
+        first,
+        "a duplicate gets the first answer"
+    );
+
+    // A loop: the route claims to have come from B, A's only way on. A refuses at once rather
+    // than passing it on (B would drop it, leaving A waiting out its answer time).
+    let refusing = tokio::time::Instant::now();
+    fake.send(&forwarded(
+        4,
+        Route {
+            message: [4; 32],
+            path: vec![b_id, fake.id],
+            hops_left: MAX_HOPS - 1,
+        },
+        space,
+        home,
+        &dave,
+        send(13, b"looped"),
+    ))
+    .await;
+    assert_eq!(
+        refused(&response_keeping(&mut fake, 4, &mut deliveries).await[0]),
+        Outcome::TargetUnavailable
+    );
+    // No hop left for B.
+    fake.send(&forwarded(
+        5,
+        Route {
+            message: [5; 32],
+            path: vec![fake.id],
+            hops_left: 1,
+        },
+        space,
+        home,
+        &dave,
+        send(14, b"spent"),
+    ))
+    .await;
+    assert_eq!(
+        refused(&response_keeping(&mut fake, 5, &mut deliveries).await[0]),
+        Outcome::TargetUnavailable
+    );
+    assert!(
+        refusing.elapsed() < Duration::from_secs(10),
+        "refused at A, not after waiting on B ({:?})",
+        refusing.elapsed()
+    );
+
+    let seen = items_through(&mut bob, accepted.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(seen.len(), 1, "B sequenced one message: {seen:?}");
+    assert_eq!(seen[0].seq(), accepted.annotation.statement.seq.0);
+    assert_eq!(seen[0].body().unwrap(), b"relayed");
+    assert!(
+        items(&mut bob, 1, QUIET).await.is_empty(),
+        "nothing else was sequenced"
+    );
+
+    // B's deliveries reach F through A: the path names B then A, with a hop spent.
+    let relayed = accepted.annotation.statement.seq.0;
+    let delivered_seqs = |deliveries: &[PeerMessage]| -> Vec<u64> {
+        let mut seqs = Vec::new();
+        for message in deliveries {
+            if let PeerMessage::Deliver {
+                route,
+                device,
+                frame,
+            } = message
+            {
+                assert_eq!(*device, dave.device);
+                assert_eq!(route.path, vec![b_id, a_id]);
+                assert_eq!(route.hops_left, MAX_HOPS - 1);
+                if let Some(item) = Item::from_frame(frame) {
+                    seqs.push(item.seq());
+                }
+            }
+        }
+        seqs
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !delivered_seqs(&deliveries).contains(&relayed) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match fake.recv(remaining).await {
+            Some(message) => deliveries.push(message),
+            None => break,
+        }
+    }
+    // Anything delivered twice would follow soon after.
+    while let Some(message) = fake.recv(QUIET).await {
+        deliveries.push(message);
+    }
+    let delivered = delivered_seqs(&deliveries);
+    let mut once = delivered.clone();
+    once.dedup();
+    assert_eq!(once, delivered, "each delivery once: {delivered:?}");
+    assert!(
+        delivered.contains(&relayed),
+        "Dave's own message comes back: {delivered:?}"
+    );
+
+    fake.send(&PeerMessage::Ended {
+        device: dave.device,
+        session: home,
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+    send_text(&mut bob, space, 1, b"after the end").await;
+    while let Some(message) = fake.recv(QUIET).await {
+        assert!(
+            !matches!(message, PeerMessage::Deliver { .. }),
+            "nothing for a pairing that ended: {message:?}"
+        );
+    }
+    bob.close().await;
+    drop(fake);
+    a.stop().await;
+    b.stop().await;
 }
 
 /// A child request whose parent another broker sequenced (AUTH-6.4-ANCESTRY): Bob's child, sent

@@ -222,10 +222,12 @@ where
     Ok(())
 }
 
-/// Every revocation of a principal this broker homes (an org no peer homes), with the
-/// principal's credential, to send a peer whose link just came up.
-pub(crate) async fn homed_revocations<P, J>(
+/// Every revocation this broker holds (of its own principals, and those peers relayed to it)
+/// except those of a principal of one of `excluded`, the orgs the receiving peer speaks for,
+/// with the principal's credential: what a peer whose link just came up is sent again.
+pub(crate) async fn revocations_except<P, J>(
     shared: &Arc<Shared<P, J>>,
+    excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
 ) -> Vec<(
     rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     AuthorityEvent,
@@ -251,11 +253,7 @@ where
         else {
             continue;
         };
-        if shared
-            .federation
-            .as_ref()
-            .is_some_and(|federation| federation.home_of(credential.statement.org).is_some())
-        {
+        if excluded.contains(&credential.statement.org) {
             continue;
         }
         let mut position = 1;

@@ -1268,12 +1268,12 @@ where
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
-    // A request for a space a peer sequences goes to that peer (§18.1); a proxied session's
-    // requests are never forwarded again (peering is direct).
-    if let Some(peer) = remote_target(shared, session, &frame).await
+    // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
+    // session's requests are never forwarded again (forwarding brokers relay below sessions).
+    if let Some((peer, space)) = remote_target(shared, session, &frame).await
         && let Some(federation) = &shared.federation
     {
-        return federation.forward(peer, session, frame).await;
+        return federation.forward(peer, space, session, frame).await;
     }
     match (cap.as_str(), op.as_str()) {
         (caps::SIGNATURE_BINDING, core_ops::SEND) => {
@@ -1401,7 +1401,7 @@ where
                     && let Some(federation) = &shared.federation
                 {
                     let frame = Frame::wrap(frame.corr, &Receipts { receipts })?;
-                    federation.forward(peer, session, frame).await?;
+                    federation.forward(peer, space, session, frame).await?;
                     continue;
                 }
                 let handle = handle(shared, space);
@@ -1429,18 +1429,26 @@ where
             if resume.cursors.len() > 1_024 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            let mut remote: BTreeMap<rtk_proto::BrokerId, Vec<Cursor>> = BTreeMap::new();
+            // Each remote space's cursor goes toward its own sequencer, which a forwarding
+            // broker may stand before.
+            let mut remote: Vec<(rtk_proto::BrokerId, Cursor)> = Vec::new();
             let mut local = Vec::new();
             for cursor in resume.cursors {
                 match remote_space(shared, session, cursor.space).await {
-                    Some(peer) => remote.entry(peer).or_default().push(cursor),
+                    Some(peer) => remote.push((peer, cursor)),
                     None => local.push(cursor),
                 }
             }
             if let Some(federation) = &shared.federation {
-                for (peer, cursors) in remote {
-                    let frame = Frame::wrap(frame.corr, &SessionResume { cursors })?;
-                    for answer in federation.forward(peer, session, frame).await? {
+                for (peer, cursor) in remote {
+                    let space = cursor.space;
+                    let frame = Frame::wrap(
+                        frame.corr,
+                        &SessionResume {
+                            cursors: vec![cursor],
+                        },
+                    )?;
+                    for answer in federation.forward(peer, space, session, frame).await? {
                         if answer.open::<wire::Accepted>().is_err() {
                             return Ok(vec![answer]);
                         }
@@ -1606,8 +1614,9 @@ where
     }
 }
 
-/// The peer sequencing `space`, when this broker does not and a peer does (never for a
-/// proxied session: peering is direct).
+/// The peer through which this broker reaches `space`'s sequencer, when this broker does not
+/// sequence it and a peer reaches it (never for a proxied session: a forwarding broker relays
+/// below sessions).
 async fn remote_space<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
@@ -1624,12 +1633,13 @@ where
     federation.locate(space).await
 }
 
-/// The peer a single-space request is for, when a peer sequences its space.
+/// The peer a single-space request goes to and its space, when a peer reaches the space's
+/// sequencer.
 async fn remote_target<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     frame: &Frame,
-) -> Option<rtk_proto::BrokerId>
+) -> Option<(rtk_proto::BrokerId, SpaceId)>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1701,7 +1711,7 @@ where
         }
         _ => return None,
     };
-    remote_space(shared, session, space).await
+    Some((remote_space(shared, session, space).await?, space))
 }
 
 /// The caller's rights in `space`, refusing a non-member with the uniform not-found.
