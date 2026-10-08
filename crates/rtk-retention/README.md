@@ -2,6 +2,8 @@
 
 This crate implements the deterministic decisions for PRD §6.7, §6.10, §8 and §9. It uses `rtk-types` IDs, times, burn/retention classes, bounds and outcomes, `rtk-proto` signed wire records and RCE, and `rtk-crypto` signatures and franking. It performs no I/O, reads no clock and obtains no ambient randomness. Drivers pass sequencer time and authenticated inputs. The implementation introduces no dependency on another decision crate.
 
+`derivatives::burned_citation` renders the §8.7 sentence with the authenticated authority display name supplied by the caller, or a `PrincipalId` when no name is available. It formats the supplied attestation timestamp as RFC 3339 UTC; timestamps outside that calendar's range use an exact duration from the Unix epoch. It never resolves identities or reads a clock. The statement remains an attestation of acceptance, not a claim that burned evidence can be re-verified.
+
 ## Integration order
 
 1. At policy creation, construct `policy::Envelope`, validate every permitted trigger with `validate_allowed`, and validate the default with `validate_default`. Publish `RetentionDisclosure` before admission and on each policy generation. `Ceiling::Default` distinguishes an unspecified ceiling from an explicitly infinite one; only burn-enabled spaces get the C1 90-day default.

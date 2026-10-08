@@ -612,10 +612,40 @@ fn burned_acceptance_citation_is_exact() {
     assert_eq!(
         burned_citation(principal(1), time(42)),
         format!(
-            "attested by {} at 42; content no longer available.",
+            "attested by {} at 1970-01-01T00:00:00.042Z; content no longer available.",
             principal(1)
         )
     );
+}
+
+#[test]
+fn burned_citation_uses_the_authority_display_name_and_readable_utc_time() {
+    for (at, expected) in [
+        (0, "1970-01-01T00:00:00Z"),
+        (86_400_000, "1970-01-02T00:00:00Z"),
+        (951_782_400_000, "2000-02-29T00:00:00Z"),
+        (1_709_251_199_999, "2024-02-29T23:59:59.999Z"),
+    ] {
+        assert_eq!(
+            burned_citation("Alice (review authority)", time(at)),
+            format!(
+                "attested by Alice (review authority) at {expected}; content no longer available."
+            )
+        );
+    }
+    assert_eq!(
+        burned_citation("Alice", time(u64::MAX)),
+        "attested by Alice at Unix epoch + 213503982334 days 14:25:51.615; content no longer available."
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn burned_citation_is_total_for_injected_timestamps(at in proptest::prelude::any::<u64>()) {
+        let citation = burned_citation("review authority", time(at));
+        proptest::prop_assert!(citation.starts_with("attested by review authority at "));
+        proptest::prop_assert!(citation.ends_with("; content no longer available."));
+    }
 }
 
 #[test]
