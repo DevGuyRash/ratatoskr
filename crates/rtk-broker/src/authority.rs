@@ -294,10 +294,26 @@ where
     if submit.projection.principal != caller.principal {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    if submit.token.holder != caller.key.to_bytes()
+        || submit.token.audience != shared.broker_id().to_string()
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let token = rtk_policy::CapabilityToken::from_bytes(submit.token.bytes.clone())
+        .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+    token
+        .revocation_ids(submit.token.root)
+        .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
+    if submit.projection.principal != caller.principal {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
     let event = AuthorityEvent::ConsentFilterChange {
         principal: caller.principal,
         version: submit.version,
-        filter: encode(&submit.projection)?,
+        filter: encode(&crate::wire::ConsentFilterRecord {
+            projection: submit.projection.clone(),
+            token: submit.token.clone(),
+        })?,
     };
     let scope = event.scope();
     let lock = shared.scope_lock(scope);
@@ -330,7 +346,13 @@ where
             return Err(error);
         }
     };
-    consent.insert(caller.principal, Some(Arc::new(submit.projection)));
+    consent.insert(
+        caller.principal,
+        Some(Arc::new(crate::wire::ConsentFilterRecord {
+            projection: submit.projection,
+            token: submit.token,
+        })),
+    );
     Ok(ack(&outcome))
 }
 

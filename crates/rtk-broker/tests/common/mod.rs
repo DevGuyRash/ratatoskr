@@ -41,6 +41,59 @@ use rtk_types::{
     ClientClass, DeviceId, EffectClass, Generation, KeyCustody, Kind, OpClass, OrgId, Outcome,
     PrincipalId, RequestId, RetentionClass, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
 };
+
+/// Mint the Biscuit carried by a broker-enforced consent projection. The token is bound to the
+/// publishing device and broker audience, so tests exercise the same verifier path as a real
+/// endpoint instead of sending a bare manifest.
+pub fn consent_token(
+    identity: &Identity,
+    broker: BrokerId,
+    actions: &[rtk_proto::ConsentAction],
+) -> rtk_broker::wire::ConsentFilterToken {
+    let issuer = rtk_policy::CapabilityIssuer::from_bytes(&[42; 32]);
+    let rights = actions
+        .iter()
+        .map(|action| {
+            let name = match action {
+                rtk_proto::ConsentAction::Contact => "consent:contact",
+                rtk_proto::ConsentAction::Admission => "consent:admission",
+                rtk_proto::ConsentAction::Wake => "consent:wake",
+                rtk_proto::ConsentAction::Mention => "consent:mention",
+                rtk_proto::ConsentAction::ReplyNotification => "consent:reply-notification",
+                rtk_proto::ConsentAction::Dispatch => "consent:dispatch",
+                rtk_proto::ConsentAction::Secrets => "consent:secrets",
+                rtk_proto::ConsentAction::Derivatives => "consent:derivatives",
+                rtk_proto::ConsentAction::Observation => "consent:observation",
+                rtk_proto::ConsentAction::SpacePosture => "consent:space-posture",
+            };
+            rtk_policy::Right::new(name).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let audience = broker.to_string();
+    let claims = rtk_policy::CapabilityClaims::new(
+        identity.principal.to_string(),
+        audience.clone(),
+        identity.key.verifying_key().to_bytes(),
+        rights,
+        Timestamp::UNIX_EPOCH,
+        FAR,
+    );
+    let mut rng = rtk_crypto::SeededRng::from_u64(42);
+    let token = issuer
+        .mint(
+            &rtk_policy::OperationRegistry::core(),
+            Timestamp::UNIX_EPOCH,
+            &claims,
+            &mut rng,
+        )
+        .unwrap();
+    rtk_broker::wire::ConsentFilterToken {
+        bytes: token.to_bytes(),
+        root: issuer.root().unwrap(),
+        holder: identity.key.verifying_key().to_bytes(),
+        audience,
+    }
+}
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
