@@ -259,11 +259,19 @@ impl ReleaseBook {
                 .get_mut(id)
                 .ok_or_else(|| Error::denied("missing lineage"))?;
             l.ensure_active()?;
-            if l.reserve(release, source.slice, source.custodian, charge)
-                .is_err()
-            {
-                sealed = true;
-                break;
+            match l.reserve(release, source.slice, source.custodian, charge) {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::denied("release already owned by another record")),
+                Err(e)
+                    if e.outcome
+                        == (Outcome::BoundViolated {
+                            parameter: rtk_types::Param::QL,
+                        }) =>
+                {
+                    sealed = true;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
         let r = Record {

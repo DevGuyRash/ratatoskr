@@ -282,3 +282,54 @@ fn aborted_slot_emits_sealed_then_later_slots_continue() {
         .unwrap();
     assert_eq!(ledgers[&LineageId::from_bytes([1; 16])].spent_bits(), 3.0);
 }
+
+#[test]
+fn new_release_book_cannot_adopt_an_existing_debit() {
+    for consumed in [false, true] {
+        let mut l = ledger();
+        let id = l.id();
+        let release = ReleaseId([8; 16]);
+        l.reserve(
+            release,
+            SliceId([1; 16]),
+            CustodianId([1; 32]),
+            channel().charge().unwrap(),
+        )
+        .unwrap();
+        if consumed {
+            l.consume(release).unwrap();
+        }
+        let before = rtk_codec::to_vec(&l).unwrap();
+        let mut ledgers = BTreeMap::from([(id, l)]);
+        let mut book = ReleaseBook::default();
+        let cell = CellId([8; 16]);
+        book.create_cell(cell, Charge::bits(3).unwrap(), 1).unwrap();
+        assert!(
+            book.reserve(
+                cell,
+                1,
+                release,
+                channel(),
+                &BTreeSet::from([id]),
+                &sources(),
+                &mut ledgers
+            )
+            .is_err()
+        );
+        assert_eq!(rtk_codec::to_vec(&ledgers[&id]).unwrap(), before);
+        assert!(book.commit_command(release, 2, 0).is_err());
+        assert_eq!(
+            book.reserve(
+                cell,
+                1,
+                ReleaseId([9; 16]),
+                channel(),
+                &BTreeSet::from([id]),
+                &sources(),
+                &mut ledgers
+            )
+            .unwrap(),
+            Admission::Compute
+        );
+    }
+}
