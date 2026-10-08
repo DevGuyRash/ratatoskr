@@ -350,6 +350,10 @@ impl Sessions {
             liveness: liveness.clone(),
         });
         shared
+            .leases
+            .register_device(caller.device, session.id)
+            .await?;
+        shared
             .hub
             .register(
                 caller.device,
@@ -361,7 +365,15 @@ impl Sessions {
                 },
             )
             .await
-            .map_err(BrokerError::refused)?;
+            .map_err(|outcome| {
+                let shared = shared.clone();
+                let device = caller.device;
+                let id = session.id;
+                shared.tracker.spawn(async move {
+                    shared.leases.release_device(device, id).await;
+                });
+                BrokerError::refused(outcome)
+            })?;
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         live.retain(|_, s| s.expires > now && s.closer.reason().is_none());
         live.insert(session.id, session.clone());
@@ -484,11 +496,27 @@ impl Sessions {
             closer,
             liveness,
         };
+        if origin.is_none() {
+            shared
+                .leases
+                .register_device(caller.device, session.id)
+                .await?;
+        }
         match origin {
             Some(_) => shared.hub.register(caller.device, link).await,
             None => shared.hub.register_passive(caller.device, link),
         }
-        .map_err(BrokerError::refused)?;
+        .map_err(|outcome| {
+            if origin.is_none() {
+                let shared = shared.clone();
+                let device = caller.device;
+                let id = session.id;
+                shared.tracker.spawn(async move {
+                    shared.leases.release_device(device, id).await;
+                });
+            }
+            BrokerError::refused(outcome)
+        })?;
         self.live
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -516,6 +544,12 @@ impl Sessions {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session.id);
         shared.hub.unregister(session.caller.device, session.id);
+        let shared_task = shared.clone();
+        let device = session.caller.device;
+        let id = session.id;
+        shared.tracker.spawn(async move {
+            shared_task.leases.release_device(device, id).await;
+        });
         if session.origin.is_none()
             && let Some(federation) = &shared.federation
         {
