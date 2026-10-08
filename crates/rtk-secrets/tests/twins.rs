@@ -298,3 +298,18 @@ fn appendix_g_ten_thousand_independent_pairs_quarantine_geometrically() {
         );
     }
 }
+
+#[test]
+fn prepared_twin_call_survives_restart_and_refunds_only_explicit_unobserved_abort() {
+    let (mut gate, mut ledgers, mut charge) = setup();
+    gate.prepare(&charge, &mut ledgers).unwrap();
+    assert!(ledgers.values().all(|l| l.reserved_factor() == 2));
+    let bytes = rtk_codec::to_vec(&gate).unwrap();
+    let mut recovered: TwinGate = rtk_codec::from_slice(&bytes).unwrap();
+    assert!(recovered.prepare(&charge, &mut ledgers).is_err());
+    recovered.abort_unobserved(&mut ledgers).unwrap();
+    assert!(ledgers.values().all(|l| l.reserved_factor() == 1));
+    assert!(recovered.prepare(&charge, &mut ledgers).is_err());
+    charge.release = ReleaseId([2; 16]);
+    recovered.prepare(&charge, &mut ledgers).unwrap();
+}

@@ -213,6 +213,7 @@ impl ReleaseBook {
     }
     /// Reserve every lineage atomically. `extra` names a directly charged credential
     /// (a C2 predicate or charged MRA response) even when Λ is empty.
+    #[allow(clippy::too_many_arguments)] // Explicit transaction inputs, no ambient state.
     pub fn reserve(
         &mut self,
         cell: CellId,
@@ -305,6 +306,7 @@ impl ReleaseBook {
     }
     /// Commit the debit and observable in one anchored write, with a one-shot authorization
     /// for exactly these bytes. A retry adopts bytes; it never recomputes or recharges them.
+    #[allow(clippy::too_many_arguments)] // The commit binds fence, bytes and V authorization.
     pub fn commit(
         &mut self,
         release: ReleaseId,
@@ -358,10 +360,10 @@ impl ReleaseBook {
             r.bytes = Some(bytes);
             r.bucket = bucket;
         }
-        if let Some(c) = self.cells.get_mut(&cell) {
-            if c.barrier == Some(release) {
-                c.barrier = None;
-            }
+        if let Some(c) = self.cells.get_mut(&cell)
+            && c.barrier == Some(release)
+        {
+            c.barrier = None;
         }
         Ok(())
     }
@@ -428,10 +430,10 @@ impl ReleaseBook {
             r.aborted = true;
             r.sealed = true;
         }
-        if let Some(c) = self.cells.get_mut(&cell) {
-            if c.barrier == Some(release) {
-                c.barrier = None;
-            }
+        if let Some(c) = self.cells.get_mut(&cell)
+            && c.barrier == Some(release)
+        {
+            c.barrier = None;
         }
         Ok(())
     }

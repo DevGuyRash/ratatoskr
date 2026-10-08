@@ -361,6 +361,33 @@ impl TwinGate {
         self.pending = Some((charge.release, capacity));
         Ok(())
     }
+    /// Resolve a prepared call only after proving no projection or alarm was delivered.
+    /// Restart alone never refunds it: restore this gate and resume `compare`, or retain
+    /// the reservation until that proof exists. The call ID remains unusable forever.
+    pub fn abort_unobserved(
+        &mut self,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+    ) -> Result<()> {
+        let (release, capacity) = self
+            .pending
+            .ok_or_else(|| Error::denied("no pending twin call"))?;
+        let mut next = ledgers.clone();
+        for id in [self.pair.primary, self.pair.twin] {
+            next.get_mut(&id)
+                .ok_or_else(|| Error::denied("missing twin lineage"))?
+                .cancel_unobserved(alarm_id(release))?;
+        }
+        if capacity.factor() > 1 {
+            next.get_mut(&self.pair.primary)
+                .ok_or_else(|| Error::denied("missing primary lineage"))?
+                .cancel_unobserved(release)?;
+        }
+        *ledgers = next;
+        self.pending = None;
+        self.reissued = false;
+        self.completed.insert(release);
+        Ok(())
+    }
     /// The driver runs both requests concurrently, in injected random order on independent
     /// connections. Call only after reserving any declared identifier capacity; a successful
     /// comparison is a release decision, not an I/O or durability acknowledgment.
@@ -418,13 +445,10 @@ impl TwinGate {
                         mismatched.insert(name.clone());
                     }
                 }
-                FieldRule::Identifier {
-                    scheme,
-                    capacity: _,
-                } => {
-                    if scheme.conforms(a, recomputed.get(name).map(Vec::as_slice)) {
-                        fields.insert(name.clone());
-                    }
+                FieldRule::Identifier { scheme, .. }
+                    if scheme.conforms(a, recomputed.get(name).map(Vec::as_slice)) =>
+                {
+                    fields.insert(name.clone());
                 }
                 _ => {}
             }
