@@ -569,8 +569,9 @@ pub fn default_consent(
             let allowed = policy.is_some_and(|p| {
                 operation.is_some_and(|operation| p.operation_allow_list.contains(operation))
             });
-            let other_org_e3 =
-                world.operation_effect_class == Some(EffectClass::E3) && !sender_is_own_org;
+            let other_org_e3 = world.operation.is_some()
+                && world.operation_effect_class.unwrap_or(EffectClass::E3) == EffectClass::E3
+                && !sender_is_own_org;
             if other_org_e3 {
                 ConsentResult::Ask
             } else if allowed {

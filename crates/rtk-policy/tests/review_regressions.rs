@@ -77,6 +77,16 @@ fn f3_contact_and_admission_expire_and_foreign_e3_waits_for_approval() {
         ),
         ConsentResult::Ask
     );
+    world.operation_effect_class = None;
+    assert_eq!(
+        default_consent(
+            ConsentAction::Dispatch,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy)
+        ),
+        ConsentResult::Ask
+    );
 }
 
 #[test]
