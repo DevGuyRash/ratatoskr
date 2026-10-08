@@ -312,6 +312,156 @@ fn new_store(model: StoreModel, authority: Scope, evidence: Scope) -> SqliteHarn
     store
 }
 
+fn signed_attempt(claim: rtk_delivery::Claim, class: EffectClass) -> EvidenceEvent {
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(11), KeyClass::Device);
+    EvidenceEvent::Attempt(Box::new(
+        AttemptEvent::new(
+            Signed::sign(
+                AttemptRecord {
+                    attempt_id: AttemptId::from_bytes([82; 16]),
+                    effect_id: EffectId::from_bytes([83; 32]),
+                    request_id: claim.request_id,
+                    claim_generation: claim.claim_generation,
+                    effect_class: class,
+                    executor: claim.holder,
+                    time: Timestamp::from_millis(1),
+                    disclosure_ref: None,
+                    args_commitment: ArgsCommitment([84; 32]),
+                },
+                &signer,
+            )
+            .unwrap(),
+            None,
+            Default::default(),
+        )
+        .unwrap(),
+    ))
+}
+
+#[test]
+fn gap_marked_request_cannot_append_after_service_resumes() {
+    for class in [EffectClass::E2, EffectClass::E3] {
+        let (a, e) = scopes();
+        let mut store = new_store(StoreModel::Sqlite, a, e);
+        let now = Timestamp::from_millis(1);
+        let request = RequestId::from_bytes([81; 16]);
+        let claim = store
+            .acquire_claim(request, d(1), class, now, DurationMs::from_secs(60))
+            .unwrap();
+        let intact = store.journal(JournalKind::Evidence).clone();
+        let input = store.restore_input(None, Some(intact.head), now).unwrap();
+        let mut lost = intact.clone();
+        lost.available = false;
+        store.set_journal(JournalKind::Evidence, lost).unwrap();
+        assert!(matches!(
+            store.restart(&input).unwrap(),
+            RestoreDecision::FailClosed { .. }
+        ));
+        assert!(store.evidence_gap(request).unwrap());
+        store.set_journal(JournalKind::Evidence, intact).unwrap();
+        assert_eq!(store.restart(&input).unwrap(), RestoreDecision::Serve);
+        assert!(store.serving());
+        let result = store.commit_evidence(
+            lease(),
+            &signed_attempt(claim, class),
+            claim,
+            now,
+            CommitFault::None,
+        );
+        assert!(
+            matches!(result, Err(ref e) if e.outcome() == Outcome::OutcomeUnknown { reason: Some(UnknownReason::EvidenceGap) }),
+            "gap-marked attempt refused after service resumes: {result:?}"
+        );
+        assert!(store.journal(JournalKind::Evidence).entries.is_empty());
+    }
+}
+
+#[test]
+fn closed_claim_cannot_append_a_new_attempt() {
+    for class in [EffectClass::E2, EffectClass::E3] {
+        let (a, e) = scopes();
+        let mut store = new_store(StoreModel::Sqlite, a, e);
+        let now = Timestamp::from_millis(1);
+        let request = RequestId::from_bytes([81; 16]);
+        let claim = store
+            .acquire_claim(request, d(1), class, now, DurationMs::from_secs(60))
+            .unwrap();
+        store.close_claim(request, now).unwrap();
+        assert!(store.serving());
+        assert!(
+            store
+                .claims(now)
+                .unwrap()
+                .iter()
+                .any(|c| c.request == request && c.closed_at == Some(now))
+        );
+        let result = store.commit_evidence(
+            lease(),
+            &signed_attempt(claim, class),
+            claim,
+            now,
+            CommitFault::None,
+        );
+        assert!(
+            matches!(result, Err(ref e) if e.outcome() == Outcome::Fenced),
+            "closed claim attempt fenced: {result:?}"
+        );
+        assert!(store.journal(JournalKind::Evidence).entries.is_empty());
+    }
+}
+
+#[test]
+fn replay_refuses_a_journal_suffix_from_a_different_primary_history() {
+    let (a, e) = scopes();
+    let mut store = new_store(StoreModel::Sqlite, a, e);
+    store
+        .commit_authority(lease(), &revocation(), CommitFault::None)
+        .unwrap();
+    let original = store.applied_head(JournalKind::Authority).unwrap();
+    let backup = store.backup().unwrap();
+    let mut fork = JournalImage::empty(a, lease());
+    for n in [3, 4] {
+        let event = AuthorityEvent::Revocation {
+            id: RevocationId([n; 16]),
+            target: RevocationTarget::Principal(PrincipalId::from_bytes([1; 16])),
+            compromised_since: None,
+            at: Timestamp::from_millis(1),
+        };
+        let entry = JournalEntry::new(
+            a,
+            fork.head.position + 1,
+            lease().generation,
+            fork.head.hash,
+            event.dedup_key().unwrap(),
+            event.to_body().unwrap(),
+        )
+        .unwrap();
+        fork.head = entry.head();
+        fork.entries.push(entry);
+    }
+    assert!(
+        inspect(fork.clone(), original.position, Some(fork.head))
+            .unwrap()
+            .complete()
+    );
+    assert_ne!(fork.entries[0].head().hash, original.hash);
+    store.load_backup(&backup).unwrap();
+    store.set_journal(JournalKind::Authority, fork).unwrap();
+    let input = store
+        .restore_input(None, None, Timestamp::UNIX_EPOCH)
+        .unwrap();
+    let result = store.restart(&input);
+    assert!(
+        result.is_err(),
+        "replay refuses diverged primary history: {result:?}"
+    );
+    assert!(!store.serving());
+    assert_eq!(
+        store.applied_head(JournalKind::Authority).unwrap(),
+        original
+    );
+}
+
 #[test]
 fn every_evidence_crash_replays_the_signed_attempt_atomically() {
     for fault in [

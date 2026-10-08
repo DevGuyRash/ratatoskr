@@ -17,6 +17,30 @@ const RESTORE: &str = "crates/rtk-store/src/restore.rs";
 const APPLY: &str = "crates/rtk-store/src/apply.rs";
 const MUTATIONS: &[Mutation] = &[
     Mutation {
+        name: "S2",
+        path: APPLY,
+        function: "async fn apply_to_head",
+        from: "rtk_proto::verify_chain(&tx.head(), std::slice::from_ref(&entry))\n                .map_err(|e| StoreError::Invalid(e.to_string()))?;",
+        to: "let _ = &entry;",
+        criterion: "replay refuses diverged primary history",
+    },
+    Mutation {
+        name: "S6",
+        path: APPLY,
+        function: "async fn verify_evidence",
+        from: "&& tx.get(crate::evidence_gap_id(request)).await?.is_some()",
+        to: "&& false && tx.get(crate::evidence_gap_id(request)).await?.is_some()",
+        criterion: "gap-marked attempt refused after service resumes",
+    },
+    Mutation {
+        name: "S8",
+        path: APPLY,
+        function: "async fn verify_evidence",
+        from: "&& claim.closed_at.is_some()",
+        to: "&& false && claim.closed_at.is_some()",
+        criterion: "closed claim attempt fenced",
+    },
+    Mutation {
         name: "M10-holder",
         path: EFFECT,
         function: "pub fn check_fence",
@@ -215,6 +239,12 @@ fn mutation_probe() {
 }
 
 fn run_probe(copy: &Path, name: &str) {
+    let storage_test = match name {
+        "S2" => Some("replay_refuses_a_journal_suffix_from_a_different_primary_history"),
+        "S6" => Some("gap_marked_request_cannot_append_after_service_resumes"),
+        "S8" => Some("closed_claim_cannot_append_a_new_attempt"),
+        _ => None,
+    };
     let output = Command::new(env!("CARGO"))
         .current_dir(copy)
         .args([
@@ -225,11 +255,20 @@ fn run_probe(copy: &Path, name: &str) {
             "--features",
             "mutation-tests",
             "--test",
-            "mutations",
+            if storage_test.is_some() {
+                "storage_network"
+            } else {
+                "mutations"
+            },
             "--target-dir",
         ])
         .arg(copy.join("target"))
-        .args(["--", "--exact", "mutation_probe", "--nocapture"])
+        .args([
+            "--",
+            "--exact",
+            storage_test.unwrap_or("mutation_probe"),
+            "--nocapture",
+        ])
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_PROFILE_TEST_DEBUG", "0")
         .env("RTK_EXPECT_MUTATION", name)
@@ -239,6 +278,21 @@ fn run_probe(copy: &Path, name: &str) {
         .expect("run copied real machines");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    if storage_test.is_some() {
+        let mutation = MUTATIONS.iter().find(|m| m.name == name).unwrap();
+        assert!(
+            !output.status.success()
+                && stderr.contains(mutation.criterion)
+                && stdout.contains("1 failed"),
+            "{name} survived storage criterion '{}': {stdout}\n{stderr}",
+            mutation.criterion
+        );
+        eprintln!(
+            "{name}: rejected by storage criterion '{}'",
+            mutation.criterion
+        );
+        return;
+    }
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "{name}: {stdout}\n{stderr}"

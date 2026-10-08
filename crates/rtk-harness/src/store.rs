@@ -699,6 +699,17 @@ impl SqliteHarnessStore {
             Ok(next)
         })
     }
+    pub fn close_claim(&mut self, request: RequestId, now: Timestamp) -> Result<(), Error> {
+        self.ensure_serving()?;
+        self.runtime.block_on(async {
+            let mut tx = self.primary.sequenced(self.space()?, self.lease).await?;
+            let mut claim = tx.get_claim(request).await?.ok_or(StoreError::Fenced)?;
+            claim.closed_at = Some(now);
+            tx.put_claim(claim).await?;
+            tx.commit().await?;
+            Ok(())
+        })
+    }
     pub fn e1(&mut self, dedup: DedupKey, presented: Claim, now: Timestamp) -> Result<bool, Error> {
         self.ensure_serving()?;
         self.runtime.block_on(async {
