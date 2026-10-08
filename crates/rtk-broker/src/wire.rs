@@ -299,37 +299,6 @@ pub struct ConsentFilterSubmit {
     pub version: u64,
     /// The opted-in projection.
     pub projection: rtk_proto::ConsentManifest,
-    /// The Biscuit token issued for this projection. The broker verifies it with the same
-    /// capability engine used by endpoint policy evaluation; a plain manifest is not an
-    /// authority grant.
-    pub token: ConsentFilterToken,
-}
-
-/// Public transport fields for an attenuated broker consent token (§12.9). The token bytes are
-/// opaque to the wire and bounded by `rtk-policy`; the root, holder and audience bind it to the
-/// issuer, the publishing device and this broker.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsentFilterToken {
-    /// Canonical Biscuit bytes.
-    #[serde(with = "serde_bytes")]
-    pub bytes: Vec<u8>,
-    /// Biscuit root key.
-    pub root: rtk_policy::CapabilityRoot,
-    /// Holder key bound by the token.
-    pub holder: [u8; 32],
-    /// Audience bound by the token.
-    pub audience: String,
-}
-
-/// The journal payload for a published broker filter. Keeping the token beside the projection
-/// makes startup replay reconstruct the exact verifier input instead of re-deriving authority
-/// from a manifest alone.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ConsentFilterRecord {
-    /// Published projection.
-    pub projection: rtk_proto::ConsentManifest,
-    /// Biscuit transport fields.
-    pub token: ConsentFilterToken,
 }
 
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the

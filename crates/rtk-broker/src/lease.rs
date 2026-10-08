@@ -23,9 +23,9 @@ use std::sync::Mutex;
 
 #[cfg(feature = "postgres")]
 use rtk_env::Clock;
-use rtk_proto::{BrokerId, Scope, SessionId};
+use rtk_proto::{BrokerId, Scope};
 use rtk_store::SequencerLease;
-use rtk_types::{DeviceId, DurationMs, Generation, Outcome};
+use rtk_types::{DurationMs, Generation, Outcome};
 
 use crate::error::{BrokerError, BrokerResult};
 
@@ -70,8 +70,7 @@ impl Leases {
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         client
             .batch_execute(
-                "CREATE TABLE IF NOT EXISTS broker_leases(scope BYTEA PRIMARY KEY, generation BIGINT NOT NULL, holder BYTEA NOT NULL, expires_at BIGINT NOT NULL); \
-                 CREATE TABLE IF NOT EXISTS broker_live_devices(device BYTEA PRIMARY KEY, session BYTEA NOT NULL, broker BYTEA NOT NULL, expires_at BIGINT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS broker_leases(scope BYTEA PRIMARY KEY, generation BIGINT NOT NULL, holder BYTEA NOT NULL, expires_at BIGINT NOT NULL)",
             )
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
@@ -147,63 +146,6 @@ impl Leases {
         Ok(lease)
     }
 
-    /// Claim a live device slot across the PostgreSQL broker cluster. A second broker cannot
-    /// register the same device while the prior slot is fresh; a crashed holder is reclaimed
-    /// after the coordinator TTL. Single-node brokers use the in-process hub only.
-    pub async fn register_device(&self, device: DeviceId, session: SessionId) -> BrokerResult<()> {
-        match &self.backend {
-            Backend::Single => Ok(()),
-            #[cfg(feature = "postgres")]
-            Backend::Postgres { pool, ttl, clock } => {
-                let now = clock.now();
-                let expires = now.saturating_add(*ttl);
-                let client = pool
-                    .get()
-                    .await
-                    .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
-                let row = client
-                    .query_opt(
-                        "INSERT INTO broker_live_devices(device, session, broker, expires_at) VALUES ($1,$2,$3,$4) \
-                         ON CONFLICT (device) DO UPDATE SET session = EXCLUDED.session, broker = EXCLUDED.broker, expires_at = EXCLUDED.expires_at \
-                         WHERE broker_live_devices.expires_at <= $5 OR (broker_live_devices.broker = EXCLUDED.broker AND broker_live_devices.session = EXCLUDED.session) \
-                         RETURNING device",
-                        &[
-                            &device.as_bytes().as_slice(),
-                            &session.as_bytes().as_slice(),
-                            &self.holder.as_bytes().as_slice(),
-                            &to_i64(expires.as_millis())?,
-                            &to_i64(now.as_millis())?,
-                        ],
-                    )
-                    .await
-                    .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
-                if row.is_none() {
-                    return Err(BrokerError::refused(Outcome::DeviceDuplicate));
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Release this broker's live device slot after a clean session end.
-    pub async fn release_device(&self, device: DeviceId, session: SessionId) {
-        #[cfg(feature = "postgres")]
-        if let Backend::Postgres { pool, .. } = &self.backend {
-            if let Ok(client) = pool.get().await {
-                let _ = client
-                    .execute(
-                        "DELETE FROM broker_live_devices WHERE device = $1 AND broker = $2 AND session = $3",
-                        &[
-                            &device.as_bytes().as_slice(),
-                            &self.holder.as_bytes().as_slice(),
-                            &session.as_bytes().as_slice(),
-                        ],
-                    )
-                    .await;
-            }
-        }
-    }
-
     /// Renew every held lease; returns the scopes whose lease was lost. A single-node
     /// coordinator never loses its leases.
     pub async fn renew(&self) -> Vec<Scope> {
@@ -214,23 +156,6 @@ impl Leases {
                 self.renew_rows(pool, *ttl, clock.now()).await
             }
         };
-        #[cfg(feature = "postgres")]
-        if lost.is_empty()
-            && let Backend::Postgres { pool, ttl, clock } = &self.backend
-        {
-            let now = clock.now();
-            if let Ok(client) = pool.get().await
-                && let Ok(expires) = to_i64(now.saturating_add(*ttl).as_millis())
-                && let Ok(now) = to_i64(now.as_millis())
-            {
-                let _ = client
-                    .execute(
-                        "UPDATE broker_live_devices SET expires_at = $1 WHERE broker = $2 AND expires_at > $3",
-                        &[&expires, &self.holder.as_bytes().as_slice(), &now],
-                    )
-                    .await;
-            }
-        }
         if !lost.is_empty() {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             for scope in &lost {
@@ -253,13 +178,7 @@ impl Leases {
     ) -> Vec<Scope> {
         let mut lost = Vec::new();
         if rtk_env::failpoint!("lease.renew").is_err() {
-            return self
-                .held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .keys()
-                .filter_map(|scope| matches!(scope, Scope::Space(_)).then_some(*scope))
-                .collect();
+            return lost;
         }
         let held: Vec<(Scope, SequencerLease)> = self
             .held

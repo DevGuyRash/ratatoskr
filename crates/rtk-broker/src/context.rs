@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use rtk_env::Clock;
 use rtk_policy::OperationRegistry;
-use rtk_proto::{BrokerId, Scope};
+use rtk_proto::{BrokerId, ConsentManifest, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, OrgId, PrincipalId, SpaceId, Timestamp};
 use tokio_util::sync::CancellationToken;
@@ -61,7 +61,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) tracker: TaskTracker,
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
-    pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<crate::wire::ConsentFilterRecord>>>>,
+    pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<ConsentManifest>>>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) kt: crate::kt::KtLog,
@@ -132,7 +132,7 @@ where
     pub(crate) async fn consent_filter(
         &self,
         principal: PrincipalId,
-    ) -> BrokerResult<Option<Arc<crate::wire::ConsentFilterRecord>>> {
+    ) -> BrokerResult<Option<Arc<ConsentManifest>>> {
         if let Some(cached) = self
             .consent
             .lock()
@@ -148,9 +148,7 @@ where
         let filter = match stored {
             Some(bytes) => {
                 let (_version, filter): (u64, Vec<u8>) = decode(&bytes)?;
-                Some(Arc::new(decode::<crate::wire::ConsentFilterRecord>(
-                    &filter,
-                )?))
+                Some(Arc::new(decode::<ConsentManifest>(&filter)?))
             }
             None => None,
         };

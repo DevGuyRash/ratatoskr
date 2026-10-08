@@ -275,7 +275,6 @@ async fn serial_commit_points(env: Env) {
                 rules: Vec::new(),
                 issued_at: Timestamp::from_millis(now().as_millis() + i as u64),
             },
-            token: consent_token(&owner_ids[0], broker.broker_id(), &[]),
         };
         async move { client.call(&submit).await }
     });

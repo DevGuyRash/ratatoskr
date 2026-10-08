@@ -531,11 +531,6 @@ async fn consent_filters(env: Env) {
             .call(&ConsentFilterSubmit {
                 version: 1,
                 projection,
-                token: consent_token(
-                    &member_id,
-                    broker.broker_id(),
-                    &[ConsentAction::Wake, ConsentAction::Dispatch],
-                ),
             })
             .await,
     )

@@ -174,11 +174,11 @@ where
     shared.hub.close_all(devices, &Outcome::PolicyDenied);
 }
 
-/// A peer's revocation (§18.6). The credential is the authenticated org context for principal,
-/// external-binding, and secret events; the peer-side route check has already established that
-/// the sender is pinned to speak for that org. Secret and external-binding revocations do not
-/// close a local device session, but they must still be journaled so the custodian and key
-/// binding consumers see them after replay.
+/// A peer's revocation of a principal it homes (§18.6). The principal's credential, verified
+/// under its org's pinned root, shows which org it belongs to (the caller checked the peer homes
+/// that org). The revocation is committed journal-first to this broker's own authority journal
+/// (deduplicated by the event, so a repeat after a partition is a no-op), then enforced here
+/// like a local one.
 pub(crate) async fn apply_foreign<P, J>(
     shared: &Arc<Shared<P, J>>,
     sessions: &Sessions,
@@ -193,17 +193,19 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
     let principal = match target {
-        RevocationTarget::Device { principal, .. }
-        | RevocationTarget::Principal(principal)
-        | RevocationTarget::ExternalBinding { principal, .. } => Some(*principal),
-        RevocationTarget::Secret { .. } => None,
+        RevocationTarget::Device { principal, .. } | RevocationTarget::Principal(principal) => {
+            *principal
+        }
+        RevocationTarget::Secret { .. } | RevocationTarget::ExternalBinding { .. } => {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
     };
     let target = target.clone();
     // The credential shows whose principal it is, as of its issuance: a revocation only takes
     // authority away, so one of a principal whose credential has since expired still applies.
     let verified =
         crate::session::verify_credential(shared, credential, credential.statement.issued_at)?;
-    if principal.is_some_and(|principal| verified.principal_id != principal) {
+    if verified.principal_id != principal {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let scope = event.scope();
@@ -220,10 +222,9 @@ where
     Ok(())
 }
 
-/// Every revocation this broker holds (of its own principals, and those peers relayed to it),
-/// including space-scoped secret revocations, except those of an org in `excluded`, with the
-/// credential that authenticates the event's org. This is the replay source when a link comes
-/// back after a partition.
+/// Every revocation this broker holds (of its own principals, and those peers relayed to it)
+/// except those of a principal of one of `excluded`, the orgs the receiving peer speaks for,
+/// with the principal's credential: what a peer whose link just came up is sent again.
 pub(crate) async fn revocations_except<P, J>(
     shared: &Arc<Shared<P, J>>,
     excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
@@ -240,6 +241,7 @@ where
         return events;
     };
     for scope in scopes {
+        let Scope::Principal(_) = scope else { continue };
         let Ok(Some(bytes)) = shared
             .journals
             .authority_state(scope, credential_key())
@@ -294,26 +296,10 @@ where
     if submit.projection.principal != caller.principal {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    if submit.token.holder != caller.key.to_bytes()
-        || submit.token.audience != format!("{:?}", shared.broker_id())
-    {
-        return Err(BrokerError::refused(Outcome::PolicyDenied));
-    }
-    let token = rtk_policy::CapabilityToken::from_bytes(submit.token.bytes.clone())
-        .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
-    token
-        .revocation_ids(submit.token.root)
-        .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
-    if submit.projection.principal != caller.principal {
-        return Err(BrokerError::refused(Outcome::PolicyDenied));
-    }
     let event = AuthorityEvent::ConsentFilterChange {
         principal: caller.principal,
         version: submit.version,
-        filter: encode(&crate::wire::ConsentFilterRecord {
-            projection: submit.projection.clone(),
-            token: submit.token.clone(),
-        })?,
+        filter: encode(&submit.projection)?,
     };
     let scope = event.scope();
     let lock = shared.scope_lock(scope);
@@ -346,13 +332,7 @@ where
             return Err(error);
         }
     };
-    consent.insert(
-        caller.principal,
-        Some(Arc::new(crate::wire::ConsentFilterRecord {
-            projection: submit.projection,
-            token: submit.token,
-        })),
-    );
+    consent.insert(caller.principal, Some(Arc::new(submit.projection)));
     Ok(ack(&outcome))
 }
 
