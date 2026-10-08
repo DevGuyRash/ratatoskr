@@ -4,6 +4,7 @@ use common::*;
 use instant_acme::{ChallengeType, OrderStatus};
 use rtk_net::{acme::*, *};
 use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
+use tokio::io::AsyncWriteExt;
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
@@ -56,6 +57,7 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
             let mut order_polls = 0;
             loop {
                 let accepted = tokio::select! {
+                    // Stop before accepting any request abandoned by renewal's deadline.
                     biased;
                     _ = &mut stop_rx => break,
                     accepted = listener.accept() => accepted.unwrap(),
@@ -64,7 +66,9 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                     // Renewal's deadline can abandon a request during its TLS handshake.
                     continue;
                 };
-                let (headers, body) = read_http(&mut stream).await;
+                let Some((headers, body)) = try_read_http(&mut stream).await else {
+                    continue;
+                };
                 let path = headers.split_whitespace().nth(1).unwrap();
                 if headers.starts_with("POST ") {
                     let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -153,7 +157,7 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                         serde_json::json!({"status":phase,"authorizations":authorizations,"finalize":format!("{origin}/finalize"),"certificate":format!("{origin}/certificate")})
                     }
                     "/certificate" => {
-                        write_http(
+                        let _ = try_write_http(
                             &mut stream,
                             200,
                             &[("replay-nonce", "nonce")],
@@ -176,7 +180,12 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                 } else {
                     serde_json::to_vec(&value).unwrap()
                 };
-                write_http(&mut stream, status, &response_headers, &body).await;
+                if try_write_http(&mut stream, status, &response_headers, &body)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
                 if finish == "stalled"
                     && path == "/order"
                     && let Some(tx) = pending_tx.take()
@@ -185,6 +194,21 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                 }
             }
         });
+        // Abandon requests after TLS, both before headers finish and partway through a body.
+        for partial_request in [
+            &b"GET /directory HTTP/1.1\r\n"[..],
+            &b"POST /account HTTP/1.1\r\ncontent-length: 2\r\n\r\nx"[..],
+        ] {
+            let mut stream = net
+                .connect_https(
+                    directory.clone(),
+                    Limits::default(),
+                    SendProgress::default(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(partial_request).await.unwrap();
+        }
         let (account, credentials) = AcmeAccount::create(
             net.clone(),
             directory,
@@ -257,7 +281,8 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                 _ = &mut renewal => panic!("renewal ended before the CA returned a pending order"),
             }
             tokio::time::pause();
-            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            // Tokio rounds timer deadlines up to the next millisecond.
+            tokio::time::advance(std::time::Duration::from_millis(5002)).await;
         }
         let renewed = renewal.await;
         if finish == "stalled" {
