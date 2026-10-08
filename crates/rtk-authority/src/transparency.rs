@@ -181,15 +181,20 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let mut leaves = Vec::new();
         for page in 0..head.size.div_ceil(LEAF_PAGE) {
-            let stored: Vec<Vec<u8>> = self
-                .db
-                .read(key("kt-leaves-page", &page)?)
-                .await?
-                .ok_or_else(missing)?;
-            let remaining = usize::try_from(head.size)
-                .map_err(|_| missing())?
-                .saturating_sub(leaves.len());
-            leaves.extend(stored.into_iter().take(remaining));
+            // Read-only compatibility with journals written before per-leaf storage. New
+            // commits never rewrite these pages, including a partially filled legacy tail.
+            let legacy: Option<Vec<Vec<u8>>> = self.db.read(key("kt-leaves-page", &page)?).await?;
+            for index in page * LEAF_PAGE..head.size.min((page + 1) * LEAF_PAGE) {
+                let leaf = match self.db.read(key("kt-leaf", &(index + 1))?).await? {
+                    Some(leaf) => leaf,
+                    None => legacy
+                        .as_ref()
+                        .and_then(|leaves| leaves.get((index % LEAF_PAGE) as usize))
+                        .cloned()
+                        .ok_or_else(missing)?,
+                };
+                leaves.push(leaf);
+            }
         }
         Ok((head, Some(leaves)))
     }
@@ -242,32 +247,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 Ok((output, checkpoint))
             })?
             .await??;
-        let mut pages = std::collections::BTreeMap::<u64, Vec<Vec<u8>>>::new();
-        for (i, bytes) in new_leaves.iter().enumerate() {
-            let index = count + i as u64;
-            let page = index / LEAF_PAGE;
-            if let std::collections::btree_map::Entry::Vacant(entry) = pages.entry(page) {
-                entry.insert(
-                    self.db
-                        .read(key("kt-leaves-page", &page)?)
-                        .await?
-                        .unwrap_or_default(),
-                );
-            }
-            let buffer = pages.get_mut(&page).ok_or_else(missing)?;
-            if buffer.len() as u64 != index % LEAF_PAGE {
-                return Err(Error::Refused(rtk_types::Outcome::CasConflict));
-            }
-            buffer.push(bytes.clone());
+        for (i, bytes) in new_leaves.into_iter().enumerate() {
+            let position = count + i as u64 + 1;
             tx.changes
-                .push(self.db.change(key("kt-at", &(index + 1))?, &now).await?);
-        }
-        for (page, leaves) in pages {
-            tx.changes.push(
-                self.db
-                    .change(key("kt-leaves-page", &page)?, &leaves)
-                    .await?,
-            );
+                .push(self.db.change(key("kt-leaf", &position)?, &bytes).await?);
+            tx.changes
+                .push(self.db.change(key("kt-at", &position)?, &now).await?);
         }
         tx.changes.push(
             self.db

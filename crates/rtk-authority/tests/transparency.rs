@@ -187,6 +187,13 @@ async fn lookup_after_thirty_and_one_hundred_twenty_updates() {
     old.verify_log_signature(&log).unwrap();
     for size in 2..=130 {
         a.publish_custodian(certificate.clone()).await.unwrap();
+        let head = a.journal_head().await.unwrap();
+        let entries = j.read_from(head.scope, head.position, 1).await.unwrap();
+        assert!(
+            entries[0].body().len() < 16_384,
+            "one KT update rewrote historical leaves: {} bytes at leaf {size}",
+            entries[0].body().len()
+        );
         if [30, 120].contains(&size) {
             let start = std::time::Instant::now();
             for _ in 0..10 {
