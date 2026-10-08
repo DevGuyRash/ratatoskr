@@ -1088,6 +1088,36 @@ async fn e2_lookup_and_named_reconciliation_preserve_identity() {
 }
 
 #[tokio::test]
+async fn lookup_horizon_expiry_is_a_timeout_and_sends_nothing() {
+    let f = Fixture::new().await;
+    let mut c = config(&f.origin.url, registration::Kind::Egress, 1);
+    let origin = rtk_net::Destination::parse(&f.origin.url).unwrap();
+    c.stance = Stance::E2 {
+        lookup_url: format!("{}/lookup", origin.origin().as_str()),
+        idempotency_window: DurationMs::from_days(30),
+    };
+    let reg = f.with_config(c).await;
+    let mut job = f.job(&reg, 1, &mut keys()).await;
+    f.clock.advance(defaults::RETRY_HORIZON);
+    assert_eq!(
+        f.dispatcher
+            .lookup(
+                &mut job,
+                &reg,
+                &f.executor,
+                &f.host,
+                &mut rtk_crypto::SeededRng::from_u64(1)
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TimedOut
+    );
+    assert_eq!(job.machine().state(), OutboundState::DeadLettered);
+    assert!(f.origin.sink.deliveries().is_empty());
+}
+
+#[tokio::test]
 async fn twenty_second_absolute_deadline_and_unrelated_sequence_progress() {
     let f = Fixture::new().await;
     let reg = f.registration(registration::Kind::Egress, 1).await;
@@ -1561,7 +1591,7 @@ async fn restart_preserves_backoff_and_the_original_redrive_deadline() {
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::ExpiredUndelivered
+        Outcome::TimedOut
     );
 }
 
