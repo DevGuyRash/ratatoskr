@@ -1,0 +1,453 @@
+//! Exact charged-channel accounting. Security comparisons use integer products of alphabet
+//! sizes: log2(a) + log2(b) = log2(a*b). Floating point is used only for display, never admission.
+use crate::{CustodianId, Error, ReleaseId, Result, SliceId};
+use rtk_types::{LineageId, Outcome, Param, defaults};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const MAX_FACTOR: u64 = 1u64 << defaults::Q_L_CAP_BITS;
+
+/// Worst-case channel size, including its timing buckets. Private representation prevents
+/// a negative, NaN, or underestimated logarithmic charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct Charge(u64);
+impl Charge {
+    pub fn alphabet(symbols: u64, buckets: u64) -> Result<Self> {
+        symbols
+            .checked_mul(buckets)
+            .ok_or_else(|| Error::bound(Param::QL))
+            .and_then(Self::try_from)
+    }
+    pub fn bits(bits: u32) -> Result<Self> {
+        if bits > defaults::Q_L_CAP_BITS {
+            return Err(Error::bound(Param::QL));
+        }
+        Ok(Self(1u64 << bits))
+    }
+    pub const fn factor(self) -> u64 {
+        self.0
+    }
+    pub fn as_bits(self) -> f64 {
+        (self.0 as f64).log2()
+    }
+    pub fn combine(self, other: Self) -> Result<Self> {
+        Self::alphabet(self.0, other.0)
+    }
+}
+impl TryFrom<u64> for Charge {
+    type Error = Error;
+    fn try_from(n: u64) -> Result<Self> {
+        if n == 0 || n > MAX_FACTOR {
+            return Err(Error::bound(Param::QL));
+        }
+        Ok(Self(n))
+    }
+}
+impl From<Charge> for u64 {
+    fn from(c: Charge) -> Self {
+        c.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tier {
+    H,
+    M,
+    L,
+}
+pub fn tier(h: u32, margin: u32) -> Tier {
+    if h < margin {
+        Tier::L
+    } else if h - margin < defaults::Q_L_CAP_BITS {
+        Tier::M
+    } else {
+        Tier::H
+    }
+}
+
+/// Unknown entropy is zero. Imports cannot raise the custodian's conservative estimate.
+pub fn import_entropy(declared: Option<u32>, estimated: Option<u32>) -> u32 {
+    declared.unwrap_or(0).min(estimated.unwrap_or(0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LedgerStatus {
+    Active,
+    Paused,
+    Unavailable,
+    Frozen,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LeakSlice {
+    owner: CustodianId,
+    cap: u32,
+    spent: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Reservation {
+    slice: SliceId,
+    charge: Charge,
+}
+
+/// One lineage across all versions, custodians, relays, and authority slots. The authoritative
+/// state is sealed and anchored by the driver; never reconstruct it from a handle display.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeakageLedger {
+    id: LineageId,
+    h: u32,
+    margin: u32,
+    cap: u32,
+    spent: u64,
+    status: LedgerStatus,
+    slices: BTreeMap<SliceId, LeakSlice>,
+    reservations: BTreeMap<ReleaseId, Reservation>,
+    consumed: BTreeMap<ReleaseId, Reservation>,
+    candidate_attempts: u64,
+    n_try: u64,
+}
+impl LeakageLedger {
+    pub fn new(id: LineageId, h: u32, margin: u32, cap: Option<u32>) -> Result<Self> {
+        Param::ResidualSecurityMargin.check(defaults::Value::Bits(margin))?;
+        let cap = cap.unwrap_or_else(|| defaults::l_cap(h, margin));
+        defaults::check_q_l(cap, None, h, margin)?;
+        Ok(Self {
+            id,
+            h,
+            margin,
+            cap,
+            spent: 1,
+            status: LedgerStatus::Active,
+            slices: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            consumed: BTreeMap::new(),
+            candidate_attempts: 0,
+            n_try: defaults::N_TRY,
+        })
+    }
+    pub fn id(&self) -> LineageId {
+        self.id
+    }
+    pub fn entropy(&self) -> u32 {
+        self.h
+    }
+    pub fn margin(&self) -> u32 {
+        self.margin
+    }
+    pub fn cap(&self) -> u32 {
+        self.cap
+    }
+    pub fn tier(&self) -> Tier {
+        tier(self.h, self.margin)
+    }
+    pub fn status(&self) -> LedgerStatus {
+        self.status
+    }
+    pub fn spent_factor(&self) -> u64 {
+        self.spent
+    }
+    pub fn spent_bits(&self) -> f64 {
+        (self.spent as f64).log2()
+    }
+    pub fn reserved_factor(&self) -> u64 {
+        product(self.reservations.values().map(|r| r.charge.factor())).unwrap_or(MAX_FACTOR + 1)
+    }
+    pub fn available_bits(&self) -> f64 {
+        (self.cap as f64 - self.spent_bits() - (self.reserved_factor() as f64).log2()).max(0.0)
+    }
+    pub fn recovery_probability(&self) -> f64 {
+        2f64.powf(self.spent_bits() - self.h as f64).min(1.0)
+    }
+    pub fn has_open_reservations(&self) -> bool {
+        !self.reservations.is_empty()
+    }
+    pub fn ensure_active(&self) -> Result<()> {
+        match self.status {
+            LedgerStatus::Active => Ok(()),
+            LedgerStatus::Paused | LedgerStatus::Unavailable => Err(Error::bound(Param::QL)),
+            LedgerStatus::Frozen => Err(Error::denied("lineage frozen")),
+        }
+    }
+    pub fn allocate(&mut self, id: SliceId, owner: CustodianId, bits: u32) -> Result<()> {
+        self.ensure_active()?;
+        let allocated: u64 = self.slices.values().map(|s| s.cap as u64).sum();
+        if self.slices.contains_key(&id) || allocated + bits as u64 > self.cap as u64 {
+            return Err(Error::bound(Param::QL));
+        }
+        self.slices.insert(
+            id,
+            LeakSlice {
+                owner,
+                cap: bits,
+                spent: 1,
+            },
+        );
+        Ok(())
+    }
+    pub fn slice_cap(&self, id: SliceId) -> Option<u32> {
+        self.slices.get(&id).map(|s| s.cap)
+    }
+    pub fn can_reserve(&self, slice: SliceId, owner: CustodianId, charge: Charge) -> Result<()> {
+        self.ensure_active()?;
+        let s = self
+            .slices
+            .get(&slice)
+            .ok_or_else(|| Error::denied("unknown leak slice"))?;
+        if s.owner != owner {
+            return Err(Error::denied("leak slice owner"));
+        }
+        let local = product(
+            self.reservations
+                .values()
+                .filter(|r| r.slice == slice)
+                .map(|r| r.charge.factor()),
+        )?;
+        fits(s.spent, local, charge.factor(), s.cap)?;
+        fits(
+            self.spent,
+            self.reserved_factor(),
+            charge.factor(),
+            self.cap,
+        )
+    }
+    /// Reserve before computing. A crash retains this charge. The same logical release can
+    /// only adopt the original slice/charge, and consumption will never debit it twice.
+    pub fn reserve(
+        &mut self,
+        release: ReleaseId,
+        slice: SliceId,
+        owner: CustodianId,
+        charge: Charge,
+    ) -> Result<bool> {
+        if let Some(r) = self
+            .reservations
+            .get(&release)
+            .or_else(|| self.consumed.get(&release))
+        {
+            if r.slice != slice
+                || r.charge != charge
+                || self.slices.get(&slice).is_none_or(|s| s.owner != owner)
+            {
+                return Err(Error::denied("release identity collision"));
+            }
+            return Ok(false);
+        }
+        self.can_reserve(slice, owner, charge)?;
+        self.reservations
+            .insert(release, Reservation { slice, charge });
+        Ok(true)
+    }
+    pub fn consume(&mut self, release: ReleaseId) -> Result<()> {
+        if self.consumed.contains_key(&release) {
+            return Ok(());
+        }
+        // An H lowering may strand old reservations. They must be resolved explicitly;
+        // never allow a late commit to cross the smaller cap.
+        self.ensure_active()?;
+        let r = self
+            .reservations
+            .get(&release)
+            .ok_or_else(|| Error::denied("no reservation"))?
+            .clone();
+        fits(self.spent, 1, r.charge.factor(), self.cap)?;
+        let s = self
+            .slices
+            .get_mut(&r.slice)
+            .ok_or_else(|| Error::denied("unknown leak slice"))?;
+        fits(s.spent, 1, r.charge.factor(), s.cap)?;
+        self.spent *= r.charge.factor();
+        s.spent *= r.charge.factor();
+        self.reservations.remove(&release);
+        self.consumed.insert(release, r);
+        Ok(())
+    }
+    /// Resolve an abandoned reservation only after proving no observation was delivered.
+    /// Restart alone never calls this. The release ID remains a tombstone and cannot be reused.
+    pub fn cancel_unobserved(&mut self, release: ReleaseId) -> Result<()> {
+        let mut r = self
+            .reservations
+            .remove(&release)
+            .ok_or_else(|| Error::denied("no open reservation"))?;
+        r.charge = Charge(1);
+        self.consumed.insert(release, r);
+        Ok(())
+    }
+    pub fn transfer(
+        &mut self,
+        source: SliceId,
+        owner: CustodianId,
+        child: SliceId,
+        recipient: CustodianId,
+        bits: u32,
+    ) -> Result<()> {
+        self.ensure_active()?;
+        if self.slices.contains_key(&child) {
+            return Err(Error::denied("slice already exists"));
+        }
+        let s = self
+            .slices
+            .get(&source)
+            .ok_or_else(|| Error::denied("unknown slice"))?;
+        if s.owner != owner {
+            return Err(Error::denied("slice owner"));
+        }
+        let new_cap = s
+            .cap
+            .checked_sub(bits)
+            .ok_or_else(|| Error::bound(Param::QL))?;
+        let reserved = product(
+            self.reservations
+                .values()
+                .filter(|r| r.slice == source)
+                .map(|r| r.charge.factor()),
+        )?;
+        fits(s.spent, reserved, 1, new_cap)?;
+        if let Some(s) = self.slices.get_mut(&source) {
+            s.cap = new_cap;
+        }
+        self.slices.insert(
+            child,
+            LeakSlice {
+                owner: recipient,
+                cap: bits,
+                spent: 1,
+            },
+        );
+        Ok(())
+    }
+    pub fn lower_cap(&mut self, cap: u32) -> Result<()> {
+        self.ensure_active()?;
+        defaults::check_q_l(cap, Some(self.cap), self.h, self.margin)?;
+        fits(self.spent, 1, 1, cap)?;
+        if cap < self.cap {
+            self.cap = cap;
+            self.status = LedgerStatus::Paused;
+        }
+        Ok(())
+    }
+    /// R-CONT: no new budget, including after an upward entropy change.
+    pub fn register_non_independent(&mut self, h: u32) -> Result<()> {
+        if self.status == LedgerStatus::Frozen {
+            return Err(Error::denied("lineage frozen"));
+        }
+        if h < self.margin || !entropy_covers(self.spent, h - self.margin) {
+            return Err(Error::bound(Param::QL));
+        }
+        self.lower_entropy(h);
+        Ok(())
+    }
+    /// A corrected estimate can invalidate already published claims; it never erases spend.
+    pub fn revise_entropy_down(&mut self, h: u32) -> Result<()> {
+        if h > self.h {
+            return Err(Error::denied("entropy revisions cannot raise H"));
+        }
+        self.lower_entropy(h);
+        if h < self.margin || !entropy_covers(self.spent, h - self.margin) {
+            self.status = LedgerStatus::Unavailable;
+        }
+        Ok(())
+    }
+    fn lower_entropy(&mut self, h: u32) {
+        if h < self.h {
+            self.h = h;
+            self.cap = self.cap.min(defaults::l_cap(h, self.margin));
+            if self.status == LedgerStatus::Active {
+                self.status = LedgerStatus::Paused;
+            }
+        }
+    }
+    /// After all old reservations resolve, durably shrink every slice as one transition.
+    /// Unavailable guarantees can only be restored by R-IND', never by this operation.
+    pub fn reconcile_slices(&mut self, caps: &BTreeMap<SliceId, u32>) -> Result<()> {
+        if self.status != LedgerStatus::Paused
+            || !self.reservations.is_empty()
+            || caps.len() != self.slices.len()
+        {
+            return Err(Error::bound(Param::QL));
+        }
+        let mut sum = 0u64;
+        for (id, s) in &self.slices {
+            let cap = *caps.get(id).ok_or_else(|| Error::bound(Param::QL))?;
+            if cap > s.cap {
+                return Err(Error::bound(Param::QL));
+            }
+            fits(s.spent, 1, 1, cap)?;
+            sum += cap as u64;
+        }
+        if sum > self.cap as u64 {
+            return Err(Error::bound(Param::QL));
+        }
+        for (id, s) in &mut self.slices {
+            if let Some(cap) = caps.get(id) {
+                s.cap = *cap;
+            }
+        }
+        self.status = LedgerStatus::Active;
+        Ok(())
+    }
+    pub fn freeze(&mut self) -> Result<()> {
+        if !self.reservations.is_empty() {
+            return Err(Error::denied("resolve reservations before replacement"));
+        }
+        self.status = LedgerStatus::Frozen;
+        Ok(())
+    }
+    pub fn require_veiled(&self) -> Result<()> {
+        if self.tier() == Tier::L || self.cap == 0 {
+            return Err(Outcome::SecretBudgetZeroVeiledRefused.into());
+        }
+        self.ensure_active()?;
+        if self.spent == (1u64 << self.cap) {
+            return Err(Error::bound(Param::QL));
+        }
+        Ok(())
+    }
+    pub fn set_candidate_limit(&mut self, n: u64) -> Result<()> {
+        Param::NTry.check(defaults::Value::Count(n))?;
+        if n > self.n_try {
+            return Err(Error::bound(Param::NTry));
+        }
+        self.n_try = n;
+        Ok(())
+    }
+    /// Counts whole-value comparisons for a Tier-L lineage across rotations and relays.
+    /// The use path must independently debit the per-custodian rate.
+    pub fn candidate_comparison(&mut self) -> Result<()> {
+        self.ensure_active()?;
+        if self.tier() != Tier::L {
+            return Ok(());
+        }
+        if self.candidate_attempts >= self.n_try {
+            return Err(Error::bound(Param::NTry));
+        }
+        self.candidate_attempts += 1;
+        Ok(())
+    }
+    pub fn candidate_recovery_probability(&self) -> f64 {
+        (self.n_try as f64 * 2f64.powf(-(self.h as f64))).min(1.0)
+    }
+}
+fn entropy_covers(factor: u64, bits: u32) -> bool {
+    bits >= 64 || factor <= (1u64 << bits)
+}
+fn fits(spent: u64, reserved: u64, charge: u64, bits: u32) -> Result<()> {
+    let cap = 1u128
+        .checked_shl(bits)
+        .ok_or_else(|| Error::bound(Param::QL))?;
+    if (spent as u128)
+        .checked_mul(reserved as u128)
+        .and_then(|n| n.checked_mul(charge as u128))
+        .is_none_or(|n| n > cap)
+    {
+        return Err(Error::bound(Param::QL));
+    }
+    Ok(())
+}
+fn product(mut values: impl Iterator<Item = u64>) -> Result<u64> {
+    values.try_fold(1u64, |a, b| {
+        a.checked_mul(b)
+            .filter(|n| *n <= MAX_FACTOR)
+            .ok_or_else(|| Error::bound(Param::QL))
+    })
+}

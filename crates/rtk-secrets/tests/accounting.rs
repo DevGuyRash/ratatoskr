@@ -1,0 +1,285 @@
+use proptest::prelude::*;
+use rtk_secrets::{CustodianId, ReleaseId, SliceId, budget::*, ledger::*};
+use rtk_types::{DurationMs, HasOutcome, LineageId, Outcome, Param, Seq, Timestamp, defaults};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn ledger() -> LeakageLedger {
+    let mut l = LeakageLedger::new(LineageId::from_bytes([1; 16]), 128, 80, None).unwrap();
+    l.allocate(SliceId([1; 16]), CustodianId([1; 32]), 48)
+        .unwrap();
+    l
+}
+#[test]
+fn exact_fractional_charges_and_atomic_reservations() {
+    let mut l = ledger();
+    let charge = Charge::alphabet(3, 2).unwrap();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        charge,
+    )
+    .unwrap();
+    assert_eq!(l.reserved_factor(), 6);
+    let snapshot = rtk_codec::to_vec(&l).unwrap();
+    let mut recovered: LeakageLedger = rtk_codec::from_slice(&snapshot).unwrap();
+    assert!(
+        !recovered
+            .reserve(
+                ReleaseId([1; 16]),
+                SliceId([1; 16]),
+                CustodianId([1; 32]),
+                charge
+            )
+            .unwrap()
+    );
+    recovered.consume(ReleaseId([1; 16])).unwrap();
+    recovered.consume(ReleaseId([1; 16])).unwrap();
+    assert_eq!(recovered.spent_factor(), 6);
+    assert_eq!(recovered.spent_bits(), 6f64.log2());
+    assert!(
+        recovered
+            .reserve(
+                ReleaseId([1; 16]),
+                SliceId([1; 16]),
+                CustodianId([1; 32]),
+                Charge::bits(3).unwrap()
+            )
+            .is_err()
+    );
+}
+#[test]
+fn lowering_h_pauses_until_reservations_resolve_and_slices_shrink() {
+    let mut l = ledger();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(10).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    l.reserve(
+        ReleaseId([2; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(20).unwrap(),
+    )
+    .unwrap();
+    l.register_non_independent(100).unwrap();
+    assert_eq!(l.cap(), 20);
+    assert_eq!(
+        l.consume(ReleaseId([2; 16])).unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::QL
+        }
+    );
+    let caps = BTreeMap::from([(SliceId([1; 16]), 20)]);
+    assert!(l.reconcile_slices(&caps).is_err());
+    l.cancel_unobserved(ReleaseId([2; 16])).unwrap();
+    l.reconcile_slices(&caps).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Active);
+    l.revise_entropy_down(85).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Unavailable);
+    assert_eq!(l.spent_bits(), 10.0);
+    assert_eq!(l.recovery_probability(), 2f64.powi(-75));
+    assert!(l.reconcile_slices(&caps).is_err());
+}
+#[test]
+fn rotation_and_cap_can_never_mint_budget() {
+    let mut l = ledger();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(48).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    l.register_non_independent(128).unwrap();
+    assert!(l.register_non_independent(127).is_err());
+    assert!(l.lower_cap(49).is_err());
+    assert!(l.lower_cap(47).is_err());
+    assert!(
+        l.can_reserve(
+            SliceId([1; 16]),
+            CustodianId([1; 32]),
+            Charge::bits(1).unwrap()
+        )
+        .is_err()
+    );
+}
+#[test]
+fn tier_l_and_zero_budget_refusals() {
+    assert_eq!(import_entropy(Some(256), Some(20)), 20);
+    assert_eq!(import_entropy(Some(128), None), 0);
+    let mut l = LeakageLedger::new(LineageId::from_bytes([3; 16]), 20, 80, None).unwrap();
+    assert_eq!(
+        l.require_veiled().unwrap_err().outcome(),
+        Outcome::SecretBudgetZeroVeiledRefused
+    );
+    for _ in 0..5 {
+        l.candidate_comparison().unwrap();
+    }
+    assert_eq!(
+        l.candidate_comparison().unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::NTry
+        }
+    );
+    assert!(l.set_candidate_limit(6).is_err());
+    assert!(LeakageLedger::new(l.id(), 128, 63, None).is_err());
+    assert!(LeakageLedger::new(l.id(), 128, 80, Some(49)).is_err());
+    assert_eq!(tier(80, 80), Tier::M);
+    assert_eq!(tier(128, 80), Tier::H);
+}
+
+fn counted(mode: BudgetMode) -> CountBudget {
+    CountBudget::new(
+        &BudgetPolicy {
+            mode,
+            count: Some(4),
+            slices: if mode == BudgetMode::Partitioned {
+                vec![SliceGrant {
+                    id: SliceId([1; 16]),
+                    custodian: CustodianId([1; 32]),
+                    size: 4,
+                }]
+            } else {
+                vec![]
+            },
+        },
+        BTreeSet::from([CustodianId([1; 32])]),
+    )
+    .unwrap()
+}
+#[test]
+fn partitioned_transfer_exact_decrements_and_restore() {
+    let mut b = counted(BudgetMode::Partitioned);
+    b.spend_partitioned(CustodianId([1; 32]), SliceId([1; 16]))
+        .unwrap();
+    b.transfer(
+        CustodianId([1; 32]),
+        SliceId([1; 16]),
+        SliceGrant {
+            id: SliceId([2; 16]),
+            custodian: CustodianId([2; 32]),
+            size: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(b.remaining(CustodianId([1; 32])), Some(1));
+    assert_eq!(b.remaining(CustodianId([2; 32])), Some(2));
+    assert!(
+        b.spend_partitioned(CustodianId([1; 32]), SliceId([2; 16]))
+            .is_err()
+    );
+    for _ in 0..2 {
+        b.spend_partitioned(CustodianId([2; 32]), SliceId([2; 16]))
+            .unwrap();
+    }
+    assert_eq!(
+        b.spend_partitioned(CustodianId([2; 32]), SliceId([2; 16]))
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    b.discard_restored_slices(CustodianId([1; 32]));
+    assert_eq!(b.remaining(CustodianId([1; 32])), Some(0));
+    assert!(!b.backup_allowed());
+}
+#[test]
+fn sequenced_cas_last_slot_offline_and_duplicate_evidence() {
+    let mut b = counted(BudgetMode::Sequenced);
+    assert_eq!(
+        b.reserve_sequenced(CustodianId([1; 32]), None, Seq(1), 1, false)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetUnreachable
+    );
+    let stamp = b
+        .reserve_sequenced(CustodianId([1; 32]), None, Seq(1), 4, true)
+        .unwrap();
+    assert_eq!(
+        b.reserve_sequenced(CustodianId([1; 32]), None, Seq(2), 1, true)
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    assert_eq!(
+        b.reserve_sequenced(CustodianId([1; 32]), Some(Seq(1)), Seq(2), 1, true)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    b.discard_restored_slices(CustodianId([1; 32]));
+    assert_eq!(b.remaining(CustodianId([1; 32])), Some(0));
+    let mut audit = SpendAudit::default();
+    audit.observe(stamp).unwrap();
+    assert_eq!(
+        audit.observe(stamp).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+}
+#[test]
+fn sliding_rates_and_revocation_freshness() {
+    let rate = Rate {
+        count: 2,
+        per: DurationMs::from_mins(1),
+    };
+    assert_eq!(rate.aggregate(3).unwrap().count, 6);
+    let mut w = RateWindow::default();
+    w.admit(rate, Timestamp::from_millis(0)).unwrap();
+    w.admit(rate, Timestamp::from_millis(1)).unwrap();
+    assert!(w.admit(rate, Timestamp::from_millis(59_999)).is_err());
+    w.admit(rate, Timestamp::from_millis(60_000)).unwrap();
+    assert!(w.admit(rate, Timestamp::from_millis(0)).is_err());
+    check_freshness(
+        Timestamp::UNIX_EPOCH,
+        Timestamp::from_millis(300_000),
+        defaults::REVOCATION_FEED_FRESHNESS,
+    )
+    .unwrap();
+    assert_eq!(
+        check_freshness(
+            Timestamp::UNIX_EPOCH,
+            Timestamp::from_millis(300_001),
+            defaults::REVOCATION_FEED_FRESHNESS
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert!(
+        check_freshness(
+            Timestamp::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
+            DurationMs::from_mins(16)
+        )
+        .is_err()
+    );
+}
+proptest! {
+    #[test]
+    fn slices_relays_and_reservations_never_overspend(ops in prop::collection::vec((0u8..3,1u32..8),1..150)) {
+        let mut l=ledger();
+        l.transfer(SliceId([1;16]),CustodianId([1;32]),SliceId([2;16]),CustodianId([2;32]),24).unwrap();
+        let mut old_cap=l.cap();
+        for (i,(which,bits)) in ops.into_iter().enumerate() {
+            let c=(which%2)+1;
+            let mut id=[0;16]; id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            if which==2 {
+                let _=l.lower_cap(bits+24);
+                if l.status()==LedgerStatus::Paused {
+                    let _=l.reconcile_slices(&BTreeMap::from([(SliceId([1;16]),12),(SliceId([2;16]),12)]));
+                }
+            } else if l.reserve(ReleaseId(id),SliceId([c;16]),CustodianId([c;32]),Charge::bits(bits).unwrap()).is_ok() {let _=l.consume(ReleaseId(id));}
+            prop_assert!(l.cap()<=old_cap); old_cap=l.cap();
+            prop_assert!(l.spent_factor() as u128 * l.reserved_factor() as u128 <= 1u128<<l.cap());
+        }
+    }
+    #[test]
+    fn charge_parser_rejects_untrusted_sizes(bytes in prop::collection::vec(any::<u8>(),0..100)) {
+        if let Ok(c)=rtk_codec::from_slice::<Charge>(&bytes) {prop_assert!((1..=1u64<<48).contains(&c.factor()));}
+    }
+}
