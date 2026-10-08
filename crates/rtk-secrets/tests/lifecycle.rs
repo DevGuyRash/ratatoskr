@@ -122,6 +122,33 @@ fn non_independent_rotation_cannot_join_another_registered_lineage() {
             );
             assert_eq!(r.usable(VersionId([1; 16]), now()).unwrap().lineage, first);
             assert!(r.usable(VersionId([3; 16]), now()).is_err());
+
+            // r2 n5 probe: the slot's own fingerprint must still be accepted.
+            let mut same = registration(5);
+            same.independent = false;
+            same.replaces = replaces;
+            let fp = Fingerprint::from_hmac([1; 32]);
+            let command = r.registration_command(&same, &fp, v.epoch()).unwrap();
+            let proof = QuorumEvidence {
+                epoch: v.epoch(),
+                command,
+                signers: BTreeSet::from([principal(1)]),
+            };
+            let auth = v
+                .authorize(AuthorizationId([5; 16]), command, None, Some(&proof))
+                .unwrap();
+            assert_eq!(
+                r.register(same, &fp, &mut v, &auth, Some(&proof), now())
+                    .unwrap(),
+                RegistrationResult::Registered(first)
+            );
+            assert_eq!(r.usable(VersionId([5; 16]), now()).unwrap().lineage, first);
+            assert_eq!(r.ledgers(), &before);
+            assert_eq!(
+                r.recovery(SecretHandleId::from_bytes([1; 16]), now())
+                    .unevidenced_live_values,
+                recovery.unevidenced_live_values
+            );
         }
     }
 }
