@@ -202,26 +202,23 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     );
     assert!(restored.log(space).await.is_empty());
     let ca = TestCa::new();
-    let runner = EffectRunner::new(
-        alice.endpoint.clone(),
+    let runner = EffectRunner::new(alice.endpoint.clone());
+    let system = rtk_sdk::HttpSystem::new(
         loopback_network(&ca, pki.clock.clone(), &[443]),
         Limits::default(),
+        rtk_sdk::EffectTarget {
+            effect_url: "https://127.0.0.1:443/effect".into(),
+            lookup_url: None,
+            declaration: rtk_sdk::ExternalDeclaration {
+                durable_external_keys: true,
+                external_lookup: true,
+                external_retention: DurationMs::from_days(30),
+                duplicate_tolerant: false,
+            },
+        },
     );
     let refused = runner
-        .run(
-            &a,
-            RequestId::from_bytes([1; 16]),
-            &rtk_sdk::EffectTarget {
-                effect_url: "https://127.0.0.1:443/effect".into(),
-                lookup_url: None,
-                declaration: rtk_sdk::ExternalDeclaration {
-                    durable_external_keys: true,
-                    external_lookup: true,
-                    external_retention: DurationMs::from_days(30),
-                    duplicate_tolerant: false,
-                },
-            },
-        )
+        .run(&a, space, RequestId::from_bytes([1; 16]), &system)
         .await
         .unwrap_err();
     assert!(matches!(

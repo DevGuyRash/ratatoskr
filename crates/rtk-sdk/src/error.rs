@@ -58,6 +58,10 @@ pub enum SdkError {
     /// A local invariant failed; the static text names it.
     #[error("invalid: {0}")]
     Invalid(&'static str),
+    /// The decision needs a human: `ceremony-required` with the proposal a conforming ceremony
+    /// client completes (§20.1). Fetch it with [`Endpoint::proposal`](crate::Endpoint::proposal).
+    #[error("ceremony-required: {0}")]
+    CeremonyRequired(rtk_types::ProposalId),
 }
 
 impl SdkError {
@@ -113,6 +117,7 @@ impl HasOutcome for SdkError {
             SdkError::Codec(error) => error.outcome(),
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
+            SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
         }
     }
 }

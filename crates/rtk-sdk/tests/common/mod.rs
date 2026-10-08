@@ -6,6 +6,7 @@
 pub mod broker;
 pub mod pg;
 pub mod raw;
+pub mod release;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -244,6 +245,12 @@ impl Pki {
 pub const CHARGE_E2: &str = "billing.charge";
 /// An E3 extension operation with the default `at-most-once` stance.
 pub const NOTIFY_E3: &str = "pager.notify";
+/// An E3 extension operation whose repeats are harmless: `at-least-once`.
+pub const PING_E3: &str = "pager.ping";
+/// An E2 extension operation whose registry entry requires a named approval.
+pub const DEPLOY_E2: &str = "deploy.release";
+/// An E2 extension operation whose registry entry requires a human decision (a ceremony).
+pub const PAYOUT_E2: &str = "treasury.payout";
 
 /// The deployment's operation registry: the core operations plus the test deployment's
 /// declared extension operations.
@@ -277,6 +284,39 @@ pub fn operations() -> OperationRegistry {
             .unwrap(),
         )
         .unwrap();
+    registry
+        .register(
+            OperationDescriptor::new(
+                PING_E3,
+                "pager.ping/1",
+                [Right::new(PING_E3).unwrap()],
+                OpClass::Act,
+                EffectClass::E3,
+                E3Stance::AtLeastOnce,
+                false,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for (op, schema, ceremony) in [
+        (DEPLOY_E2, "deploy.release/1", false),
+        (PAYOUT_E2, "treasury.payout/1", true),
+    ] {
+        let mut descriptor = OperationDescriptor::new(
+            op,
+            schema,
+            [Right::new(op).unwrap()],
+            OpClass::Act,
+            EffectClass::E2,
+            E3Stance::AtMostOnce,
+            true,
+            ceremony,
+        )
+        .unwrap();
+        descriptor.external_retention_window = Some(DurationMs::from_days(30));
+        registry.register(descriptor).unwrap();
+    }
     registry
 }
 

@@ -99,6 +99,8 @@ pub struct SpacePolicy {
     pub witness_k: u64,
     /// The creating principal.
     pub creator: PrincipalId,
+    /// How many distinct named approvers an operation needing approval requires (§6.9).
+    pub approval_threshold: usize,
 }
 
 impl SpacePolicy {
@@ -150,6 +152,7 @@ pub(crate) const OWNER_RIGHTS: &[&str] = &[
     "declassify",
     "role:create",
     "role:edit",
+    "reconcile",
 ];
 
 pub(crate) fn rights(names: &[&str]) -> BTreeSet<Right> {
@@ -833,6 +836,7 @@ fn create_space(ctx: &mut Ctx<'_>, template: TemplateDocument, kind: SpaceKind) 
         kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
         witness_k: rtk_types::defaults::KT_WITNESS_K,
         creator: me,
+        approval_threshold: 1,
     };
     let signer = ctx.inner.keys.mls();
     let cert = identity.certificate.statement.clone();
@@ -1512,6 +1516,15 @@ pub(crate) fn record_commit(
     }
     record.cursor = record.cursor.max(seq);
     store(ctx.tx, &record)
+}
+
+/// Move a space to `contradicted` naming the kind of conflicting evidence (§7.7).
+pub(crate) fn contradict_with(ctx: &mut Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(&ctx.now.as_millis().to_be_bytes());
+    ctx.tx
+        .put(kind::CONTRADICTION, &key, &evidence.to_owned())?;
+    contradict(ctx, space)
 }
 
 /// Move a space to `contradicted`: stop sending and automation there, keep the evidence (§7.7).

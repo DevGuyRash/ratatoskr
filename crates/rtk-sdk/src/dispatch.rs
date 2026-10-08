@@ -212,8 +212,11 @@ pub(crate) fn revalidate(
     let held = receive::message(ctx.tx, message.space, message.seq)
         .map_err(|e| e.outcome())?
         .ok_or(Outcome::NotFound)?;
-    if held.status != MessageStatus::Validated {
-        return Err(Outcome::NotVisible);
+    match held.status {
+        MessageStatus::Validated => {}
+        // A stale bundle's content is history only: never dispatched, never executed (§5.1).
+        MessageStatus::HistoryOnly => return Err(Outcome::BundleStale),
+        _ => return Err(Outcome::NotVisible),
     }
     let plaintext = receive::message_body(ctx.tx, message.space, message.seq)
         .map_err(|e| e.outcome())?
@@ -236,6 +239,56 @@ pub(crate) fn revalidate(
     )
     .map_err(|e| e.outcome())?;
     receive::validate_opened(ctx, record, opened, &sender)
+}
+
+/// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
+/// shows its content or acts on it: a global burn from the burn feed, the ceiling, and elapsed
+/// time triggers burn this endpoint's copy here and now (committed by the caller's
+/// transaction); `hide-until-floor` hides it. A per-principal trigger is decided at dispatch.
+/// `Ok(Err(_))` means the content is not available.
+pub(crate) fn retention_gate(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<(), Outcome>> {
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(Err(Outcome::NotVisible));
+    };
+    if held.reference() != message {
+        return Ok(Err(Outcome::TargetMismatch));
+    }
+    match held.status {
+        MessageStatus::Burned => return Ok(Err(Outcome::TargetBurned)),
+        MessageStatus::Denied(_) | MessageStatus::Commit => return Ok(Err(Outcome::NotVisible)),
+        _ => {}
+    }
+    if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
+        receive::burn_copy(ctx, message.space, message.seq)?;
+        return Ok(Err(Outcome::TargetBurned));
+    }
+    let Some(record) = space::find(ctx.tx, message.space)? else {
+        return Ok(Err(Outcome::NotVisible));
+    };
+    let key = seq_key(message.space, message.seq);
+    let me = ctx.principal()?;
+    let mut copy: RecipientCopy = ctx
+        .tx
+        .get(kind::COPY, &key)?
+        .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
+    let decision = copy.evaluate(
+        &record.policy.envelope()?,
+        &held.header.statement.burn_class,
+        ctx.now,
+        TriggerFacts::default(),
+    )?;
+    ctx.tx.put(kind::COPY, &key, &copy)?;
+    match decision.burn {
+        rtk_retention::policy::BurnDecision::Keep => Ok(Ok(())),
+        rtk_retention::policy::BurnDecision::Hide { .. } => Ok(Err(Outcome::NotVisible)),
+        rtk_retention::policy::BurnDecision::Delete(_) => {
+            receive::burn_copy(ctx, message.space, message.seq)?;
+            Ok(Err(Outcome::TargetBurned))
+        }
+    }
 }
 
 /// The sender's verified wake rights, from its role rights in the space (§11.2).
@@ -569,10 +622,13 @@ impl Endpoint {
     }
 
     /// The tool gate (§6.4, §12.6): a tool call is authorized only by the authority of the typed
-    /// request the agent is executing. That request is validated again from the held copy and
-    /// its capability token verified for the tool's operation at the tool-call boundary. Text,
-    /// mentions, replies, locators and register values carry no authority (P9), so a tool call
-    /// "authorized" by any of them is refused with `policy-denied`.
+    /// request the agent is executing. That request is validated again from the held copy, its
+    /// retention decided now, its capability token verified for the tool's operation at the
+    /// tool-call boundary, and the approvals the operation needs evaluated; an E1 operation's
+    /// approvals are consumed here, at its commit point (§6.9). Text, mentions, replies,
+    /// locators and register values carry no authority (P9), so a tool call "authorized" by any
+    /// of them is refused with `policy-denied`, as is any tool call while the space's agent
+    /// automation is paused (§20).
     pub async fn authorize_tool(
         &self,
         executing: MessageRef,
@@ -581,19 +637,29 @@ impl Endpoint {
     ) -> Result<()> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, executing.space)?;
-            if record.state == SpaceState::Contradicted {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            if automation_paused(ctx.tx, ctx.now, &record)? {
+                return Ok(Err(Outcome::PolicyDenied));
             }
-            let validated = revalidate(ctx, &record, executing).map_err(SdkError::Outcome)?;
-            if !matches!(validated.body().payload, Payload::Request(_)) {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            if let Err(outcome) = retention_gate(ctx, executing)? {
+                // The burn this decided is committed with the refusal.
+                return Ok(Err(match outcome {
+                    Outcome::TargetBurned => Outcome::BurnedBeforeDelivery,
+                    other => other,
+                }));
             }
+            let validated = match revalidate(ctx, &record, executing) {
+                Ok(validated) => validated,
+                Err(outcome) => return Ok(Err(outcome)),
+            };
+            let Payload::Request(_) = validated.body().payload else {
+                return Ok(Err(Outcome::PolicyDenied));
+            };
             let held = receive::message(ctx.tx, executing.space, executing.seq)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let sender = held
                 .sender_certificate
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            receive::authority(
+            if let Err(outcome) = receive::authority(
                 ctx,
                 &record,
                 &validated.header().statement,
@@ -601,10 +667,27 @@ impl Endpoint {
                 &op,
                 &args,
                 rtk_policy::Boundary::ToolCall,
-            )
-            .map_err(SdkError::Outcome)
+            ) {
+                return Ok(Err(outcome));
+            }
+            let request = crate::request::require(
+                ctx.tx,
+                executing.space,
+                validated.header().statement.request_id,
+            )?;
+            let approvals = crate::approval::plan(ctx, &record, &request, &op, &args)?;
+            if ctx.inner.registry.resolve(&op).effect_class == rtk_types::EffectClass::E1 {
+                crate::approval::consume(
+                    ctx.tx,
+                    &approvals,
+                    executing.space,
+                    request.request_id(),
+                )?;
+            }
+            Ok(Ok(()))
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Every inbox entry, oldest first.

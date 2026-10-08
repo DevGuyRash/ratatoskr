@@ -80,6 +80,12 @@ pub(crate) mod kind {
     pub const NOTICE: &str = "notice";
     pub const REMINDER: &str = "reminder";
     pub const EQUIVOCATION: &str = "equivocation";
+    pub const PROPOSAL: &str = "proposal";
+    pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
+    pub const APPROVAL_CONSUMED: &str = "approval-consumed";
+    pub const RECONCILIATION: &str = "reconciliation";
+    pub const CONTRADICTION: &str = "contradiction";
+    pub const REGISTER_INDEX: &str = "register-index";
 }
 
 /// `space ‖ seq` as an order-preserving key.

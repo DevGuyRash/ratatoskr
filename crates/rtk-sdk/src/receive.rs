@@ -174,6 +174,16 @@ pub(crate) fn validate_opened(
             check_request(ctx, record, &header, sender, payload)?;
             RequestChecked::attest(&opened)
         }
+        Payload::Result(payload) => {
+            // A result closes its request only through its lineage and the claim's fence.
+            crate::request::check_result(
+                ctx.tx,
+                &header,
+                payload,
+                opened.annotation().statement.message_ref(),
+            )?;
+            RequestChecked::not_a_request(&opened).map_err(|e| e.outcome())?
+        }
         _ => RequestChecked::not_a_request(&opened).map_err(|e| e.outcome())?,
     };
     // Step 5: the recipient's consent (§12.9). Requests are dispatch actions; mentions and
@@ -241,10 +251,8 @@ fn check_request(
     let parent = match header.parent_request {
         None => None,
         Some(parent) => {
-            let held: Option<crate::ops::RequestRecord> = ctx
-                .tx
-                .get(kind::REQUEST, parent.as_bytes())
-                .map_err(|e| e.outcome())?;
+            let held =
+                crate::request::load(ctx.tx, record.space, parent).map_err(|e| e.outcome())?;
             let held = held.ok_or(Outcome::PolicyDenied)?;
             Some(rtk_delivery::ParentAncestry {
                 request: parent,
@@ -495,7 +503,8 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
-            match process_delivery(ctx, *deliver) {
+            let history_only = freshness == Some(Outcome::BundleStale);
+            match process_delivery(ctx, *deliver, history_only) {
                 Ok(report) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
                     // The delivery's MLS state, history and cursor commit together or not at all.
@@ -560,7 +569,11 @@ fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> R
 /// Process the next delivery: check that the annotation names this header, fence an older
 /// sequencer generation, and route it as this device's own message, a commit, or an
 /// application message through steps 1–5.
-fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver) -> Result<DeliveryReport> {
+fn process_delivery(
+    ctx: &mut Ctx<'_>,
+    deliver: Deliver,
+    history_only: bool,
+) -> Result<DeliveryReport> {
     let annotation = deliver.annotation.clone();
     let header = deliver.header.clone();
     let statement = annotation.statement.clone();
@@ -584,7 +597,7 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver) -> Result<DeliveryRepor
         own_delivery(ctx, &annotation, &header)?;
         return Ok(quiet);
     }
-    foreign_delivery(ctx, &record, deliver)
+    foreign_delivery(ctx, &record, deliver, history_only)
 }
 
 /// This device's own message came back (a redelivery after a lost acceptance, or catch-up):
@@ -688,6 +701,7 @@ pub(crate) fn accept_entry(
                     identity.certificate.statement.principal,
                     &body,
                     true,
+                    false,
                 )?;
                 if let Some(outcome) = outcome {
                     entry.state = EntryState::Failed(outcome);
@@ -737,6 +751,7 @@ fn foreign_delivery(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     deliver: Deliver,
+    history_only: bool,
 ) -> Result<DeliveryReport> {
     let annotation = deliver.annotation.clone();
     let header = deliver.header.clone();
@@ -874,13 +889,17 @@ fn foreign_delivery(
             mls: mls.clone(),
             sender: sender.principal,
             sender_certificate: Some(sender.clone()),
-            status: MessageStatus::Validated,
+            status: if history_only {
+                MessageStatus::HistoryOnly
+            } else {
+                MessageStatus::Validated
+            },
             received_at: ctx.now,
             superseded_by: None,
         },
         Some(&plaintext),
     )?;
-    let outcome = crate::ops::apply_sequenced(
+    crate::ops::apply_sequenced(
         ctx,
         record,
         &annotation,
@@ -888,9 +907,9 @@ fn foreign_delivery(
         sender.principal,
         validated.body(),
         false,
+        history_only,
     )?;
     crate::dispatch::enqueue(ctx, record, &validated, sender.principal)?;
-    let _ = outcome;
     Ok(DeliveryReport {
         message,
         receipts,

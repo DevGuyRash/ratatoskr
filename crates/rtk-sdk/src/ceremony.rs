@@ -1,0 +1,432 @@
+//! Ceremony proposals, their rendering and digest, and completion (§20.1, decision B3).
+//!
+//! A machine path that reaches a decision only a human may make gets `ceremony-required` with a
+//! proposal ID; the proposal and its typed decision are kept here so a conforming ceremony
+//! client can complete it. Rendering is this module's alone and uses only the proposal's typed
+//! fields with fixed wording per class: no text from a peer, a bridge, a model or a requester's
+//! prose ever reaches it. The confirmation signs [`rtk_proto::rendered_digest`] of exactly that
+//! rendering, so what is shown is what is signed. The same rendering and digest serve every
+//! surface (the C ABI wraps them).
+//!
+//! A ceremony is complete only when all four conditions hold (INV-CER-8): the confirmation came
+//! from a channel the agent cannot drive (a separate device of the human, or a hardware
+//! authenticator's user-presence step), the rendering is this module's, the confirmation signs
+//! its digest, and it was given within the proposal's lifetime by an active device of the human
+//! the proposal names.
+
+use rtk_identity::DeviceSet;
+use rtk_proto::{
+    Approval, ApprovalScope, CeremonyChannel, CeremonyClass, CeremonyConfirmation,
+    CeremonyDecision, Proposal, Signed,
+};
+use rtk_types::{
+    ClientClass, DeviceId, Generation, KeyCustody, Outcome, PrincipalId, ProposalId, RequestId,
+    SpaceId, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::{Ctx, Endpoint};
+use crate::error::{Result, SdkError};
+use crate::store::{Tx, kind};
+
+/// The typed decision of a proposal this library owns, one shape per ceremony class. Only these
+/// fields are ever rendered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypedDecision {
+    /// CER-4: an approval whose registry entry requires a human.
+    HumanApproval(Approval),
+    /// CER-6b: sending into a membership that grew under `expansion: hold`.
+    DestinationGrowth(GrowthDecision),
+    /// CER-3a: answering an `ask` from the airlock with a join.
+    AirlockAsk(AirlockDecision),
+    /// CER-3b: accepting an introduction.
+    IntroductionAccept(IntroductionDecision),
+    /// CER-7c: acknowledging a contradiction.
+    AcknowledgeContradiction(ContradictionDecision),
+    /// CER-7d: acknowledging an evidence-gap decision.
+    AcknowledgeEvidenceGap(EvidenceGapDecision),
+}
+
+impl TypedDecision {
+    fn class(&self) -> CeremonyClass {
+        match self {
+            TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
+            TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
+            TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
+            TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
+            TypedDecision::AcknowledgeContradiction(_) => CeremonyClass::AcknowledgeContradiction,
+            TypedDecision::AcknowledgeEvidenceGap(_) => CeremonyClass::AcknowledgeEvidenceGap,
+        }
+    }
+}
+
+/// One device added to a space's membership, as the growth decision shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddedDevice {
+    /// The device.
+    pub device: DeviceId,
+    /// Its principal.
+    pub principal: PrincipalId,
+    /// Whether the principal is new to the space (otherwise: a new device of a member).
+    pub new_principal: bool,
+    /// The device's client class.
+    pub client_class: ClientClass,
+    /// Who holds its key.
+    pub key_custody: KeyCustody,
+}
+
+/// What grew in a space's membership since the human last sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrowthDecision {
+    /// The space.
+    pub space: SpaceId,
+    /// The membership generation being confirmed.
+    pub membership_generation: u64,
+    /// Devices added.
+    pub added: Vec<AddedDevice>,
+    /// Devices removed.
+    pub removed: Vec<DeviceId>,
+}
+
+/// Joining a space whose invitation waits in the airlock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AirlockDecision {
+    /// The space.
+    pub space: SpaceId,
+    /// Who invited.
+    pub inviter: PrincipalId,
+    /// Whether it is a direct space with the inviter.
+    pub direct: bool,
+}
+
+/// Accepting an introduction from the airlock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionDecision {
+    /// The introducing principal.
+    pub introducer: PrincipalId,
+    /// The principal introduced.
+    pub subject: PrincipalId,
+    /// The space the introduction arrived in.
+    pub space: SpaceId,
+}
+
+/// Acknowledging a contradicted space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContradictionDecision {
+    /// The space.
+    pub space: SpaceId,
+    /// The kind of conflicting evidence.
+    pub evidence: String,
+}
+
+/// Acknowledging an `outcome-unknown: evidence-gap` decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceGapDecision {
+    /// The space.
+    pub space: SpaceId,
+    /// The request.
+    pub request: RequestId,
+}
+
+/// A proposal with its rendering: exactly the text a conforming client shows and the digest its
+/// confirmation signs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedProposal {
+    /// The proposal.
+    pub proposal: Proposal,
+    /// The rendered decision, plain text.
+    pub text: String,
+    /// The digest a confirmation signs.
+    pub digest: rtk_proto::RenderedDigest,
+}
+
+/// How a completed ceremony is labeled (§20.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CeremonyLabel {
+    /// Confirmed on a channel the agent cannot drive.
+    Separated,
+    /// Confirmed from a shell on a CC-3 host: "without a separated confirmation".
+    WithoutSeparatedConfirmation,
+}
+
+/// Whether a decision accepts a confirmation without a separated channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Separation {
+    /// CC-1 or CC-2 required: a shell confirmation is refused (`separation-required`).
+    Required,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> String {
+    let mut text = String::new();
+    match decision {
+        TypedDecision::HumanApproval(approval) => {
+            let verb = match approval.decision {
+                rtk_proto::ApprovalDecision::Approve => "Approve",
+                rtk_proto::ApprovalDecision::Reject => "Reject",
+            };
+            text.push_str(&format!(
+                "{verb} operation \"{}\" in space {} for request {} (generation {}).\n",
+                approval.op_id,
+                approval.space_id,
+                approval.request_id,
+                approval.request_generation.0
+            ));
+            text.push_str(&format!(
+                "Operation digest: {}\nArguments digest: {}\nScope digest: {}\n",
+                hex(&approval.op_digest),
+                hex(&approval.args_digest),
+                hex(&approval.scope_digest)
+            ));
+            text.push_str(&format!(
+                "Valid from {} until {} (milliseconds since the epoch), under policy generation {}.\n",
+                approval.not_before.as_millis(),
+                approval.expiry.as_millis(),
+                approval.policy_generation.0
+            ));
+        }
+        TypedDecision::DestinationGrowth(growth) => {
+            text.push_str(&format!(
+                "The membership of space {} changed since you last sent (membership generation {}).\n",
+                growth.space, growth.membership_generation
+            ));
+            for added in &growth.added {
+                if added.new_principal {
+                    text.push_str(&format!(
+                        "+ new principal {} with device {} (client {}, key custody {})\n",
+                        added.principal, added.device, added.client_class, added.key_custody
+                    ));
+                } else {
+                    text.push_str(&format!(
+                        "+ new device {} of {} (client {}, key custody {})\n",
+                        added.device, added.principal, added.client_class, added.key_custody
+                    ));
+                }
+            }
+            for removed in &growth.removed {
+                text.push_str(&format!("- removed device {removed}\n"));
+            }
+            text.push_str("Send to this membership?\n");
+        }
+        TypedDecision::AirlockAsk(airlock) => {
+            if airlock.direct {
+                text.push_str(&format!(
+                    "{} asks to open a direct space {} with you, locked to you and them.\n",
+                    airlock.inviter, airlock.space
+                ));
+            } else {
+                text.push_str(&format!(
+                    "{} invites you to join space {}.\n",
+                    airlock.inviter, airlock.space
+                ));
+            }
+            text.push_str("Accept?\n");
+        }
+        TypedDecision::IntroductionAccept(intro) => {
+            text.push_str(&format!(
+                "{} introduces {} to you (in space {}).\nAccept the introduction?\n",
+                intro.introducer, intro.subject, intro.space
+            ));
+        }
+        TypedDecision::AcknowledgeContradiction(contradiction) => {
+            text.push_str(&format!(
+                "Space {} is contradicted: {}.\nSending and agent automation there stay stopped. \
+                 Acknowledge the contradiction?\n",
+                contradiction.space, contradiction.evidence
+            ));
+        }
+        TypedDecision::AcknowledgeEvidenceGap(gap) => {
+            text.push_str(&format!(
+                "Request {} in space {} is outcome-unknown: evidence-gap. It will not be run \
+                 again. Acknowledge?\n",
+                gap.request, gap.space
+            ));
+        }
+    }
+    text.push_str(&format!(
+        "Proposal {}; decide before {} (milliseconds since the epoch).\n",
+        proposal.id,
+        proposal.expiry.as_millis()
+    ));
+    text
+}
+
+/// Decode a proposal's typed decision; the class must agree.
+pub(crate) fn decision(proposal: &Proposal) -> Result<TypedDecision> {
+    let decision: TypedDecision = rtk_codec::from_slice_with_limits(
+        &proposal.decision,
+        rtk_codec::Limits {
+            max_size: 1 << 20,
+            max_depth: 16,
+            max_seq_len: 4096,
+        },
+    )
+    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+    if decision.class() != proposal.class {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    Ok(decision)
+}
+
+/// The rendering of a proposal: only its typed fields, with the class's wording.
+pub(crate) fn render(proposal: &Proposal) -> Result<RenderedProposal> {
+    let decision = decision(proposal)?;
+    let text = render_decision(proposal, &decision);
+    let digest = rtk_proto::rendered_digest(proposal, &text)?;
+    Ok(RenderedProposal {
+        proposal: proposal.clone(),
+        text,
+        digest,
+    })
+}
+
+/// A proposal for `decision`, made by `principal`'s endpoint now and lapsing at `expiry`. Its ID
+/// is fixed by the class and the decision, so every rendering of the same decision agrees.
+pub(crate) fn proposal(
+    principal: PrincipalId,
+    decision: &TypedDecision,
+    created_at: Timestamp,
+    expiry: Timestamp,
+) -> Result<Proposal> {
+    let bytes = rtk_codec::to_vec(decision)?;
+    let id = rtk_policy::proposal_id(&rtk_codec::to_vec(&(decision.class(), &bytes))?);
+    Ok(Proposal {
+        id,
+        class: decision.class(),
+        principal,
+        decision: bytes,
+        created_at,
+        expiry,
+    })
+}
+
+/// Keep a pending proposal so a conforming client can fetch and complete it.
+pub(crate) fn keep(tx: &Tx<'_>, proposal: &Proposal) -> Result<()> {
+    tx.put(kind::PROPOSAL, proposal.id.as_bytes(), proposal)
+}
+
+pub(crate) fn pending(tx: &Tx<'_>, id: ProposalId) -> Result<Option<Proposal>> {
+    tx.get(kind::PROPOSAL, id.as_bytes())
+}
+
+/// Propose `decision` to this endpoint's human and refuse the machine path with
+/// `ceremony-required` naming the proposal.
+pub(crate) fn require(
+    ctx: &Ctx<'_>,
+    decision: TypedDecision,
+    lifetime: rtk_types::DurationMs,
+) -> Result<SdkError> {
+    let principal = ctx.principal()?;
+    let proposal = proposal(
+        principal,
+        &decision,
+        ctx.now,
+        ctx.now.saturating_add(lifetime),
+    )?;
+    keep(ctx.tx, &proposal)?;
+    Ok(SdkError::CeremonyRequired(proposal.id))
+}
+
+/// Check the four completion conditions (INV-CER-8) for a confirmation of `proposal` signed by a
+/// device of the proposal's principal.
+pub(crate) fn complete(
+    proposal: &Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    devices: &DeviceSet,
+    separation: Separation,
+    now: Timestamp,
+) -> Result<CeremonyLabel> {
+    let confirmed = &confirmation.statement;
+    let device = devices
+        .device(confirmed.device)
+        .filter(|device| device.is_active())
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    confirmation.verify(&device.current_key())?;
+    let rendered = render(proposal)?;
+    if devices.principal() != proposal.principal
+        || confirmed.proposal != proposal.id
+        || confirmed.class != proposal.class
+        || confirmed.rendered != rendered.digest
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    if confirmed.confirmed_at < proposal.created_at
+        || confirmed.confirmed_at >= proposal.expiry
+        || now >= proposal.expiry
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    if confirmed.decision != CeremonyDecision::Confirm {
+        return Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy));
+    }
+    match (confirmed.channel, separation) {
+        (CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator, _) => {
+            Ok(CeremonyLabel::Separated)
+        }
+        (CeremonyChannel::SharedShell, Separation::Required) => {
+            Err(SdkError::Outcome(Outcome::SeparationRequired))
+        }
+    }
+}
+
+/// The scope a request approval covers: exactly the request message (§6.9: a mutable reference
+/// approves nothing).
+pub(crate) fn request_scope(message: rtk_types::MessageRef) -> ApprovalScope {
+    ApprovalScope::Resolved(vec![(message.seq, message.header_digest)])
+}
+
+/// Requests are immutable: a changed request is a new request, so every request approval names
+/// its first and only generation.
+pub(crate) const REQUEST_GENERATION: Generation = Generation(1);
+
+impl Endpoint {
+    /// A pending proposal this endpoint's human must decide, with its rendering and digest.
+    pub async fn proposal(&self, id: ProposalId) -> Result<RenderedProposal> {
+        self.run(move |ctx| {
+            let proposal = pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            render(&proposal)
+        })
+        .await
+    }
+
+    /// Render any proposal from its typed fields: the text a conforming ceremony client shows and
+    /// the digest its confirmation signs.
+    pub fn render_proposal(&self, proposal: &Proposal) -> Result<RenderedProposal> {
+        render(proposal)
+    }
+
+    /// Sign a ceremony confirmation on this device: the conforming-client side of a ceremony
+    /// (decision B3). The rendering is this library's own; `channel` states how the human
+    /// confirmed. Refused unless this device is a verified conforming ceremony client.
+    pub async fn confirm_proposal(
+        &self,
+        proposal: Proposal,
+        decision: CeremonyDecision,
+        channel: CeremonyChannel,
+    ) -> Result<Signed<CeremonyConfirmation>> {
+        let device = self.device();
+        self.run(move |ctx| {
+            crate::conformance::require_conforming_client(ctx, &proposal)?;
+            if proposal.principal != ctx.principal()? || ctx.now >= proposal.expiry {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let rendered = render(&proposal)?;
+            Ok(Signed::sign(
+                CeremonyConfirmation {
+                    proposal: proposal.id,
+                    class: proposal.class,
+                    decision,
+                    rendered: rendered.digest,
+                    channel,
+                    device,
+                    confirmed_at: ctx.now,
+                },
+                ctx.inner.keys.signing(),
+            )?)
+        })
+        .await
+    }
+}

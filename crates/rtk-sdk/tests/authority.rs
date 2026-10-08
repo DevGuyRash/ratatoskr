@@ -19,8 +19,8 @@ use rtk_net::Limits;
 use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{Audience, CapabilityRef, PrincipalKind};
 use rtk_sdk::{
-    BrokerClient, EffectRunner, EffectTarget, ExternalDeclaration, JoinDecision, RequestSpec,
-    SdkError, SpaceKind,
+    BrokerClient, EffectRunner, EffectTarget, ExternalDeclaration, HttpSystem, JoinDecision,
+    RequestSpec, SdkError, SpaceKind,
 };
 use rtk_testkit::{ExternalFake, ExternalMode, TestCa};
 use rtk_types::{
@@ -267,14 +267,21 @@ async fn a_revoked_authority_is_refused_before_any_byte_reaches_the_external_sys
     let network = loopback_network(&ca, s.pki.clock.clone(), &[port_of(&fake.effect_url())]);
     let capability = token(&s.alice, s.space, CHARGE_E2).await;
     let (request, _) = request(&s, CHARGE_E2, capability.clone(), vec![1]).await;
-    let runner = EffectRunner::new(s.bob.endpoint.clone(), network, Limits::default());
-    runner.claim(&s.b, request, Generation(1)).await.unwrap();
+    let system = HttpSystem::new(network, Limits::default(), target);
+    let runner = EffectRunner::new(s.bob.endpoint.clone());
+    runner
+        .claim(&s.b, s.space, request, Generation(1))
+        .await
+        .unwrap();
     revoke(&s, &capability, 2).await;
 
-    let refused = runner.run(&s.b, request, &target).await.unwrap_err();
+    let refused = runner
+        .run(&s.b, s.space, request, &system)
+        .await
+        .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     assert_eq!(fake.counts().requests, 0, "the sink received nothing");
-    assert!(runner.attempts(request).await.unwrap().is_empty());
+    assert!(runner.attempts(s.space, request).await.unwrap().is_empty());
     s.a.close().await;
     s.b.close().await;
 }
@@ -328,10 +335,17 @@ async fn stale_authority_starts_no_effect_and_admits_no_device_while_reading_and
         .await
         .unwrap();
     s.b.wait_accepted(queued, WAIT).await.unwrap();
-    let runner = EffectRunner::new(s.bob.endpoint.clone(), network, Limits::default());
-    runner.claim(&s.b, request, Generation(1)).await.unwrap();
+    let system = HttpSystem::new(network, Limits::default(), target);
+    let runner = EffectRunner::new(s.bob.endpoint.clone());
+    runner
+        .claim(&s.b, s.space, request, Generation(1))
+        .await
+        .unwrap();
     // No effect starts.
-    let refused = runner.run(&s.b, request, &target).await.unwrap_err();
+    let refused = runner
+        .run(&s.b, s.space, request, &system)
+        .await
+        .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     assert_eq!(fake.counts().requests, 0);
     // No device is admitted.
@@ -369,7 +383,7 @@ async fn stale_authority_starts_no_effect_and_admits_no_device_while_reading_and
     // Synchronized from an authoritative source, both proceed.
     s.bob.endpoint.apply_feeds(s.pki.feeds(2)).await.unwrap();
     s.bob.endpoint.admit(*offer).await.unwrap();
-    let outcome = runner.run(&s.b, request, &target).await.unwrap();
+    let outcome = runner.run(&s.b, s.space, request, &system).await.unwrap();
     assert!(matches!(outcome, rtk_sdk::EffectOutcome::Done { .. }));
     assert_eq!(fake.counts().performed, 1);
     s.a.close().await;

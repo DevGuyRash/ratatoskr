@@ -43,8 +43,11 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+mod approval;
 mod bundle;
+mod ceremony;
 mod client;
+mod conformance;
 mod dispatch;
 mod effect;
 mod endpoint;
@@ -55,15 +58,22 @@ mod ops;
 mod outbox;
 mod receive;
 mod rejoin;
+mod request;
 mod space;
 mod store;
 mod wss;
 
 pub use bundle::{BundleImport, ImportedItem};
+pub use ceremony::{
+    AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
+    GrowthDecision, IntroductionDecision, RenderedProposal, TypedDecision,
+};
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
+pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView};
 pub use effect::{
-    EffectOutcome, EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse,
+    CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
+    ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};

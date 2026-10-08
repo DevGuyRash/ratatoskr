@@ -1,0 +1,248 @@
+//! Requests as this endpoint holds them (§6.4–§6.5, §10.4, §14.2): one record per `(space,
+//! request)`, the claim each request is under, and its operational close by a fenced result.
+//!
+//! Request IDs are chosen by requesters, so every request-related record is keyed by its space
+//! as well: a request ID reused in another space names another request. A request's lifecycle
+//! moves only along `rtk-delivery`'s request machine, and only through sequenced, fenced
+//! transitions: a claim is the sequenced `claim` state change the broker fenced, and a result
+//! closes the request only when it names the request through its public `parent_request`
+//! lineage, carries the `complete` transition at the current claim generation, and comes from
+//! the device holding that claim (PRD §6.7 point 4, §10.4, §14.2).
+
+use rtk_delivery::{CloseReason, LifecycleEvent, RequestLifecycle, RequestState};
+use rtk_proto::{
+    PublicHeader, RequestPayload, ResultPayload, ResultStatus, SignedAnnotation, SignedHeader,
+    StateChange,
+};
+use rtk_types::{
+    DeviceId, Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::{Result, SdkError};
+use crate::store::{Tx, kind};
+
+/// The claim a request is under at this endpoint: the latest sequenced `claim` state change,
+/// which the broker fenced at its generation (§14.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClaimRecord {
+    pub device: DeviceId,
+    pub principal: PrincipalId,
+    pub generation: Generation,
+    pub at: Timestamp,
+}
+
+/// A request this endpoint holds, sent or received. Its arguments are content and live in the
+/// record's secret column, so a burn removes them with the request message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RequestRecord {
+    pub space: SpaceId,
+    pub header: SignedHeader,
+    pub annotation: SignedAnnotation,
+    pub requester: PrincipalId,
+    pub op: String,
+    pub deadline: Timestamp,
+    /// The latest claim.
+    pub claim: Option<ClaimRecord>,
+    /// How it was operationally closed, by which result message.
+    pub result: Option<(ResultStatus, MessageRef)>,
+    /// Imported from a stale bundle: history only, never executable (§5.1).
+    pub history_only: bool,
+}
+
+impl RequestRecord {
+    pub fn message(&self) -> MessageRef {
+        self.annotation.statement.message_ref()
+    }
+
+    pub fn request_id(&self) -> RequestId {
+        self.header.statement.request_id
+    }
+}
+
+/// `space ‖ request`.
+pub(crate) fn key(space: SpaceId, request: RequestId) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(request.as_bytes());
+    key
+}
+
+pub(crate) fn load(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<RequestRecord>> {
+    tx.get(kind::REQUEST, &key(space, request))
+}
+
+pub(crate) fn require(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<RequestRecord> {
+    load(tx, space, request)?.ok_or(SdkError::Outcome(Outcome::NotFound))
+}
+
+/// The request's arguments, unless its message burned.
+pub(crate) fn args(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    tx.get_secret(kind::REQUEST, &key(space, request))
+}
+
+pub(crate) fn store(tx: &Tx<'_>, record: &RequestRecord) -> Result<()> {
+    tx.put(
+        kind::REQUEST,
+        &key(record.space, record.request_id()),
+        record,
+    )
+}
+
+/// Record a sequenced request. A request ID already held in this space for another message is
+/// a conflicting request identity and is refused (the first one stands).
+pub(crate) fn record(
+    tx: &Tx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    requester: PrincipalId,
+    payload: &RequestPayload,
+    history_only: bool,
+) -> Result<()> {
+    let statement = &header.statement;
+    let message = annotation.statement.message_ref();
+    if let Some(existing) = load(tx, statement.space, statement.request_id)? {
+        if existing.message() != message {
+            return Err(SdkError::Outcome(Outcome::CasConflict));
+        }
+        return Ok(());
+    }
+    let record = RequestRecord {
+        space: statement.space,
+        header: header.clone(),
+        annotation: annotation.clone(),
+        requester,
+        op: payload.op.clone(),
+        deadline: payload.deadline,
+        claim: None,
+        result: None,
+        history_only,
+    };
+    tx.put_with_secret(
+        kind::REQUEST,
+        &key(statement.space, statement.request_id),
+        &record,
+        Some(&payload.args),
+    )
+}
+
+/// A sequenced claim-related state change on a request (`claim`, `renew`, `decline`): the
+/// broker fenced it, so the sequence order decides which claim is current.
+pub(crate) fn apply_claim(
+    tx: &Tx<'_>,
+    header: &PublicHeader,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<()> {
+    let Some(change) = header.claimed_state_change else {
+        return Ok(());
+    };
+    let Some(mut held) = load(tx, header.space, header.request_id)? else {
+        return Ok(());
+    };
+    match change {
+        StateChange::Claim => {
+            if held
+                .claim
+                .is_none_or(|claim| header.claim_generation > claim.generation)
+            {
+                held.claim = Some(ClaimRecord {
+                    device: header.sender_device,
+                    principal,
+                    generation: header.claim_generation,
+                    at,
+                });
+            }
+        }
+        StateChange::Renew => {
+            if let Some(claim) = held.claim.as_mut()
+                && claim.device == header.sender_device
+                && claim.generation == header.claim_generation
+            {
+                claim.at = at;
+            }
+        }
+        StateChange::Decline => {
+            if held.claim.is_some_and(|claim| {
+                claim.device == header.sender_device && claim.generation == header.claim_generation
+            }) {
+                held.claim = None;
+            }
+        }
+        _ => return Ok(()),
+    }
+    store(tx, &held)
+}
+
+/// Step 4 for a result (§6.7, §10.4): it names its request through `parent_request`, closes it
+/// with the `complete` transition at the current claim generation, and comes from the claim's
+/// device; the request must still be open (or closed by this very result, when it is checked
+/// again from the held copy). Anything else is refused: a result never closes a request in
+/// another space, without a claim, from a stale holder, or twice.
+pub(crate) fn check_result(
+    tx: &Tx<'_>,
+    header: &PublicHeader,
+    payload: &ResultPayload,
+    message: MessageRef,
+) -> std::result::Result<(), Outcome> {
+    if header.parent_request != Some(payload.request)
+        || header.claimed_state_change != Some(StateChange::Complete)
+    {
+        return Err(Outcome::PolicyDenied);
+    }
+    let held = load(tx, header.space, payload.request)
+        .map_err(|e| rtk_types::HasOutcome::outcome(&e))?
+        .ok_or(Outcome::PolicyDenied)?;
+    let claim = held.claim.ok_or(Outcome::Fenced)?;
+    if claim.device != header.sender_device || claim.generation != header.claim_generation {
+        return Err(Outcome::Fenced);
+    }
+    match &held.result {
+        None => Ok(()),
+        Some((_, by)) if *by == message => Ok(()),
+        Some(_) => Err(Outcome::PolicyDenied),
+    }
+}
+
+/// Close a request by a result that passed [`check_result`], along `rtk-delivery`'s request
+/// machine (submitted → operationally closed).
+pub(crate) fn close(
+    tx: &Tx<'_>,
+    header: &PublicHeader,
+    payload: &ResultPayload,
+    message: MessageRef,
+    at: Timestamp,
+) -> Result<()> {
+    check_result(tx, header, payload, message).map_err(SdkError::Outcome)?;
+    let mut held = require(tx, header.space, payload.request)?;
+    if held.result.is_some() {
+        return Ok(());
+    }
+    let submitted_at = held.annotation.statement.delivered_at;
+    let deadline = held
+        .deadline
+        .max(submitted_at.saturating_add(rtk_types::DurationMs::from_millis(1)));
+    let mut lifecycle =
+        RequestLifecycle::submit(held.request_id(), Generation(1), submitted_at, deadline)?;
+    // The fenced claim check above is the authority for this sequenced lifecycle write.
+    let state = lifecycle.apply(
+        LifecycleEvent::OperationalClose {
+            reason: CloseReason::Completed,
+            at: at.max(submitted_at),
+        },
+        Ok(()),
+    )?;
+    if state != RequestState::OperationallyClosed {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    held.result = Some((payload.status.clone(), message));
+    store(tx, &held)
+}

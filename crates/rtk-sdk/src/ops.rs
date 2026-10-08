@@ -45,20 +45,6 @@ pub(crate) fn consent_config(
     ))
 }
 
-/// A request this endpoint holds, sent or received, with what an executor needs.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct RequestRecord {
-    pub space: SpaceId,
-    pub header: SignedHeader,
-    pub annotation: SignedAnnotation,
-    pub requester: PrincipalId,
-    pub op: String,
-    #[serde(with = "serde_bytes")]
-    pub args: Vec<u8>,
-    pub deadline: Timestamp,
-    pub result: Option<ResultStatus>,
-}
-
 /// A typed request to send (§6.4): `request{op, args, capability_ref, parent_request}`.
 #[derive(Clone, Debug)]
 pub struct RequestSpec {
@@ -174,6 +160,13 @@ fn register_state(log: &RegisterLog, name: &str) -> Register {
 /// Apply the local effects of a sequenced message that passed validation (or this device's own
 /// accepted message). Returns a typed outcome for the sender's own entry when the effect was
 /// void (a lost conditional register write is `cas-conflict`).
+///
+/// A message imported from a stale bundle is history only (§5.1): it joins the history and the
+/// order-dependent state every member derives alike (threads, edits, registers, notices,
+/// reactions, locator keys, admission data), but nothing executable or authority-bearing comes
+/// of it: its request is never runnable, and no approval, claim, result, reconciliation or
+/// ceremony evidence in it counts.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_sequenced(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
@@ -182,6 +175,7 @@ pub(crate) fn apply_sequenced(
     sender: PrincipalId,
     body: &SealedBody,
     own: bool,
+    history_only: bool,
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     match &body.payload {
@@ -195,16 +189,21 @@ pub(crate) fn apply_sequenced(
                 let rotation = record.policy.holds(sender, "space:admin");
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
             }
+            crate::approval::CEREMONY_CONTROL if !history_only => {
+                crate::approval::record_ceremony(ctx.tx, bytes)?;
+            }
+            crate::effect::RECONCILIATION_CONTROL if !history_only => {
+                // A resolution that does not verify is not one; the message stays history.
+                if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a reconciliation");
+                }
+            }
             _ => {}
         },
         Payload::Control(ControlPayload::Attempt(attempt)) => {
             // The executor's sealed attempt copy (§10.3): non-authoritative, but what a
             // replacement executor consults when the journal is in doubt.
-            ctx.tx.put(
-                kind::ATTEMPT_COPY,
-                attempt.statement.attempt_id.as_bytes(),
-                attempt,
-            )?;
+            crate::effect::record_attempt_copy(ctx, attempt)?;
         }
         Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
             ctx.tx
@@ -226,6 +225,11 @@ pub(crate) fn apply_sequenced(
             );
             log.writes.push((message.seq, write.clone(), false));
             ctx.tx.put(kind::REGISTER, &key, &log)?;
+            ctx.tx.put(
+                kind::REGISTER_INDEX,
+                &seq_key(record.space, message.seq),
+                &write.register,
+            )?;
             if let Err(error) = result {
                 return Ok(own.then(|| error.outcome()));
             }
@@ -251,44 +255,37 @@ pub(crate) fn apply_sequenced(
             }
         }
         Payload::Request(request) => {
-            ctx.tx.put(
-                kind::REQUEST,
-                header.statement.request_id.as_bytes(),
-                &RequestRecord {
-                    space: record.space,
-                    header: header.clone(),
-                    annotation: annotation.clone(),
-                    requester: sender,
-                    op: request.op.clone(),
-                    args: request.args.clone(),
-                    deadline: request.deadline,
-                    result: None,
-                },
-            )?;
-            if let Some(key) = &body.effect_key {
+            if let Err(error) =
+                crate::request::record(ctx.tx, annotation, header, sender, request, history_only)
+            {
+                // A request ID already held for another message is a conflicting identity:
+                // the first stands and this one is not executable.
+                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "refused a conflicting request identity");
+                return Ok(own.then(|| error.outcome()));
+            }
+            if let Some(key) = &body.effect_key
+                && !history_only
+            {
                 ctx.tx.put_with_secret(
                     kind::EFFECT_KEY,
-                    header.statement.request_id.as_bytes(),
+                    &crate::request::key(record.space, header.statement.request_id),
                     &message,
                     Some(key.expose_secret()),
                 )?;
             }
         }
-        Payload::Result(result) => {
-            if let Some(mut held) = ctx
-                .tx
-                .get::<RequestRecord>(kind::REQUEST, result.request.as_bytes())?
-            {
-                held.result = Some(result.status.clone());
-                ctx.tx
-                    .put(kind::REQUEST, result.request.as_bytes(), &held)?;
-            }
+        Payload::Result(result) if !history_only => {
+            crate::request::close(ctx.tx, &header.statement, result, message, ctx.now)?;
         }
-        Payload::Approval(approval) => {
-            let mut key = approval.statement.request_id.as_bytes().to_vec();
-            key.extend_from_slice(&message.seq.0.to_be_bytes());
-            ctx.tx
-                .put(kind::APPROVAL, &key, &(approval.clone(), sender))?;
+        Payload::Approval(approval) if !history_only => {
+            crate::approval::record(
+                ctx.tx,
+                record.space,
+                message,
+                header.statement.sender_device,
+                sender,
+                approval,
+            )?;
         }
         Payload::Reaction(reaction) => {
             // Reactions coalesce per principal and carry no authority (§6.9).
@@ -311,32 +308,71 @@ pub(crate) fn apply_sequenced(
                 }
                 Some(_) => {}
                 None if record.policy.holds(sender, "notice:post") => {
-                    ctx.tx.put(
+                    ctx.tx.put_with_secret(
                         kind::NOTICE,
                         &seq_key(record.space, message.seq),
                         &NoticeRecord {
                             message,
                             author: sender,
-                            text: notice.text.clone(),
                             scope: notice.scope.clone(),
                             expiry: notice.expiry,
                             cancelled: false,
                         },
+                        Some(notice.text.as_bytes()),
                     )?;
                 }
                 None => {}
             }
         }
         Payload::Progress(progress) => {
-            ctx.tx.put(
+            if !history_only {
+                crate::request::apply_claim(
+                    ctx.tx,
+                    &header.statement,
+                    sender,
+                    annotation.statement.delivered_at,
+                )?;
+            }
+            let mut key = crate::request::key(record.space, progress.request);
+            key.extend_from_slice(&message.seq.0.to_be_bytes());
+            ctx.tx.put_with_secret(
                 kind::PROGRESS,
-                progress.request.as_bytes(),
-                &(progress.clone(), message),
+                &key,
+                &message,
+                Some(progress.note.as_bytes()),
             )?;
         }
         _ => {}
     }
     Ok(None)
+}
+
+/// The approval statement this endpoint signs for `request` (§6.9). Requires `approval:sign`.
+fn approval_statement(
+    ctx: &Ctx<'_>,
+    request: &ApprovalRequest,
+    decision: ApprovalDecision,
+    expiry: Timestamp,
+) -> Result<Approval> {
+    let record = space::load(ctx.tx, request.space)?;
+    let principal = ctx.principal()?;
+    if !record.policy.holds(principal, "approval:sign") {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    Ok(Approval {
+        space_id: request.space,
+        policy_generation: record.policy.generation,
+        op_id: request.op.clone(),
+        op_digest: rtk_proto::operation_digest(&request.op, &request.args)?,
+        args_digest: rtk_proto::args_digest(&request.args)?,
+        scope_digest: request.scope.digest()?,
+        request_id: request.request,
+        request_generation: request.request_generation,
+        approver_principal: principal,
+        decision,
+        not_before: ctx.now,
+        expiry,
+    })
 }
 
 fn record_locator_key(tx: &Tx<'_>, space: SpaceId, bytes: &[u8], current: bool) -> Result<()> {
@@ -642,9 +678,7 @@ impl Endpoint {
             let parent = match spec.parent {
                 None => None,
                 Some(parent) => {
-                    let held: RequestRecord = ctx
-                        .tx
-                        .get(kind::REQUEST, parent.as_bytes())?
+                    let held = crate::request::load(ctx.tx, spec.space, parent)?
                         .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
                     Some((
                         parent,
@@ -685,7 +719,10 @@ impl Endpoint {
         .await
     }
 
-    /// Report a request's result (§6.5); the executor's result is a sealed `result` message.
+    /// Report a request's result (§6.5, §6.7, §10.4): a sealed `result` message that names its
+    /// request through the public `parent_request` lineage and closes it with the `complete`
+    /// transition at the claim generation this device holds, so the broker and every member
+    /// fence it. Only the device holding the request's current claim can send it.
     pub async fn send_result(
         &self,
         space: SpaceId,
@@ -694,25 +731,52 @@ impl Endpoint {
         status: ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
-        self.send(Compose::new(
-            space,
-            thread,
-            Payload::Result(ResultPayload {
-                request,
-                status,
-                output,
-            }),
-        ))
+        let device = self.device();
+        self.run_changed(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let claim = held
+                .claim
+                .filter(|claim| claim.device == device)
+                .ok_or(SdkError::Outcome(Outcome::Fenced))?;
+            if held.result.is_some() {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Result(ResultPayload {
+                    request,
+                    status,
+                    output,
+                }),
+            );
+            compose.request = Some(RequestHeader {
+                request_id: RequestId::from_bytes(ctx.random()),
+                parent: Some((
+                    request,
+                    held.header.statement.ancestry_digest,
+                    held.header.statement.hop_count,
+                )),
+                op_class: rtk_types::OpClass::Inform,
+                effect_class: None,
+                capability: None,
+                effect_key: None,
+            });
+            compose.state_change = Some((StateChange::Complete, claim.generation));
+            outbox::queue(ctx, compose)
+        })
         .await
     }
 
     /// The result a held request received, if any.
-    pub async fn request_result(&self, request: RequestId) -> Result<Option<ResultStatus>> {
+    pub async fn request_result(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<ResultStatus>> {
         self.run(move |ctx| {
-            Ok(ctx
-                .tx
-                .get::<RequestRecord>(kind::REQUEST, request.as_bytes())?
-                .and_then(|r| r.result))
+            Ok(crate::request::load(ctx.tx, space, request)?
+                .and_then(|record| record.result.map(|(status, _)| status)))
         })
         .await
     }
@@ -781,10 +845,34 @@ impl Endpoint {
         .await
     }
 
+    /// The approval request for a held request (§6.9): its operation and typed arguments, and the
+    /// resolved immutable scope naming exactly the request message.
+    pub async fn approval_request(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<ApprovalRequest> {
+        self.run(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let args = crate::request::args(ctx.tx, space, request)?
+                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            Ok(ApprovalRequest {
+                space,
+                thread: held.header.statement.thread,
+                request,
+                request_generation: crate::ceremony::REQUEST_GENERATION,
+                op: held.op.clone(),
+                args: args.to_vec(),
+                scope: crate::ceremony::request_scope(held.message()),
+            })
+        })
+        .await
+    }
+
     /// Approve (or reject) a typed operation (§6.9): the normative signed statement, bound to
     /// the exact operation, arguments and resolved scope. An operation whose registry entry
-    /// requires a human decision gets `ceremony-required` here: only a conforming ceremony
-    /// client completes it (§20.1).
+    /// requires a human decision gets `ceremony-required` with the proposal a conforming
+    /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
     pub async fn approve(
         &self,
         request: ApprovalRequest,
@@ -792,35 +880,76 @@ impl Endpoint {
         expiry: Timestamp,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
+            let approval = approval_statement(ctx, &request, decision, expiry)?;
             let descriptor = ctx.inner.registry.resolve(&request.op);
-            let op_digest = rtk_proto::operation_digest(&request.op, &request.args)?;
             if descriptor.ceremony_required {
-                return Err(rtk_policy::ceremony_required(&request.op, &op_digest).into());
+                // Proposed and kept; the machine path refuses (committed, so the proposal stays).
+                return Ok(Err(crate::ceremony::require(
+                    ctx,
+                    crate::ceremony::TypedDecision::HumanApproval(approval),
+                    expiry.saturating_since(ctx.now),
+                )?));
             }
-            let record = space::load(ctx.tx, request.space)?;
-            let principal = ctx.principal()?;
-            if !record.policy.holds(principal, "approval:sign") {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
-            let approval = Approval {
-                space_id: request.space,
-                policy_generation: record.policy.generation,
-                op_id: request.op.clone(),
-                op_digest,
-                args_digest: rtk_proto::args_digest(&request.args)?,
-                scope_digest: request.scope.digest()?,
-                request_id: request.request,
-                request_generation: request.request_generation,
-                approver_principal: principal,
-                decision,
-                not_before: ctx.now,
-                expiry,
-            };
             let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
-            outbox::queue(
+            Ok(Ok(outbox::queue(
                 ctx,
                 Compose::new(request.space, request.thread, Payload::Approval(signed)),
-            )
+            )?))
+        })
+        .await?
+    }
+
+    /// Complete a human-required approval with the human's ceremony confirmation (§20.1, F1):
+    /// the confirmation must sign the digest of exactly this library's rendering of the
+    /// proposal, come from an active device of this principal on a separated channel (a CC-3
+    /// shell gets `separation-required`), within the proposal's lifetime. The approval and the
+    /// ceremony evidence go to the space together, so the executor can check both.
+    pub async fn approve_with_ceremony(
+        &self,
+        proposal: rtk_types::ProposalId,
+        confirmation: Signed<rtk_proto::CeremonyConfirmation>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let pending = crate::ceremony::pending(ctx.tx, proposal)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let crate::ceremony::TypedDecision::HumanApproval(approval) =
+                crate::ceremony::decision(&pending)?
+            else {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            };
+            let principal = ctx.principal()?;
+            let devices = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                .device_set(ctx.now)?;
+            crate::ceremony::complete(
+                &pending,
+                &confirmation,
+                &devices,
+                crate::ceremony::Separation::Required,
+                ctx.now,
+            )?;
+            let space = approval.space_id;
+            let thread = space::load(ctx.tx, space)?.main_thread;
+            let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
+            let evidence = crate::approval::CeremonyEvidence {
+                approval: signed.digest()?,
+                proposal: pending,
+                confirmation,
+            };
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: crate::approval::CEREMONY_CONTROL.into(),
+                        body: rtk_codec::to_vec(&evidence)?,
+                    }),
+                ),
+            )?;
+            let id = outbox::queue(ctx, Compose::new(space, thread, Payload::Approval(signed)))?;
+            ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+            Ok(id)
         })
         .await
     }
@@ -895,10 +1024,10 @@ impl Endpoint {
         generation: Generation,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let held: RequestRecord = ctx
-                .tx
-                .get(kind::REQUEST, request.as_bytes())?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let held = crate::request::require(ctx.tx, space, request)?;
+            if held.history_only {
+                return Err(SdkError::Outcome(Outcome::BundleStale));
+            }
             let mut compose = Compose::new(
                 space,
                 thread,
@@ -913,7 +1042,6 @@ impl Endpoint {
                 capability: None,
                 effect_key: None,
             });
-            let _ = held;
             outbox::queue(ctx, compose)
         })
         .await
@@ -1051,14 +1179,17 @@ impl Endpoint {
         self.run(move |ctx| {
             let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
             let mut active = Vec::new();
-            for (_, notice) in all {
+            for (key, notice) in all {
                 let burned = receive::message(ctx.tx, space, notice.message.seq)?
                     .is_none_or(|held| held.status == MessageStatus::Burned);
+                let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
+                    continue;
+                };
                 if !notice.cancelled && notice.expiry > ctx.now && !burned {
                     active.push(NoticeView {
                         message: notice.message,
                         author: notice.author,
-                        text: notice.text,
+                        text: String::from_utf8_lossy(&text).into_owned(),
                         scope: notice.scope,
                         expiry: notice.expiry,
                     });
@@ -1190,7 +1321,6 @@ pub struct Reminder {
 pub(crate) struct NoticeRecord {
     message: MessageRef,
     author: PrincipalId,
-    text: String,
     scope: String,
     expiry: Timestamp,
     cancelled: bool,

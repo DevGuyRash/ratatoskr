@@ -107,6 +107,8 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    /// One execution lock per effect, shared by every runner of this endpoint.
+    pub effect_locks: crate::effect::EffectLocks,
 }
 
 /// One endpoint. Cheap to clone; every clone shares the same database and keys.
@@ -287,6 +289,7 @@ impl Endpoint {
                 changes,
                 startup: Mutex::new(startup),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                effect_locks: Default::default(),
             }),
         }
     }

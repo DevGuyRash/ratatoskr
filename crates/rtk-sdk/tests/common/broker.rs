@@ -25,8 +25,8 @@ use rtk_proto::{
 };
 use rtk_sdk::{Connector, SessionBatch};
 use rtk_store::{
-    AppendOutcome, ApplyFuture, JournalApplier, JournalStore, PrimaryStore, SeqClaim, SequencedTxn,
-    SequencerLease, StoreError,
+    AppendOutcome, ApplyFuture, ApplyTxn, JournalApplier, JournalStore, PrimaryStore, SeqClaim,
+    SequencedTxn, SequencerLease, StoreError,
 };
 use rtk_types::{
     DeviceId, DurationMs, EffectClass, Generation, HasOutcome, OpClass, Outcome, RequestId, Seq,
@@ -77,6 +77,8 @@ struct Inner<P, J> {
     tasks: StdMutex<JoinSet<()>>,
     next_session: AtomicU64,
     drop_next_acceptance: AtomicBool,
+    /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
+    unfenced_results: AtomicBool,
     accepted: AtomicU64,
     receipts: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
@@ -121,6 +123,7 @@ where
                 tasks: StdMutex::new(JoinSet::new()),
                 next_session: AtomicU64::new(1),
                 drop_next_acceptance: AtomicBool::new(false),
+                unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
@@ -141,6 +144,12 @@ where
         self.inner
             .drop_next_acceptance
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Sequence results and renewals without checking the claim they name: a faulty or hostile
+    /// broker, so only the endpoints' own checks stand between a forged result and a request.
+    pub fn stop_fencing_results(&self) {
+        self.inner.unfenced_results.store(true, Ordering::SeqCst);
     }
 
     /// Messages sequenced so far.
@@ -471,6 +480,39 @@ where
                 .unwrap();
             }
         }
+        // A reconciler's resolution verifies under its device key in the space's evidence
+        // state; the real broker records it once it authorizes the named reconciler.
+        if let EvidenceEvent::Reconciliation(record) = &append.event
+            && let Some(key) = self.device_key(record.statement.reconciler)
+        {
+            let registered = async {
+                let mut tx = self
+                    .inner
+                    .primary
+                    .begin_apply(
+                        rtk_store::JournalKind::Evidence,
+                        Scope::Space(append.space),
+                        Some(self.lease()),
+                    )
+                    .await?;
+                tx.put(
+                    rtk_store::device_key_id(record.statement.reconciler),
+                    key.to_bytes().to_vec(),
+                )
+                .await?;
+                tx.commit().await
+            }
+            .await;
+            if registered.is_err() {
+                return Frame::wrap(
+                    corr,
+                    &Refused {
+                        outcome: Outcome::JournalUnavailable,
+                    },
+                )
+                .unwrap();
+            }
+        }
         let result = rtk_store::commit_evidence_event(
             &self.inner.primary,
             &self.inner.journal,
@@ -616,6 +658,27 @@ where
                 return refuse(Outcome::Fenced);
             }
             claim_record = Some((header.request_id, header.claim_generation, effect_class));
+        }
+        // A renewal or a result is fenced by the claim it names (§10.4, §14.2): a result closes
+        // its request (named through `parent_request`) only from the current holder.
+        let fenced_request = match header.claimed_state_change {
+            Some(StateChange::Renew | StateChange::Decline) => Some(header.request_id),
+            Some(StateChange::Complete | StateChange::Cancel | StateChange::DeadLetter) => {
+                header.parent_request
+            }
+            _ => None,
+        };
+        if let Some(request) = fenced_request
+            && !self.inner.unfenced_results.load(Ordering::SeqCst)
+        {
+            let current = log.claims.get(&request).is_some_and(|coordinator| {
+                coordinator
+                    .check(device, header.claim_generation, now)
+                    .is_ok()
+            });
+            if !current {
+                return refuse(Outcome::Fenced);
+            }
         }
         if header.kind == rtk_types::Kind::Request
             && let Some(class) = header.effect_class
