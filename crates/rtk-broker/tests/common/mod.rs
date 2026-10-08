@@ -494,6 +494,121 @@ impl Env {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Direct store access (row counts and journal damage, as an operator or an attacker sees them)
+// ---------------------------------------------------------------------------------------------
+
+/// A query parameter for [`Env::query_count`] and [`Env::execute`].
+#[derive(Clone, Debug)]
+pub enum SqlParam {
+    Bytes(Vec<u8>),
+    Int(i64),
+}
+
+/// One of this world's databases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Db {
+    Primary,
+    Authority,
+    Evidence,
+}
+
+impl Env {
+    fn sqlite_file(db: Db) -> &'static str {
+        match db {
+            Db::Primary => "primary.db",
+            Db::Authority => "authority.db",
+            Db::Evidence => "evidence.db",
+        }
+    }
+
+    fn pg_db(&self, db: Db) -> String {
+        let pg = self.pg.as_ref().unwrap();
+        match db {
+            Db::Primary => pg.primary.clone(),
+            Db::Authority => pg.authority.clone(),
+            Db::Evidence => pg.evidence.clone(),
+        }
+    }
+
+    /// A single-number query (`SELECT count(*) …`) with `$1`-style parameters.
+    pub async fn query_count(&self, db: Db, sql: &str, params: &[SqlParam]) -> i64 {
+        match self.backend {
+            Backend::Sqlite => {
+                let conn = rusqlite::Connection::open(self.path(Self::sqlite_file(db))).unwrap();
+                conn.query_row(
+                    sql,
+                    rusqlite::params_from_iter(sqlite_values(params)),
+                    |row| row.get(0),
+                )
+                .unwrap()
+            }
+            Backend::Postgres => {
+                let client = self
+                    .pg
+                    .as_ref()
+                    .unwrap()
+                    .cluster
+                    .connect(&self.pg_db(db))
+                    .await;
+                let boxed = pg_values(params);
+                let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                    boxed.iter().map(|value| value.as_ref() as _).collect();
+                client.query_one(sql, &refs).await.unwrap().get(0)
+            }
+        }
+    }
+
+    /// A statement with `$1`-style parameters; the rows it changed.
+    pub async fn execute(&self, db: Db, sql: &str, params: &[SqlParam]) -> u64 {
+        match self.backend {
+            Backend::Sqlite => {
+                let conn = rusqlite::Connection::open(self.path(Self::sqlite_file(db))).unwrap();
+                conn.busy_timeout(Duration::from_secs(10)).unwrap();
+                conn.execute(sql, rusqlite::params_from_iter(sqlite_values(params)))
+                    .unwrap() as u64
+            }
+            Backend::Postgres => {
+                let client = self
+                    .pg
+                    .as_ref()
+                    .unwrap()
+                    .cluster
+                    .connect(&self.pg_db(db))
+                    .await;
+                let boxed = pg_values(params);
+                let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                    boxed.iter().map(|value| value.as_ref() as _).collect();
+                client.execute(sql, &refs).await.unwrap()
+            }
+        }
+    }
+}
+
+fn sqlite_values(params: &[SqlParam]) -> Vec<rusqlite::types::Value> {
+    params
+        .iter()
+        .map(|param| match param {
+            SqlParam::Bytes(bytes) => rusqlite::types::Value::Blob(bytes.clone()),
+            SqlParam::Int(value) => rusqlite::types::Value::Integer(*value),
+        })
+        .collect()
+}
+
+fn pg_values(params: &[SqlParam]) -> Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> {
+    params
+        .iter()
+        .map(
+            |param| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
+                match param {
+                    SqlParam::Bytes(bytes) => Box::new(bytes.clone()),
+                    SqlParam::Int(value) => Box::new(*value),
+                }
+            },
+        )
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
 // WSS client
 // ---------------------------------------------------------------------------------------------
 
@@ -802,6 +917,14 @@ where
             Ok(_) => {}
         }
     }
+}
+
+/// The retry delay of an `overloaded` response.
+pub fn retry_after(frame: &Frame) -> Option<rtk_types::DurationMs> {
+    frame
+        .open::<rtk_proto::Overloaded>()
+        .ok()
+        .map(|overloaded| overloaded.retry_after)
 }
 
 /// Open a response as `B`, or return the refusal's outcome.
