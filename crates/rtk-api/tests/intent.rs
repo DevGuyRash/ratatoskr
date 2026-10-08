@@ -96,3 +96,48 @@ proptest::proptest! {
         let _ = serde_json::from_value::<rtk_api::dto::Rce<rtk_proto::Locator>>(json!(text));
     }
 }
+
+#[test]
+fn file_paths_are_never_daemon_arguments() {
+    use rtk_api::dto::{AttachmentSource, BundleImportRequest};
+    assert!(
+        serde_json::from_value::<AttachmentSource>(
+            json!({"kind":"local-file","path":"/private/keys"})
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<BundleImportRequest>(
+            json!({"path":"/private/store","qr_parts":[]})
+        )
+        .is_err()
+    );
+    let spec = operation("bundle.export").unwrap();
+    assert!(spec.decode_request(&serde_json::to_vec(&json!({"spaces":[],"after":null,"output_path":"/private/store","qr":false,"include_outbox":false})).unwrap()).is_err());
+}
+
+#[test]
+fn staged_transfers_and_exports_are_bounded_and_path_free() {
+    let id = RequestId::from_bytes([9; 16]);
+    check(
+        "blob.write",
+        json!({"upload":id,"offset":0,"data":"AAH/","complete":true}),
+    );
+    check("blob.read", json!({"upload":id,"offset":0,"length":3}));
+    check("blob.remove", json!({"upload":id}));
+    check("bundle.import", json!({"upload":id}));
+    check(
+        "bundle.export",
+        json!({"spaces":[],"after":null,"include_outbox":false}),
+    );
+    for length in [0, rtk_api::dto::MAX_BINARY_BYTES + 1] {
+        assert!(
+            operation("blob.read")
+                .unwrap()
+                .decode_request(
+                    &serde_json::to_vec(&json!({"upload":id,"offset":0,"length":length})).unwrap()
+                )
+                .is_err()
+        );
+    }
+}

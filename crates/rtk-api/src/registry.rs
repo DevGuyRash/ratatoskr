@@ -559,7 +559,10 @@ catalogue! {
     CallEnd: "call.end", CallRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
     CallMute: "call.mute", CallControlRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
     CallRecord: "call.record", CallRecordRequest => ProposalView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
-    BundleExport: "bundle.export", BundleExportRequest => BundleResult, Bundle, false, "Export signed numbered bundles with freshness stamps.";
+    BlobWrite: "blob.write", BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";
+    BlobRead: "blob.read", BlobReadRequest => AttachmentChunk, Read, false, "Read a bounded range of the caller's staged export; an ID is never authority across callers.";
+    BlobRemove: "blob.remove", BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";
+    BundleExport: "bundle.export", BundleExportRequest => BlobStatus, Bundle, false, "Export signed numbered bundles with freshness stamps.";
     BundleImport: "bundle.import", BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
     NoticePost: "notice.post", NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
     NoticeList: "notice.list", PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";

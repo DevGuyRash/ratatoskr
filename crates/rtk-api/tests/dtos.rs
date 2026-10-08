@@ -61,8 +61,8 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         AttachmentSource::Inline {
             data: vec![0, 1, 255],
         },
-        AttachmentSource::LocalFile {
-            path: "/tmp/large-attachment".into(),
+        AttachmentSource::Staged {
+            upload: RequestId::from_bytes([9; 16]),
         },
         AttachmentSource::Stored { message, index: 0 },
     ] {
@@ -92,8 +92,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         idempotency_key: RequestId::from_bytes([4; 16]),
     }));
     assert_request(Request::BundleImport(BundleImportRequest {
-        path: Some("/tmp/bundle.rtk".into()),
-        qr_parts: vec![],
+        upload: RequestId::from_bytes([9; 16]),
     }));
 }
 

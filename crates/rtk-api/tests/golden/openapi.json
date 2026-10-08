@@ -184,7 +184,7 @@
       },
       "AttachmentInput": {
         "additionalProperties": false,
-        "description": "Plaintext attachment for endpoint encryption. Large attachments reference local files.",
+        "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
         "properties": {
           "media_type": {
             "type": "string"
@@ -235,7 +235,7 @@
         "type": "object"
       },
       "AttachmentSource": {
-        "description": "Exactly one attachment source. The daemon authorizes and opens local paths; the\ncontract layer does no file I/O. Remote callers use staged attachments or inline bytes.",
+        "description": "Inline bytes, a caller-owned completed upload, or an authorized stored attachment.\nUpload IDs are resolved only inside the authenticated peer/client staging namespace.",
         "oneOf": [
           {
             "additionalProperties": false,
@@ -261,16 +261,16 @@
             "additionalProperties": false,
             "properties": {
               "kind": {
-                "const": "local-file",
+                "const": "staged",
                 "type": "string"
               },
-              "path": {
-                "type": "string"
+              "upload": {
+                "$ref": "#/components/schemas/RequestId"
               }
             },
             "required": [
               "kind",
-              "path"
+              "upload"
             ],
             "type": "object"
           },
@@ -302,6 +302,95 @@
       "AttemptId": {
         "pattern": "^attempt:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
+      },
+      "BlobReadRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "length": {
+            "format": "uint32",
+            "maximum": 4194304,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upload": {
+            "$ref": "#/components/schemas/RequestId"
+          }
+        },
+        "required": [
+          "upload",
+          "offset",
+          "length"
+        ],
+        "type": "object"
+      },
+      "BlobRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "upload": {
+            "$ref": "#/components/schemas/RequestId"
+          }
+        },
+        "required": [
+          "upload"
+        ],
+        "type": "object"
+      },
+      "BlobStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upload": {
+            "$ref": "#/components/schemas/RequestId"
+          }
+        },
+        "required": [
+          "upload",
+          "size",
+          "complete"
+        ],
+        "type": "object"
+      },
+      "BlobWriteRequest": {
+        "additionalProperties": false,
+        "description": "The ID is caller-chosen for idempotency, scoped to authenticated peer and client token.\nThe daemon accepts contiguous chunks, checks quotas, seals on `complete`, and expires\nabandoned transfers. It never interprets a transfer ID or payload as a filesystem path.",
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "data": {
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
+          },
+          "offset": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upload": {
+            "$ref": "#/components/schemas/RequestId"
+          }
+        },
+        "required": [
+          "upload",
+          "offset",
+          "data",
+          "complete"
+        ],
+        "type": "object"
       },
       "BridgeAttachRequest": {
         "additionalProperties": false,
@@ -448,7 +537,7 @@
       },
       "BundleExportRequest": {
         "additionalProperties": false,
-        "description": "Export bounded numbered bundles to a local path or QR sequence.",
+        "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",
         "properties": {
           "after": {
             "anyOf": [
@@ -463,12 +552,6 @@
           "include_outbox": {
             "type": "boolean"
           },
-          "output_path": {
-            "type": "string"
-          },
-          "qr": {
-            "type": "boolean"
-          },
           "spaces": {
             "items": {
               "$ref": "#/components/schemas/SpaceId"
@@ -478,31 +561,20 @@
         },
         "required": [
           "spaces",
-          "output_path",
-          "qr",
           "include_outbox"
         ],
         "type": "object"
       },
       "BundleImportRequest": {
         "additionalProperties": false,
-        "description": "Import a file or QR parts through the normal validation pipeline.",
+        "description": "Import caller-uploaded bytes through the normal validation pipeline.",
         "properties": {
-          "path": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "qr_parts": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "upload": {
+            "$ref": "#/components/schemas/RequestId"
           }
         },
         "required": [
-          "qr_parts"
+          "upload"
         ],
         "type": "object"
       },
@@ -526,12 +598,6 @@
             },
             "type": "array"
           },
-          "paths": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
           "rejected": {
             "format": "uint64",
             "minimum": 0,
@@ -539,7 +605,6 @@
           }
         },
         "required": [
-          "paths",
           "accepted",
           "history",
           "rejected",
@@ -3567,6 +3632,9 @@
           "call.end",
           "call.mute",
           "call.record",
+          "blob.write",
+          "blob.read",
+          "blob.remove",
           "bundle.export",
           "bundle.import",
           "notice.post",
@@ -8190,6 +8258,81 @@
             "additionalProperties": false,
             "properties": {
               "result": {
+                "$ref": "#/components/schemas/BlobStatus"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BlobStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply49": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "result": {
                 "$ref": "#/components/schemas/BundleResult"
               },
               "status": {
@@ -8229,81 +8372,6 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/BundleResult"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "retry_after": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/DurationMs"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "status": {
-                "const": "reported",
-                "type": "string"
-              }
-            },
-            "required": [
-              "status",
-              "outcome"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "Reply49": {
-        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "result": {
-                "$ref": "#/components/schemas/CheckpointResult"
-              },
-              "status": {
-                "const": "completed",
-                "type": "string"
-              }
-            },
-            "required": [
-              "status",
-              "result"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "outcome": {
-                "$ref": "#/components/schemas/Outcome"
-              },
-              "proposal_id": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ProposalId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "result": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/CheckpointResult"
                   },
                   {
                     "type": "null"
@@ -8415,6 +8483,81 @@
             "additionalProperties": false,
             "properties": {
               "result": {
+                "$ref": "#/components/schemas/CheckpointResult"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CheckpointResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply51": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "result": {
                 "$ref": "#/components/schemas/EnrollmentResult"
               },
               "status": {
@@ -8483,7 +8626,7 @@
           }
         ]
       },
-      "Reply51": {
+      "Reply52": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -8560,7 +8703,7 @@
           }
         ]
       },
-      "Reply52": {
+      "Reply53": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -8635,7 +8778,7 @@
           }
         ]
       },
-      "Reply53": {
+      "Reply54": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -8712,7 +8855,7 @@
           }
         ]
       },
-      "Reply54": {
+      "Reply55": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -8787,7 +8930,7 @@
           }
         ]
       },
-      "Reply55": {
+      "Reply56": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -10381,6 +10524,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply55"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response56": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/OperationId"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply56"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -13112,6 +13275,449 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/blob.read": {
+      "post": {
+        "operationId": "blob.read",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlobReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response18"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "blob.read"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.blob.read"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read a bounded range of the caller's staged export; an ID is never authority across callers.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.blob.read",
+        "x-rtk-outcome-families": [
+          "TargetUnavailable",
+          "PolicyDenied",
+          "PolicyInputStale",
+          "UnsupportedRequirementUnqualified",
+          "UnsupportedForReachClass",
+          "CapabilityAbsent",
+          "Overloaded",
+          "NotAdmitted",
+          "NotVisible",
+          "TimedOut",
+          "Unknown",
+          "Failed",
+          "OfflineStale",
+          "QuoteHiddenSyncRequired",
+          "TargetMismatch",
+          "PolicyStaleSyncRequired",
+          "NotFound",
+          "Malformed",
+          "BoundViolated",
+          "UnsupportedRequirement",
+          "OutcomeUnknown",
+          "CapabilityWithdrawn"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/blob.remove": {
+      "post": {
+        "operationId": "blob.remove",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response2"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "blob.remove"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.blob.remove"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Discard the caller's staged transfer; the daemon also expires abandoned transfers.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.blob.remove",
+        "x-rtk-outcome-families": [
+          "TargetUnavailable",
+          "PolicyDenied",
+          "PolicyInputStale",
+          "DeclinedByRecipientPolicy",
+          "UnsupportedRequirementUnqualified",
+          "UnsupportedForReachClass",
+          "CapabilityAbsent",
+          "Overloaded",
+          "JournalUnavailable",
+          "Fenced",
+          "CasConflict",
+          "NotAdmitted",
+          "CeremonyRequired",
+          "TimedOut",
+          "Failed",
+          "PolicyStaleSyncRequired",
+          "LeavePending",
+          "SeparationRequired",
+          "NotFound",
+          "Malformed",
+          "SignatureInvalid",
+          "BoundViolated",
+          "UnsupportedRequirement",
+          "OutcomeUnknown",
+          "CapabilityWithdrawn",
+          "ProhibitedCombination"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/blob.write": {
+      "post": {
+        "operationId": "blob.write",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlobWriteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response48"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "blob.write"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.blob.write"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.blob.write",
+        "x-rtk-outcome-families": [
+          "TargetUnavailable",
+          "PolicyDenied",
+          "PolicyInputStale",
+          "DeclinedByRecipientPolicy",
+          "UnsupportedRequirementUnqualified",
+          "UnsupportedForReachClass",
+          "CapabilityAbsent",
+          "Overloaded",
+          "JournalUnavailable",
+          "Fenced",
+          "CasConflict",
+          "NotAdmitted",
+          "CeremonyRequired",
+          "TimedOut",
+          "Failed",
+          "PolicyStaleSyncRequired",
+          "LeavePending",
+          "SeparationRequired",
+          "NotFound",
+          "Malformed",
+          "SignatureInvalid",
+          "BoundViolated",
+          "UnsupportedRequirement",
+          "OutcomeUnknown",
+          "CapabilityWithdrawn",
+          "ProhibitedCombination"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/bridge.attach": {
       "post": {
         "operationId": "bridge.attach",
@@ -14036,7 +14642,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response48"
+                      "$ref": "#/components/schemas/Response49"
                     },
                     {
                       "properties": {
@@ -15253,7 +15859,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response49"
+                      "$ref": "#/components/schemas/Response50"
                     },
                     {
                       "properties": {
@@ -18686,7 +19292,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response52"
+                      "$ref": "#/components/schemas/Response53"
                     },
                     {
                       "properties": {
@@ -18831,7 +19437,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response51"
+                      "$ref": "#/components/schemas/Response52"
                     },
                     {
                       "properties": {
@@ -19129,7 +19735,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response50"
+                      "$ref": "#/components/schemas/Response51"
                     },
                     {
                       "properties": {
@@ -19282,7 +19888,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response54"
+                      "$ref": "#/components/schemas/Response55"
                     },
                     {
                       "properties": {
@@ -19580,7 +20186,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response50"
+                      "$ref": "#/components/schemas/Response51"
                     },
                     {
                       "properties": {
@@ -20773,7 +21379,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response55"
+                      "$ref": "#/components/schemas/Response56"
                     },
                     {
                       "properties": {
@@ -22173,7 +22779,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response53"
+                      "$ref": "#/components/schemas/Response54"
                     },
                     {
                       "properties": {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, marker::PhantomData};
 
 /// Local HTTP envelope limit, including JSON expansion of binary wire records.
-/// Bulk bundles and attachments use local file references, never inline unbounded JSON.
+/// Bulk bundles and attachments use bounded caller-owned byte transfers.
 pub const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum page size requested with `PageRequest`.
 pub const MAX_PAGE_ITEMS: u32 = 256;

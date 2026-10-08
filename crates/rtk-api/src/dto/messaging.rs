@@ -104,7 +104,7 @@ pub struct DmRequest {
     pub from_bridged: Option<SpaceId>,
 }
 
-/// Plaintext attachment for endpoint encryption. Large attachments reference local files.
+/// Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentInput {
@@ -113,8 +113,8 @@ pub struct AttachmentInput {
     pub source: AttachmentSource,
 }
 
-/// Exactly one attachment source. The daemon authorizes and opens local paths; the
-/// contract layer does no file I/O. Remote callers use staged attachments or inline bytes.
+/// Inline bytes, a caller-owned completed upload, or an authorized stored attachment.
+/// Upload IDs are resolved only inside the authenticated peer/client staging namespace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum AttachmentSource {
@@ -123,8 +123,9 @@ pub enum AttachmentSource {
         #[schemars(schema_with = "base64_bytes::schema")]
         data: Vec<u8>,
     },
-    LocalFile {
-        path: String,
+    Staged {
+        #[schemars(with = "Via<RequestId>")]
+        upload: RequestId,
     },
     Stored {
         #[schemars(with = "Via<MessageRef>")]
@@ -554,7 +555,7 @@ pub struct LocatorResolveRequest {
     pub locator: Rce<rtk_proto::Locator>,
 }
 
-/// Export bounded numbered bundles to a local path or QR sequence.
+/// Export bundles as caller-owned staged bytes; callers write files or render QR parts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundleExportRequest {
@@ -562,24 +563,21 @@ pub struct BundleExportRequest {
     pub spaces: Vec<SpaceId>,
     #[schemars(with = "Option<Via<Seq>>")]
     pub after: Option<Seq>,
-    pub output_path: String,
-    pub qr: bool,
     pub include_outbox: bool,
 }
 
-/// Import a file or QR parts through the normal validation pipeline.
+/// Import caller-uploaded bytes through the normal validation pipeline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundleImportRequest {
-    pub path: Option<String>,
-    pub qr_parts: Vec<String>,
+    #[schemars(with = "Via<RequestId>")]
+    pub upload: RequestId,
 }
 
 /// Bundle progress and exact per-item outcomes, including stale history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundleResult {
-    pub paths: Vec<String>,
     pub accepted: u64,
     pub history: u64,
     pub rejected: u64,
@@ -630,4 +628,54 @@ impl From<rtk_delivery::RequestState> for RequestStateView {
             rtk_delivery::RequestState::DisputeClosed => Self::DisputeClosed,
         }
     }
+}
+
+/// The ID is caller-chosen for idempotency, scoped to authenticated peer and client token.
+/// The daemon accepts contiguous chunks, checks quotas, seals on `complete`, and expires
+/// abandoned transfers. It never interprets a transfer ID or payload as a filesystem path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlobWriteRequest {
+    #[schemars(with = "Via<RequestId>")]
+    pub upload: RequestId,
+    pub offset: u64,
+    #[serde(with = "base64_bytes")]
+    #[schemars(schema_with = "base64_bytes::schema")]
+    pub data: Vec<u8>,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlobRequest {
+    #[schemars(with = "Via<RequestId>")]
+    pub upload: RequestId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlobReadRequest {
+    #[schemars(with = "Via<RequestId>")]
+    pub upload: RequestId,
+    pub offset: u64,
+    #[serde(deserialize_with = "blob_length")]
+    #[schemars(range(min = 1, max = 4194304))]
+    pub length: u32,
+}
+fn blob_length<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let length = u32::deserialize(d)?;
+    if (1..=MAX_BINARY_BYTES as u32).contains(&length) {
+        Ok(length)
+    } else {
+        Err(serde::de::Error::custom("invalid transfer range"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlobStatus {
+    #[schemars(with = "Via<RequestId>")]
+    pub upload: RequestId,
+    pub size: u64,
+    pub complete: bool,
 }
