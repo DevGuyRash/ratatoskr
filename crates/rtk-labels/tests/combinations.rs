@@ -63,16 +63,16 @@ prohibited_cases! {
     pc_21, "PC-21", "prohibited-combination:PC-21" => {tier_c_interrupt: true};
     pc_22, "PC-22", "prohibited-combination:PC-22" => {sender_privacy_requested: true};
     pc_23, "PC-23", "prohibited-combination:PC-23" => {broker_extension_reads_sealed: true};
-    pc_24, "PC-24", "prohibited-combination:PC-24" => {quote_header_weaker_than_target: true};
-    pc_25, "PC-25", "prohibited-combination:PC-25" => {rendering_quoted_excerpt: true};
+    pc_24, "PC-24", "quote-weakens-class" => {quote_header_weaker_than_target: true};
+    pc_25, "PC-25", "quote-hidden: sync-required" => {rendering_quoted_excerpt: true};
     pc_26, "PC-26", "prohibited-combination:PC-26" => {adds_leaf: true};
     pc_27, "PC-27", "prohibited-combination:PC-27" => {direct_space_third_principal: true};
     pc_28, "PC-28", "prohibited-combination:PC-28" => {bridge_pair_described_direct: true};
     pc_29, "PC-29", "prohibited-combination:PC-29" => {mirror_on_direct_space: true};
     pc_30, "PC-30", "prohibited-combination:PC-30" => {consent_loosened_by_agent: true};
     pc_31, "PC-31", "prohibited-combination:PC-31" => {controller_set_change: true};
-    pc_32, "PC-32", "prohibited-combination:PC-32" => {external_controller_or_recovery_statement: true};
-    pc_33, "PC-33", "policy-input-stale" => {stale_projection_export: true};
+    pc_32, "PC-32", "prohibited-combination:PC-32" => {external_controller_or_recovery_statement: true, external_role_kt_fresh: true};
+    pc_33, "PC-33", "policy-stale: sync required" => {stale_projection_export: true};
     pc_34, "PC-34", "prohibited-combination:PC-34" => {unopted_bridge_message: true};
     pc_35, "PC-35", "prohibited-combination:PC-35" => {declassification_overrides_author_policy: true};
     pc_36, "PC-36", "prohibited-combination:PC-36" => {notify_notice: true};
@@ -415,5 +415,71 @@ fn disjunctive_clauses_and_shared_bound_refusals_are_not_skipped() {
             .outcome
             .to_string(),
         "policy-input-stale"
+    );
+}
+
+#[test]
+fn specific_combination_outcomes_leave_other_clauses_generic() {
+    let stale_authority = ConfigFacts {
+        external_controller_or_recovery_statement: true,
+        external_role_binding_live: true,
+        external_role_kt_fresh: false,
+        ..neutral()
+    };
+    assert_eq!(
+        validate(&stale_authority)
+            .prohibited
+            .iter()
+            .find(|violation| violation.id.as_str() == "PC-32")
+            .unwrap()
+            .outcome
+            .to_string(),
+        "policy-input-stale"
+    );
+
+    let missing_binding = ConfigFacts {
+        external_controller_or_recovery_statement: true,
+        external_role_kt_fresh: true,
+        ..neutral()
+    };
+    assert_eq!(
+        validate(&missing_binding)
+            .prohibited
+            .iter()
+            .find(|violation| violation.id.as_str() == "PC-32")
+            .unwrap()
+            .outcome
+            .to_string(),
+        "prohibited-combination:PC-32"
+    );
+
+    let rollback = ConfigFacts {
+        bundle_rolls_back_high_water: true,
+        ..neutral()
+    };
+    assert_eq!(
+        validate(&rollback)
+            .prohibited
+            .iter()
+            .find(|violation| violation.id.as_str() == "PC-79")
+            .unwrap()
+            .outcome
+            .to_string(),
+        "bundle-stale"
+    );
+
+    let parser_limit = ConfigFacts {
+        bundle_exceeds_parser_limits: true,
+        ..neutral()
+    };
+    assert_eq!(
+        validate(&parser_limit)
+            .prohibited
+            .iter()
+            .find(|violation| violation.id.as_str() == "PC-79")
+            .unwrap()
+            .outcome
+            .to_string(),
+        "prohibited-combination:PC-79"
     );
 }
