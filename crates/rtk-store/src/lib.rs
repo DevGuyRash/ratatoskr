@@ -100,6 +100,10 @@ pub enum StoreError {
     /// retry with the same deduplication key; never treat this as a definite failure.
     #[error("outcome-unknown")]
     CommitUnknown,
+    /// The endpoint transaction committed; only WAL cleanup failed or was busy. Do not
+    /// retry the mutation. A subsequent transaction (including a read) retries the cleanup.
+    #[error("committed; endpoint WAL checkpoint pending")]
+    CommittedCheckpointPending,
     /// E1 exactly-once is unavailable on asynchronous replication (§19).
     #[error("E1 unavailable: acknowledged writes may be lost on failover")]
     E1Unavailable,
@@ -143,7 +147,10 @@ impl HasOutcome for StoreError {
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::Invalid(_) | Self::Backend(_) => Outcome::Failed,
+            // For CommittedCheckpointPending this is the cleanup's outcome, not the write's.
+            Self::Invalid(_) | Self::Backend(_) | Self::CommittedCheckpointPending => {
+                Outcome::Failed
+            }
         }
     }
 }

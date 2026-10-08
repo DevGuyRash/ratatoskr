@@ -74,7 +74,7 @@ impl EndpointStore {
 
     /// Runs the entire read/decision/write sequence under BEGIN IMMEDIATE. An error or
     /// unwind before commit rolls it back. A lost commit acknowledgment is `outcome-unknown`.
-    /// Cleanup failure after a known commit reports `committed; endpoint WAL checkpoint ...`;
+    /// Cleanup failure after a known commit returns `StoreError::CommittedCheckpointPending`;
     /// the caller must retry cleanup, not assume the write rolled back.
     /// Call this synchronous API on the SDK's blocking/MLS thread.
     /// Providers use &Transaction, matching OpenMLS's shared-reference storage methods.
@@ -103,12 +103,7 @@ impl EndpointStore {
         let result = checkpoint().or_else(|_| checkpoint());
         match result {
             Ok(0) => Ok(value),
-            Ok(_) => Err(StoreError::Backend(
-                "committed; endpoint WAL checkpoint is busy".into(),
-            )),
-            Err(_) => Err(StoreError::Backend(
-                "committed; endpoint WAL checkpoint failed".into(),
-            )),
+            Ok(_) | Err(_) => Err(StoreError::CommittedCheckpointPending),
         }
     }
 }

@@ -165,9 +165,10 @@ fn checkpoint_failure_after_commit_is_definite_and_names_the_committed_write() {
         .map_err(sql)?;
         Ok(())
     });
-    assert!(
-        matches!(result, Err(StoreError::Backend(message)) if message.starts_with("committed; endpoint WAL checkpoint"))
-    );
+    assert!(matches!(
+        result,
+        Err(StoreError::CommittedCheckpointPending)
+    ));
     reader.execute_batch("ROLLBACK").unwrap();
     assert_eq!(
         store
