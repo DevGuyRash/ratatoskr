@@ -1,6 +1,7 @@
 //! Temporary PostgreSQL clusters (PRD §19, Appendix C3).
 
 use std::fmt;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -9,8 +10,6 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use tokio_postgres::config::TargetSessionAttrs;
 use tokio_postgres::{Client, Config, NoTls};
-
-use crate::port::free_port;
 
 const BIN_ENV: &str = "RTK_PG_BIN";
 const SKIP_ENV: &str = "RTK_ALLOW_SKIP_PG";
@@ -21,7 +20,8 @@ const RESULTS_ENV: &str = "RTK_RESULTS_DIR";
 const SKIPPED_FILE: &str = "postgres-skipped";
 const MIN_MAJOR: u32 = 17;
 const STANDBYS: [&str; 2] = ["s1", "s2"];
-const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const START_TIMEOUT: Duration = Duration::from_secs(600);
+const READY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// PostgreSQL is unavailable and `RTK_ALLOW_SKIP_PG=1` allows the test to skip.
 #[derive(Debug)]
@@ -81,7 +81,7 @@ impl fmt::Display for Skip {
 /// settings of the C3 reference layout as three local processes on loopback: a primary and two
 /// streaming-replication standbys `s1` and `s2` with `synchronous_commit = on` and
 /// `synchronous_standby_names = 'ANY 1 (s1, s2)'`, so a commit is acknowledged only once one
-/// standby has it durably. It is not the C3 deployment: there is no Patroni, etcd, watchdog,
+/// standby has written its WAL. It is not the C3 deployment: there is no Patroni, etcd, watchdog,
 /// WAL archive or second failure domain, and [`PgCluster::promote`] plays the failover
 /// manager's part. Tests on it show how code behaves under synchronous replication and
 /// failover; they are not the `operationally-tested` evidence (drills on a real deployment)
@@ -90,7 +90,11 @@ impl fmt::Display for Skip {
 /// ports and directories.
 ///
 /// Servers listen on `127.0.0.1` only (no Unix sockets), trust local connections as user
-/// `postgres`, and run with data checksums on.
+/// `postgres`, and run with data checksums on. These disposable clusters disable `fsync` and
+/// `full_page_writes`: they test process crashes, not OS crashes or power loss. Standalone
+/// clusters also default to `synchronous_commit = off`; a session testing acknowledged writes
+/// across a server crash must set it to `on` (as rtk-store-pg does). Replicated clusters keep
+/// `synchronous_commit = on` so acknowledgments still wait for a standby's WAL write.
 ///
 /// PostgreSQL is required: the binaries come from `RTK_PG_BIN` (a bin directory) or `PATH`, and
 /// must be version 17 or later. When they are missing the constructors panic with instructions,
@@ -338,6 +342,8 @@ impl PgCluster {
 pub struct PgNode {
     name: &'static str,
     port: u16,
+    // Keep other parallel fixtures from choosing this port during initdb/basebackup.
+    port_reservation: Option<TcpListener>,
     data: PathBuf,
     log: PathBuf,
     pg_ctl: PathBuf,
@@ -409,11 +415,15 @@ impl PgNode {
             "\n# rtk-testkit\n\
              listen_addresses = '127.0.0.1'\n\
              unix_socket_directories = ''\n\
-             synchronous_commit = on\n\
+             fsync = off\n\
+             full_page_writes = off\n\
+             synchronous_commit = off\n\
              wal_keep_size = '256MB'\n",
         );
         if let Some(names) = sync_standbys {
-            conf.push_str(&format!("synchronous_standby_names = '{names}'\n"));
+            conf.push_str(&format!(
+                "synchronous_commit = on\nsynchronous_standby_names = '{names}'\n"
+            ));
         }
         append(&node.data.join("postgresql.conf"), &conf);
         node.start().await;
@@ -446,9 +456,11 @@ impl PgNode {
     }
 
     fn new(bins: &PgBins, dir: &Path, name: &'static str) -> Self {
+        let (port, reservation) = reserve_port();
         Self {
             name,
-            port: free_port(),
+            port,
+            port_reservation: Some(reservation),
             data: dir.join(name),
             log: dir.join(format!("{name}.log")),
             pg_ctl: bins.pg_ctl.clone(),
@@ -472,25 +484,59 @@ impl PgNode {
     }
 
     async fn start(&mut self) {
-        let port = format!("-p {}", self.port);
-        let log = self.log.clone();
-        let output = Command::new(&self.pg_ctl)
-            .args(["start", "-w", "-t", "120", "-D"])
-            .arg(&self.data)
-            .arg("-l")
-            .arg(&log)
-            .args(["-o", &port])
-            .output()
-            .await
-            .unwrap_or_else(|e| panic!("cannot run pg_ctl: {e}"));
-        assert!(
-            output.status.success(),
-            "pg_ctl start of {} failed: {}\n{}",
-            self.name,
-            String::from_utf8_lossy(&output.stderr),
-            self.log_tail()
-        );
-        self.running = true;
+        // Only initial startup may choose another port. After it is published, callers and
+        // replication configurations rely on the same port across stop/restart.
+        let mut port_retries = if self.port_reservation.is_some() {
+            5
+        } else {
+            0
+        };
+        loop {
+            let port = format!("-p {}", self.port);
+            let log_offset = std::fs::metadata(&self.log).map_or(0, |m| m.len());
+            drop(self.port_reservation.take());
+            // pg_ctl may time out after launching the postmaster. Teardown owns it even
+            // when startup fails. A bind failure below has already exited the postmaster.
+            self.running = true;
+            let output = Command::new(&self.pg_ctl)
+                .args(["start", "-w", "-t"])
+                .arg(START_TIMEOUT.as_secs().to_string())
+                .arg("-D")
+                .arg(&self.data)
+                .arg("-l")
+                .arg(&self.log)
+                .args(["-o", &port])
+                .output()
+                .await
+                .unwrap_or_else(|e| panic!("cannot run pg_ctl: {e}"));
+            if !output.status.success() && port_retries > 0 {
+                let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+                let latest = log.get(log_offset as usize..).unwrap_or_default();
+                // PostgreSQL cannot inherit our listener. Cover the small release/exec
+                // gap without retrying arbitrary configuration or recovery failures.
+                if latest.contains("could not bind IPv4 address")
+                    && latest.contains("Address already in use")
+                    && latest.contains("could not create any TCP/IP sockets")
+                {
+                    self.running = false;
+                    let (port, reservation) = reserve_port();
+                    self.port = port;
+                    self.port_reservation = Some(reservation);
+                    port_retries -= 1;
+                    continue;
+                }
+            }
+            assert!(
+                output.status.success(),
+                "pg_ctl start of {} failed ({}, startup wait limit {START_TIMEOUT:?}):\n{}{}\n{}",
+                self.name,
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                self.log_tail()
+            );
+            return;
+        }
     }
 
     /// How far this server's WAL reaches (received or replayed, whichever is further), in
@@ -532,6 +578,12 @@ impl PgNode {
         let tail = lines[lines.len().saturating_sub(30)..].join("\n");
         format!("--- {} log ({}) ---\n{tail}", self.name, self.log.display())
     }
+}
+
+fn reserve_port() -> (u16, TcpListener) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a PostgreSQL loopback port");
+    let port = listener.local_addr().expect("reserved address").port();
+    (port, listener)
 }
 
 impl Drop for PgNode {

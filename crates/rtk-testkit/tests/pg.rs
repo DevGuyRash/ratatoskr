@@ -21,7 +21,7 @@ macro_rules! cluster {
 /// table may not be replayed yet, so errors count as "not yet".
 async fn wait_for_count(node: &PgNode, db: &str, query: &str, want: i64) {
     let client = node.connect(db).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let got = client
             .query_one(query, &[])
@@ -110,6 +110,43 @@ async fn single_server_gives_each_test_its_own_database() {
         .expect("show")
         .get(0);
     assert_eq!(checksums, "on");
+    for (setting, want) in [
+        ("fsync", "off"),
+        ("full_page_writes", "off"),
+        ("synchronous_commit", "off"),
+    ] {
+        let value: String = client
+            .query_one(&format!("SHOW {setting}"), &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(value, want, "{setting}");
+    }
+}
+
+#[tokio::test]
+async fn acknowledged_wal_survives_a_process_crash_without_fsync() {
+    let mut pg = cluster!(PgCluster::start());
+    let db = pg.create_database().await;
+    let client = pg.connect(&db).await;
+    // Like rtk-store-pg, require WAL to leave PostgreSQL's userspace buffers before ack.
+    // fsync protects against OS/power failure; the OS page cache survives a process crash.
+    client
+        .batch_execute(
+            "SET synchronous_commit = on; CREATE TABLE t (v int); INSERT INTO t VALUES (7)",
+        )
+        .await
+        .expect("acknowledged commit");
+    pg.stop("primary").await;
+    pg.restart("primary").await;
+    let value: i32 = pg
+        .connect(&db)
+        .await
+        .query_one("SELECT v FROM t", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(value, 7);
 }
 
 #[tokio::test]
@@ -161,22 +198,61 @@ async fn commits_wait_for_a_synchronous_standby() {
         .expect("show")
         .get(0);
     assert_eq!(names, "ANY 1 (s1, s2)");
+    for name in ["primary", "s1", "s2"] {
+        let node = pg.node(name).connect(&db).await;
+        for (setting, want) in [
+            ("fsync", "off"),
+            ("full_page_writes", "off"),
+            ("synchronous_commit", "on"),
+        ] {
+            let value: String = node
+                .query_one(&format!("SHOW {setting}"), &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(value, want, "{name}: {setting}");
+        }
+    }
     for standby in ["s1", "s2"] {
         wait_for_count(pg.node(standby), &db, "SELECT count(*) FROM t", 1).await;
     }
 
     pg.stop("s1").await;
     pg.stop("s2").await;
-    let blocked =
+    let pid: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let observer = pg.connect(&db).await;
+    let mut blocked =
         tokio::spawn(async move { client.execute("INSERT INTO t VALUES (2)", &[]).await });
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(
-        !blocked.is_finished(),
-        "commit acknowledged with no standby"
-    );
+    // Observe PostgreSQL waiting for replication; a sleeping or unscheduled task does not
+    // prove that the INSERT reached COMMIT. The timeout is only a liveness watchdog.
+    let waiting = async {
+        loop {
+            let row = observer
+                .query_one(
+                    "SELECT wait_event FROM pg_stat_activity WHERE pid = $1",
+                    &[&pid],
+                )
+                .await
+                .unwrap();
+            if row.get::<_, Option<String>>(0).as_deref() == Some("SyncRep") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut blocked => panic!("commit completed with no standby: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(300), waiting) => {
+            result.expect("INSERT must reach the synchronous replication wait");
+        }
+    }
 
     pg.restart("s2").await;
-    let inserted = tokio::time::timeout(Duration::from_secs(30), blocked)
+    let inserted = tokio::time::timeout(Duration::from_secs(300), blocked)
         .await
         .expect("commit acknowledged once a standby is back")
         .expect("task")

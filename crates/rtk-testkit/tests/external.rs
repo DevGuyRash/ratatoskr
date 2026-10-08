@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rtk_testkit::{
     Disposition, ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY, TestCa,
+    assert_pending, with_paused_time,
 };
 
 const LONG: ExternalMode = ExternalMode::Conforming {
@@ -72,29 +73,34 @@ async fn conforming_system_refuses_a_request_without_a_key() {
 
 #[tokio::test]
 async fn conforming_system_forgets_keys_after_its_retention_window() {
-    let ca = TestCa::new();
-    let retention = Duration::from_secs(1);
-    let fake = ExternalFake::start(&ca, ExternalMode::Conforming { retention }).await;
-    effect(&ca, &fake, Some("k")).await;
-    assert_eq!(
-        effect(&ca, &fake, Some("k")).await.text(),
-        "{\"outcome\":1}"
-    );
+    with_paused_time(async {
+        let ca = TestCa::new();
+        let retention = Duration::from_secs(1);
+        let fake = ExternalFake::start(&ca, ExternalMode::Conforming { retention }).await;
+        effect(&ca, &fake, Some("k")).await;
+        assert_eq!(
+            effect(&ca, &fake, Some("k")).await.text(),
+            "{\"outcome\":1}"
+        );
 
-    tokio::time::sleep(retention + Duration::from_millis(200)).await;
+        tokio::time::advance(retention - Duration::from_millis(1)).await;
+        assert_eq!(common::get(&ca, &fake.outcome_url("k")).await.status, 200);
+        tokio::time::advance(Duration::from_millis(2)).await;
 
-    assert_eq!(
-        common::get(&ca, &fake.outcome_url("k")).await.status,
-        404,
-        "lookup after the window finds nothing"
-    );
-    assert_eq!(
-        effect(&ca, &fake, Some("k")).await.text(),
-        "{\"outcome\":2}",
-        "a retry after the window acts again"
-    );
-    assert_eq!(fake.counts().duplicates, 1);
-    assert_eq!(fake.performed_for("k"), 2);
+        assert_eq!(
+            common::get(&ca, &fake.outcome_url("k")).await.status,
+            404,
+            "lookup after the window finds nothing"
+        );
+        assert_eq!(
+            effect(&ca, &fake, Some("k")).await.text(),
+            "{\"outcome\":2}",
+            "a retry after the window acts again"
+        );
+        assert_eq!(fake.counts().duplicates, 1);
+        assert_eq!(fake.performed_for("k"), 2);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -210,15 +216,24 @@ async fn a_dropped_connection_loses_the_answer_to_an_effect_that_happened() {
 
 #[tokio::test]
 async fn a_late_answer_outlasts_a_caller_that_gives_up_after_the_effect() {
-    let ca = TestCa::new();
-    let fake = ExternalFake::start(&ca, LONG).await;
-    fake.queue(Disposition::DelayAfter(Duration::from_secs(5)));
-
-    let gave_up =
-        tokio::time::timeout(Duration::from_millis(300), effect(&ca, &fake, Some("k"))).await;
-    let lookup = common::get(&ca, &fake.outcome_url("k")).await;
-
-    assert!(gave_up.is_err(), "the answer is held back");
-    assert_eq!((lookup.status, lookup.text()), (200, "{\"outcome\":1}"));
-    assert_eq!(fake.performed_for("k"), 1);
+    with_paused_time(async {
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, LONG).await;
+        fake.queue(Disposition::DelayAfter(Duration::from_secs(5)));
+        let gave_up =
+            tokio::time::timeout(Duration::from_millis(300), effect(&ca, &fake, Some("k")));
+        tokio::pin!(gave_up);
+        tokio::select! {
+            _ = &mut gave_up => panic!("caller completed before the effect was observed"),
+            _ = fake.wait_for_performed(1) => {}
+        }
+        tokio::time::advance(Duration::from_millis(299)).await;
+        assert_pending(&mut gave_up).await;
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert!(gave_up.await.is_err(), "the answer is held back");
+        let lookup = common::get(&ca, &fake.outcome_url("k")).await;
+        assert_eq!((lookup.status, lookup.text()), (200, "{\"outcome\":1}"));
+        assert_eq!(fake.performed_for("k"), 1);
+    })
+    .await;
 }

@@ -52,6 +52,8 @@ pub struct Origin {
     pub tokens: Arc<Mutex<BTreeMap<String, String>>>,
     pub lookup: Arc<Mutex<Option<serde_json::Value>>>,
     pub stall_tls: Arc<std::sync::atomic::AtomicBool>,
+    pub tls_stalled: Arc<tokio::sync::Notify>,
+    pub hold_response_body: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Origin {
@@ -76,15 +78,19 @@ impl Origin {
         let l = lookup.clone();
         let stall_tls = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stall = stall_tls.clone();
+        let tls_stalled = Arc::new(tokio::sync::Notify::new());
+        let stalled = tls_stalled.clone();
+        let hold_response_body = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold_body = hold_response_body.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let Ok((tcp, _)) = accepted else { break; };
-                        let tls = tls.clone(); let client = client.clone(); let destination = destination.clone(); let tokens = t.clone(); let lookup = l.clone(); let stall = stall.clone();
+                        let tls = tls.clone(); let client = client.clone(); let destination = destination.clone(); let tokens = t.clone(); let lookup = l.clone(); let stall = stall.clone(); let stalled = stalled.clone(); let hold_body = hold_body.clone();
                         connections.spawn(async move {
-                            if stall.load(std::sync::atomic::Ordering::SeqCst) { let _tcp = tcp; std::future::pending::<()>().await; return; }
+                            if stall.load(std::sync::atomic::Ordering::SeqCst) { stalled.notify_one(); let _tcp = tcp; std::future::pending::<()>().await; return; }
                             let Ok(mut stream) = tls.accept(tcp).await else { return; };
                             let mut bytes = Vec::new();
                             let head = loop {
@@ -115,7 +121,10 @@ impl Origin {
                                 (200, serde_json::to_vec(&*lookup.lock().unwrap()).unwrap())
                             } else {
                                 let mut request = HttpRequest::new(http::Method::POST, destination, Zeroizing::new(bytes[head..head+size].to_vec())); request.headers = headers;
-                                let progress = SendProgress::default(); let send = client.send(request, Limits::webhook(), progress.clone()); tokio::pin!(send);
+                                // The forwarding fixture must outlive the dispatcher's 20s
+                                // budget; otherwise its own 503 would mask a broken deadline.
+                                let limits = Limits { absolute: rtk_types::DurationMs::from_secs(120), ..Limits::webhook() };
+                                let progress = SendProgress::default(); let send = client.send(request, limits, progress.clone()); tokio::pin!(send);
                                 let status = poll_fn(|cx| {
                                     let polled = send.as_mut().poll(cx);
                                     if let Some(status) = progress.response_status() { return Poll::Ready(status); }
@@ -123,6 +132,14 @@ impl Origin {
                                 }).await;
                                 (status, vec![])
                             };
+                            // Hold the dispatcher-facing body, not merely the upstream sink's
+                            // body (the proxy only forwards the upstream status).
+                            if hold_body.load(std::sync::atomic::Ordering::SeqCst) {
+                                let header = format!("HTTP/1.1 {status} Result\r\nContent-Length: 1\r\nConnection: close\r\n\r\n");
+                                stream.write_all(header.as_bytes()).await.unwrap();
+                                stream.flush().await.unwrap();
+                                std::future::pending::<()>().await;
+                            }
                             let header = format!("HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                             let _ = stream.write_all(header.as_bytes()).await; let _ = stream.write_all(&body).await; let _ = stream.shutdown().await;
                         });
@@ -137,6 +154,8 @@ impl Origin {
             tokens,
             lookup,
             stall_tls,
+            tls_stalled,
+            hold_response_body,
             task,
         }
     }

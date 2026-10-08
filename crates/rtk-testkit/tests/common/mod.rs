@@ -3,7 +3,6 @@
 #![allow(dead_code)] // each test binary uses part of this module
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, Uri};
@@ -17,10 +16,6 @@ pub struct Response {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: Bytes,
-    /// Time from sending the request to receiving the response head.
-    pub head_after: Duration,
-    /// Time from sending the request to receiving the whole body.
-    pub body_after: Duration,
 }
 
 impl Response {
@@ -58,6 +53,26 @@ pub async fn try_request(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<Response, String> {
+    let response = response_head(ca, method, url, headers, body).await?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(Body::new(response.into_body()), usize::MAX)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
+pub async fn response_head(
+    ca: &TestCa,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
     let uri: Uri = url.parse().expect("valid URL");
     let host = uri.host().expect("URL host").to_owned();
     let port = uri.port_u16().expect("URL port");
@@ -83,22 +98,8 @@ pub async fn try_request(
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }
-    let started = Instant::now();
-    let response = sender
+    sender
         .send_request(builder.body(Body::from(body.to_vec())).expect("request"))
         .await
-        .map_err(|e| e.to_string())?;
-    let head_after = started.elapsed();
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let body = axum::body::to_bytes(Body::new(response.into_body()), usize::MAX)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(Response {
-        status,
-        headers,
-        body,
-        head_after,
-        body_after: started.elapsed(),
-    })
+        .map_err(|e| e.to_string())
 }

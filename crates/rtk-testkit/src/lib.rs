@@ -34,6 +34,7 @@ mod https;
 mod pg;
 mod port;
 mod sink;
+mod time;
 mod tls;
 
 pub use bin::bin_path;
@@ -41,4 +42,5 @@ pub use external::{Disposition, ExternalCounts, ExternalFake, ExternalMode, IDEM
 pub use pg::{PgCluster, PgNode, Skip};
 pub use port::free_port;
 pub use sink::{Delivery, Reply, WebhookSink};
+pub use time::{assert_pending, with_paused_time};
 pub use tls::{ServerCert, TestCa};
