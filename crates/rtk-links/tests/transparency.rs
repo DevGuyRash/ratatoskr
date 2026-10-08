@@ -207,6 +207,17 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
     )
     .unwrap();
     let home = HomeKt::verify(route.clone(), &root, NOW).unwrap();
+    for lead in [1, 60_000, 60_001] {
+        let mut remote = route.statement.clone();
+        remote.issued_at = NOW.saturating_add(DurationMs::from_millis(lead));
+        remote.expiry = NOW.saturating_add(DurationMs::from_mins(2));
+        let signed = rtk_proto::Signed::sign(remote.clone(), &org_key).unwrap();
+        assert_eq!(
+            HomeKt::verify(signed.clone(), &root, NOW).is_ok(),
+            lead <= 60_000
+        );
+        assert!(HomeKt::verify(signed, &root, remote.expiry).is_err());
+    }
     let mut wrong_org = route.statement.clone();
     wrong_org.org_id = OrgId::from_bytes([99; 16]);
     assert!(
@@ -249,6 +260,40 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
     let retired = log
         .lookup(LookupIdentifier::Handle("old@org.example".into()))
         .unwrap();
+    for lead in [1, 60_000, 60_001] {
+        let mut remote = forward.statement.clone();
+        remote.issued_at = NOW.saturating_add(DurationMs::from_millis(lead));
+        let signed = rtk_proto::Signed::sign(remote.clone(), &signer()).unwrap();
+        assert_eq!(
+            verify_handle_lookup(
+                "old@org.example",
+                &home,
+                rates,
+                &freshness,
+                &retired,
+                &note,
+                Some(&signed),
+                NOW
+            )
+            .is_ok(),
+            lead <= 60_000
+        );
+        assert_eq!(
+            verify_handle_lookup(
+                "old@org.example",
+                &home,
+                rates,
+                &freshness,
+                &retired,
+                &note,
+                Some(&signed),
+                remote.until
+            )
+            .unwrap_err()
+            .outcome(),
+            Outcome::HandleRetired
+        );
+    }
     let resolved = verify_handle_lookup(
         "old@org.example",
         &home,

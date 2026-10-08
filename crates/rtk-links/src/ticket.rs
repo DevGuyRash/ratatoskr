@@ -292,7 +292,7 @@ impl EnrollmentApproval {
                     | rtk_identity::EnrollmentMode::DeviceCode
             );
         if d.org != root.org()
-            || now < d.issued_at
+            || d.issued_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
             || now >= d.expiry
             || d.expiry > authority.expiry
             || d.mode == rtk_identity::EnrollmentMode::LocalUp
@@ -318,7 +318,7 @@ pub fn approve_enrollment(
         || approval.link != d.link
         || now >= d.expiry
         || now >= approval.expiry
-        || now < approval.issued_at
+        || approval.issued_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
         || Some(approval.org) != d.enrollment_org
         || approval.device != redemption.device
         || approval.device_key != redemption.public_key

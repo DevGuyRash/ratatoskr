@@ -139,6 +139,22 @@ fn ceremony(
     );
     let signed = Signed::sign(c.clone(), key).unwrap();
     let verified = verify_ceremony(&p, Some(&signed), devices, context, NOW).unwrap();
+    for lead in [1, 60_000, 60_001] {
+        let mut remote = c.clone();
+        remote.confirmed_at = NOW.saturating_add(DurationMs::from_millis(lead));
+        let signed = Signed::sign(remote, key).unwrap();
+        assert_eq!(
+            verify_ceremony(&p, Some(&signed), devices, context, NOW).is_ok(),
+            lead <= 60_000
+        );
+        assert_eq!(
+            verify_ceremony(&p, Some(&signed), devices, context, p.expiry)
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::NotAdmitted
+        );
+    }
     c.rendered = rtk_proto::RenderedDigest([0; 32]);
     assert_eq!(
         verify_ceremony(
@@ -881,6 +897,53 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 ticket::EnrollmentApproval::verify(&denied, &authority_cert, &root, NOW).is_err()
             );
             decision.device_code_approved = true;
+            for lead in [1, 60_000, 60_001] {
+                let mut remote = decision.clone();
+                remote.issued_at = NOW.saturating_add(DurationMs::from_millis(lead));
+                remote.expiry = NOW.saturating_add(DurationMs::from_mins(2));
+                let signed = Signed::sign(remote.clone(), &authority_key).unwrap();
+                let verified =
+                    ticket::EnrollmentApproval::verify(&signed, &authority_cert, &root, NOW);
+                assert_eq!(verified.is_ok(), lead <= 60_000);
+                // Verify at the authority's time to independently exercise the action-time gate.
+                let verified = ticket::EnrollmentApproval::verify(
+                    &signed,
+                    &authority_cert,
+                    &root,
+                    remote.issued_at,
+                )
+                .unwrap();
+                assert_eq!(
+                    ticket::approve_enrollment(
+                        &declaration,
+                        &pending.redemption,
+                        &verified,
+                        None,
+                        NOW
+                    )
+                    .is_ok(),
+                    lead <= 60_000
+                );
+                assert!(
+                    ticket::EnrollmentApproval::verify(
+                        &signed,
+                        &authority_cert,
+                        &root,
+                        remote.expiry
+                    )
+                    .is_err()
+                );
+                assert!(
+                    ticket::approve_enrollment(
+                        &declaration,
+                        &pending.redemption,
+                        &verified,
+                        None,
+                        remote.expiry
+                    )
+                    .is_err()
+                );
+            }
             let signed = Signed::sign(decision, &authority_key).unwrap();
             let rogue_root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
             let uncertified = rtk_identity::IdentityAuthorityKeyCertificate::sign(

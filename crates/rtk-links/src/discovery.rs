@@ -57,7 +57,7 @@ impl<'a> HomeKt<'a> {
         let b = self.binding.verify(&self.root.key())?;
         if self.root.is_compromised()
             || b.org_id != self.root.org()
-            || now < b.issued_at
+            || b.issued_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
             || now >= b.expiry
             || normalize_handle(&format!("route@{}", b.org)).is_err()
         {
@@ -137,7 +137,7 @@ pub fn verify_handle_lookup(
                 .find(|c| c.principal == entry.principal && c.device == signed.statement.device)
                 .ok_or_else(retired)?;
             let f = signed.verify(&cert.device_key)?;
-            if f.handle != handle.as_str() || f.issued_at > now || now >= f.until
+            if f.handle != handle.as_str() || f.issued_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW) || now >= f.until
                 || f.until.checked_since(f.issued_at).is_none_or(|d| d > rtk_types::DurationMs::from_days(90))
                 || normalize_handle(&format!("forward@{}", f.org)).is_err()
                 || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::Handle(h) if h.handle == f.handle && h.forward_until == Some(f.until))) {
