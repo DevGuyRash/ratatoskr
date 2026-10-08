@@ -67,5 +67,9 @@ hyper = { workspace = true, features = ["client", "http1"] }
 name = "delivery"
 required-features = ["postgres"]
 
+[[test]]
+name = "journals"
+required-features = ["postgres"]
+
 [lints]
 workspace = true

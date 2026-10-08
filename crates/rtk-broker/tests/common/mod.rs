@@ -1263,6 +1263,74 @@ pub fn commit(
     }
 }
 
+/// Send a root request of effect class `class` and claim it with the same client; the request.
+pub async fn request_and_claim(
+    client: &mut Client,
+    space: SpaceId,
+    class: EffectClass,
+) -> RequestId {
+    let spec = Spec::request(class);
+    let request = spec.request;
+    let reply = client
+        .call(&message(
+            &client.id,
+            space,
+            current_epoch(space),
+            &spec,
+            b"request",
+        ))
+        .await;
+    open_or_refusal::<SendAccepted>(&reply).unwrap();
+    let claim = Spec::claim(request, StateChange::Claim, Generation(1));
+    let reply = client
+        .call(&message(
+            &client.id,
+            space,
+            current_epoch(space),
+            &claim,
+            b"claim",
+        ))
+        .await;
+    open_or_refusal::<SendAccepted>(&reply).unwrap();
+    request
+}
+
+/// Spaces in these tests sit at epoch 1 after [`space_with`].
+pub fn current_epoch(_: SpaceId) -> u64 {
+    1
+}
+
+/// A signed attempt record for `request`, executed by `id` under claim `generation`.
+pub fn attempt(
+    id: &Identity,
+    space: SpaceId,
+    request: RequestId,
+    generation: Generation,
+    class: EffectClass,
+) -> rtk_proto::AttemptAppend {
+    let record = rtk_proto::AttemptRecord {
+        attempt_id: rtk_types::AttemptId::from_bytes(random16()),
+        effect_id: rtk_crypto::effect_id(&space, &request, b"step-1"),
+        request_id: request,
+        claim_generation: generation,
+        effect_class: class,
+        executor: id.device,
+        time: now(),
+        disclosure_ref: None,
+        args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::sha256(&random16())),
+    };
+    let event = rtk_proto::AttemptEvent::new(
+        Signed::sign(record, &id.key).unwrap(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    rtk_proto::AttemptAppend {
+        space,
+        event: rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
+    }
+}
+
 /// Create a private space owned by the client's principal; its ID.
 pub async fn create_space(client: &mut Client) -> SpaceId {
     let space = SpaceId::from_bytes(random16());
@@ -1700,6 +1768,32 @@ impl Process {
             mode,
             lines,
         }
+    }
+
+    /// Run `rtk-broker` on `config` expecting it to refuse to start: its exit status and
+    /// everything it wrote to standard error.
+    pub async fn refused(config: &Path) -> (std::process::ExitStatus, String) {
+        let output = tokio::time::timeout(
+            Duration::from_secs(120),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-broker"))
+                .arg(config)
+                .env("RUST_LOG", "warn")
+                .env_remove("RTK_FAILPOINTS")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("the broker exits within the wait")
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("rtk-broker listening"),
+            "the broker must not serve: {stdout}"
+        );
+        (
+            output.status,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     }
 
     /// Wait for the process to exit; its status.
