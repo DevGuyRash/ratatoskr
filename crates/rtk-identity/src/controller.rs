@@ -193,9 +193,9 @@ fn external_binding_is_live(
     kt_max_staleness: DurationMs,
 ) -> Result<bool, IdentityError> {
     let Some(binding) = bindings.iter().find(|binding| {
-        binding.principal == principal
-            && binding.role == rtk_proto::BindingRole::Controller
-            && binding.key == *key
+        binding.principal() == principal
+            && binding.role() == rtk_proto::BindingRole::Controller
+            && binding.key() == key
     }) else {
         return Ok(false);
     };

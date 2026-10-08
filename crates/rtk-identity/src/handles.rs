@@ -693,29 +693,75 @@ pub enum BindingState {
 }
 
 /// A role binding with both-direction attestation and monitor metadata.
+///
+/// Binding authority cannot be extended without verified renewal:
+/// ```compile_fail
+/// use rtk_identity::ExternalRoleBinding;
+/// use rtk_types::Timestamp;
+/// fn forge(binding: &mut ExternalRoleBinding) {
+///     binding.expiry = Timestamp::from_millis(u64::MAX);
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalRoleBinding {
     /// Principal.
-    pub principal: PrincipalId,
+    principal: PrincipalId,
     /// Controller or recovery role.
-    pub role: BindingRole,
+    role: BindingRole,
     /// Exact external key.
-    pub key: KeyMaterial,
+    key: KeyMaterial,
     /// Validity interval.
-    pub validity_start: Timestamp,
+    validity_start: Timestamp,
     /// Expiry.
-    pub expiry: Timestamp,
+    expiry: Timestamp,
     /// Two-way identity attestation evidence.
-    pub attestation: IdentityAttestation,
+    attestation: IdentityAttestation,
     /// Last successful status poll.
-    pub status_high_water: Timestamp,
+    status_high_water: Timestamp,
     /// Explicit revocation time, if any.
-    pub revoked_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
     /// Optional `compromised-since` range start.
-    pub compromised_since: Option<Timestamp>,
+    compromised_since: Option<Timestamp>,
 }
 
 impl ExternalRoleBinding {
+    /// Principal whose verified authorization granted this role.
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+    /// Granted role.
+    pub fn role(&self) -> BindingRole {
+        self.role
+    }
+    /// Exact key covered by the signed binding.
+    pub fn key(&self) -> &KeyMaterial {
+        &self.key
+    }
+    /// Start of the signed validity interval.
+    pub fn validity_start(&self) -> Timestamp {
+        self.validity_start
+    }
+    /// End of the signed validity interval.
+    pub fn expiry(&self) -> Timestamp {
+        self.expiry
+    }
+    /// Verified two-way attestation.
+    pub fn attestation(&self) -> &IdentityAttestation {
+        &self.attestation
+    }
+    /// Last successful status observation supplied at issuance.
+    pub fn status_high_water(&self) -> Timestamp {
+        self.status_high_water
+    }
+    /// Recorded revocation position.
+    pub fn revoked_at(&self) -> Option<Timestamp> {
+        self.revoked_at
+    }
+    /// Start of the declared suspect range.
+    pub fn compromised_since(&self) -> Option<Timestamp> {
+        self.compromised_since
+    }
+
     /// Creates a role binding only after both native Ed25519 attestation directions verify.
     #[allow(clippy::too_many_arguments)]
     pub fn new_verified_ed25519(
