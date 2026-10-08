@@ -155,6 +155,10 @@ fn burn_floor_acceptance_and_quote_conflicts_are_shared() {
         secret_expiry: Some(s.now),
     });
     let r = evaluate(&s, &a);
+    assert_eq!(
+        r.decision,
+        Decision::Refused(Outcome::BurnConflictsRetentionFloor)
+    );
     assert!(
         r.burn_conflicts
             .contains(&Outcome::BurnConflictsRetentionFloor)
@@ -222,6 +226,10 @@ fn reports_labels_history_destinations_combinations_and_bound_causes() {
     s.combinations.sender_privacy_requested = true;
     let r = evaluate(&s, &action());
     assert!(!r.combinations.prohibited.is_empty());
+    assert_eq!(
+        r.decision,
+        Decision::Refused(r.combinations.prohibited[0].outcome.clone())
+    );
     assert!(
         r.unavailable_guarantees
             .iter()
@@ -243,6 +251,216 @@ fn reports_labels_history_destinations_combinations_and_bound_causes() {
         rtk_labels::combinations::apply_reductions(&mut l, &s.combinations);
         l
     });
+}
+
+#[test]
+fn unpublished_and_missing_recipients_stay_unknown_even_for_exempt_operations() {
+    for op in ["send", "andon", "cancel"] {
+        for missing in [false, true] {
+            let mut s = snapshot();
+            let mut a = action();
+            a.operation.op = op.into();
+            a.kind = ActionKind::Operation;
+            s.authority
+                .role_rights
+                .insert(Right::new("space:admin").unwrap());
+            if missing {
+                s.recipients.clear();
+            } else {
+                s.recipients.get_mut(&principal(2)).unwrap().published = None;
+            }
+            let report = evaluate(&s, &a);
+            assert_eq!(
+                report.recipients[0].decision,
+                Decision::Unknown(NotEvaluatedReason::UnpublishedConsent),
+                "{op}"
+            );
+            assert_eq!(
+                report.decision,
+                Decision::Unknown(NotEvaluatedReason::UnpublishedConsent),
+                "{op}"
+            );
+            assert!(report.recipients[0].wake.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_known_refusal_overrides_unknown_regardless_of_recipient_order() {
+    for unknown in [principal(2), principal(3)] {
+        let mut s = snapshot();
+        let mut a = action();
+        s.recipients
+            .insert(principal(3), s.recipients[&principal(2)].clone());
+        a.recipients
+            .insert(principal(3), a.recipients[&principal(2)].clone());
+        for (id, policy) in &mut s.recipients {
+            policy.published = (*id != unknown).then(|| publication(ConsentDecision::Deny, false));
+        }
+        let report = evaluate(&s, &a);
+        assert_eq!(
+            report.decision,
+            Decision::Refused(Outcome::DeclinedByRecipientPolicy)
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["decision"]["refused"], "declined-by-recipient-policy");
+        assert_eq!(json["source"], "cache-only");
+        assert_eq!(json["advisory"], true);
+        assert_eq!(json["snapshot_id"], serde_json::to_value(s.id).unwrap());
+        assert_eq!(json["recipients"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn published_wake_and_notification_gates_match_dispatch_composition() {
+    use rtk_explain::consent::PublishedRules;
+    use rtk_wake::*;
+    let levels = [
+        WakeLevel::None,
+        WakeLevel::Normal,
+        WakeLevel::Urgent,
+        WakeLevel::Interrupt,
+    ];
+    let results = [
+        ConsentResult::Allow { ceiling: None },
+        ConsentResult::Allow {
+            ceiling: Some(WakeLevel::Normal),
+        },
+        ConsentResult::Ask,
+        ConsentResult::Deny {
+            revealed_rule: None,
+        },
+        ConsentResult::Unknown,
+    ];
+    for result in results {
+        for mention_allowed in [false, true] {
+            for reply_allowed in [false, true] {
+                for local in levels {
+                    let mut s = snapshot();
+                    let mut a = action();
+                    let request = WakeRequest::new(WakeLevel::Interrupt, [principal(2)]).unwrap();
+                    a.kind = ActionKind::Send(request.clone());
+                    a.recipients.get_mut(&principal(2)).unwrap().flags = NotificationFlags {
+                        mentioned: true,
+                        replied_to: true,
+                        ..Default::default()
+                    };
+                    let (decision, ceiling) = match result {
+                        ConsentResult::Allow { ceiling } => (ConsentDecision::Allow, ceiling),
+                        ConsentResult::Ask => (ConsentDecision::Ask, None),
+                        _ => (ConsentDecision::Deny, None),
+                    };
+                    let mut manifest = publication(ConsentDecision::Allow, false)
+                        .manifest()
+                        .unwrap()
+                        .clone();
+                    manifest.rules.retain(|r| {
+                        !matches!(
+                            r.action(),
+                            ConsentAction::Wake
+                                | ConsentAction::Mention
+                                | ConsentAction::ReplyNotification
+                        )
+                    });
+                    for (action, decision, ceiling) in [
+                        (ConsentAction::Wake, decision, ceiling),
+                        (
+                            ConsentAction::Mention,
+                            if mention_allowed {
+                                ConsentDecision::Allow
+                            } else {
+                                ConsentDecision::Deny
+                            },
+                            None,
+                        ),
+                        (
+                            ConsentAction::ReplyNotification,
+                            if reply_allowed {
+                                ConsentDecision::Allow
+                            } else {
+                                ConsentDecision::Deny
+                            },
+                            None,
+                        ),
+                    ] {
+                        manifest.rules.push(
+                            ConsentRule::new(
+                                ConsentSubject::Anyone,
+                                action,
+                                decision,
+                                ceiling,
+                                ConsentScope::Global,
+                                Some(Timestamp::from_millis(100_000)),
+                                false,
+                                None,
+                                None,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    let policy = s.recipients.get_mut(&principal(2)).unwrap();
+                    policy.published = (!matches!(result, ConsentResult::Unknown))
+                        .then(|| PublishedRules::new(Some(manifest), None));
+                    policy.local_policy_ceiling = local;
+                    let report = evaluate(&s, &a);
+                    let recipient = &report.recipients[0];
+                    if result == ConsentResult::Unknown {
+                        assert_eq!(
+                            recipient.decision,
+                            Decision::Unknown(NotEvaluatedReason::UnpublishedConsent)
+                        );
+                        assert!(recipient.wake.is_none());
+                        assert!(recipient.notification.is_none());
+                        continue;
+                    }
+                    // Execution consumes the policy result, with an unbounded Allow distinct
+                    // from Ask/Deny. This oracle does not call preflight's conversion.
+                    let ceiling = match result {
+                        ConsentResult::Allow {
+                            ceiling: Some(level),
+                        } => level,
+                        ConsentResult::Allow { ceiling: None } => WakeLevel::Interrupt,
+                        _ => WakeLevel::None,
+                    };
+                    let grant = grant_wake(WakeGrantInput {
+                        now: s.now,
+                        sender: s.authority.principal,
+                        recipient: principal(2),
+                        request: &request,
+                        rights: &s.wake.rights,
+                        consent_ceiling: ceiling,
+                        quiet_hours_ceiling: WakeLevel::Interrupt,
+                        budgets: &mut s.wake.budgets.clone(),
+                        coalescer: &mut s.wake.coalescer.clone(),
+                        group: s.wake.group,
+                        role: s.wake.role.as_ref(),
+                        message_seq: s.wake.message_seq,
+                        cycles: &s.wake.cycles,
+                    })
+                    .unwrap();
+                    let dispatched = minimum_dispatch_level(
+                        grant.requested,
+                        Some(grant.granted),
+                        ceiling,
+                        local,
+                        &s.wake.rights,
+                        principal(2),
+                        s.wake.message_seq,
+                    );
+                    let notification = notification_level(
+                        dispatched,
+                        NotificationFlags {
+                            mentioned: mention_allowed,
+                            replied_to: reply_allowed,
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(recipient.wake.as_ref(), Some(&grant));
+                    assert_eq!(recipient.notification, Some(notification));
+                }
+            }
+        }
+    }
 }
 
 #[test]

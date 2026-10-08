@@ -464,6 +464,14 @@ fn registrations_show_state_recipients_ledger_and_last_attempt() {
 }
 #[test]
 fn visibility_and_opaque_failures_are_uniform() {
+    assert_eq!(
+        unavailable(ExplainKind::JoinRequest).outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(
+        unavailable(ExplainKind::Locator).outcome(),
+        Outcome::NotVisible
+    );
     for item in all_items() {
         let kind = item.target().kind();
         assert_eq!(

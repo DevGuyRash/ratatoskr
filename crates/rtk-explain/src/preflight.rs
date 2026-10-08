@@ -2,7 +2,8 @@
 //!
 //! Drivers use the same domain functions at execution boundaries and re-evaluate there.
 //! This is not an authorization token or reservation. All facts here must be authenticated
-//! and visible to the caller. In particular, recipient policy is *only* its published projection.
+//! and visible to the caller. Recipient consent is only its published projection; the recipient
+//! may additionally preview its own private local notification ceiling, never another's.
 use crate::{
     SnapshotId,
     consent::{self, PublishedRules},
@@ -93,6 +94,9 @@ pub struct RecipientPolicy {
     pub kind: PrincipalKind,
     pub published: Option<PublishedRules>,
     pub quiet_hours_ceiling: WakeLevel,
+    /// Private endpoint input, permitted only when the report is for that recipient.
+    /// Sender-side snapshots MUST use Interrupt, so notification previews cannot expose
+    /// another principal's unpublished local policy.
     pub local_policy_ceiling: WakeLevel,
 }
 
