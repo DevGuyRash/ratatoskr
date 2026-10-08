@@ -656,6 +656,34 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
             .outcome(),
         Outcome::SecretBudgetExhausted
     );
+    // A later carry that raises the count keeps the relayed allowance debited from the
+    // parent and the exported slice at zero: 50 minus one use and two relayed uses.
+    next.generation = Generation(4);
+    next.budget.count = Some(100);
+    next.budget.slices[0].size = 50;
+    next.budget.slices[1].size = 50;
+    next.budget.carry = Some(BTreeMap::from([(SliceId([1; 16]), 3), (input.grant.id, 0)]));
+    s.rotate_policy(&next, now()).unwrap();
+    assert_eq!(s.counts().remaining(CustodianId([1; 32])), Some(47));
+    assert_eq!(s.counts().remaining(input.grant.custodian), Some(0));
+    s = rtk_codec::from_slice(&rtk_codec::to_vec(&s).unwrap()).unwrap();
+    next.generation = Generation(5);
+    next.budget.count = Some(200);
+    next.budget.slices[0].size = 100;
+    next.budget.slices[1].size = 100;
+    s.rotate_policy(&next, now()).unwrap();
+    assert_eq!(s.counts().remaining(CustodianId([1; 32])), Some(97));
+    assert_eq!(s.counts().remaining(input.grant.custodian), Some(0));
+    use_context.release = ReleaseId([4; 16]);
+    assert_eq!(
+        run(&next, &mut s, &mut l, &use_context, 4, now())
+            .unwrap()
+            .count(),
+        SpendStamp::Partitioned {
+            slice: SliceId([1; 16]),
+            ordinal: 2,
+        }
+    );
     for failure in 0..6 {
         let mut s = UseState::new(&p, now()).unwrap();
         let mut l = ledger();
@@ -826,6 +854,20 @@ fn restored_use_machine_discards_local_slices_and_uses_live_register() {
             next.budget.count = Some(200);
             next.budget.slices[0].size = 200;
             next.budget.carry = Some(BTreeMap::from([(SliceId([1; 16]), 1)]));
+            restored.rotate_policy(&next, now()).unwrap();
+            assert_eq!(restored.remaining_count(None), Some(0));
+            assert_eq!(
+                run(&next, &mut restored, &mut l, &c, 2, now())
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::SecretBudgetExhausted
+            );
+            // A second carry that raises the count again, across a snapshot round trip,
+            // still cannot resurrect the discarded slice (AT-42).
+            restored = rtk_codec::from_slice(&rtk_codec::to_vec(&restored).unwrap()).unwrap();
+            next.generation = Generation(3);
+            next.budget.count = Some(300);
+            next.budget.slices[0].size = 300;
             restored.rotate_policy(&next, now()).unwrap();
             assert_eq!(restored.remaining_count(None), Some(0));
             assert_eq!(
