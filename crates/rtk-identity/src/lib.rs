@@ -41,9 +41,11 @@ mod rotation;
 mod workspace;
 
 pub use admission::{
-    AdmissionAccepted, AdmissionRequest, AdmissionRight, CommitterAdmission, ExpansionPolicy,
-    KtAdmissionEvidence, MembershipLock, PreSendDecision, SendSnapshot, SpaceLabel,
-    confirm_expansion, pre_send_check, validate_add_commit,
+    AdmissionAccepted, AdmissionRequest, AdmissionRight, AgentExpansionApproval,
+    AuthorizedCustodianKey, CommitterAdmission, EndpointAdmissionPolicy, ExpansionPolicy,
+    KtAdmissionEvidence, KtCustodianEvidence, MembershipLock, PreSendDecision, SendSnapshot,
+    SpaceLabel, authorize_custodian_sealing, confirm_expansion, confirm_expansion_by_policy,
+    custodian_certificate_digest, pre_send_check, validate_add_commit,
 };
 pub use controller::{
     ControllerEvaluation, ControllerKeyInfo, ControllerSetHistory, DeviceControllerVeto,

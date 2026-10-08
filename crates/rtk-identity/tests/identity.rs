@@ -208,10 +208,12 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             head_at: Timestamp::from_millis(9),
             witness_operators: vec!["Acme".into(), "Other".into()],
             host_operator: None,
+            identity_authority_operator: None,
         },
         kt_max_staleness: DurationMs::from_hours(1),
         witness_k: 2,
         committer: authorization,
+        policy_generation: 1,
         committer_signer: broker.verifying_key(),
         committer_device_set: set.clone(),
         committer_certificate: signed_first,
@@ -226,8 +228,28 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         inviter_principal: inviter,
         join_consent: Some(verified),
     };
-    let accepted = validate_add_commit(&request, Timestamp::from_millis(11)).unwrap();
+    let policy = EndpointAdmissionPolicy {
+        space,
+        generation: 1,
+        members: [(first_id, principal)].into_iter().collect(),
+        invite_holders: [principal].into_iter().collect(),
+        admit_holders: Default::default(),
+        approved_joins: Default::default(),
+        auto_admit: Default::default(),
+    };
+    let accepted = validate_add_commit(&request, &policy, Timestamp::from_millis(11)).unwrap();
     assert_eq!(accepted.device(), candidate_id);
+    // A broker can sign any right; an approved join request is endpoint policy, not
+    // something that a broker signature can create.
+    let mut broker_minted = request.clone();
+    broker_minted.committer.statement.right = AdmissionRight::Admit;
+    broker_minted.committer = Signed::sign(broker_minted.committer.statement, &broker).unwrap();
+    assert_eq!(
+        validate_add_commit(&broker_minted, &policy, Timestamp::from_millis(11)),
+        Err(IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight
+        })
+    );
     for (bad, check, now) in [
         {
             let mut bad = request.clone();
@@ -259,6 +281,24 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         },
         {
             let mut bad = request.clone();
+            bad.certificate.statement.key_custody =
+                KeyCustody::OperatedBy("Gateway".parse().unwrap());
+            bad.certificate = Signed::sign(bad.certificate.statement, &first_key).unwrap();
+            bad.device_set = set.clone();
+            (bad, AdmissionCheck::MembershipCriteria, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.kt.host_operator = Some(" acME ".into());
+            (bad, AdmissionCheck::KeyTransparency, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.kt.identity_authority_operator = Some("OTHER".into());
+            (bad, AdmissionCheck::KeyTransparency, 11)
+        },
+        {
+            let mut bad = request.clone();
             bad.lock = MembershipLock::BridgedPair {
                 parties: [
                     inviter,
@@ -278,7 +318,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         },
     ] {
         assert_eq!(
-            validate_add_commit(&bad, Timestamp::from_millis(now)).unwrap_err(),
+            validate_add_commit(&bad, &policy, Timestamp::from_millis(now)).unwrap_err(),
             IdentityError::AdmissionRejected { check }
         );
     }
@@ -302,6 +342,17 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         .unwrap()
         .accept_commit(accepted)
         .unwrap();
+    assert_eq!(
+        pending_welcome.clone().reject_commit(),
+        JoinState::Contradicted
+    );
+    assert_eq!(
+        pending_welcome
+            .clone()
+            .process_welcome(rtk_proto::ConsentDecision::Deny)
+            .unwrap(),
+        JoinState::Ended
+    );
     assert_eq!(
         pending_welcome
             .process_welcome(rtk_proto::ConsentDecision::Allow)
@@ -350,7 +401,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     );
     rotated.kt.device_key = new_key.verifying_key();
     assert_eq!(
-        validate_add_commit(&rotated, Timestamp::from_millis(13)).unwrap_err(),
+        validate_add_commit(&rotated, &policy, Timestamp::from_millis(13)).unwrap_err(),
         IdentityError::AdmissionRejected {
             check: AdmissionCheck::JoinConsent
         }
@@ -368,7 +419,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         .unwrap(),
     );
     assert_eq!(
-        validate_add_commit(&rotated, Timestamp::from_millis(13))
+        validate_add_commit(&rotated, &policy, Timestamp::from_millis(13))
             .unwrap()
             .device(),
         candidate_id
@@ -377,7 +428,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let mut forged = request.clone();
     forged.join_consent = None;
     assert!(matches!(
-        validate_add_commit(&forged, Timestamp::from_millis(11)),
+        validate_add_commit(&forged, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::JoinConsent
         })
@@ -385,7 +436,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let mut future_head = request.clone();
     future_head.kt.head_at = Timestamp::from_millis(12);
     assert!(matches!(
-        validate_add_commit(&future_head, Timestamp::from_millis(11)),
+        validate_add_commit(&future_head, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::KeyTransparency
         })
@@ -393,7 +444,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let mut mismatched_kt = request;
     mismatched_kt.kt.device = first_id;
     assert!(matches!(
-        validate_add_commit(&mismatched_kt, Timestamp::from_millis(11)),
+        validate_add_commit(&mismatched_kt, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::KeyTransparency
         })
