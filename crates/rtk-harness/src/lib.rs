@@ -1,6 +1,19 @@
-//! Dev: standing rehearsal harness and trace checker.
+//! Deterministic rehearsal models and trace checking for PRD §15.4, §19 and §21.2–21.4.
 //!
-//! PRD: §15.4, §21.2, §21.3.
+//! [`canonical_scenario`] runs the executor-crash and broker-restore matrix for one
+//! [`StoreModel`]. [`run_seeds`] samples finite fault schedules on both models using bounded,
+//! joined threads. [`Report`] and [`CaseReport`] retain seeds, schedules, criteria, typed
+//! outcomes and replayable observations; passing simulations have `rehearsed` evidence only.
+//!
+//! [`check_trace`] accepts `rtk_env::TraceRecord`s with the [`trace::Input`] schema and
+//! independently replays their decisions. [`ReplaySecrets`] supplies authorized private
+//! effect material out of band. [`check_case_trace`] regenerates that material for fixtures.
+//! [`run_scenarios`] reports execution and explicit gaps for every permanent H-* scenario;
+//! [`coverage`] plans parameter pairs without treating planned rows as executed evidence.
+//!
+//! These are SQLite-like and PostgreSQL-like in-memory models. Database internals, real
+//! process/OS faults, actual custodian adapters, and unavailable identity/policy/service
+//! assemblies require their owners and `rtk-e2e`; no model run proves those implementations.
 #![forbid(unsafe_code)]
 
 mod error;
@@ -25,3 +38,4 @@ pub mod registry;
 mod suite;
 pub use registry::{Coverage, ScenarioResult, run_scenarios};
 pub use registry::{SCENARIO_IDS, scenario_registry};
+pub mod coverage;

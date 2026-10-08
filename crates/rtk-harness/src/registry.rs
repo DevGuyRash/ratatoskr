@@ -115,6 +115,8 @@ pub fn run_scenarios(seed: u64, backend: StoreModel) -> Result<Vec<ScenarioResul
         };
         let evidence = if coverage == Coverage::Rehearsed && checks.iter().all(|(_, ok)| *ok) {
             EvidenceStatus::Rehearsed
+        } else if coverage == Coverage::NotRun {
+            EvidenceStatus::Unimplemented
         } else {
             EvidenceStatus::ImplementedUnproven
         };
