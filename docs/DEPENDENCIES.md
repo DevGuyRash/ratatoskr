@@ -548,7 +548,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 - **Version · license:** 0.9.12 · `MIT OR Apache-2.0`
 - **Why:** the TOML configuration of `rtkd` (`rtkd-core`) and reading manifests in `xtask`.
-- **Alternatives considered:** `toml_edit` (preserves formatting, not needed); JSON or YAML configuration (TOML is the Rust ecosystem's norm and has no implicit typing traps).
+- **Alternatives considered:** JSON or YAML configuration (TOML is the Rust ecosystem's norm and has no implicit typing traps).
 - **Attack surface:** privileged position — parses operator-written configuration (never secrets, architecture §3.1 rule 10); unsafe/native — none (`#![forbid(unsafe_code)]`); reachable code — the parser; publishers — 10 crates beneath it; maintenance — active; ownership — toml-rs (Ed Page).
 - **Features:** `default-features = false`; `std`, `parse`, `serde`, `display` (parsing and rendering bounded operator configuration tables).
 
@@ -616,13 +616,6 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Attack surface:** verifies attacker-supplied VRF proofs; the upstream crate is unaudited and 0.0.x, so `rtk-kt` enforces decode/re-encode canonicality and marks the construction `unreviewed`.
 - **Features:** `default-features = false`, `edwards25519`.
 - **License:** MIT OR Apache-2.0.
-
-### `toml_edit`
-
-- **Why:** `rtk-adapters` removes only its legacy Codex notification entry while retaining user TOML comments and formatting.
-- **Alternatives considered:** a `toml::Table` round trip discards comments; ad hoc text deletion mishandles multiline TOML values.
-- **Attack surface:** bounded local configuration parsing; Rust TOML parser maintained by toml-rs, with no first-party unsafe code.
-- **Features:** `default-features = false`; `parse` only. Parser spans remove the owned assignment without reformatting the surrounding source. MIT OR Apache-2.0.
 
 The adapter's `serde_json` enables `preserve_order` to retain unrelated dotfile key order. Its existing `nix` dependency uses `user` for directory ownership and `fs` for no-follow opens and per-directory writer locking; `tempfile` supplies restrictive unique atomic-write files.
 

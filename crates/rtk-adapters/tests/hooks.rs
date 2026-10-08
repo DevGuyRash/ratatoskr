@@ -2,139 +2,152 @@ use rtk_adapters::hooks::*;
 use serde_json::json;
 use std::fs;
 
+fn read(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
 #[test]
-fn uninstall_preserves_neighbors_in_a_shared_group() {
+fn installers_preserve_neighbors_and_are_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".claude")).unwrap();
+    let claude = dir.path().join(".claude/settings.json");
+    fs::write(
+        &claude,
+        serde_json::to_vec(&json!({
+            "model": "user-model",
+            "hooks": {
+                "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "user-hook"}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "stop-hook"}]}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let first = install_claude_hooks(dir.path()).unwrap();
+    assert!(first.changed);
+    let document = read(&claude);
+    assert_eq!(document["model"], "user-model");
+    assert_eq!(
+        document["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "stop-hook"
+    );
+    assert_eq!(
+        document["hooks"]["SessionStart"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        document["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!install_claude_hooks(dir.path()).unwrap().changed);
+
+    fs::create_dir(dir.path().join(".codex")).unwrap();
+    let codex = dir.path().join(".codex/hooks.json");
+    fs::write(
+        &codex,
+        serde_json::to_vec(&json!({
+            "description": "keep this",
+            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "user-hook"}]}]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(install_codex_hooks(dir.path()).unwrap().changed);
+    let document = read(&codex);
+    assert_eq!(document["description"], "keep this");
+    assert_eq!(
+        document["hooks"]["SessionStart"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        document["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!install_codex_hooks(dir.path()).unwrap().changed);
+}
+
+#[test]
+fn same_command_with_a_foreign_handler_is_refused_without_rewrite() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join(".claude")).unwrap();
     let path = dir.path().join(".claude/settings.json");
-    fs::write(&path, serde_json::to_vec(&json!({"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":INBOX_FETCH_COMMAND},{"type":"command","command":"my-user-hook"}]}]}})).unwrap()).unwrap();
-    uninstall_claude_hooks(dir.path()).unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(
-        value["hooks"]["Stop"][0]["hooks"][0]["command"],
-        "my-user-hook"
-    );
-}
-
-#[test]
-fn codex_notify_never_overwrites_an_existing_command() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join(".codex")).unwrap();
-    let path = dir.path().join(".codex/config.toml");
-    let original = "# keep my comments\nnotify = ['python3', 'user.py']\nmodel = 'user-model'\n";
-    fs::write(&path, original).unwrap();
-    assert!(install_codex_notify(dir.path()).is_err());
-    assert_eq!(fs::read_to_string(path).unwrap(), original);
-}
-
-#[test]
-fn gated_installers_leave_all_configuration_untouched() {
-    use rtk_types::{HasOutcome, Outcome};
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(
-        install_claude_hooks(dir.path()).unwrap_err().outcome(),
-        Outcome::CapabilityAbsent
-    );
-    assert_eq!(
-        install_codex_notify(dir.path()).unwrap_err().outcome(),
-        Outcome::CapabilityAbsent
-    );
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-}
-
-#[cfg(unix)]
-#[test]
-fn uninstall_follows_dotfile_symlinks_and_ignores_stale_temps() {
-    use std::os::unix::fs::symlink;
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join(".claude")).unwrap();
-    let target = dir.path().join("dotfile.json");
-    fs::write(&target, r#"{"zSetting":1,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"rtk inbox --json"}]}]},"aSetting":2}"#).unwrap();
-    let path = dir.path().join(".claude/settings.json");
-    symlink(&target, &path).unwrap();
-    fs::write(path.with_extension("rtk.tmp"), b"old crash").unwrap();
-    assert!(uninstall_claude_hooks(dir.path()).unwrap().changed);
-    assert!(fs::symlink_metadata(path).unwrap().is_symlink());
-    let updated = fs::read_to_string(target).unwrap();
-    assert!(updated.find("zSetting").unwrap() < updated.find("aSetting").unwrap());
-    assert!(!uninstall_claude_hooks(dir.path()).unwrap().changed);
-}
-
-#[test]
-fn uninstall_preserves_toml_comments_and_other_values() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join(".codex")).unwrap();
-    let path = dir.path().join(".codex/config.toml");
-    fs::write(&path, "# user header\nnotify = ['rtk', 'inbox', '--json']\n\n# model comment\nmodel = 'my-model' # trailing comment\n").unwrap();
-    assert!(uninstall_codex_notify(dir.path()).unwrap().changed);
-    let output = fs::read_to_string(path).unwrap();
-    assert!(output.contains("# user header"), "{output}");
-    assert!(output.contains("# model comment\nmodel = 'my-model' # trailing comment"));
-    assert!(!output.contains("notify"));
-    assert!(!uninstall_codex_notify(dir.path()).unwrap().changed);
+    let original = serde_json::to_vec(&json!({
+        "hooks": {"SessionStart": [{"hooks": [{"type": "prompt", "command": INBOX_HOOK_COMMAND}]}]}
+    }))
+    .unwrap();
+    fs::write(&path, &original).unwrap();
+    let error = install_claude_hooks(dir.path()).unwrap_err();
+    assert!(matches!(
+        error,
+        rtk_adapters::AdapterError::InvalidConfiguration(_)
+    ));
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 #[test]
 fn malformed_configuration_is_not_rewritten() {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join(".claude")).unwrap();
-    let path = dir.path().join(".claude/settings.json");
+    fs::create_dir(dir.path().join(".codex")).unwrap();
+    let path = dir.path().join(".codex/hooks.json");
     for text in [
         "{",
         "[]",
-        r#"{"hooks":{"Stop":"wrong"}}"#,
         r#"{"hooks":42}"#,
+        r#"{"hooks":{"SessionStart":"wrong"}}"#,
+        r#"{"hooks":{"SessionStart":[{"hooks":42}]}}"#,
     ] {
         fs::write(&path, text).unwrap();
-        assert!(uninstall_claude_hooks(dir.path()).is_err());
+        assert!(install_codex_hooks(dir.path()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn fifo_configuration_is_refused_without_waiting_for_a_writer() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join(".claude")).unwrap();
-    nix::unistd::mkfifo(
-        &dir.path().join(".claude/settings.json"),
-        nix::sys::stat::Mode::S_IRUSR,
-    )
-    .unwrap();
-    assert!(uninstall_claude_hooks(dir.path()).is_err());
-}
+fn registered_commands_run_through_a_stub_rtk_and_emit_context() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
 
-#[test]
-fn unrelated_empty_hook_groups_and_events_are_preserved() {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join(".claude")).unwrap();
-    let path = dir.path().join(".claude/settings.json");
-    fs::write(&path, serde_json::to_vec(&json!({"hooks":{"SessionStart":[],"Stop":[{"matcher":"mine","hooks":[]},{"hooks":[{"type":"command","command":INBOX_FETCH_COMMAND}]}]}})).unwrap()).unwrap();
-    assert!(uninstall_claude_hooks(dir.path()).unwrap().changed);
-    let document: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(
-        document,
-        json!({"hooks":{"SessionStart":[],"Stop":[{"matcher":"mine","hooks":[]}]}})
+    let stub = dir.path().join("stub-bin");
+    fs::create_dir(&stub).unwrap();
+    let rtk = stub.join("rtk");
+    fs::write(&rtk, "#!/bin/sh\nprintf '%s\\n' 'pending message'\n").unwrap();
+    fs::set_permissions(&rtk, fs::Permissions::from_mode(0o700)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        stub.display(),
+        std::env::var_os("PATH")
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default()
     );
-}
 
-#[test]
-fn codex_notify_removal_keeps_comment_positions_and_spacing() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join(".codex")).unwrap();
-    let path = dir.path().join(".codex/config.toml");
-    let input = "model = 'mine'\n\n# callback comment\nnotify = ['rtk', 'inbox', '--json'] # inline callback\n# next comment\nother = 2\n";
-    fs::write(&path, input).unwrap();
-    uninstall_codex_notify(dir.path()).unwrap();
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "model = 'mine'\n\n# callback comment\n# inline callback\n# next comment\nother = 2\n"
-    );
-    let input = "model = 'mine'\n# callback comment\nnotify = ['rtk', 'inbox', '--json']\n# trailing comment\n";
-    fs::write(&path, input).unwrap();
-    uninstall_codex_notify(dir.path()).unwrap();
-    assert_eq!(
-        fs::read_to_string(path).unwrap(),
-        "model = 'mine'\n# callback comment\n# trailing comment\n"
-    );
+    let home = dir.path().join("home");
+    let claude = install_claude_hooks(&home).unwrap();
+    let codex = install_codex_hooks(&home).unwrap();
+    for path in [claude.path, codex.path] {
+        let document = read(&path);
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            let command = document["hooks"][event][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert_eq!(command, INBOX_HOOK_COMMAND);
+            let mut words = command.split_whitespace();
+            let program = words.next().unwrap();
+            let output = Command::new(program)
+                .args(words)
+                .env("PATH", &path_env)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"pending message\n");
+        }
+    }
 }

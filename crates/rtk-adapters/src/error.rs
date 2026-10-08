@@ -14,9 +14,6 @@ pub enum AdapterError {
     /// A Claude settings document was not valid JSON.
     #[error("invalid Claude Code settings")]
     InvalidClaudeSettings(#[source] serde_json::Error),
-    /// A Codex configuration document was not valid TOML.
-    #[error("invalid Codex configuration")]
-    InvalidCodexConfig(#[source] toml_edit::TomlError),
     /// A bounded adapter record could not be encoded or decoded.
     #[error("invalid adapter record")]
     Codec(#[from] rtk_codec::Error),
@@ -73,7 +70,6 @@ impl HasOutcome for AdapterError {
             #[cfg(feature = "pty")]
             Self::PtyWriteUncertain => Outcome::OutcomeUnknown { reason: None },
             Self::InvalidClaudeSettings(_)
-            | Self::InvalidCodexConfig(_)
             | Self::Codec(_)
             | Self::InvalidInput(_)
             | Self::InvalidConfiguration(_)

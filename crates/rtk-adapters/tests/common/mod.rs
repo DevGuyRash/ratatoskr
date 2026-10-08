@@ -85,7 +85,7 @@ pub fn dispatch(payload: Payload, level: WakeLevel) -> DispatchableMessage {
     let consent = ConsentApplied::attest(&opened);
     let validated = ValidatedMessage::new(opened, admission, honesty, request, consent).unwrap();
     let gates = GatesPassed::attest(&validated, level);
-    DispatchableMessage::new(validated, gates, handle).unwrap()
+    DispatchableMessage::new(validated, gates, handle, None).unwrap()
 }
 
 pub fn text(text: &str, level: WakeLevel) -> DispatchableMessage {
