@@ -470,7 +470,12 @@ impl DisclosureLedger {
         entry.last_at = r.time;
         if next != DisclosureState::Possible {
             entry.final_at = Some(r.time);
-            if entry.intent.host_operated {
+            if entry.intent.host_operated
+                && matches!(
+                    next,
+                    DisclosureState::Acknowledged | DisclosureState::EndpointClaimed
+                )
+            {
                 history.mark(ExposureMark {
                     ledger: entry.intent.ledger_id,
                     object: entry.intent.object.clone(),

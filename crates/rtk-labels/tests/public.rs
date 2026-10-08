@@ -1864,3 +1864,94 @@ fn coalesced_ranges_keep_the_latest_sequence_generation_and_time() {
         );
     }
 }
+
+#[test]
+fn rejected_disclosures_never_claim_delivery() {
+    let mut rng = SeededRng::from_u64(201);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([201; 16]);
+    for started in [false, true] {
+        let mut input = base_input();
+        input.host_readable_exports_enabled = true;
+        let mut history = LabelHistory::new();
+        history
+            .advance(
+                Position {
+                    epoch: Epoch(1),
+                    seq: Seq(1),
+                },
+                Generation(1),
+                &input,
+                Timestamp::from_millis(1_000),
+            )
+            .unwrap();
+        let mut ledger = DisclosureLedger::new(space);
+        let event = disclosure_event(&key, 202, space, DisclosurePath::Webhook, true);
+        let attempt = event.record().statement.clone();
+        let id = event.disclosure().unwrap().statement.ledger_id;
+        let authorized = ledger
+            .authorize_intent(
+                event,
+                &key.verifying_key(),
+                &history,
+                Generation(1),
+                Timestamp::from_millis(1_000),
+                None,
+            )
+            .unwrap();
+        ledger
+            .apply(
+                authorized,
+                JournalAppend::Durable {
+                    position: Seq(1),
+                    independent: true,
+                },
+            )
+            .unwrap();
+        if started {
+            ledger
+                .start(
+                    id,
+                    &mut history,
+                    Generation(1),
+                    Timestamp::from_millis(1_000),
+                )
+                .unwrap();
+        }
+        ledger
+            .record_outcome(
+                Signed::sign(
+                    OutcomeRecord {
+                        attempt_id: attempt.attempt_id,
+                        effect_id: attempt.effect_id,
+                        request_id: attempt.request_id,
+                        claim_generation: attempt.claim_generation,
+                        executor: attempt.executor,
+                        time: Timestamp::from_millis(2_000),
+                        status: OutcomeStatus::FailedDefinite,
+                        details_seq: None,
+                        disclosure_state: Some(DisclosureState::Rejected),
+                    },
+                    &key,
+                )
+                .unwrap(),
+                &key.verifying_key(),
+                JournalAppend::Durable {
+                    position: Seq(2),
+                    independent: true,
+                },
+                &mut history,
+            )
+            .unwrap();
+        assert!(!history.render().contains("was delivered"));
+        assert_eq!(history.render().contains("possibly delivered"), started);
+        assert_eq!(history.exposures().len(), usize::from(started));
+        assert!(!ledger.entry(id).unwrap().counts_as_exposure());
+        assert_eq!(
+            ledger
+                .exported_objects(Timestamp::from_millis(2_000))
+                .host_readable_disclosures,
+            0
+        );
+    }
+}
