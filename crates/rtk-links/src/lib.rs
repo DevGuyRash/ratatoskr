@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admission;
+pub mod client;
 pub mod discovery;
 pub mod dropbox;
 mod error;
@@ -15,6 +16,7 @@ pub mod locator;
 pub mod machine;
 pub mod pages;
 pub mod serving;
+pub mod shortener;
 pub mod ticket;
 pub mod urls;
 
