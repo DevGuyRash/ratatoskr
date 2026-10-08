@@ -1,0 +1,223 @@
+//! MLS state lives in the endpoint transaction (docs/notes/openmls.md): a delivery whose
+//! transaction rolls back leaves no MLS state behind, so the same item processes cleanly when it
+//! comes again, a rolled-back commit advances the epoch exactly once on retry, and a refused
+//! (tampered) ciphertext does not disturb the ratchet for the messages after it.
+//!
+//! Failpoints are process-wide, so the tests in this binary take one lock.
+
+mod common;
+
+use common::{Member, Pki, WAIT, introduce, join};
+use rtk_env::failpoints::{self, Action};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{Deliver, DispatchPayload, Payload, PrincipalKind};
+use rtk_sdk::{BrokerClient, HistoryStatus, SpaceKind};
+use rtk_types::{MessageRef, Seq, SpaceId};
+
+static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn text_of(member: &Member, message: MessageRef) -> String {
+    let dispatched = member.endpoint.dispatch(message).await.unwrap();
+    match dispatched.message_value.payload() {
+        DispatchPayload::Content(Payload::Text(text)) => text.text.clone(),
+        other => panic!("unexpected payload {other:?}"),
+    }
+}
+
+/// The sequenced items of `space` after `after`, as the broker would deliver them.
+async fn items_after(broker: &common::SqliteBroker, space: SpaceId, after: Seq) -> Vec<Deliver> {
+    broker
+        .log(space)
+        .await
+        .into_iter()
+        .filter(|item| item.annotation.statement.seq > after)
+        .collect()
+}
+
+struct Pair {
+    pki: Pki,
+    broker: common::SqliteBroker,
+    alice: Member,
+    bob: Member,
+    a: BrokerClient,
+    space: SpaceId,
+}
+
+/// Alice and Bob in a team space; Bob's client is closed, so the test hands him every later
+/// item itself.
+async fn pair(seed: u64) -> Pair {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    b.close().await;
+    Pair {
+        pki,
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_rolled_back_mid_apply_processes_cleanly_when_it_comes_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(81).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "survives a rollback".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, cursor).await.remove(0);
+
+    // Decrypted, recorded, then the transaction dies before it commits: the decryption's
+    // ratchet step rolls back with the history row and the cursor.
+    failpoints::set("endpoint.apply_delivery", Action::Error);
+    let crashed = bob.endpoint.process_delivery(delivery.clone()).await;
+    failpoints::remove("endpoint.apply_delivery");
+    assert!(crashed.is_err());
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    assert!(bob.endpoint.inbox_entry(message).await.unwrap().is_none());
+
+    // The same item again: had the MLS write survived the rollback, the message key would be
+    // gone and this would fail.
+    let reports = bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].denial.is_none());
+    assert_eq!(text_of(&bob, message).await, "survives a rollback");
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_rolled_back_mid_merge_advances_the_epoch_exactly_once_on_retry() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        pki,
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+    } = pair(83).await;
+    let carol = Member::enroll(&pki, 85, PrincipalKind::Human).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let admission = pki.committer_admission(space, carol.principal, &alice);
+    bob.endpoint
+        .record_committer_admission(admission)
+        .await
+        .unwrap();
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let before = bob.endpoint.space_info(space).await.unwrap().epoch;
+    join(&pki, &alice, &a, &carol, space).await;
+    let after = alice.endpoint.space_info(space).await.unwrap().epoch;
+    assert_eq!(after, before + 1);
+
+    // Bob receives the admission data and then the commit; the commit's merge rolls back.
+    let mut items = items_after(&broker, space, cursor).await;
+    let commit = items.pop().unwrap();
+    for item in items {
+        bob.endpoint.process_delivery(item).await.unwrap();
+    }
+    failpoints::set("endpoint.apply_delivery", Action::Error);
+    let crashed = bob.endpoint.process_delivery(commit.clone()).await;
+    failpoints::remove("endpoint.apply_delivery");
+    assert!(crashed.is_err());
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().epoch, before);
+
+    let reports = bob.endpoint.process_delivery(commit).await.unwrap();
+    assert!(reports.iter().all(|r| r.denial.is_none()));
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.epoch, after, "merged exactly once");
+    assert!(info.members.contains(&carol.principal));
+
+    // A message in the new epoch decrypts at Bob.
+    let thread = info.main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "new epoch".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    for item in items_after(&broker, space, cursor).await {
+        bob.endpoint.process_delivery(item).await.unwrap();
+    }
+    assert_eq!(text_of(&bob, message).await, "new epoch");
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tampered_ciphertext_is_refused_without_disturbing_the_ratchet() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(87).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut sent = Vec::new();
+    for text in ["first", "second"] {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        sent.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    let mut items = items_after(&broker, space, cursor).await;
+    // A hostile broker corrupts the first ciphertext; header and annotation are genuine.
+    let middle = items[0].mls.len() / 2;
+    items[0].mls[middle] ^= 0x01;
+    let refused = bob
+        .endpoint
+        .process_delivery(items[0].clone())
+        .await
+        .unwrap();
+    assert!(
+        refused[0].denial.is_some(),
+        "the sender learns of the refusal"
+    );
+    let history = bob.endpoint.history(space).await.unwrap();
+    let entry = history.iter().find(|e| e.message == sent[0]).unwrap();
+    assert!(matches!(entry.status, HistoryStatus::Denied(_)));
+
+    let reports = bob
+        .endpoint
+        .process_delivery(items[1].clone())
+        .await
+        .unwrap();
+    assert!(reports[0].denial.is_none());
+    assert_eq!(text_of(&bob, sent[1]).await, "second");
+    a.close().await;
+}
