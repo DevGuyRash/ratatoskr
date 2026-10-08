@@ -338,13 +338,18 @@ pub struct PendingAdmission {
     pub commit: OutboxId,
 }
 
-/// A Welcome, released only after its commit was sequenced and merged.
+/// A Welcome, released only after its commit was sequenced and merged. The invitee's history
+/// starts after the Add commit, whose position is authenticated by the broker's annotation over
+/// the committer's signed header: the invitee checks both, and that the group it joins is at
+/// the epoch that commit produced, before it trusts the position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Welcome {
     /// The invitation.
     pub invitation: Signed<Invitation>,
-    /// The sequence of the Add commit; the invitee's history starts after it.
-    pub commit_seq: Seq,
+    /// The broker's annotation of the Add commit.
+    pub commit: rtk_proto::SignedAnnotation,
+    /// The committer's signed header of the Add commit.
+    pub commit_header: rtk_proto::SignedHeader,
     /// The MLS Welcome.
     #[serde(with = "serde_bytes")]
     pub welcome: Vec<u8>,
@@ -1304,6 +1309,21 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
     if statement.invitee != identity.certificate.statement.principal {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
+    // The position the invitee's history starts after: the Add commit's broker-signed
+    // annotation over the inviting device's signed membership header (§4.3, §6.3).
+    let commit = welcome.commit.verify(&ctx.inner.trust.broker)?.clone();
+    let inviter_key =
+        facts::device_key(ctx.tx, ctx.now, statement.inviter, statement.inviter_device)?;
+    let commit_header = welcome.commit_header.verify(&inviter_key)?;
+    if commit.space != statement.space
+        || commit.header_digest != welcome.commit_header.digest()?
+        || commit_header.space != statement.space
+        || commit_header.sender_device != statement.inviter_device
+        || commit_header.op_class != rtk_types::OpClass::Membership
+    {
+        return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+    }
+    let commit_seq = commit.seq;
     if find(ctx.tx, statement.space)?.is_some_and(|r| r.state != SpaceState::Rejoining) {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
@@ -1341,6 +1361,11 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
         tracing::warn!(target: "rtk_sdk", "Welcome discarded unprocessed");
         return Err(error);
     }
+    // The group joined is at the epoch the authenticated commit produced.
+    let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+    if Some(epoch) != commit.epoch.checked_add(1) {
+        return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+    }
     ctx.tx
         .delete(kind::JOIN, &pending.consent.statement.key_package_ref.0)?;
     let roster = roster_devices(ctx, space)?;
@@ -1351,8 +1376,8 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
         group: statement.group.clone(),
         state: SpaceState::Active,
         main_thread: statement.main_thread,
-        cursor: welcome.commit_seq,
-        joined_at: welcome.commit_seq,
+        cursor: commit_seq,
+        joined_at: commit_seq,
         chain_position: previous.as_ref().map_or(0, |p| p.chain_position),
         chain_link: previous
             .as_ref()
@@ -1375,8 +1400,10 @@ fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
 pub(crate) fn commit_accepted(
     ctx: &mut Ctx<'_>,
     entry: &outbox::OutboxEntry,
-    seq: Seq,
+    annotation: &rtk_proto::SignedAnnotation,
+    header: &rtk_proto::SignedHeader,
 ) -> Result<()> {
+    let seq = annotation.statement.seq;
     let outbox::EntryKind::Commit(purpose) = &entry.kind else {
         return Ok(());
     };
@@ -1417,7 +1444,8 @@ pub(crate) fn commit_accepted(
                 &entry.id.0,
                 &Welcome {
                     invitation: (**invitation).clone(),
-                    commit_seq: seq,
+                    commit: annotation.clone(),
+                    commit_header: header.clone(),
                     welcome: welcome.clone(),
                 },
             )?;

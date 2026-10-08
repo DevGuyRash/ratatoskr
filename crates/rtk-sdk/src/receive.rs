@@ -657,7 +657,7 @@ pub(crate) fn accept_entry(
     };
     match &entry.kind {
         EntryKind::Commit(_) => {
-            space::commit_accepted(ctx, &entry, statement.seq)?;
+            space::commit_accepted(ctx, &entry, &annotation, &header)?;
             ctx.tx.put(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),

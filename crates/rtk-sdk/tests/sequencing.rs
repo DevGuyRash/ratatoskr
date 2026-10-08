@@ -97,3 +97,62 @@ async fn a_sequencer_generation_fences_only_its_own_space() {
     );
     a.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_welcome_position_is_the_broker_signed_position_of_its_commit() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 511, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 512, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Direct),
+            rtk_sdk::SpaceKind::Direct {
+                peer: bob.principal,
+            },
+        )
+        .await
+        .unwrap();
+    let admission = pki.committer_admission(space, bob.principal, &alice);
+    for member in [&alice, &bob] {
+        member
+            .endpoint
+            .record_committer_admission(admission.clone())
+            .await
+            .unwrap();
+    }
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) =
+        bob.endpoint.consider_invitation(invitation).await.unwrap()
+    else {
+        panic!("bob's manifest allows the join");
+    };
+    let pending = alice.endpoint.admit(*offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+
+    // Moving the position (to make every later delivery look already processed) breaks the
+    // broker's signature over it: the Welcome is discarded unprocessed.
+    let mut forged = welcome.clone();
+    forged.commit.statement.seq = rtk_types::Seq(u64::MAX);
+    let refused = bob.endpoint.accept_welcome(forged).await.unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused),
+        Outcome::SignatureInvalid
+    );
+    assert!(bob.endpoint.space_info(space).await.is_err());
+
+    bob.endpoint.accept_welcome(welcome.clone()).await.unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        welcome.commit.statement.seq
+    );
+    a.close().await;
+    b.close().await;
+}
