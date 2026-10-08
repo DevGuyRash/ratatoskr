@@ -889,7 +889,9 @@ async fn fan_out_limit(env: Env) {
         &env.path("state"),
         "space_queue_limit = 2\nretry_after_ms = 20\n",
     );
-    let process = Process::spawn(&config, Some("broker.before_fanout=sleep(15)"), false).await;
+    // The fan-out must be clearly slower than the senders even on a loaded machine (a send round
+    // trip on PostgreSQL can take tens of milliseconds there), or the burst never backs up.
+    let process = Process::spawn(&config, Some("broker.before_fanout=sleep(80)"), false).await;
     let owner_id = env.org.identity();
     let mut owner = Client::connect(process.addr, &env.ca, &owner_id).await;
     let mut members = Vec::new();
