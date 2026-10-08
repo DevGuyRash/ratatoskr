@@ -4510,6 +4510,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "proptest",
+ "rcgen",
  "rtk-codec",
  "rtk-crypto",
  "rtk-delivery",

@@ -4,6 +4,8 @@
 //! MLS framing.
 #![allow(dead_code)]
 
+pub mod peers;
+
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::io::Write;
@@ -320,6 +322,7 @@ pub struct Env {
 pub trait Running: Send + Sync {
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn tasks(&self) -> usize;
+    fn peered(&self, peer: BrokerId) -> bool;
     fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry);
 }
 
@@ -336,6 +339,10 @@ where
         self.task_count()
     }
 
+    fn peered(&self, peer: BrokerId) -> bool {
+        Broker::peered(self, peer)
+    }
+
     fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry) {
         Broker::kt_append(self, identifier, entry, now()).unwrap();
     }
@@ -344,6 +351,7 @@ where
 /// A running in-process broker.
 pub struct TestBroker {
     pub addr: SocketAddr,
+    pub federation_addr: Option<SocketAddr>,
     pub id: BrokerId,
     pub key: VerifyingKey,
     pub kt_vrf: rtk_kt::VrfPublicKey,
@@ -420,38 +428,72 @@ impl Env {
 
     /// Start a broker in this process over this world's stores.
     pub async fn start(&self, options: Start) -> TestBroker {
+        let stores = Stores::main(self);
+        self.start_with(&stores, self.seed, options, None).await
+    }
+
+    /// Start a broker over `stores` with `seed`, peering as `federation` says.
+    pub async fn start_with(
+        &self,
+        stores: &Stores,
+        seed: [u8; 32],
+        options: Start,
+        federation: Option<rtk_broker::federation::FederationSettings>,
+    ) -> TestBroker {
         match self.backend {
             Backend::Sqlite => {
-                let primary = rtk_store::SqlitePrimaryStore::open(self.path("primary.db")).unwrap();
+                let primary =
+                    rtk_store::SqlitePrimaryStore::open(self.path(&stores.primary)).unwrap();
                 let authority =
-                    rtk_store::SqliteJournalStore::open(self.path("authority.db")).unwrap();
+                    rtk_store::SqliteJournalStore::open(self.path(&stores.authority)).unwrap();
                 let evidence =
-                    rtk_store::SqliteJournalStore::open(self.path("evidence.db")).unwrap();
-                self.run(primary, authority, evidence, options, false).await
+                    rtk_store::SqliteJournalStore::open(self.path(&stores.evidence)).unwrap();
+                self.run(
+                    primary,
+                    authority,
+                    evidence,
+                    options,
+                    false,
+                    seed,
+                    &stores.state,
+                    federation,
+                )
+                .await
             }
             Backend::Postgres => {
                 let pg = self.pg.as_ref().unwrap();
                 let primary =
-                    rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 16))
+                    rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 16))
                         .await
                         .unwrap();
                 let authority = rtk_store_pg::PostgresJournalStore::from_pool(
-                    pg.pool(&pg.authority, 8),
+                    pg.pool(&stores.authority, 8),
                     &primary,
                 )
                 .await
                 .unwrap();
                 let evidence = rtk_store_pg::PostgresJournalStore::from_pool(
-                    pg.pool(&pg.evidence, 8),
+                    pg.pool(&stores.evidence, 8),
                     &primary,
                 )
                 .await
                 .unwrap();
-                self.run(primary, authority, evidence, options, true).await
+                self.run(
+                    primary,
+                    authority,
+                    evidence,
+                    options,
+                    true,
+                    seed,
+                    &stores.state,
+                    federation,
+                )
+                .await
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run<P, J>(
         &self,
         primary: P,
@@ -459,12 +501,15 @@ impl Env {
         evidence: J,
         options: Start,
         postgres: bool,
+        seed: [u8; 32],
+        state: &str,
+        federation: Option<rtk_broker::federation::FederationSettings>,
     ) -> TestBroker
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let keys = BrokerKeys::from_seed(&self.seed, "rtk.broker.kt").unwrap();
+        let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt").unwrap();
         let leases = Leases::single(keys.broker_id());
         let push: Arc<dyn PushDispatcher> = match &options.push {
             Some(push) => push.clone(),
@@ -484,7 +529,7 @@ impl Env {
             "127.0.0.1:0".parse().unwrap(),
             rtk_broker::operator_statement(&operator()),
             push,
-            self.path("state"),
+            self.path(state),
         )
         .limits(options.limits)
         .rates(options.rates)
@@ -495,11 +540,16 @@ impl Env {
         )
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
-        .postgres(postgres)
+        .postgres(postgres);
+        let broker = match federation {
+            Some(settings) => broker.federation(settings),
+            None => broker,
+        }
         .start()
         .await
         .unwrap();
         TestBroker {
+            federation_addr: broker.federation_addr(),
             addr: broker.local_addr(),
             id: broker.broker_id(),
             key: broker.verifying_key(),
@@ -508,6 +558,60 @@ impl Env {
             report: broker.restore_report().clone(),
             mode: broker.serving_mode(),
             running: Box::new(broker),
+        }
+    }
+}
+
+/// The stores one broker of a world runs over: SQLite file names, or PostgreSQL databases.
+#[derive(Clone, Debug)]
+pub struct Stores {
+    pub primary: String,
+    pub authority: String,
+    pub evidence: String,
+    /// The broker's state directory (KT log, attachment chunks).
+    pub state: String,
+}
+
+impl Stores {
+    /// The world's own stores.
+    pub fn main(env: &Env) -> Self {
+        match env.backend {
+            Backend::Sqlite => Self {
+                primary: "primary.db".into(),
+                authority: "authority.db".into(),
+                evidence: "evidence.db".into(),
+                state: "state".into(),
+            },
+            Backend::Postgres => {
+                let pg = env.pg.as_ref().unwrap();
+                Self {
+                    primary: pg.primary.clone(),
+                    authority: pg.authority.clone(),
+                    evidence: pg.evidence.clone(),
+                    state: "state".into(),
+                }
+            }
+        }
+    }
+
+    /// A further broker's own stores, named by `label`.
+    pub async fn named(env: &Env, label: &str) -> Self {
+        match env.backend {
+            Backend::Sqlite => Self {
+                primary: format!("{label}-primary.db"),
+                authority: format!("{label}-authority.db"),
+                evidence: format!("{label}-evidence.db"),
+                state: format!("{label}-state"),
+            },
+            Backend::Postgres => {
+                let cluster = &env.pg.as_ref().unwrap().cluster;
+                Self {
+                    primary: cluster.create_database().await,
+                    authority: cluster.create_database().await,
+                    evidence: cluster.create_database().await,
+                    state: format!("{label}-state"),
+                }
+            }
         }
     }
 }
@@ -531,6 +635,17 @@ pub enum Db {
     Evidence,
 }
 
+impl Stores {
+    /// The SQLite file or PostgreSQL database holding `db`.
+    fn name(&self, db: Db) -> &str {
+        match db {
+            Db::Primary => &self.primary,
+            Db::Authority => &self.authority,
+            Db::Evidence => &self.evidence,
+        }
+    }
+}
+
 impl Env {
     fn sqlite_file(db: Db) -> &'static str {
         match db {
@@ -551,9 +666,21 @@ impl Env {
 
     /// A single-number query (`SELECT count(*) …`) with `$1`-style parameters.
     pub async fn query_count(&self, db: Db, sql: &str, params: &[SqlParam]) -> i64 {
+        self.query_count_in(&Stores::main(self), db, sql, params)
+            .await
+    }
+
+    /// [`Env::query_count`] on another broker's `stores`.
+    pub async fn query_count_in(
+        &self,
+        stores: &Stores,
+        db: Db,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> i64 {
         match self.backend {
             Backend::Sqlite => {
-                let conn = rusqlite::Connection::open(self.path(Self::sqlite_file(db))).unwrap();
+                let conn = rusqlite::Connection::open(self.path(stores.name(db))).unwrap();
                 conn.query_row(
                     sql,
                     rusqlite::params_from_iter(sqlite_values(params)),
@@ -567,7 +694,7 @@ impl Env {
                     .as_ref()
                     .unwrap()
                     .cluster
-                    .connect(&self.pg_db(db))
+                    .connect(stores.name(db))
                     .await;
                 let boxed = pg_values(params);
                 let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
