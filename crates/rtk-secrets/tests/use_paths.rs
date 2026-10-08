@@ -1175,6 +1175,19 @@ fn high_value_minted_lifetime_and_gate_built_object_are_admission_constraints() 
         )
         .is_err()
     );
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra3);
+    assert!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            3,
+            now()
+        )
+        .is_err(),
+        "a class downgrade cannot enable a raw key oracle"
+    );
 }
 
 #[test]

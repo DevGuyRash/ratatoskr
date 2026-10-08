@@ -419,10 +419,19 @@ impl UseState {
                     output = Some(crate::custody::crypto_output(ledger.tier(), kind));
                 }
 
-                if class == UseClass::Mediated(MraClass::Mra1)
-                    && (!a.key_bound || !a.entire_object_gate_built)
+                let key_kind = matches!(
+                    observed.kind,
+                    rtk_types::SecretKind::SigningKey
+                        | rtk_types::SecretKind::MacKey
+                        | rtk_types::SecretKind::DecryptionKey
+                        | rtk_types::SecretKind::SshKey
+                );
+                if (class == UseClass::Mediated(MraClass::Mra1) || key_kind) && !a.key_bound
+                    || a.key_bound && !a.entire_object_gate_built
                 {
-                    return Err(Error::denied("raw cryptographic oracle is not MRA-1"));
+                    return Err(Error::denied(
+                        "cryptographic keys require gate-built bound objects",
+                    ));
                 }
                 class = a.effective_class(clause, p.lineage, p.creator);
                 if p.high_value && !a.key_bound {
