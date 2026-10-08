@@ -411,7 +411,16 @@ impl Dispatcher {
                     .start(&executor.effect_key, &current.checks, started)
             }
             AuthorizationDecision::Deferred(outcome) | AuthorizationDecision::Rejected(outcome) => {
-                let record = job.machine.withhold(outcome, started)?;
+                let details = host
+                    .seal_details(
+                        &job.event,
+                        &Observation {
+                            status: None,
+                            first_byte_written: false,
+                        },
+                    )
+                    .await?;
+                let record = job.machine.withhold(outcome, details, started)?;
                 self.commit_outcome(job, registration, executor, host, record, &current.checks)
                     .await?;
                 host.save(job).await?;
@@ -542,11 +551,7 @@ impl Dispatcher {
             observation.status.is_some_and(|s| (200..300).contains(&s)),
             now,
         );
-        let details = if observation.first_byte_written || observation.status.is_some() {
-            Some(host.seal_details(&job.event, &observation).await?)
-        } else {
-            None
-        };
+        let details = Some(host.seal_details(&job.event, &observation).await?);
         let outcome = job.machine.response(observation.status, details, now)?;
         self.trace.record(rtk_env::TraceRecord::new(
             "webhook.outbound.response",
