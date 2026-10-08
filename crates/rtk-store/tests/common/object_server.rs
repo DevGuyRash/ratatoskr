@@ -5,6 +5,7 @@ use tokio::net::TcpListener;
 
 type ObjectRecord = (Vec<u8>, String);
 type Objects = HashMap<String, ObjectRecord>;
+type RetentionRecords = HashMap<String, (String, String, String)>;
 
 #[derive(Clone, Default)]
 pub struct FakeStore {
@@ -15,7 +16,7 @@ pub struct FakeStore {
     pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
     pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
     pub retention_override: Arc<Mutex<Option<String>>>,
-    retention: Arc<Mutex<HashMap<String, (String, String, String)>>>,
+    retention: Arc<Mutex<RetentionRecords>>,
     pub same_etag_head_successor: Arc<std::sync::atomic::AtomicBool>,
     pub same_etag_head_successor_seen: Arc<std::sync::atomic::AtomicBool>,
     head_put_seen: Arc<std::sync::atomic::AtomicBool>,
