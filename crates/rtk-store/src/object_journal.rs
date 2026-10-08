@@ -277,9 +277,8 @@ where
         let version_id = response
             .headers()
             .get("x-amz-version-id")
-            .map(|v| v.to_str().map(str::to_owned))
-            .transpose()
-            .map_err(|_| StoreError::Invalid("object version ID is not text".into()))?;
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| {
             if commit_write {
@@ -353,11 +352,10 @@ where
             headers: response_headers,
         })
     }
-    async fn verify_retention(&self, key: &str) -> StoreResult<()> {
+    fn verify_retention(&self, object: &Object) -> StoreResult<()> {
         let Some(days) = self.retention_days else {
             return Ok(());
         };
-        let object = self.request(Method::GET, key, None, None).await?;
         if !object.status.is_success() {
             return Err(StoreError::CommitUnknown);
         }
@@ -376,18 +374,19 @@ where
             .and_then(|v| {
                 time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339).ok()
             });
-        let now = time::OffsetDateTime::from_unix_timestamp_nanos(
-            i128::from(self.clock.now().as_millis()) * 1_000_000,
-        )
-        .map_err(|e| StoreError::Invalid(e.to_string()))?;
-        let expected = now
-            .replace_nanosecond(0)
-            .map_err(|e| StoreError::Invalid(e.to_string()))?
-            .checked_add(time::Duration::days(days as i64) + time::Duration::seconds(1))
-            .ok_or_else(|| StoreError::Invalid("object retention date overflow".into()))?;
+        // A retry checks the lifetime of this version, not a new retention period beginning
+        // at retry time. Last-Modified and the lock belong to the same GET response/version.
+        let expected = object
+            .headers
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc2822).ok()
+            })
+            .and_then(|written| written.checked_add(time::Duration::days(days as i64)));
         if version.is_none_or(|v| v.is_empty() || v == "null")
             || mode != Some("COMPLIANCE")
-            || retained.is_none_or(|v| v < expected)
+            || !matches!((retained, expected), (Some(retained), Some(expected)) if retained >= expected)
         {
             return Err(StoreError::CommitUnknown);
         }
@@ -410,6 +409,7 @@ where
         if !object.status.is_success() {
             return Err(StoreError::Unavailable);
         }
+        self.verify_retention(&object)?;
         let document: HeadDocument = decode(&object.body)?;
         if document.head.scope != scope || object.tag.is_none() {
             return Err(StoreError::Invalid(
@@ -605,7 +605,6 @@ where
             while cursor.position > 0 {
                 let entry = self.entry(cursor).await?;
                 if entry.dedup_key() == key {
-                    self.verify_retention(&self.key(scope, "head")?).await?;
                     return Ok(AppendOutcome::Deduplicated(entry));
                 }
                 cursor = JournalHead {

@@ -32,3 +32,4 @@ rtk-crypto = { workspace = true }
 rand_chacha = { workspace = true }
 rand_core = { workspace = true }
 zeroize = { workspace = true }
+time = { workspace = true }

@@ -202,9 +202,11 @@ pub async fn fake_s3() -> (
                     response.push_str(&format!("ETag: {tag}\r\n"));
                 }
                 if let Some((mode,until,version)) = state.retention.lock().unwrap().get(&path) {
+                    let written = time::OffsetDateTime::parse(until, &time::format_description::well_known::Rfc3339).unwrap() - time::Duration::days(37);
+                    let modified = written.format(&time::format_description::well_known::Rfc2822).unwrap();
                     let replacement=state.retention_override.lock().unwrap();
                     let until=replacement.as_deref().unwrap_or(until);
-                    response.push_str(&format!("x-amz-version-id: {version}\r\nx-amz-object-lock-mode: {mode}\r\nx-amz-object-lock-retain-until-date: {until}\r\n"));
+                    response.push_str(&format!("Last-Modified: {modified}\r\nx-amz-version-id: {version}\r\nx-amz-object-lock-mode: {mode}\r\nx-amz-object-lock-retain-until-date: {until}\r\n"));
                 }
                 response.push_str("\r\n");
                 let _ = socket.write_all(response.as_bytes()).await;

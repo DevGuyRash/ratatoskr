@@ -316,6 +316,7 @@ async fn qualified_object_retention_uses_the_injected_clock() {
     .await
     .unwrap();
     let first = state.retention_dates();
+    assert!(first.iter().any(|date| date == "2023-12-21T22:13:21Z"));
     clock.advance(DurationMs::from_millis(86_400_000));
     journal
         .advance_generation(
@@ -326,6 +327,7 @@ async fn qualified_object_retention_uses_the_injected_clock() {
         .await
         .unwrap();
     let later = state.retention_dates();
+    assert!(later.iter().any(|date| date == "2023-12-22T22:13:21Z"));
     assert!(
         later.iter().any(|date| !first.contains(date)),
         "retention header did not follow the injected clock"
@@ -361,6 +363,52 @@ async fn qualified_object_write_rejects_a_same_etag_successor_version() {
     );
     let error = result.unwrap_err();
     assert_eq!(error.outcome().to_string(), "outcome-unknown");
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn qualified_retries_check_the_head_lock_at_its_original_write_time() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_700_000_000_000,
+    )));
+    let journal = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([7; 32]));
+    let scope = Scope::Deployment;
+    let key = DedupKey([7; 32]);
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .append_cas(scope, 1, lease, EntryHash::GENESIS, key, vec![7])
+        .await
+        .unwrap();
+    *state.retention_override.lock().unwrap() = Some("invalid-retention".into());
+    let lookup = journal.find_dedup(scope, key).await;
+    *state.retention_override.lock().unwrap() = None;
+    assert!(
+        matches!(lookup, Err(StoreError::CommitUnknown)),
+        "dedup lookup bypassed head retention verification"
+    );
+    clock.advance(DurationMs::from_millis(86_400_000));
+    assert!(matches!(
+        journal
+            .append_cas(scope, 1, lease, EntryHash::GENESIS, key, vec![7])
+            .await
+            .unwrap(),
+        AppendOutcome::Deduplicated(_)
+    ));
     task.abort();
     let _ = task.await;
 }
