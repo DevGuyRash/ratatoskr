@@ -434,6 +434,20 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         return Err(SdkError::Outcome(Outcome::NotFound));
     };
     if statement.seq <= record.cursor {
+        // The same position again must be the same item. Two broker-signed items at one
+        // position are sequencer equivocation: detected here, not prevented (§18.5, §7.7).
+        if let Some(held) = message(ctx.tx, statement.space, statement.seq)?
+            && held.annotation.statement.header_digest != statement.header_digest
+            && record.state != SpaceState::Contradicted
+        {
+            tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
+            ctx.tx.put(
+                kind::EQUIVOCATION,
+                &seq_key(statement.space, statement.seq),
+                &(held.annotation.clone(), item.annotation().clone()),
+            )?;
+            space::contradict(ctx, statement.space)?;
+        }
         return Ok(Taken::Already);
     }
     let key = seq_key(statement.space, statement.seq);

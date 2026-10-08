@@ -78,6 +78,7 @@ pub(crate) mod kind {
     pub const DENIAL_OUT: &str = "denial-out";
     pub const NOTICE: &str = "notice";
     pub const REMINDER: &str = "reminder";
+    pub const EQUIVOCATION: &str = "equivocation";
 }
 
 /// `space ‖ seq` as an order-preserving key.
