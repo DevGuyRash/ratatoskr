@@ -179,6 +179,9 @@ pub struct ApprovalInput {
 
 /// Labels/declarations are metadata prepared by the gathering service, not payloads or URLs
 /// containing credentials. They describe potential readers, not a promise of delivery.
+/// `evaluate` copies these observations; it does not derive or independently validate the
+/// reader set or disclosure path. The gathering service must derive them from the actual
+/// registration and labels inventory. Author withholding and forbidding rules are evaluated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RegistrationPreview {
     pub form: RegistrationForm,
