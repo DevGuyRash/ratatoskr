@@ -5,8 +5,8 @@ use crate::custody::{CarryMode, Custody, RecipientPath, check_recipient};
 use crate::ledger::{Charge, LeakageLedger};
 use crate::passport::VerifiedPassport;
 use crate::policy::{
-    ControllerGrantKind, Destination, Parameter, UseForm, UsePolicy, VerifiedControllerGrant,
-    VerifiedPolicy,
+    ContainedForm, ControllerGrantKind, Destination, Parameter, UseForm, UsePolicy,
+    VerifiedControllerGrant, VerifiedPolicy,
 };
 use crate::{CustodianId, Error, ReleaseId, Result, SliceId};
 use rtk_proto::{ExternalClass, RelayTarget, UseEffect};
@@ -34,6 +34,16 @@ pub struct AdapterAdmission {
     pub issuer_expiring_credentials: bool,
     pub whole_value_candidate: bool,
 }
+/// Actual credential placement and request selected by the sidecar for a contained use.
+/// The method and path are taken from the normalized outgoing request, never copied from
+/// the policy. Process forms name the actual environment variable, file or stdin position.
+#[derive(Clone, Copy, Debug)]
+pub struct ContainedRequest<'a> {
+    pub form: ContainedForm,
+    pub position: &'a str,
+    pub method: Option<&'a str>,
+    pub path: Option<&'a str>,
+}
 pub struct UseContext<'a> {
     /// Current independent capability observations and the operation registry's effect class.
     pub observed_capabilities: &'a crate::custody::CapabilityEvidence,
@@ -44,6 +54,7 @@ pub struct UseContext<'a> {
     pub destination: &'a Destination,
     pub network_policy_allowed: bool,
     pub adapter: Option<&'a AdapterAdmission>,
+    pub contained: Option<ContainedRequest<'a>>,
     /// Effective authority, approval and andon decisions from the domain evaluators.
     pub authority_allowed: bool,
     pub approvals_satisfied: bool,
@@ -340,7 +351,27 @@ impl UseState {
                     charged = false;
                 }
             }
-            UseForm::Contained { .. } => {
+            UseForm::Contained {
+                form,
+                position,
+                method,
+                path_prefix,
+            } => {
+                let actual = context
+                    .contained
+                    .as_ref()
+                    .ok_or_else(|| Error::denied("contained request evidence missing"))?;
+                if actual.form != *form
+                    || actual.position != position
+                    || method.as_deref().is_some_and(|m| actual.method != Some(m))
+                    || path_prefix.as_deref().is_some_and(|prefix| {
+                        actual.path.is_none_or(|path| !path.starts_with(prefix))
+                    })
+                {
+                    return Err(Error::denied(
+                        "contained form, position, method or path denied",
+                    ));
+                }
                 if p.high_value {
                     return Err(Error::denied("high-value pass-through refused"));
                 }
@@ -541,6 +572,8 @@ impl UseState {
         let mut path = path;
         path.mode = CarryMode::S3;
         path.agent = r.agent;
+        path.require_attested = p.require_attested;
+        path.signed_same_host_ack = p.acknowledgments.same_host_custody;
         check_recipient(&p.evidence.with_observed(observed)?, path)?;
         match p.reveal {
             crate::policy::Reveal::Never => return Err(Error::denied("reveal never")),

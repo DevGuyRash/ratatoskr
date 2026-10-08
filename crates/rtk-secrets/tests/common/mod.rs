@@ -116,6 +116,7 @@ pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission) -> UseContext
         destination: dest,
         network_policy_allowed: true,
         adapter: Some(a),
+        contained: None,
         authority_allowed: true,
         approvals_satisfied: true,
         andon_clear: true,

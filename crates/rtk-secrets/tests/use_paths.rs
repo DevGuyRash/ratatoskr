@@ -172,6 +172,12 @@ fn pass_through_requires_exact_controller_grant_and_records_reveal() {
     let a = adapter();
     let mut c = context(&d, &a);
     let mut state = UseState::new(&p, now()).unwrap();
+    c.contained = Some(ContainedRequest {
+        form: ContainedForm::HttpHeader,
+        position: "Authorization",
+        method: Some("GET"),
+        path: Some("/orders/1"),
+    });
     assert_eq!(
         run(&p, &mut state, &mut ledger(), &c, 1, now())
             .unwrap_err()
@@ -215,6 +221,79 @@ fn pass_through_requires_exact_controller_grant_and_records_reveal() {
     evidence.human = true;
     evidence.separation = ControllerSeparation::Cc3;
     assert!(VerifiedControllerGrant::verify(&signed, &evidence, now()).is_err());
+}
+
+#[test]
+fn contained_constraints_require_the_actual_request_before_spend() {
+    let mut p = policy();
+    p.uses[0].name = "http-header".into();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    p.uses[0].form = UseForm::Contained {
+        form: ContainedForm::HttpHeader,
+        position: "Authorization".into(),
+        method: Some("GET".into()),
+        path_prefix: Some("/orders/".into()),
+    };
+    p.acknowledgments.reveal_equivalent = true;
+    let g = grant(&p, ControllerGrantKind::PassThrough);
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    c.grant = Some(&g);
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    assert_eq!(
+        run(&p, &mut state, &mut l, &c, 1, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretUseDenied { reason: None }
+    );
+    assert_eq!(state.counts().remaining(c.custodian), Some(100));
+    assert_eq!(l.reserved_factor(), 1);
+    let allowed = ContainedRequest {
+        form: ContainedForm::HttpHeader,
+        position: "Authorization",
+        method: Some("GET"),
+        path: Some("/orders/1"),
+    };
+    for actual in [
+        ContainedRequest {
+            form: ContainedForm::HttpBasic,
+            ..allowed
+        },
+        ContainedRequest {
+            position: "X-Other",
+            ..allowed
+        },
+        ContainedRequest {
+            method: Some("POST"),
+            ..allowed
+        },
+        ContainedRequest {
+            method: None,
+            ..allowed
+        },
+        ContainedRequest {
+            path: Some("/account/keys"),
+            ..allowed
+        },
+        ContainedRequest {
+            path: None,
+            ..allowed
+        },
+    ] {
+        c.contained = Some(actual);
+        assert_eq!(
+            run(&p, &mut state, &mut l, &c, 1, now())
+                .unwrap_err()
+                .outcome(),
+            Outcome::SecretUseDenied { reason: None }
+        );
+        assert_eq!(state.counts().remaining(c.custodian), Some(100));
+    }
+    c.contained = Some(allowed);
+    run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
+    assert_eq!(state.counts().remaining(c.custodian), Some(99));
 }
 #[test]
 fn every_use_gate_refuses_before_count_and_ledger_spend() {

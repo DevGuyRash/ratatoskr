@@ -357,3 +357,60 @@ fn custodian_conformance_requires_listed_build_and_current_pinned_attestation() 
         Outcome::UnsupportedForRecipient
     );
 }
+
+#[test]
+fn reveal_uses_signed_attestation_and_custody_requirements() {
+    let mut rng = SeededRng::from_u64(981);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let mut p = policy();
+    p.recipients[0].agent = false;
+    p.reveal = Reveal::HumanRecipient;
+    p.require_attested = true;
+    let credential = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let mut human = verification(&key);
+    human.caller_is_agent = false;
+    let verified = credential.verify(issuer.root().unwrap(), &human).unwrap();
+    let mut state = UseState::new(&p, now()).unwrap();
+    assert_eq!(
+        state
+            .reveal(
+                &verified,
+                principal(2),
+                recipient_path(),
+                &p.evidence,
+                None,
+                now(),
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+    assert!(!state.rotate_at_source());
+    let mut path = recipient_path();
+    path.custody.basis = ClassBasis::Attested;
+    path.signed_same_host_ack = true;
+    let mut observed = p.evidence.clone();
+    observed.production = true;
+    assert_eq!(
+        state
+            .reveal(&verified, principal(2), path, &observed, None, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::UnsupportedForRecipient,
+        "an unsigned path flag cannot lower the production custody floor"
+    );
+    path.custody.class = CustodianClass::Sc1;
+    state
+        .reveal(&verified, principal(2), path, &observed, None, now())
+        .unwrap();
+    assert!(state.rotate_at_source());
+}

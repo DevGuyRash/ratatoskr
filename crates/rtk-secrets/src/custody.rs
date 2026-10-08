@@ -147,6 +147,9 @@ pub fn check_recipient(evidence: &CapabilityEvidence, path: RecipientPath) -> Re
     if path.mode == CarryMode::S1 {
         return Ok(());
     }
+    if path.require_attested && path.custody.basis != ClassBasis::Attested {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
     if evidence.hard_floor()
         && (path.veiled
             || path.mode == CarryMode::S2Contained
@@ -155,7 +158,11 @@ pub fn check_recipient(evidence: &CapabilityEvidence, path: RecipientPath) -> Re
         return Err(Error::denied("SC-1 capability permits only bound use"));
     }
     if path.mode == CarryMode::S3 {
-        if evidence.hard_floor() && path.custody.class != CustodianClass::Sc1 {
+        // F2 floors follow the custodian that can open the envelope, including a
+        // human-readable envelope for a key or production credential.
+        if evidence.floor(false) == CustodianClass::Sc1
+            && path.custody.class > evidence.floor(path.signed_same_host_ack)
+        {
             return Err(Outcome::UnsupportedForRecipient.into());
         }
         return Ok(());
@@ -167,9 +174,6 @@ pub fn check_recipient(evidence: &CapabilityEvidence, path: RecipientPath) -> Re
         || path.custody.class == CustodianClass::Sc3
         || path.custody.class > evidence.floor(path.signed_same_host_ack)
     {
-        return Err(Outcome::UnsupportedForRecipient.into());
-    }
-    if path.require_attested && path.custody.basis != ClassBasis::Attested {
         return Err(Outcome::UnsupportedForRecipient.into());
     }
     Ok(())
