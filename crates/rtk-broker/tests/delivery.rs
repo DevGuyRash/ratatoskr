@@ -16,6 +16,7 @@ use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 on_both! {
     two_clients_send_and_receive_in_order_with_dedup => send_receive_in_order;
     a_reconnecting_client_resumes_from_its_cursor => reconnect_resumes_from_cursor;
+    a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
     https_long_poll_and_events_deliver_the_same_frames => https_fallback;
     a_flood_gets_overloaded_and_nothing_is_lost => backpressure;
     a_lagging_recipient_catches_up_by_cursor_with_burns_first => lagging_recipient;
@@ -159,6 +160,79 @@ async fn reconnect_resumes_from_cursor(env: Env) {
 
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// A resume cursor is client input. Positions are signed 64-bit in both stores, so a cursor at or
+/// past the last one is refused `malformed` (never a panic, a wrapped position or a failed store
+/// read), a refused resume subscribes nothing, and the session keeps working; a cursor just
+/// below the bound, or ahead of the head, is accepted and delivers nothing until something is
+/// sequenced past it. Cursor reads follow the same rule.
+async fn cursor_domain(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    // Bob's later sessions come one at a time (two live sessions of a device are a clone).
+    bob.close().await;
+
+    let last = i64::MAX as u64;
+    let mut fresh = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    for after in [u64::MAX, last + 1, last] {
+        let reply = fresh
+            .call(&SessionResume {
+                cursors: vec![Cursor {
+                    space,
+                    after: Seq(after),
+                }],
+            })
+            .await;
+        assert_eq!(refused(&reply), Outcome::Malformed, "resume after {after}");
+        let reply = fresh
+            .call(&rtk_proto::CursorRead {
+                space,
+                after: Seq(after),
+                max: 16,
+            })
+            .await;
+        assert_eq!(refused(&reply), Outcome::Malformed, "read after {after}");
+    }
+    let sent = send_text(&mut alice, space, 1, b"after the refusals").await;
+    assert!(
+        items(&mut fresh, 1, QUIET).await.is_empty(),
+        "the refused resumes subscribed nothing"
+    );
+    resume(&mut fresh, space, added).await;
+    let got = items_through(&mut fresh, sent.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(
+        got.last().and_then(Item::body),
+        Some(b"after the refusals".to_vec()),
+        "the session still works"
+    );
+    fresh.close().await;
+
+    for after in [last - 1, sent.annotation.statement.seq.0 + 1_000] {
+        let mut ahead = Client::connect(broker.addr, &env.ca, &bob_id).await;
+        resume(&mut ahead, space, after).await;
+        let read = ahead
+            .call(&rtk_proto::CursorRead {
+                space,
+                after: Seq(after),
+                max: 16,
+            })
+            .await;
+        let end: rtk_proto::CursorEnd = open_or_refusal(&read).unwrap();
+        assert_eq!(end.through, Seq(after), "nothing is past the cursor yet");
+        send_text(&mut alice, space, 1, b"behind the cursor").await;
+        assert!(
+            items(&mut ahead, 1, QUIET).await.is_empty(),
+            "a cursor at {after} is past everything sequenced"
+        );
+        ahead.close().await;
+    }
+    alice.close().await;
     broker.stop().await;
 }
 

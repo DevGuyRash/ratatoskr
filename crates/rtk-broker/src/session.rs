@@ -765,6 +765,8 @@ impl Outbox {
         if self.spaces.contains_key(&cursor.space) {
             return Ok(());
         }
+        // Refused before anything is subscribed, so a refusal leaves nothing to undo.
+        check_cursor(cursor.after)?;
         let lagged = Arc::new(AtomicBool::new(true));
         let (reply, response) = oneshot::channel();
         handle(shared, cursor.space).submit(
@@ -794,9 +796,7 @@ impl Outbox {
                 recipient: subscribed.recipient,
                 delivered: start,
                 lagged,
-                catch_up: CatchUp::Notices {
-                    from: Seq(start.0 + 1),
-                },
+                catch_up: CatchUp::Notices { from: after(start) },
                 removed: false,
             },
         );
@@ -821,10 +821,10 @@ impl Outbox {
                 if sub.removed || sub.catch_up != CatchUp::Live || item.seq <= sub.delivered {
                     return;
                 }
-                if item.seq.0 != sub.delivered.0 + 1 {
+                if item.seq != after(sub.delivered) {
                     // A gap: read it from the store, live delivery resumes after.
                     sub.catch_up = CatchUp::Items {
-                        from: Seq(sub.delivered.0 + 1),
+                        from: after(sub.delivered),
                         noticed: sub.delivered,
                     };
                     return;
@@ -890,12 +890,12 @@ impl Outbox {
         if sub.catch_up == CatchUp::Live {
             // The fan-out found this subscription's channel full: catch up from the store.
             sub.catch_up = CatchUp::Notices {
-                from: Seq(sub.delivered.0 + 1),
+                from: after(sub.delivered),
             };
         }
         let from = match sub.catch_up {
             CatchUp::Notices { from } | CatchUp::Items { from, .. } => from,
-            CatchUp::Tail => Seq(sub.delivered.0 + 1),
+            CatchUp::Tail => after(sub.delivered),
             CatchUp::Live => return Ok(()),
         };
         let items = shared
@@ -954,20 +954,18 @@ impl Outbox {
         self.ready.extend(frames);
         match (phase, last) {
             (CatchUp::Notices { .. }, Some(last)) => {
-                sub.catch_up = CatchUp::Notices {
-                    from: Seq(last.0 + 1),
-                };
+                sub.catch_up = CatchUp::Notices { from: after(last) };
             }
             (CatchUp::Notices { .. }, None) => {
                 sub.catch_up = CatchUp::Items {
-                    from: Seq(sub.delivered.0 + 1),
+                    from: after(sub.delivered),
                     noticed: Seq(from.0.saturating_sub(1)),
                 };
             }
             (CatchUp::Items { noticed, .. }, Some(last)) => {
                 sub.delivered = sub.delivered.max(last);
                 sub.catch_up = CatchUp::Items {
-                    from: Seq(last.0 + 1),
+                    from: after(last),
                     noticed,
                 };
             }
@@ -991,6 +989,24 @@ impl Outbox {
         }
         Ok(())
     }
+}
+
+/// The last position a space log can hold: the stores keep positions as signed 64-bit
+/// integers.
+const LAST_SEQ: u64 = i64::MAX as u64;
+
+/// A cursor is client input: nothing can be sequenced after the last position, so a cursor at
+/// or past it is outside the sequence domain (`malformed`), never a wrapped or failed read.
+fn check_cursor(after: Seq) -> BrokerResult<()> {
+    if after.0 >= LAST_SEQ {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    Ok(())
+}
+
+/// The position after `seq` (saturating: nothing is sequenced past the last position).
+fn after(seq: Seq) -> Seq {
+    Seq(seq.0.saturating_add(1))
 }
 
 /// Whether `record` removes `device` from the space.
@@ -1613,6 +1629,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    check_cursor(read.after)?;
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let caller_owned = caller.clone();
     let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
