@@ -135,6 +135,13 @@ const SEND_WINDOW: usize = 32;
 const SESSION_LIFETIME: DurationMs = DurationMs::from_hours(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Execution-evidence appends awaiting the broker's acknowledgment at once, at most: past it an
+/// append is refused with `overloaded` until acknowledgments arrive (§10.3).
+const EVIDENCE_WINDOW: usize = 64;
+/// How long an evidence append waits for its acknowledgment before it is answered
+/// `journal-unavailable`. The append may still land: its stable deduplication key makes a
+/// retry recognize it (§19).
+const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
 
 impl BrokerClient {
     /// Start the driver for `endpoint` over connections from `connector`.
@@ -214,8 +221,10 @@ impl BrokerClient {
             })
             .await
             .map_err(|_| SdkError::Outcome(Outcome::JournalUnavailable))?;
-        response
+        // Dropping the receiver withdraws the request; the session forgets it.
+        tokio::time::timeout(EVIDENCE_ACK_DEADLINE, response)
             .await
+            .map_err(|_| SdkError::Outcome(Outcome::JournalUnavailable))?
             .map_err(|_| SdkError::Outcome(Outcome::JournalUnavailable))?
     }
 
@@ -461,14 +470,20 @@ async fn run_session<T: FrameTransport>(
                 }
                 Some(Command::Flush) => {}
                 Some(Command::Evidence { space, event, reply }) => {
+                    // Withdrawn requests (their caller gave up) free their place first.
+                    inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                     let corr = session.corr();
-                    match Frame::wrap(corr, &AttemptAppend { space, event: *event }) {
-                        Ok(frame) => {
-                            inflight.evidence.insert(corr, reply);
-                            session.send(vec![frame]).await?;
-                        }
-                        Err(error) => {
-                            let _ = reply.send(Err(error.into()));
+                    if inflight.evidence.len() >= EVIDENCE_WINDOW {
+                        let _ = reply.send(Err(SdkError::Outcome(Outcome::Overloaded)));
+                    } else {
+                        match Frame::wrap(corr, &AttemptAppend { space, event: *event }) {
+                            Ok(frame) => {
+                                inflight.evidence.insert(corr, reply);
+                                session.send(vec![frame]).await?;
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error.into()));
+                            }
                         }
                     }
                 }
@@ -479,6 +494,7 @@ async fn run_session<T: FrameTransport>(
             }
             _ = &mut retry_timer => {
                 retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
+                inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                 let retry = std::mem::take(&mut inflight.retry);
                 for id in retry {
                     inflight.ids.remove(&id);

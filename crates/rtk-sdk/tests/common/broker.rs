@@ -91,6 +91,7 @@ struct Inner<P, J> {
     tasks: StdMutex<JoinSet<()>>,
     next_session: AtomicU64,
     drop_next_acceptance: AtomicBool,
+    withhold_evidence: AtomicBool,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
@@ -137,6 +138,7 @@ where
                 tasks: StdMutex::new(JoinSet::new()),
                 next_session: AtomicU64::new(1),
                 drop_next_acceptance: AtomicBool::new(false),
+                withhold_evidence: AtomicBool::new(false),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
@@ -158,6 +160,11 @@ where
         self.inner
             .drop_next_acceptance
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Take evidence appends and never acknowledge them (a stalled or hostile journal).
+    pub fn withhold_evidence_acks(&self) {
+        self.inner.withhold_evidence.store(true, Ordering::SeqCst);
     }
 
     /// Sequence results and renewals without checking the claim they name: a faulty or hostile
@@ -467,6 +474,9 @@ where
             return None;
         }
         if frame.is::<AttemptAppend>() {
+            if self.inner.withhold_evidence.load(Ordering::SeqCst) {
+                return Some(Vec::new());
+            }
             let append: AttemptAppend = frame.open().ok()?;
             return Some(vec![self.evidence(frame.corr, append).await]);
         }
