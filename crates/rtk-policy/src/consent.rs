@@ -814,54 +814,38 @@ pub fn merge_narrowings(
     validate_narrowing(base, left)?;
     validate_narrowing(base, right)?;
     let mut rules = Vec::new();
+    let mut left_used = vec![false; left.rules.len()];
+    let mut right_used = vec![false; right.rules.len()];
     for old in &base.rules {
-        // Prefer an unchanged rule, then its key, before a subject/scope rewrite. A broader
-        // base rule must not consume the independent tightening of a more specific rule.
-        let replacement = |side: &ConsentManifest| {
-            side.rules
-                .iter()
-                .find(|rule| *rule == old)
-                .or_else(|| {
-                    side.rules.iter().find(|rule| {
-                        RuleKey::from_rule(rule) == RuleKey::from_rule(old)
-                            && narrowing_candidate(old, rule)
-                    })
-                })
-                .or_else(|| {
-                    side.rules
-                        .iter()
-                        .find(|rule| narrowing_candidate(old, rule))
-                })
-                .cloned()
-        };
-        let left_rule = replacement(left).ok_or(PolicyError::NonMonotoneConsent)?;
-        let right_rule = replacement(right).ok_or(PolicyError::NonMonotoneConsent)?;
-        if RuleKey::from_rule(&left_rule) == RuleKey::from_rule(&right_rule) {
+        let left_index = side_rule_index(old, left, &left_used).ok_or(PolicyError::CasConflict)?;
+        left_used[left_index] = true;
+        let right_index =
+            side_rule_index(old, right, &right_used).ok_or(PolicyError::CasConflict)?;
+        right_used[right_index] = true;
+        let left_rule = &left.rules[left_index];
+        let right_rule = &right.rules[right_index];
+        if same_key(left_rule, right_rule) {
             rules.push(merge_rule(&left_rule, &right_rule)?);
         } else if narrowing_candidate(&left_rule, &right_rule) {
-            rules.push(right_rule);
+            rules.push(right_rule.clone());
         } else if narrowing_candidate(&right_rule, &left_rule) {
-            rules.push(left_rule);
+            rules.push(left_rule.clone());
         } else {
             // Incomparable conditions cannot be expressed as one subject in this vocabulary.
-            // Keep their common base closed rather than taking the union of allowances.
-            rules.push(ConsentRule::new(
-                old.subject().clone(),
-                old.action(),
-                ConsentDecision::Ask,
-                old.ceiling(),
-                old.scope(),
-                old.expiry(),
-                false,
-                old.bridge().cloned(),
-                old.derivative().cloned(),
-            )?);
+            return Err(PolicyError::CasConflict);
         }
     }
-    // Every restriction survives, including ones added independently or sharing a rule key.
-    for rule in left.rules.iter().chain(&right.rules) {
-        if rule.decision() != ConsentDecision::Allow && !rules.contains(rule) {
-            rules.push(rule.clone());
+    // Every independent deny survives. A leftover allow is only safe to retain when it carries
+    // an explicit ceiling or a shorter expiry than the base rule it narrows; otherwise its
+    // identity was ambiguous and the caller must re-narrow against the merged base.
+    for (used, rule) in left_used.iter().zip(&left.rules) {
+        if !used {
+            append_leftover_rule(&mut rules, base, rule)?;
+        }
+    }
+    for (used, rule) in right_used.iter().zip(&right.rules) {
+        if !used {
+            append_leftover_rule(&mut rules, base, rule)?;
         }
     }
     let mut merged = base.clone();
@@ -869,6 +853,71 @@ pub fn merge_narrowings(
     merged.base_version = Some(base.version);
     merged.rules = rules;
     Ok(merged)
+}
+
+fn side_rule_index(old: &ConsentRule, side: &ConsentManifest, used: &[bool]) -> Option<usize> {
+    side.rules
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !used[*index])
+        .find(|(_, rule)| *rule == old)
+        .or_else(|| {
+            side.rules
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !used[*index])
+                .find(|(_, rule)| same_key(rule, old) && narrowing_candidate(old, rule))
+        })
+        .or_else(|| {
+            side.rules
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !used[*index])
+                .find(|(_, rule)| narrowing_candidate(old, rule))
+        })
+        .map(|(index, _)| index)
+}
+
+fn append_leftover_rule(
+    rules: &mut Vec<ConsentRule>,
+    base: &ConsentManifest,
+    rule: &ConsentRule,
+) -> Result<(), PolicyError> {
+    if rule.decision() != ConsentDecision::Allow {
+        if !rules.contains(rule) {
+            rules.push(rule.clone());
+        }
+        return Ok(());
+    }
+    let restricted_allow = base.rules.iter().any(|old| {
+        same_key(old, rule)
+            && narrowing_candidate(old, rule)
+            && (ceiling_widens(old.ceiling(), rule.ceiling()) == false
+                && expiry_widens(old.expiry(), rule.expiry()) == false
+                && (rule.ceiling().is_some() || expiry_shorter(old.expiry(), rule.expiry())))
+    });
+    if restricted_allow {
+        if !rules.contains(rule) {
+            rules.push(rule.clone());
+        }
+        Ok(())
+    } else {
+        Err(PolicyError::CasConflict)
+    }
+}
+
+fn expiry_shorter(old: Option<Timestamp>, new: Option<Timestamp>) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => new < old,
+        (Some(_), None) | (None, _) => false,
+    }
+}
+
+fn same_key(left: &ConsentRule, right: &ConsentRule) -> bool {
+    left.subject() == right.subject()
+        && left.action() == right.action()
+        && left.scope() == right.scope()
+        && left.bridge() == right.bridge()
 }
 
 fn narrowing_candidate(old: &ConsentRule, new: &ConsentRule) -> bool {
@@ -1010,64 +1059,6 @@ fn merge_derivative(
             .cloned()
             .collect(),
     })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct RuleKey {
-    subject: SubjectKey,
-    action: ConsentAction,
-    scope: ScopeKey,
-    bridge: Option<BridgeKey>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum SubjectKey {
-    Principal(PrincipalId),
-    Role(SpaceId, String),
-    Org(OrgId),
-    Anyone,
-    ViaBridge,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ScopeKey {
-    Global,
-    Space(SpaceId),
-    Thread(SpaceId, ThreadId),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum BridgeKey {
-    Attachment(RegistrationId),
-    Platform(String, String),
-}
-
-impl RuleKey {
-    fn from_rule(rule: &ConsentRule) -> Self {
-        Self {
-            subject: match rule.subject() {
-                ConsentSubject::Principal(id) => SubjectKey::Principal(*id),
-                ConsentSubject::Role { space, role } => SubjectKey::Role(*space, role.clone()),
-                ConsentSubject::Org(id) => SubjectKey::Org(*id),
-                ConsentSubject::Anyone => SubjectKey::Anyone,
-                ConsentSubject::ViaBridge => SubjectKey::ViaBridge,
-                ConsentSubject::Unknown => SubjectKey::Unknown,
-            },
-            action: rule.action(),
-            scope: match rule.scope() {
-                ConsentScope::Global => ScopeKey::Global,
-                ConsentScope::Space(id) => ScopeKey::Space(id),
-                ConsentScope::Thread(space, thread) => ScopeKey::Thread(space, thread),
-            },
-            bridge: rule.bridge().map(|target| match target {
-                BridgeTarget::Attachment(id) => BridgeKey::Attachment(*id),
-                BridgeTarget::Platform { platform, operator } => {
-                    BridgeKey::Platform(platform.clone(), operator.clone())
-                }
-            }),
-        }
-    }
 }
 
 /// A space projection carrying only derivative decisions and a monotone consent generation.

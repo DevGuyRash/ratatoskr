@@ -374,14 +374,50 @@ proptest! {
         let unchanged = manifest(2, base.rules.clone());
         let valid = |choices: &[u8]| { let candidate = mutation(&base, choices); if validate_narrowing(&base, &candidate).is_ok() { candidate } else { unchanged.clone() } };
         let (left, right, third) = (valid(&a), valid(&b), valid(&c));
-        let merged = merge_narrowings(&base, &left, &right).unwrap();
-        let results = evaluations(&merged);
-        prop_assert!(subset(&results, &evaluations(&left)) && subset(&results, &evaluations(&right)), "base={:?} left={:?} right={:?} merged={:?}", base, left, right, merged);
-        prop_assert!(results == evaluations(&merge_narrowings(&base, &right, &left).unwrap()));
-        let idem = evaluations(&merge_narrowings(&base, &left, &left).unwrap());
-        prop_assert!(subset(&idem, &evaluations(&left)) && subset(&evaluations(&left), &idem), "idempotence: {:?}", left);
-        let assoc_left = evaluations(&merge_narrowings(&base, &merged, &third).unwrap());
-        let assoc_right = evaluations(&merge_narrowings(&base, &left, &merge_narrowings(&base, &right, &third).unwrap()).unwrap());
-        prop_assert!(subset(&assoc_left, &assoc_right) && subset(&assoc_right, &assoc_left), "associativity: {:?}, {:?}, {:?}", left, right, third);
+        let merged_result = merge_narrowings(&base, &left, &right);
+        let reverse_result = merge_narrowings(&base, &right, &left);
+        match (merged_result, reverse_result) {
+            (Ok(merged), Ok(reverse)) => {
+                let results = evaluations(&merged);
+                prop_assert!(subset(&results, &evaluations(&left)) && subset(&results, &evaluations(&right)), "base={:?} left={:?} right={:?} merged={:?}", base, left, right, merged);
+                prop_assert!(results == evaluations(&reverse));
+
+                let idem_result = merge_narrowings(&base, &left, &left);
+                if let Ok(idem_manifest) = idem_result {
+                    let idem = evaluations(&idem_manifest);
+                    prop_assert!(subset(&idem, &evaluations(&left)) && subset(&evaluations(&left), &idem), "idempotence: {:?}", left);
+                } else {
+                    prop_assert!(matches!(idem_result, Err(PolicyError::CasConflict)));
+                }
+
+                let assoc_left = merge_narrowings(&base, &merged, &third);
+                let right_inner = merge_narrowings(&base, &right, &third);
+                let assoc_right = right_inner.as_ref().map_or_else(
+                    |error| Err(error.clone()),
+                    |inner| merge_narrowings(&base, &left, inner),
+                );
+                match (assoc_left, assoc_right) {
+                    (Ok(assoc_left), Ok(assoc_right)) => {
+                        let assoc_left = evaluations(&assoc_left);
+                        let assoc_right = evaluations(&assoc_right);
+                        prop_assert!(subset(&assoc_left, &assoc_right) && subset(&assoc_right, &assoc_left), "associativity: {:?}, {:?}, {:?}", left, right, third);
+                    }
+                    (Err(left_error), Err(right_error)) => {
+                        prop_assert!(matches!(left_error, PolicyError::CasConflict));
+                        prop_assert!(matches!(right_error, PolicyError::CasConflict));
+                    }
+                    (left_result, right_result) => {
+                        prop_assert!(false, "associativity conflict mismatch: left={:?} right={:?}", left_result, right_result);
+                    }
+                }
+            }
+            (Err(left_error), Err(right_error)) => {
+                prop_assert!(matches!(left_error, PolicyError::CasConflict));
+                prop_assert!(matches!(right_error, PolicyError::CasConflict));
+            }
+            (left_result, right_result) => {
+                prop_assert!(false, "commutativity conflict mismatch: left={:?} right={:?}", left_result, right_result);
+            }
+        }
     }
 }

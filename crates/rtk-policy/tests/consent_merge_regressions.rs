@@ -1,0 +1,235 @@
+use rtk_policy::{
+    ConsentWorld, PolicyError, evaluate_private_consent, merge_narrowings, validate_narrowing,
+};
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    PrincipalKind,
+};
+use rtk_types::{PrincipalId, SpaceId, ThreadId, Timestamp, WakeLevel};
+
+fn principal(value: u8) -> PrincipalId {
+    PrincipalId::from_bytes([value; 16])
+}
+
+fn space(value: u8) -> SpaceId {
+    SpaceId::from_bytes([value; 16])
+}
+
+fn manifest(version: u64, rules: Vec<ConsentRule>) -> ConsentManifest {
+    ConsentManifest {
+        principal: principal(9),
+        version,
+        base_version: (version > 1).then_some(1),
+        rules,
+        issued_at: Timestamp::UNIX_EPOCH,
+    }
+}
+
+fn mention_rule(
+    subject: ConsentSubject,
+    scope: ConsentScope,
+    ceiling: Option<WakeLevel>,
+    expiry: u64,
+) -> ConsentRule {
+    ConsentRule::new(
+        subject,
+        ConsentAction::Mention,
+        ConsentDecision::Allow,
+        ceiling,
+        scope,
+        Some(Timestamp::from_millis(expiry)),
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn merge_keeps_tightening_when_a_rewrite_equals_another_base_rule() {
+    let subject = ConsentSubject::Principal(principal(5));
+    let thread = ConsentScope::Thread(space(1), ThreadId::from_bytes([1; 16]));
+    let base = manifest(
+        1,
+        vec![
+            mention_rule(subject.clone(), ConsentScope::Global, None, 100),
+            mention_rule(subject.clone(), thread, None, 100),
+        ],
+    );
+    let left = manifest(
+        2,
+        vec![
+            mention_rule(subject.clone(), thread, None, 100),
+            mention_rule(subject.clone(), thread, Some(WakeLevel::Normal), 100),
+        ],
+    );
+    let right = manifest(2, base.rules.clone());
+    assert!(validate_narrowing(&base, &left).is_ok());
+    assert!(validate_narrowing(&base, &right).is_ok());
+
+    let merged = merge_narrowings(&base, &left, &right).unwrap();
+    let world = ConsentWorld {
+        sender: Some(principal(5)),
+        space: Some(space(1)),
+        thread: Some(ThreadId::from_bytes([1; 16])),
+        ..Default::default()
+    };
+    let left_result = evaluate_private_consent(
+        Timestamp::from_millis(1),
+        Some(&left),
+        ConsentAction::Mention,
+        &world,
+        PrincipalKind::Human,
+        None,
+    );
+    let merged_result = evaluate_private_consent(
+        Timestamp::from_millis(1),
+        Some(&merged),
+        ConsentAction::Mention,
+        &world,
+        PrincipalKind::Human,
+        None,
+    );
+    assert_eq!(left_result, merged_result);
+    assert_eq!(
+        merged_result,
+        rtk_policy::ConsentResult::Allow {
+            ceiling: Some(WakeLevel::Normal),
+        }
+    );
+}
+
+#[test]
+fn merge_matches_duplicate_base_rules_injectively() {
+    let make = |expiry| {
+        ConsentRule::new(
+            ConsentSubject::Unknown,
+            ConsentAction::Contact,
+            ConsentDecision::Allow,
+            Some(WakeLevel::Urgent),
+            ConsentScope::Space(space(1)),
+            Some(Timestamp::from_millis(expiry)),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let base = manifest(1, vec![make(200), make(200)]);
+    let left = manifest(2, base.rules.clone());
+    let right = manifest(2, vec![make(50), make(200)]);
+    assert!(validate_narrowing(&base, &left).is_ok());
+    assert!(validate_narrowing(&base, &right).is_ok());
+
+    let merged = merge_narrowings(&base, &left, &right).unwrap();
+    let world = ConsentWorld {
+        unknown_sender: true,
+        space: Some(space(1)),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_private_consent(
+            Timestamp::from_millis(100),
+            Some(&right),
+            ConsentAction::Contact,
+            &world,
+            PrincipalKind::Human,
+            None,
+        ),
+        rtk_policy::ConsentResult::Ask
+    );
+    assert_eq!(
+        evaluate_private_consent(
+            Timestamp::from_millis(100),
+            Some(&merged),
+            ConsentAction::Contact,
+            &world,
+            PrincipalKind::Human,
+            None,
+        ),
+        rtk_policy::ConsentResult::Ask
+    );
+}
+
+#[test]
+fn merge_is_idempotent_for_rewritten_rules() {
+    let make = |subject, scope| mention_rule(subject, scope, None, 100);
+    let role = ConsentSubject::Role {
+        space: space(1),
+        role: "r".to_owned(),
+    };
+    let base = manifest(
+        1,
+        vec![
+            make(ConsentSubject::Anyone, ConsentScope::Space(space(1))),
+            make(ConsentSubject::Anyone, ConsentScope::Global),
+        ],
+    );
+    let left = manifest(
+        2,
+        vec![
+            make(ConsentSubject::Anyone, ConsentScope::Space(space(1))),
+            make(role.clone(), ConsentScope::Global),
+        ],
+    );
+    assert!(validate_narrowing(&base, &left).is_ok());
+
+    let merged = merge_narrowings(&base, &left, &left).unwrap();
+    let world = ConsentWorld {
+        sender: Some(principal(3)),
+        sender_roles: [(space(1), "r".to_owned())].into_iter().collect(),
+        ..Default::default()
+    };
+    let left_result = evaluate_private_consent(
+        Timestamp::from_millis(1),
+        Some(&left),
+        ConsentAction::Mention,
+        &world,
+        PrincipalKind::Human,
+        None,
+    );
+    let merged_result = evaluate_private_consent(
+        Timestamp::from_millis(1),
+        Some(&merged),
+        ConsentAction::Mention,
+        &world,
+        PrincipalKind::Human,
+        None,
+    );
+    assert_eq!(
+        left_result,
+        rtk_policy::ConsentResult::Allow { ceiling: None }
+    );
+    assert_eq!(merged_result, left_result);
+}
+
+#[test]
+fn ambiguous_identity_mapping_fails_closed_with_cas_conflict() {
+    let make = |subject, scope| mention_rule(subject, scope, None, 100);
+    let role = ConsentSubject::Role {
+        space: space(1),
+        role: "r".to_owned(),
+    };
+    let base = manifest(
+        1,
+        vec![
+            make(ConsentSubject::Anyone, ConsentScope::Global),
+            make(role.clone(), ConsentScope::Global),
+        ],
+    );
+    let side = manifest(
+        2,
+        vec![
+            make(role, ConsentScope::Global),
+            make(
+                ConsentSubject::Anyone,
+                ConsentScope::Thread(space(1), ThreadId::from_bytes([1; 16])),
+            ),
+        ],
+    );
+    assert!(validate_narrowing(&base, &side).is_ok());
+    assert_eq!(
+        merge_narrowings(&base, &side, &side),
+        Err(PolicyError::CasConflict)
+    );
+}
