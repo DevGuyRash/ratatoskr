@@ -220,8 +220,17 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
             .pending(arrived.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW))
             .is_err()
     );
-    let mut future = sealed.clone();
-    future.at = NOW.saturating_add(DurationMs::from_millis(1));
+    let future = seal_request(
+        sealed.id,
+        space(),
+        sealed.requester,
+        Zeroizing::new("future request".into()),
+        request.key_package_ref,
+        ClientClass::Native,
+        &key.public_key(),
+        NOW.saturating_add(DurationMs::from_millis(1)),
+    )
+    .unwrap();
     assert!(
         Airlock::submit(
             future,

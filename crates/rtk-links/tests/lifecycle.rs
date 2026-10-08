@@ -255,3 +255,17 @@ fn descriptor_approval_ceremony_and_effect_class_are_enforced() {
         .unwrap();
     assert_eq!(event.record().statement.effect_class, EffectClass::E2);
 }
+
+#[test]
+fn l3_bearer_is_bound_to_the_named_gateway_principal() {
+    let (link, credential) = row(76, LinkLevel::L3, RetrievalMode::Repeatable);
+    let header = credential.unwrap().authorization();
+    let named = link.declaration().gateway.as_ref().unwrap().principal;
+    link.authorize_header(Some(&header), Some(named)).unwrap();
+    assert_eq!(
+        link.authorize_header(Some(&header), Some(creator()))
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+}
