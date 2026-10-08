@@ -278,16 +278,6 @@ impl FrozenEvent {
     pub fn scope(&self) -> EffectScope {
         self.scope
     }
-    /// Test a saved payload against its journal commitment before recovery/redrive.
-    pub fn check_payload(&self, bytes: &[u8]) -> Result<()> {
-        if self.bytes.as_slice() != bytes {
-            return Err(Error::new(
-                rtk_types::Outcome::HeaderMismatch,
-                "event payload changed",
-            ));
-        }
-        Ok(())
-    }
 }
 /// One pending ping per registration. Coalescing stops once it is frozen/journaled; events
 /// arriving during retries remain in this separate bounded pending map for the next ping.

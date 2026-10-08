@@ -90,27 +90,6 @@ impl Ed25519SigningKey {
         let mut rng = rng;
         Self(Box::new(ed25519_dalek::SigningKey::generate(&mut rng)))
     }
-    /// Consumes a zeroizing Svix key (`seed || public key`). No secret text is returned.
-    pub fn from_prefixed(text: Zeroizing<String>) -> Result<Self> {
-        let encoded = text
-            .strip_prefix("whsk_")
-            .ok_or_else(|| Error::malformed("key prefix"))?;
-        if encoded.len() != 88 {
-            return Err(Error::malformed("key length"));
-        }
-        let bytes = Zeroizing::new(
-            BASE64
-                .decode(encoded.as_bytes())
-                .map_err(|_| Error::malformed("key encoding"))?,
-        );
-        let pair: &[u8; 64] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::malformed("key length"))?;
-        ed25519_dalek::SigningKey::from_keypair_bytes(pair)
-            .map(|key| Self(Box::new(key)))
-            .map_err(|_| Error::malformed("key pair"))
-    }
     pub fn verifying_key(&self) -> Ed25519VerifyingKey {
         Ed25519VerifyingKey(self.0.verifying_key())
     }

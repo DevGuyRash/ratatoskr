@@ -5016,14 +5016,12 @@ dependencies = [
  "serde_json",
  "sfv",
  "sha2 0.11.0",
- "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
- "url",
  "zeroize",
 ]
 

@@ -277,11 +277,6 @@ async fn verified_egress_journals_before_send_and_preserves_payload() {
         job.machine().disclosure_state(),
         Some(rtk_proto::DisclosureState::Acknowledged)
     );
-    assert!(
-        job.event()
-            .check_payload(b"new policy changed payload")
-            .is_err()
-    );
 }
 
 #[tokio::test]

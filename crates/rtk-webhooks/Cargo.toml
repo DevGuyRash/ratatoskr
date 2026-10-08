@@ -23,13 +23,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
-subtle.workspace = true
 zeroize.workspace = true
 http.workspace = true
 tokio.workspace = true
 sfv.workspace = true
 time.workspace = true
-url.workspace = true
 age.workspace = true
 
 [dev-dependencies]

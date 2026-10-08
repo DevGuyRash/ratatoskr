@@ -494,55 +494,23 @@ impl Dispatcher {
                 current.checks.claim_generation,
                 self.clock.now(),
             )?;
-            let mut signature_parts = Vec::new();
-            let timestamp = (self.clock.now().as_millis() / 1000).to_string();
-            for signer in &signers {
-                match signer.as_ref() {
-                    crate::WebhookSigner::Ed25519(_) => {
-                        let signer = Arc::clone(signer);
-                        let body = Zeroizing::new(job.event.bytes().to_vec());
-                        let id = job.event.id().as_str().to_owned();
-                        let ts = timestamp.clone();
-                        let result = self
-                            .compute
-                            .submit(move || match signer.as_ref() {
-                                crate::WebhookSigner::Ed25519(key) => key.sign(&id, &ts, &body),
-                                _ => Err(Error::malformed("signing mode")),
-                            })
-                            .map_err(|e| {
-                                Error::new(rtk_types::HasOutcome::outcome(&e), "compute pool")
-                            })?
-                            .await
-                            .map_err(|e| {
-                                Error::new(rtk_types::HasOutcome::outcome(&e), "compute pool")
-                            })??;
-                        signature_parts.push(result);
-                    }
-                    crate::WebhookSigner::CompatHmac(_) => signature_parts.push(
-                        signer
-                            .sign(
-                                job.event.id().as_str(),
-                                &timestamp,
-                                job.event.bytes(),
-                                mac,
-                                &self.compute,
-                                Some(call_permit),
-                            )
-                            .await?,
-                    ),
-                }
-            }
+            let signer_refs: Vec<_> = signers.iter().map(AsRef::as_ref).collect();
+            let headers = SignedWebhookHeaders::sign(
+                &signer_refs,
+                job.event.id().as_str(),
+                self.clock.now(),
+                job.event.bytes(),
+                mac,
+                &self.compute,
+                Some(call_permit),
+            )
+            .await?;
             let mut request = HttpRequest::new(
                 http::Method::POST,
                 destination,
                 Zeroizing::new(job.event.bytes().to_vec()),
             );
-            SignedWebhookHeaders {
-                webhook_id: job.event.id().as_str().to_owned(),
-                webhook_timestamp: timestamp,
-                webhook_signature: signature_parts.join(" "),
-            }
-            .insert_into(&mut request.headers)?;
+            headers.insert_into(&mut request.headers)?;
             request.headers.insert(
                 "content-type",
                 http::HeaderValue::from_static(job.event.content_type()),

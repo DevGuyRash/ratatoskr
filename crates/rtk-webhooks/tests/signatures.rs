@@ -2,7 +2,6 @@ mod common;
 use common::*;
 use rtk_types::{DurationMs, SecretHandleId, Timestamp};
 use rtk_webhooks::{http_signatures as hs, signing::*};
-use zeroize::Zeroizing;
 
 #[tokio::test]
 async fn published_standard_webhooks_vectors_and_custodial_hmac() {
@@ -61,27 +60,15 @@ async fn published_standard_webhooks_vectors_and_custodial_hmac() {
             "compat-hmac: both sides can forge it"
         );
     }
-    let sk = Ed25519SigningKey::from_prefixed(Zeroizing::new(["whsk_", "6Xb/dCcHpPea21PS1N9VY/NZW723CEc77N4rJCubMbfVKIDij2HKpMKkioLlX0dRqSKJp4AJ6p9lMicMFs6Kvg=="].concat())).unwrap();
     let pk = Ed25519VerifyingKey::from_prefixed(
         &["whpk_", "1SiA4o9hyqTCpIqC5V9HUakiiaeACeqfZTInDBbOir4="].concat(),
     )
     .unwrap();
-    assert_eq!(sk.verifying_key(), pk);
-    let sig = sk
-        .sign(
-            "msg_p5jXN8AQM9LWM0D4loKWxJek",
-            "1614265330",
-            br#"{"test": 2432232314}"#,
-        )
-        .unwrap();
-    assert_eq!(
-        sig,
-        "v1a,hnO3f9T8Ytu9HwrXslvumlUpqtNVqkhqw/enGzPCXe5BdqzCInXqYXFymVJaA7AZdpXwVLPo3mNl8EM+m7TBAg=="
-    );
+    let sig = "v1a,hnO3f9T8Ytu9HwrXslvumlUpqtNVqkhqw/enGzPCXe5BdqzCInXqYXFymVJaA7AZdpXwVLPo3mNl8EM+m7TBAg==";
     verify(
         "msg_p5jXN8AQM9LWM0D4loKWxJek",
         "1614265330",
-        &sig,
+        sig,
         br#"{"test": 2432232314}"#,
         &[TrustedKey::Ed25519(pk)],
         now(),
