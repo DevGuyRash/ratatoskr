@@ -232,6 +232,47 @@ fn twin_arming_and_identifier_scheme_refusals() {
 proptest! {
  #[test]
  fn appendix_h_false_pass_matches_collision_bound(outputs in prop::collection::vec(0u8..5,1..40)){let mut counts=[0u32;5];for v in &outputs{counts[*v as usize]+=1;}let bound=CollisionBound::histogram(&counts).unwrap();let matches=outputs.iter().flat_map(|a|outputs.iter().map(move |b|(a==b) as u64)).sum::<u64>();let expected=matches as f64/(outputs.len()*outputs.len()) as f64;prop_assert!((bound.probability()-expected).abs()<1e-12);prop_assert!(bound.successive(2)<=bound.probability());}
+
+ #[test]
+ fn identifier_parser_releases_only_canonical_declared_values(
+     bytes in prop_oneof![prop::collection::vec(any::<u8>(), 0..140), (0u64..2000).prop_map(|n| n.to_string().into_bytes())],
+     scheme in 0u8..3,
+ ) {
+     let (_, mut ledgers, charge) = setup();
+     let rule = match scheme {
+         0 => IdentifierScheme::MonotonicInteger { maximum: 1000 },
+         1 => IdentifierScheme::Timestamp { minimum: 10, maximum: 1000 },
+         _ => IdentifierScheme::Recomputed,
+     };
+     let schema = ProjectionSchema {
+         fields: BTreeMap::from([
+             ("status".into(), FieldRule::Compared { bound: CollisionBound::NearUniform { bits: 1 } }),
+             ("id".into(), FieldRule::Identifier { scheme: rule, capacity: Charge::bits(0).unwrap() }),
+         ]),
+         max_field_bytes: 128,
+     };
+     let mut gate = TwinGate::arm(TwinMetadata {
+         primary: LineageId::from_bytes([1; 16]), twin: LineageId::from_bytes([2; 16]),
+         same_principal: true, same_issuer_scope: true, distinct_fingerprints: true, independent_minting: true,
+     }, "acme".into(), "get".into(), principal(2), schema).unwrap();
+     gate.prepare(&charge, &mut ledgers).unwrap();
+     let primary = Projection { fields: BTreeMap::from([("status".into(), b"ok".as_slice()), ("id".into(), bytes.as_slice())]) };
+     let twin = Projection { fields: BTreeMap::from([("status".into(), b"ok".as_slice()), ("id".into(), b"public".as_slice())]) };
+     let result = gate.compare(&primary, &twin, &BTreeMap::from([("id".into(), b"public".to_vec())]),
+         &charge, &mut ledgers, &mut ReflectionBook::default());
+     if bytes.len() > 128 {
+         prop_assert!(result.is_err());
+     } else {
+         let TwinDecision::Release { fields, .. } = result.unwrap() else { prop_assert!(false); return Ok(()); };
+         let expected = if scheme == 2 {
+             bytes == b"public"
+         } else {
+             std::str::from_utf8(&bytes).ok().and_then(|s| s.parse::<u64>().ok())
+                 .is_some_and(|n| n <= 1000 && (scheme == 0 || n >= 10) && n.to_string().as_bytes() == bytes)
+         };
+         prop_assert_eq!(fields.contains("id"), expected);
+     }
+ }
 }
 
 #[test]
