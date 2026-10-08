@@ -639,7 +639,10 @@ impl DisclosureLedger {
         generation: Generation,
         now: Timestamp,
     ) -> Result<(), Error> {
-        let exported_object = self.entries.get(&id).and_then(|entry| entry.exported_object);
+        let exported_object = self
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.exported_object);
         if exported_object.is_some_and(|object| self.revoked_objects.contains_key(&object)) {
             return Err(Error::new(
                 Outcome::PolicyDenied,
@@ -909,9 +912,9 @@ impl DisclosureLedger {
                 .and_then(|object| self.revoked_objects.get(&object))
                 .copied();
             state.1 |= !object_revoked.is_some_and(|at| at <= now) && e.live(now);
-            state.2 |= object_revoked.or(e.revoked_at).is_some_and(|at| {
-                e.intent.expiry.is_none_or(|expiry| at < expiry)
-            });
+            state.2 |= object_revoked
+                .or(e.revoked_at)
+                .is_some_and(|at| e.intent.expiry.is_none_or(|expiry| at < expiry));
             if e.intent.host_operated {
                 host_readable += 1;
             }
