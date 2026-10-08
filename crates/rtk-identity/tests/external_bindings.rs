@@ -158,6 +158,23 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
             None,
         )
         .unwrap();
+        let mut forged_renewal = binding.clone();
+        assert_eq!(
+            forged_renewal.renew(
+                at(1),
+                at(1000),
+                forged.clone(),
+                &set,
+                &authorization,
+                certificate,
+                at(2),
+                at(2),
+                DurationMs::from_hours(1),
+                None,
+            ),
+            Err(IdentityError::SignatureInvalid)
+        );
+        assert_eq!(forged_renewal, binding);
         assert_eq!(
             ExternalRoleBinding::new_verified_external(
                 principal(),
