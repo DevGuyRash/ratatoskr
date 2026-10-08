@@ -15,6 +15,9 @@ impl<J: JournalStore> JournalStore for LandedRetry<'_, J> {
     async fn read_from(&self, s: Scope, p: u64, n: usize) -> StoreResult<Vec<JournalEntry>> {
         self.0.read_from(s, p, n).await
     }
+    async fn find_dedup(&self, s: Scope, k: DedupKey) -> StoreResult<Option<JournalEntry>> {
+        self.0.find_dedup(s, k).await
+    }
     async fn advance_generation(&self, s: Scope, g: Generation, h: BrokerId) -> StoreResult<()> {
         self.0.advance_generation(s, g, h).await
     }

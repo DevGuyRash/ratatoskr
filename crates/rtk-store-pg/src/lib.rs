@@ -714,6 +714,35 @@ impl PostgresJournalStore {
 }
 
 impl JournalStore for PostgresJournalStore {
+    async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT e.position, e.generation, e.prev_hash, e.dedup_key, e.body, e.hash,
+                        h.position, h.hash
+                 FROM journal_entries e JOIN journal_heads h ON e.scope = h.scope
+                 WHERE e.scope = $1 AND e.dedup_key = $2",
+                &[&scope_bytes(scope)?, &key.0.as_slice()],
+            )
+            .await
+            .map_err(journal_error)?
+            .map(|row| {
+                let position: i64 = row.get(0);
+                let head_position: i64 = row.get(6);
+                let head_hash: Vec<u8> = row.get(7);
+                let entry = row_to_entry(scope, row)?;
+                if position > head_position
+                    || (position == head_position && entry.hash().0.as_slice() != head_hash)
+                {
+                    return Err(StoreError::Invalid(
+                        "dedup entry is outside the committed head".into(),
+                    ));
+                }
+                Ok(entry)
+            })
+            .transpose()
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         self.client()
             .await?

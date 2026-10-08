@@ -12,6 +12,26 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 mod server;
 use server::{fake_s3, sign};
 
+#[path = "common/dedup_lookup.rs"]
+mod lookup;
+
+#[tokio::test]
+async fn fresh_append_after_4000_objects_uses_constant_requests() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new(client, &endpoint, sign)
+        .await
+        .unwrap();
+    let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
+    lookup::seed(&primary, &journal).await;
+    state.requests.store(0, std::sync::atomic::Ordering::SeqCst);
+    lookup::fresh_append(&primary, &journal).await;
+    // The append needs ten requests; checking the preceding key and another scope adds five.
+    assert_eq!(state.requests.load(std::sync::atomic::Ordering::SeqCst), 15);
+    task.abort();
+    let _ = task.await;
+}
+
 #[tokio::test]
 async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
     let _serial = SERIAL.lock().await;
@@ -43,6 +63,13 @@ async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
     rtk_env::failpoints::remove("object.after_entry_put");
     assert!(orphan.is_err());
     assert_eq!(journal.head(scope).await.unwrap().position, 0);
+    assert!(
+        journal
+            .find_dedup(scope, DedupKey([1; 32]))
+            .await
+            .unwrap()
+            .is_none()
+    );
     let next = rtk_store::SequencerLease::new(Generation(2), BrokerId::from_bytes([2; 32]));
     journal
         .advance_generation(scope, next.generation, next.holder)
@@ -106,6 +133,15 @@ async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
     assert!(
         matches!(repaired, AppendOutcome::Committed(_)),
         "orphan index must not count as committed dedup evidence"
+    );
+    assert_eq!(
+        journal
+            .find_dedup(scope, DedupKey([1; 32]))
+            .await
+            .unwrap()
+            .unwrap()
+            .position(),
+        2
     );
     cas::conformance(journal).await;
     let authority = ObjectJournalStore::new(client.clone(), &format!("{endpoint}/authority"), sign)

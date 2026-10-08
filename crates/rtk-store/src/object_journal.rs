@@ -442,6 +442,42 @@ where
         }
         Ok(entry)
     }
+    async fn dedup_index(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalHead>> {
+        let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
+        let index = self.request(Method::GET, &index_key, None, None).await?;
+        if index.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !index.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        let prior: JournalHead = decode(&index.body)?;
+        if prior.scope != scope || prior.position == 0 {
+            return Err(StoreError::Invalid("dedup index scope or position".into()));
+        }
+        Ok(Some(prior))
+    }
+    async fn committed_dedup(
+        &self,
+        mut cursor: JournalHead,
+        key: DedupKey,
+    ) -> StoreResult<Option<JournalEntry>> {
+        // An append-only index may name an orphan. Only a matching entry reachable from
+        // the committed head counts, including a later retry that left the index intact.
+        while cursor.position > 0 {
+            let entry = self.entry(cursor).await?;
+            if entry.dedup_key() == key {
+                return Ok(Some(entry));
+            }
+            cursor = JournalHead {
+                scope: cursor.scope,
+                position: entry.position() - 1,
+                generation: entry.generation(),
+                hash: entry.prev_hash(),
+            };
+        }
+        Ok(None)
+    }
     async fn save_head(&self, document: &HeadDocument, tag: Option<String>) -> StoreResult<()> {
         let condition = tag
             .map(|t| ("if-match", t))
@@ -521,6 +557,12 @@ where
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         Ok(self.load_head(scope).await?.0.head)
     }
+    async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
+        if self.dedup_index(scope, key).await?.is_none() {
+            return Ok(None);
+        }
+        self.committed_dedup(self.head(scope).await?, key).await
+    }
     async fn read_from(
         &self,
         scope: Scope,
@@ -586,34 +628,11 @@ where
             return Err(StoreError::Fenced);
         }
         let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
-        let index = self.request(Method::GET, &index_key, None, None).await?;
-        let prior: Option<JournalHead> = if index.status == StatusCode::NOT_FOUND {
-            None
-        } else if index.status.is_success() {
-            Some(decode(&index.body)?)
-        } else {
-            return Err(StoreError::Unavailable);
-        };
-        if let Some(prior) = prior {
-            if prior.scope != scope || prior.position == 0 {
-                return Err(StoreError::Invalid("dedup index scope or position".into()));
-            }
-            // The first reference is append-only. It may name an orphan, so only an
-            // entry reachable from the committed head is a deduplication result.
-            // New keys avoid this walk; retries never need to mutate a retained index.
-            let mut cursor = document.head;
-            while cursor.position > 0 {
-                let entry = self.entry(cursor).await?;
-                if entry.dedup_key() == key {
-                    return Ok(AppendOutcome::Deduplicated(entry));
-                }
-                cursor = JournalHead {
-                    scope,
-                    position: entry.position() - 1,
-                    generation: entry.generation(),
-                    hash: entry.prev_hash(),
-                };
-            }
+        let prior = self.dedup_index(scope, key).await?;
+        if prior.is_some()
+            && let Some(entry) = self.committed_dedup(document.head, key).await?
+        {
+            return Ok(AppendOutcome::Deduplicated(entry));
         }
         if Some(position) != document.head.position.checked_add(1)
             || prev_hash != document.head.hash

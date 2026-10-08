@@ -10,6 +10,7 @@ type RetentionRecords = HashMap<String, (String, String, String)>;
 #[derive(Clone, Default)]
 pub struct FakeStore {
     pub objects: Arc<Mutex<Objects>>,
+    pub requests: Arc<std::sync::atomic::AtomicUsize>,
     next_tag: Arc<Mutex<u64>>,
     pub ignore_cas: Arc<std::sync::atomic::AtomicBool>,
     pub ignore_absence: Arc<std::sync::atomic::AtomicBool>,
@@ -89,6 +90,7 @@ pub async fn fake_s3() -> (
                 let mut fields = request_line.split_whitespace();
                 let method = fields.next().unwrap_or("");
                 let path = fields.next().unwrap_or("").to_owned();
+                state.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut authorization = String::new();
                 let mut content_length = 0_usize;
                 let mut if_match = None;

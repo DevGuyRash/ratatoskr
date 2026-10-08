@@ -175,8 +175,8 @@ pub trait JournalStore: Send + Sync {
         max: usize,
     ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send;
     /// Finds a committed entry by its deduplication key before validating a retry.
-    /// The default bounded scan keeps every journal backend conforming while making retry
-    /// semantics independent of the backend's index representation.
+    /// Persistent backends use their dedup index so a fresh key costs O(1) storage reads.
+    /// The paged, O(journal length) fallback is for in-memory models only.
     fn find_dedup(
         &self,
         scope: Scope,
