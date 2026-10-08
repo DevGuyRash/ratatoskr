@@ -497,8 +497,8 @@ impl TryFrom<RawLeakageLedger> for LeakageLedger {
         Param::ResidualSecurityMargin.check(defaults::Value::Bits(l.margin))?;
         defaults::check_q_l(l.cap, None, l.h, l.margin)?;
         Param::NTry.check(defaults::Value::Count(l.n_try))?;
+        Param::NTry.check(defaults::Value::Count(l.candidate_attempts))?;
         if !(1..=MAX_FACTOR).contains(&l.spent)
-            || l.candidate_attempts > 10
             || l.slices
                 .values()
                 .any(|s| s.cap > 48 || !(1..=MAX_FACTOR).contains(&s.spent))

@@ -279,7 +279,9 @@ impl UseState {
                 require_attested: p.require_attested,
             },
         )?;
-        ledger.ensure_active()?;
+        if ledger.status() == crate::ledger::LedgerStatus::Frozen {
+            return Err(Error::denied("lineage frozen"));
+        }
         if &clause.destination != context.destination || !context.network_policy_allowed {
             return Err(Error::denied("destination or network policy"));
         }
@@ -475,7 +477,8 @@ impl UseState {
             new_ledger.candidate_comparison()?;
         }
         if charged {
-            new_ledger
+            new_ledger.ensure_active()?;
+            let created = new_ledger
                 .reserve(
                     context.release,
                     context.leak_slice,
@@ -496,6 +499,11 @@ impl UseState {
                         e
                     }
                 })?;
+            if !created {
+                return Err(Error::denied(
+                    "charged use release identity already reserved or consumed",
+                ));
+            }
         }
         let stamp = match counts.mode() {
             BudgetMode::None | BudgetMode::Partitioned => {

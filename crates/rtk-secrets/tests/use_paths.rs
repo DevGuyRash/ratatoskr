@@ -640,3 +640,72 @@ fn restored_use_machine_discards_local_slices_and_preserves_register_spends() {
         }
     }
 }
+
+#[test]
+fn entropy_pause_only_blocks_uses_that_depend_on_charged_channels() {
+    let mut p = policy();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra1);
+    let d = destination();
+    let mut a = adapter();
+    a.key_bound = true;
+    let c = context(&d, &a);
+    let mut l = ledger();
+    l.register_non_independent(100).unwrap();
+    let mut state = UseState::new(&p, now()).unwrap();
+    let admitted = run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
+    assert!(!admitted.charged);
+    assert_eq!(l.status(), LedgerStatus::Paused);
+    p.require_charged = true;
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut l,
+            &c,
+            2,
+            now()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::QL
+        }
+    );
+    p.require_charged = false;
+    l.freeze().unwrap();
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut l,
+            &c,
+            3,
+            now()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::SecretUseDenied { reason: None }
+    );
+}
+
+#[test]
+fn a_charged_use_cannot_adopt_another_uses_consumed_release() {
+    let mut p = policy();
+    p.require_charged = true;
+    let d = destination();
+    let a = adapter();
+    let c = context(&d, &a);
+    let mut l = ledger();
+    l.reserve(c.release, c.leak_slice, c.custodian, c.response_charge)
+        .unwrap();
+    l.consume(c.release).unwrap();
+    let mut state = UseState::new(&p, now()).unwrap();
+    assert_eq!(
+        run(&p, &mut state, &mut l, &c, 1, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretUseDenied { reason: None }
+    );
+    assert_eq!(state.counts().remaining(c.custodian), Some(100));
+    assert_eq!(l.spent_bits(), 1.0);
+}

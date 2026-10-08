@@ -128,6 +128,15 @@ fn tier_l_and_zero_budget_refusals() {
         }
     );
     assert!(l.set_candidate_limit(6).is_err());
+    l.set_candidate_limit(1).unwrap();
+    let mut restored: LeakageLedger =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&l).unwrap()).unwrap();
+    assert_eq!(
+        restored.candidate_comparison().unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::NTry
+        }
+    );
     assert!(LeakageLedger::new(l.id(), 128, 63, None).is_err());
     assert!(LeakageLedger::new(l.id(), 128, 80, Some(49)).is_err());
     assert_eq!(tier(80, 80), Tier::M);
