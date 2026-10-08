@@ -67,6 +67,9 @@ pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>
 /// must authorize against the ORIGINAL request, durably journal before returning
 /// from `begin`, preserve cancelled/unknown attempts for reconciliation, and obey
 /// the response cap in `use_secret`. Dropped futures must cancel their local I/O.
+/// A durable write whose `begin` receipt is lost to cancellation is visible ONLY
+/// to the independent journal reconciler, not the local SwapReport. The reconciler
+/// must discover such records without relying on this host to name their IDs.
 /// The extension host never accepts a guest-created journal acknowledgment.
 pub enum EffectRequest<'a> {
     Network(&'a NetworkRequest),
