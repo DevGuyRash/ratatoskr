@@ -226,7 +226,7 @@ impl BrokerConsentFilter {
             rule.action() == ConsentAction::Contact
                 && *rule.subject() == ConsentSubject::Anyone
                 && rule.scope() == ConsentScope::Global
-                && rule.decision() != ConsentDecision::Allow
+                && rule.decision() == ConsentDecision::Deny
         });
         let wake_ceiling = selected
             .rules
@@ -355,6 +355,7 @@ impl BrokerConsentFilter {
                 None,
             ) {
                 ConsentResult::Allow { ceiling } => ceiling.is_none_or(|ceiling| wake <= ceiling),
+                ConsentResult::Ask => true,
                 _ => false,
             },
         )

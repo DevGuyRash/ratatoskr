@@ -106,7 +106,37 @@ fn a_class_deny_does_not_close_all_introductions() {
 }
 
 #[test]
-fn named_filters_lapse_and_do_not_affect_other_senders_unless_allowlisted() {
+fn opted_in_ask_contact_passes_through_to_the_airlock() {
+    let filter = issue(
+        vec![rule(
+            ConsentSubject::Anyone,
+            ConsentDecision::Ask,
+            ConsentAction::Contact,
+            None,
+        )],
+        [reference("anyone", ConsentAction::Contact)]
+            .into_iter()
+            .collect(),
+        None,
+    )
+    .unwrap();
+    assert!(!filter.closed_to_introductions);
+    assert!(
+        filter
+            .permits(
+                Timestamp::UNIX_EPOCH,
+                ConsentAction::Contact,
+                WakeLevel::None,
+                &ConsentWorld::default(),
+                &[],
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn named_filters_lapse_to_endpoint_evaluation_and_do_not_affect_other_senders() {
     let named = PrincipalId::from_bytes([3; 16]);
     let action = ConsentAction::Contact;
     let world = ConsentWorld {
@@ -157,8 +187,8 @@ fn named_filters_lapse_and_do_not_affect_other_senders_unless_allowlisted() {
                 .unwrap(),
             decision == ConsentDecision::Deny
         );
-        assert!(
-            !filter
+        assert_eq!(
+            filter
                 .permits(
                     Timestamp::from_millis(11_000),
                     action,
@@ -167,7 +197,8 @@ fn named_filters_lapse_and_do_not_affect_other_senders_unless_allowlisted() {
                     &[],
                     Timestamp::from_millis(11_000)
                 )
-                .unwrap()
+                .unwrap(),
+            decision == ConsentDecision::Deny
         );
     }
     assert!(matches!(
