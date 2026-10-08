@@ -120,7 +120,7 @@ fn page_reply() -> Response<InboxPage> {
 }
 
 #[tokio::test]
-async fn hyper_server_round_trips_typed_and_dynamic_requests() {
+async fn hyper_server_round_trips_typed_requests() {
     let (mut server, listener) = Server::new();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
@@ -159,12 +159,9 @@ async fn hyper_server_round_trips_typed_and_dynamic_requests() {
         .set_token(Zeroizing::new("local-test-client".into()))
         .unwrap();
     let typed = client.call::<ops::Inbox>(&inbox(), DEADLINE).await.unwrap();
-    let dynamic = client
-        .execute(&Request::Inbox(inbox()), DEADLINE)
-        .await
-        .unwrap();
+    let repeated = client.call::<ops::Inbox>(&inbox(), DEADLINE).await.unwrap();
     assert_eq!(typed, page_reply());
-    assert_eq!(json!(typed), dynamic);
+    assert_eq!(typed, repeated);
     server.finish().await;
     assert_eq!(
         *requests.lock().unwrap(),
@@ -456,7 +453,7 @@ async fn stream_errors_close_and_do_not_hide_as_success() {
         let server = Server::raw(wire(200, "text/event-stream", event.as_bytes()));
         let mut stream = server
             .client()
-            .subscribe_request(&Request::InboxWatch(inbox()), DEADLINE)
+            .subscribe::<ops::InboxWatch>(&inbox(), DEADLINE)
             .await
             .unwrap();
         assert_eq!(
@@ -582,10 +579,10 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
         })
     );
     let read = client
-        .execute(&Request::MessageRead(MessageRequest { message }), DEADLINE)
+        .call::<ops::MessageRead>(&MessageRequest { message }, DEADLINE)
         .await
         .unwrap();
-    let typed: Response<MessageView> = serde_json::from_value(read.clone()).unwrap();
+    let typed = read.clone();
     let Reply::Completed { result } = typed.reply else {
         panic!("read refused")
     };
@@ -593,7 +590,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
     assert!(
         jsonschema::validator_for(&ops::MessageRead::spec().response_schema())
             .unwrap()
-            .is_valid(&read)
+            .is_valid(&json!(read))
     );
     server.finish().await;
 }

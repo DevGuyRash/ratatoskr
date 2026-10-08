@@ -1,7 +1,7 @@
 //! HTTP/1.1 on a Unix socket. Each exchange owns and drives its hyper connection;
 //! there are no background tasks, automatic retries, redirects or TCP fallbacks.
 use crate::{
-    ApiError, ErrorKind, Operation, OperationSpec, Request, SseDecoder, SseEvent, StreamOperation,
+    ApiError, ErrorKind, Operation, OperationSpec, SseDecoder, SseEvent, StreamOperation,
     dto::{MAX_JSON_BYTES, Reply, Response},
 };
 use bytes::Bytes;
@@ -13,7 +13,6 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
 use std::{
     collections::VecDeque,
     marker::PhantomData,
@@ -70,19 +69,6 @@ impl LocalClient {
         serde_json::from_slice(&bytes).map_err(|_| invalid_response())
     }
 
-    /// Dynamic equivalent for MCP/CLI dispatch; returns the same validated envelope.
-    pub async fn execute(&self, request: &Request, deadline: Duration) -> Result<Value, ApiError> {
-        let spec = request.operation().spec();
-        let bytes = request.arguments_json()?;
-        if let Some(outcome) = spec.build_refusal() {
-            return Ok(
-                serde_json::json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"reported","outcome":outcome,"result":null,"proposal_id":null,"retry_after":null}}),
-            );
-        }
-        let bytes = self.unary(spec, bytes, deadline).await?;
-        serde_json::from_slice(&bytes).map_err(|_| invalid_response())
-    }
-
     async fn unary(
         &self,
         spec: &'static OperationSpec,
@@ -126,20 +112,6 @@ impl LocalClient {
     ) -> Result<LocalStream<O::Result>, ApiError> {
         self.stream(O::spec(), arguments(O::spec(), args)?, deadline)
             .await
-    }
-
-    /// Dynamic stream dispatch for a registry-driven surface.
-    pub async fn subscribe_request(
-        &self,
-        request: &Request,
-        deadline: Duration,
-    ) -> Result<LocalStream<Value>, ApiError> {
-        self.stream(
-            request.operation().spec(),
-            request.arguments_json()?,
-            deadline,
-        )
-        .await
     }
 
     async fn stream<T>(

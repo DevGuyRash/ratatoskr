@@ -20,7 +20,6 @@ pub struct McpTool {
 #[serde(rename_all = "camelCase")]
 pub struct McpAnnotations {
     pub read_only_hint: bool,
-    pub open_world_hint: bool,
 }
 
 /// One tool per operation, including typed refusal contracts for build gates.
@@ -34,8 +33,7 @@ pub fn mcp_tools() -> Vec<McpTool> {
             input_schema: spec.request_schema(),
             output_schema: spec.response_schema(),
             annotations: McpAnnotations {
-                read_only_hint: spec.read_only,
-                open_world_hint: true,
+                read_only_hint: spec.read_only(),
             },
         })
         .collect()
@@ -63,7 +61,6 @@ pub fn openapi() -> Value {
         paths.insert(spec.path(), json!({"post": {
             "operationId": spec.id.as_str(),
             "summary": spec.description,
-            "x-rtk-cli": spec.cli,
             "x-rtk-json-capability": spec.schema_id(),
             "x-rtk-outcome-families": spec.outcomes(),
             "x-rtk-build-refusal": spec.build_refusal(),

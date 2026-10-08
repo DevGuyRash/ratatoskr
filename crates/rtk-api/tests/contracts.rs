@@ -6,10 +6,6 @@ use serde_json::json;
 
 #[test]
 fn command_families_and_excluded_primitives() {
-    // The actual §17.2 CLI list, independently of the registry macro.
-    for command in "up install send inbox ack claim result accept approve confirm reconcile explain preflight rehearse space template dm pair join role grant consent controller link paste locate state secret webhook bridge notify gateway call bundle notice andon burn checkpoint enroll device key recover report daemon".split_whitespace() {
-        assert!(operations().iter().any(|s| s.cli.split_whitespace().next() == Some(command)), "{command}");
-    }
     let mut ids = BTreeSet::new();
     let mut schemas = BTreeSet::new();
     for spec in operations() {
@@ -147,7 +143,7 @@ fn page_bounds_and_view_once_unknown_are_part_of_the_contract() {
 
 #[test]
 fn read_operations_can_report_transport_uncertainty_without_rewriting_it() {
-    for spec in operations().iter().filter(|s| s.read_only) {
+    for spec in operations().iter().filter(|s| s.read_only()) {
         for outcome in [Outcome::TimedOut, Outcome::OutcomeUnknown { reason: None }] {
             assert!(spec.allows(&outcome), "{} must preserve {outcome}", spec.id);
         }

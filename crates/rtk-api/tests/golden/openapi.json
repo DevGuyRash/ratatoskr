@@ -11845,7 +11845,6 @@
         },
         "summary": "Accept a result with signed, referenced evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "accept",
         "x-rtk-json-capability": "cli.json.accept",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -12116,7 +12115,6 @@
         },
         "summary": "Record a member acknowledgment.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "ack",
         "x-rtk-json-capability": "cli.json.ack",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -12349,7 +12347,6 @@
         },
         "summary": "Pause, resume or force-close a scope with canonical control data.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "andon",
         "x-rtk-json-capability": "cli.json.andon",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -12582,7 +12579,6 @@
         },
         "summary": "Propose or submit an approval; absent ceremony returns a proposal ID.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "approve",
         "x-rtk-json-capability": "cli.json.approve",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -12810,7 +12806,6 @@
         },
         "summary": "Read an authorized attachment range.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space attachment read",
         "x-rtk-json-capability": "cli.json.attachment.read",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -13043,7 +13038,6 @@
         },
         "summary": "Attach a declared bridge; this never grants author opt-in.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "bridge attach",
         "x-rtk-json-capability": "cli.json.bridge.attach",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -13281,7 +13275,6 @@
         },
         "summary": "Confirm a bridge-proposed operation on the principal's enrolled device.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "bridge confirm",
         "x-rtk-json-capability": "cli.json.bridge.confirm",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -13519,7 +13512,6 @@
         },
         "summary": "Detach a bridge journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "bridge detach",
         "x-rtk-json-capability": "cli.json.bridge.detach",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -13757,7 +13749,6 @@
         },
         "summary": "Prepare a two-sided platform-account-linking ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "bridge link",
         "x-rtk-json-capability": "cli.json.bridge.link",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -13989,7 +13980,6 @@
         },
         "summary": "List visible bridge attachments and plaintext recipients.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "bridge list",
         "x-rtk-json-capability": "cli.json.bridge.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -14225,7 +14215,6 @@
         },
         "summary": "Export signed numbered bundles with freshness stamps.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "bundle export",
         "x-rtk-json-capability": "cli.json.bundle.export",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -14466,7 +14455,6 @@
         },
         "summary": "Import bounded bundles idempotently through the normal validators.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "bundle import",
         "x-rtk-json-capability": "cli.json.bundle.import",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -14730,7 +14718,6 @@
         },
         "summary": "Request an authorized burn without asserting third-party deletion.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "burn",
         "x-rtk-json-capability": "cli.json.burn",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -14855,7 +14842,6 @@
         },
         "summary": "End a call; unavailable in this gated media build.",
         "x-rtk-build-refusal": "capability-absent",
-        "x-rtk-cli": "call end",
         "x-rtk-json-capability": "cli.json.call.end",
         "x-rtk-outcome-families": [
           "CapabilityAbsent"
@@ -14934,7 +14920,6 @@
         },
         "summary": "Call join is unavailable until the media review gate is satisfied.",
         "x-rtk-build-refusal": "capability-absent",
-        "x-rtk-cli": "call join",
         "x-rtk-json-capability": "cli.json.call.join",
         "x-rtk-outcome-families": [
           "CapabilityAbsent"
@@ -15013,7 +14998,6 @@
         },
         "summary": "Leave a call; unavailable in this gated media build.",
         "x-rtk-build-refusal": "capability-absent",
-        "x-rtk-cli": "call leave",
         "x-rtk-json-capability": "cli.json.call.leave",
         "x-rtk-outcome-families": [
           "CapabilityAbsent"
@@ -15092,7 +15076,6 @@
         },
         "summary": "Moderate a participant; unavailable in this gated media build.",
         "x-rtk-build-refusal": "capability-absent",
-        "x-rtk-cli": "call mute",
         "x-rtk-json-capability": "cli.json.call.mute",
         "x-rtk-outcome-families": [
           "CapabilityAbsent"
@@ -15171,7 +15154,6 @@
         },
         "summary": "Propose recording; unavailable in this gated media build.",
         "x-rtk-build-refusal": "capability-absent",
-        "x-rtk-cli": "call record",
         "x-rtk-json-capability": "cli.json.call.record",
         "x-rtk-outcome-families": [
           "CapabilityAbsent"
@@ -15250,7 +15232,6 @@
         },
         "summary": "Call media is unproven in this build; returns capability-absent.",
         "x-rtk-build-refusal": "capability-absent",
-        "x-rtk-cli": "call start",
         "x-rtk-json-capability": "cli.json.call.start",
         "x-rtk-outcome-families": [
           "CapabilityAbsent"
@@ -15458,7 +15439,6 @@
         },
         "summary": "Create a signed chain checkpoint.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "checkpoint",
         "x-rtk-json-capability": "cli.json.checkpoint",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -15743,7 +15723,6 @@
         },
         "summary": "Claim work with a fenced generation and lease.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "claim",
         "x-rtk-json-capability": "cli.json.claim",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -16066,7 +16045,6 @@
         },
         "summary": "Release a claim under its current generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "claim release",
         "x-rtk-json-capability": "cli.json.claim.release",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -16389,7 +16367,6 @@
         },
         "summary": "Renew the current claim without reviving a stale holder.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "claim renew",
         "x-rtk-json-capability": "cli.json.claim.renew",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -16664,7 +16641,6 @@
         },
         "summary": "Verify a signed ceremony confirmation on an authenticated ceremony path.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "confirm",
         "x-rtk-json-capability": "cli.json.confirm",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -16905,7 +16881,6 @@
         },
         "summary": "Answer an airlock ask with the canonical controller statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "consent answer",
         "x-rtk-json-capability": "cli.json.consent.answer",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -17146,7 +17121,6 @@
         },
         "summary": "Opt into a named bridge under controller threshold and expiry rules.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "consent bridge-opt-in",
         "x-rtk-json-capability": "cli.json.consent.bridge-opt-in",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -17387,7 +17361,6 @@
         },
         "summary": "Authorize a relaxation for future derivatives only.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "consent derivative-relax",
         "x-rtk-json-capability": "cli.json.consent.derivative-relax",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -17619,7 +17592,6 @@
         },
         "summary": "Read a visible signed consent manifest.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "consent ls",
         "x-rtk-json-capability": "cli.json.consent.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -17855,7 +17827,6 @@
         },
         "summary": "Apply a controller-signed consent loosening through ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "consent loosen",
         "x-rtk-json-capability": "cli.json.consent.loosen",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -18096,7 +18067,6 @@
         },
         "summary": "Apply a device-signed consent narrowing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "consent narrow",
         "x-rtk-json-capability": "cli.json.consent.narrow",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -18337,7 +18307,6 @@
         },
         "summary": "Compare-and-set a controller consent manifest.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "consent replace",
         "x-rtk-json-capability": "cli.json.consent.replace",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -18578,7 +18547,6 @@
         },
         "summary": "Withdraw future consent without claiming recall of previous disclosures.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "consent withdraw",
         "x-rtk-json-capability": "cli.json.consent.withdraw",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -18819,7 +18787,6 @@
         },
         "summary": "Propose or commit a threshold-verified controller-set change.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "controller change",
         "x-rtk-json-capability": "cli.json.controller.change",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -19051,7 +19018,6 @@
         },
         "summary": "Read public controller keys, thresholds and pending proposals.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "controller get",
         "x-rtk-json-capability": "cli.json.controller.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -19287,7 +19253,6 @@
         },
         "summary": "Revert a suspect controller range under recovery policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "controller revert",
         "x-rtk-json-capability": "cli.json.controller.revert",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -19528,7 +19493,6 @@
         },
         "summary": "Veto a pending controller change with the canonical statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "controller veto",
         "x-rtk-json-capability": "cli.json.controller.veto",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -19769,7 +19733,6 @@
         },
         "summary": "Start a daemon role through the supervisor.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "daemon start",
         "x-rtk-json-capability": "cli.json.daemon.start",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -20001,7 +19964,6 @@
         },
         "summary": "Read daemon roles and earned platform classes.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "daemon status",
         "x-rtk-json-capability": "cli.json.daemon.status",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -20233,7 +20195,6 @@
         },
         "summary": "Stop a daemon role with owned-task cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "daemon stop",
         "x-rtk-json-capability": "cli.json.daemon.stop",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -20470,7 +20431,6 @@
         },
         "summary": "Create a scoped delegate and separated credential handoff.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "gateway delegate create",
         "x-rtk-json-capability": "cli.json.delegate.create",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -20711,7 +20671,6 @@
         },
         "summary": "Revoke a delegate and its future actions.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "gateway delegate revoke",
         "x-rtk-json-capability": "cli.json.delegate.revoke",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -20943,7 +20902,6 @@
         },
         "summary": "Read a signed device certificate.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "device get",
         "x-rtk-json-capability": "cli.json.device.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -21170,7 +21128,6 @@
         },
         "summary": "List canonical signed device certificates.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "device list",
         "x-rtk-json-capability": "cli.json.device.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -21406,7 +21363,6 @@
         },
         "summary": "Revoke a device journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "device revoke",
         "x-rtk-json-capability": "cli.json.device.revoke",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -21647,7 +21603,6 @@
         },
         "summary": "Prepare a device-key rotation without exposing private keys.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "device rotate",
         "x-rtk-json-capability": "cli.json.device.rotate",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -21879,7 +21834,6 @@
         },
         "summary": "Search published space cards; no people search is exposed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space discover",
         "x-rtk-json-capability": "cli.json.directory.search",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -22115,7 +22069,6 @@
         },
         "summary": "Open a direct space with contact consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "dm",
         "x-rtk-json-capability": "cli.json.dm",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -22356,7 +22309,6 @@
         },
         "summary": "Prepare enrollment with separated secret-material handling.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "enroll",
         "x-rtk-json-capability": "cli.json.enroll",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -22588,7 +22540,6 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "explain",
         "x-rtk-json-capability": "cli.json.explain",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -22821,7 +22772,6 @@
         },
         "summary": "Start the gateway with an explicit operator and infrastructure declaration.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "gateway",
         "x-rtk-json-capability": "cli.json.gateway.start",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -23050,7 +23000,6 @@
         },
         "summary": "Read the gateway's declared plaintext inventory.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "gateway status",
         "x-rtk-json-capability": "cli.json.gateway.status",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -23282,7 +23231,6 @@
         },
         "summary": "Stop gateway service without weakening delegate isolation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "gateway stop",
         "x-rtk-json-capability": "cli.json.gateway.stop",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -23519,7 +23467,6 @@
         },
         "summary": "Issue a scoped grant; credentials never appear in JSON.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "grant issue",
         "x-rtk-json-capability": "cli.json.grant.issue",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -23751,7 +23698,6 @@
         },
         "summary": "List authorized grant metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "grant list",
         "x-rtk-json-capability": "cli.json.grant.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -23987,7 +23933,6 @@
         },
         "summary": "Revoke a grant journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "grant revoke",
         "x-rtk-json-capability": "cli.json.grant.revoke",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -24219,7 +24164,6 @@
         },
         "summary": "Resolve a known handle exactly without enumeration.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space resolve-handle",
         "x-rtk-json-capability": "cli.json.handle.resolve",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -24446,7 +24390,6 @@
         },
         "summary": "Read or long-poll validated inbox entries.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "inbox",
         "x-rtk-json-capability": "cli.json.inbox",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -24680,7 +24623,6 @@
         },
         "summary": "Stream validated inbox pages over SSE.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "inbox --watch",
         "x-rtk-json-capability": "cli.json.inbox.watch",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -24916,7 +24858,6 @@
         },
         "summary": "Install the signed distribution with platform consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "install",
         "x-rtk-json-capability": "cli.json.install",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -25180,7 +25121,6 @@
         },
         "summary": "Request a cooperative interrupt with its deadline.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "send --interrupt",
         "x-rtk-json-capability": "cli.json.interrupt",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -25461,7 +25401,6 @@
         },
         "summary": "Introduce known principals under recipient contact consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "send --introduction",
         "x-rtk-json-capability": "cli.json.introduction.send",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -25719,7 +25658,6 @@
         },
         "summary": "Request admission with signed join consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "join",
         "x-rtk-json-capability": "cli.json.join",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -25960,7 +25898,6 @@
         },
         "summary": "Decide a pending join request through the required ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "join approve",
         "x-rtk-json-capability": "cli.json.join.approve",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -26201,7 +26138,6 @@
         },
         "summary": "Bind an external key to a role through the required ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "key bind",
         "x-rtk-json-capability": "cli.json.key.bind",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -26433,7 +26369,6 @@
         },
         "summary": "List public key material and role bindings.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "key list",
         "x-rtk-json-capability": "cli.json.key.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -26669,7 +26604,6 @@
         },
         "summary": "Revoke a key in its exact authority scope.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "key revoke",
         "x-rtk-json-capability": "cli.json.key.revoke",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -26910,7 +26844,6 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "link create",
         "x-rtk-json-capability": "cli.json.link.create",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -27142,7 +27075,6 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "link get",
         "x-rtk-json-capability": "cli.json.link.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -27369,7 +27301,6 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "link list",
         "x-rtk-json-capability": "cli.json.link.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -27605,7 +27536,6 @@
         },
         "summary": "Open a link using an existing scoped credential reference.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "link open",
         "x-rtk-json-capability": "cli.json.link.open",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -27846,7 +27776,6 @@
         },
         "summary": "Post ciphertext to a drop box under send idempotency.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "link post",
         "x-rtk-json-capability": "cli.json.link.post",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -28087,7 +28016,6 @@
         },
         "summary": "Explicitly redeem a once-mode link; GET never consumes it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "link redeem",
         "x-rtk-json-capability": "cli.json.link.redeem",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -28328,7 +28256,6 @@
         },
         "summary": "Revoke future link service without claiming recall.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "link revoke",
         "x-rtk-json-capability": "cli.json.link.revoke",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -28560,7 +28487,6 @@
         },
         "summary": "Create a non-authorizing locator for a visible object.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "locate",
         "x-rtk-json-capability": "cli.json.locate",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -28787,7 +28713,6 @@
         },
         "summary": "Resolve a locator with uniform not-visible for private or unknown targets.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "locate --resolve",
         "x-rtk-json-capability": "cli.json.locator.resolve",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -29046,7 +28971,6 @@
         },
         "summary": "Re-encrypt messages into another space with provenance and consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space cross-post",
         "x-rtk-json-capability": "cli.json.message.cross-post",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -29327,7 +29251,6 @@
         },
         "summary": "Supersede a text message without editing a typed request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space edit",
         "x-rtk-json-capability": "cli.json.message.edit",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -29576,7 +29499,6 @@
         },
         "summary": "Read authorized message content after burn gates.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space read",
         "x-rtk-json-capability": "cli.json.message.read",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -29803,7 +29725,6 @@
         },
         "summary": "Search the authorized local message index.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space search",
         "x-rtk-json-capability": "cli.json.message.search",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -30062,7 +29983,6 @@
         },
         "summary": "Send prose with replies, quotes, mentions, locators and attachments.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "send",
         "x-rtk-json-capability": "cli.json.message.send",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -30311,7 +30231,6 @@
         },
         "summary": "Read active notices for a briefing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "notice list",
         "x-rtk-json-capability": "cli.json.notice.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -30570,7 +30489,6 @@
         },
         "summary": "Post an expiring scoped notice.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "notice post",
         "x-rtk-json-capability": "cli.json.notice.post",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -30825,7 +30743,6 @@
         },
         "summary": "Register the caller's fixed-schema platform notifications.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "notify add",
         "x-rtk-json-capability": "cli.json.notify.add",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -31054,7 +30971,6 @@
         },
         "summary": "List the caller's notification registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "notify list",
         "x-rtk-json-capability": "cli.json.notify.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -31287,7 +31203,6 @@
         },
         "summary": "Remove a notification registration journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "notify remove",
         "x-rtk-json-capability": "cli.json.notify.remove",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -31392,7 +31307,6 @@
         },
         "summary": "Pairing is unproven in this build; returns capability-absent.",
         "x-rtk-build-refusal": "capability-absent",
-        "x-rtk-cli": "pair",
         "x-rtk-json-capability": "cli.json.pair",
         "x-rtk-outcome-families": [
           "CapabilityAbsent"
@@ -31604,7 +31518,6 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "paste",
         "x-rtk-json-capability": "cli.json.paste",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -31836,7 +31749,6 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "preflight",
         "x-rtk-json-capability": "cli.json.preflight",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -32095,7 +32007,6 @@
         },
         "summary": "Report sealed progress on a request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "send --progress",
         "x-rtk-json-capability": "cli.json.progress.send",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -32344,7 +32255,6 @@
         },
         "summary": "Fetch typed fields for local ceremony rendering.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "confirm --show",
         "x-rtk-json-capability": "cli.json.proposal.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -32603,7 +32513,6 @@
         },
         "summary": "Send an informational reaction with no authority or wake.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "send --reaction",
         "x-rtk-json-capability": "cli.json.reaction.send",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -32909,7 +32818,6 @@
         },
         "summary": "Record confirmed-done, confirmed-not-done or abandoned in the canonical signed record.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "reconcile",
         "x-rtk-json-capability": "cli.json.reconcile",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -33184,7 +33092,6 @@
         },
         "summary": "Prepare recovery on the separated recovery channel.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "recover",
         "x-rtk-json-capability": "cli.json.recover",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -33416,7 +33323,6 @@
         },
         "summary": "Run deterministic harness scenarios and return replayable evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "rehearse",
         "x-rtk-json-capability": "cli.json.rehearse",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -33675,7 +33581,6 @@
         },
         "summary": "Create a franked report for the named moderator.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "report",
         "x-rtk-json-capability": "cli.json.report",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -33981,7 +33886,6 @@
         },
         "summary": "Cancel a request tree with cooperative cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state cancel",
         "x-rtk-json-capability": "cli.json.request.cancel",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -34304,7 +34208,6 @@
         },
         "summary": "Dispute a result with accountable evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state dispute",
         "x-rtk-json-capability": "cli.json.request.dispute",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -34570,7 +34473,6 @@
         },
         "summary": "Read operational, acceptance and dispute state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state request",
         "x-rtk-json-capability": "cli.json.request.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -34854,7 +34756,6 @@
         },
         "summary": "Deliberately redrive dead-lettered work after reauthorization.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state redrive",
         "x-rtk-json-capability": "cli.json.request.redrive",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -35177,7 +35078,6 @@
         },
         "summary": "Resolve a dispute under the named authority.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state resolve",
         "x-rtk-json-capability": "cli.json.request.resolve",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -35500,7 +35400,6 @@
         },
         "summary": "Submit a typed domain request with a required deadline.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "send --request",
         "x-rtk-json-capability": "cli.json.request.submit",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -35823,7 +35722,6 @@
         },
         "summary": "Return a typed result under the current claim.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "result",
         "x-rtk-json-capability": "cli.json.result",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -36098,7 +35996,6 @@
         },
         "summary": "Create a sequenced role document.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "role create",
         "x-rtk-json-capability": "cli.json.role.create",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -36339,7 +36236,6 @@
         },
         "summary": "Replace a role at the expected generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "role edit",
         "x-rtk-json-capability": "cli.json.role.edit",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -36571,7 +36467,6 @@
         },
         "summary": "Read a role and version.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "role get",
         "x-rtk-json-capability": "cli.json.role.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -36798,7 +36693,6 @@
         },
         "summary": "List visible role documents.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "role list",
         "x-rtk-json-capability": "cli.json.role.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -37034,7 +36928,6 @@
         },
         "summary": "Replace effective authority under governance checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "role replace-authority",
         "x-rtk-json-capability": "cli.json.role.replace-authority",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -37282,7 +37175,6 @@
         },
         "summary": "Launch an agent with scoped per-process secret mounts.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "run",
         "x-rtk-json-capability": "cli.json.run",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -37520,7 +37412,6 @@
         },
         "summary": "Inspect a handle and its allowed uses, never its value.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret get",
         "x-rtk-json-capability": "cli.json.secret.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -37747,7 +37638,6 @@
         },
         "summary": "List canonical non-secret handles.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret ls",
         "x-rtk-json-capability": "cli.json.secret.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -37990,7 +37880,6 @@
         },
         "summary": "Change secret policy using a signed controller statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret policy",
         "x-rtk-json-capability": "cli.json.secret.policy",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -38244,7 +38133,6 @@
         },
         "summary": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret put",
         "x-rtk-json-capability": "cli.json.secret.put",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -38498,7 +38386,6 @@
         },
         "summary": "Relay a handle with policy intersection and budget transfer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret relay",
         "x-rtk-json-capability": "cli.json.secret.relay",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -38752,7 +38639,6 @@
         },
         "summary": "Reserve a sequenced secret-budget slice.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret reserve",
         "x-rtk-json-capability": "cli.json.secret.reserve",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -39006,7 +38892,6 @@
         },
         "summary": "Propose a separated reveal; no value can be returned by this API.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret reveal",
         "x-rtk-json-capability": "cli.json.secret.reveal",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -39260,7 +39145,6 @@
         },
         "summary": "Revoke future secret use journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret revoke",
         "x-rtk-json-capability": "cli.json.secret.revoke",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -39514,7 +39398,6 @@
         },
         "summary": "Use a handle through an authorized bound or contained adapter.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "secret use",
         "x-rtk-json-capability": "cli.json.secret.use",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -39761,7 +39644,6 @@
         },
         "summary": "Create a space from a template and explicit policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space create",
         "x-rtk-json-capability": "cli.json.space.create",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -40025,7 +39907,6 @@
         },
         "summary": "Create a derived space with re-encrypted, attributed history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space fork",
         "x-rtk-json-capability": "cli.json.space.fork",
         "x-rtk-outcome-families": [
           "UnregisteredTarget",
@@ -40274,7 +40155,6 @@
         },
         "summary": "Read a visible space and its earned label.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space get",
         "x-rtk-json-capability": "cli.json.space.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -40510,7 +40390,6 @@
         },
         "summary": "Propose an invitation to a known principal.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space invite",
         "x-rtk-json-capability": "cli.json.space.invite",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -40751,7 +40630,6 @@
         },
         "summary": "Leave a space, reporting pending removal honestly.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space leave",
         "x-rtk-json-capability": "cli.json.space.leave",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -40983,7 +40861,6 @@
         },
         "summary": "List spaces visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space list",
         "x-rtk-json-capability": "cli.json.space.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -41219,7 +41096,6 @@
         },
         "summary": "Remove a principal under membership policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space remove",
         "x-rtk-json-capability": "cli.json.space.remove",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -41460,7 +41336,6 @@
         },
         "summary": "Sequence a space policy change under its generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space update",
         "x-rtk-json-capability": "cli.json.space.update",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -41692,7 +41567,6 @@
         },
         "summary": "Read retained register history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state history",
         "x-rtk-json-capability": "cli.json.state.history",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -41919,7 +41793,6 @@
         },
         "summary": "Read a current register value.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state get",
         "x-rtk-json-capability": "cli.json.state.read",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -42153,7 +42026,6 @@
         },
         "summary": "Stream register updates over SSE.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state watch",
         "x-rtk-json-capability": "cli.json.state.watch",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -42385,7 +42257,6 @@
         },
         "summary": "Write a register with compare-and-set semantics.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "state set",
         "x-rtk-json-capability": "cli.json.state.write",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -42622,7 +42493,6 @@
         },
         "summary": "Instantiate a space template after policy checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "template apply",
         "x-rtk-json-capability": "cli.json.template.apply",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -42854,7 +42724,6 @@
         },
         "summary": "Read a capability-identified template.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "template get",
         "x-rtk-json-capability": "cli.json.template.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -43081,7 +42950,6 @@
         },
         "summary": "List available space templates.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "template list",
         "x-rtk-json-capability": "cli.json.template.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -43313,7 +43181,6 @@
         },
         "summary": "Create a thread with a sealed title.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space thread create",
         "x-rtk-json-capability": "cli.json.thread.create",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -43546,7 +43413,6 @@
         },
         "summary": "Follow a thread for local delivery.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space thread follow",
         "x-rtk-json-capability": "cli.json.thread.follow",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -43774,7 +43640,6 @@
         },
         "summary": "List visible threads in a space.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space thread list",
         "x-rtk-json-capability": "cli.json.thread.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -44006,7 +43871,6 @@
         },
         "summary": "Stop following a thread.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "space thread unfollow",
         "x-rtk-json-capability": "cli.json.thread.unfollow",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -44243,7 +44107,6 @@
         },
         "summary": "Bootstrap identity, recovery ceremony and a solo space.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "up",
         "x-rtk-json-capability": "cli.json.up",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -44475,7 +44338,6 @@
         },
         "summary": "Read a webhook declaration and verification state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "webhook get",
         "x-rtk-json-capability": "cli.json.webhook.get",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -44702,7 +44564,6 @@
         },
         "summary": "List visible webhook registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "webhook list",
         "x-rtk-json-capability": "cli.json.webhook.list",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -44935,7 +44796,6 @@
         },
         "summary": "Deliberately redrive a dead-lettered event after all gates are rechecked.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "webhook redrive",
         "x-rtk-json-capability": "cli.json.webhook.redrive",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -45170,7 +45030,6 @@
         },
         "summary": "Register a webhook with its origin, effect stance and approval.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "webhook register",
         "x-rtk-json-capability": "cli.json.webhook.register",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -45405,7 +45264,6 @@
         },
         "summary": "Remove a webhook registration journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "webhook remove",
         "x-rtk-json-capability": "cli.json.webhook.remove",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -45640,7 +45498,6 @@
         },
         "summary": "Rotate signing material with queued-event overlap and origin revalidation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "webhook rotate",
         "x-rtk-json-capability": "cli.json.webhook.rotate",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
@@ -45875,7 +45732,6 @@
         },
         "summary": "Reverify sink control at its origin under network policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-cli": "webhook verify",
         "x-rtk-json-capability": "cli.json.webhook.verify",
         "x-rtk-outcome-families": [
           "TargetUnavailable",
