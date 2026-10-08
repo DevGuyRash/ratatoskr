@@ -18,6 +18,17 @@ pub struct FakeStore {
     retention: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
+impl FakeStore {
+    pub fn retention_dates(&self) -> Vec<String> {
+        self.retention
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, until)| until.clone())
+            .collect()
+    }
+}
+
 pub async fn fake_s3() -> (
     String,
     FakeStore,

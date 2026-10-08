@@ -2,7 +2,7 @@
 
 use rtk_proto::{BrokerId, DedupKey, EntryHash, Scope};
 use rtk_store::{AppendOutcome, JournalStore, ObjectJournalStore, StoreError};
-use rtk_types::{Generation, SpaceId};
+use rtk_types::{DurationMs, Generation, SpaceId, Timestamp};
 
 // These scenarios exercise process-global storage failpoints. Do not let one scenario
 // inject its crash window into another scenario's independent HTTP fixture.
@@ -297,4 +297,39 @@ proptest::proptest! {
             Ok(())
         })?;
     }
+}
+
+#[tokio::test]
+async fn qualified_object_retention_uses_the_injected_clock() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_700_000_000_000,
+    )));
+    let journal = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let first = state.retention_dates();
+    clock.advance(DurationMs::from_millis(86_400_000));
+    journal
+        .advance_generation(
+            Scope::Deployment,
+            Generation(1),
+            BrokerId::from_bytes([4; 32]),
+        )
+        .await
+        .unwrap();
+    let later = state.retention_dates();
+    assert!(
+        later.iter().any(|date| !first.contains(date)),
+        "retention header did not follow the injected clock"
+    );
+    task.abort();
+    let _ = task.await;
 }
