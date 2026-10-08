@@ -19,6 +19,9 @@ pub const APPROVAL_CEREMONY_LIFETIME: DurationMs = DurationMs::from_millis(600_0
 pub struct ProvisionApprovalKey {
     pub principal: PrincipalId,
     pub accountable_operator: PrincipalId,
+    /// Signed deployment declarations; these are not hardware attestation.
+    pub operator_separation: rtk_types::ControllerSeparation,
+    pub keys_on_agent_host: bool,
 }
 pub fn approval_key_name(principal: PrincipalId) -> String {
     format!("rtk-authority.approval.{principal}")
@@ -161,9 +164,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     pub async fn provision_approval_key(
         &self,
         command: Signed<OperatorCommand<ProvisionApprovalKey>>,
+        rng: &mut dyn rtk_crypto::Rng,
     ) -> Result<VerifyingKey> {
         let mut tx = self.db.begin().await?;
         let request = self.operator(&command, &mut tx).await?;
+        if request.operator_separation != rtk_types::ControllerSeparation::Cc1 {
+            return Err(Error::Refused(Outcome::SeparationRequired));
+        }
+        if request.keys_on_agent_host {
+            return Err(denied());
+        }
         let operator: PrincipalRecord = self
             .db
             .read(key("principal", &request.accountable_operator)?)
@@ -184,6 +194,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let keys = self.keys.clone();
         let name = approval_key_name(request.principal);
+        let mut seed = zeroize::Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        let mut rng = rtk_crypto::SeededRng::from_seed(*seed);
         let public = self
             .compute
             .submit(move || -> Result<_> {
@@ -193,11 +206,42 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     }
                     return Ok(key.verifying_key());
                 }
-                let key = SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::Controller);
+                let key = SigningKey::generate(&mut rng, KeyClass::Controller);
                 keys.put_signing_key(&name, &key)?;
                 Ok(key.verifying_key())
             })?
             .await??;
+        let operator_key = operator
+            .enrollment
+            .credential
+            .statement
+            .controller_set
+            .as_ref()
+            .and_then(|set| set.keys().first())
+            .cloned()
+            .ok_or_else(missing)?;
+        let default_set = rtk_identity::default_org_managed_set([
+            rtk_identity::ControllerKeyInfo {
+                key: rtk_proto::KeyMaterial::Ed25519(public),
+                separation: rtk_types::ControllerSeparation::Cc1,
+                on_agent_host: false,
+            },
+            rtk_identity::ControllerKeyInfo {
+                key: operator_key,
+                separation: request.operator_separation,
+                on_agent_host: request.keys_on_agent_host,
+            },
+            rtk_identity::ControllerKeyInfo {
+                key: rtk_proto::KeyMaterial::Ed25519(self.config.org_recovery_controller),
+                separation: rtk_types::ControllerSeparation::Cc1,
+                on_agent_host: false,
+            },
+        ])?;
+        tx.changes.push(
+            self.db
+                .change(key("org-controller-set", &request.principal)?, &default_set)
+                .await?,
+        );
         tx.changes.push(
             self.db
                 .change(key("approval-key", &request.principal)?, &public)
@@ -213,6 +257,30 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         );
         self.db.commit(tx).await?;
         Ok(public)
+    }
+    pub async fn org_managed_controllers(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<rtk_proto::ControllerSet> {
+        self.db.sync().await?;
+        self.db
+            .read(key("org-controller-set", &principal)?)
+            .await?
+            .ok_or_else(missing)
+    }
+    pub(crate) async fn validate_org_managed_plan(
+        &self,
+        plan: &crate::EnrollmentPlan,
+    ) -> Result<()> {
+        let expected: rtk_proto::ControllerSet = self
+            .db
+            .read(key("org-controller-set", &plan.principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        if plan.controllers.as_ref() != Some(&expected) {
+            return Err(denied());
+        }
+        Ok(())
     }
     pub(crate) async fn ceremony(
         &self,

@@ -38,29 +38,22 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let security = reviewer.credential.statement.principal_id;
     let subject = PrincipalId::from_bytes([4; 16]);
     let service = a
-        .provision_approval_key(f.command(ProvisionApprovalKey {
-            principal: subject,
-            accountable_operator: operator,
-        }))
+        .provision_approval_key(
+            f.command(ProvisionApprovalKey {
+                principal: subject,
+                accountable_operator: operator,
+                operator_separation: ControllerSeparation::Cc1,
+                keys_on_agent_host: false,
+            }),
+            &mut f.rng,
+        )
         .await
         .unwrap();
-    let operator_key = SigningKey::generate(&mut f.rng, KeyClass::Controller);
-    let recovery = SigningKey::generate(&mut f.rng, KeyClass::Controller);
+    let operator_key = f.controllers[&operator][0].clone();
     let mut plan = f.plan(4, PrincipalKind::Agent);
     plan.credential_expiry = f.config.statement.authority.expiry;
-    plan.controllers = Some(
-        ControllerSet::new(
-            1,
-            vec![
-                KeyMaterial::Ed25519(service),
-                KeyMaterial::Ed25519(operator_key.verifying_key()),
-                KeyMaterial::Ed25519(recovery.verifying_key()),
-            ],
-            1,
-            2,
-        )
-        .unwrap(),
-    );
+    plan.controllers = Some(a.org_managed_controllers(subject).await.unwrap());
+    assert_eq!(plan.controllers.as_ref().unwrap().keys().len(), 3);
     let issued = a
         .issue_ticket(
             f.command(IssueTicket {

@@ -60,6 +60,8 @@ impl Fixture {
                 operators: vec![operator.verifying_key()],
                 feed_readers: vec![feed_reader.verifying_key()],
                 security_owners: vec![PrincipalId::from_bytes([3; 16])],
+                org_recovery_controller: SigningKey::generate(&mut rng, KeyClass::Controller)
+                    .verifying_key(),
                 reidentification_threshold: 1,
                 authority: IdentityAuthorityKeyCertificate::sign(
                     org,
@@ -198,13 +200,41 @@ impl Fixture {
             recovery_key: None,
         }
     }
+    pub async fn org_plan<P: JournalApplier, J: JournalStore>(
+        &mut self,
+        a: &Authority<P, J, MemoryKeyStore>,
+        n: u8,
+    ) -> EnrollmentPlan {
+        let accountable_operator = PrincipalId::from_bytes([250; 16]);
+        if a.principal(accountable_operator).await.is_err() {
+            self.enroll(a, 250, PrincipalKind::Human).await;
+        }
+        let mut plan = self.plan(n, PrincipalKind::Agent);
+        a.provision_approval_key(
+            self.command(ProvisionApprovalKey {
+                principal: plan.principal,
+                accountable_operator,
+                operator_separation: ControllerSeparation::Cc1,
+                keys_on_agent_host: false,
+            }),
+            &mut self.rng,
+        )
+        .await
+        .unwrap();
+        plan.controllers = Some(a.org_managed_controllers(plan.principal).await.unwrap());
+        plan
+    }
     pub async fn enroll<P: JournalApplier, J: JournalStore>(
         &mut self,
         a: &Authority<P, J, MemoryKeyStore>,
         n: u8,
         kind: PrincipalKind,
     ) -> (EnrollmentResult, SigningKey) {
-        let plan = self.plan(n, kind);
+        let plan = if kind == PrincipalKind::Human {
+            self.plan(n, kind)
+        } else {
+            Box::pin(self.org_plan(a, n)).await
+        };
         let mode = if kind == PrincipalKind::Human {
             EnrollmentMode::HumanFirstDevice
         } else {
@@ -263,7 +293,7 @@ impl Fixture {
             working_controller: working.verifying_key(),
             recovery_controller: recovery_controller.verifying_key(),
             recovery_key: recovery.verifying_key(),
-            credential_expiry: self.clock.now().saturating_add(DurationMs::from_days(365)),
+            credential_expiry: self.config.statement.authority.expiry,
         };
         let proposal = value.proposal(ticket).unwrap();
         let confirmation = Signed::sign(

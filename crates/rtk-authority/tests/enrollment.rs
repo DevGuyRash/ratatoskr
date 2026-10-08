@@ -35,6 +35,57 @@ async fn human_ticket_refuses_operator_controller_and_recovery_keys() {
 }
 
 #[tokio::test]
+async fn org_managed_ticket_requires_the_provisioned_three_key_set() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let mut plan = f.plan(55, PrincipalKind::Agent);
+    let (operator, _) = f.enroll(&a, 54, PrincipalKind::Human).await;
+    assert_eq!(
+        a.provision_approval_key(
+            f.command(ProvisionApprovalKey {
+                principal: plan.principal,
+                accountable_operator: operator.credential.statement.principal_id,
+                operator_separation: ControllerSeparation::Cc3,
+                keys_on_agent_host: false,
+            }),
+            &mut f.rng
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::SeparationRequired
+    );
+    plan.controllers = Some(
+        ControllerSet::new(
+            1,
+            vec![KeyMaterial::Ed25519(
+                SigningKey::generate(&mut f.rng, KeyClass::Controller).verifying_key(),
+            )],
+            1,
+            1,
+        )
+        .unwrap(),
+    );
+    assert!(
+        a.issue_ticket(
+            f.command(IssueTicket {
+                plan,
+                mode: EnrollmentMode::OrgManaged,
+                lifetime: DurationMs::from_hours(1)
+            }),
+            &mut f.rng
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
 async fn human_keys_are_bound_to_device_proof_and_ceremony() {
     let mut f = Fixture::new();
     let a = f
@@ -312,7 +363,7 @@ async fn expired_enrollment_ticket_is_refused() {
             Arc::new(SqliteJournalStore::in_memory().unwrap()),
         )
         .await;
-    let plan = f.plan(9, PrincipalKind::Agent);
+    let plan = f.org_plan(&a, 9).await;
     let command = f.command(IssueTicket {
         plan,
         mode: EnrollmentMode::OrgManaged,
@@ -346,7 +397,7 @@ async fn wrong_possession_proof_does_not_consume_ticket_and_replay_is_refused() 
             Arc::new(SqliteJournalStore::in_memory().unwrap()),
         )
         .await;
-    let plan = f.plan(7, PrincipalKind::Agent);
+    let plan = f.org_plan(&a, 7).await;
     let principal = plan.principal;
     let issued = a
         .issue_ticket(
@@ -417,7 +468,7 @@ async fn root_authorized_rotation_fences_old_service_configuration() {
     .unwrap();
     f.config = Signed::sign(config, &f.root_signer).unwrap();
     let current = f.open(p, j).await;
-    let plan = f.plan(6, PrincipalKind::Agent);
+    let plan = f.org_plan(&current, 6).await;
     let command = f.command(IssueTicket {
         plan,
         mode: EnrollmentMode::OrgManaged,

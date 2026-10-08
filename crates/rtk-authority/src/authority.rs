@@ -30,6 +30,8 @@ pub struct OrgConfiguration {
     /// Broker keys permitted to consume the private replication feed.
     pub feed_readers: Vec<VerifyingKey>,
     pub security_owners: Vec<PrincipalId>,
+    /// Offline org recovery controller, provisioned separately from agent hosts.
+    pub org_recovery_controller: VerifyingKey,
     /// Number of distinct configured operators attesting the out-of-band re-identification.
     pub reidentification_threshold: u8,
     pub authority: IdentityAuthorityKeyCertificate,
@@ -447,6 +449,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         self.validate_plan(&request.plan)?;
+        if request.mode == EnrollmentMode::OrgManaged {
+            self.validate_org_managed_plan(&request.plan).await?;
+        }
         if self
             .db
             .raw(key("reissue", &request.plan.principal)?)
@@ -588,6 +593,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await??;
         record = record_back;
         let certificate = if record.ticket.mode == EnrollmentMode::OrgManaged {
+            self.validate_org_managed_plan(&record.plan).await?;
             let cert = record.ticket.certificate_template(
                 &claim,
                 record.plan.principal,
