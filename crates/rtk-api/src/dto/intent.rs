@@ -158,15 +158,8 @@ pub struct BoundUseInput {
 }
 
 /// Policy rules supported by the custodian; no caller-supplied patterns or schema references.
-// The remote derives retain one variant grammar while the Deserialize implementations
-// require JSON objects; serde's default internally tagged decoder also accepts arrays.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    remote = "Self",
-    tag = "kind",
-    rename_all = "kebab-case",
-    deny_unknown_fields
-)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SecretParameterRule {
     Integer { min: i64, max: i64 },
     Text { max_bytes: u32 },
@@ -174,19 +167,26 @@ pub enum SecretParameterRule {
     Boolean {},
 }
 
-impl Serialize for SecretParameterRule {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
 impl<'de> Deserialize<'de> for SecretParameterRule {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "SecretParameterRule",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            Integer { min: i64, max: i64 },
+            Text { max_bytes: u32 },
+            Enumeration { values: Vec<String> },
+            Boolean {},
+        }
         let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
         if !json.get().trim_start().starts_with('{') {
             return Err(serde::de::Error::custom("expected a tagged object"));
         }
-        Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -200,13 +200,8 @@ pub struct ContainedUseInput {
     pub rate: SecretUseRate,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    remote = "Self",
-    tag = "kind",
-    rename_all = "kebab-case",
-    deny_unknown_fields
-)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ContainedForm {
     HttpHeader { name: String },
     HttpBasic {},
@@ -216,30 +211,34 @@ pub enum ContainedForm {
     Stdin {},
 }
 
-impl Serialize for ContainedForm {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
 impl<'de> Deserialize<'de> for ContainedForm {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "ContainedForm",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            HttpHeader { name: String },
+            HttpBasic {},
+            FormFill { field: String },
+            Env { name: String },
+            File { path: String },
+            Stdin {},
+        }
         let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
         if !json.get().trim_start().starts_with('{') {
             return Err(serde::de::Error::custom("expected a tagged object"));
         }
-        Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    remote = "Self",
-    tag = "kind",
-    rename_all = "kebab-case",
-    deny_unknown_fields
-)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SecretDestination {
     Origin {
         origin: String,
@@ -255,19 +254,33 @@ pub enum SecretDestination {
     },
 }
 
-impl Serialize for SecretDestination {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
 impl<'de> Deserialize<'de> for SecretDestination {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "SecretDestination",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            Origin {
+                origin: String,
+                method: Option<String>,
+                path_prefix: Option<String>,
+            },
+            Executable {
+                #[serde(with = "hex32")]
+                digest: [u8; 32],
+                /// Exact permitted argument vector, including order.
+                arguments: Vec<String>,
+            },
+        }
         let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
         if !json.get().trim_start().starts_with('{') {
             return Err(serde::de::Error::custom("expected a tagged object"));
         }
-        Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -283,32 +296,33 @@ pub struct VeiledUseInput {
     pub arguments: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    remote = "Self",
-    tag = "kind",
-    rename_all = "kebab-case",
-    deny_unknown_fields
-)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum VeiledForm {
     Env { name: String },
     File { path: String },
     Stdin {},
 }
 
-impl Serialize for VeiledForm {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
 impl<'de> Deserialize<'de> for VeiledForm {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "VeiledForm",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            Env { name: String },
+            File { path: String },
+            Stdin {},
+        }
         let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
         if !json.get().trim_start().starts_with('{') {
             return Err(serde::de::Error::custom("expected a tagged object"));
         }
-        Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -321,13 +335,8 @@ pub struct SecretUseRate {
     pub per: DurationMs,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    remote = "Self",
-    tag = "mode",
-    rename_all = "kebab-case",
-    deny_unknown_fields
-)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SecretBudgetInput {
     None {},
     Sequenced {
@@ -339,19 +348,30 @@ pub enum SecretBudgetInput {
     },
 }
 
-impl Serialize for SecretBudgetInput {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
 impl<'de> Deserialize<'de> for SecretBudgetInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "SecretBudgetInput",
+            tag = "mode",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            None {},
+            Sequenced {
+                uses: u64,
+            },
+            Partitioned {
+                uses: u64,
+                slices: Vec<SecretBudgetSlice>,
+            },
+        }
         let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
         if !json.get().trim_start().starts_with('{') {
             return Err(serde::de::Error::custom("expected a tagged object"));
         }
-        Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
 }

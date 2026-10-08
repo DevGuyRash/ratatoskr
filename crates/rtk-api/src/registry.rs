@@ -377,10 +377,30 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
 // Keep arguments as JSON so serde's buffered enum decoder cannot admit numeric tags.
 // RawValue also preserves duplicate fields for the operation's decoder to reject.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct RequestEnvelope {
+    #[serde(deserialize_with = "operation_name")]
     pub operation: OperationId,
     pub arguments: Box<serde_json::value::RawValue>,
+}
+
+fn operation_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<OperationId, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(serde::de::Error::custom)
+}
+
+impl<'de> Deserialize<'de> for RequestEnvelope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a request object"));
+        }
+        Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl RequestEnvelope {
@@ -446,7 +466,7 @@ macro_rules! catalogue {
         pub enum Request { $(#[serde(rename = $id)] $name($req),)+ }
         impl<'de> Deserialize<'de> for Request {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                RequestEnvelope::deserialize(deserializer)?.decode().map_err(serde::de::Error::custom)
+                <RequestEnvelope as Deserialize>::deserialize(deserializer)?.decode().map_err(serde::de::Error::custom)
             }
         }
         impl Request {

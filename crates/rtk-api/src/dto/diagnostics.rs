@@ -367,7 +367,7 @@ pub enum PreflightAction {
 impl<'de> Deserialize<'de> for PreflightAction {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::{OperationId, registry::RequestEnvelope};
-        let envelope = RequestEnvelope::deserialize(deserializer)?;
+        let envelope = <RequestEnvelope as Deserialize>::deserialize(deserializer)?;
         let arguments = envelope.arguments.get();
         match envelope.operation {
             OperationId::MessageSend => serde_json::from_str(arguments).map(Self::Send),

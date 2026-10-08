@@ -34,7 +34,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `rtk-net` persists local gateway-key checkpoints and ACME credentials as JSON; `xtask` reads `cargo metadata`.
 - **Alternatives considered:** `simd-json` (more `unsafe`, no need for its speed); a first-party JSON parser (rejected by P16: a complex format).
 - **Attack surface:** privileged position — parses untrusted JSON on the gateway, local API and MCP surfaces; unsafe/native — 14 `unsafe` sites and a build script; reachable code — the whole parser, fuzzed upstream; recursion is limited by default (keep `unbounded_depth` off); publishers — 4 crates beneath it, dtolnay; maintenance — very active; ownership — serde-rs project.
-- **Features:** `default-features = false`; `std`.
+- **Features:** `default-features = false`; `std`; `rtk-api` also enables `raw_value` to preserve argument JSON and duplicate fields until the operation-specific decoder handles them.
 
 ### `serde_bytes`
 

@@ -121,6 +121,22 @@ fn tagged_policy_variants_require_objects_and_string_tags_on_every_decode_path()
 }
 
 #[test]
+fn direct_deserialize_calls_cannot_bypass_tagged_object_checks() {
+    use rtk_api::dto::{
+        ContainedForm, SecretBudgetInput, SecretDestination, SecretParameterRule, VeiledForm,
+    };
+    use serde::Deserialize;
+    assert!(SecretBudgetInput::deserialize(json!(["sequenced", 5])).is_err());
+    assert!(SecretParameterRule::deserialize(json!(["boolean"])).is_err());
+    assert!(ContainedForm::deserialize(json!(["http-basic"])).is_err());
+    assert!(
+        SecretDestination::deserialize(json!(["origin", "https://example.test", null, null]))
+            .is_err()
+    );
+    assert!(VeiledForm::deserialize(json!(["stdin"])).is_err());
+}
+
+#[test]
 fn fieldless_policy_variants_refuse_unknown_members() {
     for kind in ["http-basic", "stdin"] {
         let mut policy = policy();
@@ -154,6 +170,32 @@ fn dispatch_preserves_duplicate_field_rejection_and_accepts_either_envelope_orde
         let envelope = format!(r#"{{"arguments":{args},"operation":"{id}"}}"#);
         assert!(Request::from_json(envelope.as_bytes()).is_err());
         assert!(serde_json::from_str::<Request>(&envelope).is_err());
+    }
+}
+
+#[test]
+fn dispatch_envelopes_require_objects_and_operation_strings() {
+    let (_, args) = inputs(policy()).remove(0);
+    for envelope in [
+        json!(["secret.put", args]),
+        json!({"operation":{"secret.put":null},"arguments":args}),
+        json!({"operation":0,"arguments":args}),
+    ] {
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        assert!(Request::from_json(&bytes).is_err(), "{envelope}");
+        assert!(
+            serde_json::from_slice::<Request>(&bytes).is_err(),
+            "{envelope}"
+        );
+        assert!(
+            serde_json::from_value::<rtk_api::dto::PreflightAction>(envelope.clone()).is_err(),
+            "{envelope}"
+        );
+        check_input(
+            "preflight",
+            &json!({"action":envelope,"cached_only":false}),
+            false,
+        );
     }
 }
 
