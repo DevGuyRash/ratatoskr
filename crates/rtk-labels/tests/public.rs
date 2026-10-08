@@ -1299,12 +1299,15 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         )
         .unwrap();
     let mut replayed = DisclosureLedger::new(space);
+    let mut replayed_history = hist.clone();
     replayed
         .replay(
             rtk_proto::EvidenceEvent::Attempt(Box::new(event.clone())),
             Seq(7),
+            &mut replayed_history,
         )
         .unwrap();
+    assert_eq!(replayed_history, hist);
     assert_eq!(
         replayed.entry(ledger_id).unwrap().state(),
         DisclosureState::Possible
@@ -1997,8 +2000,13 @@ fn replay_rejects_mismatched_outcomes_and_terminal_transitions() {
     let attempt = event.record().statement.clone();
     let id = event.disclosure().unwrap().statement.ledger_id;
     let mut replayed = DisclosureLedger::new(space);
+    let mut history = LabelHistory::new();
     replayed
-        .replay(EvidenceEvent::Attempt(Box::new(event)), Seq(1))
+        .replay(
+            EvidenceEvent::Attempt(Box::new(event)),
+            Seq(1),
+            &mut history,
+        )
         .unwrap();
     let outcome = OutcomeRecord {
         attempt_id: attempt.attempt_id,
@@ -2012,15 +2020,18 @@ fn replay_rejects_mismatched_outcomes_and_terminal_transitions() {
         disclosure_state: Some(DisclosureState::Acknowledged),
     };
     let before = replayed.clone();
+    let history_before = history.clone();
     assert!(
         replayed
             .replay(
                 EvidenceEvent::Outcome(Signed::sign(outcome.clone(), &key).unwrap()),
-                Seq(2)
+                Seq(2),
+                &mut history,
             )
             .is_err()
     );
     assert_eq!(replayed, before);
+    assert_eq!(history, history_before);
     let good = OutcomeRecord {
         effect_id: attempt.effect_id,
         ..outcome
@@ -2029,6 +2040,7 @@ fn replay_rejects_mismatched_outcomes_and_terminal_transitions() {
         .replay(
             EvidenceEvent::Outcome(Signed::sign(good.clone(), &key).unwrap()),
             Seq(2),
+            &mut history,
         )
         .unwrap();
     assert_eq!(
@@ -2041,15 +2053,18 @@ fn replay_rejects_mismatched_outcomes_and_terminal_transitions() {
         ..good
     };
     let before = replayed.clone();
+    let history_before = history.clone();
     assert!(
         replayed
             .replay(
                 EvidenceEvent::Outcome(Signed::sign(rejected, &key).unwrap()),
-                Seq(3)
+                Seq(3),
+                &mut history,
             )
             .is_err()
     );
     assert_eq!(replayed, before);
+    assert_eq!(history, history_before);
 }
 
 #[test]
@@ -2103,13 +2118,20 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
         rtk_types::Outcome::Fenced
     );
     assert_eq!(live, before);
+    let mut replayed_history = history.clone();
     live.start(id, &mut history, policy_generation, a.time)
         .unwrap();
     let mut replayed = DisclosureLedger::new(space);
     replayed
-        .replay(EvidenceEvent::Attempt(Box::new(event)), Seq(1))
+        .replay(
+            EvidenceEvent::Attempt(Box::new(event)),
+            Seq(1),
+            &mut replayed_history,
+        )
         .unwrap();
     assert_eq!(live, replayed);
+    assert_eq!(history, replayed_history);
+    assert!(replayed_history.render().contains("possibly delivered"));
     for (status, state) in [
         (OutcomeStatus::Done, DisclosureState::Acknowledged),
         (OutcomeStatus::Done, DisclosureState::EndpointClaimed),
@@ -2118,6 +2140,8 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
     ] {
         let mut live = live.clone();
         let mut replayed = replayed.clone();
+        let mut history = history.clone();
+        let mut replayed_history = replayed_history.clone();
         let record = Signed::sign(
             OutcomeRecord {
                 attempt_id: a.attempt_id,
@@ -2143,13 +2167,18 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                 position: Seq(2),
                 independent: true,
             },
-            &mut history.clone(),
+            &mut history,
         )
         .unwrap();
         replayed
-            .replay(EvidenceEvent::Outcome(record), Seq(2))
+            .replay(
+                EvidenceEvent::Outcome(record),
+                Seq(2),
+                &mut replayed_history,
+            )
             .unwrap();
         assert_eq!(live, replayed);
+        assert_eq!(history, replayed_history);
         for resolution in [
             Resolution::ConfirmedDone,
             Resolution::ConfirmedNotDone,
@@ -2175,6 +2204,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
             assert_eq!(live, before);
             assert_eq!(check.is_ok(), state == DisclosureState::Possible);
             let mut reconciled_history = history.clone();
+            let mut restored_history = replayed_history.clone();
             let applied = live.reconcile(
                 rec.clone(),
                 &key.verifying_key(),
@@ -2184,9 +2214,14 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                 },
                 &mut reconciled_history,
             );
-            let restored = replayed.replay(EvidenceEvent::Reconciliation(rec.clone()), Seq(3));
+            let restored = replayed.replay(
+                EvidenceEvent::Reconciliation(rec.clone()),
+                Seq(3),
+                &mut restored_history,
+            );
             assert_eq!(applied, restored);
             assert_eq!(live, replayed);
+            assert_eq!(reconciled_history, restored_history);
             if state == DisclosureState::Possible {
                 let rendered = reconciled_history.render();
                 match resolution {
@@ -2212,10 +2247,15 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                 );
                 assert!(
                     replayed
-                        .replay(EvidenceEvent::Reconciliation(rec), Seq(4))
+                        .replay(
+                            EvidenceEvent::Reconciliation(rec),
+                            Seq(4),
+                            &mut restored_history
+                        )
                         .is_err()
                 );
                 assert_eq!(live, replayed);
+                assert_eq!(reconciled_history, restored_history);
             } else {
                 assert_eq!(reconciled_history, history);
             }
@@ -2261,10 +2301,15 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
     );
     assert!(
         replayed
-            .replay(EvidenceEvent::Reconciliation(mismatched), Seq(2))
+            .replay(
+                EvidenceEvent::Reconciliation(mismatched),
+                Seq(2),
+                &mut replayed_history
+            )
             .is_err()
     );
     assert_eq!(live, replayed);
+    assert_eq!(history, replayed_history);
 }
 
 #[test]

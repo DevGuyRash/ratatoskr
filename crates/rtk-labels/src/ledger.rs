@@ -134,7 +134,11 @@ impl LedgerEntry {
         }
         Ok(next)
     }
-    fn apply_outcome(&mut self, r: &OutcomeRecord) -> Result<DisclosureState, Error> {
+    fn apply_outcome(
+        &mut self,
+        r: &OutcomeRecord,
+        history: &mut LabelHistory,
+    ) -> Result<(), Error> {
         let next = self.outcome_state(r)?;
         self.state = next;
         self.policy_generation = None;
@@ -142,7 +146,20 @@ impl LedgerEntry {
         if next != DisclosureState::Possible {
             self.final_at = Some(r.time);
         }
-        Ok(next)
+        if self.intent.host_operated
+            && matches!(
+                next,
+                DisclosureState::Acknowledged | DisclosureState::EndpointClaimed
+            )
+        {
+            history.mark(ExposureMark {
+                ledger: self.intent.ledger_id,
+                object: self.intent.object.clone(),
+                time: r.time,
+                possible: false,
+            });
+        }
+        Ok(())
     }
     fn reconciliation_state(&self, r: &ReconciliationRecord) -> Result<DisclosureState, Error> {
         if self.state != DisclosureState::Possible
@@ -162,11 +179,29 @@ impl LedgerEntry {
             Resolution::Abandoned => DisclosureState::Possible,
         })
     }
-    fn apply_reconciliation(&mut self, r: &ReconciliationRecord) -> Result<(), Error> {
+    fn apply_reconciliation(
+        &mut self,
+        r: &ReconciliationRecord,
+        history: &mut LabelHistory,
+    ) -> Result<(), Error> {
         self.state = self.reconciliation_state(r)?;
         self.resolution = Some(r.resolution);
         self.final_at = Some(r.time);
         self.last_at = r.time;
+        if self.intent.host_operated {
+            match r.resolution {
+                Resolution::ConfirmedDone => history.mark(ExposureMark {
+                    ledger: self.intent.ledger_id,
+                    object: self.intent.object.clone(),
+                    time: r.time,
+                    possible: false,
+                }),
+                Resolution::ConfirmedNotDone => {
+                    history.not_occurred(self.intent.ledger_id, r.time);
+                }
+                Resolution::Abandoned => {}
+            }
+        }
         Ok(())
     }
     pub fn intent(&self) -> &DisclosureIntent {
@@ -374,7 +409,14 @@ impl DisclosureLedger {
     /// Replay a journal event after restore. Replay trusts the already-journaled event and does
     /// not rerun live expiry, label-generation, or disclosure-path gates. Record identity and
     /// state transitions are still checked. An attempt with no outcome is conservatively possible.
-    pub fn replay(&mut self, event: EvidenceEvent, position: Seq) -> Result<(), Error> {
+    /// Rebuild exposure history alongside the ledger, using the journaled attempt time for
+    /// possible exposures whose actual start time is unknown after a crash.
+    pub fn replay(
+        &mut self,
+        event: EvidenceEvent,
+        position: Seq,
+        history: &mut LabelHistory,
+    ) -> Result<(), Error> {
         self.position(position)?;
         match event {
             EvidenceEvent::Attempt(event) => {
@@ -395,6 +437,14 @@ impl DisclosureLedger {
                         Outcome::CasConflict,
                         "ledger intent already replayed",
                     ));
+                }
+                if intent.host_operated {
+                    history.mark(ExposureMark {
+                        ledger: intent.ledger_id,
+                        object: intent.object.clone(),
+                        time: attempt.time,
+                        possible: true,
+                    });
                 }
                 self.entries.insert(
                     intent.ledger_id,
@@ -417,7 +467,7 @@ impl DisclosureLedger {
                     .values_mut()
                     .find(|entry| entry.intent.attempt_id == outcome.attempt_id)
                     .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
-                entry.apply_outcome(&outcome)?;
+                entry.apply_outcome(&outcome, history)?;
             }
             EvidenceEvent::Reconciliation(record) => {
                 let reconciliation = record.statement.clone();
@@ -426,7 +476,7 @@ impl DisclosureLedger {
                     .values_mut()
                     .find(|entry| entry.intent.attempt_id == reconciliation.attempt_id)
                     .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
-                entry.apply_reconciliation(&reconciliation)?;
+                entry.apply_reconciliation(&reconciliation, history)?;
             }
             EvidenceEvent::ApprovalConsumption(_) => {}
         }
@@ -526,20 +576,7 @@ impl DisclosureLedger {
             .values_mut()
             .find(|e| e.intent.attempt_id == r.attempt_id)
             .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
-        let next = entry.apply_outcome(r)?;
-        if entry.intent.host_operated
-            && matches!(
-                next,
-                DisclosureState::Acknowledged | DisclosureState::EndpointClaimed
-            )
-        {
-            history.mark(ExposureMark {
-                ledger: entry.intent.ledger_id,
-                object: entry.intent.object.clone(),
-                time: r.time,
-                possible: false,
-            });
-        }
+        entry.apply_outcome(r, history)?;
         self.last_position = Some(position);
         Ok(())
     }
@@ -560,21 +597,7 @@ impl DisclosureLedger {
             .values_mut()
             .find(|e| e.intent.attempt_id == r.attempt_id)
             .ok_or_else(|| Error::new(Outcome::NotFound, "attempt"))?;
-        entry.apply_reconciliation(r)?;
-        if entry.intent.host_operated {
-            match r.resolution {
-                Resolution::ConfirmedDone => history.mark(ExposureMark {
-                    ledger: entry.intent.ledger_id,
-                    object: entry.intent.object.clone(),
-                    time: r.time,
-                    possible: false,
-                }),
-                Resolution::ConfirmedNotDone => {
-                    history.not_occurred(entry.intent.ledger_id, r.time);
-                }
-                Resolution::Abandoned => {}
-            }
-        }
+        entry.apply_reconciliation(r, history)?;
         self.last_position = Some(position);
         Ok(())
     }
