@@ -223,3 +223,33 @@ fn artifact_hashing_resolves_symlinks_and_rejects_nonfiles() {
     );
     assert!(listing(b"artifact").verify_artifact(dir.path()).is_err());
 }
+
+#[test]
+fn a_valid_hosted_record_does_not_qualify_a_local_pty() {
+    let artifact = tempfile::NamedTempFile::new().unwrap();
+    fs::write(artifact.path(), b"artifact").unwrap();
+    let listing = listing(b"artifact");
+    let mut record = release::qualification(&listing);
+    record.hosted = true;
+    record.signatures = vec![
+        rtk_kt::sign_tested_listing(&release::signer(80), &record).unwrap(),
+        rtk_kt::sign_tested_listing(&release::signer(81), &record).unwrap(),
+    ];
+    record.log_leaf = record.digest().unwrap().to_vec();
+    (record.checkpoint, record.inclusion_proof) =
+        release::logged(record.log_leaf.clone(), release::NOW, &[1, 2]);
+    record
+        .verify(
+            &release::signers(),
+            &release::witnesses(),
+            release::NOW,
+            DurationMs::from_hours(1),
+            release::ORIGIN,
+            &release::log_key().public_key(),
+        )
+        .unwrap();
+    assert!(matches!(
+        qualify(listing, artifact.path(), &record),
+        Err(AdapterError::EnvelopeMismatch)
+    ));
+}
