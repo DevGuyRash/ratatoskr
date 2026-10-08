@@ -66,15 +66,23 @@ fn egress_handles_secrets_burns_sizes_and_age_without_truncating() {
         );
     }
     let huge = "x".repeat(rtk_types::defaults::EGRESS_EVENT_MAX_SIZE as usize);
+    let error = FrozenEvent::egress(make(Content::Text(&huge), &no_burn), None)
+        .err()
+        .unwrap();
     assert_eq!(
-        FrozenEvent::egress(make(Content::Text(&huge), &no_burn), None)
-            .err()
-            .unwrap()
-            .outcome(),
+        error.outcome(),
         Outcome::BoundViolated {
             parameter: Param::EgressEventMaxSize
         }
     );
+    let rtk_proto::ControlPayload::Domain { name, body } =
+        error.skipped().unwrap().control().unwrap()
+    else {
+        panic!("missing skip report")
+    };
+    assert_eq!(name, "webhook.skipped");
+    let report: records::Skipped = rtk_codec::from_slice(&body).unwrap();
+    assert_eq!(report.reason, error.outcome());
     assert_eq!(
         huge.len(),
         rtk_types::defaults::EGRESS_EVENT_MAX_SIZE as usize

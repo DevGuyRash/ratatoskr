@@ -121,7 +121,8 @@ impl FrozenEvent {
         let text = match input.content {
             Content::Text(text) => {
                 if text.len() > defaults::EGRESS_EVENT_MAX_SIZE as usize {
-                    return Err(Error::bound(Param::EgressEventMaxSize));
+                    return Err(Error::bound(Param::EgressEventMaxSize)
+                        .with_skip(input.id.clone(), Some(input.message)));
                 }
                 text.to_owned()
             }
@@ -137,7 +138,8 @@ impl FrozenEvent {
             cloudevents::egress_event(input.id.as_str(), input.source, input.created, data)?;
         let mut bytes = Zeroizing::new(event.to_json()?);
         if bytes.len() > defaults::EGRESS_EVENT_MAX_SIZE as usize {
-            return Err(Error::bound(Param::EgressEventMaxSize));
+            return Err(Error::bound(Param::EgressEventMaxSize)
+                .with_skip(input.id.clone(), Some(input.message)));
         }
         let content_type = if let Some(recipient) = age_recipient {
             let encryptor =
@@ -158,6 +160,7 @@ impl FrozenEvent {
         } else {
             cloudevents::CONTENT_TYPE
         };
+        let id = input.id.clone();
         Self::freeze(
             input.id,
             bytes,
@@ -166,6 +169,7 @@ impl FrozenEvent {
             Some(input.message),
             Some(input.ledger),
         )
+        .map_err(|error| error.with_skip(id, Some(input.message)))
     }
     fn freeze(
         id: EventId,

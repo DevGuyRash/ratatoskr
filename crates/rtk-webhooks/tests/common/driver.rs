@@ -204,6 +204,11 @@ use rtk_env::Clock;
 /// SQLite is a local durability fixture; it is never relabeled as a production independent C3 store.
 pub struct TestHost {
     pub primary: SqlitePrimaryStore,
+    pub outbox: SqlitePrimaryStore,
+    pub declarations: Mutex<Vec<rtk_proto::ControlPayload>>,
+    pub receipts: Mutex<Vec<rtk_proto::ReceiptKind>>,
+    pub controls: Mutex<Vec<rtk_proto::ControlPayload>>,
+    seal_to: age::x25519::Recipient,
     pub evidence: SqliteJournalStore,
     pub authority: SqliteJournalStore,
     pub lease: SequencerLease,
@@ -213,6 +218,7 @@ pub struct TestHost {
     pub consent: Mutex<Option<Outcome>>,
     pub deny_after_journal: AtomicBool,
     pub details_unavailable: AtomicBool,
+    pub reports_unavailable: AtomicBool,
     pub current_unavailable: AtomicBool,
     pub fail_current_after_details: AtomicBool,
     pub burn_on_current: AtomicUsize,
@@ -226,10 +232,16 @@ impl TestHost {
     pub async fn new(compute: Arc<rtk_crypto::ComputePool>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
+        let outbox = SqlitePrimaryStore::open(dir.path().join("endpoint.db")).unwrap();
         let evidence = SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap();
         let authority = SqliteJournalStore::open(dir.path().join("authority.db")).unwrap();
         let lease = SequencerLease::new(Generation(1), BrokerId([1; 32]));
         primary.ensure_space(space()).await.unwrap();
+        outbox.ensure_space(space()).await.unwrap();
+        outbox
+            .advance_generation(space(), lease.generation, lease.holder)
+            .await
+            .unwrap();
         primary
             .advance_generation(space(), lease.generation, lease.holder)
             .await
@@ -244,6 +256,11 @@ impl TestHost {
             .unwrap();
         Self {
             primary,
+            outbox,
+            declarations: Mutex::new(Vec::new()),
+            receipts: Mutex::new(Vec::new()),
+            controls: Mutex::new(Vec::new()),
+            seal_to: age::x25519::Identity::generate().to_public(),
             evidence,
             authority,
             lease,
@@ -253,6 +270,7 @@ impl TestHost {
             consent: Mutex::new(None),
             deny_after_journal: AtomicBool::new(false),
             details_unavailable: AtomicBool::new(false),
+            reports_unavailable: AtomicBool::new(false),
             current_unavailable: AtomicBool::new(false),
             fail_current_after_details: AtomicBool::new(false),
             burn_on_current: AtomicUsize::new(0),
@@ -292,6 +310,17 @@ impl TestHost {
         .unwrap();
         tx.commit().await.unwrap();
     }
+    fn seal(&self, bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let encryptor =
+            age::Encryptor::with_recipients(std::iter::once(&self.seal_to as &dyn age::Recipient))
+                .unwrap();
+        let mut ciphertext = Vec::new();
+        let mut stream = encryptor.wrap_output(&mut ciphertext).unwrap();
+        stream.write_all(bytes).unwrap();
+        stream.finish().unwrap();
+        ciphertext
+    }
     pub async fn record_count(&self) -> u64 {
         self.evidence
             .head(Scope::Space(space()))
@@ -304,7 +333,13 @@ fn store_error(error: StoreError) -> Error {
     Error::new(error.outcome(), "test store")
 }
 impl RegistrationJournal for TestHost {
-    async fn declare(&self, config: &Config, _: &str, _: Option<&str>) -> Result<()> {
+    async fn declare(&self, declaration: &rtk_proto::ControlPayload) -> Result<()> {
+        let rtk_proto::ControlPayload::Domain { name, body } = declaration else {
+            panic!("domain declaration required")
+        };
+        assert_eq!(name, "webhook.declared");
+        let declared: records::Declared = rtk_codec::from_slice(body).unwrap();
+        let config = &declared.registration;
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(Error::new(Outcome::JournalUnavailable, "test unavailable"));
         }
@@ -316,11 +351,12 @@ impl RegistrationJournal for TestHost {
         tx.put(
             StateTable::Registers,
             DedupKey(rtk_crypto::sha256(config.id.as_bytes())),
-            rtk_codec::to_vec(config).unwrap(),
+            self.seal(&rtk_codec::to_vec(declaration).unwrap()),
         )
         .await
         .map_err(store_error)?;
         tx.commit().await.map_err(store_error)?;
+        self.declarations.lock().unwrap().push(declaration.clone());
         Ok(())
     }
     async fn remove(&self, event: &AuthorityEvent) -> Result<()> {
@@ -402,7 +438,7 @@ impl Host for TestHost {
         if let Some(job) = job {
             let payload = job.event();
             let key = DedupKey(rtk_crypto::sha256(payload.id().as_str().as_bytes()));
-            let mut tx = self.primary.sequenced(space(), self.lease).await.unwrap();
+            let mut tx = self.outbox.sequenced(space(), self.lease).await.unwrap();
             let bytes = rtk_codec::to_vec(&(payload.digest(), payload.bytes())).unwrap();
             if let Some(prior) = tx.get(StateTable::LedgerSlices, key).await.unwrap() {
                 assert_eq!(prior, bytes);
@@ -455,15 +491,28 @@ impl Host for TestHost {
             .map_err(store_error)?;
         let key = DedupKey(rtk_crypto::sha256(&rtk_codec::to_vec(observation).unwrap()));
         let item = tx
-            .append_ciphertext(key, vec![1, 2, 3])
+            .append_ciphertext(key, self.seal(&rtk_codec::to_vec(observation).unwrap()))
             .await
             .map_err(store_error)?;
         tx.commit().await.map_err(store_error)?;
         Ok(item.seq)
     }
-    async fn save(&self, job: &DeliveryJob) -> Result<()> {
+    async fn save(
+        &self,
+        job: &DeliveryJob,
+        receipt: Option<rtk_proto::ReceiptKind>,
+        control: Option<rtk_proto::ControlPayload>,
+    ) -> Result<()> {
+        if (receipt.is_some() || control.is_some())
+            && self.reports_unavailable.load(Ordering::SeqCst)
+        {
+            return Err(Error::new(
+                Outcome::JournalUnavailable,
+                "report store unavailable",
+            ));
+        }
         let mut tx = self
-            .primary
+            .outbox
             .sequenced(space(), self.lease)
             .await
             .map_err(store_error)?;
@@ -474,7 +523,43 @@ impl Host for TestHost {
         )
         .await
         .map_err(store_error)?;
+        let reports = [
+            receipt
+                .as_ref()
+                .map(|value| ("webhook.delivered", rtk_codec::to_vec(value).unwrap())),
+            control.as_ref().map(|value| {
+                let rtk_proto::ControlPayload::Domain { name, .. } = value else {
+                    panic!("domain control required")
+                };
+                (name.as_str(), rtk_codec::to_vec(value).unwrap())
+            }),
+        ];
+        let mut inserted = [false; 2];
+        for (index, report) in reports.into_iter().enumerate() {
+            if let Some((name, bytes)) = report {
+                let key = DedupKey(rtk_crypto::sha256(
+                    &rtk_codec::to_vec(&(job.event().id(), name)).unwrap(),
+                ));
+                if tx
+                    .get(StateTable::Registers, key)
+                    .await
+                    .map_err(store_error)?
+                    .is_none()
+                {
+                    tx.put(StateTable::Registers, key, self.seal(&bytes))
+                        .await
+                        .map_err(store_error)?;
+                    inserted[index] = true;
+                }
+            }
+        }
         tx.commit().await.map_err(store_error)?;
+        if let Some(receipt) = receipt.filter(|_| inserted[0]) {
+            self.receipts.lock().unwrap().push(receipt);
+        }
+        if let Some(control) = control.filter(|_| inserted[1]) {
+            self.controls.lock().unwrap().push(control);
+        }
         Ok(())
     }
 }

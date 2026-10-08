@@ -18,6 +18,61 @@ fn keys() -> SigningKeys {
 }
 
 #[tokio::test]
+async fn terminal_receipts_survive_failed_saves_and_are_published_once() {
+    for kind in [registration::Kind::Ping, registration::Kind::Egress] {
+        let f = Fixture::new().await;
+        let reg = f.registration(kind, 1).await;
+        let mut signing = keys();
+        let mut job = f.job(&reg, 1, &mut signing).await;
+        let mut rng = rtk_crypto::SeededRng::from_u64(1);
+        f.host.reports_unavailable.store(true, Ordering::SeqCst);
+        assert_eq!(
+            f.dispatcher
+                .attempt(
+                    &mut job,
+                    &reg,
+                    &signing,
+                    &f.executor,
+                    &f.host,
+                    &NoMac,
+                    &mut rng
+                )
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::JournalUnavailable
+        );
+        assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+        assert!(f.host.receipts.lock().unwrap().is_empty());
+        let stored = job.snapshot().unwrap();
+        job = dispatcher::DeliveryJob::restore(&reg, &stored, job.event().digest()).unwrap();
+        f.host.reports_unavailable.store(false, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(
+                f.dispatcher
+                    .attempt(
+                        &mut job,
+                        &reg,
+                        &signing,
+                        &f.executor,
+                        &f.host,
+                        &NoMac,
+                        &mut rng
+                    )
+                    .await
+                    .unwrap(),
+                Dispatch::Finished(OutboundState::Acknowledged)
+            );
+        }
+        assert_eq!(f.origin.sink.deliveries().len(), 1);
+        assert_eq!(
+            *f.host.receipts.lock().unwrap(),
+            vec![rtk_proto::ReceiptKind::WebhookDelivered]
+        );
+    }
+}
+
+#[tokio::test]
 async fn another_registrations_failed_challenges_do_not_trip_this_sink() {
     let f = Fixture::new().await;
     let victim = f.registration(registration::Kind::Egress, 1).await;
@@ -242,6 +297,64 @@ async fn verified_egress_journals_before_send_and_preserves_payload() {
         Dispatch::Finished(OutboundState::Acknowledged)
     );
     assert_eq!(f.host.record_count().await, 2);
+    assert_eq!(
+        *f.host.receipts.lock().unwrap(),
+        vec![rtk_proto::ReceiptKind::WebhookDelivered]
+    );
+    let declarations = f.host.declarations.lock().unwrap().clone();
+    let rtk_proto::ControlPayload::Domain { name, body } = &declarations[0] else {
+        panic!("missing declaration")
+    };
+    assert_eq!(name, "webhook.declared");
+    let declared: records::Declared = rtk_codec::from_slice(body).unwrap();
+    assert_eq!(declared.registration.id, reg.config().id);
+    let mut tx = f
+        .host
+        .primary
+        .sequenced(space(), f.host.lease)
+        .await
+        .unwrap();
+    let sealed = tx
+        .get(
+            rtk_store::StateTable::Registers,
+            rtk_proto::DedupKey(rtk_crypto::sha256(reg.config().id.as_bytes())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !sealed
+            .windows(reg.config().sink_url.len())
+            .any(|w| w == reg.config().sink_url.as_bytes())
+    );
+    let payload_key = rtk_proto::DedupKey(rtk_crypto::sha256(job.event().id().as_str().as_bytes()));
+    assert!(
+        tx.get(rtk_store::StateTable::LedgerSlices, payload_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+    let entries = f
+        .host
+        .evidence
+        .read_from(Scope::Space(space()), 0, 100)
+        .await
+        .unwrap();
+    for entry in entries {
+        assert!(
+            !entry
+                .body()
+                .windows(reg.config().sink_url.len())
+                .any(|w| w == reg.config().sink_url.as_bytes())
+        );
+        assert!(
+            !entry
+                .body()
+                .windows(b"message text".len())
+                .any(|w| w == b"message text")
+        );
+    }
     let traces = f.trace.records();
     assert!(traces.iter().all(rtk_env::TraceRecord::digest_matches));
     assert!(
@@ -465,6 +578,13 @@ async fn ping_retries_same_event_breaker_trips_and_manual_redrive_is_bounded() {
             .unwrap(),
         Dispatch::DeadLettered
     );
+    let controls = f.host.controls.lock().unwrap().clone();
+    let rtk_proto::ControlPayload::Domain { name, body } = controls.last().unwrap() else {
+        panic!("missing dead letter")
+    };
+    assert_eq!(name, "webhook.dead-lettered");
+    let report: records::DeadLettered = rtk_codec::from_slice(body).unwrap();
+    assert_eq!(report.event, *job.event().id());
     f.dispatcher.redrive(&mut job, &reg, &f.host).await.unwrap();
     f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
     f.dispatcher
@@ -1260,7 +1380,7 @@ async fn restart_preserves_backoff_and_the_original_redrive_deadline() {
         );
         let mut tx = f
             .host
-            .primary
+            .outbox
             .sequenced(space(), f.host.lease)
             .await
             .unwrap();

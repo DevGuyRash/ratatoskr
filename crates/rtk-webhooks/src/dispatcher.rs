@@ -75,8 +75,13 @@ pub trait Host: Send + Sync {
         observation: &Observation,
     ) -> impl Future<Output = Result<Seq>> + Send;
     /// Persist scheduler metadata (state, original queued time, due time, failures, DLQ time),
-    /// emit sealed attempt copies and a webhook-delivered receipt for acknowledged deliveries.
-    fn save(&self, job: &DeliveryJob) -> impl Future<Output = Result<()>> + Send;
+    /// atomically publish supplied sealed controls/receipts, deduplicated by event ID and kind.
+    fn save(
+        &self,
+        job: &DeliveryJob,
+        receipt: Option<rtk_proto::ReceiptKind>,
+        control: Option<rtk_proto::ControlPayload>,
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 /// Device signing material for journal records; distinct from the per-registration webhook key.
 pub struct Executor {
@@ -111,6 +116,7 @@ pub struct DeliveryJob {
     machine: OutboundMachine,
     queued: Timestamp,
     pending_outcome: Option<PendingOutcome>,
+    http_acknowledged: bool,
 }
 impl DeliveryJob {
     pub fn new(
@@ -162,6 +168,7 @@ impl DeliveryJob {
             machine,
             queued: now,
             pending_outcome: None,
+            http_acknowledged: false,
         })
     }
     /// Persist atomically in the private authenticated endpoint outbox; contains plaintext.
@@ -177,6 +184,7 @@ impl DeliveryJob {
             machine,
             self.queued,
             &self.pending_outcome,
+            self.http_acknowledged,
         ))
         .map(Zeroizing::new)
         .map_err(|_| Error::malformed("job snapshot"))
@@ -185,11 +193,35 @@ impl DeliveryJob {
     /// Replay newer independent journal records before use. A Calling job without a saved
     /// observation requires `recover`; it cannot resend through `attempt`.
     pub fn restore(registration: &Registration, snapshot: &[u8], digest: [u8; 32]) -> Result<Self> {
-        let (id, generation, request, signing_generation, bytes, machine, queued, pending_outcome):
-            (RegistrationId, Generation, RequestId, Generation, Vec<u8>, Vec<u8>, Timestamp, Option<PendingOutcome>) =
-            rtk_codec::from_slice_with_limits(snapshot, rtk_codec::Limits {
-                max_size: 6 * 1024 * 1024, max_depth: 64, max_seq_len: 2 * 1024 * 1024,
-            }).map_err(|_| Error::malformed("job snapshot"))?;
+        let (
+            id,
+            generation,
+            request,
+            signing_generation,
+            bytes,
+            machine,
+            queued,
+            pending_outcome,
+            http_acknowledged,
+        ): (
+            RegistrationId,
+            Generation,
+            RequestId,
+            Generation,
+            Vec<u8>,
+            Vec<u8>,
+            Timestamp,
+            Option<PendingOutcome>,
+            bool,
+        ) = rtk_codec::from_slice_with_limits(
+            snapshot,
+            rtk_codec::Limits {
+                max_size: 6 * 1024 * 1024,
+                max_depth: 64,
+                max_seq_len: 2 * 1024 * 1024,
+            },
+        )
+        .map_err(|_| Error::malformed("job snapshot"))?;
         let bytes = Zeroizing::new(bytes);
         let event = FrozenEvent::restore(&bytes, digest)?;
         let mut job = Self::new(registration, event, request, signing_generation, queued)?;
@@ -203,6 +235,7 @@ impl DeliveryJob {
         }
         job.machine = machine;
         job.pending_outcome = pending_outcome;
+        job.http_acknowledged = http_acknowledged;
         Ok(job)
     }
     pub fn event(&self) -> &FrozenEvent {
@@ -363,8 +396,15 @@ impl Dispatcher {
                 .finish_outcome(job, registration, executor, host, rng)
                 .await;
         }
+        if matches!(
+            job.machine.state(),
+            OutboundState::Acknowledged | OutboundState::DeadLettered
+        ) {
+            self.save_job(job, host).await?;
+            return Ok(Dispatch::Finished(job.machine.state()));
+        }
         if job.expire(now) {
-            host.save(job).await?;
+            self.save_job(job, host).await?;
             return Ok(Dispatch::DeadLettered);
         }
         if job.machine.next_attempt_at().is_some_and(|due| due > now) {
@@ -421,12 +461,12 @@ impl Dispatcher {
         match decision {
             AuthorizationDecision::Deferred(outcome) => {
                 job.machine = prepared;
-                host.save(job).await?;
+                self.save_job(job, host).await?;
                 return Ok(Dispatch::Deferred(outcome));
             }
             AuthorizationDecision::Rejected(outcome) => {
                 job.machine = prepared;
-                host.save(job).await?;
+                self.save_job(job, host).await?;
                 return Ok(Dispatch::Rejected(outcome));
             }
             AuthorizationDecision::Authorized => {}
@@ -502,7 +542,7 @@ impl Dispatcher {
             }
         };
         // The durable Calling checkpoint closes the crash window before any request byte.
-        host.save(job).await?;
+        self.save_job(job, host).await?;
         let progress = SendProgress::default();
         let limits = if job.event.kind() == PayloadKind::Ping {
             Limits::ping()
@@ -605,6 +645,7 @@ impl Dispatcher {
         {
             permit.complete(false, now);
         }
+        job.http_acknowledged |= observation.status.is_some_and(|s| (200..300).contains(&s));
         job.pending_outcome = Some(PendingOutcome {
             observation,
             withheld: false,
@@ -626,7 +667,7 @@ impl Dispatcher {
     ) -> Result<Dispatch> {
         // Preserve the observed fact before any fallible sealing, signing or append. A retry
         // enters here, never the HTTP path, even if policy became unavailable after the send.
-        host.save(job).await?;
+        self.save_job(job, host).await?;
         if job.machine.effect().pending_event().is_some() {
             self.retry_pending_journal(job, registration, host, rng)
                 .await?;
@@ -677,8 +718,29 @@ impl Dispatcher {
             )?;
         }
         job.expire(self.clock.now());
-        host.save(job).await?;
+        self.save_job(job, host).await?;
         Ok(Dispatch::Finished(job.machine.state()))
+    }
+    async fn save_job(&self, job: &DeliveryJob, host: &impl Host) -> Result<()> {
+        let receipt = (job.machine.state() == OutboundState::Acknowledged && job.http_acknowledged)
+            .then_some(rtk_proto::ReceiptKind::WebhookDelivered);
+        let control = if job.machine.state() == OutboundState::DeadLettered {
+            Some(crate::records::control(
+                "webhook.dead-lettered",
+                &crate::records::DeadLettered {
+                    registration: job.registration,
+                    event: job.event.id().clone(),
+                    at: job
+                        .machine
+                        .dead_lettered_at()
+                        .ok_or_else(|| Error::malformed("dead-letter timestamp"))?,
+                    possible_duplicates: job.machine.effect().duplicate_count(),
+                },
+            )?)
+        } else {
+            None
+        };
+        host.save(job, receipt, control).await
     }
     fn bind(&self, job: &DeliveryJob, registration: &Registration) -> Result<()> {
         if job.registration != registration.config().id
@@ -869,7 +931,7 @@ impl Dispatcher {
                 rng,
             )?;
         }
-        host.save(job).await?;
+        self.save_job(job, host).await?;
         Ok(job.machine.state())
     }
     pub async fn redrive(
@@ -898,7 +960,7 @@ impl Dispatcher {
             classification(registration)?,
             now,
         )?;
-        host.save(job).await
+        self.save_job(job, host).await
     }
     /// The sink lookup convention is a GET to the registered URL with `webhook-id`. A 200 body
     /// `{"webhook-id":id,"status":"acknowledged"}` is Found; `status:"not-found"` is
@@ -914,7 +976,7 @@ impl Dispatcher {
     ) -> Result<()> {
         self.bind(job, registration)?;
         if job.expire(self.clock.now()) {
-            host.save(job).await?;
+            self.save_job(job, host).await?;
             return Err(Error::new(
                 Outcome::ExpiredUndelivered,
                 "lookup retry horizon",
@@ -990,7 +1052,7 @@ impl Dispatcher {
             job.machine
                 .schedule_retry(RetryPolicy::webhook(u32::MAX, u32::MAX)?, now, rng)?;
         }
-        host.save(job).await
+        self.save_job(job, host).await
     }
     pub async fn reconcile(
         &self,
@@ -1008,6 +1070,6 @@ impl Dispatcher {
             .map_err(|_| Error::malformed("reconciler record"))?;
         job.machine
             .journal_result(key, host.journal(&event, None, None).await)?;
-        host.save(job).await
+        self.save_job(job, host).await
     }
 }

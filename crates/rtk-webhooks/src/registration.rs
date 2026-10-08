@@ -94,9 +94,7 @@ pub struct RegistrationChecks {
 pub trait RegistrationJournal: Send + Sync {
     fn declare(
         &self,
-        config: &Config,
-        approval_text: &str,
-        internal_exception: Option<&str>,
+        declaration: &rtk_proto::ControlPayload,
     ) -> impl Future<Output = Result<()>> + Send;
     fn remove(&self, event: &AuthorityEvent) -> impl Future<Output = Result<()>> + Send;
 }
@@ -275,19 +273,21 @@ impl Registration {
         &mut self,
         journal: &impl RegistrationJournal,
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<rtk_proto::ControlPayload> {
         if self.state(now) != State::Proposed {
             return Err(Error::policy("registration publication state"));
         }
-        journal
-            .declare(
-                &self.config,
-                &self.approval_text()?,
-                self.internal_exception(),
-            )
-            .await?;
+        let declaration = crate::records::control(
+            "webhook.declared",
+            &crate::records::Declared {
+                registration: self.config.clone(),
+                approval_text: self.approval_text()?,
+                internal_exception: self.internal_exception.clone(),
+            },
+        )?;
+        journal.declare(&declaration).await?;
         self.declared = true;
-        Ok(())
+        Ok(declaration)
     }
     pub fn challenge_due(&self, now: Timestamp) -> bool {
         self.state(now) != State::Removed

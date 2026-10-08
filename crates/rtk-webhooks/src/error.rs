@@ -7,11 +7,16 @@ use rtk_types::{HasOutcome, Outcome, Param};
 pub struct Error {
     outcome: Outcome,
     reason: &'static str,
+    skipped: Option<Box<crate::records::Skipped>>,
 }
 
 impl Error {
     pub const fn new(outcome: Outcome, reason: &'static str) -> Self {
-        Self { outcome, reason }
+        Self {
+            outcome,
+            reason,
+            skipped: None,
+        }
     }
 
     pub(crate) const fn malformed(reason: &'static str) -> Self {
@@ -51,6 +56,22 @@ impl Error {
         Self::new(Outcome::Overloaded, reason)
     }
 
+    /// A required registrant-visible skip report; the caller seals and publishes it.
+    pub fn skipped(&self) -> Option<&crate::records::Skipped> {
+        self.skipped.as_deref()
+    }
+    pub(crate) fn with_skip(
+        mut self,
+        event: crate::event::EventId,
+        message: Option<rtk_types::MessageRef>,
+    ) -> Self {
+        self.skipped = Some(Box::new(crate::records::Skipped {
+            event,
+            message,
+            reason: self.outcome.clone(),
+        }));
+        self
+    }
     /// The exact typed outcome for this refusal.
     pub fn outcome(&self) -> Outcome {
         self.outcome.clone()

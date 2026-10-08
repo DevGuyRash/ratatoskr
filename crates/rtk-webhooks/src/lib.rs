@@ -13,6 +13,7 @@ pub mod event;
 pub mod http_signatures;
 pub mod ingest;
 pub mod member;
+pub mod records;
 pub mod registration;
 pub mod rotation;
 pub mod signing;
