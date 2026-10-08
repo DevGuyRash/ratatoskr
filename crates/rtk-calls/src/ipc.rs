@@ -1,11 +1,12 @@
 //! Authenticated daemon/control protocol. Key frames have an explicit zeroizing
 //! encoding instead of implementing Serialize for secret material. Only the daemon
 //! may originate these commands; endpoints do not supply Call authority snapshots.
+#[cfg(feature = "test-support")]
+use crate::media::Voice;
 use crate::{
     Error,
     keys::EpochKeys,
     machine::{Call, SpeakingMode},
-    media::Voice,
 };
 use rtk_types::{DeviceId, Outcome};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ pub enum Control {
     AcceptAnswer {
         sdp: String,
     },
+    #[cfg(feature = "test-support")]
     SetVoice(Voice),
     StartForwarder {
         bind: SocketAddr,

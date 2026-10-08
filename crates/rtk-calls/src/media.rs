@@ -7,6 +7,7 @@ use crate::{
     machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
 };
 use rtk_types::DeviceId;
+#[cfg(feature = "test-support")]
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -35,7 +36,8 @@ pub struct Datagram {
 }
 
 /// Synthetic 32 kbit/s, 20 ms Opus-sized input; not an Opus encoder or audible audio.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "test-support", derive(Serialize, Deserialize))]
 pub enum Voice {
     Speaking,
     #[default]

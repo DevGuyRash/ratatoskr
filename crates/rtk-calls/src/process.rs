@@ -141,6 +141,7 @@ impl State {
                     packets = self.collect_media(out);
                     Response::Ack
                 }
+                #[cfg(feature = "test-support")]
                 Control::SetVoice(voice) => {
                     if self.role != Role::Media {
                         return Err(Error::PolicyDenied);

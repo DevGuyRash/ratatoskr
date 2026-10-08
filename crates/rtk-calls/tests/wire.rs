@@ -3,6 +3,15 @@ use rtk_calls::ipc::{Command, Control, Response};
 mod common;
 
 #[test]
+#[cfg(not(feature = "test-support"))]
+fn production_protocol_refuses_synthetic_voice_control() {
+    assert!(matches!(
+        Command::decode(b"\x00\x08SetVoice\x08Speaking"),
+        Err(rtk_calls::Error::Malformed)
+    ));
+}
+
+#[test]
 fn control_wire_golden_vectors_and_malformed_suffixes() {
     let vectors: [(Command, &[u8]); 2] = [
         (Command::Control(Control::Stats), b"\x00\x05Stats"),
