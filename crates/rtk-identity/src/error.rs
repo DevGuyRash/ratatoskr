@@ -66,9 +66,6 @@ pub enum IdentityError {
     /// A role or key material is not valid for the requested role.
     #[error("policy-denied")]
     PolicyDenied,
-    /// This build lacks the verifier or authenticated certificate input for an external controller.
-    #[error("capability-absent")]
-    ExternalControllerUnavailable,
     /// Pairing is deliberately unavailable until the review gate has a §22.4 record.
     #[error("capability-absent: pairing.cpace (no §22.4 record)")]
     PairingUnavailable,
@@ -93,9 +90,7 @@ impl HasOutcome for IdentityError {
             IdentityError::HandleUnavailable => Outcome::HandleUnavailable,
             IdentityError::HandleRetired => Outcome::HandleRetired,
             IdentityError::PolicyDenied => Outcome::PolicyDenied,
-            IdentityError::PairingUnavailable | IdentityError::ExternalControllerUnavailable => {
-                Outcome::CapabilityAbsent
-            }
+            IdentityError::PairingUnavailable => Outcome::CapabilityAbsent,
         }
     }
 }
