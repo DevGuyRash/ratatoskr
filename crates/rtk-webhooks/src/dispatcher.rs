@@ -117,6 +117,7 @@ pub struct DeliveryJob {
     queued: Timestamp,
     pending_outcome: Option<PendingOutcome>,
     http_acknowledged: bool,
+    skipped: Option<Outcome>,
 }
 impl DeliveryJob {
     pub fn new(
@@ -169,6 +170,7 @@ impl DeliveryJob {
             queued: now,
             pending_outcome: None,
             http_acknowledged: false,
+            skipped: None,
         })
     }
     /// Persist atomically in the private authenticated endpoint outbox; contains plaintext.
@@ -185,6 +187,7 @@ impl DeliveryJob {
             self.queued,
             &self.pending_outcome,
             self.http_acknowledged,
+            &self.skipped,
         ))
         .map(Zeroizing::new)
         .map_err(|_| Error::malformed("job snapshot"))
@@ -221,6 +224,7 @@ impl DeliveryJob {
             queued,
             pending_outcome,
             http_acknowledged,
+            skipped,
         ): (
             RegistrationId,
             Generation,
@@ -231,6 +235,7 @@ impl DeliveryJob {
             Timestamp,
             Option<PendingOutcome>,
             bool,
+            Option<Outcome>,
         ) = rtk_codec::from_slice_with_limits(
             snapshot,
             rtk_codec::Limits {
@@ -254,6 +259,7 @@ impl DeliveryJob {
         job.machine = machine;
         job.pending_outcome = pending_outcome;
         job.http_acknowledged = http_acknowledged;
+        job.skipped = skipped;
         Ok(job)
     }
     pub fn event(&self) -> &FrozenEvent {
@@ -425,6 +431,10 @@ impl Dispatcher {
     ) -> Result<Dispatch> {
         let now = self.clock.now();
         self.bind(job, registration)?;
+        if let Some(reason) = job.skipped.clone() {
+            self.save_job(job, host).await?;
+            return Ok(Dispatch::Rejected(reason));
+        }
         if job.pending_outcome.is_some() {
             return self
                 .finish_outcome(job, registration, executor, host, rng)
@@ -500,6 +510,9 @@ impl Dispatcher {
             }
             AuthorizationDecision::Rejected(outcome) => {
                 job.machine = prepared;
+                if job.event.kind() == PayloadKind::Egress {
+                    job.skipped = Some(outcome.clone());
+                }
                 self.save_job(job, host).await?;
                 return Ok(Dispatch::Rejected(outcome));
             }
@@ -788,6 +801,15 @@ impl Dispatcher {
                     possible_duplicates: job.machine.effect().duplicate_count(),
                 },
             )?)
+        } else if let Some(reason) = &job.skipped {
+            Some(
+                crate::records::Skipped {
+                    event: job.event.id().clone(),
+                    message: job.event.message(),
+                    reason: reason.clone(),
+                }
+                .control()?,
+            )
         } else {
             None
         };

@@ -1607,3 +1607,100 @@ async fn registration_selector_is_rechecked_before_retry() {
     );
     assert_eq!(f.origin.sink.deliveries().len(), 1);
 }
+
+#[tokio::test]
+async fn denied_derivatives_and_burned_messages_publish_durable_skip_reports() {
+    for reason in [Outcome::PolicyDenied, Outcome::BurnedBeforeDelivery] {
+        let f = Fixture::new().await;
+        let reg = f.registration(registration::Kind::Egress, 1).await;
+        let mut keys = keys();
+        let mut job = f.job(&reg, 1, &mut keys).await;
+        if reason == Outcome::PolicyDenied {
+            *f.host.consent.lock().unwrap() = Some(reason.clone());
+        } else {
+            *f.host.burn.lock().unwrap() = Some(reason.clone());
+        }
+        f.host.reports_unavailable.store(true, Ordering::SeqCst);
+        let mut rng = rtk_crypto::SeededRng::from_u64(11);
+        assert_eq!(
+            f.dispatcher
+                .attempt(
+                    &mut job,
+                    &reg,
+                    &keys,
+                    &f.executor,
+                    &f.host,
+                    &NoMac,
+                    &mut rng
+                )
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::JournalUnavailable
+        );
+        let snapshot = job.snapshot().unwrap();
+        job = dispatcher::DeliveryJob::restore(&reg, &snapshot, job.event().digest()).unwrap();
+        f.host.reports_unavailable.store(false, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(
+                f.dispatcher
+                    .attempt(
+                        &mut job,
+                        &reg,
+                        &keys,
+                        &f.executor,
+                        &f.host,
+                        &NoMac,
+                        &mut rng
+                    )
+                    .await
+                    .unwrap(),
+                Dispatch::Rejected(reason.clone())
+            );
+        }
+        assert_eq!(f.host.record_count().await, 0);
+        let reports = f.host.controls.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        let rtk_proto::ControlPayload::Domain { name, body } = &reports[0] else {
+            panic!("skip control")
+        };
+        assert_eq!(name, "webhook-skipped");
+        let skipped: records::Skipped = rtk_codec::from_slice(body).unwrap();
+        assert_eq!(skipped.event, *job.event().id());
+        assert_eq!(skipped.message, job.event().message());
+        assert_eq!(skipped.reason, reason);
+        assert!(f.origin.sink.deliveries().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stale_consent_and_burn_feed_defer_without_skip_reports() {
+    for consent in [true, false] {
+        let f = Fixture::new().await;
+        let reg = f.registration(registration::Kind::Egress, 1).await;
+        let mut keys = keys();
+        let mut job = f.job(&reg, 1, &mut keys).await;
+        if consent {
+            *f.host.consent.lock().unwrap() = Some(Outcome::PolicyStaleSyncRequired);
+        } else {
+            *f.host.burn.lock().unwrap() = Some(Outcome::PolicyStaleSyncRequired);
+        }
+        assert!(matches!(
+            f.dispatcher
+                .attempt(
+                    &mut job,
+                    &reg,
+                    &keys,
+                    &f.executor,
+                    &f.host,
+                    &NoMac,
+                    &mut rtk_crypto::SeededRng::from_u64(11)
+                )
+                .await
+                .unwrap(),
+            Dispatch::Deferred(_)
+        ));
+        assert!(f.host.controls.lock().unwrap().is_empty());
+        assert!(f.origin.sink.deliveries().is_empty());
+    }
+}
