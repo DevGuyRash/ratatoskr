@@ -256,3 +256,57 @@ fn domain_control_and_opaque_records_never_reach_model_outputs() {
     }
     assert!(drop.records().unwrap().is_empty());
 }
+
+#[test]
+fn structured_prose_kinds_reach_files_and_quoted_terminal_frames() {
+    use rtk_proto::{DefectReport, NoticePayload, ProgressPayload, Severity};
+    use rtk_types::RequestId;
+    let dir = tempfile::tempdir().unwrap();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    let payloads = [
+        (
+            Payload::Progress(ProgressPayload {
+                request: RequestId::from_bytes([5; 16]),
+                note: "compiled the module".to_owned(),
+            }),
+            "progress",
+            "note",
+            "compiled the module",
+        ),
+        (
+            Payload::Notice(NoticePayload {
+                text: "maintenance tonight".to_owned(),
+                scope: "workspace".to_owned(),
+                expiry: Timestamp::from_millis(100),
+                supersedes: None,
+            }),
+            "notice",
+            "text",
+            "maintenance tonight",
+        ),
+        (
+            Payload::DefectReport(DefectReport {
+                target: "build".to_owned(),
+                steps: vec!["run the build".to_owned()],
+                observed: "missing output".to_owned(),
+                expected: "artifact".to_owned(),
+                severity: Severity::High,
+                fingerprint: "build-output".to_owned(),
+            }),
+            "defect-report",
+            "observed",
+            "missing output",
+        ),
+    ];
+    for (payload, kind, field, expected) in payloads {
+        let message = common::dispatch(payload, WakeLevel::Normal);
+        let written = drop.write(&message, NotificationFlags::default()).unwrap();
+        let contents = FileDrop::read(written.path).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&contents.text).unwrap();
+        assert_eq!(body[kind][field], expected);
+        let frame =
+            String::from_utf8(rtk_adapters::pty::frame_quoted_message(&message).unwrap()).unwrap();
+        assert!(frame.contains(expected));
+        assert!(frame.contains("untrusted sender-device="));
+    }
+}

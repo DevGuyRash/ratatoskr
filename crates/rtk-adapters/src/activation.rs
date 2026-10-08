@@ -240,6 +240,8 @@ pub struct Activation {
 /// Tier D process owner. One run per principal, bounded globally; repeated wakes for a running
 /// principal stay in the durable inbox and return `None`. The runtime is responsible for
 /// confinement and credentials; this launcher grants neither an enforcement nor custody class.
+/// This adapter exclusively owns/reaps its direct children; the embedding daemon must not
+/// globally reap them or ignore SIGCHLD. An unknown wait failure retains its slot fail-closed.
 #[derive(Debug)]
 pub struct ActivationAdapter {
     concurrency_cap: usize,
