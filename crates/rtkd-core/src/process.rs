@@ -113,7 +113,7 @@ impl RoleCommand {
 /// Called only in a fresh binary entry, before a runtime or key loading. Both role and sandbox
 /// re-execs use this home for inherited-descriptor and parent-lifetime handling.
 #[cfg(target_os = "linux")]
-pub(crate) fn prepare_child_process() -> Result<()> {
+pub(crate) fn prepare_child_process(parent_death_signal: bool) -> Result<()> {
     use nix::{
         sys::{
             prctl,
@@ -127,10 +127,12 @@ pub(crate) fn prepare_child_process() -> Result<()> {
             "child entry requires one thread before Tokio",
         ));
     }
-    let parent = unistd::getppid();
-    prctl::set_pdeathsig(Signal::SIGKILL).map_err(|_| Error::absent("parent lifetime"))?;
-    if unistd::getppid() != parent {
-        return Err(Error::absent("parent exited during child entry"));
+    if parent_death_signal {
+        let parent = unistd::getppid();
+        prctl::set_pdeathsig(Signal::SIGKILL).map_err(|_| Error::absent("parent lifetime"))?;
+        if unistd::getppid() != parent {
+            return Err(Error::absent("parent exited during child entry"));
+        }
     }
     setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|_| Error::absent("core dump suppression"))?;
     let entries = std::fs::read_dir("/proc/self/fd")?

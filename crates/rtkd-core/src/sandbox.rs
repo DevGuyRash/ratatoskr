@@ -88,6 +88,7 @@ impl SandboxLauncher {
 struct Plan {
     root: PathBuf,
     request: Option<SandboxRequest>,
+    supervisor_pid: u32,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,11 +120,7 @@ pub fn reexec_entry() -> Result<Option<i32>> {
                 };
                 let _ = linux::reply(&Reply {
                     layer: layer.into(),
-                    outcome: Some(if error.outcome() == Outcome::Malformed {
-                        Outcome::Malformed
-                    } else {
-                        Outcome::CapabilityAbsent
-                    }),
+                    outcome: Some(error.outcome()),
                     landlock_abi: None,
                     host_pid: None,
                 });
@@ -167,7 +164,10 @@ mod linux_or_unix {
         }
         pub fn evidence(&mut self) -> Result<&SandboxEvidence> {
             if self.child.try_wait()?.is_some() {
-                return Err(Error::absent("sandbox process has exited"));
+                return Err(Error::refused(
+                    Outcome::Failed,
+                    "sandbox process has exited",
+                ));
             }
             Ok(&self.evidence)
         }
@@ -236,6 +236,16 @@ mod linux_or_unix {
                 let status = child.wait()?;
                 drop(unused);
                 drop(root);
+                if let Some(outcome) = &response.outcome {
+                    if *outcome != Outcome::CapabilityAbsent {
+                        return Err(Error::refused(outcome.clone(), "sandbox probe setup"));
+                    }
+                } else if !status.success() {
+                    return Err(Error::refused(
+                        Outcome::Failed,
+                        "sandbox probe process exited",
+                    ));
+                }
                 let ok = response.outcome.is_none() && status.success();
                 match stage {
                     "probe-user" => support.user_namespaces = ok,
@@ -270,6 +280,7 @@ mod linux_or_unix {
                 let plan = serde_json::to_string(&Plan {
                     root: root.path().to_owned(),
                     request,
+                    supervisor_pid: std::process::id(),
                 })
                 .map_err(|_| Error::malformed("sandbox plan"))?;
                 let (mut report, output) = UnixStream::pair()?;
@@ -308,16 +319,21 @@ mod linux_or_unix {
     }
     fn read_reply(reader: &mut impl Read) -> Result<Reply> {
         let mut length = [0; 4];
-        reader
-            .read_exact(&mut length)
-            .map_err(|_| Error::absent("sandbox setup reply"))?;
+        reader.read_exact(&mut length).map_err(reply_io_error)?;
         let n = u32::from_be_bytes(length) as usize;
         if n > 4096 {
             return Err(Error::malformed("sandbox reply size"));
         }
         let mut bytes = vec![0; n];
-        reader.read_exact(&mut bytes)?;
+        reader.read_exact(&mut bytes).map_err(reply_io_error)?;
         serde_json::from_slice(&bytes).map_err(|_| Error::malformed("sandbox reply"))
+    }
+    fn reply_io_error(error: std::io::Error) -> Error {
+        let outcome = match error.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Outcome::TimedOut,
+            _ => Outcome::Failed,
+        };
+        Error::refused(outcome, "sandbox setup reply")
     }
     pub(super) fn write_reply(value: &Reply) -> Result<()> {
         let bytes = serde_json::to_vec(value).map_err(|_| Error::malformed("sandbox reply"))?;
@@ -369,7 +385,9 @@ mod linux {
         if let Some(request) = &plan.request {
             request.validate()?;
         }
-        crate::process::prepare_child_process()?;
+        // PDEATHSIG follows the spawning thread, not the process. Only PID 1 uses it: its
+        // parent is the single-threaded keeper, which watches the supervisor process below.
+        crate::process::prepare_child_process(stage == "init")?;
         match stage {
             "probe-user" => {
                 layer(unshare(CloneFlags::CLONE_NEWUSER), "user namespace")?;
@@ -428,8 +446,21 @@ mod linux {
             .stdout(Stdio::inherit())
             .stderr(Stdio::null())
             .spawn()?;
-        let status = child.wait()?;
-        let _ = plan;
+        let status = loop {
+            if unistd::getppid().as_raw() as u32 != plan.supervisor_pid {
+                let killed = child.kill();
+                let status = child.wait()?;
+                // The supervisor cannot drop its TempDir after SIGKILL. The keeper has reaped
+                // PID 1, so its mount namespace is gone and this is just an empty mountpoint.
+                fs::remove_dir(&plan.root)?;
+                killed?;
+                break status;
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
         Ok(status.code().unwrap_or(125))
     }
     fn init(plan: &Plan) -> Result<i32> {

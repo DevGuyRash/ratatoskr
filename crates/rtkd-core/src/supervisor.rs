@@ -108,7 +108,7 @@ mod unix {
     /// configuration, temporary files or Debug. A new seed/token is minted after every restart.
     pub fn read_child_bootstrap(role: ProcessRole) -> Result<ChildBootstrap> {
         #[cfg(target_os = "linux")]
-        crate::process::prepare_child_process()?;
+        crate::process::prepare_child_process(true)?;
         let mut input = std::io::stdin().lock();
         let mut entropy = Zeroizing::new([0; 32]);
         input.read_exact(&mut *entropy)?;

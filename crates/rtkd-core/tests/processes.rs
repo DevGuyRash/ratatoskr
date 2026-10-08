@@ -9,12 +9,36 @@ use std::{
 };
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .next()
+        .is_some_and(|a| a.to_string_lossy().ends_with("stall-setup"))
+    {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
     match reexec_entry() {
         Ok(Some(code)) => std::process::exit(code),
         Ok(None) => {}
         Err(e) => panic!("reexec: {e}"),
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "sandbox-parent") {
+        let gate = std::os::unix::net::UnixStream::connect(&args[1]).unwrap();
+        let launcher = SandboxLauncher::new(std::env::current_exe().unwrap());
+        let mut child =
+            std::thread::spawn(move || launcher.launch(SandboxRequest::new("/usr/bin/cat"), gate))
+                .join()
+                .unwrap()
+                .unwrap();
+        child.evidence().unwrap();
+        println!("{}", child.id());
+        std::io::stdout().flush().unwrap();
+        let mut stop = [0];
+        let _ = std::io::stdin().read_exact(&mut stop);
+        return;
+    }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == "agent") {
         agent(&args[1..]);
@@ -60,6 +84,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         kernel_confinement();
+        setup_failures_keep_their_outcomes();
         for layer in ["user", "landlock", "seccomp"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .arg(format!("deny-{layer}"))
@@ -335,7 +360,7 @@ fn kernel_confinement() {
     );
     gate.write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());
-    assert!(child.evidence().is_err());
+    assert_eq!(child.evidence().unwrap_err().outcome(), Outcome::Failed);
     // A setup failure never starts the target. Missing binaries are a definite I/O error before
     // any sandbox is claimed, while unavailable kernel layers use capability-absent.
     let (unused, gate) = UnixStream::pair().unwrap();
@@ -365,9 +390,84 @@ fn kernel_confinement() {
     let pid = child.id();
     child.terminate().unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    sandbox_lifetime_follows_the_process(&launcher);
     println!(
         "active confined report: {}",
         serde_json::to_string(&report).unwrap()
+    );
+}
+#[cfg(target_os = "linux")]
+fn sandbox_lifetime_follows_the_process(launcher: &SandboxLauncher) {
+    use std::{
+        io::BufRead,
+        os::unix::net::{UnixListener, UnixStream},
+        process::{Command, Stdio},
+    };
+    let (mut gate, inside) = UnixStream::pair().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let launcher = launcher.clone();
+    let mut child =
+        std::thread::spawn(move || launcher.launch(SandboxRequest::new("/usr/bin/cat"), inside))
+            .join()
+            .unwrap()
+            .unwrap();
+    // join proves the launching thread has exited; a live echo proves the agent survived it.
+    gate.write_all(b"alive").unwrap();
+    let mut echoed = [0; 5];
+    gate.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"alive");
+    child.evidence().unwrap();
+    child.terminate().unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gate");
+    let listener = UnixListener::bind(&path).unwrap();
+    // Adopt and reap the keeper after killing its supervisor, leaving no orphan test process.
+    nix::sys::prctl::set_child_subreaper(true).unwrap();
+    let mut parent = Command::new(std::env::current_exe().unwrap())
+        .arg("sandbox-parent")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut gate, _) = listener.accept().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut ready = String::new();
+    std::io::BufReader::new(parent.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let keeper = nix::unistd::Pid::from_raw(ready.trim().parse().unwrap());
+    gate.write_all(b"alive").unwrap();
+    gate.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"alive");
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    assert_eq!(
+        gate.read(&mut echoed).unwrap(),
+        0,
+        "parent death must close every namespace gate descriptor"
+    );
+    nix::sys::wait::waitpid(keeper, None).unwrap();
+    nix::sys::prctl::set_child_subreaper(false).unwrap();
+    assert!(!std::path::Path::new(&format!("/proc/{keeper}")).exists());
+}
+
+#[cfg(target_os = "linux")]
+fn setup_failures_keep_their_outcomes() {
+    let directory = tempfile::tempdir().unwrap();
+    let stalled = directory.path().join("stall-setup");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &stalled).unwrap();
+    assert_eq!(
+        SandboxLauncher::new(stalled).probe().unwrap_err().outcome(),
+        Outcome::TimedOut
+    );
+    assert_eq!(
+        SandboxLauncher::new("/usr/bin/true")
+            .probe()
+            .unwrap_err()
+            .outcome(),
+        Outcome::Failed
     );
 }
 #[cfg(target_os = "linux")]
