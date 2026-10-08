@@ -33,8 +33,10 @@ mod core;
 mod enrollment;
 mod error;
 mod external;
+mod fido_recovery;
 mod handles;
 mod join;
+mod markings;
 mod org;
 mod pairing;
 mod principal_key;
@@ -70,12 +72,14 @@ pub use enrollment::{
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
+pub use fido_recovery::*;
 pub use handles::{
     AttestationSignature, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION, ExternalRoleBinding,
     Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation,
     RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
+pub use markings::*;
 pub use org::{
     IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, RootCompromiseStatement,
     SignedOrgRootRotation, check_external_binding_lifetime,

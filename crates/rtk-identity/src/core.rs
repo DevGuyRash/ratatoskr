@@ -631,6 +631,7 @@ impl DeviceSet {
 pub struct Principal {
     credential: PrincipalCredential,
     devices: DeviceSet,
+    marking: Option<crate::markings::IdentityMarking>,
 }
 
 /// Verifies a custodian-key certificate against the device that certifies it.  The caller may
@@ -716,12 +717,35 @@ impl Principal {
         Ok(Self {
             credential,
             devices,
+            marking: None,
         })
     }
 
     /// Principal credential issued by the identity authority.
     pub fn credential(&self) -> &PrincipalCredential {
         &self.credential
+    }
+
+    /// Total-loss recovery creates a distinct principal and carries no continuity or old
+    /// membership. The authority's re-identification procedure supplies the signed credential.
+    pub fn from_reissued(
+        previous: PrincipalId,
+        signed: &Signed<PrincipalCredential>,
+        authority_key: &crate::org::IdentityAuthorityKeyCertificate,
+        root: &crate::org::OrgRoot,
+        now: Timestamp,
+        devices: DeviceSet,
+    ) -> Result<Self, IdentityError> {
+        let mut principal = Self::from_verified(signed, authority_key, root, now, devices)?;
+        if principal.id() == previous {
+            return Err(IdentityError::PolicyDenied);
+        }
+        principal.marking = Some(crate::markings::IdentityMarking::ReissuedNoContinuity);
+        Ok(principal)
+    }
+
+    pub fn marking(&self) -> Option<crate::markings::IdentityMarking> {
+        self.marking
     }
 
     /// Authenticated device set.
