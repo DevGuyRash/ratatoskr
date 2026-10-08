@@ -2220,3 +2220,58 @@ fn recording_and_backup_exposures_describe_the_recorded_content() {
         rtk_labels::catalog::ExposureRelation::DeclaredRecipient
     );
 }
+
+#[test]
+fn bridge_assurance_names_each_property_for_each_mode() {
+    use rtk_labels::AssuranceLevel;
+    use rtk_proto::BridgeMode;
+    for mode in [
+        BridgeMode::Notify,
+        BridgeMode::RelaySealed,
+        BridgeMode::Mirror,
+    ] {
+        let bridge = rtk_labels::bridge_assurance(mode, true, "mail.example");
+        assert!(bridge.host_operated);
+        let received = &bridge.properties[0];
+        assert_eq!(
+            received.assurance,
+            if mode == BridgeMode::Mirror {
+                AssuranceLevel::NotProvided
+            } else {
+                AssuranceLevel::Enforced
+            }
+        );
+        assert!(bridge.properties.iter().any(|p| {
+            p.name
+                .contains("opt-in, identity ceilings, and command confirmation")
+                && p.assurance == AssuranceLevel::Enforced
+        }));
+        assert!(bridge.properties.iter().any(|p| p.name.contains("Deletion")
+            && p.name.contains("no bound")
+            && p.assurance == AssuranceLevel::Advisory));
+        if mode != BridgeMode::Notify {
+            assert!(bridge.properties.iter().any(|p| {
+                p.name
+                    .contains("Confidentiality from the bridge operator: none")
+                    && p.assurance == AssuranceLevel::NotProvided
+                    && !p.holds
+            }));
+        }
+        match mode {
+            BridgeMode::Notify => assert!(bridge.plaintext_recipients.is_empty()),
+            BridgeMode::RelaySealed => {
+                assert_eq!(bridge.plaintext_recipients, ["bridge operator"]);
+                assert!(
+                    bridge
+                        .statement
+                        .contains("encrypted from the bridge to your key")
+                );
+                assert!(bridge.statement.contains("unprotected addresses, dates, sizes, message and threading IDs, and MIME outer structure"));
+            }
+            BridgeMode::Mirror => assert_eq!(
+                bridge.plaintext_recipients,
+                ["bridge operator", "mail.example"]
+            ),
+        }
+    }
+}

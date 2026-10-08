@@ -103,6 +103,7 @@ pub struct BridgeAssurance {
     pub host_operated: bool,
     pub statement: String,
     pub plaintext_recipients: Vec<String>,
+    pub properties: Vec<AssuranceProperty>,
 }
 pub fn bridge_assurance(
     mode: BridgeMode,
@@ -114,7 +115,7 @@ pub fn bridge_assurance(
         BridgeMode::Notify => format!("fixed-schema activity metadata reaches {platform}"),
         BridgeMode::Mirror => format!("plaintext reaches the bridge operator and {platform}"),
         BridgeMode::RelaySealed => format!(
-            "plaintext reaches the bridge operator; {platform} receives protected mail fields"
+            "encrypted from the bridge to your key; the bridge operator can read it; {platform} receives ciphertext and unprotected addresses, dates, sizes, message and threading IDs, and MIME outer structure"
         ),
     };
     let plaintext_recipients = match mode {
@@ -122,11 +123,40 @@ pub fn bridge_assurance(
         BridgeMode::Mirror => vec!["bridge operator".into(), platform.clone()],
         BridgeMode::RelaySealed => vec!["bridge operator".into()],
     };
+    let mut properties = vec![
+        AssuranceProperty {
+            name: match mode {
+                BridgeMode::Notify => "What the platform receives: no more than the fixed notice schema",
+                BridgeMode::RelaySealed => "What the platform receives: ciphertext plus the listed unprotected fields",
+                BridgeMode::Mirror => "What the platform receives: declared exposure; no confidentiality from the platform",
+            }.into(),
+            assurance: if mode == BridgeMode::Mirror { AssuranceLevel::NotProvided } else { AssuranceLevel::Enforced },
+            holds: mode != BridgeMode::Mirror,
+        },
+        AssuranceProperty {
+            name: "Per-author platform opt-in, identity ceilings, and command confirmation at compliant endpoints".into(),
+            assurance: AssuranceLevel::Enforced,
+            holds: true,
+        },
+        AssuranceProperty {
+            name: "Deletion on a platform: advisory, no bound".into(),
+            assurance: AssuranceLevel::Advisory,
+            holds: false,
+        },
+    ];
+    if matches!(mode, BridgeMode::Mirror | BridgeMode::RelaySealed) {
+        properties.push(AssuranceProperty {
+            name: "Confidentiality from the bridge operator: none".into(),
+            assurance: AssuranceLevel::NotProvided,
+            holds: false,
+        });
+    }
     BridgeAssurance {
         mode,
         host_operated,
         statement,
         plaintext_recipients,
+        properties,
     }
 }
 
