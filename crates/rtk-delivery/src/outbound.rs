@@ -403,11 +403,16 @@ impl OutboundMachine {
         ) {
             return Err(Outcome::PolicyDenied.into());
         }
-        let started = self.state == OutboundState::Started;
         let deadline = self
             .attempt_started
             .ok_or(Outcome::Malformed)?
             .saturating_add(defaults::WEBHOOK_ATTEMPT_DEADLINE);
+        // A response proves the request left, even if the transport omitted its byte callback.
+        // Retain this fact even if the caller still needs to supply sealed response details.
+        if status.is_some() {
+            self.state = OutboundState::Started;
+        }
+        let started = self.state == OutboundState::Started;
         let result = if !started {
             ExternalResult::PreCallFailure
         } else if now >= deadline {

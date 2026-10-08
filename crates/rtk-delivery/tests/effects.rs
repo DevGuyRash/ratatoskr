@@ -375,6 +375,62 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
     );
 }
 #[test]
+fn pre_call_and_definite_failure_records_recover_the_same_live_state() {
+    for result in [
+        ExternalResult::PreCallFailure,
+        ExternalResult::FailedDefinite,
+    ] {
+        let (mut live, key, ek) = start_machine(EffectClass::E3, E3Stance::AtMostOnce);
+        let attempt = live.record().unwrap().clone();
+        live.start_call(&ek, &checks(), t(1)).unwrap();
+        let details = (result != ExternalResult::PreCallFailure).then_some(Seq(2));
+        let invalid_details = if details.is_some() {
+            None
+        } else {
+            Some(Seq(2))
+        };
+        assert_eq!(
+            live.observe(result, invalid_details, t(2))
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed
+        );
+        assert_eq!(live.state(), AttemptState::Calling);
+        let outcome = Signed::sign(live.observe(result, details, t(2)).unwrap(), &key).unwrap();
+        let event = live
+            .record_outcome(outcome.clone(), &binding(&key, d(1)), &checks(), t(2))
+            .unwrap();
+        live.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        let mut restored = EffectMachine::new(effect(1), r(1), live.classification()).unwrap();
+        let action = restored
+            .recover(
+                attempt,
+                Some(RecoveredOutcome {
+                    record: outcome,
+                    binding: binding(&key, d(1)),
+                }),
+                &binding(&key, d(1)),
+                "op",
+                &[1u8],
+                &r(1),
+                true,
+                &ek,
+            )
+            .unwrap();
+        assert_eq!(restored.state(), live.state());
+        assert_eq!(
+            action,
+            if result == ExternalResult::PreCallFailure {
+                RecoveryAction::RetrySameKey
+            } else {
+                RecoveryAction::Complete
+            }
+        );
+    }
+}
+
+#[test]
 fn pre_call_failure_can_retry_after_its_outcome_append() {
     let (mut machine, key, ek) = start_machine(EffectClass::E3, E3Stance::AtMostOnce);
     machine.start_call(&ek, &checks(), t(1)).unwrap();

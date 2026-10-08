@@ -142,7 +142,13 @@ pub fn start_machine(
     (machine, key, effect_key)
 }
 pub fn record_result(machine: &mut EffectMachine, key: &SigningKey, result: ExternalResult) {
-    let record = machine.observe(result, Some(Seq(2)), t(2)).unwrap();
+    let record = machine
+        .observe(
+            result,
+            (result != ExternalResult::PreCallFailure).then_some(Seq(2)),
+            t(2),
+        )
+        .unwrap();
     let event = machine
         .record_outcome(
             Signed::sign(record, key).unwrap(),

@@ -479,7 +479,8 @@ impl EffectMachine {
         Ok(permit)
     }
     /// PB5: return the coarse record for the driver to sign. Details are already sealed and
-    /// sequenced. Completion is not visible until `record_outcome` receives a durable acknowledgement.
+    /// sequenced. Only a pre-call failure omits details; recovery uses that distinction for
+    /// failed-definite outcomes. Completion waits for the outcome's durable acknowledgement.
     pub fn observe(
         &mut self,
         result: ExternalResult,
@@ -488,6 +489,11 @@ impl EffectMachine {
     ) -> Result<OutcomeRecord> {
         if self.state != AttemptState::Calling {
             return Err(DeliveryError::Invalid("call is not in flight"));
+        }
+        if (result == ExternalResult::PreCallFailure) != details.is_none() {
+            return Err(DeliveryError::Invalid(
+                "only pre-call failures omit sealed outcome details",
+            ));
         }
         let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
         let status = match result {

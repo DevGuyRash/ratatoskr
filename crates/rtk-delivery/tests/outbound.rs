@@ -154,7 +154,7 @@ fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
     let late = t(1)
         .saturating_add(defaults::WEBHOOK_ATTEMPT_DEADLINE)
         .saturating_add(DurationMs::from_secs(1));
-    let out = m.response(None, None, late).unwrap();
+    let out = m.response(None, Some(Seq(3)), late).unwrap();
     let event = m
         .record_outcome(
             Signed::sign(out, &key).unwrap(),
@@ -166,6 +166,78 @@ fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
     m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
         .unwrap();
     assert_eq!(m.state(), OutboundState::OutcomeUnknown);
+}
+
+#[test]
+fn received_status_proves_the_call_started_without_a_byte_callback() {
+    for (status, expected) in [
+        (200, OutboundState::Acknowledged),
+        (404, OutboundState::Rejected),
+        (503, OutboundState::OutcomeUnknown),
+    ] {
+        let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+        let attempt = m.effect().record().unwrap().clone();
+        m.start(&ek, &checks(), t(1)).unwrap();
+        let record =
+            Signed::sign(m.response(Some(status), Some(Seq(3)), t(3)).unwrap(), &key).unwrap();
+        let event = m
+            .record_outcome(record.clone(), &binding(&key, d(1)), &checks(), t(3))
+            .unwrap();
+        assert_eq!(
+            m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap(),
+            expected
+        );
+        let mut restored = OutboundMachine::new(
+            OutboundKind::EgressWebhook,
+            effect(1),
+            r(1),
+            m.effect().classification(),
+            t(1),
+        )
+        .unwrap();
+        restored
+            .recover(
+                attempt,
+                Some(RecoveredOutcome {
+                    record,
+                    binding: binding(&key, d(1)),
+                }),
+                &binding(&key, d(1)),
+                "op",
+                &[1u8],
+                &r(1),
+                true,
+                &ek,
+            )
+            .unwrap();
+        assert_eq!(restored.state(), expected);
+    }
+}
+
+#[test]
+fn received_status_without_details_cannot_become_a_pre_call_failure() {
+    let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    m.start(&ek, &checks(), t(1)).unwrap();
+    assert_eq!(
+        m.response(Some(404), None, t(2)).unwrap_err().outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(m.state(), OutboundState::Started);
+    let record = m.response(None, Some(Seq(3)), t(3)).unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(record, &key).unwrap(),
+            &binding(&key, d(1)),
+            &checks(),
+            t(3),
+        )
+        .unwrap();
+    assert_eq!(
+        m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap(),
+        OutboundState::OutcomeUnknown
+    );
 }
 
 #[test]
@@ -394,7 +466,7 @@ fn e2_and_duplicate_tolerant_variants_keep_event_id() {
         let id = m.event_id();
         m.start(&ek, &checks(), t(1)).unwrap();
         m.first_byte_written(t(2)).unwrap();
-        let o = m.response(None, None, t(3)).unwrap();
+        let o = m.response(None, Some(Seq(3)), t(3)).unwrap();
         let e = m
             .record_outcome(
                 Signed::sign(o, &key).unwrap(),
@@ -418,7 +490,7 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
     m.first_byte_written(t(2)).unwrap();
-    let o = m.response(None, None, t(3)).unwrap();
+    let o = m.response(None, Some(Seq(3)), t(3)).unwrap();
     let e = m
         .record_outcome(
             Signed::sign(o, &key).unwrap(),
@@ -555,7 +627,7 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
     m.first_byte_written(t(2)).unwrap();
-    let o = m.response(None, None, t(3)).unwrap();
+    let o = m.response(None, Some(Seq(3)), t(3)).unwrap();
     let event = m
         .record_outcome(
             Signed::sign(o, &key).unwrap(),
