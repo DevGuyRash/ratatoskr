@@ -6,7 +6,9 @@ use crate::{
     machine::{Declaration, JoinTarget},
 };
 use rtk_crypto::{KeyClass, Rng, SigningKey, StatementClass, sha256};
-use rtk_identity::{AdmissionRequest, MembershipLock, VerifiedJoinConsent};
+use rtk_identity::{
+    AdmissionRequest, EndpointAdmissionPolicy, MembershipLock, VerifiedJoinConsent,
+};
 use rtk_proto::{CeremonyClass, KeyPackageRef, Signed, Statement};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
@@ -206,6 +208,7 @@ pub fn approve_join(
     d: &Declaration,
     redemption: &Redemption,
     request: &AdmissionRequest,
+    policy: &EndpointAdmissionPolicy,
     ceremony: Option<&VerifiedCeremony>,
     verified_projection: Option<[u8; 32]>,
     now: Timestamp,
@@ -239,7 +242,7 @@ pub fn approve_join(
             now,
         )?;
     }
-    rtk_identity::validate_add_commit(request, now)?;
+    rtk_identity::validate_add_commit(request, policy, now)?;
     let consent = request.join_consent.clone().ok_or_else(not_admitted)?;
     Ok(TicketGrant {
         redemption: redemption.clone(),
@@ -352,8 +355,12 @@ pub enum CommitValidation {
     Accepted(rtk_identity::AdmissionAccepted),
     Contradicted,
 }
-pub fn validate_join_commit(request: &AdmissionRequest, now: Timestamp) -> CommitValidation {
-    match rtk_identity::validate_add_commit(request, now) {
+pub fn validate_join_commit(
+    request: &AdmissionRequest,
+    policy: &EndpointAdmissionPolicy,
+    now: Timestamp,
+) -> CommitValidation {
+    match rtk_identity::validate_add_commit(request, policy, now) {
         Ok(accepted) => CommitValidation::Accepted(accepted),
         Err(_) => CommitValidation::Contradicted,
     }

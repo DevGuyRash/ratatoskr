@@ -2,7 +2,7 @@
 //! verified join-consent; this module binds those decisions to the pending request.
 use crate::{Error, Result, discovery::RateDecision};
 use rtk_crypto::{HpkeEnvelope, Rng, X25519Public, X25519Secret};
-use rtk_identity::{AdmissionRequest, DeviceSet, VerifiedJoinConsent};
+use rtk_identity::{AdmissionRequest, DeviceSet, EndpointAdmissionPolicy, VerifiedJoinConsent};
 use rtk_proto::{
     CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, KeyPackageRef,
     Proposal, Signed,
@@ -201,6 +201,7 @@ impl Airlock {
         &mut self,
         opened: &UntrustedJoinRequest,
         request: &AdmissionRequest,
+        policy: &EndpointAdmissionPolicy,
         ceremony: Option<&VerifiedCeremony>,
         now: Timestamp,
     ) -> Result<VerifiedJoinConsent> {
@@ -229,17 +230,22 @@ impl Airlock {
                 now,
             )?;
         }
-        rtk_identity::validate_add_commit(request, now)?;
+        rtk_identity::validate_add_commit(request, policy, now)?;
         let consent = request.join_consent.clone().ok_or_else(not_admitted)?;
         self.state = AirlockState::Admitted;
         Ok(consent)
     }
     /// A received Add failing endpoint admission contradicts the space, even if an earlier
     /// local approval succeeded. No epoch/Welcome may be applied on this path.
-    pub fn validate_commit(&mut self, request: &AdmissionRequest, now: Timestamp) -> Result<()> {
+    pub fn validate_commit(
+        &mut self,
+        request: &AdmissionRequest,
+        policy: &EndpointAdmissionPolicy,
+        now: Timestamp,
+    ) -> Result<()> {
         if request.space != self.request.space
             || request.certificate.statement.principal != self.request.requester
-            || rtk_identity::validate_add_commit(request, now).is_err()
+            || rtk_identity::validate_add_commit(request, policy, now).is_err()
         {
             self.state = AirlockState::Contradicted;
             return Err(Error::new(

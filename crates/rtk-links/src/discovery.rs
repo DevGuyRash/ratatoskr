@@ -172,8 +172,7 @@ pub fn resolve_handle(
     }
     let (principal, forwarded) = match namespace.resolve(&handle.as_str(), now) {
         HandleResolution::Principal(p) => (p, false),
-        HandleResolution::Retired { forward: Some(f) } => (f.principal, true),
-        HandleResolution::Retired { forward: None } => {
+        HandleResolution::Retired { .. } => {
             return Err(Error::new(Outcome::HandleRetired, "handle retired"));
         }
         HandleResolution::NotFound => return Err(Error::hidden()),

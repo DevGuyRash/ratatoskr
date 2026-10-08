@@ -1,9 +1,8 @@
 mod common;
 use common::mls;
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_identity::{
-    AdmissionRequest, AdmissionRight, CommitterAdmission, DeviceSet, KtAdmissionEvidence,
-    MembershipLock,
+    AdmissionRequest, AdmissionRight, CommitterAdmission, DeviceSet, EndpointAdmissionPolicy,
+    KtAdmissionEvidence, MembershipLock,
 };
 use rtk_links::{
     LinkLevel, LinkVerb,
@@ -11,7 +10,7 @@ use rtk_links::{
     ticket,
 };
 use rtk_mls::{Group, GroupPolicy, Provider, VerifiedJoinConsent};
-use rtk_proto::{JoinConsent, Signed};
+use rtk_proto::JoinConsent;
 use rtk_types::*;
 
 #[test]
@@ -60,7 +59,6 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
         let bob_cert = certs[&bob.certificate.device].clone();
         let alice_cert = certs[&alice.certificate.device].clone();
         drop(certs);
-        let broker = SigningKey::generate(&mut SeededRng::from_u64(19), KeyClass::Broker);
         let request = AdmissionRequest {
             certificate: bob_cert.clone(),
             certificate_signer: bob.certificate.device_key,
@@ -72,21 +70,23 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
                 head_at: w.now,
                 witness_operators: vec!["a".into(), "b".into()],
                 host_operator: None,
+                identity_authority_operator: None,
             },
             kt_max_staleness: DurationMs::from_hours(1),
             witness_k: 2,
-            committer: Signed::sign(
-                CommitterAdmission {
+            committer: alice
+                .signer
+                .sign_statement(CommitterAdmission {
                     space: target,
                     candidate_principal: bob.certificate.principal,
                     committer_principal: alice.certificate.principal,
                     committer: alice.certificate.device,
                     right: AdmissionRight::Invite,
-                },
-                &broker,
-            )
-            .unwrap(),
-            committer_signer: broker.verifying_key(),
+                    key_package_ref: kp.reference(),
+                    policy_generation: 0,
+                })
+                .unwrap(),
+            policy_generation: 0,
             committer_device_set: DeviceSet::from_initial(
                 alice_cert.clone(),
                 &alice.certificate.device_key,
@@ -101,6 +101,15 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
             key_package_ref: kp.reference(),
             inviter_principal: alice.certificate.principal,
             join_consent: Some(identity_consent),
+        };
+        let policy = EndpointAdmissionPolicy {
+            space: target,
+            generation: 0,
+            members: [(alice.certificate.device, alice.certificate.principal)].into(),
+            invite_holders: [alice.certificate.principal].into(),
+            admit_holders: Default::default(),
+            approved_joins: Default::default(),
+            auto_admit: Default::default(),
         };
         let mut spec = common::spec(32, LinkLevel::L1, LinkVerb::JoinGuest);
         spec.space = source;
@@ -130,6 +139,7 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
             plan.declaration(),
             &redemption.statement,
             &request,
+            &policy,
             None,
             projection.then_some([9; 32]),
             w.now,
@@ -139,7 +149,7 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
         assert_eq!(grant.space, target);
         assert!(grant.permits_send(ThreadId::from_bytes([7; 16])));
         assert!(!grant.permits_send(ThreadId::from_bytes([8; 16])));
-        let admit = || match ticket::validate_join_commit(&request, w.now) {
+        let admit = || match ticket::validate_join_commit(&request, &policy, w.now) {
             ticket::CommitValidation::Accepted(_) => Ok(()),
             ticket::CommitValidation::Contradicted => {
                 Err(rtk_mls::Error::Refused(Outcome::NotAdmitted))
@@ -199,7 +209,7 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
         let mut bad = request.clone();
         bad.join_consent = None;
         assert!(matches!(
-            ticket::validate_join_commit(&bad, w.now),
+            ticket::validate_join_commit(&bad, &policy, w.now),
             ticket::CommitValidation::Contradicted
         ));
     }

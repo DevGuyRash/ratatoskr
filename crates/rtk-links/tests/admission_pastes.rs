@@ -22,7 +22,6 @@ fn candidate(target: SpaceId) -> (AdmissionRequest, SigningKey, SigningKey) {
     let mut rng = SeededRng::from_u64(99);
     let inviter = signer();
     let fresh = SigningKey::generate(&mut rng, KeyClass::Device);
-    let broker = SigningKey::generate(&mut rng, KeyClass::Broker);
     let cert = |principal, device, key: &SigningKey| rtk_proto::DeviceCertificate {
         principal,
         device,
@@ -68,6 +67,7 @@ fn candidate(target: SpaceId) -> (AdmissionRequest, SigningKey, SigningKey) {
             head_at: NOW,
             witness_operators: vec!["witness-a".into(), "witness-b".into()],
             host_operator: None,
+            identity_authority_operator: None,
         },
         kt_max_staleness: DurationMs::from_hours(1),
         witness_k: 2,
@@ -78,11 +78,13 @@ fn candidate(target: SpaceId) -> (AdmissionRequest, SigningKey, SigningKey) {
                 committer_principal: creator(),
                 committer: device(),
                 right: AdmissionRight::Invite,
+                key_package_ref: kp,
+                policy_generation: 0,
             },
-            &broker,
+            &inviter,
         )
         .unwrap(),
-        committer_signer: broker.verifying_key(),
+        policy_generation: 0,
         committer_device_set: inv_set,
         committer_certificate: inv,
         committer_device_key: inviter.verifying_key(),
@@ -94,6 +96,17 @@ fn candidate(target: SpaceId) -> (AdmissionRequest, SigningKey, SigningKey) {
         join_consent: Some(consent),
     };
     (request, fresh, inviter)
+}
+fn admission_policy(target: SpaceId) -> EndpointAdmissionPolicy {
+    EndpointAdmissionPolicy {
+        space: target,
+        generation: 0,
+        members: [(device(), creator())].into(),
+        invite_holders: [creator()].into(),
+        admit_holders: Default::default(),
+        approved_joins: Default::default(),
+        auto_admit: Default::default(),
+    }
 }
 fn ceremony(
     context: &AdmissionContext,
@@ -303,7 +316,10 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
         lapsed.pending(late).unwrap_err().outcome()
     );
     let mut held = make();
-    assert!(held.approve(&opened, &request, None, NOW).is_err());
+    assert!(
+        held.approve(&opened, &request, &admission_policy(space()), None, NOW)
+            .is_err()
+    );
     let context = AdmissionContext::Request {
         request: sealed.id,
         space: space(),
@@ -317,11 +333,40 @@ fn sealed_join_airlock_decline_lapse_ceremony_rotation_and_contradiction() {
         &request.committer_device_set,
         &inviter,
     );
-    held.approve(&opened, &request, Some(&proof), NOW).unwrap();
+    let mut revoked_policy = admission_policy(space());
+    revoked_policy.invite_holders.clear();
+    assert_eq!(
+        held.approve(&opened, &request, &revoked_policy, Some(&proof), NOW)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(held.state(NOW), AirlockState::Pending);
+    let mut contradicted = held.clone();
+    assert_eq!(
+        contradicted
+            .validate_commit(&request, &revoked_policy, NOW)
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(contradicted.state(NOW), AirlockState::Contradicted);
+    held.approve(
+        &opened,
+        &request,
+        &admission_policy(space()),
+        Some(&proof),
+        NOW,
+    )
+    .unwrap();
     assert_eq!(held.state(NOW), AirlockState::Admitted);
     let mut bad = request.clone();
     bad.join_consent = None;
-    assert!(held.validate_commit(&bad, NOW).is_err());
+    assert!(
+        held.validate_commit(&bad, &admission_policy(space()), NOW)
+            .is_err()
+    );
     assert_eq!(held.state(NOW), AirlockState::Contradicted);
     for denial in 0..4 {
         let mut rates = rates();
@@ -399,6 +444,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
                 d,
                 &redemption.statement,
                 &request,
+                &admission_policy(target),
                 None,
                 projection.then_some([7; 32]),
                 NOW
@@ -415,6 +461,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
             d,
             &redemption.statement,
             &request,
+            &admission_policy(target),
             Some(&ceremony),
             projection.then_some([7; 32]),
             NOW,
@@ -424,6 +471,27 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
         assert!(!grant.host_satisfiable_admission);
         assert_eq!(grant.guest_rights(), rtk_policy::guest_rights());
         assert!(grant.consent().is_some());
+        let mut revoked_policy = admission_policy(target);
+        revoked_policy.invite_holders.clear();
+        assert_eq!(
+            ticket::approve_join(
+                d,
+                &redemption.statement,
+                &request,
+                &revoked_policy,
+                Some(&ceremony),
+                projection.then_some([7; 32]),
+                NOW
+            )
+            .err()
+            .unwrap()
+            .outcome(),
+            Outcome::NotAdmitted
+        );
+        assert!(matches!(
+            ticket::validate_join_commit(&request, &revoked_policy, NOW),
+            ticket::CommitValidation::Contradicted
+        ));
         for bad_case in 0..5 {
             let mut bad = request.clone();
             match bad_case {
@@ -438,6 +506,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
                     d,
                     &redemption.statement,
                     &bad,
+                    &admission_policy(target),
                     Some(&ceremony),
                     projection.then_some([7; 32]),
                     NOW
@@ -451,6 +520,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
                     d,
                     &redemption.statement,
                     &request,
+                    &admission_policy(target),
                     Some(&ceremony),
                     Some([8; 32]),
                     NOW
@@ -465,7 +535,20 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
 fn exact_handles_display_org_rate_limit_and_hide_reserved() {
     let mut rng = SeededRng::from_u64(6);
     let key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    let root = OrgRoot::new(OrgId::from_bytes([1; 16]), key.verifying_key());
+    let org = OrgId::from_bytes([1; 16]);
+    let mut root = OrgRoot::new(org, key.verifying_key());
+    root.pin_namespace(
+        &Signed::sign(
+            OrgNamespace {
+                org,
+                domain: "org.example".into(),
+                root_generation: 0,
+            },
+            &key,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let mut ns = HandleNamespace::new("org.example", &root).unwrap();
     ns.issue("alice@org.example", creator()).unwrap();
     ns.reserve("reserved@org.example").unwrap();
@@ -494,6 +577,19 @@ fn exact_handles_display_org_rate_limit_and_hide_reserved() {
         Outcome::Overloaded
     );
     ns.retire("alice@org.example").unwrap();
+    assert_eq!(
+        resolve_handle(&ns, "alice@org.example", rates(), NOW)
+            .unwrap_err()
+            .outcome(),
+        Outcome::HandleRetired
+    );
+    ns.publish_forward(
+        "alice@org.example",
+        creator(),
+        NOW,
+        DurationMs::from_days(1),
+    )
+    .unwrap();
     assert_eq!(
         resolve_handle(&ns, "alice@org.example", rates(), NOW)
             .unwrap_err()
@@ -861,9 +957,16 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         let grant = if verb == LinkVerb::JoinGuest {
             let mut request = request.clone();
             request.label = ConfidentialityLabel::Sealed;
-            let grant =
-                ticket::approve_join(&declaration, &pending.redemption, &request, None, None, NOW)
-                    .unwrap();
+            let grant = ticket::approve_join(
+                &declaration,
+                &pending.redemption,
+                &request,
+                &admission_policy(space()),
+                None,
+                None,
+                NOW,
+            )
+            .unwrap();
             assert!(grant.host_satisfiable_admission);
             grant
         } else {
