@@ -883,7 +883,15 @@ pub fn evaluate(
     manifest: Option<&VerifiedManifest>,
 ) -> Result<GuaranteeView, Error> {
     let def = lookup(id).ok_or_else(|| Error::new(Outcome::NotFound, "guarantee"))?;
-    let dependencies: BTreeSet<Param> = def.bounds.iter().copied().collect();
+    // PC-04 explicitly disallows host-confidentiality with any §3.9 bound exceeded.
+    let dependencies: BTreeSet<Param> = if id == "host-confidentiality" {
+        rtk_types::defaults::all()
+            .filter(|spec| spec.kind == rtk_types::defaults::BoundKind::Security)
+            .map(|spec| spec.param)
+            .collect()
+    } else {
+        def.bounds.iter().copied().collect()
+    };
     let record = GuaranteeRecord {
         id: def.id.into(),
         scope: def.scope.into(),

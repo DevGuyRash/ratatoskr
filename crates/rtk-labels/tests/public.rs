@@ -395,20 +395,33 @@ fn reattestation_clears_provenance_without_an_epoch_advance_but_removal_does_not
 }
 
 #[test]
-fn unrelated_security_bound_does_not_hide_space_label() {
-    let mut input = base_input();
-    input.violated_bounds.insert(Param::Argon2idMemory);
-    let decision = labels::evaluate(&input, Timestamp::from_millis(1_000));
-    assert_eq!(decision.label, ConfidentialityLabel::HostConfidential);
-    assert_eq!(
-        decision.presentable_label(),
-        Some(ConfidentialityLabel::HostConfidential)
-    );
-    assert!(
-        decision
-            .render()
-            .starts_with("The host operator cannot read")
-    );
+fn every_security_bound_blocks_a_host_confidential_claim_per_pc04() {
+    for spec in
+        rtk_types::defaults::all().filter(|s| s.kind == rtk_types::defaults::BoundKind::Security)
+    {
+        let mut input = base_input();
+        input.violated_bounds.insert(spec.param);
+        let decision = labels::evaluate(&input, Timestamp::from_millis(1_000));
+        assert_eq!(decision.presentable_label(), None, "{}", spec.param);
+        assert!(
+            decision
+                .render()
+                .contains(&format!("bound-violated:{}", spec.param))
+        );
+        let view = guarantees::evaluate(
+            "host-confidentiality",
+            &Bounds::violated([spec.param]),
+            &BTreeSet::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            view.unavailable.unwrap().outcome,
+            Some(rtk_types::Outcome::BoundViolated {
+                parameter: spec.param
+            })
+        );
+    }
 }
 
 #[test]

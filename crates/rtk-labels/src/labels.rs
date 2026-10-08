@@ -260,7 +260,7 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
         .violated_bounds
         .iter()
         .copied()
-        .filter(|p| matches!(p, Param::KtMaxStaleness | Param::KtWitnessK))
+        .filter(|p| p.spec().kind == rtk_types::defaults::BoundKind::Security)
         .collect::<BTreeSet<_>>();
     for (p, v) in [
         (
