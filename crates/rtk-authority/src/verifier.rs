@@ -177,6 +177,21 @@ impl Statement for CommitReceipt {
         StatementClass::new("ratatoskr.authority.commit-receipt", KeyClass::Verifier)
     }
 }
+/// A member's online redemption vote. It is distinct from the durable commit receipt: members
+/// issue these only while their local old regime is live, and a finalizer counts a quorum of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierRedemptionReceipt {
+    pub authorization: CommitAuthorization,
+    pub anchor: u64,
+}
+impl Statement for VerifierRedemptionReceipt {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.authority.verifier-redemption-receipt",
+            KeyClass::Verifier,
+        )
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct VerifierState {
     configuration: VerifierConfiguration,
@@ -216,6 +231,35 @@ pub fn verify_commit_quorum(
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
     Ok(config.bootstrap.then_some(VERIFIER_BOOTSTRAP_LABEL))
+}
+
+/// Count distinct member signatures over a live redemption vote. A member that has already
+/// voted on a transition cannot issue a vote because `redemption_receipt` fails closed while its
+/// local state is frozen; a quorum therefore cannot be assembled after a durable old-regime
+/// freeze.
+pub fn verify_redemption_quorum(
+    config: &VerifierConfiguration,
+    expected: &CommitAuthorization,
+    receipts: &[Signed<VerifierRedemptionReceipt>],
+) -> Result<()> {
+    config.validate()?;
+    if receipts.len() > 32 {
+        return Err(denied());
+    }
+    let count = config
+        .members
+        .iter()
+        .filter(|member| {
+            receipts.iter().any(|receipt| {
+                receipt.statement.authorization == *expected
+                    && receipt.verify(&member.statement.key).is_ok()
+            })
+        })
+        .count();
+    if count < usize::from(config.quorum) {
+        return Err(Error::Refused(Outcome::PolicyDenied));
+    }
+    Ok(())
 }
 
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -281,7 +325,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         command: Signed<OperatorCommand<VerifierConfiguration>>,
     ) -> Result<Signed<EpochBeacon>> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let configuration = self.operator(&command, &mut tx).await?;
         configuration.validate()?;
         if self.db.raw(key("verifier-state", &())?).await?.is_some()
@@ -336,7 +380,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         command: Signed<OperatorCommand<VerifierEpoch>>,
     ) -> Result<Signed<EpochBeacon>> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let expected = self.operator(&command, &mut tx).await?;
         let mut state = self.verifier_state().await?;
         if state.epoch != expected {
@@ -364,7 +408,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         command: Signed<OperatorCommand<TakeoverCell>>,
     ) -> Result<Signed<CustodianLease>> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let request = self.operator(&command, &mut tx).await?;
         let state = self.verifier_state().await?;
         self.active_device(request.device).await?;
@@ -473,7 +517,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         request: Signed<CommitRequest>,
     ) -> Result<Signed<CommitAuthorization>> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let state = self.verifier_state().await?;
         self.check_commit(&request, &state).await?;
         let a = request.statement.authorization;
@@ -523,8 +567,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         quorum: Vec<Signed<CommitAuthorization>>,
     ) -> Result<Signed<CommitReceipt>> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let state = self.verifier_state().await?;
+        // Non-bootstrap V members use the two-step redemption-receipt protocol below. Accepting
+        // old authorization grants here would let a non-voting member redeem one after another
+        // quorum had durably frozen the old regime.
+        if !state.configuration.bootstrap {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
         let a = &request.statement.authorization;
         request.verify(&self.active_device(a.device).await?)?;
         let configuration = state.configuration.clone();
@@ -571,6 +621,95 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         );
         self.anchor_verifier(state, tx).await?;
         Ok(receipt)
+    }
+
+    /// Commit one member's redemption and return its signed receipt. The caller must collect
+    /// receipts from a quorum of members before treating the release as counted. A member with an
+    /// uncommitted transition vote is already fenced by `verifier_state`.
+    pub async fn redemption_receipt(
+        &self,
+        request: Signed<CommitRequest>,
+    ) -> Result<Signed<VerifierRedemptionReceipt>> {
+        let _guard = self.verifier_guard.lock().await;
+        let mut tx = self.begin_write().await?;
+        let state = self.verifier_state().await?;
+        let a = &request.statement.authorization;
+        request.verify(&self.active_device(a.device).await?)?;
+        self.check_commit(&request, &state).await?;
+        let rk = key("verifier-release", &a.release)?;
+        if let Some(existing) = self.db.read::<Signed<CommitReceipt>>(rk).await? {
+            if existing.statement.authorization != *a {
+                return Err(Error::Refused(Outcome::CasConflict));
+            }
+            return self
+                .verifier_sign(VerifierRedemptionReceipt {
+                    authorization: a.clone(),
+                    anchor: existing.statement.anchor,
+                })
+                .await;
+        }
+        let granted: Signed<CommitAuthorization> = self
+            .db
+            .read(key("verifier-authorization", &a.release)?)
+            .await?
+            .ok_or_else(missing)?;
+        if granted.statement != *a {
+            return Err(denied());
+        }
+        let mut cell = self.check_commit(&request, &state).await?;
+        cell.head = a.commitment;
+        let receipt = self
+            .verifier_sign(CommitReceipt {
+                authorization: a.clone(),
+                anchor: state.anchor.checked_add(1).ok_or_else(denied)?,
+                bootstrap: state.configuration.bootstrap,
+            })
+            .await?;
+        tx.changes.push(
+            self.db
+                .change(key("verifier-cell", &a.cell)?, &cell)
+                .await?,
+        );
+        tx.changes.push(self.db.change(rk, &receipt).await?);
+        self.anchor_verifier(state, tx).await?;
+        self.verifier_sign(VerifierRedemptionReceipt {
+            authorization: a.clone(),
+            anchor: receipt.statement.anchor,
+        })
+        .await
+    }
+
+    /// Count a quorum of member redemption receipts and durably consume the release. Every
+    /// receipt is signed by a member that was live when it issued the vote; members that voted on
+    /// a transition refuse to issue one, so a post-freeze quorum cannot be formed.
+    pub async fn redeem_commit_with_receipts(
+        &self,
+        request: Signed<CommitRequest>,
+        receipts: Vec<Signed<VerifierRedemptionReceipt>>,
+    ) -> Result<Signed<CommitReceipt>> {
+        let _guard = self.verifier_guard.lock().await;
+        self.db.sync().await?;
+        let state = self.load_verifier_state().await?;
+        let a = &request.statement.authorization;
+        request.verify(&self.active_device(a.device).await?)?;
+        let configuration = state.configuration.clone();
+        let expected = a.clone();
+        let supplied = receipts.clone();
+        self.compute
+            .submit(move || verify_redemption_quorum(&configuration, &expected, &supplied))?
+            .await??;
+        let local: Signed<CommitReceipt> = self
+            .db
+            .read(key("verifier-release", &a.release)?)
+            .await?
+            .ok_or_else(missing)?;
+        if local.statement.authorization != *a {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        // Each receipt already represents a durable member-side commit. The finalizer only
+        // counts the quorum and returns the local durable receipt; it does not append a second
+        // state transition that would make independently imported members diverge.
+        Ok(local)
     }
 }
 
@@ -795,9 +934,15 @@ fn verify_transition_anchor(
                     .find(|change| change.key == proof_key)
                     .and_then(|change| change.after.as_deref())
                 {
-                    let signatures =
-                        crate::persistence::decode::<Vec<Signed<CommitAuthorization>>>(proof)?;
-                    verify_commit_quorum(old, authorization, &signatures)?;
+                    if let Ok(receipts) =
+                        crate::persistence::decode::<Vec<Signed<VerifierRedemptionReceipt>>>(proof)
+                    {
+                        verify_redemption_quorum(old, authorization, &receipts)?;
+                    } else {
+                        let signatures =
+                            crate::persistence::decode::<Vec<Signed<CommitAuthorization>>>(proof)?;
+                        verify_commit_quorum(old, authorization, &signatures)?;
+                    }
                     return Ok(true);
                 }
             }
@@ -927,7 +1072,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         command: Signed<OperatorCommand<VerifierTransition>>,
     ) -> Result<Signed<VerifierTransition>> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let transition = self.operator(&command, &mut tx).await?;
         let mut state = self.verifier_state().await?;
         self.check_transition(&state, &transition).await?;
@@ -956,16 +1101,28 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(state.frozen.ok_or_else(missing)?.vote)
     }
-    /// A signed vote cannot be withdrawn locally: another member may already have
-    /// committed it. Resume only through the quorum-approved handover (PRD §7.11).
+    /// Abort an uncommitted vote only for a single-member V. No other member can have observed or
+    /// counted that vote, so clearing the local frozen marker cannot create two old regimes.
+    /// Multi-member configurations must complete the quorum-approved handover instead.
     pub async fn abort_verifier_transition(
         &self,
         command: Signed<OperatorCommand<VerifierTransition>>,
     ) -> Result<()> {
         let _guard = self.verifier_guard.lock().await;
-        self.db.sync().await?;
-        self.verify_operator(&command).await?;
-        Err(Error::Refused(Outcome::Fenced))
+        let mut tx = self.begin_write().await?;
+        let transition = self.operator(&command, &mut tx).await?;
+        let mut state = self.load_verifier_state().await?;
+        let frozen = state.frozen.as_ref().ok_or_else(missing)?;
+        if state.halted
+            || state.configuration.members.len() != 1
+            || state.configuration.quorum != 1
+            || frozen.committed
+            || frozen.transition != transition
+        {
+            return Err(Error::Refused(Outcome::Fenced));
+        }
+        state.frozen = None;
+        self.anchor_verifier(state, tx).await
     }
     /// Durable old-quorum freeze. No old grant, redemption, epoch advance or lease follows it.
     pub async fn begin_verifier_transition(
@@ -974,7 +1131,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         approvals: Vec<Signed<VerifierTransition>>,
     ) -> Result<rtk_store::JournalHead> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let transition = self.operator(&command, &mut tx).await?;
         let mut state = self.load_verifier_state().await?;
         let frozen = state.frozen.as_ref().ok_or_else(missing)?;
@@ -1099,7 +1256,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         handover: VerifierHandoverState,
     ) -> Result<()> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let configuration = self.operator(&command, &mut tx).await?;
         if self.db.raw(key("verifier-state", &())?).await?.is_some()
             || self.keys.state_counter() != 0
@@ -1244,7 +1401,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         evidence: AnchoredVerifierTransition,
     ) -> Result<Signed<VerifierTransition>> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let mut state = self.load_verifier_state().await?;
         let frozen = state.frozen.as_ref().ok_or_else(missing)?;
         if state.halted
@@ -1296,7 +1453,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         acceptances: Vec<Signed<VerifierTransition>>,
     ) -> Result<Signed<EpochBeacon>> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let mut state = self.load_verifier_state().await?;
         if state.halted || evidence.entry.scope() != self.db.scope {
             return Err(Error::Refused(Outcome::Fenced));
@@ -1377,7 +1534,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         second: AnchoredVerifierTransition,
     ) -> Result<()> {
         let _guard = self.verifier_guard.lock().await;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let mut state = self.load_verifier_state().await?;
         let old_id = first.transition.state.epoch.config;
         if first.entry.scope() != self.db.scope
