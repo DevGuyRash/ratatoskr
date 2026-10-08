@@ -85,8 +85,8 @@ pub struct BudgetTrace {
 pub struct RegistrationTrace {
     #[schemars(with = "Option<Via<LinkLevel>>")]
     pub level: Option<LinkLevel>,
-    pub kind: Option<String>,
-    pub mode: Option<String>,
+    pub kind: Option<RegistrationKind>,
+    pub mode: Option<RegistrationMode>,
     pub declaration: String,
     pub deliveries: Vec<TraceStep>,
     pub notices: Vec<TraceStep>,
@@ -101,16 +101,16 @@ pub struct RegistrationTrace {
 #[serde(deny_unknown_fields)]
 pub struct SecretTrace {
     pub handle: Rce<SecretHandle>,
-    pub mode: String,
-    pub budget_mode: String,
+    pub mode: SecretMode,
+    pub budget_mode: SecretBudgetMode,
     pub spending: u64,
-    #[serde(with = "base64_bytes")]
-    #[schemars(schema_with = "base64_bytes::schema")]
-    pub policy: Vec<u8>,
+    /// Human-readable policy clauses rendered by the evaluator; never token or secret bytes.
+    pub policy: String,
     pub uses: Vec<SecretUseTrace>,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub relays: Vec<PrincipalId>,
-    pub creation_path: String,
+    #[schemars(with = "Via<rtk_proto::IngestOrigin>")]
+    pub creation_path: rtk_proto::IngestOrigin,
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub echo_records: Vec<MessageRef>,
 }
@@ -231,8 +231,8 @@ pub struct RecipientPrediction {
 pub struct RegistrationPrediction {
     #[schemars(with = "Option<Via<LinkLevel>>")]
     pub level: Option<LinkLevel>,
-    pub kind: Option<String>,
-    pub mode: Option<String>,
+    pub kind: Option<RegistrationKind>,
+    pub mode: Option<RegistrationMode>,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub readers: Vec<PrincipalId>,
     pub disclosure: String,
@@ -247,7 +247,7 @@ pub struct RegistrationPrediction {
 pub struct SecretPrediction {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    pub mode: String,
+    pub mode: SecretMode,
     #[schemars(with = "Via<UseClass>")]
     pub use_class: UseClass,
     pub reveal_equivalent: bool,

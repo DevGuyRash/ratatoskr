@@ -21,7 +21,8 @@ pub struct LinkCreateRequest {
     pub messages: Vec<MessageRef>,
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
-    pub rights: Vec<String>,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub gateway: Option<PrincipalId>,
     #[schemars(with = "Option<Via<ProposalId>>")]
@@ -225,7 +226,7 @@ pub struct WebhookView {
     pub sink_url: Option<String>,
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
-    pub state: String,
+    pub state: WebhookState,
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
 }
@@ -259,7 +260,7 @@ pub struct BridgeAttachRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    pub platform: String,
+    pub platform: Platform,
     #[schemars(with = "Via<rtk_proto::BridgeMode>")]
     pub mode: rtk_proto::BridgeMode,
     pub operator: String,
@@ -280,7 +281,7 @@ pub struct BridgeView {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    pub platform: String,
+    pub platform: Platform,
     #[schemars(with = "Via<rtk_proto::BridgeMode>")]
     pub mode: rtk_proto::BridgeMode,
     pub operator: String,
@@ -302,7 +303,7 @@ pub struct BridgeLinkRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NotifyAddRequest {
-    pub platform: String,
+    pub platform: Platform,
     pub destinations: Vec<NotifySpace>,
     pub mentions: bool,
     pub replies: bool,
@@ -319,6 +320,8 @@ pub struct NotifyAddRequest {
 pub struct NotifySpace {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
+    #[serde(deserialize_with = "space_alias")]
+    #[schemars(length(max = 32))]
     pub space_alias: String,
 }
 
@@ -328,7 +331,7 @@ pub struct NotifySpace {
 pub struct NotifyView {
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
-    pub platform: String,
+    pub platform: Platform,
     pub destinations: Vec<NotifySpace>,
     pub mentions: bool,
     pub replies: bool,
@@ -368,7 +371,8 @@ pub struct DelegateCreateRequest {
     pub class: DelegateClass,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub rights: Vec<String>,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
 }
@@ -493,4 +497,71 @@ pub enum WebhookStance {
         #[schemars(with = "Via<DurationMs>")]
         idempotency_window: DurationMs,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Platform {
+    Email,
+    Slack,
+    Github,
+    Discord,
+    Sms,
+    Teams,
+    Matrix,
+    Telegram,
+    Voice,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebhookState {
+    Proposed,
+    PendingChallenge,
+    Verified,
+    Lapsed,
+    Removed,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum SecretMode {
+    #[serde(rename = "S1")]
+    Carry,
+    #[serde(rename = "S2-bound")]
+    Bound,
+    #[serde(rename = "S2-contained")]
+    Contained,
+    #[serde(rename = "S3")]
+    Readable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretBudgetMode {
+    None,
+    Partitioned,
+    Sequenced,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegistrationKind {
+    Link(#[schemars(with = "Via<rtk_policy::LinkVerb>")] rtk_policy::LinkVerb),
+    Webhook(WebhookKind),
+    Bridge,
+    Notify,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegistrationMode {
+    Link(#[schemars(with = "Via<rtk_policy::RetrievalMode>")] rtk_policy::RetrievalMode),
+    Bridge(#[schemars(with = "Via<rtk_proto::BridgeMode>")] rtk_proto::BridgeMode),
+    Webhook(WebhookStance),
+    Notify(DigestCadence),
+}
+fn space_alias<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let text = String::deserialize(d)?;
+    if text.chars().count() <= 32 {
+        Ok(text)
+    } else {
+        Err(serde::de::Error::custom(
+            "space alias exceeds 32 characters",
+        ))
+    }
 }

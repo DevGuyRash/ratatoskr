@@ -1255,6 +1255,7 @@
         "Right": {
           "maxLength": 128,
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
         "SpaceCreateRequest": {
@@ -1847,6 +1848,7 @@
         "Right": {
           "maxLength": 128,
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
         "SpaceId": {
@@ -2562,6 +2564,7 @@
         "Right": {
           "maxLength": 128,
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
         "Seq": {
@@ -3309,6 +3312,7 @@
         "Right": {
           "maxLength": 128,
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
         "SpaceCreateRequest": {
@@ -7725,7 +7729,7 @@
               "type": "string"
             },
             "platform": {
-              "type": "string"
+              "$ref": "#/$defs/Platform"
             },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
@@ -8110,7 +8114,7 @@
             },
             "rights": {
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
@@ -8385,7 +8389,7 @@
               "type": "boolean"
             },
             "platform": {
-              "type": "string"
+              "$ref": "#/$defs/Platform"
             },
             "replies": {
               "type": "boolean"
@@ -8413,6 +8417,7 @@
               "$ref": "#/$defs/SpaceId"
             },
             "space_alias": {
+              "maxLength": 32,
               "type": "string"
             }
           },
@@ -8421,6 +8426,20 @@
             "space_alias"
           ],
           "type": "object"
+        },
+        "Platform": {
+          "enum": [
+            "email",
+            "slack",
+            "github",
+            "discord",
+            "sms",
+            "teams",
+            "matrix",
+            "telegram",
+            "voice"
+          ],
+          "type": "string"
         },
         "PreflightAction": {
           "description": "Reuses the exact execution DTO. No second preflight argument grammar exists.",
@@ -8741,6 +8760,7 @@
         "Right": {
           "maxLength": 128,
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
         "SecretHandleId": {
@@ -9581,6 +9601,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
+          "type": "string"
+        },
         "RoleWriteRequest": {
           "additionalProperties": false,
           "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -9606,7 +9632,7 @@
             },
             "rights": {
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
@@ -9662,7 +9688,7 @@
         },
         "rights": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Right"
           },
           "type": "array"
         },
@@ -9696,6 +9722,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
+          "type": "string"
+        },
         "RoleWriteRequest": {
           "additionalProperties": false,
           "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -9721,7 +9753,7 @@
             },
             "rights": {
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
@@ -9777,7 +9809,7 @@
         },
         "rights": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Right"
           },
           "type": "array"
         },
@@ -9811,6 +9843,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
+          "type": "string"
+        },
         "RoleWriteRequest": {
           "additionalProperties": false,
           "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -9836,7 +9874,7 @@
             },
             "rights": {
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
@@ -9892,7 +9930,7 @@
         },
         "rights": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Right"
           },
           "type": "array"
         },
@@ -9946,7 +9984,7 @@
             },
             "rights": {
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
@@ -9979,6 +10017,12 @@
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
         "SpaceId": {
@@ -10021,7 +10065,7 @@
         },
         "rights": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Right"
           },
           "type": "array"
         },
@@ -10781,7 +10825,7 @@
             },
             "rights": {
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
@@ -10862,6 +10906,12 @@
             "repeatable",
             "once"
           ]
+        },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
+          "type": "string"
         },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
@@ -10953,7 +11003,7 @@
         },
         "rights": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Right"
           },
           "type": "array"
         },
@@ -13449,7 +13499,7 @@
               "type": "string"
             },
             "platform": {
-              "type": "string"
+              "$ref": "#/$defs/Platform"
             },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
@@ -13483,6 +13533,20 @@
           "enum": [
             "at-most-once",
             "at-least-once"
+          ],
+          "type": "string"
+        },
+        "Platform": {
+          "enum": [
+            "email",
+            "slack",
+            "github",
+            "discord",
+            "sms",
+            "teams",
+            "matrix",
+            "telegram",
+            "voice"
           ],
           "type": "string"
         },
@@ -13524,7 +13588,7 @@
           "type": "string"
         },
         "platform": {
-          "type": "string"
+          "$ref": "#/$defs/Platform"
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
@@ -13849,7 +13913,7 @@
               "type": "boolean"
             },
             "platform": {
-              "type": "string"
+              "$ref": "#/$defs/Platform"
             },
             "replies": {
               "type": "boolean"
@@ -13877,6 +13941,7 @@
               "$ref": "#/$defs/SpaceId"
             },
             "space_alias": {
+              "maxLength": 32,
               "type": "string"
             }
           },
@@ -13885,6 +13950,20 @@
             "space_alias"
           ],
           "type": "object"
+        },
+        "Platform": {
+          "enum": [
+            "email",
+            "slack",
+            "github",
+            "discord",
+            "sms",
+            "teams",
+            "matrix",
+            "telegram",
+            "voice"
+          ],
+          "type": "string"
         },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
@@ -13926,7 +14005,7 @@
           "type": "boolean"
         },
         "platform": {
-          "type": "string"
+          "$ref": "#/$defs/Platform"
         },
         "replies": {
           "type": "boolean"
@@ -14196,7 +14275,7 @@
             },
             "rights": {
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
@@ -14215,6 +14294,12 @@
         },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
         "SpaceId": {
@@ -14243,7 +14328,7 @@
         },
         "rights": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Right"
           },
           "type": "array"
         },

@@ -593,7 +593,7 @@ impl WireSchema for RetentionClass {
 impl WireSchema for rtk_policy::Right {
     const NAME: &'static str = "Right";
     fn schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type":"string", "minLength":1, "maxLength":128})
+        json_schema!({"type":"string", "minLength":1, "maxLength":128, "pattern":"^[A-Za-z0-9:_.*-]+$"})
     }
 }
 

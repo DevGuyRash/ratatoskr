@@ -450,7 +450,7 @@
             "type": "string"
           },
           "platform": {
-            "type": "string"
+            "$ref": "#/components/schemas/Platform"
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
@@ -515,7 +515,7 @@
             "type": "string"
           },
           "platform": {
-            "type": "string"
+            "$ref": "#/components/schemas/Platform"
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
@@ -1325,7 +1325,7 @@
           },
           "rights": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Right"
             },
             "type": "array"
           },
@@ -2548,7 +2548,7 @@
           },
           "rights": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Right"
             },
             "type": "array"
           },
@@ -2607,7 +2607,7 @@
           },
           "rights": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Right"
             },
             "type": "array"
           }
@@ -3146,7 +3146,7 @@
           },
           "rights": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Right"
             },
             "type": "array"
           },
@@ -3812,7 +3812,7 @@
             "type": "boolean"
           },
           "platform": {
-            "type": "string"
+            "$ref": "#/components/schemas/Platform"
           },
           "replies": {
             "type": "boolean"
@@ -3840,6 +3840,7 @@
             "$ref": "#/components/schemas/SpaceId"
           },
           "space_alias": {
+            "maxLength": 32,
             "type": "string"
           }
         },
@@ -3866,7 +3867,7 @@
             "type": "boolean"
           },
           "platform": {
-            "type": "string"
+            "$ref": "#/components/schemas/Platform"
           },
           "registration": {
             "$ref": "#/components/schemas/RegistrationId"
@@ -4654,6 +4655,20 @@
         ],
         "type": "object"
       },
+      "Platform": {
+        "enum": [
+          "email",
+          "slack",
+          "github",
+          "discord",
+          "sms",
+          "teams",
+          "matrix",
+          "telegram",
+          "voice"
+        ],
+        "type": "string"
+      },
       "PolicySnapshotId": {
         "description": "Digest of the authenticated policy snapshot used by an evaluator, not a timestamp.",
         "items": {
@@ -5261,6 +5276,93 @@
         "pattern": "^registration:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
       },
+      "RegistrationKind": {
+        "oneOf": [
+          {
+            "enum": [
+              "bridge",
+              "notify"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "link": {
+                "$ref": "#/components/schemas/LinkVerb"
+              }
+            },
+            "required": [
+              "link"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "webhook": {
+                "$ref": "#/components/schemas/WebhookKind"
+              }
+            },
+            "required": [
+              "webhook"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RegistrationMode": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "link": {
+                "$ref": "#/components/schemas/RetrievalMode"
+              }
+            },
+            "required": [
+              "link"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "bridge": {
+                "$ref": "#/components/schemas/BridgeMode"
+              }
+            },
+            "required": [
+              "bridge"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "webhook": {
+                "$ref": "#/components/schemas/WebhookStance"
+              }
+            },
+            "required": [
+              "webhook"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "notify": {
+                "$ref": "#/components/schemas/DigestCadence"
+              }
+            },
+            "required": [
+              "notify"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "RegistrationPrediction": {
         "additionalProperties": false,
         "description": "Disclosure and author opt-in effects of a proposed registration.",
@@ -5275,9 +5377,13 @@
             ]
           },
           "kind": {
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RegistrationKind"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "level": {
@@ -5291,9 +5397,13 @@
             ]
           },
           "mode": {
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RegistrationMode"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "readers": {
@@ -5353,9 +5463,13 @@
             "type": "integer"
           },
           "kind": {
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RegistrationKind"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "level": {
@@ -5369,9 +5483,13 @@
             ]
           },
           "mode": {
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RegistrationMode"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "notices": {
@@ -11581,6 +11699,7 @@
       "Right": {
         "maxLength": 128,
         "minLength": 1,
+        "pattern": "^[A-Za-z0-9:_.*-]+$",
         "type": "string"
       },
       "RoleRequest": {
@@ -11612,7 +11731,7 @@
           },
           "rights": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Right"
             },
             "type": "array"
           },
@@ -11660,7 +11779,7 @@
           },
           "rights": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Right"
             },
             "type": "array"
           },
@@ -11790,6 +11909,14 @@
         ],
         "type": "object"
       },
+      "SecretBudgetMode": {
+        "enum": [
+          "none",
+          "partitioned",
+          "sequenced"
+        ],
+        "type": "string"
+      },
       "SecretHandleId": {
         "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
@@ -11889,6 +12016,15 @@
         ],
         "type": "object"
       },
+      "SecretMode": {
+        "enum": [
+          "S1",
+          "S2-bound",
+          "S2-contained",
+          "S3"
+        ],
+        "type": "string"
+      },
       "SecretMount": {
         "additionalProperties": false,
         "description": "A handle mounted only toward its declared adapter/origin.",
@@ -11932,7 +12068,7 @@
         "description": "Recipient-specific use mode and refusal, never a value.",
         "properties": {
           "mode": {
-            "type": "string"
+            "$ref": "#/components/schemas/SecretMode"
           },
           "outcome": {
             "anyOf": [
@@ -12035,10 +12171,10 @@
         "description": "Secret explanation is metadata only, including uses, relays, creation and echo records.",
         "properties": {
           "budget_mode": {
-            "type": "string"
+            "$ref": "#/components/schemas/SecretBudgetMode"
           },
           "creation_path": {
-            "type": "string"
+            "$ref": "#/components/schemas/IngestOrigin"
           },
           "echo_records": {
             "items": {
@@ -12050,12 +12186,10 @@
             "$ref": "#/components/schemas/Rce"
           },
           "mode": {
-            "type": "string"
+            "$ref": "#/components/schemas/SecretMode"
           },
           "policy": {
-            "contentEncoding": "base64",
-            "maxLength": 5592408,
-            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "description": "Human-readable policy clauses rendered by the evaluator; never token or secret bytes.",
             "type": "string"
           },
           "relays": {
@@ -13337,6 +13471,16 @@
           }
         ]
       },
+      "WebhookState": {
+        "enum": [
+          "proposed",
+          "pending-challenge",
+          "verified",
+          "lapsed",
+          "removed"
+        ],
+        "type": "string"
+      },
       "WebhookView": {
         "additionalProperties": false,
         "description": "Public registration state, without signing secrets.",
@@ -13366,7 +13510,7 @@
             "$ref": "#/components/schemas/WebhookStance"
           },
           "state": {
-            "type": "string"
+            "$ref": "#/components/schemas/WebhookState"
           }
         },
         "required": [

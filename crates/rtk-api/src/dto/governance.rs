@@ -290,7 +290,8 @@ pub struct RoleWriteRequest {
     pub role: String,
     #[schemars(with = "Via<Generation>")]
     pub if_generation: Generation,
-    pub rights: Vec<String>,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
     pub parents: Vec<String>,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires: Option<Timestamp>,
@@ -305,7 +306,8 @@ pub struct RoleView {
     pub role: String,
     #[schemars(with = "Via<Generation>")]
     pub version: Generation,
-    pub rights: Vec<String>,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
     pub parents: Vec<String>,
 }
 
@@ -317,7 +319,8 @@ pub struct GrantRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    pub rights: Vec<String>,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
     pub delegable: bool,
@@ -342,7 +345,8 @@ pub struct GrantRevokeRequest {
 pub struct GrantView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    pub rights: Vec<String>,
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
     pub capability_ref: Rce<rtk_proto::CapabilityRef>,
