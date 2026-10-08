@@ -5441,6 +5441,17 @@ version = "0.1.0"
 [[package]]
 name = "rtk-secrets"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-types",
+ "serde",
+ "thiserror 2.0.21",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-store"
