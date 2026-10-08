@@ -438,7 +438,10 @@ impl OutboundMachine {
         {
             return Err(Outcome::Malformed.into());
         }
-        self.unknown_before_dlq = false;
+        self.unknown_before_dlq = !matches!(
+            self.effect.state(),
+            AttemptState::NoAttempt | AttemptState::RetryReady
+        );
         self.state = OutboundState::DeadLettered;
         self.dead_lettered_at.get_or_insert(now);
         Ok(())

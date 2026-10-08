@@ -629,7 +629,201 @@ fn outbound_retry_exposes_failures_and_next_attempt() {
         .schedule_retry(RetryPolicy::webhook(10, 10).unwrap(), t(2), &mut rng)
         .unwrap();
     assert!(matches!(decision, RetryDecision::RetryAt(_)));
-    assert!(m.next_attempt_at().is_some());
+    let due = m.next_attempt_at().unwrap();
+    assert!(due > t(2));
+    let before = m.snapshot().unwrap();
+    assert_eq!(
+        m.authorize(AuthorizationDecision::Authorized, t(due.as_millis() - 1))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(m.snapshot().unwrap(), before);
+    assert_eq!(
+        m.authorize(AuthorizationDecision::Authorized, due).unwrap(),
+        OutboundState::Authorized
+    );
+}
+
+#[test]
+fn restored_holds_survive_recovery_lookup_and_late_journal_acknowledgements() {
+    for held in [OutboundState::Quarantined, OutboundState::DeadLettered] {
+        let (mut m, key, ek) = machine(EffectClass::E2, E3Stance::AtMostOnce);
+        let record = m.withhold(Outcome::PolicyInputStale, Seq(2), t(2)).unwrap();
+        let event = m
+            .record_outcome(
+                Signed::sign(record, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                t(2),
+            )
+            .unwrap();
+        m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        m.schedule_retry(
+            RetryPolicy::webhook(5, 1).unwrap(),
+            t(2),
+            &mut SeededRng::from_u64(1),
+        )
+        .unwrap();
+        if held == OutboundState::DeadLettered {
+            m.dead_letter_quarantine(t(2)).unwrap();
+            let before = m.snapshot().unwrap();
+            assert_eq!(
+                m.dead_letter_quarantine(t(2)).unwrap_err().outcome(),
+                Outcome::PolicyDenied
+            );
+            assert_eq!(m.snapshot().unwrap(), before);
+        }
+        let mut m = OutboundMachine::restore(&m.snapshot().unwrap()).unwrap();
+        let attempt = attempt(&key, a(1), EffectClass::E2, true, BTreeSet::new());
+        assert!(matches!(
+            m.recover(
+                attempt.record().clone(),
+                None,
+                &binding(&key, d(1)),
+                "op",
+                &[1u8],
+                &r(1),
+                true,
+                &ek
+            )
+            .unwrap(),
+            RecoveryAction::Lookup(_)
+        ));
+        assert_eq!(m.state(), held);
+        let mut negative = m.clone();
+        assert_eq!(
+            negative
+                .lookup_result(LookupResult::NotFound, true, t(3))
+                .unwrap(),
+            held
+        );
+        assert_eq!(negative.effect().state(), AttemptState::RetryReady);
+        assert_eq!(negative.state(), held);
+
+        let mut reconciled = m.clone();
+        let event = reconciled
+            .reconcile(
+                Signed::sign(
+                    ReconciliationRecord {
+                        attempt_id: a(1),
+                        effect_id: effect(1),
+                        request_id: r(1),
+                        resolution: Resolution::ConfirmedNotDone,
+                        reconciler: d(1),
+                        time: t(3),
+                        next_attempt_epoch: Some(1),
+                    },
+                    &key,
+                )
+                .unwrap(),
+                &binding(&key, d(1)),
+                ReconcilerDecision::Authorized,
+                t(3),
+            )
+            .unwrap();
+        assert_eq!(
+            reconciled
+                .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap(),
+            held
+        );
+        assert_eq!(reconciled.state(), held);
+        assert_eq!(reconciled.effect().state(), AttemptState::RetryReady);
+
+        let record = m
+            .record_lookup(LookupResult::Found, Some(Seq(3)), &checks(), t(3))
+            .unwrap();
+        assert_eq!(m.state(), held);
+        let event = m
+            .record_outcome(
+                Signed::sign(record, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                t(3),
+            )
+            .unwrap();
+        assert_eq!(m.state(), held);
+        // A durable positive result is terminal evidence, not permission to retry held work.
+        assert_eq!(
+            m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap(),
+            OutboundState::Acknowledged
+        );
+    }
+    let mut queued = OutboundMachine::new(
+        OutboundKind::EgressWebhook,
+        effect(1),
+        r(1),
+        contract(EffectClass::E2, E3Stance::AtMostOnce),
+        t(1),
+    )
+    .unwrap();
+    let before = queued.snapshot().unwrap();
+    assert_eq!(
+        queued.dead_letter_quarantine(t(1)).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(queued.snapshot().unwrap(), before);
+}
+
+#[test]
+fn moving_quarantine_to_dlq_preserves_recovered_unknown_effects() {
+    let (mut m, key, ek) = machine(EffectClass::E2, E3Stance::AtMostOnce);
+    let record = m.withhold(Outcome::PolicyInputStale, Seq(2), t(2)).unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(record, &key).unwrap(),
+            &binding(&key, d(1)),
+            &checks(),
+            t(2),
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    m.schedule_retry(
+        RetryPolicy::webhook(5, 1).unwrap(),
+        t(2),
+        &mut SeededRng::from_u64(1),
+    )
+    .unwrap();
+    m.recover(
+        attempt(&key, a(1), EffectClass::E2, true, BTreeSet::new())
+            .record()
+            .clone(),
+        None,
+        &binding(&key, d(1)),
+        "op",
+        &[1u8],
+        &r(1),
+        true,
+        &ek,
+    )
+    .unwrap();
+    m.dead_letter_quarantine(t(3)).unwrap();
+    let before = m.snapshot().unwrap();
+    assert_eq!(
+        m.redrive(
+            RedriveMode::Manual,
+            AuthorizationDecision::Authorized,
+            m.effect().classification(),
+            t(3)
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    assert_eq!(m.snapshot().unwrap(), before);
+    m.lookup_result(LookupResult::NotFound, true, t(3)).unwrap();
+    m.redrive(
+        RedriveMode::Manual,
+        AuthorizationDecision::Authorized,
+        m.effect().classification(),
+        t(3),
+    )
+    .unwrap();
+    assert_eq!(m.state(), OutboundState::Queued);
 }
 #[test]
 fn e2_and_duplicate_tolerant_variants_keep_event_id() {
