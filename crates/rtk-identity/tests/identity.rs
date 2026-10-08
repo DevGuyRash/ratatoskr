@@ -600,7 +600,7 @@ fn pending_controller_keys_cannot_sign_high_risk_statements() {
 }
 
 #[test]
-fn unsigned_competing_veto_cannot_create_deadlock() {
+fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
     let mut rng = SeededRng::from_u64(59);
     let c1 = SigningKey::generate(&mut rng, KeyClass::Controller);
     let c2 = SigningKey::generate(&mut rng, KeyClass::Controller);
@@ -650,7 +650,22 @@ fn unsigned_competing_veto_cannot_create_deadlock() {
     )
     .unwrap();
     let current_digest = statement.digest().unwrap();
-    let other_digest = [182; 32];
+    let other = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                change: ControllerSetChange::RemoveKey(
+                    KeyMaterial::Ed25519(c1.verifying_key()).id().unwrap(),
+                ),
+                proposed_at: Timestamp::from_millis(2),
+            },
+            signed_at: Timestamp::from_millis(2),
+        },
+        &[&c2],
+    )
+    .unwrap();
+    let other_digest = other.digest().unwrap();
     let valid_veto = SignedControllerStatement::sign_ed25519(
         ControllerStatement {
             principal,
@@ -679,7 +694,7 @@ fn unsigned_competing_veto_cannot_create_deadlock() {
         Timestamp::from_millis(3),
         Timestamp::from_millis(1),
         DurationMs::from_hours(72),
-        &[valid_veto, unsigned_competing],
+        &[valid_veto.clone(), unsigned_competing],
         None,
         None,
         None,
@@ -698,6 +713,45 @@ fn unsigned_competing_veto_cannot_create_deadlock() {
     )
     .unwrap();
     assert_eq!(result, ControllerEvaluation::Vetoed);
+    let competing_veto = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::Veto {
+                change: other_digest,
+            },
+            signed_at: Timestamp::from_millis(3),
+        },
+        &[&c1],
+    )
+    .unwrap();
+    for (current, competing, signer) in [(&statement, &other, &c2), (&other, &statement, &c1)] {
+        let result = evaluate_controller_change(
+            &set,
+            current,
+            principal,
+            Timestamp::from_millis(4),
+            Timestamp::from_millis(2),
+            DurationMs::from_hours(72),
+            &[valid_veto.clone(), competing_veto.clone()],
+            None,
+            None,
+            None,
+            &device_set,
+            &[PendingChange {
+                principal,
+                digest: competing.digest().unwrap(),
+                base_version: 1,
+                proposed_at: Timestamp::from_millis(2),
+                window_ends: Timestamp::from_millis(2 + 72 * 3_600_000),
+                signers: vec![KeyMaterial::Ed25519(signer.verifying_key()).id().unwrap()],
+            }],
+            &[],
+            Timestamp::from_millis(2),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+        assert_eq!(result, ControllerEvaluation::Deadlocked);
+    }
 }
 
 #[test]

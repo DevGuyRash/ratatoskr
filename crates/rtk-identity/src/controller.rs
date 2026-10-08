@@ -379,8 +379,9 @@ pub fn apply_controller_change(
 #[allow(clippy::too_many_arguments)]
 fn has_controller_veto(
     set: &WireControllerSet,
-    proposal: &SignedControllerStatement,
+    principal: PrincipalId,
     change_digest: [u8; 32],
+    excluded_signers: &[ControllerKeyId],
     allowed_signers: Option<&[ControllerKeyId]>,
     vetoes: &[SignedControllerStatement],
     bindings: &[ExternalRoleBinding],
@@ -389,20 +390,15 @@ fn has_controller_veto(
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
 ) -> Result<bool, IdentityError> {
-    let proposer_ids = proposal
-        .signatures
-        .iter()
-        .map(|(id, _)| *id)
-        .collect::<BTreeSet<_>>();
     for veto in vetoes {
         let ControllerStatementBody::Veto { change } = veto.statement.body else {
             continue;
         };
-        if change != change_digest || veto.statement.principal != proposal.statement.principal {
+        if change != change_digest || veto.statement.principal != principal {
             continue;
         }
         for (id, signature) in &veto.signatures {
-            if proposer_ids.contains(id)
+            if excluded_signers.contains(id)
                 || allowed_signers.is_some_and(|allowed| !allowed.contains(id))
             {
                 continue;
@@ -585,8 +581,9 @@ pub fn evaluate_controller_change(
     } else {
         has_controller_veto(
             set,
-            statement,
+            owner,
             change_digest,
+            &signer_ids,
             None,
             vetoes,
             bindings,
@@ -603,9 +600,23 @@ pub fn evaluate_controller_change(
             && open.digest != change_digest
             && has_controller_veto(
                 set,
-                statement,
-                open.digest,
+                owner,
+                change_digest,
+                &signer_ids,
                 Some(&open.signers),
+                vetoes,
+                bindings,
+                now,
+                sequenced_at,
+                kt_head_at,
+                kt_max_staleness,
+            )?
+            && has_controller_veto(
+                set,
+                owner,
+                open.digest,
+                &open.signers,
+                Some(&signer_ids),
                 vetoes,
                 bindings,
                 now,
@@ -701,8 +712,9 @@ pub fn evaluate_high_risk_statement(
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
     if has_controller_veto(
         set,
-        statement,
+        owner,
         digest,
+        &signer_ids,
         None,
         vetoes,
         bindings,
