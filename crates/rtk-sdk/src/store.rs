@@ -20,7 +20,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
-use crate::error::{Result, SdkError};
+use crate::error::Result;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mls_kv(k BLOB PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
@@ -95,6 +95,23 @@ pub(crate) mod kind {
     pub const SUBSCRIPTION_OFFER: &str = "subscription-offer";
     pub const QUOTE: &str = "quote";
     pub const REDACTION: &str = "redaction";
+    /// The inbox entries still pending, by `space ‖ seq`.
+    pub const INBOX_PENDING: &str = "inbox-pending";
+    /// The outbox entries not yet accepted or failed, by `space ‖ order`.
+    pub const OUTBOX_OPEN: &str = "outbox-open";
+}
+
+/// The least key above every key that starts with `prefix`; none when no such key exists (an
+/// empty or all-`0xff` prefix), so a prefix is read as a key range through the primary key.
+pub(crate) fn upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last < u8::MAX {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
 }
 
 /// `space ‖ seq` as an order-preserving key.
@@ -250,25 +267,66 @@ impl Tx<'_> {
 
     /// Delete every record of `kind` whose key starts with `prefix`.
     pub(crate) fn delete_prefix(&self, kind: &str, prefix: &[u8]) -> Result<()> {
-        let len = i64::try_from(prefix.len()).map_err(|_| SdkError::Invalid("prefix"))?;
-        self.tx.execute(
-            "DELETE FROM sdk_records WHERE kind=?1 AND substr(key,1,?2)=?3",
-            params![kind, len, prefix],
-        )?;
+        match upper_bound(prefix) {
+            Some(upper) => self.tx.execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3",
+                params![kind, prefix, upper],
+            )?,
+            None => self.tx.execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND key>=?2",
+                params![kind, prefix],
+            )?,
+        };
         Ok(())
     }
 
-    /// Every record of `kind` whose key starts with `prefix`, in key order.
+    /// Every record of `kind` whose key starts with `prefix`, in key order. For collections
+    /// that grow with history, use [`scan_after`](Self::scan_after) with a limit.
     pub(crate) fn scan<T: Serialize + DeserializeOwned>(
         &self,
         kind: &str,
         prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, T)>> {
-        let mut statement = self.tx.prepare(
-            "SELECT key, value FROM sdk_records WHERE kind=?1 AND substr(key,1,?2)=?3 ORDER BY key",
-        )?;
-        let len = i64::try_from(prefix.len()).map_err(|_| SdkError::Invalid("prefix"))?;
-        let rows = statement.query_map(params![kind, len, prefix], |row| {
+        self.scan_after(kind, prefix, None, usize::MAX)
+    }
+
+    /// At most `limit` records of `kind` whose key starts with `prefix` and sorts after
+    /// `after`, in key order: a bounded page read as a key range of the primary key.
+    pub(crate) fn scan_after<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, T)>> {
+        // The lower bound is the prefix, or the key after which the page starts.
+        let lower = match after {
+            Some(after) if after >= prefix => after,
+            _ => prefix,
+        };
+        let exclusive = after.is_some_and(|after| after >= prefix);
+        let upper = upper_bound(prefix);
+        let sql = match (exclusive, upper.is_some()) {
+            (false, true) => {
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3
+                 ORDER BY key LIMIT ?4"
+            }
+            (true, true) => {
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>?2 AND key<?3
+                 ORDER BY key LIMIT ?4"
+            }
+            (false, false) => {
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2 AND ?3 IS NULL
+                 ORDER BY key LIMIT ?4"
+            }
+            (true, false) => {
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>?2 AND ?3 IS NULL
+                 ORDER BY key LIMIT ?4"
+            }
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.tx.prepare(sql)?;
+        let rows = statement.query_map(params![kind, lower, upper, limit], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?;
         let mut out = Vec::new();
@@ -285,16 +343,21 @@ impl Tx<'_> {
         kind: &str,
         prefix: &[u8],
     ) -> Result<Option<(Vec<u8>, T)>> {
-        let len = i64::try_from(prefix.len()).map_err(|_| SdkError::Invalid("prefix"))?;
-        let row: Option<(Vec<u8>, Vec<u8>)> = self
-            .tx
-            .query_row(
-                "SELECT key, value FROM sdk_records WHERE kind=?1 AND substr(key,1,?2)=?3
+        let row: Option<(Vec<u8>, Vec<u8>)> = match upper_bound(prefix) {
+            Some(upper) => self.tx.query_row(
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3
                  ORDER BY key DESC LIMIT 1",
-                params![kind, len, prefix],
+                params![kind, prefix, upper],
                 |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+            ),
+            None => self.tx.query_row(
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2
+                 ORDER BY key DESC LIMIT 1",
+                params![kind, prefix],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ),
+        }
+        .optional()?;
         row.map(|(key, value)| Ok((key, decode(&value)?)))
             .transpose()
     }

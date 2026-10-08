@@ -169,7 +169,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
             )
         {
             entry.state = crate::dispatch::InboxState::ViewConsumedUnconfirmed;
-            tx.put(kind::INBOX, &key, &entry)?;
+            crate::dispatch::store_entry(tx, &entry)?;
             tx.clear_secret(kind::MESSAGE, &key)?;
         }
     }

@@ -213,7 +213,16 @@ pub(crate) fn load(tx: &Tx<'_>, id: OutboxId) -> Result<Option<OutboxEntry>> {
 pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
     let key = entry_key(entry.space, entry.order);
     tx.put(kind::OUTBOX, &key, entry)?;
-    tx.put(kind::OUTBOX_ID, &entry.id.0, &key)
+    tx.put(kind::OUTBOX_ID, &entry.id.0, &key)?;
+    // Open entries are indexed, so sending never reads the accepted history.
+    if matches!(
+        entry.state,
+        EntryState::Queued | EntryState::Prepared { .. }
+    ) {
+        tx.put(kind::OUTBOX_OPEN, &key, &())
+    } else {
+        tx.delete(kind::OUTBOX_OPEN, &key)
+    }
 }
 
 pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<Vec<u8>>>> {
@@ -237,13 +246,29 @@ pub(crate) fn holds_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result<
     })
 }
 
-/// Every outbox entry of `space` in FIFO order.
+/// The open (queued or prepared) outbox entries of `space` in FIFO order, read through their
+/// index: the unsent backlog, never the accepted history.
 pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
-    Ok(tx
-        .scan::<OutboxEntry>(kind::OUTBOX, space.as_bytes())?
+    let open: Vec<(Vec<u8>, ())> = tx.scan(kind::OUTBOX_OPEN, space.as_bytes())?;
+    let mut entries = Vec::with_capacity(open.len());
+    for (key, ()) in open {
+        if let Some(entry) = tx.get::<OutboxEntry>(kind::OUTBOX, &key)? {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+/// The first open outbox entry of `space`.
+fn first_open(tx: &Tx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
+    match tx
+        .scan_after::<()>(kind::OUTBOX_OPEN, space.as_bytes(), None, 1)?
         .into_iter()
-        .map(|(_, entry)| entry)
-        .collect())
+        .next()
+    {
+        Some((key, ())) => tx.get(kind::OUTBOX, &key),
+        None => Ok(None),
+    }
 }
 
 fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
@@ -684,12 +709,7 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
         if !record.is_operational() {
             continue;
         }
-        let next = entries(ctx.tx, space.space)?.into_iter().find(|entry| {
-            matches!(
-                entry.state,
-                EntryState::Queued | EntryState::Prepared { .. }
-            )
-        });
+        let next = first_open(ctx.tx, space.space)?;
         if let Some(OutboxEntry {
             id,
             state:

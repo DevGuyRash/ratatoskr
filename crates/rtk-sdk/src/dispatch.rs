@@ -96,7 +96,15 @@ pub(crate) fn inbox_entry(tx: &Tx<'_>, message: MessageRef) -> Result<Option<Inb
     tx.get(kind::INBOX, &seq_key(message.space, message.seq))
 }
 
+/// Store an inbox entry; pending entries are indexed, so picking the next dispatch never reads
+/// the settled history.
 pub(crate) fn store_entry(tx: &Tx<'_>, entry: &InboxEntry) -> Result<()> {
+    let key = seq_key(entry.message.space, entry.message.seq);
+    if entry.state == InboxState::Pending {
+        tx.put(kind::INBOX_PENDING, &key, &())?;
+    } else {
+        tx.delete(kind::INBOX_PENDING, &key)?;
+    }
     tx.put(
         kind::INBOX,
         &seq_key(entry.message.space, entry.message.seq),
@@ -738,9 +746,7 @@ pub(crate) fn take_receipts(
     tx: &Tx<'_>,
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Signed<rtk_proto::Receipt>)>> {
-    let mut all: Vec<(Vec<u8>, Signed<rtk_proto::Receipt>)> = tx.scan(kind::RECEIPT_OUT, &[])?;
-    all.truncate(limit);
-    Ok(all)
+    tx.scan_after(kind::RECEIPT_OUT, &[], None, limit)
 }
 
 /// Whether agent automation in a space is paused: a warning never coexists with unrestricted
@@ -759,41 +765,90 @@ pub(crate) fn automation_paused(
         || kt_stale)
 }
 
-/// Pick the next dispatchable message, settling every pending entry the gates hold or discard.
-/// Automation skips, without consuming, the entries of a space whose automation is paused.
-fn next(ctx: &mut Ctx<'_>, wake_only: bool) -> Result<Option<Dispatched>> {
-    let pending: Vec<(Vec<u8>, InboxEntry)> = ctx.tx.scan(kind::INBOX, &[])?;
-    for (_, mut entry) in pending {
-        if entry.state != InboxState::Pending {
-            continue;
+/// Pending entries one transaction gates at most, and reads per page of the pending index.
+const DISPATCH_BATCH: usize = 64;
+
+/// Where one bounded pass over the pending index ended.
+enum Pass {
+    /// A message cleared every gate.
+    Dispatched(Box<Dispatched>),
+    /// No pending entry is left behind `after`.
+    Exhausted,
+    /// The pass gated its batch; the next continues behind `after`.
+    More(Vec<u8>),
+}
+
+/// One bounded pass for the next dispatchable message, settling the pending entries the gates
+/// hold or discard on the way: the pending index is read a page at a time behind `after`, and
+/// the pass ends after gating [`DISPATCH_BATCH`] entries. Automation skips, without consuming,
+/// the entries of a space whose automation is paused, the whole space at once.
+fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
+    let mut gated = 0;
+    loop {
+        let page: Vec<(Vec<u8>, ())> =
+            ctx.tx
+                .scan_after(kind::INBOX_PENDING, &[], after.as_deref(), DISPATCH_BATCH)?;
+        if page.is_empty() {
+            return Ok(Pass::Exhausted);
         }
-        if wake_only
-            && let Some(record) = space::find(ctx.tx, entry.message.space)?
-            && record.state != SpaceState::Contradicted
-            && automation_paused(ctx.tx, ctx.now, &record)?
-        {
-            continue;
-        }
-        match gate(ctx, &entry, !wake_only)? {
-            Gate::Dispatch(dispatched) => {
-                entry.state = InboxState::Dispatched(dispatched.level);
-                store_entry(ctx.tx, &entry)?;
-                return Ok(Some(*dispatched));
+        for (key, ()) in page {
+            if after.as_ref().is_some_and(|after| key <= *after) {
+                // Behind a skipped space.
+                continue;
             }
-            Gate::Settled(state) => {
-                entry.state = state;
+            after = Some(key.clone());
+            let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? else {
+                ctx.tx.delete(kind::INBOX_PENDING, &key)?;
+                continue;
+            };
+            if entry.state != InboxState::Pending {
                 store_entry(ctx.tx, &entry)?;
+                continue;
+            }
+            if let Some(record) = space::find(ctx.tx, entry.message.space)?
+                && record.state != SpaceState::Contradicted
+                && automation_paused(ctx.tx, ctx.now, &record)?
+            {
+                // Past every key of this space.
+                let mut skip = entry.message.space.as_bytes().to_vec();
+                skip.extend_from_slice(&[u8::MAX; 8]);
+                after = Some(skip);
+                continue;
+            }
+            match gate(ctx, &entry, false)? {
+                Gate::Dispatch(dispatched) => {
+                    entry.state = InboxState::Dispatched(dispatched.level);
+                    store_entry(ctx.tx, &entry)?;
+                    return Ok(Pass::Dispatched(dispatched));
+                }
+                Gate::Settled(state) => {
+                    entry.state = state;
+                    store_entry(ctx.tx, &entry)?;
+                }
+            }
+            gated += 1;
+            if gated >= DISPATCH_BATCH {
+                return Ok(Pass::More(key));
             }
         }
     }
-    Ok(None)
 }
 
 impl Endpoint {
     /// The next message whose dispatch level warrants a model run, cleared through every gate.
     /// Entries the gates settle (inbox-only, held, burned) are updated on the way.
     pub async fn next_dispatch(&self) -> Result<Option<Dispatched>> {
-        self.run_changed(|ctx| next(ctx, true)).await
+        // Each pass is its own bounded transaction; the call continues until one dispatches
+        // or nothing pending is left.
+        let mut after = None;
+        loop {
+            let from = after.take();
+            match self.run_changed(move |ctx| next(ctx, from)).await? {
+                Pass::Dispatched(dispatched) => return Ok(Some(*dispatched)),
+                Pass::Exhausted => return Ok(None),
+                Pass::More(key) => after = Some(key),
+            }
+        }
     }
 
     /// Clear one specific message for reading (a render is a dispatch for view-once purposes).
@@ -1079,7 +1134,6 @@ pub(crate) type PendingReports = (
 /// Receipts and typed denials waiting to be reported to the broker, oldest first. They are
 /// deleted only after the session has sent them.
 pub(crate) fn pending_reports(tx: &Tx<'_>, limit: usize) -> Result<PendingReports> {
-    let mut denials: Vec<(Vec<u8>, rtk_proto::Denial)> = tx.scan(kind::DENIAL_OUT, &[])?;
-    denials.truncate(limit);
+    let denials = tx.scan_after(kind::DENIAL_OUT, &[], None, limit)?;
     Ok((take_receipts(tx, limit)?, denials))
 }

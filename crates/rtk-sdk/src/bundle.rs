@@ -317,10 +317,10 @@ impl Endpoint {
             }
             let entries: Vec<(Vec<u8>, dispatch::InboxEntry)> = ctx.tx.scan(kind::INBOX, &[])?;
             let mut released = 0;
-            for (key, mut entry) in entries {
+            for (_, mut entry) in entries {
                 if entry.state == InboxState::Held(Outcome::OfflineStale) {
                     entry.state = InboxState::Pending;
-                    ctx.tx.put(kind::INBOX, &key, &entry)?;
+                    dispatch::store_entry(ctx.tx, &entry)?;
                     released += 1;
                 }
             }
