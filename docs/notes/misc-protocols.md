@@ -180,7 +180,7 @@ No candidate has a §22.4 record. **Recommendation:** add no dependency. `rtk pa
 
 ## 5. SMTP: `lettre` 0.11, and IMAP IDLE: `async-imap` 0.12
 
-rtk-net owns the socket: it resolves, validates and pins the address, then wraps it in its own rustls (TLS 1.3, pins). lettre only speaks SMTP over that stream. Use the low-level calls so that an ambiguous failure can be told apart from a definite rejection (T-E6):
+rtk-net owns the socket: it resolves, validates and pins the address, then wraps it in its own rustls (TLS 1.3, pins). For STARTTLS, `Network::connect_smtp` consumes the cleartext negotiation and replays the original SMTP `220` greeting on the TLS stream, so lettre can use the same low-level handoff without a synthetic greeting; lettre then sends EHLO inside TLS. Use the low-level calls so that an ambiguous failure can be told apart from a definite rejection (T-E6):
 
 ```rust
 // stream: any AsyncTokioStream. A tokio TcpStream works directly; a tokio-rustls TlsStream needs a
@@ -211,7 +211,7 @@ All paths also worked with only the `smtp-transport`, `tokio1` and `builder` fea
 
 Pitfalls:
 
-- **STARTTLS cannot use rtk-net's rustls config.** `c.starttls(TlsParameters, ..)` accepts only lettre's builder (roots, minimum TLS 1.3, identity), with no custom `ClientConfig` or verifier. Prefer implicit TLS (465). If STARTTLS is unavoidable, enable `tokio1-rustls` and check the SPKI pin with `c.peer_certificate()` before AUTH or MAIL. That fallback was not probed.
+- **Use rtk-net for STARTTLS.** lettre's `c.starttls(TlsParameters, ..)` accepts only lettre's builder (roots, minimum TLS 1.3, identity), with no custom `ClientConfig` or verifier. Call `Network::connect_smtp` for the pinned TLS 1.3 upgrade and pass its `Connection` to `connect_with_transport`; the returned stream replays the original `220` greeting, and lettre sends a fresh EHLO inside TLS before AUTH or MAIL. Prefer implicit TLS (465) when the server supports it.
 - **The EHLO name.** With `hostname` off, `ClientId::default()` is `localhost`. Set a neutral name explicitly.
 - **`AsyncNetworkStream` is deprecated as public API.** Use `connect_with_transport`.
 

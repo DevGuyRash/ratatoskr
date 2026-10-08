@@ -100,6 +100,7 @@ futures = { version = "0.3", default-features = false }
 bytes = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", default-features = false }
 hyper = { version = "1", default-features = false }
+h2 = { version = "0.4.20", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 tower = "0.5"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

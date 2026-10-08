@@ -156,7 +156,7 @@ fn exceptions_name_the_origin_and_every_internal_ip_and_deny_wins() {
 proptest! {
     #[test]
     fn structured_urls_round_trip_and_host_mutations_are_refused(
-        scheme in prop::sample::select(vec!["https", "wss", "smtps", "imaps"]),
+        scheme in prop::sample::select(vec!["https", "wss", "smtps", "imaps", "smtp", "imap"]),
         host in "[a-z][a-z0-9]{0,20}\\.test",
         port in 1u16..=u16::MAX,
         segment in "[a-zA-Z0-9_-]{0,40}",
@@ -213,11 +213,16 @@ fn mail_port_grants_do_not_authorize_https_or_websocket_sinks() {
 }
 
 #[test]
-fn starttls_only_mail_destinations_get_an_explicit_capability_refusal() {
+fn starttls_mail_destinations_require_operator_port_grants() {
     for url in ["smtp://mail.test:587", "imap://mail.test:143"] {
+        let destination = Destination::parse(url).unwrap();
         assert_eq!(
-            Destination::parse(url).unwrap_err().outcome().to_string(),
-            "capability-absent"
+            NetworkPolicy::default()
+                .check_origin(&destination)
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "policy-denied"
         );
     }
 }
