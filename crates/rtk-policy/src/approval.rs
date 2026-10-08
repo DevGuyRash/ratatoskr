@@ -2,7 +2,7 @@ use crate::authority::{MemberDeclaration, proposal_id};
 use crate::enforcement::template_floor_right;
 use crate::error::PolicyError;
 use crate::operation::OperationDescriptor;
-use rtk_types::{ControllerSeparation, ProposalId, Timestamp};
+use rtk_types::{ControllerSeparation, ProposalId};
 use serde::{Deserialize, Serialize};
 
 /// A controller/approver profile at the point of approval.
@@ -71,8 +71,6 @@ impl ApprovalRequirement {
 /// Evaluate approval at the operation commit point. Approval never adds an otherwise-missing
 /// right; callers run `effective_authority` separately.
 pub fn evaluate_approval(
-    _now: Timestamp,
-    _descriptor: &OperationDescriptor,
     requirement: ApprovalRequirement,
     profile: ApprovalProfile,
     context: ApprovalContext,

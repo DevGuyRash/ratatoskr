@@ -53,7 +53,7 @@ pub use links::{
     LinkVerdict, RetrievalMode, evaluate_join_policy, evaluate_link, guest_rights,
     link_grants_allowed, link_rights_ceiling, listed_space_join_mode,
 };
-pub use operation::{ArgsSchema, OperationDescriptor, OperationRegistry};
+pub use operation::{OperationDescriptor, OperationRegistry};
 pub use roles::{
     InFlightAuthority, ReplacementAuthority, RoleChangeEffect, RoleEditKind, RoleEditRecord,
     apply_role_edit_verified, replace_authority,

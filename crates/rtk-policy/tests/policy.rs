@@ -1154,7 +1154,7 @@ fn registry_defaults_external_to_e3_at_most_once() {
 }
 
 #[test]
-fn registry_refuses_core_overwrite_and_bounded_args_are_real() {
+fn registry_refuses_core_overwrite() {
     let mut registry = OperationRegistry::core();
     let descriptor = OperationDescriptor::new(
         "secret.use",
@@ -1167,18 +1167,7 @@ fn registry_refuses_core_overwrite_and_bounded_args_are_real() {
         false,
     )
     .unwrap();
-    assert!(
-        registry
-            .register(descriptor, ArgsSchema::any("ext.any"))
-            .is_err()
-    );
-    let descriptor = registry.resolve("vendor.any");
-    assert!(registry.validate_args(&descriptor, &[0; 64 * 1024]).is_ok());
-    assert!(
-        registry
-            .validate_args(&descriptor, &[0; 64 * 1024 + 1])
-            .is_err()
-    );
+    assert!(registry.register(descriptor).is_err());
 }
 
 #[test]
@@ -1698,19 +1687,12 @@ fn effective_authority_requires_all_six_terms() {
             ceiling: Some(WakeLevel::Normal),
         }),
         revoked: false,
-        policy_generation: Generation(1),
-        current_policy_generation: Generation(1),
+
         boundary: Boundary::Dispatch,
         now: Timestamp::UNIX_EPOCH,
     };
     assert!(effective_authority(&input).allowed);
-    assert!(
-        effective_authority(&AuthorityInput {
-            current_policy_generation: Generation(2),
-            ..input.clone()
-        })
-        .allowed
-    );
+
     let denied = AuthorityInput {
         revoked: true,
         ..input
@@ -1772,8 +1754,6 @@ fn approval_defaults_fail_closed_and_high_risk_one_key_waits() {
     let requirement = ApprovalRequirement::for_operation(&descriptor);
     assert!(matches!(
         evaluate_approval(
-            Timestamp::UNIX_EPOCH,
-            &descriptor,
             requirement,
             ApprovalProfile {
                 controller_keys: 2,
@@ -1793,8 +1773,6 @@ fn approval_defaults_fail_closed_and_high_risk_one_key_waits() {
     };
     assert!(matches!(
         evaluate_approval(
-            Timestamp::UNIX_EPOCH,
-            &descriptor,
             requirement,
             ApprovalProfile {
                 controller_keys: 1,
@@ -1815,8 +1793,6 @@ fn approval_defaults_fail_closed_and_high_risk_one_key_waits() {
     };
     assert!(matches!(
         evaluate_approval(
-            Timestamp::UNIX_EPOCH,
-            &admit,
             ApprovalRequirement::for_operation(&admit),
             ApprovalProfile {
                 controller_keys: 1,

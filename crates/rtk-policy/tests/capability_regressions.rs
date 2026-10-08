@@ -41,7 +41,6 @@ fn registry() -> OperationRegistry {
                 false,
             )
             .unwrap(),
-            ArgsSchema::any("vendor.args"),
         )
         .unwrap();
     registry

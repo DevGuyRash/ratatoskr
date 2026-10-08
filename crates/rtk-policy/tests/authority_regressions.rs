@@ -85,8 +85,7 @@ fn authority_enforces_token_member_constraints_and_missing_directed_consent() {
         space_minimums: None,
         consent: Some(&ConsentResult::Allow { ceiling: None }),
         revoked: false,
-        policy_generation: Generation(1),
-        current_policy_generation: Generation(1),
+
         boundary: Boundary::ExternalCall,
         now: Timestamp::UNIX_EPOCH,
     };
@@ -128,8 +127,7 @@ fn signed_role_tightening_and_space_minimums_apply_to_parameterized_authority() 
         space_minimums: None,
         consent: None,
         revoked: false,
-        policy_generation: Generation(1),
-        current_policy_generation: Generation(1),
+
         boundary: Boundary::BudgetReservation,
         now: Timestamp::UNIX_EPOCH,
     };
@@ -216,7 +214,7 @@ proptest! {
         let rights = if mask & 1 != 0 { [right("send")].into_iter().collect() } else { BTreeSet::new() };
         let inherited = InheritedConstraints::new([Constraint::Operation(if mask & 2 != 0 { "send" } else { "other" }.into())].into_iter().collect());
         let restrictions = MandatoryRestrictions { pause_dispatch: mask & 4 == 0, ..Default::default() };
-        let input = AuthorityInput { registry: &registry, principal: PrincipalId::from_bytes([1;16]), operation: &operation, descriptor: &descriptor, role_rights: &rights, grants: &[], token: None, inherited: &inherited, restrictions: &restrictions, member: None, space_minimums: None, consent: if mask & 32 != 0 { Some(&ConsentResult::Allow { ceiling: None }) } else { None }, revoked: mask & 8 == 0, policy_generation: Generation(1), current_policy_generation: Generation(1), boundary: [Boundary::Dispatch, Boundary::Injection, Boundary::ToolCall, Boundary::SecretUse, Boundary::AttemptJournal, Boundary::BudgetReservation, Boundary::ExternalCall, Boundary::EgressDelivery][boundary], now: Timestamp::UNIX_EPOCH };
+        let input = AuthorityInput { registry: &registry, principal: PrincipalId::from_bytes([1;16]), operation: &operation, descriptor: &descriptor, role_rights: &rights, grants: &[], token: None, inherited: &inherited, restrictions: &restrictions, member: None, space_minimums: None, consent: if mask & 32 != 0 { Some(&ConsentResult::Allow { ceiling: None }) } else { None }, revoked: mask & 8 == 0, boundary: [Boundary::Dispatch, Boundary::Injection, Boundary::ToolCall, Boundary::SecretUse, Boundary::AttemptJournal, Boundary::BudgetReservation, Boundary::ExternalCall, Boundary::EgressDelivery][boundary], now: Timestamp::UNIX_EPOCH };
         prop_assert_eq!(effective_authority(&input).allowed, mask == 63);
         let consent = [ConsentResult::Allow { ceiling: None }, ConsentResult::Ask, ConsentResult::Deny { revealed_rule: None }, ConsentResult::Unknown][boundary % 4].clone();
         let absent = BTreeSet::new();

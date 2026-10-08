@@ -19,7 +19,6 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
                 false,
             )
             .unwrap(),
-            ArgsSchema::any("vendor.args"),
         )
         .unwrap();
     let issuer = CapabilityIssuer::from_bytes(&[1; 32]);

@@ -564,7 +564,7 @@ impl MandatoryRestrictions {
 pub struct OperationRequest {
     /// Registry operation name.
     pub op: String,
-    /// Canonical argument bytes (the registry validates them before authority evaluation).
+    /// Canonical argument bytes, decoded and schema-validated by the owning API before evaluation.
     #[serde(with = "serde_bytes")]
     pub args: Vec<u8>,
     /// Optional target principal.
@@ -650,10 +650,6 @@ pub struct AuthorityInput<'a> {
     pub consent: Option<&'a ConsentResult>,
     /// Current revocation result for principal, device, token and ancestors.
     pub revoked: bool,
-    /// Snapshot generation carried by the request.
-    pub policy_generation: Generation,
-    /// Generation currently required by the authority snapshot.
-    pub current_policy_generation: Generation,
     /// Boundary being checked.
     pub boundary: Boundary,
     /// Injected decision time.

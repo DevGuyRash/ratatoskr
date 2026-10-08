@@ -68,21 +68,6 @@ impl OperationDescriptor {
     }
 }
 
-/// A bounded argument schema. The full schema language lives at the API surface; policy keeps a
-/// small deterministic check so a malformed request cannot be authorized by registry lookup.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArgsSchema {
-    /// Stable schema ID.
-    pub id: String,
-}
-
-impl ArgsSchema {
-    /// A schema accepting any bounded canonical argument bytes.
-    pub fn any(id: impl Into<String>) -> Self {
-        Self { id: id.into() }
-    }
-}
-
 /// Maximum canonical argument encoding accepted before the owning API decodes typed arguments.
 pub const MAX_OPERATION_ARGS: usize = 64 * 1024;
 
@@ -105,17 +90,13 @@ impl OperationRegistry {
         registry
     }
 
-    /// Register or replace a namespaced extension operation. Core names may not be replaced by an
+    /// Register a new namespaced extension operation. Core names may not be replaced by an
     /// extension caller through this method.
-    pub fn register(
-        &mut self,
-        descriptor: OperationDescriptor,
-        schema: ArgsSchema,
-    ) -> Result<(), PolicyError> {
+    pub fn register(&mut self, descriptor: OperationDescriptor) -> Result<(), PolicyError> {
         if self.descriptors.contains_key(&descriptor.op_name) || !descriptor.op_name.contains('.') {
             return Err(PolicyError::PolicyDenied);
         }
-        if schema.id != descriptor.args_schema_id || schema.id.is_empty() {
+        if descriptor.op_name.trim().is_empty() || descriptor.args_schema_id.trim().is_empty() {
             return Err(PolicyError::InvalidOperation);
         }
         self.descriptors
@@ -144,20 +125,6 @@ impl OperationRegistry {
                 consent_exempt: false,
                 external_retention_window: None,
             })
-    }
-
-    /// Validate operation arguments against its registered schema.
-    pub fn validate_args(
-        &self,
-        _descriptor: &OperationDescriptor,
-        args: &[u8],
-    ) -> Result<(), PolicyError> {
-        let _ = self;
-        if args.len() <= MAX_OPERATION_ARGS {
-            Ok(())
-        } else {
-            Err(PolicyError::InvalidOperation)
-        }
     }
 
     /// Whether any operation authorized by this right has the one-hour bound (§3.9).
