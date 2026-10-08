@@ -670,6 +670,166 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
     };
     assert_eq!(count(&mutated, Some(&verifier)), Ok(0));
     assert_eq!(binding, before);
+
+    // A valid renewal proof cannot suspend the live grant until a future start (T-ROT-7).
+    let body = Body {
+        principal: principal_id(),
+        key: key.clone(),
+        validity_start: at(900),
+        expiry: at(1100),
+        direction: "controller-to-external",
+    };
+    let attestation = IdentityAttestation::from_signatures(
+        principal_id(),
+        key.clone(),
+        body.validity_start,
+        body.expiry,
+        AttestationSignature::Ed25519(f.controller.sign(class, &body).unwrap()),
+        AttestationSignature::WebAuthn(assertion),
+        None,
+    )
+    .unwrap();
+    let verifier = ExpectedChallenge(vec![rtk_crypto::sha256(
+        &rtk_crypto::signed_bytes(
+            class,
+            &Body {
+                direction: "external-to-controller",
+                ..body
+            },
+        )
+        .unwrap(),
+    )]);
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(300),
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                key,
+                role: BindingRole::Controller,
+                validity_start: at(900),
+                expiry: at(1100),
+                status_sources: vec![],
+            }),
+        },
+        &[&f.controller],
+    )
+    .unwrap();
+    let mut renewed = binding.clone();
+    assert_eq!(
+        renewed
+            .renew_passkey(
+                attestation.clone(),
+                &f.controllers,
+                &[],
+                &authorization,
+                &verifier,
+                at(300),
+                at(300),
+                DurationMs::from_hours(1),
+            )
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
+    );
+    assert_eq!(renewed, binding);
+    renewed
+        .renew_passkey(
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization,
+            &verifier,
+            at(900),
+            at(900),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+    assert_eq!(renewed.binding_id(), binding.binding_id());
+    assert_eq!(renewed.expiry(), at(1100));
+}
+
+#[test]
+fn every_external_issuance_path_requires_an_external_ed25519_declaration() {
+    let f = fixture();
+    let before = (f.controllers.clone(), f.principal.devices().clone());
+    for key in [
+        KeyMaterial::Ed25519(f.external.verifying_key()),
+        KeyMaterial::ExternalEd25519(f.external.verifying_key()),
+    ] {
+        let attestation = IdentityAttestation::sign_ed25519(
+            principal_id(),
+            key.clone(),
+            at(1),
+            at(1000),
+            &f.controller,
+            &f.external,
+            None,
+        )
+        .unwrap();
+        let authorization = SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal: principal_id(),
+                signed_at: at(1),
+                body: ControllerStatementBody::RoleBinding(RoleBinding {
+                    key: key.clone(),
+                    role: BindingRole::Controller,
+                    validity_start: at(1),
+                    expiry: at(1000),
+                    status_sources: vec![],
+                }),
+            },
+            &[&f.controller],
+        )
+        .unwrap();
+        let by_controllers = ExternalRoleBinding::new_verified_external(
+            principal_id(),
+            BindingRole::Controller,
+            attestation.clone(),
+            &f.controllers,
+            &[],
+            &authorization,
+            None,
+            at(2),
+            at(2),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        );
+        let by_device_and_recovery = ExternalRoleBinding::new_verified_by_device_and_recovery(
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization.statement,
+            f.principal.devices(),
+            &f.device
+                .sign(DEVICE_ROLE_BINDING_AUTHORIZATION, &authorization.statement)
+                .unwrap(),
+            &f.recovery
+                .sign(
+                    RECOVERY_ROLE_BINDING_AUTHORIZATION,
+                    &authorization.statement,
+                )
+                .unwrap(),
+            None,
+            at(2),
+            at(2),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        );
+        for result in [by_controllers, by_device_and_recovery] {
+            if matches!(key, KeyMaterial::Ed25519(_)) {
+                assert_eq!(result.unwrap_err().outcome().to_string(), "policy-denied");
+            } else {
+                assert_eq!(result.unwrap().key(), &key);
+            }
+        }
+        assert_eq!(
+            (f.controllers.clone(), f.principal.devices().clone()),
+            before
+        );
+    }
 }
 
 #[test]
@@ -1464,4 +1624,157 @@ fn openpgp_certificate_metadata_cannot_roll_back() {
     assert_eq!(binding, before);
     binding.attach_openpgp_certificate(newer).unwrap();
     assert_eq!(binding, before);
+}
+
+#[test]
+fn openpgp_subkey_renewal_preserves_revocations_and_rejects_metadata_rollback() {
+    use serde::Serialize;
+    #[derive(Serialize)]
+    struct Body {
+        principal: PrincipalId,
+        key: KeyMaterial,
+        validity_start: Timestamp,
+        expiry: Timestamp,
+        direction: &'static str,
+    }
+    let f = fixture();
+    let old = include_str!("fixtures/renewal-public.asc");
+    let newer = include_str!("fixtures/renewal-refreshed.asc");
+    let old_cert = rtk_crypto::OpenPgpCert::from_armored(old).unwrap();
+    let cert = rtk_crypto::OpenPgpCert::from_armored(newer).unwrap();
+    let signer = old_cert.subkey_fingerprints().remove(0);
+    let key = KeyMaterial::OpenPgp {
+        fingerprint: signer.clone(),
+        primary: old_cert.fingerprint(),
+    };
+    // Only the subkey binding changed; a primary-metadata check cannot detect its rollback.
+    assert_eq!(
+        old_cert.has_older_signing_metadata_than(&cert, &old_cert.fingerprint()),
+        Ok(false)
+    );
+    let proof = |start, expiry, external_signature: &str| {
+        let body = Body {
+            principal: principal_id(),
+            key: key.clone(),
+            validity_start: at(start),
+            expiry: at(expiry),
+            direction: "controller-to-external",
+        };
+        let attestation = IdentityAttestation::from_signatures(
+            principal_id(),
+            key.clone(),
+            body.validity_start,
+            body.expiry,
+            AttestationSignature::Ed25519(
+                f.controller
+                    .sign(
+                        StatementClass::new(
+                            "ratatoskr.identity.identity-attestation",
+                            KeyClass::Controller,
+                        ),
+                        &body,
+                    )
+                    .unwrap(),
+            ),
+            AttestationSignature::OpenPgp {
+                signer: signer.clone(),
+                armored: external_signature.to_owned(),
+            },
+            None,
+        )
+        .unwrap();
+        let authorization = SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal: principal_id(),
+                signed_at: body.validity_start,
+                body: ControllerStatementBody::RoleBinding(RoleBinding {
+                    key: key.clone(),
+                    role: BindingRole::Controller,
+                    validity_start: body.validity_start,
+                    expiry: body.expiry,
+                    status_sources: vec![],
+                }),
+            },
+            &[&f.controller],
+        )
+        .unwrap();
+        (attestation, authorization)
+    };
+    let (attestation, authorization) = proof(
+        1_700_000_020_000,
+        1_700_086_400_000,
+        include_str!("fixtures/renewal-attestation.asc"),
+    );
+    let mut binding = ExternalRoleBinding::new_verified_external(
+        principal_id(),
+        BindingRole::Controller,
+        attestation,
+        &f.controllers,
+        &[],
+        &authorization,
+        Some((&old_cert, &signer)),
+        at(1_700_000_200_000),
+        at(1_700_000_200_000),
+        DurationMs::from_hours(1),
+        None,
+        None,
+    )
+    .unwrap();
+    binding.attach_openpgp_certificate(old).unwrap();
+    binding.attach_openpgp_certificate(newer).unwrap();
+    let before = binding.clone();
+    assert_eq!(
+        binding
+            .attach_openpgp_certificate(old)
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-input-stale"
+    );
+    assert_eq!(binding, before);
+    binding.attach_openpgp_certificate(newer).unwrap();
+    assert_eq!(binding, before);
+
+    let (attestation, authorization) = proof(
+        1_700_000_450_000,
+        1_700_086_401_000,
+        include_str!("fixtures/renewal-attestation-renewed.asc"),
+    );
+    binding
+        .renew(
+            at(1_700_000_450_000),
+            at(1_700_086_401_000),
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization,
+            Some((&cert, &signer)),
+            at(1_700_000_450_000),
+            at(1_700_000_450_000),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(binding.binding_id(), before.binding_id());
+    // The revocation was sequenced under the original grant, before the renewed start.
+    binding
+        .revoke_by_openpgp(
+            newer,
+            include_str!("fixtures/renewal-revocation.asc"),
+            at(1_700_000_300_000),
+            at(1_700_000_500_000),
+        )
+        .unwrap();
+    assert_eq!(binding.revoked_at(), Some(at(1_700_000_300_000)));
+    assert_eq!(
+        binding.state(
+            at(1_700_000_500_000),
+            DurationMs::from_hours(1),
+            at(1_700_000_500_000),
+            at(1_700_000_500_000),
+            DurationMs::from_hours(1),
+        ),
+        Ok(BindingState::Revoked)
+    );
 }
