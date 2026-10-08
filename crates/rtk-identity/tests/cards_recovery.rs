@@ -148,6 +148,37 @@ fn a_sole_fido_recovery_method_needs_a_ceremony_bound_to_its_exact_loss_scope() 
         ),
         Ok(FidoRecoveryDecision::SoleMethodAcknowledged)
     );
+    for separation in [false, true] {
+        let mut bad = confirmation.statement.clone();
+        if separation {
+            bad.channel = CeremonyChannel::SharedShell;
+        } else {
+            bad.rendered = rendered_digest(&proposal, "different loss scope").unwrap();
+        }
+        let bad = Signed::sign(bad, &key).unwrap();
+        let before = (devices.clone(), inventory.clone(), enrollment.clone());
+        let error = validate_fido_recovery_enrollment(
+            &enrollment,
+            &inventory,
+            &proposal,
+            Some(&bad),
+            &devices,
+            at(3),
+        )
+        .unwrap_err();
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&error).to_string(),
+            if separation {
+                "separation-required"
+            } else {
+                "policy-denied"
+            }
+        );
+        assert_eq!(
+            (devices.clone(), inventory.clone(), enrollment.clone()),
+            before
+        );
+    }
     let mut altered = enrollment.clone();
     altered
         .unrecoverable

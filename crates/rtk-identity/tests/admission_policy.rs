@@ -339,7 +339,7 @@ fn sealing_requires_the_exact_certified_key_at_a_fresh_independent_head() {
             identity_authority_operator: None,
         },
     };
-    let check = |proof, now| {
+    let check = |proof: Option<&KtCustodianEvidence>, now| {
         authorize_custodian_sealing(
             &certificate,
             &devices,
@@ -360,6 +360,23 @@ fn sealing_requires_the_exact_certified_key_at_a_fresh_independent_head() {
         check(Some(&evidence), 14),
         Err(IdentityError::PolicyInputStale)
     );
+    for guard in 0..3 {
+        let mut invalid = evidence.clone();
+        match guard {
+            0 => invalid.device.device = DeviceId::from_bytes([99; 16]),
+            1 => {
+                invalid.device.device_key =
+                    SigningKey::generate(&mut rng, KeyClass::Device).verifying_key()
+            }
+            _ => invalid.device.head_at = at(1),
+        }
+        let before = (devices.clone(), certificate.clone(), invalid.clone());
+        assert_eq!(
+            check(Some(&invalid), 4).unwrap_err().outcome().to_string(),
+            "policy-input-stale"
+        );
+        assert_eq!((devices.clone(), certificate.clone(), invalid), before);
+    }
     let mut substituted = evidence.clone();
     substituted.certificate_digest = [0; 32];
     assert_eq!(
