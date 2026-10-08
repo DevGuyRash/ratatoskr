@@ -521,3 +521,66 @@ async fn two_sequenced_items_at_one_position_contradict_the_space() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_reaches_a_model_context_only_as_its_handle() {
+    let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    // The envelope is sealed to a custodian key (§7.11); the value never travels in the clear.
+    let mut rng = rtk_crypto::SeededRng::from_u64(9);
+    let custodian = rtk_crypto::X25519Secret::generate(&mut rng);
+    let value = ["s3cr", "et-value-", "for-the-test"].concat();
+    let envelope =
+        rtk_crypto::hpke_seal(&custodian.public_key(), b"envelope", b"", value.as_bytes()).unwrap();
+    let handle = rtk_types::SecretHandle::new(
+        rtk_types::SecretHandleId::from_bytes([5; 16]),
+        "deploy token".into(),
+        rtk_types::SecretKind::Token,
+        Vec::new(),
+        None,
+        pki.now().saturating_add(DurationMs::from_days(1)),
+        Vec::new(),
+    );
+    let id = alice
+        .endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Secret(rtk_proto::SecretPayload {
+                handle: handle.clone(),
+                envelopes: vec![rtk_proto::SecretEnvelope {
+                    device: bob.device,
+                    custodian_key: custodian.public_key(),
+                    envelope,
+                }],
+                policy: vec![1, 2, 3],
+            }),
+        ))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    // T-PIPE-8: the model context gets the handle, never an envelope or the policy.
+    let dispatched = bob.endpoint.dispatch(message).await.unwrap();
+    match dispatched.message_value.payload() {
+        rtk_proto::DispatchPayload::Secret(given) => assert_eq!(given.id(), handle.id()),
+        other => panic!("expected the handle only, got {other:?}"),
+    }
+    let rtk_proto::Payload::Secret(inner) = &dispatched.message_value.message().body().payload
+    else {
+        panic!("a secret payload");
+    };
+    assert!(inner.envelopes.is_empty() && inner.policy.is_empty());
+    // The local view shows the handle only as well.
+    let view = bob.endpoint.body(message).await.unwrap();
+    let rtk_proto::Payload::Secret(shown) = view.payload else {
+        panic!("a secret payload");
+    };
+    assert!(shown.envelopes.is_empty() && shown.policy.is_empty());
+    a.close().await;
+    b.close().await;
+}
