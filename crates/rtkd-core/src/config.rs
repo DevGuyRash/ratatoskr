@@ -294,18 +294,40 @@ fn scan(value: &toml::Value, depth: usize) -> Result<()> {
     Ok(())
 }
 fn secret_shaped(s: &str) -> bool {
+    // Match token formats, not fragments of ordinary hostnames, paths or handle names.
+    // Keep the boundary and body alphabet aligned with xtask's source-secret scanner.
+    if s.contains("-----BEGIN") {
+        return true;
+    }
     [
-        "ghp_",
-        "github_pat_",
-        "AKIA",
-        "whsec_",
-        "sk-",
-        "xoxb-",
-        "-----BEGIN",
-        "Bearer ",
+        ("ghp_", 20, false),
+        ("github_pat_", 20, false),
+        ("AKIA", 16, true),
+        ("whsec_", 16, false),
+        ("sk-", 20, false),
+        ("xoxb-", 10, false),
+        ("Bearer ", 20, false),
     ]
     .iter()
-    .any(|p| s.contains(p))
+    .any(|(prefix, minimum, upper_only)| {
+        s.match_indices(prefix).any(|(start, _)| {
+            s[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+                && s[start + prefix.len()..]
+                    .bytes()
+                    .take_while(|c| {
+                        if *upper_only {
+                            c.is_ascii_uppercase() || c.is_ascii_digit()
+                        } else {
+                            c.is_ascii_alphanumeric() || b"_-+/=".contains(c)
+                        }
+                    })
+                    .count()
+                    >= *minimum
+        })
+    })
 }
 fn bound_value(param: Param, text: &str) -> Result<Value> {
     let invalid = || Error::malformed("bound value or unit");

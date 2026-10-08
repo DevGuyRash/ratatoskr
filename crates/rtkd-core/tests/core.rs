@@ -96,6 +96,60 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
 }
 
 #[test]
+fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
+    let handle = SecretHandleId::from_bytes([7; 16]);
+    let input = format!(
+        "broker_endpoint=\"https://disk-broker.example/\"\nsocket_directory=\"/run/user/1000/task-sock\"\n[credentials]\ntask-runner=\"{handle}\"\n"
+    );
+    let config = DaemonConfig::from_toml(&input).unwrap();
+    assert_eq!(config.credentials()["task-runner"], handle);
+    assert_eq!(
+        config.broker_endpoint(),
+        Some("https://disk-broker.example/")
+    );
+    assert_eq!(
+        config.socket_directory(),
+        Some(std::path::Path::new("/run/user/1000/task-sock"))
+    );
+    DaemonConfig::from_json(&serde_json::to_vec(&config).unwrap()).unwrap();
+    for (prefix, minimum, body) in [
+        (["gh", "p_"].concat(), 20, 'x'),
+        (["github", "_pat_"].concat(), 20, 'x'),
+        (["AK", "IA"].concat(), 16, 'A'),
+        (["wh", "sec_"].concat(), 16, 'x'),
+        (["s", "k-"].concat(), 20, 'x'),
+        (["xo", "xb-"].concat(), 10, 'x'),
+    ] {
+        let token = format!("{prefix}{}", body.to_string().repeat(minimum));
+        let path = format!("/run/{token}");
+        let error = DaemonConfig::from_toml(&format!("socket_directory=\"{path}\"")).unwrap_err();
+        assert_eq!(error.outcome(), Outcome::PolicyDenied);
+        assert!(!error.to_string().contains(&token));
+        assert!(
+            DaemonConfig::from_json(
+                &serde_json::to_vec(&serde_json::json!({"socket_directory":path})).unwrap()
+            )
+            .is_err()
+        );
+        assert!(DaemonConfig::from_toml(&format!("[credentials]\n{token}=\"{handle}\"")).is_err());
+        // A prefix embedded in a word, or a body shorter than the format, is not a token.
+        for ordinary in [
+            format!("task{token}"),
+            format!("{prefix}{}", body.to_string().repeat(minimum - 1)),
+        ] {
+            DaemonConfig::from_toml(&format!("socket_directory=\"/run/{ordinary}\"")).unwrap();
+        }
+    }
+    let pem = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    assert_eq!(
+        DaemonConfig::from_toml(&format!("socket_directory=\"/run/{pem}\""))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
+#[test]
 fn loopback_is_opt_in_and_requires_token_numeric_host_and_allowlisted_origin() {
     let tokens = rtk_ipc::TokenRegistry::new();
     let mut rng = rand_chacha::ChaCha20Rng::from_seed([19; 32]);
