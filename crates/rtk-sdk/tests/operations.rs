@@ -243,8 +243,8 @@ async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable
         .record_committer_admission(admission)
         .await
         .unwrap();
-    join(&p.pki, &p.alice, &p.a, &carol, p.space).await;
     let c = BrokerClient::start(carol.endpoint.clone(), p.broker.connector());
+    join(&p.pki, &p.alice, &p.a, &carol, p.space).await;
     let id = p
         .alice
         .endpoint
@@ -411,16 +411,22 @@ async fn locators_carry_no_content_resolve_only_for_members_and_survive_rotation
     let words = "the meeting moved to thursday";
     let target = p.text(&p.alice, &p.bob, words).await;
     let locator = p.alice.endpoint.create_locator(target).await.unwrap();
-    assert!(locator.starts_with("ratatoskr:loc/"));
+    // The native form `ratatoskr:loc/<key-id>.<sealed>`: no content.
+    let (key_id, sealed) = locator
+        .strip_prefix("ratatoskr:loc/")
+        .unwrap()
+        .split_once('.')
+        .unwrap();
+    assert!(!key_id.is_empty() && !sealed.is_empty());
     assert!(!locator.contains("thursday"));
-    eventually(&p.bob.endpoint, || async {
-        p.bob
-            .endpoint
-            .resolve_locator(locator.clone())
-            .await
-            .is_ok()
-    })
-    .await;
+    // The space's key exists from its creation and reached Bob with his admission: both
+    // members' first locators use it, and each resolves the other's.
+    let bobs = p.bob.endpoint.create_locator(target).await.unwrap();
+    assert!(bobs.starts_with(&format!("ratatoskr:loc/{key_id}.")));
+    assert_eq!(
+        p.alice.endpoint.resolve_locator(bobs).await.unwrap(),
+        LocatorResolution::Resolved(target)
+    );
     assert_eq!(
         p.bob
             .endpoint
@@ -429,9 +435,80 @@ async fn locators_carry_no_content_resolve_only_for_members_and_survive_rotation
             .unwrap(),
         LocatorResolution::Resolved(target)
     );
+    // The web form carries the whole locator in the fragment, and resolves the same.
+    let web = rtk_sdk::web_locator(&locator, "https://broker.example:8443").unwrap();
+    assert_eq!(
+        web,
+        format!("https://broker.example:8443/r#{key_id}.{sealed}")
+    );
+    assert_eq!(
+        p.bob.endpoint.resolve_locator(web).await.unwrap(),
+        LocatorResolution::Resolved(target)
+    );
+    assert!(rtk_sdk::web_locator(&locator, "https://broker.example/path").is_err());
+    // A thread, the main thread and the space have locators too.
+    let other = p
+        .alice
+        .endpoint
+        .create_thread(p.space, "planning".into())
+        .await
+        .unwrap();
+    eventually(&p.alice.endpoint, || async {
+        p.alice
+            .endpoint
+            .create_thread_locator(p.space, other)
+            .await
+            .is_ok()
+    })
+    .await;
+    let thread = p
+        .alice
+        .endpoint
+        .create_thread_locator(p.space, other)
+        .await
+        .unwrap();
+    eventually(&p.bob.endpoint, || async {
+        p.bob.endpoint.resolve_locator(thread.clone()).await.is_ok()
+    })
+    .await;
+    assert_eq!(
+        p.bob.endpoint.resolve_locator(thread).await.unwrap(),
+        LocatorResolution::Thread {
+            space: p.space,
+            thread: other
+        }
+    );
+    let main = p
+        .bob
+        .endpoint
+        .create_thread_locator(p.space, p.thread)
+        .await
+        .unwrap();
+    assert_eq!(
+        p.alice.endpoint.resolve_locator(main).await.unwrap(),
+        LocatorResolution::Thread {
+            space: p.space,
+            thread: p.thread
+        }
+    );
+    let whole = p
+        .alice
+        .endpoint
+        .create_space_locator(p.space)
+        .await
+        .unwrap();
+    assert_eq!(
+        p.bob.endpoint.resolve_locator(whole.clone()).await.unwrap(),
+        LocatorResolution::Space(p.space)
+    );
     // Not a member: the uniform `not-visible`, whatever the cause.
     let stranger = Member::enroll(&p.pki, 191, PrincipalKind::Human).await;
-    for garbage in [locator.clone(), "ratatoskr:loc/00".to_string(), "x".into()] {
+    for garbage in [
+        locator.clone(),
+        whole,
+        "ratatoskr:loc/00".to_string(),
+        "x".into(),
+    ] {
         assert_eq!(
             stranger
                 .endpoint

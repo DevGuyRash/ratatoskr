@@ -61,6 +61,20 @@ async fn pair(seed: u64) -> Pair {
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
+    // Bob takes everything the admission brought (the space's locator key included) before
+    // his client closes: a marker message sent after it reaches him.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "marker".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let marker = alice.endpoint.sent_ref(id).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= marker.seq
+    })
+    .await;
     b.close().await;
     Pair {
         pki,
@@ -133,14 +147,20 @@ async fn a_commit_rolled_back_mid_merge_advances_the_epoch_exactly_once_on_retry
         .unwrap();
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    c.connected(WAIT).await.unwrap();
     join(&pki, &alice, &a, &carol, space).await;
     let after = alice.endpoint.space_info(space).await.unwrap().epoch;
     assert_eq!(after, before + 1);
 
     // Bob receives the admission data and then the commit; the commit's merge rolls back.
-    let mut items = items_after(&broker, space, cursor).await;
-    let commit = items.pop().unwrap();
-    for item in items {
+    let items = items_after(&broker, space, cursor).await;
+    let at = items
+        .iter()
+        .position(|item| item.header.statement.op_class == rtk_types::OpClass::Membership)
+        .expect("the Add commit");
+    let commit = items[at].clone();
+    for item in items[..at].iter().cloned() {
         bob.endpoint.process_delivery(item).await.unwrap();
     }
     failpoints::set("endpoint.apply_delivery", Action::Error);
@@ -170,6 +190,7 @@ async fn a_commit_rolled_back_mid_merge_advances_the_epoch_exactly_once_on_retry
     }
     assert_eq!(text_of(&bob, message).await, "new epoch");
     a.close().await;
+    c.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

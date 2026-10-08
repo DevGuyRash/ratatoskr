@@ -33,6 +33,7 @@ futures.workspace = true
 http.workspace = true
 rusqlite.workspace = true
 zeroize.workspace = true
+data-encoding.workspace = true
 
 [dev-dependencies]
 rtk-testkit.workspace = true

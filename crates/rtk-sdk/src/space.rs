@@ -1099,6 +1099,8 @@ fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<SpaceId> {
         opened_at: ctx.now,
     };
     store(ctx.tx, &record)?;
+    // The space's locator key exists from its creation; members receive it on admission.
+    crate::ops::initial_locator_key(ctx, space)?;
     tracing::info!(target: "rtk_sdk", "created a space");
     Ok(space)
 }
@@ -1988,14 +1990,21 @@ pub(crate) fn record_admission_data(tx: &Tx<'_>, body: &[u8]) -> Result<()> {
 }
 
 /// Record a thread announcement.
-pub(crate) fn record_thread(tx: &Tx<'_>, space: SpaceId, body: &[u8]) -> Result<()> {
+pub(crate) fn record_thread(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    body: &[u8],
+    message: rtk_types::MessageRef,
+) -> Result<()> {
     let announcement: ThreadAnnouncement = rtk_codec::from_slice(body)?;
     if announcement.title.len() > 4096 {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    tx.put(
-        kind::THREAD,
-        &thread_key(space, announcement.thread),
-        &announcement,
-    )
+    let key = thread_key(space, announcement.thread);
+    tx.put(kind::THREAD, &key, &announcement)?;
+    // The announcement locates the thread (§6.12); the first one stands.
+    if !tx.exists(kind::THREAD_ORIGIN, &key)? {
+        tx.put(kind::THREAD_ORIGIN, &key, &message)?;
+    }
+    Ok(())
 }

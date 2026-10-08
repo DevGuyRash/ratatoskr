@@ -19,8 +19,8 @@ use rtk_proto::{
     SealedBody, Signed, SignedAnnotation, SignedHeader, StateChange, TextPayload,
 };
 use rtk_types::{
-    Generation, HasOutcome, Kind, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
-    ThreadId, Timestamp, WakeLevel,
+    Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId, RequestId, Seq,
+    SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -296,7 +296,7 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
-            space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes)?,
+            space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes, message)?,
             space::ADMISSION_CONTROL => space::record_admission_data(ctx.tx, bytes)?,
             LOCATOR_KEY_CONTROL => {
                 // Every key is kept; a key becomes the one new locators use when it is the
@@ -1473,7 +1473,8 @@ impl Endpoint {
 
     /// Create a locator for a held message (§6.12): `AEAD(locator_key, {space, kind, seq,
     /// header_digest})` with the key ID as associated data, in its native form
-    /// `ratatoskr:loc/<key-id>.<sealed>`. It carries no content and no authority.
+    /// `ratatoskr:loc/<key-id>.<sealed>` (see [`web_locator`] for the web form). It carries no
+    /// content and no authority. A typed request's message makes a `request` locator.
     pub async fn create_locator(&self, message: MessageRef) -> Result<String> {
         self.run_changed(move |ctx| {
             let held = receive::message(ctx.tx, message.space, message.seq)?
@@ -1484,37 +1485,48 @@ impl Endpoint {
             {
                 return Ok(Err(outcome));
             }
-            let record = space::load(ctx.tx, message.space)?;
-            let (id, key) = match current_locator_key(ctx.tx, message.space)? {
-                Some(found) => found,
-                None => new_locator_key(ctx, &record)?,
+            let kind = if held.header.statement.kind == Kind::Request {
+                LocatorKind::Request
+            } else {
+                LocatorKind::Message
             };
-            let target = LocatorTarget {
-                space: message.space,
-                kind: LocatorKind::Message,
-                seq: message.seq,
-                header_digest: message.header_digest,
-            };
-            let key: [u8; 32] = key
-                .as_slice()
-                .try_into()
-                .map_err(|_| SdkError::Invalid("locator key"))?;
-            let nonce = AeadNonce::random(&mut *ctx.rng);
-            let sealed = AeadKey::from_bytes(Zeroizing::new(key)).seal(
-                &nonce,
-                &locator_aad(&id),
-                &rtk_codec::to_vec(&target)?,
-            )?;
-            let mut bytes = nonce.0.to_vec();
-            bytes.extend_from_slice(&sealed);
-            let locator = Locator {
-                key_id: id,
-                sealed: bytes,
-            };
-            Ok(Ok(format!("ratatoskr:loc/{}", encode_locator(&locator)?)))
+            seal_locator(ctx, message.space, kind, message.seq, message.header_digest).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
+    }
+
+    /// A locator to a thread (§6.12): its announcement message, or the space's main thread.
+    pub async fn create_thread_locator(&self, space: SpaceId, thread: ThreadId) -> Result<String> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let (seq, digest) = if thread == record.main_thread {
+                (Seq(0), HeaderDigest::from_bytes([0; 32]))
+            } else {
+                let origin: MessageRef = ctx
+                    .tx
+                    .get(kind::THREAD_ORIGIN, &space::thread_key(space, thread))?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                (origin.seq, origin.header_digest)
+            };
+            seal_locator(ctx, space, LocatorKind::Thread, seq, digest)
+        })
+        .await
+    }
+
+    /// A locator to the space itself (§6.12).
+    pub async fn create_space_locator(&self, space: SpaceId) -> Result<String> {
+        self.run_changed(move |ctx| {
+            space::load(ctx.tx, space)?;
+            seal_locator(
+                ctx,
+                space,
+                LocatorKind::Space,
+                Seq(0),
+                HeaderDigest::from_bytes([0; 32]),
+            )
+        })
+        .await
     }
 
     /// Resolve a locator locally (§6.12): `resolved`, `superseded` (open the latest version,
@@ -1788,17 +1800,20 @@ pub enum LocatorResolution {
         /// The latest valid version: the end of its edit chain.
         latest: MessageRef,
     },
+    /// A thread locator: open the thread.
+    Thread {
+        /// The space.
+        space: SpaceId,
+        /// The thread.
+        thread: ThreadId,
+    },
+    /// A space locator: open the space.
+    Space(SpaceId),
 }
 
 /// Create and distribute a new locator key for a space; members keep every key it has had.
-fn new_locator_key(
-    ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-) -> Result<(LocatorKeyId, Zeroizing<Vec<u8>>)> {
-    let id = LocatorKeyId(ctx.random());
-    let key: Zeroizing<[u8; 32]> = Zeroizing::new(ctx.random());
-    let body = Zeroizing::new(rtk_codec::to_vec(&(id, *key))?);
-    record_locator_key(ctx.tx, record.space, &body, true)?;
+fn new_locator_key(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    let body = new_locator_key_body(ctx, record.space)?;
     outbox::queue(
         ctx,
         Compose::new(
@@ -1810,7 +1825,22 @@ fn new_locator_key(
             }),
         ),
     )?;
-    Ok((id, Zeroizing::new(key.to_vec())))
+    Ok(())
+}
+
+/// A fresh locator key recorded as the space's current one; the encoded `(id, key)`.
+fn new_locator_key_body(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Zeroizing<Vec<u8>>> {
+    let id = LocatorKeyId(ctx.random());
+    let key: Zeroizing<[u8; 32]> = Zeroizing::new(ctx.random());
+    let body = Zeroizing::new(rtk_codec::to_vec(&(id, *key))?);
+    record_locator_key(ctx.tx, space, &body, true)?;
+    Ok(body)
+}
+
+/// The locator key a space is created with (§6.12): its members receive it with their
+/// admission, so every member seals locators under one current key.
+pub(crate) fn initial_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    new_locator_key_body(ctx, space).map(|_| ())
 }
 
 /// After an admission, send the current locator key again so the newcomer holds it (§6.12).
@@ -1852,29 +1882,105 @@ fn current_locator_key(
         .map(|key| (id, key)))
 }
 
-fn encode_locator(locator: &Locator) -> Result<String> {
-    let bytes = rtk_codec::to_vec(locator)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+/// Seal `{space, kind, seq, header_digest}` under the space's current locator key. A member
+/// that has not received the key yet waits for it (`policy-input-stale`); no member mints a
+/// key of its own, so concurrent first uses agree.
+fn seal_locator(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    kind: LocatorKind,
+    seq: Seq,
+    header_digest: HeaderDigest,
+) -> Result<String> {
+    let (id, key) =
+        current_locator_key(ctx.tx, space)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let target = LocatorTarget {
+        space,
+        kind,
+        seq,
+        header_digest,
+    };
+    let key: [u8; 32] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| SdkError::Invalid("locator key"))?;
+    let nonce = AeadNonce::random(&mut *ctx.rng);
+    let sealed = AeadKey::from_bytes(Zeroizing::new(key)).seal(
+        &nonce,
+        &locator_aad(&id),
+        &rtk_codec::to_vec(&target)?,
+    )?;
+    let mut bytes = nonce.0.to_vec();
+    bytes.extend_from_slice(&sealed);
+    Ok(format!(
+        "{LOCATOR_NATIVE}{}",
+        encode_locator(&Locator {
+            key_id: id,
+            sealed: bytes,
+        })
+    ))
 }
 
+/// The native form's prefix (§6.12).
+const LOCATOR_NATIVE: &str = "ratatoskr:loc/";
+/// The web form's path; the locator rides in the fragment.
+const LOCATOR_WEB_PATH: &str = "/r#";
+/// Longest locator text parsed.
+const MAX_LOCATOR_LEN: usize = 4096;
+
+/// `<key-id>.<sealed>`, each base64url without padding.
+fn encode_locator(locator: &Locator) -> String {
+    format!(
+        "{}.{}",
+        data_encoding::BASE64URL_NOPAD.encode(&locator.key_id.0),
+        data_encoding::BASE64URL_NOPAD.encode(&locator.sealed)
+    )
+}
+
+/// A locator in its native form `ratatoskr:loc/<key-id>.<sealed>` or its web form
+/// `https://<home-broker>/r#<key-id>.<sealed>`.
 fn decode_locator(text: &str) -> Option<Locator> {
-    let hex = text.strip_prefix("ratatoskr:loc/")?;
-    if hex.len() > 4096 || hex.len() % 2 != 0 {
+    if text.len() > MAX_LOCATOR_LEN {
         return None;
     }
-    let bytes: Option<Vec<u8>> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-        .collect();
-    rtk_codec::from_slice_with_limits(
-        &bytes?,
-        rtk_codec::Limits {
-            max_size: 4096,
-            max_depth: 8,
-            max_seq_len: 4096,
-        },
-    )
-    .ok()
+    let body = match text.strip_prefix(LOCATOR_NATIVE) {
+        Some(body) => body,
+        None => {
+            let rest = text.strip_prefix("https://")?;
+            let (host, body) = rest.split_once(LOCATOR_WEB_PATH)?;
+            if host.is_empty() || host.contains(['/', '?', '#']) {
+                return None;
+            }
+            body
+        }
+    };
+    let (id, sealed) = body.split_once('.')?;
+    let id: [u8; 16] = data_encoding::BASE64URL_NOPAD
+        .decode(id.as_bytes())
+        .ok()?
+        .try_into()
+        .ok()?;
+    let sealed = data_encoding::BASE64URL_NOPAD
+        .decode(sealed.as_bytes())
+        .ok()?;
+    Some(Locator {
+        key_id: LocatorKeyId(id),
+        sealed,
+    })
+}
+
+/// The web form of a locator for a home broker's origin (`https://host[:port]`): the whole
+/// locator rides in the fragment, which never reaches the server (§6.12, §13.4).
+pub fn web_locator(locator: &str, home_broker: &str) -> Result<String> {
+    let parsed = decode_locator(locator).ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    let host = home_broker
+        .strip_prefix("https://")
+        .filter(|host| !host.is_empty() && !host.contains(['/', '?', '#']))
+        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    Ok(format!(
+        "https://{host}{LOCATOR_WEB_PATH}{}",
+        encode_locator(&parsed)
+    ))
 }
 
 fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
@@ -1901,6 +2007,24 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         .open(&AeadNonce(nonce), &locator_aad(&locator.key_id), sealed)
         .map_err(|_| not_visible())?;
     let target: LocatorTarget = rtk_codec::from_slice(&plaintext).map_err(|_| not_visible())?;
+    // A member who received the target: the space is held, and not left.
+    let record = space::find(ctx.tx, target.space)?
+        .filter(|record| record.state != space::SpaceState::Removed)
+        .ok_or_else(not_visible)?;
+    let zero = HeaderDigest::from_bytes([0; 32]);
+    match target.kind {
+        LocatorKind::Space if target.seq == Seq(0) && target.header_digest == zero => {
+            return Ok(LocatorResolution::Space(target.space));
+        }
+        LocatorKind::Thread if target.seq == Seq(0) && target.header_digest == zero => {
+            return Ok(LocatorResolution::Thread {
+                space: target.space,
+                thread: record.main_thread,
+            });
+        }
+        LocatorKind::Space => return Err(SdkError::Outcome(Outcome::TargetMismatch)),
+        _ => {}
+    }
     let held = receive::message(ctx.tx, target.space, target.seq)?.ok_or_else(not_visible)?;
     if held.status == MessageStatus::Burned {
         return Err(SdkError::Outcome(Outcome::TargetBurned));
@@ -1913,6 +2037,23 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     }
     if held.has_content() {
         crate::dispatch::retention_gate(ctx, held.reference())?.map_err(SdkError::Outcome)?;
+    }
+    if target.kind == LocatorKind::Thread {
+        // A thread's locator names its announcement.
+        let body = receive::message_body(ctx.tx, target.space, target.seq)?
+            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+        let thread = match SealedBody::from_plaintext(&body)?.payload {
+            Payload::Control(ControlPayload::Domain { name, body })
+                if name == space::THREAD_CONTROL =>
+            {
+                rtk_codec::from_slice::<space::ThreadAnnouncement>(&body)?.thread
+            }
+            _ => return Err(SdkError::Outcome(Outcome::TargetMismatch)),
+        };
+        return Ok(LocatorResolution::Thread {
+            space: target.space,
+            thread,
+        });
     }
     Ok(match latest_version(ctx, &held)? {
         Some(latest) => LocatorResolution::Superseded {

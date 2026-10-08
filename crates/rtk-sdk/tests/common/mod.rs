@@ -721,6 +721,12 @@ pub async fn join(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, sp
     a_client.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = a.endpoint.welcome(pending).await.unwrap();
     b.endpoint.accept_welcome(welcome).await.unwrap();
+    // The admission is complete when the newcomer holds the space's locator key, which the
+    // committer sends it right after the commit.
+    eventually(&b.endpoint, || async {
+        b.endpoint.create_space_locator(space).await.is_ok()
+    })
+    .await;
 }
 
 /// The member's controller accepts what waits in its airlock for `space`, in a ceremony

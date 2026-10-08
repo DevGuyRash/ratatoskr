@@ -84,7 +84,7 @@ pub use facts::{AuthorityFeeds, BurnFeedEntry, ChainEntry, PrincipalFacts};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
-    ReminderId, ReplyMeta, ReplyState, RequestSpec,
+    ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
 };
 pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
