@@ -284,6 +284,7 @@ async fn h2_rejects_response_headers_over_the_protocol_bound_after_request_write
             .body(())
             .unwrap();
         let _ = respond.send_response(response, true);
+        let _ = conn.accept().await;
     };
     let client = async {
         let error = net
