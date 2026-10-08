@@ -175,7 +175,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         entry.attributes.push(rtk_kt::KtAttribute::ExternalKeyRole(
             rtk_kt::ExternalKeyRoleBinding {
                 key_fingerprint: id.0.to_vec(),
-                role: format!("{:?}", binding.role()),
+                role: match binding.role() {
+                    rtk_proto::BindingRole::Controller => "controller",
+                    rtk_proto::BindingRole::RecoverySigner => "recovery-signer",
+                }
+                .into(),
                 kt_position: position.checked_add(1).ok_or_else(denied)?,
                 valid_from: binding.validity_start(),
                 expires_at: Some(binding.expiry()),

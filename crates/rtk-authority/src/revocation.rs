@@ -116,12 +116,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     if let rtk_kt::KtAttribute::ExternalKeyRole(b) = attr
                         && b.key_fingerprint == binding.0
                     {
-                        b.revoked_at =
-                            Some(entry_position(self.db.read(key("kt-count", &())?).await?)?);
-                        b.compromised_since = match action.compromised_since {
-                            Some(time) => Some(self.kt_position_after(time).await?),
-                            None => None,
-                        };
+                        let position = entry_position(self.db.read(key("kt-count", &())?).await?)?;
+                        b.revoked_at = Some(b.revoked_at.map_or(position, |old| old.min(position)));
+                        if let Some(time) = action.compromised_since {
+                            let position = self.kt_position_after(time).await?;
+                            b.compromised_since = Some(
+                                b.compromised_since
+                                    .map_or(position, |old| old.min(position)),
+                            );
+                        }
                         found = true;
                     }
                 }

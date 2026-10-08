@@ -207,6 +207,35 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     }))
     .await
     .unwrap();
+    let rtk_kt::LookupResult::Found(first) = a
+        .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
+        .await
+        .unwrap()
+    else {
+        panic!("missing binding")
+    };
+    assert!(
+        matches!(&first.entry.attributes[0], rtk_kt::KtAttribute::ExternalKeyRole(binding) if binding.role == "controller")
+    );
+    f.clock.advance(DurationMs::from_millis(1));
+    a.revoke(f.command(Revoke {
+        id: RevocationId::from_bytes([8; 16]),
+        target: RevocationTarget::ExternalBinding { principal, key: id },
+        compromised_since: None,
+    }))
+    .await
+    .unwrap();
+    let rtk_kt::LookupResult::Found(second) = a
+        .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
+        .await
+        .unwrap()
+    else {
+        panic!("missing binding")
+    };
+    assert_eq!(
+        first.entry.attributes, second.entry.attributes,
+        "repeated revocation must preserve the earliest cutoff and suspect range"
+    );
     assert_eq!(
         a.external_status(principal, id)
             .await
