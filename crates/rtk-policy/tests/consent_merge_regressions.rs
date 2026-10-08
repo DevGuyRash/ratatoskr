@@ -5,7 +5,7 @@ use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
     PrincipalKind,
 };
-use rtk_types::{PrincipalId, SpaceId, ThreadId, Timestamp, WakeLevel};
+use rtk_types::{HasOutcome, PrincipalId, SpaceId, ThreadId, Timestamp, WakeLevel};
 
 fn principal(value: u8) -> PrincipalId {
     PrincipalId::from_bytes([value; 16])
@@ -232,4 +232,74 @@ fn ambiguous_identity_mapping_fails_closed_with_cas_conflict() {
         merge_narrowings(&base, &side, &side),
         Err(PolicyError::CasConflict)
     );
+}
+
+#[test]
+fn unmatched_allowances_and_asks_require_renarrowing() {
+    let make = |subject, decision, ceiling, expiry| {
+        ConsentRule::new(
+            subject,
+            ConsentAction::Contact,
+            decision,
+            ceiling,
+            ConsentScope::Global,
+            Some(Timestamp::from_millis(expiry)),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let base = manifest(
+        1,
+        vec![make(
+            ConsentSubject::Anyone,
+            ConsentDecision::Allow,
+            None,
+            200,
+        )],
+    );
+    let right = manifest(
+        2,
+        vec![make(
+            ConsentSubject::Principal(principal(1)),
+            ConsentDecision::Allow,
+            None,
+            200,
+        )],
+    );
+    let stranger = ConsentWorld {
+        sender: Some(principal(2)),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_private_consent(
+            Timestamp::from_millis(1),
+            Some(&right),
+            ConsentAction::Contact,
+            &stranger,
+            PrincipalKind::Human,
+            None,
+        ),
+        rtk_policy::ConsentResult::Ask
+    );
+    for (decision, ceiling, expiry) in [
+        (ConsentDecision::Allow, Some(WakeLevel::Urgent), 50),
+        (ConsentDecision::Allow, None, 50),
+        (ConsentDecision::Ask, None, 200),
+    ] {
+        let left = manifest(
+            2,
+            vec![
+                base.rules[0].clone(),
+                make(ConsentSubject::Anyone, decision, ceiling, expiry),
+            ],
+        );
+        assert!(validate_narrowing(&base, &left).is_ok());
+        for (left, right) in [(&left, &right), (&right, &left)] {
+            let error = merge_narrowings(&base, left, right).unwrap_err();
+            assert_eq!(error, PolicyError::CasConflict);
+            assert_eq!(error.outcome().to_string(), "cas-conflict");
+        }
+    }
 }

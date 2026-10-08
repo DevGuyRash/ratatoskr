@@ -374,50 +374,68 @@ proptest! {
         let unchanged = manifest(2, base.rules.clone());
         let valid = |choices: &[u8]| { let candidate = mutation(&base, choices); if validate_narrowing(&base, &candidate).is_ok() { candidate } else { unchanged.clone() } };
         let (left, right, third) = (valid(&a), valid(&b), valid(&c));
-        let merged_result = merge_narrowings(&base, &left, &right);
-        let reverse_result = merge_narrowings(&base, &right, &left);
-        match (merged_result, reverse_result) {
-            (Ok(merged), Ok(reverse)) => {
-                let results = evaluations(&merged);
-                prop_assert!(subset(&results, &evaluations(&left)) && subset(&results, &evaluations(&right)), "base={:?} left={:?} right={:?} merged={:?}", base, left, right, merged);
-                prop_assert!(results == evaluations(&reverse));
-
-                let idem_result = merge_narrowings(&base, &left, &left);
-                if let Ok(idem_manifest) = idem_result {
-                    let idem = evaluations(&idem_manifest);
-                    prop_assert!(subset(&idem, &evaluations(&left)) && subset(&evaluations(&left), &idem), "idempotence: {:?}", left);
-                } else {
-                    prop_assert!(matches!(idem_result, Err(PolicyError::CasConflict)));
+        // Identity-less manifests make merging partial: ambiguous matches must return CAS,
+        // not an allowance or a fabricated bottom manifest. Check every successful merge's
+        // subset contract; algebraic equality applies whenever both expressions are defined.
+        let checked_merge = |left: &ConsentManifest, right: &ConsentManifest| {
+            match merge_narrowings(&base, left, right) {
+                Ok(merged) => {
+                    let results = evaluations(&merged);
+                    prop_assert!(subset(&results, &evaluations(left)) && subset(&results, &evaluations(right)), "base={:?} left={:?} right={:?} merged={:?}", base, left, right, merged);
+                    Ok(Some(merged))
                 }
-
-                let assoc_left = merge_narrowings(&base, &merged, &third);
-                let right_inner = merge_narrowings(&base, &right, &third);
-                let assoc_right = right_inner.as_ref().map_or_else(
-                    |error| Err(error.clone()),
-                    |inner| merge_narrowings(&base, &left, inner),
-                );
-                match (assoc_left, assoc_right) {
-                    (Ok(assoc_left), Ok(assoc_right)) => {
-                        let assoc_left = evaluations(&assoc_left);
-                        let assoc_right = evaluations(&assoc_right);
-                        prop_assert!(subset(&assoc_left, &assoc_right) && subset(&assoc_right, &assoc_left), "associativity: {:?}, {:?}, {:?}", left, right, third);
-                    }
-                    (Err(left_error), Err(right_error)) => {
-                        prop_assert!(matches!(left_error, PolicyError::CasConflict));
-                        prop_assert!(matches!(right_error, PolicyError::CasConflict));
-                    }
-                    (left_result, right_result) => {
-                        prop_assert!(false, "associativity conflict mismatch: left={:?} right={:?}", left_result, right_result);
-                    }
+                Err(error) => {
+                    prop_assert_eq!(error, PolicyError::CasConflict);
+                    Ok(None)
                 }
             }
-            (Err(left_error), Err(right_error)) => {
-                prop_assert!(matches!(left_error, PolicyError::CasConflict));
-                prop_assert!(matches!(right_error, PolicyError::CasConflict));
-            }
-            (left_result, right_result) => {
-                prop_assert!(false, "commutativity conflict mismatch: left={:?} right={:?}", left_result, right_result);
+        };
+        let merged = checked_merge(&left, &right)?;
+        let reverse = checked_merge(&right, &left)?;
+        prop_assert_eq!(merged.is_some(), reverse.is_some());
+        if let (Some(merged), Some(reverse)) = (&merged, reverse) {
+            prop_assert_eq!(evaluations(merged), evaluations(&reverse));
+        }
+        for side in [&left, &right, &third] {
+            if let Some(idem) = checked_merge(side, side)? {
+                let results = evaluations(&idem);
+                prop_assert!(subset(&evaluations(side), &results), "idempotence: {:?}", side);
             }
         }
+        let assoc_left = match merged {
+            Some(merged) => checked_merge(&merged, &third)?,
+            None => None,
+        };
+        let assoc_right = match checked_merge(&right, &third)? {
+            Some(inner) => checked_merge(&left, &inner)?,
+            None => None,
+        };
+        if let (Some(assoc_left), Some(assoc_right)) = (assoc_left, assoc_right) {
+            let assoc_left = evaluations(&assoc_left);
+            let assoc_right = evaluations(&assoc_right);
+            prop_assert!(subset(&assoc_left, &assoc_right) && subset(&assoc_right, &assoc_left), "associativity: {:?}, {:?}, {:?}", left, right, third);
+        }
+    }
+
+    #[test]
+    fn unambiguous_rule_merges_always_form_a_semilattice(changes in prop::collection::vec((0u8..5, 1u64..301, 0u8..5, 1u64..301, 0u8..5, 1u64..301), 1..4)) {
+        let build = |column| manifest(if column == 0 { 1 } else { 2 }, changes.iter().enumerate().map(|(i, &(a, ae, b, be, c, ce))| {
+            let (cap, expiry) = match column {
+                1 => (ceiling(a), ae),
+                2 => (ceiling(b), be),
+                3 => (ceiling(c), ce),
+                _ => (None, 300),
+            };
+            rule(ConsentSubject::Principal(PrincipalId::from_bytes([i as u8 + 1; 16])), ConsentDecision::Allow, cap, expiry)
+        }).collect());
+        let (base, left, right, third) = (build(0), build(1), build(2), build(3));
+        let merged = merge_narrowings(&base, &left, &right).unwrap();
+        let results = evaluations(&merged);
+        prop_assert!(subset(&results, &evaluations(&left)) && subset(&results, &evaluations(&right)));
+        prop_assert_eq!(&results, &evaluations(&merge_narrowings(&base, &right, &left).unwrap()));
+        prop_assert_eq!(evaluations(&left), evaluations(&merge_narrowings(&base, &left, &left).unwrap()));
+        let assoc_left = merge_narrowings(&base, &merged, &third).unwrap();
+        let assoc_right = merge_narrowings(&base, &left, &merge_narrowings(&base, &right, &third).unwrap()).unwrap();
+        prop_assert_eq!(evaluations(&assoc_left), evaluations(&assoc_right));
     }
 }

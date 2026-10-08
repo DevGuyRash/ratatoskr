@@ -808,6 +808,8 @@ pub fn combine_executor_results(results: &[ConsentResult]) -> Result<(), PolicyE
 }
 
 /// Merge concurrent narrowings from one base by taking the strictest value per rule.
+/// Rules have no stable identity: an incomplete one-to-one match, an unmatched non-deny, or
+/// incomparable replacements returns `cas-conflict` so the caller can re-narrow against one base.
 pub fn merge_narrowings(
     base: &ConsentManifest,
     left: &ConsentManifest,
@@ -837,17 +839,20 @@ pub fn merge_narrowings(
             return Err(PolicyError::CasConflict);
         }
     }
-    // Every independent deny survives. A leftover allow is only safe to retain when it carries
-    // an explicit ceiling or a shorter expiry than the base rule it narrows; otherwise its
-    // identity was ambiguous and the caller must re-narrow against the merged base.
-    for (used, rule) in left_used.iter().zip(&left.rules) {
+    // A leftover allowance could restore a domain that the other side removed. Only independent
+    // denies may be added; every ceiling and expiry must be carried by a matched replacement.
+    for (used, rule) in left_used
+        .iter()
+        .zip(&left.rules)
+        .chain(right_used.iter().zip(&right.rules))
+    {
         if !used {
-            append_leftover_rule(&mut rules, base, rule)?;
-        }
-    }
-    for (used, rule) in right_used.iter().zip(&right.rules) {
-        if !used {
-            append_leftover_rule(&mut rules, base, rule)?;
+            if rule.decision() != ConsentDecision::Deny {
+                return Err(PolicyError::CasConflict);
+            }
+            if !rules.contains(rule) {
+                rules.push(rule.clone());
+            }
         }
     }
     let mut merged = base.clone();
@@ -878,41 +883,6 @@ fn side_rule_index(old: &ConsentRule, side: &ConsentManifest, used: &[bool]) -> 
                 .find(|(_, rule)| narrowing_candidate(old, rule))
         })
         .map(|(index, _)| index)
-}
-
-fn append_leftover_rule(
-    rules: &mut Vec<ConsentRule>,
-    base: &ConsentManifest,
-    rule: &ConsentRule,
-) -> Result<(), PolicyError> {
-    if rule.decision() != ConsentDecision::Allow {
-        if !rules.contains(rule) {
-            rules.push(rule.clone());
-        }
-        return Ok(());
-    }
-    let restricted_allow = base.rules.iter().any(|old| {
-        same_key(old, rule)
-            && narrowing_candidate(old, rule)
-            && (!ceiling_widens(old.ceiling(), rule.ceiling())
-                && !expiry_widens(old.expiry(), rule.expiry())
-                && (rule.ceiling().is_some() || expiry_shorter(old.expiry(), rule.expiry())))
-    });
-    if restricted_allow {
-        if !rules.contains(rule) {
-            rules.push(rule.clone());
-        }
-        Ok(())
-    } else {
-        Err(PolicyError::CasConflict)
-    }
-}
-
-fn expiry_shorter(old: Option<Timestamp>, new: Option<Timestamp>) -> bool {
-    match (old, new) {
-        (Some(old), Some(new)) => new < old,
-        (Some(_), None) | (None, _) => false,
-    }
 }
 
 fn same_key(left: &ConsentRule, right: &ConsentRule) -> bool {
