@@ -3,13 +3,10 @@ use rtk_kt::{
     VrfKey, verify_lookup,
 };
 use rtk_types::{PrincipalId, Timestamp};
-use std::time::{Duration, Instant};
 use std::{cell::Cell, rc::Rc};
 
 const PRINCIPALS: u64 = 2048;
-// Only a gross regression guard: scheduler delays and durable I/O on a busy host are not
-// algorithmic work. The storage counts and proof bounds below are deterministic assertions.
-const GROSS_BUDGET: Duration = Duration::from_secs(300);
+// Bound storage work and public proof sizes, independent of scheduler and fsync latency.
 
 #[derive(Default)]
 struct Work {
@@ -60,7 +57,6 @@ fn thousands_of_principals_append_lookup_and_reopen_within_bounds() {
     )
     .unwrap();
     // Keep the real WAL/FULL SQLite path and the full population on disk.
-    let started = Instant::now();
     for id in 0..PRINCIPALS {
         let principal = PrincipalId::from_bytes(u128::from(id).to_be_bytes());
         let appended = log
@@ -77,12 +73,6 @@ fn thousands_of_principals_append_lookup_and_reopen_within_bounds() {
                 Timestamp::UNIX_EPOCH,
             )
             .unwrap();
-        assert!(
-            started.elapsed() < GROSS_BUDGET,
-            "append budget exhausted after {} principals: {:?}",
-            id + 1,
-            started.elapsed()
-        );
         assert_eq!(appended.head.size, id + 1);
         assert!(
             appended.inclusion_proof.len() <= 32 * (id + 1).next_power_of_two().ilog2() as usize
@@ -95,11 +85,9 @@ fn thousands_of_principals_append_lookup_and_reopen_within_bounds() {
         assert_eq!(work.scans.get(), 1, "appends must not rescan storage");
         assert_eq!(work.leaves_read.get(), 0);
     }
-    eprintln!("2048 durable appends: {:?}", started.elapsed());
     let head = log.head();
     drop(log);
 
-    let started = Instant::now();
     let log = TransparencyLog::open(
         "scale.test/kt",
         VrfKey::from_secret(&[13; 32]),
@@ -122,10 +110,7 @@ fn thousands_of_principals_append_lookup_and_reopen_within_bounds() {
         PRINCIPALS,
         "reopen performs no writes"
     );
-    assert!(started.elapsed() < GROSS_BUDGET);
-    eprintln!("2048-entry replay: {:?}", started.elapsed());
 
-    let started = Instant::now();
     for id in [0u128, 1, 255, 1023, 2047, 2048, 4096] {
         let principal = PrincipalId::from_bytes(id.to_be_bytes());
         match log.lookup(LookupIdentifier::Principal(principal)).unwrap() {
@@ -145,8 +130,6 @@ fn thousands_of_principals_append_lookup_and_reopen_within_bounds() {
             LookupResult::NotFound => assert!(id >= 2048),
         }
     }
-    assert!(started.elapsed() < GROSS_BUDGET);
-    eprintln!("five verified hits and two misses: {:?}", started.elapsed());
     assert_eq!(work.scans.get(), 2, "lookups must not rescan storage");
     assert_eq!(work.leaves_read.get(), PRINCIPALS);
     assert_eq!(work.leaves_written.get(), PRINCIPALS);
