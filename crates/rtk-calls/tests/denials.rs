@@ -2,7 +2,7 @@
 mod common;
 use common::CallFixture;
 use rtk_calls::{BuildGate, Error, keys::*, machine::*, media::*};
-use rtk_types::{DeviceId, SpaceId};
+use rtk_types::{DeviceId, HasOutcome, Outcome, SpaceId};
 use std::time::Instant;
 
 #[test]
@@ -134,6 +134,104 @@ fn negotiation_refuses_nonconforming_and_unauthorized_peers() {
     fixture.call.leave(id).unwrap();
     assert_eq!(forwarder.sync_call(&fixture.call).unwrap(), vec![id]);
     assert_eq!(forwarder.participant_count(), 0);
+}
+
+#[test]
+fn admission_errors_preserve_typed_outcomes_and_local_reasons() {
+    let mut fixture = CallFixture::new();
+    let device = fixture.devices[0].certificate.device;
+    let duplicate = fixture
+        .call
+        .join(
+            BuildGate::for_test(),
+            Authority {
+                device,
+                start: true,
+                join: true,
+                administer: false,
+            },
+            SendProfile::HIDDEN_AUDIO,
+        )
+        .unwrap_err();
+    assert_eq!(duplicate.outcome(), Outcome::PolicyDenied);
+    assert_eq!(duplicate.to_string(), "call state conflict");
+
+    let now = Instant::now();
+    let address = "127.0.0.1:45100".parse().unwrap();
+    let mut forwarder = Forwarder::new(BuildGate::for_test(), &fixture.call, address, now).unwrap();
+    let (_, offer, _) = Endpoint::new(
+        BuildGate::for_test(),
+        fixture.keys(0),
+        3,
+        SpeakingMode::Hidden,
+        "127.0.0.1:45101".parse().unwrap(),
+        address,
+        now,
+    )
+    .unwrap();
+    for (media, outcome) in [
+        ("application", Outcome::Malformed),
+        ("text", Outcome::Malformed),
+        ("video", Outcome::CapabilityAbsent),
+    ] {
+        let result = forwarder.join(
+            &fixture.call,
+            device,
+            &offer.replace("m=audio", &format!("m={media}")),
+            now,
+        );
+        let Err(error) = result else {
+            panic!("unsupported media was admitted");
+        };
+        assert_eq!(error.outcome(), outcome);
+        assert_eq!(forwarder.participant_count(), 0);
+    }
+    forwarder.join(&fixture.call, device, &offer, now).unwrap();
+    let Err(duplicate) = forwarder.join(&fixture.call, device, &offer, now) else {
+        panic!("duplicate leg was admitted");
+    };
+    assert_eq!(duplicate.outcome(), Outcome::PolicyDenied);
+    assert_eq!(duplicate.to_string(), "call state conflict");
+}
+
+#[test]
+fn start_refuses_invalid_bandwidth_as_malformed() {
+    let device = DeviceId::from_bytes([1; 16]);
+    for bandwidth in [
+        Bandwidth {
+            downlink_bps: 160_000,
+            stream_bps: 79_999,
+        },
+        Bandwidth {
+            downlink_bps: 160_000,
+            stream_bps: 0,
+        },
+        Bandwidth {
+            downlink_bps: 79_999,
+            stream_bps: 80_000,
+        },
+    ] {
+        let error = Call::start(
+            BuildGate::for_test(),
+            Authority {
+                device,
+                start: true,
+                join: true,
+                administer: false,
+            },
+            StartCall {
+                id: CallId([2; 16]),
+                space: SpaceId::from_bytes([3; 16]),
+                roster: [device].into(),
+                epoch: 1,
+                bandwidth,
+                mode: SpeakingMode::Hidden,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Malformed));
+        assert_eq!(error.outcome(), Outcome::Malformed);
+    }
 }
 
 #[test]

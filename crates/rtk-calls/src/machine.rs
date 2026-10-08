@@ -28,7 +28,7 @@ pub const MAX_PARTICIPANTS: usize = 64;
 impl Bandwidth {
     pub fn participant_cap(self) -> Result<usize, Error> {
         if self.stream_bps < 80_000 || self.downlink_bps < self.stream_bps {
-            return Err(Error::ParticipantCap);
+            return Err(Error::Malformed);
         }
         Ok((self.downlink_bps / self.stream_bps).min((MAX_PARTICIPANTS - 1) as u64) as usize + 1)
     }

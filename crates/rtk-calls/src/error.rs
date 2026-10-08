@@ -39,10 +39,9 @@ impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Unproven | Self::VideoUnavailable => Outcome::CapabilityAbsent,
-            Self::Nonconforming | Self::PolicyDenied => Outcome::PolicyDenied,
+            Self::Nonconforming | Self::PolicyDenied | Self::Conflict => Outcome::PolicyDenied,
             Self::ParticipantCap => Outcome::Overloaded,
             Self::Inactive => Outcome::TargetUnavailable,
-            Self::Conflict => Outcome::CasConflict,
             Self::Malformed => Outcome::Malformed,
             Self::EpochStale => Outcome::EpochStale,
             Self::DecryptFailed => Outcome::DecryptFailed,

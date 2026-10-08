@@ -678,8 +678,11 @@ pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<(), E
     let mut cbr = 0;
     for line in sdp.lines() {
         if line.starts_with("m=") {
-            if !line.starts_with("m=audio ") {
+            if line.starts_with("m=video ") {
                 return Err(Error::VideoUnavailable);
+            }
+            if !line.starts_with("m=audio ") {
+                return Err(Error::Malformed);
             }
             media += 1;
         }
