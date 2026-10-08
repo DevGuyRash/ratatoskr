@@ -253,11 +253,53 @@ fn revocation_report_lists_pending_and_irreversible_suspect_actions() {
     assert_eq!(serde_json::to_value(report).unwrap(), value);
 }
 
+fn json_trees() -> impl proptest::strategy::Strategy<Value = serde_json::Value> {
+    use proptest::prelude::*;
+    use serde_json::Value;
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        any::<u64>().prop_map(|value| json!(value)),
+        any::<i64>().prop_map(|value| json!(value)),
+        any::<f64>().prop_map(|value| json!(value)),
+        ".{0,32}".prop_map(Value::String),
+    ];
+    leaf.prop_recursive(4, 64, 8, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..8).prop_map(Value::Array),
+            proptest::collection::btree_map(".{0,16}", inner, 0..8)
+                .prop_map(|fields| Value::Object(fields.into_iter().collect())),
+        ]
+    })
+}
+
 proptest::proptest! {
     #[test]
     fn untrusted_request_parser_is_total(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
         let _ = Request::from_json(&bytes);
         let _ = ops::SecretPut::spec().decode_request(&bytes);
+    }
+
+    #[test]
+    fn json_shaped_request_parsers_are_total_and_agree(tree in json_trees()) {
+        use rtk_types::HasOutcome;
+        for (id, shaped) in [
+            (OperationId::SecretPut, json!({"metadata":{"policy":{"q_l":tree}}})),
+            (OperationId::SecretRelay, json!({"relay":{"narrowing":{"q_l":tree}}})),
+            (OperationId::Preflight, json!({"action":{"operation":"secret.put","arguments":{"metadata":{"policy":{"q_l":tree}}}}})),
+            (OperationId::BundleImport, json!({"uploads":tree})),
+        ] {
+            // Exercise both arbitrary JSON and the nested shapes reached by bound recovery.
+            for args in [&tree, &shaped] {
+                let direct = id.spec().decode_request(&serde_json::to_vec(args).unwrap());
+                let envelope = serde_json::to_vec(&json!({"operation":id,"arguments":args})).unwrap();
+                let dispatched = Request::from_json(&envelope);
+                proptest::prop_assert_eq!(
+                    direct.map_err(|error| error.outcome()),
+                    dispatched.map_err(|error| error.outcome())
+                );
+            }
+        }
     }
 }
 

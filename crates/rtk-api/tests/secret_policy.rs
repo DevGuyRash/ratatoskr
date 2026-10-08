@@ -255,6 +255,9 @@ fn budgets_refuse_contradictory_or_missing_fields() {
         json!({"mode":"none","slices":[]}),
         json!({"mode":"partitioned","uses":null,"slices":[]}),
         json!({"mode":"partitioned","uses":5}),
+        json!({"mode":"partitioned","uses":5,"slices":[{
+            "recipient":PrincipalId::from_bytes([2;16]),"size":5,"unexpected":true
+        }]}),
         json!({"mode":"sequenced","uses":null}),
         json!({"mode":"sequenced","uses":5,"slices":[]}),
     ] {
