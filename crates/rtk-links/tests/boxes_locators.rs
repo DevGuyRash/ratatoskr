@@ -1,0 +1,291 @@
+use rtk_crypto::{Argon2Params, KeyClass, Passphrase, SeededRng, SigningKey};
+use rtk_links::{
+    linkbox::{self, Provenance},
+    locator, pages,
+    urls::*,
+};
+use rtk_net::Origin;
+use rtk_proto::{Admitter, DeviceCertificate, LocatorKind, LocatorTarget};
+use rtk_types::*;
+
+fn fixture() -> (
+    SeededRng,
+    SigningKey,
+    DeviceCertificate,
+    Provenance,
+    Fragment,
+) {
+    let mut rng = SeededRng::from_u64(5);
+    let signer = SigningKey::generate(&mut rng, KeyClass::Device);
+    let cert = DeviceCertificate {
+        device: DeviceId::from_bytes([1; 16]),
+        principal: PrincipalId::from_bytes([2; 16]),
+        device_key: signer.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::Device(DeviceId::from_bytes([3; 16])),
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let provenance = Provenance {
+        link: new_link_id(&mut rng),
+        creator: cert.principal,
+        device: cert.device,
+        created_at: Timestamp::from_millis(10),
+        source_label: ConfidentialityLabel::Sealed,
+        level: LinkLevel::L1,
+        content_digest: [0; 32],
+    };
+    let fragment = Fragment::generate(Origin::parse("https://broker.example").unwrap());
+    (rng, signer, cert, provenance, fragment)
+}
+
+#[test]
+fn l1_l2_nested_age_and_signed_provenance() {
+    let (mut rng, signer, cert, mut provenance, fragment) = fixture();
+    let content = b"An immutable snapshot.";
+    let pass = Passphrase::new("a passphrase supplied locally".to_owned());
+    let params = Argon2Params {
+        memory_kib: 65536,
+        ..Argon2Params::DEFAULT
+    };
+    for level in [LinkLevel::L1, LinkLevel::L2] {
+        provenance.level = level;
+        let factor = (level == LinkLevel::L2).then_some((&pass, params));
+        let boxed = linkbox::seal(
+            &fragment,
+            factor,
+            provenance.clone(),
+            content,
+            &signer,
+            &mut rng,
+        )
+        .unwrap();
+        assert!(boxed.starts_with(b"age-encryption.org/v1\n"));
+        let opened = linkbox::open(
+            &boxed,
+            &fragment,
+            factor.map(|f| f.0),
+            &cert,
+            provenance.link,
+        )
+        .unwrap();
+        assert_eq!(opened.content.as_slice(), content);
+        assert_eq!(opened.provenance.statement.level, level);
+        let foreign = Fragment::generate(fragment.origin().clone());
+        assert!(
+            linkbox::open(
+                &boxed,
+                &foreign,
+                factor.map(|f| f.0),
+                &cert,
+                provenance.link
+            )
+            .is_err()
+        );
+        let mut bad_cert = cert.clone();
+        bad_cert.device_key = SigningKey::generate(&mut rng, KeyClass::Device).verifying_key();
+        assert!(
+            linkbox::open(
+                &boxed,
+                &fragment,
+                factor.map(|f| f.0),
+                &bad_cert,
+                provenance.link
+            )
+            .is_err()
+        );
+        let mut damaged = boxed.clone();
+        let index = damaged.len() - 1;
+        damaged[index] ^= 1;
+        assert!(
+            linkbox::open(
+                &damaged,
+                &fragment,
+                factor.map(|f| f.0),
+                &cert,
+                provenance.link
+            )
+            .is_err()
+        );
+        assert!(
+            linkbox::open(
+                &boxed[..boxed.len() - 1],
+                &fragment,
+                factor.map(|f| f.0),
+                &cert,
+                provenance.link
+            )
+            .is_err()
+        );
+        if level == LinkLevel::L2 {
+            assert!(linkbox::open(&boxed, &fragment, None, &cert, provenance.link).is_err());
+            let wrong = Passphrase::new("wrong factor".into());
+            assert!(
+                linkbox::open(&boxed, &fragment, Some(&wrong), &cert, provenance.link).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn passphrase_floor_and_hostile_cost_fail_before_stretching() {
+    let header = |m, t, p| {
+        format!(
+            "rtk-linkbox-pw/1 argon2id m={m} t={t} p={p} s={} ",
+            "00".repeat(16)
+        )
+    };
+    for (m, t, p) in [
+        (63 * 1024, 3, 1),
+        (65536, 2, 1),
+        (4 * 1024 * 1024, 3, 1),
+        (65536, 3, 0),
+        (65536, 99999, 1),
+    ] {
+        assert!(linkbox::parse_passphrase_header(header(m, t, p).trim_end().as_bytes()).is_err());
+    }
+    assert!(linkbox::parse_passphrase_header(header(65536, 3, 1).trim_end().as_bytes()).is_ok());
+}
+
+#[test]
+fn fragment_is_client_only_and_origin_pin_rejects_redirects() {
+    let (_, _, _, p, f) = fixture();
+    let public = PublicLinkUrl::new(f.origin().clone(), p.link).unwrap();
+    let full = f.share(public.as_str()).unwrap();
+    let opener = OpenUrl::parse(&full).unwrap();
+    assert_eq!(opener.destination().url(), public.as_str());
+    assert!(!opener.destination().url().contains('#'));
+    opener.verify_final_origin().unwrap();
+    let short = f.share("https://short.example/slug").unwrap();
+    let mut opener = OpenUrl::parse(&short).unwrap();
+    assert!(opener.redirect("https://evil.example/l/slug").is_err());
+    opener.redirect(public.as_str()).unwrap();
+    assert_eq!(
+        opener.fragment.identity_text().as_str(),
+        f.identity_text().as_str()
+    );
+    assert!(PublicLinkUrl::parse(&format!("{}?credential=x", public.as_str())).is_err());
+    assert!(PublicLinkUrl::parse(&full).is_err());
+}
+
+#[test]
+fn locators_resolve_locally_rotate_and_return_exact_outcomes() {
+    let mut rng = SeededRng::from_u64(9);
+    let mut keys = vec![locator::LocatorKey::generate(&mut rng)];
+    let target = LocatorTarget {
+        space: SpaceId::from_bytes([5; 16]),
+        kind: LocatorKind::Message,
+        seq: Seq(4),
+        header_digest: HeaderDigest::from_bytes([8; 32]),
+    };
+    let loc = keys[0].seal(&target, &mut rng).unwrap();
+    assert_eq!(locator::parse(&locator::native(&loc)).unwrap(), loc);
+    assert_eq!(
+        locator::parse(&locator::web(
+            &loc,
+            &Origin::parse("https://broker.example").unwrap()
+        ))
+        .unwrap(),
+        loc
+    );
+    let mut state = locator::TargetState {
+        target: target.clone(),
+        visible: true,
+        burned: false,
+        header_digest: target.header_digest,
+        superseded: false,
+    };
+    assert_eq!(
+        locator::resolve(&loc, &keys, &state).unwrap(),
+        locator::Resolution::Resolved
+    );
+    locator::rotate(&mut keys, true, &mut rng).unwrap();
+    assert_eq!(
+        locator::resolve(&loc, &keys, &state).unwrap(),
+        locator::Resolution::Resolved
+    );
+    assert!(locator::rotate(&mut keys, false, &mut rng).is_err());
+    state.superseded = true;
+    assert_eq!(
+        locator::resolve(&loc, &keys, &state).unwrap(),
+        locator::Resolution::Superseded
+    );
+    state.header_digest = HeaderDigest::from_bytes([0; 32]);
+    assert_eq!(
+        locator::resolve(&loc, &keys, &state).unwrap_err().outcome(),
+        Outcome::TargetMismatch
+    );
+    state.burned = true;
+    assert_eq!(
+        locator::resolve(&loc, &keys, &state).unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    state.visible = false;
+    assert_eq!(
+        locator::resolve(&loc, &keys, &state).unwrap_err().outcome(),
+        Outcome::NotVisible
+    );
+    assert_eq!(
+        locator::resolve(&loc, &[], &state).unwrap_err().outcome(),
+        Outcome::NotVisible
+    );
+}
+
+#[test]
+fn static_pages_and_reach_contracts() {
+    let page = pages::locator_page();
+    assert_eq!(
+        page.body().as_slice(),
+        pages::locator_page().body().as_slice()
+    );
+    for (key, val) in [
+        ("referrer-policy", "no-referrer"),
+        ("x-robots-tag", "noindex"),
+        ("cache-control", "no-store"),
+    ] {
+        assert_eq!(page.headers()[key], val);
+    }
+    assert!(!page.headers().contains_key("set-cookie"));
+    assert!(
+        !std::str::from_utf8(page.body())
+            .unwrap()
+            .contains("<script")
+    );
+    assert!(!pages::supports(
+        ReachClass::R0,
+        LinkLevel::L1,
+        rtk_links::LinkVerb::View
+    ));
+    assert!(pages::supports(
+        ReachClass::R1,
+        LinkLevel::L3,
+        rtk_links::LinkVerb::View
+    ));
+    assert!(!pages::supports(
+        ReachClass::R2,
+        LinkLevel::L1,
+        rtk_links::LinkVerb::JoinGuest
+    ));
+    assert!(pages::supports(
+        ReachClass::R3,
+        LinkLevel::L1,
+        rtk_links::LinkVerb::JoinGuest
+    ));
+}
+
+proptest::proptest! {
+    #[test]
+    fn parsers_reject_arbitrary_input_without_panicking(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..8192)) {
+        let text = String::from_utf8_lossy(&bytes);
+        let _ = PublicLinkUrl::parse(&text);
+        let _ = Fragment::parse(&text);
+        let _ = OpenUrl::parse(&text);
+        let _ = locator::parse(&text);
+        let _ = linkbox::parse_passphrase_header(&bytes);
+    }
+    #[test]
+    fn url_builder_only_names_the_random_id(id in proptest::prelude::any::<[u8;16]>()) {
+        let public = PublicLinkUrl::new(Origin::parse("https://broker.example").unwrap(),LinkId::from_bytes(id)).unwrap();
+        proptest::prop_assert_eq!(PublicLinkUrl::parse(public.as_str()).unwrap(),public);
+    }
+}

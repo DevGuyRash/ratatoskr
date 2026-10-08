@@ -1,5 +1,23 @@
 # Dependency manifest
 
+### `bech32`
+
+- **Version · license:** 0.11 · MIT.
+- **Why:** encode the Argon2id-derived X25519 identity for the adopted age implementation, which has no public raw-key constructor. The encoded identity is held in a zeroizing buffer.
+- **Alternatives considered:** age's scrypt recipient does not satisfy the required Argon2id floor; a custom age stanza would break standard-tool interoperability.
+- **Attack surface:** privileged position — encodes secret key material; unsafe/native — none in this path; reachable code — bounded 32-byte encoding; publishers — the existing age dependency family; maintenance — maintained Rust Bitcoin component; ownership — rust-bitcoin.
+- **Features:** default features disabled, alloc only.
+
+### `time`
+
+- **Version · license:** 0.3 · MIT OR Apache-2.0 (Apache-2.0 elected).
+- **Why:** format an injected Timestamp as shlink's RFC 3339 validUntil value without reading a system clock.
+- **Alternatives considered:** manual calendar arithmetic introduces avoidable boundary errors; chrono would add a second date/time family.
+- **Attack surface:** privileged position — none; unsafe/native — dependency-internal implementation only; reachable code — bounded timestamp conversion/formatting; publishers — already present transitively; maintenance — active; ownership — time-rs.
+- **Features:** default features disabled, formatting only; no local-offset or parsing.
+
+rtk-links uses the existing age 0.11.5 pin with armor. The age 0.12.0/0.12.1 recommendation in `docs/notes/age-linkbox.md` was attempted, but its ml-kem 0.2 dependency requires kem 0.3.0-pre.0 while the adopted hpke-rs-rust-crypto 0.7 requires the incompatible kem 0.3 release API. Cargo cannot resolve both semver-compatible versions; the older ml-kem 0.2.1 resolves but does not compile with kem 0.3.0. Updating another owner's HPKE implementation or vendoring cryptography is outside this crate's scope. Consequently the existing age pin retains the build-time, unmaintained proc-macro-error2 advisory RUSTSEC-2026-0173; this is an explicit dependency gap, not an advisory suppression. The age X25519 plus inner Argon2id composition is unchanged and remains unreviewed. rtk-crypto exports checked Argon2Params but not raw derivation; rtk-links uses those checks and the same adopted argon2 primitive with zeroized working memory for the age identity derivation.
+
 Every external entry of the root `[workspace.dependencies]` has one section here (PRD §22.2, §22.8 ED-20; docs/ARCHITECTURE.md §3.1 rule 9): why it is needed, what was considered instead, its attack-surface assessment on the six §22.2 dimensions, the features enabled, and its license as resolved by `cargo-deny`. `cargo xtask deps` fails when an entry has no section, or a section names a crate that is no longer an entry. A section is a heading whose whole text is the crate name in backticks.
 
 ## How the facts were gathered
