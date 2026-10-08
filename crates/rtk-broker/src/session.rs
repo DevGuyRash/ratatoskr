@@ -1976,6 +1976,7 @@ where
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
             if shared.journals.mode() != crate::journal::ServingMode::FailClosed
+                && !shared.journals.needs_repair(rtk_proto::Scope::Space(read.space))
                 && !delivery_allowed(shared, read.space, item.seq, recipient).await?
             {
                 continue;
