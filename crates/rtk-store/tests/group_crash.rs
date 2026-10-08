@@ -37,7 +37,7 @@ async fn group_crash_child() {
         jobs.spawn(job);
     }
     blocker.commit().await.unwrap();
-    while let Some(job) = jobs.join_next().await {
+    if let Some(job) = jobs.join_next().await {
         job.unwrap();
     }
 }
