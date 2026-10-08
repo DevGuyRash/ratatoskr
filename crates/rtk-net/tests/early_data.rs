@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use rtk_net::{HttpRequest, Limits, SendProgress};
 use std::{io::Write, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -69,6 +70,55 @@ async fn real_early_data_is_rejected_and_never_reaches_the_application() {
             let mut response = Vec::new();
             tls.read_to_end(&mut response).await.unwrap();
             assert_eq!(response, b"ack");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn network_send_does_not_resume_or_offer_early_data() {
+    let ca = Ca::new();
+    let mut issuer = (*ca.server()).clone();
+    issuer.max_early_data_size = 1024;
+    issuer.send_tls13_tickets = 1;
+    let issuer = Arc::new(issuer);
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let server = async {
+        for attempt in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = TlsAcceptor::from(issuer.clone()).accept(tcp).await.unwrap();
+            if attempt == 1 {
+                assert_eq!(
+                    tls.get_ref().1.handshake_kind(),
+                    Some(rustls::HandshakeKind::Full)
+                );
+                assert!(tls.get_mut().1.early_data().is_none());
+            }
+            let (_headers, _body) = read_http(&mut tls).await;
+            write_http(&mut tls, 200, &[], b"ok").await;
+        }
+    };
+    let client = async {
+        for _ in 0..2 {
+            let response = net
+                .send(
+                    HttpRequest::new(
+                        http::Method::GET,
+                        target.clone(),
+                        zeroize::Zeroizing::new(Vec::new()),
+                    ),
+                    Limits::default(),
+                    SendProgress::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(&*response.body, b"ok");
         }
     };
     tokio::time::timeout(Duration::from_secs(10), async {
