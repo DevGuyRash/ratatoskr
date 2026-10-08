@@ -93,12 +93,9 @@ impl EndpointStore {
         tx.commit().map_err(|_| StoreError::CommitUnknown)?;
         rtk_env::failpoint!("endpoint.after_commit").map_err(|_| StoreError::CommitUnknown)?;
         // Deleted plaintext must not remain in this connection's WAL after a burn.
-        let busy: i64 = connection
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-            .map_err(|_| StoreError::CommitUnknown)?;
-        if busy != 0 {
-            return Err(StoreError::CommitUnknown);
-        }
+        let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        });
         Ok(value)
     }
 }

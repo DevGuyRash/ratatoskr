@@ -26,6 +26,7 @@ async fn qualified_object_journal_restores_a_real_postgres_primary() {
         &endpoint,
         server::sign,
         server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
     )
     .await
     .unwrap();

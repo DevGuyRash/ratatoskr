@@ -13,6 +13,7 @@ use rtk_types::Generation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -22,6 +23,7 @@ pub struct ObjectJournalStore<S> {
     endpoint: String,
     sign: S,
     retention_days: Option<u64>,
+    clock: Arc<dyn rtk_env::Clock>,
 }
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
@@ -61,6 +63,7 @@ where
             endpoint: endpoint.trim_end_matches('/').into(),
             sign,
             retention_days: None,
+            clock: Arc::new(rtk_env::SystemClock),
         };
         // The probe has its own permanent reserved key; it is never a journal entry.
         let mut old = store
@@ -131,10 +134,12 @@ where
         endpoint: &str,
         sign: S,
         deployment: crate::ObjectJournalDeployment,
+        clock: Arc<dyn rtk_env::Clock>,
     ) -> StoreResult<Self> {
         deployment.validate()?;
         let mut store = Self::new(client, endpoint, sign).await?;
         store.retention_days = Some(deployment.compliance_retention_days);
+        store.clock = clock;
         let old = store
             .request(Method::GET, "_rtk_retention_probe", None, None)
             .await?;
@@ -180,11 +185,14 @@ where
         let retain_until = if method == Method::PUT {
             self.retention_days
                 .map(|days| {
-                    time::OffsetDateTime::now_utc()
-                        .replace_nanosecond(0)
-                        .map_err(|e| StoreError::Invalid(e.to_string()))?
-                        .checked_add(time::Duration::days(days as i64) + time::Duration::seconds(1))
-                        .ok_or_else(|| StoreError::Invalid("object retention date overflow".into()))
+                    time::OffsetDateTime::from_unix_timestamp_nanos(
+                        i128::from(self.clock.now().as_millis()) * 1_000_000,
+                    )
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?
+                    .replace_nanosecond(0)
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?
+                    .checked_add(time::Duration::days(days as i64) + time::Duration::seconds(1))
+                    .ok_or_else(|| StoreError::Invalid("object retention date overflow".into()))
                 })
                 .transpose()?
         } else {
@@ -297,6 +305,8 @@ where
                 .headers
                 .get("x-amz-version-id")
                 .and_then(|v| v.to_str().ok());
+            let put_tag = tag.as_deref();
+            let stored_tag = stored.tag.as_deref();
             let mode = stored
                 .headers
                 .get("x-amz-object-lock-mode")
@@ -311,6 +321,8 @@ where
                 });
             if !stored.status.is_success()
                 || version.is_none_or(|v| v.is_empty() || v == "null")
+                || put_tag.is_none()
+                || stored_tag != put_tag
                 || mode != Some("COMPLIANCE")
                 || retained.is_none_or(|v| v < until)
             {
@@ -330,6 +342,47 @@ where
             headers: response_headers,
         })
     }
+    async fn verify_retention(&self, key: &str) -> StoreResult<()> {
+        let Some(days) = self.retention_days else {
+            return Ok(());
+        };
+        let object = self.request(Method::GET, key, None, None).await?;
+        if !object.status.is_success() {
+            return Err(StoreError::CommitUnknown);
+        }
+        let version = object
+            .headers
+            .get("x-amz-version-id")
+            .and_then(|v| v.to_str().ok());
+        let mode = object
+            .headers
+            .get("x-amz-object-lock-mode")
+            .and_then(|v| v.to_str().ok());
+        let retained = object
+            .headers
+            .get("x-amz-object-lock-retain-until-date")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339).ok()
+            });
+        let now = time::OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(self.clock.now().as_millis()) * 1_000_000,
+        )
+        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let expected = now
+            .replace_nanosecond(0)
+            .map_err(|e| StoreError::Invalid(e.to_string()))?
+            .checked_add(time::Duration::days(days as i64) + time::Duration::seconds(1))
+            .ok_or_else(|| StoreError::Invalid("object retention date overflow".into()))?;
+        if version.is_none_or(|v| v.is_empty() || v == "null")
+            || mode != Some("COMPLIANCE")
+            || retained.is_none_or(|v| v < expected)
+        {
+            return Err(StoreError::CommitUnknown);
+        }
+        Ok(())
+    }
+
     async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
         let object = self
             .request(Method::GET, &self.key(scope, "head")?, None, None)
@@ -541,6 +594,7 @@ where
             while cursor.position > 0 {
                 let entry = self.entry(cursor).await?;
                 if entry.dedup_key() == key {
+                    self.verify_retention(&self.key(scope, "head")?).await?;
                     return Ok(AppendOutcome::Deduplicated(entry));
                 }
                 cursor = JournalHead {

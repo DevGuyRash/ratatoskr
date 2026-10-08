@@ -168,9 +168,15 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
             _ => evidence.journal.credentials.clear(),
         }
         assert!(
-            ObjectJournalStore::new_independent(client.clone(), &endpoint, sign, evidence)
-                .await
-                .is_err(),
+            ObjectJournalStore::new_independent(
+                client.clone(),
+                &endpoint,
+                sign,
+                evidence,
+                std::sync::Arc::new(rtk_env::SystemClock)
+            )
+            .await
+            .is_err(),
             "C3 condition {condition}"
         );
     }
@@ -178,17 +184,28 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
         .ignore_retention
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(
-        ObjectJournalStore::new_independent(client.clone(), &endpoint, sign, server::deployment())
-            .await
-            .is_err()
+        ObjectJournalStore::new_independent(
+            client.clone(),
+            &endpoint,
+            sign,
+            server::deployment(),
+            std::sync::Arc::new(rtk_env::SystemClock)
+        )
+        .await
+        .is_err()
     );
     state
         .ignore_retention
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    let journal =
-        ObjectJournalStore::new_independent(client.clone(), &endpoint, sign, server::deployment())
-            .await
-            .unwrap();
+    let journal = ObjectJournalStore::new_independent(
+        client.clone(),
+        &endpoint,
+        sign,
+        server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         journal.qualification(),
         Qualification::Independent {
@@ -199,10 +216,15 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
     let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
     let restored = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
     qualified::restore(&primary, &restored, &journal).await;
-    let reopened =
-        ObjectJournalStore::new_independent(client, &endpoint, sign, server::deployment())
-            .await
-            .unwrap();
+    let reopened = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         journal.head(Scope::Deployment).await.unwrap(),
         reopened.head(Scope::Deployment).await.unwrap()
@@ -269,7 +291,7 @@ proptest::proptest! {
             let _serial=SERIAL.lock().await;
             let (endpoint,state,task,client)=fake_s3().await;
             *state.retention_override.lock().unwrap()=Some(value);
-            let result=ObjectJournalStore::new_independent(client,&endpoint,sign,server::deployment()).await;
+            let result=ObjectJournalStore::new_independent(client,&endpoint,sign,server::deployment(), std::sync::Arc::new(rtk_env::SystemClock)).await;
             task.abort();let _=task.await;
             proptest::prop_assert!(result.is_err());
             Ok(())

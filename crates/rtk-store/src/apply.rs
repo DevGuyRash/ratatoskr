@@ -186,6 +186,15 @@ where
         tx.commit().await?;
         // Reacquire the fence and re-read the head: another holder may have progressed.
     };
+    if let Some(entry) = journal.find_dedup(scope, key).await? {
+        if entry.position() > tx.head().position {
+            apply_to_head(&mut tx, journal, entry.head(), apply)
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
+        }
+        tx.commit().await.map_err(|_| StoreError::CommitUnknown)?;
+        return Ok(AppendOutcome::Deduplicated(entry));
+    }
     validate(&mut tx).await?;
     rtk_env::failpoint!("journal.before_append").map_err(|_| StoreError::Unavailable)?;
     let position = head
@@ -271,6 +280,20 @@ where
         && disclosure.statement.space != space
     {
         return Err(StoreError::Invalid("evidence space mismatch".into()));
+    }
+    if let rtk_proto::EvidenceEvent::Attempt(attempt) = event {
+        let request = attempt.record().statement.request_id;
+        if primary
+            .state(
+                JournalKind::Evidence,
+                Scope::Space(space),
+                crate::evidence_gap_id(request),
+            )
+            .await?
+            .is_some()
+        {
+            return Err(StoreError::EvidenceGap);
+        }
     }
     let body = event
         .to_body()
