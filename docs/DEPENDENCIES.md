@@ -591,3 +591,12 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** `pty-process` (Unix-only and less suitable for the Windows target set); direct libc/ConPTY bindings (platform-specific and would put unsafe process and terminal code in Ratatoskr).
 - **Attack surface:** privileged position — starts the selected harness and transports its terminal bytes; unsafe/native — the upstream Unix and Windows PTY implementations use platform bindings; reachable code — PTY setup, child lifecycle, terminal reads and writes; publishers — its small WezTerm-maintained dependency set; maintenance — active and used by WezTerm; ownership — WezTerm project.
 - **Features:** `default-features = false`; the crate has no default runtime features. It is optional and compiled only for the `pty` feature; no terminal parser or shell is enabled by the dependency itself.
+
+### `toml_edit`
+
+- **Why:** `rtk-adapters` removes only its legacy Codex notification entry while retaining user TOML comments and formatting.
+- **Alternatives considered:** a `toml::Table` round trip discards comments; ad hoc text deletion mishandles multiline TOML values.
+- **Attack surface:** bounded local configuration parsing; Rust TOML parser maintained by toml-rs, with no first-party unsafe code.
+- **Features:** `default-features = false`; `parse` and `display`. MIT OR Apache-2.0.
+
+The adapter's `serde_json` enables `preserve_order` to retain unrelated dotfile key order. Its existing `nix` dependency uses `user` for directory ownership and `fs` for no-follow opens and per-directory writer locking; `tempfile` supplies restrictive unique atomic-write files.

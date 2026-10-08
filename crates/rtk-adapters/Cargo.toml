@@ -19,10 +19,10 @@ rtk-types.workspace = true
 rtk-proto.workspace = true
 rtk-wake.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 tempfile.workspace = true
-toml.workspace = true
+toml_edit.workspace = true
 portable-pty = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -1,202 +1,176 @@
-//! Tier B lifecycle-hook installers.
+//! Tier B installation is gated until the local CLI supplies validated, event-specific hook
+//! output. Safe removal of the earlier fetch-only hooks remains available for migration.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value, json};
-use toml::Value as TomlValue;
+use serde_json::{Map, Value};
+use toml_edit::DocumentMut;
 
 use crate::AdapterError;
 
-/// The only command written by the built-in hook installers. It talks to the local API and
-/// contains no bearer, session, or other secret value.
+/// The legacy fetch-only command, recognized solely for safe uninstallation.
 pub const INBOX_FETCH_COMMAND: &str = "rtk inbox --json";
-
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const CLAUDE_EVENTS: &[&str] = &["SessionStart", "UserPromptSubmit", "Stop"];
 
-/// Result of an idempotent hook operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookChange {
-    /// The file that was inspected or changed.
     pub path: PathBuf,
-    /// Whether the operation changed the file.
     pub changed: bool,
 }
 
-/// Installs the documented Claude Code lifecycle hooks under `home/.claude/settings.json`.
-/// Existing settings and unrelated hooks are preserved.
-pub fn install_claude_hooks(home: impl AsRef<Path>) -> Result<HookChange, AdapterError> {
-    let path = home.as_ref().join(".claude").join("settings.json");
-    let mut settings = read_json_object(&path)?;
-    let hooks = settings
-        .entry("hooks")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let hooks = hooks
-        .as_object_mut()
-        .ok_or(AdapterError::InvalidConfiguration(
-            "Claude hooks must be an object",
-        ))?;
-    let mut changed = false;
-    for event in CLAUDE_EVENTS {
-        let entries = hooks
-            .entry((*event).to_owned())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        let entries = entries
-            .as_array_mut()
-            .ok_or(AdapterError::InvalidConfiguration(
-                "Claude lifecycle hook list must be an array",
-            ))?;
-        let already_present = entries.iter().any(claude_entry_has_command);
-        if !already_present {
-            entries.push(json!({
-                "hooks": [{"type": "command", "command": INBOX_FETCH_COMMAND}]
-            }));
-            changed = true;
-        }
-    }
-    if changed {
-        write_json_atomic(&path, &Value::Object(settings))?;
-    }
-    Ok(HookChange { path, changed })
+/// No hook is installed: `rtk-cli` has no event-specific output path in this build. In
+/// particular, stdout from a fetch command does not implement a Stop continuation decision.
+pub fn install_claude_hooks(_home: impl AsRef<Path>) -> Result<HookChange, AdapterError> {
+    Err(AdapterError::CapabilityAbsent(
+        "Claude lifecycle briefing output",
+    ))
 }
 
-/// Removes only the Ratatoskr Claude Code hooks. Repeating the call is a no-op.
+/// Remove only our handlers, retaining other handlers and metadata in the same group.
 pub fn uninstall_claude_hooks(home: impl AsRef<Path>) -> Result<HookChange, AdapterError> {
-    let path = home.as_ref().join(".claude").join("settings.json");
-    if !path.exists() {
-        return Ok(HookChange {
-            path,
-            changed: false,
-        });
-    }
+    let path = home.as_ref().join(".claude/settings.json");
     let mut settings = read_json_object(&path)?;
     let mut changed = false;
-    if let Some(hooks_value) = settings.get_mut("hooks") {
-        let hooks = hooks_value
+    if let Some(hooks) = settings.get_mut("hooks") {
+        let hooks = hooks
             .as_object_mut()
             .ok_or(AdapterError::InvalidConfiguration(
                 "Claude hooks must be an object",
             ))?;
         for event in CLAUDE_EVENTS {
-            if let Some(entries_value) = hooks.get_mut(*event) {
-                let entries =
-                    entries_value
-                        .as_array_mut()
-                        .ok_or(AdapterError::InvalidConfiguration(
-                            "Claude lifecycle hook list must be an array",
-                        ))?;
-                let before = entries.len();
-                entries.retain(|entry| !claude_entry_has_command(entry));
-                changed |= before != entries.len();
+            if let Some(entries) = hooks.get_mut(*event) {
+                let entries = entries
+                    .as_array_mut()
+                    .ok_or(AdapterError::InvalidConfiguration(
+                        "Claude lifecycle hook list must be an array",
+                    ))?;
+                for entry in entries.iter_mut() {
+                    if let Some(handlers) = entry.get_mut("hooks") {
+                        let handlers =
+                            handlers
+                                .as_array_mut()
+                                .ok_or(AdapterError::InvalidConfiguration(
+                                    "Claude hook group must contain an array",
+                                ))?;
+                        let before = handlers.len();
+                        handlers.retain(|hook| !is_our_hook(hook));
+                        changed |= handlers.len() != before;
+                    }
+                }
+                entries.retain(|entry| {
+                    !entry
+                        .get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                });
                 if entries.is_empty() {
-                    hooks.remove(*event);
+                    hooks.shift_remove(*event);
                 }
             }
         }
         if hooks.is_empty() {
-            settings.remove("hooks");
+            settings.shift_remove("hooks");
         }
     }
     if changed {
-        write_json_atomic(&path, &Value::Object(settings))?;
+        let bytes =
+            serde_json::to_vec_pretty(&settings).map_err(AdapterError::InvalidClaudeSettings)?;
+        write_atomic(&path, &bytes)?;
     }
     Ok(HookChange { path, changed })
 }
 
-/// Installs the Codex CLI `notify` command under `home/.codex/config.toml`.
-/// The value is a TOML argv array, so no shell interpolation or secret-bearing environment is
-/// written.
+/// Codex `notify` is an outbound notification callback, not a briefing injection hook. Refuse
+/// an existing foreign callback explicitly, otherwise report the missing lifecycle integration.
+/// Nothing in `config.toml` is modified, including comments.
 pub fn install_codex_notify(home: impl AsRef<Path>) -> Result<HookChange, AdapterError> {
-    let path = home.as_ref().join(".codex").join("config.toml");
-    let mut config = read_toml_table(&path)?;
-    let notify = config
-        .entry("notify".to_owned())
-        .or_insert_with(|| TomlValue::Array(Vec::new()));
-    let notify = notify
-        .as_array_mut()
-        .ok_or(AdapterError::InvalidConfiguration(
-            "Codex notify must be an array",
-        ))?;
-    let desired = ["rtk", "inbox", "--json"];
-    let already_present = notify.len() == desired.len()
-        && notify
-            .iter()
-            .zip(desired)
-            .all(|(value, expected)| value.as_str() == Some(expected));
-    if already_present {
-        return Ok(HookChange {
-            path,
-            changed: false,
-        });
+    let path = home.as_ref().join(".codex/config.toml");
+    let config = read_toml(&path)?;
+    if config.contains_key("notify") && !is_our_notify(&config) {
+        return Err(AdapterError::InvalidConfiguration(
+            "Codex notify already configured",
+        ));
     }
-    *notify = desired
-        .into_iter()
-        .map(|value| TomlValue::String(value.to_owned()))
-        .collect();
-    write_toml_atomic(&path, &config)?;
-    Ok(HookChange {
-        path,
-        changed: true,
-    })
+    Err(AdapterError::CapabilityAbsent(
+        "Codex lifecycle briefing output",
+    ))
 }
 
-/// Removes the Ratatoskr Codex `notify` command. Repeating the call is a no-op; another notify
-/// command is left untouched rather than being treated as Ratatoskr configuration.
+/// Removes only the legacy Ratatoskr callback while preserving unrelated TOML formatting.
 pub fn uninstall_codex_notify(home: impl AsRef<Path>) -> Result<HookChange, AdapterError> {
-    let path = home.as_ref().join(".codex").join("config.toml");
-    if !path.exists() {
-        return Ok(HookChange {
-            path,
-            changed: false,
-        });
+    let path = home.as_ref().join(".codex/config.toml");
+    let mut config = read_toml(&path)?;
+    let changed = is_our_notify(&config);
+    if changed {
+        // Keep comments attached to the removed key as standalone document comments.
+        let prefix = config
+            .as_table()
+            .key("notify")
+            .and_then(|key| key.leaf_decor().prefix())
+            .and_then(toml_edit::RawString::as_str)
+            .unwrap_or("");
+        let suffix = config
+            .get("notify")
+            .and_then(toml_edit::Item::as_value)
+            .and_then(|value| value.decor().suffix())
+            .and_then(toml_edit::RawString::as_str)
+            .unwrap_or("");
+        let comments = format!("{prefix}{suffix}\n");
+        config.remove("notify");
+        write_atomic(&path, format!("{comments}{config}").as_bytes())?;
     }
-    let mut config = read_toml_table(&path)?;
-    let remove = config
-        .get("notify")
-        .and_then(TomlValue::as_array)
-        .is_some_and(|notify| {
-            let desired = ["rtk", "inbox", "--json"];
-            notify.len() == desired.len()
-                && notify
-                    .iter()
-                    .zip(desired)
-                    .all(|(value, expected)| value.as_str() == Some(expected))
-        });
-    if !remove {
-        return Ok(HookChange {
-            path,
-            changed: false,
-        });
-    }
-    config.remove("notify");
-    write_toml_atomic(&path, &config)?;
-    Ok(HookChange {
-        path,
-        changed: true,
-    })
+    Ok(HookChange { path, changed })
 }
 
-fn claude_entry_has_command(entry: &Value) -> bool {
-    entry
-        .get("hooks")
-        .and_then(Value::as_array)
-        .is_some_and(|hooks| {
-            hooks.iter().any(|hook| {
-                hook.get("type").and_then(Value::as_str) == Some("command")
-                    && hook.get("command").and_then(Value::as_str) == Some(INBOX_FETCH_COMMAND)
-            })
+fn is_our_notify(config: &DocumentMut) -> bool {
+    config
+        .get("notify")
+        .and_then(toml_edit::Item::as_array)
+        .is_some_and(|args| {
+            args.len() == 3
+                && args
+                    .iter()
+                    .zip(["rtk", "inbox", "--json"])
+                    .all(|(value, expected)| value.as_str() == Some(expected))
         })
 }
 
-fn read_json_object(path: &Path) -> Result<Map<String, Value>, AdapterError> {
-    if !path.exists() {
-        return Ok(Map::new());
+fn is_our_hook(hook: &Value) -> bool {
+    hook.get("type").and_then(Value::as_str) == Some("command")
+        && hook.get("command").and_then(Value::as_str) == Some(INBOX_FETCH_COMMAND)
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, AdapterError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink is not an absent configuration file.
+            if fs::symlink_metadata(path).is_ok() {
+                return Err(error.into());
+            }
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(AdapterError::PermissionDenied);
     }
-    let bytes = fs::read(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(AdapterError::RecordTooLarge);
+    }
+    Ok(bytes)
+}
+
+fn read_json_object(path: &Path) -> Result<Map<String, Value>, AdapterError> {
+    let bytes = read_bounded(path)?;
+    if bytes.is_empty() && !path.exists() {
+        return Ok(Map::new());
     }
     let value: Value =
         serde_json::from_slice(&bytes).map_err(AdapterError::InvalidClaudeSettings)?;
@@ -208,99 +182,32 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>, AdapterError> {
         ))
 }
 
-fn read_toml_table(path: &Path) -> Result<toml::map::Map<String, TomlValue>, AdapterError> {
-    if !path.exists() {
-        return Ok(toml::map::Map::new());
-    }
-    let bytes = fs::read(path)?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(AdapterError::RecordTooLarge);
-    }
-    let text = String::from_utf8(bytes).map_err(|_| AdapterError::InvalidInput("Codex UTF-8"))?;
-    text.parse::<toml::Table>()
-        .map_err(AdapterError::InvalidCodexConfig)
-}
-
-fn write_json_atomic(path: &Path, value: &Value) -> Result<(), AdapterError> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(AdapterError::InvalidClaudeSettings)?;
-    write_atomic(path, &bytes)
-}
-
-fn write_toml_atomic(
-    path: &Path,
-    table: &toml::map::Map<String, TomlValue>,
-) -> Result<(), AdapterError> {
-    let text = toml::to_string_pretty(table).map_err(AdapterError::RenderCodexConfig)?;
-    write_atomic(path, text.as_bytes())
+fn read_toml(path: &Path) -> Result<DocumentMut, AdapterError> {
+    let bytes = read_bounded(path)?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| AdapterError::InvalidInput("Codex UTF-8"))?;
+    text.parse().map_err(AdapterError::InvalidCodexConfig)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AdapterError> {
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(AdapterError::RecordTooLarge);
     }
-    let parent = path.parent().ok_or(AdapterError::InvalidConfiguration(
+    // Uninstallation only writes an existing regular file; preserve dotfile-sync symlinks.
+    let target = path.canonicalize()?;
+    let parent = target.parent().ok_or(AdapterError::InvalidConfiguration(
         "hook path has no parent",
     ))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".rtk-hooks-")
+        .tempfile_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file()
+        .set_permissions(fs::metadata(&target)?.permissions())?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target)
+        .map_err(|error| AdapterError::Io(error.error))?;
     #[cfg(unix)]
-    let parent_existed = parent.exists();
-    fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    if !parent_existed {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
-    let temporary = path.with_extension("rtk.tmp");
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(AdapterError::Io)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    let write_result = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary);
-        return Err(AdapterError::Io(error));
-    }
-    fs::rename(temporary, path)?;
+    File::open(parent)?.sync_all()?;
     Ok(())
-}
-
-/// Reads a hook file for tests and diagnostics while retaining the same size bound as the
-/// installer.
-pub fn read_installed_file(path: impl AsRef<Path>) -> Result<Vec<u8>, AdapterError> {
-    let bytes = fs::read(path)?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(AdapterError::RecordTooLarge);
-    }
-    Ok(bytes)
-}
-
-/// Explicitly keep the installer command free of environment expansion or shell syntax.
-pub fn is_safe_fetch_command(command: &str) -> bool {
-    command == INBOX_FETCH_COMMAND
-}
-
-/// The default command is a local API fetch and contains no secret.
-pub fn default_fetch_command() -> &'static str {
-    INBOX_FETCH_COMMAND
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_is_constant_and_secret_free() {
-        assert!(is_safe_fetch_command(default_fetch_command()));
-        assert!(!is_safe_fetch_command("rtk inbox --token=secret"));
-    }
 }

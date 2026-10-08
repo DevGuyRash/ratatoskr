@@ -1,9 +1,5 @@
 use std::fs;
 
-use rtk_adapters::hooks::{
-    INBOX_FETCH_COMMAND, install_claude_hooks, install_codex_notify, uninstall_claude_hooks,
-    uninstall_codex_notify,
-};
 use rtk_adapters::pty::{
     BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END, InjectionReceipt, ScreenPattern, ScreenState,
     TierCDecision, TierCEnvelope, TierCListing, TierCWrapper, frame_quoted_message,
@@ -11,31 +7,6 @@ use rtk_adapters::pty::{
 };
 use rtk_crypto::{KeyClass, SeededRng, Signature, SigningKey, sha256};
 use rtk_types::{Timestamp, WakeLevel};
-
-#[test]
-fn hook_install_uninstall_round_trip_is_idempotent() {
-    let home = tempfile::tempdir().unwrap();
-
-    assert!(install_claude_hooks(home.path()).unwrap().changed);
-    assert!(!install_claude_hooks(home.path()).unwrap().changed);
-    let settings = fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
-    assert_eq!(settings.matches(INBOX_FETCH_COMMAND).count(), 3);
-    assert!(uninstall_claude_hooks(home.path()).unwrap().changed);
-    assert!(!uninstall_claude_hooks(home.path()).unwrap().changed);
-    assert!(
-        !fs::read_to_string(home.path().join(".claude/settings.json"))
-            .unwrap()
-            .contains(INBOX_FETCH_COMMAND)
-    );
-
-    assert!(install_codex_notify(home.path()).unwrap().changed);
-    assert!(!install_codex_notify(home.path()).unwrap().changed);
-    let codex = fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
-    assert!(codex.contains("notify"));
-    assert!(codex.contains("rtk"));
-    assert!(uninstall_codex_notify(home.path()).unwrap().changed);
-    assert!(!uninstall_codex_notify(home.path()).unwrap().changed);
-}
 
 #[test]
 fn whole_screen_matching_and_sanitized_framing_are_fail_closed() {

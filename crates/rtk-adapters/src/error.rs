@@ -16,10 +16,7 @@ pub enum AdapterError {
     InvalidClaudeSettings(#[source] serde_json::Error),
     /// A Codex configuration document was not valid TOML.
     #[error("invalid Codex configuration")]
-    InvalidCodexConfig(#[source] toml::de::Error),
-    /// A Codex configuration could not be rendered after an update.
-    #[error("could not render Codex configuration")]
-    RenderCodexConfig(#[source] toml::ser::Error),
+    InvalidCodexConfig(#[source] toml_edit::TomlError),
     /// A bounded adapter record could not be encoded or decoded.
     #[error("invalid adapter record")]
     Codec(#[from] rtk_codec::Error),
@@ -103,7 +100,6 @@ impl HasOutcome for AdapterError {
             Self::Pty => Outcome::Failed,
             Self::InvalidClaudeSettings(_)
             | Self::InvalidCodexConfig(_)
-            | Self::RenderCodexConfig(_)
             | Self::Codec(_)
             | Self::InvalidInput(_)
             | Self::InvalidConfiguration(_)
