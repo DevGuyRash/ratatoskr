@@ -327,7 +327,6 @@ pub fn prepare_human_enrollment(
         || proposal.principal != principal
         || proposal.class != CeremonyClass::FirstDeviceEnrollment
         || confirmed.class != proposal.class
-        || confirmed.class != CeremonyClass::FirstDeviceEnrollment
         || confirmed.decision != CeremonyDecision::Confirm
         || confirmed.device != first_device
         || confirmed.confirmed_at < proposal.created_at
@@ -451,7 +450,6 @@ pub fn validate_device_link(
         || request.proposal.principal != device_set.principal()
         || request.proposal.class != CeremonyClass::DeviceLinking
         || confirmation.class != request.proposal.class
-        || confirmation.class != CeremonyClass::DeviceLinking
         || confirmation.decision != CeremonyDecision::Confirm
         || confirmation.device != request.approving_device
         || confirmation.confirmed_at < request.proposal.created_at
