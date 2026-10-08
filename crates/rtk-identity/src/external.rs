@@ -300,7 +300,6 @@ impl ExternalRoleBinding {
     ) -> Result<(), IdentityError> {
         if principal.id() != self.principal()
             || principal.org() != root.org()
-            || principal.credential().expiry <= now
         {
             return Err(IdentityError::PolicyDenied);
         }
@@ -328,7 +327,7 @@ impl ExternalRoleBinding {
         {
             return Err(IdentityError::PolicyDenied);
         }
-        if status.polled_at < self.status_high_water()
+        if self.status_high_water().is_some_and(|at| status.polled_at < at)
             || status.polled_at < self.validity_start()
             || status.polled_at > sequenced_at
             || sequenced_at > now

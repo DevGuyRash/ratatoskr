@@ -67,7 +67,6 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
         &external.verifying_key(),
         at(2),
         at(2),
-        at(2),
         DurationMs::from_hours(1),
         None,
     )
@@ -180,6 +179,29 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
         )
         .unwrap();
     assert_eq!(extended.expiry(), at(2000));
+    for (start, expiry) in [(499, 2000), (500, 1999)] {
+        let before = extended.clone();
+        let error = extended
+            .renew(
+                at(start),
+                at(expiry),
+                attest(start, expiry),
+                &set,
+                &[],
+                &authorize(key.clone(), start, expiry, &controller),
+                None,
+                at(600),
+                at(600),
+                DurationMs::from_hours(1),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&error).to_string(),
+            "policy-denied"
+        );
+        assert_eq!(extended, before);
+    }
     // Different source lists for the same signed interval must not race/roll back each other.
     let mut competing = authorization.statement.clone();
     if let ControllerStatementBody::RoleBinding(binding) = &mut competing.body {
@@ -307,7 +329,6 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
             &external.verifying_key(),
             at(2),
             at(2),
-            at(2),
             DurationMs::from_hours(1),
             None
         )
@@ -332,7 +353,6 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
         &device_signature,
         &recovery_signature,
         None,
-        at(2),
         at(2),
         at(2),
         DurationMs::from_hours(1),
@@ -370,7 +390,6 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
                 None,
                 at(2),
                 at(2),
-                at(2),
                 DurationMs::from_hours(1),
                 None
             )
@@ -395,7 +414,6 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
             None,
             at(2),
             at(2),
-            at(2),
             DurationMs::from_hours(1),
             None
         )
@@ -412,7 +430,6 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
             &device_signature,
             &recovery_signature,
             None,
-            at(2),
             at(100),
             at(2),
             DurationMs::from_millis(1),

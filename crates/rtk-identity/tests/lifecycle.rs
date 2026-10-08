@@ -2,7 +2,9 @@ use proptest::prelude::*;
 use rtk_crypto::SeededRng;
 use rtk_identity::*;
 use rtk_proto::{ControllerKeyId, RoleBinding};
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, PrincipalId, Timestamp};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, OrgId, PrincipalId, Timestamp,
+};
 
 fn at(ms: u64) -> Timestamp {
     Timestamp::from_millis(ms)
@@ -120,7 +122,6 @@ fn fixture() -> Fixture {
         &[],
         &authorization,
         &external.verifying_key(),
-        at(2),
         at(2),
         at(2),
         DurationMs::from_hours(1),
@@ -492,7 +493,6 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
             std::slice::from_ref(binding),
             &authorization,
             &new_external.verifying_key(),
-            at(0),
             at(now),
             at(now - 1),
             DurationMs::from_hours(1),
@@ -603,6 +603,22 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
         Err(IdentityError::SignatureInvalid)
     );
     assert_eq!(binding, original);
+    assert_eq!(
+        binding
+            .revoke_by_device_and_recovery(
+                &statement,
+                f.principal.devices(),
+                &Signature::from_bytes(&[0; 64]),
+                &recovery_sig,
+                at(20),
+                at(20)
+            )
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "signature-invalid"
+    );
+    assert_eq!(binding, original);
     binding
         .revoke_by_device_and_recovery(
             &statement,
@@ -619,7 +635,8 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
 #[test]
 fn signed_status_updates_are_bound_monotone_and_do_not_resurrect_a_role() {
     let mut f = fixture();
-    // Even a recent caller-supplied timestamp is not a signed successful poll.
+    assert_eq!(f.binding.status_high_water(), None);
+    // Issuance alone does not prove a successful poll.
     assert_eq!(
         f.binding.state(
             at(2),
@@ -673,6 +690,7 @@ fn signed_status_updates_are_bound_monotone_and_do_not_resurrect_a_role() {
         ),
         Ok(BindingState::Live)
     );
+    assert_eq!(f.binding.status_high_water(), Some(at(now)));
     let current = f.binding.clone();
     for change in 0..5 {
         let mut bad = update.clone();
@@ -766,7 +784,7 @@ proptest! {
             let result = f.binding.update_status(&update, &f.principal, &f.authority, &f.root, at(100_000), at(100_000));
             prop_assert_eq!(result.is_ok(), poll >= high);
             high = high.max(poll);
-            prop_assert_eq!(f.binding.status_high_water(), at(high));
+            prop_assert_eq!(f.binding.status_high_water(), Some(at(high)));
         }
     }
 }
@@ -841,7 +859,6 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
         Some((&cert, &fingerprint)),
         start,
         start,
-        start,
         DurationMs::from_hours(1),
         None,
     )
@@ -878,6 +895,26 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
     let mut changed = statement.clone();
     changed.statement.signed_at = start;
     assert_eq!(count(&binding, &changed, 1_700_000_030_000), Ok(0));
+    for (sequenced, now) in [
+        (1_700_000_000_000 - 1, 1_700_000_200_000),
+        (1_700_000_200_001, 1_700_000_200_000),
+    ] {
+        let before = binding.clone();
+        assert_eq!(
+            binding
+                .revoke_by_openpgp(
+                    cert_text,
+                    include_str!("fixtures/lifecycle-revocation.asc"),
+                    at(sequenced),
+                    at(now)
+                )
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "policy-denied"
+        );
+        assert_eq!(binding, before);
+    }
     let unchanged = binding.clone();
     assert!(
         binding
@@ -927,4 +964,98 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn revocation_and_status_reject_future_compromise_and_foreign_authority() {
+    let mut f = fixture();
+    let before = f.binding.clone();
+    let revocation = f.binding.revocation_statement(Some(at(101))).unwrap();
+    assert_eq!(
+        f.binding
+            .revoke_by_controllers(
+                &revocation,
+                &proof(&f.controller, &revocation),
+                &f.controllers,
+                &[],
+                at(100),
+                at(100),
+                at(100),
+                DurationMs::from_hours(1)
+            )
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
+    );
+    assert_eq!(f.binding, before);
+    let status = Signed::sign(
+        BindingStatusUpdate {
+            principal: principal_id(),
+            binding: f.binding.binding_id().unwrap(),
+            sources: f.binding.status_sources().to_vec(),
+            polled_at: at(0),
+        },
+        &f.issuer,
+    )
+    .unwrap();
+    assert_eq!(
+        f.binding
+            .update_status(&status, &f.principal, &f.authority, &f.root, at(2), at(2))
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-input-stale"
+    );
+    assert_eq!(f.binding, before);
+    let mut rng = SeededRng::from_u64(917);
+    let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let org = OrgId::from_bytes([99; 16]);
+    let root = OrgRoot::new(org, root_key.verifying_key());
+    let authority = IdentityAuthorityKeyCertificate::sign(
+        org,
+        f.issuer.verifying_key(),
+        at(1),
+        at(1000),
+        &root_key,
+    )
+    .unwrap();
+    let revoke = Signed::sign(
+        ReidentifiedBindingRevocation(f.binding.revocation_statement(None).unwrap()),
+        &f.issuer,
+    )
+    .unwrap();
+    assert_eq!(
+        f.binding
+            .revoke_by_reidentification(&revoke, &f.principal, &authority, &root, at(100), at(100))
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
+    );
+    assert_eq!(f.binding, before);
+}
+
+#[test]
+fn reidentification_can_revoke_after_the_principal_credential_expires() {
+    let mut f = fixture();
+    let mut credential = f.principal.credential().clone();
+    credential.expiry = at(100);
+    let principal = Principal::from_verified(
+        &Signed::sign(credential, &f.issuer).unwrap(),
+        &f.authority,
+        &f.root,
+        at(2),
+        f.principal.devices().clone(),
+    )
+    .unwrap();
+    let revoke = Signed::sign(
+        ReidentifiedBindingRevocation(f.binding.revocation_statement(None).unwrap()),
+        &f.issuer,
+    )
+    .unwrap();
+    f.binding
+        .revoke_by_reidentification(&revoke, &principal, &f.authority, &f.root, at(101), at(101))
+        .unwrap();
+    assert_eq!(f.binding.revoked_at(), Some(at(101)));
 }

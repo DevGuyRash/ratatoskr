@@ -1933,7 +1933,6 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         &external.verifying_key(),
         Timestamp::from_millis(2),
         Timestamp::from_millis(2),
-        Timestamp::from_millis(2),
         DurationMs::from_hours(1),
         None,
     )

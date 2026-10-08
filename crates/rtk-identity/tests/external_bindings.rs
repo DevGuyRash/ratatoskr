@@ -118,7 +118,6 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
             certificate,
             at(2),
             at(2),
-            at(2),
             DurationMs::from_hours(1),
             None,
         )
@@ -187,7 +186,6 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 &[],
                 &authorization,
                 certificate,
-                at(2),
                 at(2),
                 at(2),
                 DurationMs::from_hours(1),

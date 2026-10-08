@@ -912,8 +912,7 @@ pub struct ExternalRoleBinding {
     /// Two-way identity attestation evidence.
     attestation: IdentityAttestation,
     /// Last successful status poll.
-    status_high_water: Timestamp,
-    status_verified: bool,
+    status_high_water: Option<Timestamp>,
     /// Explicit revocation time, if any.
     revoked_at: Option<Timestamp>,
     /// Optional `compromised-since` range start.
@@ -926,8 +925,7 @@ pub struct ExternalRoleBinding {
 
 impl ExternalRoleBinding {
     pub(crate) fn record_status(&mut self, at: Timestamp) {
-        self.status_high_water = at;
-        self.status_verified = true;
+        self.status_high_water = Some(at);
     }
     /// Principal whose verified authorization granted this role.
     pub fn principal(&self) -> PrincipalId {
@@ -953,8 +951,8 @@ impl ExternalRoleBinding {
     pub fn attestation(&self) -> &IdentityAttestation {
         &self.attestation
     }
-    /// Last authenticated successful poll; zero until a signed monitor update is applied.
-    pub fn status_high_water(&self) -> Timestamp {
+    /// Last authenticated successful poll; absent until a signed monitor update is applied.
+    pub fn status_high_water(&self) -> Option<Timestamp> {
         self.status_high_water
     }
 
@@ -1043,7 +1041,7 @@ impl ExternalRoleBinding {
             },
             assertion,
         )?;
-        Self::new(role, now, attestation, None, &authorization.statement, now)
+        Self::new(role, attestation, None, &authorization.statement)
     }
 
     /// Renews a passkey role using fresh assertions in both directions before expiry.
@@ -1093,10 +1091,8 @@ impl ExternalRoleBinding {
         renewed.status_high_water = if renewed.status_sources == self.status_sources {
             self.status_high_water
         } else {
-            Timestamp::from_millis(0)
+            None
         };
-        renewed.status_verified =
-            renewed.status_sources == self.status_sources && self.status_verified;
         *self = renewed;
         Ok(())
     }
@@ -1111,7 +1107,6 @@ impl ExternalRoleBinding {
         controller_bindings: &[ExternalRoleBinding],
         authorization: &SignedControllerStatement,
         external_key: &VerifyingKey,
-        status_high_water: Timestamp,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
@@ -1142,11 +1137,9 @@ impl ExternalRoleBinding {
         )?;
         Self::new(
             role,
-            status_high_water,
             attestation,
             external_key_expiry,
             &authorization.statement,
-            now,
         )
     }
 
@@ -1161,7 +1154,6 @@ impl ExternalRoleBinding {
         controller_bindings: &[ExternalRoleBinding],
         authorization: &SignedControllerStatement,
         external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
-        status_high_water: Timestamp,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
@@ -1191,11 +1183,9 @@ impl ExternalRoleBinding {
             verified_external_expiry(&attestation.key, external_openpgp, external_key_expiry)?;
         Self::new(
             role,
-            status_high_water,
             attestation,
             external_key_expiry,
             &authorization.statement,
-            now,
         )
     }
 
@@ -1213,7 +1203,6 @@ impl ExternalRoleBinding {
         device_signature: &Signature,
         recovery_signature: &Signature,
         external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
-        status_high_water: Timestamp,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
@@ -1257,33 +1246,21 @@ impl ExternalRoleBinding {
         )?;
         let external_key_expiry =
             verified_external_expiry(&attestation.key, external_openpgp, external_key_expiry)?;
-        Self::new(
-            role,
-            status_high_water,
-            attestation,
-            external_key_expiry,
-            authorization,
-            now,
-        )
+        Self::new(role, attestation, external_key_expiry, authorization)
     }
 
     /// Creates a binding from the already verified attestation and authorization.
     fn new(
         role: BindingRole,
-        status_high_water: Timestamp,
         attestation: IdentityAttestation,
         external_key_expiry: Option<Timestamp>,
         authorization: &rtk_proto::ControllerStatement,
-        now: Timestamp,
     ) -> Result<Self, IdentityError> {
         check_external_binding_lifetime(
             attestation.validity_start,
             attestation.expiry,
             external_key_expiry,
         )?;
-        if status_high_water > now {
-            return Err(IdentityError::PolicyInputStale);
-        }
         let ControllerStatementBody::RoleBinding(binding) = &authorization.body else {
             return Err(IdentityError::PolicyDenied);
         };
@@ -1295,8 +1272,7 @@ impl ExternalRoleBinding {
             expiry: attestation.expiry,
             attestation,
             // Issuance has no monitor signature. Only update_status establishes freshness.
-            status_high_water: Timestamp::from_millis(0),
-            status_verified: false,
+            status_high_water: None,
             revoked_at: None,
             compromised_since: None,
             status_sources: binding.status_sources.clone(),
@@ -1326,7 +1302,7 @@ impl ExternalRoleBinding {
         if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
             return Err(IdentityError::PolicyInputStale);
         }
-        if self.status_high_water > now {
+        if self.status_high_water.is_some_and(|at| at > now) {
             return Err(IdentityError::PolicyInputStale);
         }
         let state = match crate::rotation::classify_statement(
@@ -1346,8 +1322,9 @@ impl ExternalRoleBinding {
                 BindingState::Expired
             }
             crate::rotation::StatementStatus::Valid
-                if !self.status_verified
-                    || now.saturating_since(self.status_high_water) > polling_bound =>
+                if self
+                    .status_high_water
+                    .is_none_or(|at| now.saturating_since(at) > polling_bound) =>
             {
                 BindingState::ExternalStatusStale
             }
@@ -1435,8 +1412,7 @@ impl ExternalRoleBinding {
         self.expiry = expiry;
         self.attestation = attestation;
         if self.status_sources != binding.status_sources {
-            self.status_high_water = Timestamp::from_millis(0);
-            self.status_verified = false;
+            self.status_high_water = None;
         }
         self.status_sources = binding.status_sources.clone();
         self.verified_webauthn = None;
