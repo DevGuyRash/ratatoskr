@@ -4,16 +4,18 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
 fn golden(name: &str, value: &impl serde::Serialize) {
-    let actual = serde_json::to_string_pretty(value).unwrap() + "\n";
+    let actual = serde_json::to_value(value).unwrap();
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(name);
     if std::env::var_os("RTK_BLESS_GOLDEN").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &actual).unwrap();
+        std::fs::write(&path, serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
     }
     assert!(
-        std::fs::read_to_string(&path).is_ok_and(|expected| expected == actual),
+        std::fs::read(&path).is_ok_and(|expected| {
+            serde_json::from_slice::<Value>(&expected).is_ok_and(|expected| expected == actual)
+        }),
         "schema changed: {} (new semantics require a new capability ID)",
         path.display()
     );
@@ -338,7 +340,9 @@ fn completed_response_corpus_agrees_with_serde_and_both_schemas() {
 fn compact_per_operation_schema_digests() {
     use sha2::{Digest, Sha256};
     let digest = |value: &Value| {
-        data_encoding::HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(value).unwrap()))
+        let mut sorted = value.clone();
+        sorted.sort_all_objects();
+        data_encoding::HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(&sorted).unwrap()))
     };
     let rows: std::collections::BTreeMap<_, _> = operations().iter().map(|spec| {
         (spec.id.as_str(), json!({"schema":spec.schema_id(),"request":digest(&spec.request_schema()),"response":digest(&spec.response_schema()),"outcomes":digest(&json!(spec.outcomes().iter().map(rtk_api::outcomes::family).collect::<Vec<_>>()))}))
