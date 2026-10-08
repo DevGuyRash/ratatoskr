@@ -100,8 +100,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
             .deposit(
                 request(Method::Post),
                 &deposit,
-                screen,
-                receiver,
+                |_, _| async { Ok((screen, receiver)) },
                 Some(&credential),
                 hidden_facts(),
                 &broker

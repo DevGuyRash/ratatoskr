@@ -128,23 +128,17 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
                 let credential =
                     DepositCredential::parse(authorization.strip_prefix("Bearer ").unwrap())
                         .unwrap();
-                let d = declaration.clone();
-                let (deposit, screened, cert) = broker
-                    .compute
-                    .submit(move || {
-                        let deposit = Deposit::from_age(&d, None, body).unwrap();
-                        let (screened, cert) = screened_deposit(&d, &deposit);
-                        (deposit, screened, cert)
-                    })
-                    .unwrap()
-                    .await
-                    .unwrap();
+                let deposit = Deposit::from_age(&declaration, None, body).unwrap();
                 match store
                     .deposit(
                         request,
                         &deposit,
-                        screened,
-                        cert,
+                        |d, deposit| async {
+                            Ok(broker
+                                .compute
+                                .submit(move || screened_deposit(&d, &deposit))?
+                                .await?)
+                        },
                         Some(&credential),
                         ready_facts(&facts()),
                         &broker,

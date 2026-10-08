@@ -722,14 +722,12 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
             };
             let bogus = DepositCredential::generate(&mut SeededRng::from_u64(101));
             for factor in [None, Some(&bogus)] {
-                let (screen, receiver) = screened_deposit(&d, &deposit);
                 assert_eq!(
                     store
                         .deposit(
                             request(n, Method::Post, 1),
                             &deposit,
-                            screen,
-                            receiver.clone(),
+                            |_, _| async { panic!("unauthenticated deposit reached receiver") },
                             factor,
                             ready_facts(&facts()),
                             broker
@@ -787,6 +785,24 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
     };
     let (screened, receiver) = screened_deposit(d, deposit);
     let screen = || screened.clone();
+    let screening = tokio::sync::Notify::new();
+    let mut cancelled = Box::pin(store.deposit(
+        request(1),
+        deposit,
+        |_, _| async {
+            screening.notify_one();
+            std::future::pending().await
+        },
+        credential,
+        ready_facts(&facts()),
+        broker,
+    ));
+    tokio::select! {
+        _ = screening.notified() => {},
+        result = &mut cancelled => panic!("screening did not suspend: {result:?}"),
+    }
+    drop(cancelled);
+    assert_eq!(store.inspect(id(n)).await.unwrap().redemptions(), 0);
     let mut substituted = deposit.clone();
     *substituted.ciphertext.last_mut().unwrap() ^= 1;
     assert!(
@@ -794,8 +810,7 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
             .deposit(
                 request(1),
                 &substituted,
-                screen(),
-                receiver.clone(),
+                |_, _| async { Ok((screen(), receiver.clone())) },
                 credential,
                 ready_facts(&facts()),
                 broker
@@ -818,8 +833,7 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
                 .deposit(
                     request(1),
                     deposit,
-                    screen(),
-                    receiver.clone(),
+                    |_, _| async { panic!("inadmissible deposit reached receiver") },
                     credential,
                     ready_facts(&f),
                     broker
@@ -841,8 +855,7 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
                 .deposit(
                     request(key),
                     deposit,
-                    screen(),
-                    receiver.clone(),
+                    |_, _| async { Ok((screen(), receiver.clone())) },
                     credential,
                     ready_facts(&facts()),
                     broker
@@ -875,8 +888,7 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
             .deposit(
                 request(9),
                 deposit,
-                screen(),
-                receiver.clone(),
+                |_, _| async { panic!("exhausted quota reached receiver") },
                 credential,
                 ready_facts(&facts()),
                 broker

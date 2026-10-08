@@ -681,45 +681,50 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.commit().await?;
         Ok(())
     }
-    /// Atomically enqueue the receiving endpoint's screened, MLS-sealed message and consume
-    /// the per-link quota. The endpoint's screen and current facts precede each deposit.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "authenticated receiver certificate and explicit serving inputs"
-    )]
-    pub async fn deposit(
+    /// Admit under the fence before contacting the receiving endpoint. The transaction
+    /// reserves the available quota through screening and MLS sealing; cancellation or a
+    /// refused screen rolls it back. The entire operation, including screening, is uniform.
+    pub async fn deposit<F>(
         &self,
         request: ServeRequest<'_>,
         deposit: &crate::dropbox::Deposit,
-        screened: crate::dropbox::ScreenedDeposit,
-        receiver: rtk_proto::DeviceCertificate,
+        screen: impl FnOnce(Declaration, crate::dropbox::Deposit) -> F,
         credential: Option<&crate::dropbox::DepositCredential>,
         facts: impl std::future::Future<Output = Result<ActionFacts>>,
         broker: &BrokerSigner<'_>,
-    ) -> Result<u32> {
+    ) -> Result<u32>
+    where
+        F: std::future::Future<
+                Output = Result<(
+                    crate::dropbox::ScreenedDeposit,
+                    rtk_proto::DeviceCertificate,
+                )>,
+            >,
+    {
         uniform(async {
             let facts = facts.await?;
-            self.deposit_inner(
-                request, deposit, screened, receiver, credential, &facts, broker,
-            )
-            .await
+            self.deposit_inner(request, deposit, screen, credential, &facts, broker)
+                .await
         })
         .await
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "same authenticated inputs as deposit"
-    )]
-    async fn deposit_inner(
+    async fn deposit_inner<F>(
         &self,
         request: ServeRequest<'_>,
         deposit: &crate::dropbox::Deposit,
-        screened: crate::dropbox::ScreenedDeposit,
-        receiver: rtk_proto::DeviceCertificate,
+        screen: impl FnOnce(Declaration, crate::dropbox::Deposit) -> F,
         credential: Option<&crate::dropbox::DepositCredential>,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
-    ) -> Result<u32> {
+    ) -> Result<u32>
+    where
+        F: std::future::Future<
+                Output = Result<(
+                    crate::dropbox::ScreenedDeposit,
+                    rtk_proto::DeviceCertificate,
+                )>,
+            >,
+    {
         if request.method != Method::Post {
             return Err(Error::denied());
         }
@@ -734,6 +739,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 .ok_or_else(Error::hidden)?,
         )?;
         row.check(facts, now)?;
+        if row.declaration.verb != LinkVerb::Post {
+            return Err(Error::hidden());
+        }
         row.authorize_header(request.authorization, request.gateway)?;
         if matches!(row.declaration.level, LinkLevel::L1 | LinkLevel::L2)
             && row
@@ -744,6 +752,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         let declaration = row.declaration.clone();
         let deposit = deposit.clone();
+        let (screened, receiver) = screen(declaration.clone(), deposit.clone()).await?;
         let screened = broker
             .compute
             .submit(move || {
@@ -751,6 +760,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 Ok::<_, Error>(screened)
             })?
             .await??;
+        let now = self.clock.now();
         row.redeem(request.ip, facts, now)?;
         if !row.ciphertext_available {
             tx.delete(box_key(request.link)).await?;
