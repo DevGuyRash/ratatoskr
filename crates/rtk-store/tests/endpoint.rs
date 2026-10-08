@@ -137,3 +137,36 @@ fn reopening_an_existing_endpoint_tightens_legacy_wal_and_shm_permissions() {
     drop(endpoint);
     drop(legacy);
 }
+
+#[test]
+fn checkpoint_failure_after_commit_is_definite_and_names_the_committed_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy.db");
+    let store = EndpointStore::open(&path).unwrap();
+    store
+        .with_txn(|tx| {
+            tx.execute(
+                "INSERT INTO endpoint_kv VALUES (?1,?2)",
+                params![b"seed", b"value"],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+        .unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT value FROM endpoint_kv WHERE key=X'73656564';")
+        .unwrap();
+    let result = store.with_txn(|tx| {
+        tx.execute(
+            "UPDATE endpoint_kv SET value=?1 WHERE key=?2",
+            params![b"next", b"seed"],
+        )
+        .map_err(sql)?;
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(StoreError::Backend(message)) if message.starts_with("committed; endpoint WAL checkpoint"))
+    );
+    reader.execute_batch("ROLLBACK").unwrap();
+}
