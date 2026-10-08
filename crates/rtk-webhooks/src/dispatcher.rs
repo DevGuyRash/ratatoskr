@@ -994,7 +994,10 @@ impl Dispatcher {
             .journal(&event, context, registration.internal_exception())
             .await;
         job.machine.journal_result(key, result)?;
-        if matches!(event, EvidenceEvent::Outcome(_)) {
+        if matches!(
+            event,
+            EvidenceEvent::Outcome(_) | EvidenceEvent::Reconciliation(_)
+        ) {
             job.pending_outcome = None;
         }
         if job.machine.state() == OutboundState::Queued {
@@ -1143,6 +1146,7 @@ impl Dispatcher {
             .map_err(|_| Error::malformed("reconciler record"))?;
         job.machine
             .journal_result(key, host.journal(&event, None, None).await)?;
+        job.pending_outcome = None;
         self.save_job(job, host).await
     }
 }

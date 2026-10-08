@@ -297,3 +297,93 @@ async fn checkpoint_replays_a_newer_committed_reconciliation_before_retry() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].headers["webhook-id"], sent[1].headers["webhook-id"]);
 }
+
+#[tokio::test]
+async fn reconciliation_supersedes_an_observation_without_a_journaled_outcome() {
+    for unavailable in [false, true] {
+        let f = Fixture::new().await;
+        let reg = f.registration(registration::Kind::Egress, 1).await;
+        let mut keys = keys();
+        let mut job = f.job(&reg, 1, &mut keys).await;
+        f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
+        f.host.details_unavailable.store(true, Ordering::SeqCst);
+        assert_eq!(
+            attempt(&f, &mut job, &reg, &keys)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::JournalUnavailable
+        );
+        let snapshot = durable_snapshot(&f, &job).await;
+        let binding = SignerBinding {
+            device: device(),
+            key: f.executor.signer.verifying_key(),
+        };
+        let mut restored = DeliveryJob::restore(&reg, &snapshot, job.event().digest()).unwrap();
+        let record = restored.machine().effect().record().unwrap().clone();
+        assert_eq!(
+            restored
+                .recover(
+                    record.clone(),
+                    None,
+                    &binding,
+                    true,
+                    &f.executor.effect_key,
+                    None
+                )
+                .unwrap(),
+            RecoveryAction::Reconcile
+        );
+        assert_eq!(f.host.record_count().await, 1);
+        let resolution = Signed::sign(
+            rtk_proto::ReconciliationRecord {
+                attempt_id: record.statement.attempt_id,
+                effect_id: record.statement.effect_id,
+                request_id: record.statement.request_id,
+                resolution: Resolution::ConfirmedNotDone,
+                reconciler: device(),
+                time: f.clock.now(),
+                next_attempt_epoch: Some(1),
+            },
+            &f.executor.signer,
+        )
+        .unwrap();
+        f.host.unavailable.store(unavailable, Ordering::SeqCst);
+        let result = f
+            .dispatcher
+            .reconcile(
+                &mut restored,
+                resolution,
+                &binding,
+                rtk_delivery::ReconcilerDecision::Authorized,
+                &f.host,
+            )
+            .await;
+        if unavailable {
+            assert_eq!(result.unwrap_err().outcome(), Outcome::JournalUnavailable);
+            f.host.unavailable.store(false, Ordering::SeqCst);
+            f.dispatcher
+                .retry_pending_journal(&mut restored, &reg, &f.host, &mut SeededRng::from_u64(10))
+                .await
+                .unwrap();
+        } else {
+            result.unwrap();
+        }
+        f.host.details_unavailable.store(false, Ordering::SeqCst);
+        f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
+        if let Some(due) = restored.machine().next_attempt_at() {
+            f.clock.set(due);
+        }
+        assert_eq!(
+            attempt(&f, &mut restored, &reg, &keys).await.unwrap(),
+            Dispatch::Finished(OutboundState::Acknowledged)
+        );
+        assert_eq!(restored.machine().effect().attempt_epoch(), 1);
+        assert_eq!(f.origin.sink.deliveries().len(), 2);
+        assert_eq!(
+            f.host.record_count().await,
+            4,
+            "two attempts, one reconciliation, one outcome"
+        );
+    }
+}
