@@ -64,6 +64,17 @@ struct CountSlice {
     owner: CustodianId,
     remaining: u64,
     next_ordinal: u64,
+    /// Allowance committed to children is unavailable to this slice after rotation.
+    transferred: u64,
+    /// Exported or restored slices cannot regain allowance through count carry.
+    discarded: bool,
+}
+impl CountSlice {
+    fn committed(&self) -> u64 {
+        self.next_ordinal
+            .saturating_sub(1)
+            .saturating_add(self.transferred)
+    }
 }
 
 /// Persist a spend stamp before using the credential. Transfer stamps are not use stamps.
@@ -95,12 +106,62 @@ impl CountBudget {
                             owner: s.custodian,
                             remaining: s.size,
                             next_ordinal: 1,
+                            transferred: 0,
+                            discarded: false,
                         },
                     )
                 })
                 .collect(),
             recipients,
         })
+    }
+    /// Apply the new signed limits while carrying usage, transfer debits and ordinals.
+    /// Changing slice identities or owners requires an explicit count reset.
+    pub(crate) fn carry_into(
+        &self,
+        policy: &BudgetPolicy,
+        recipients: BTreeSet<CustodianId>,
+    ) -> Result<Self> {
+        if self.mode != policy.mode || self.mode == BudgetMode::Sequenced {
+            return Err(Error::policy(
+                "count carry requires the same local budget mode",
+            ));
+        }
+        let mut next = Self::new(policy, recipients)?;
+        let committed = self
+            .slices
+            .values()
+            .fold(0u64, |n, slice| n.saturating_add(slice.committed()));
+        let mut available = policy.count.unwrap_or(0).saturating_sub(committed);
+        for (id, slice) in &mut next.slices {
+            let old = self
+                .slices
+                .get(id)
+                .filter(|old| old.owner == slice.owner)
+                .ok_or_else(|| Error::policy("count carry changes slice identity or owner"))?;
+            slice.remaining = if old.discarded {
+                0
+            } else {
+                slice
+                    .remaining
+                    .saturating_sub(old.committed())
+                    .min(available)
+            };
+            available -= slice.remaining;
+            slice.next_ordinal = old.next_ordinal;
+            slice.transferred = old.transferred;
+            slice.discarded = old.discarded;
+        }
+        for (id, old) in &self.slices {
+            if !next.slices.contains_key(id) {
+                if !old.discarded {
+                    return Err(Error::policy("count carry drops a slice"));
+                }
+                // Keep tombstones even when the new policy does not name them.
+                next.slices.insert(*id, old.clone());
+            }
+        }
+        Ok(next)
     }
     pub fn mode(&self) -> BudgetMode {
         self.mode
@@ -188,7 +249,12 @@ impl CountBudget {
         if child.size > s.remaining {
             return Err(Outcome::SecretBudgetExhausted.into());
         }
+        let transferred = s
+            .transferred
+            .checked_add(child.size)
+            .ok_or_else(|| Error::denied("transferred count overflow"))?;
         s.remaining -= child.size;
+        s.transferred = transferred;
         self.recipients.insert(child.custodian);
         self.slices.insert(
             child.id,
@@ -196,6 +262,8 @@ impl CountBudget {
                 owner: child.custodian,
                 remaining: child.size,
                 next_ordinal: 1,
+                transferred: 0,
+                discarded: false,
             },
         );
         Ok(())
@@ -211,12 +279,14 @@ impl CountBudget {
             return Err(Error::denied("exported slice already spent"));
         }
         s.remaining = 0;
+        s.discarded = true;
         Ok(())
     }
     /// Restoration destroys local slices; sequenced state lives at the register, not here.
     pub fn discard_restored_slices(&mut self, custodian: CustodianId) {
         for s in self.slices.values_mut().filter(|s| s.owner == custodian) {
             s.remaining = 0;
+            s.discarded = true;
         }
     }
     pub fn backup_allowed(&self) -> bool {

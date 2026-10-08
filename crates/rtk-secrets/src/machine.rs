@@ -285,7 +285,8 @@ impl UseState {
     pub fn burn(&mut self) {
         self.burned = true;
     }
-    /// Count carry is local to partitioned policies. Sequenced carry is refused because
+    /// Count carry applies the new signed budget minus prior spending. Budget-mode
+    /// changes and reassigned slices require a reset. Sequenced carry is refused because
     /// this custodian cannot rebind the authoritative spend register to a new policy.
     pub fn rotate_policy(
         &mut self,
@@ -300,26 +301,21 @@ impl UseState {
         if policy.handle != self.handle || policy.generation <= self.generation {
             return Err(Outcome::EpochStale.into());
         }
-        if carry_counts
-            && (self.counts.mode() == BudgetMode::Sequenced
-                || policy.budget.mode == BudgetMode::Sequenced)
-        {
-            return Err(Error::policy("sequenced count carry is unsupported"));
-        }
         let replacement = if carry_counts {
-            None
-        } else {
-            Some(CountBudget::new(
+            self.counts.carry_into(
                 &policy.budget,
                 policy.recipients.iter().map(|r| r.custodian).collect(),
-            )?)
+            )?
+        } else {
+            CountBudget::new(
+                &policy.budget,
+                policy.recipients.iter().map(|r| r.custodian).collect(),
+            )?
         };
-        if let Some(counts) = replacement {
-            self.counts = counts;
-            self.sequenced_remaining = (policy.budget.mode == BudgetMode::Sequenced)
-                .then_some(policy.budget.count)
-                .flatten();
-        }
+        self.counts = replacement;
+        self.sequenced_remaining = (policy.budget.mode == BudgetMode::Sequenced)
+            .then_some(policy.budget.count)
+            .flatten();
         self.generation = policy.generation;
         self.write_residual = false;
         self.rotate_at_source |= policy

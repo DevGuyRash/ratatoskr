@@ -611,6 +611,45 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
     assert_eq!(s.counts().remaining(CustodianId([1; 32])), Some(98));
     assert_eq!(l.slice_cap(SliceId([1; 16])), Some(36));
     assert_eq!(l.slice_cap(SliceId([2; 16])), Some(12));
+    // Carrying into a smaller signed count must not give the parent back the
+    // two uses already assigned to the child, or resurrect its exported slice.
+    let mut next = p.clone();
+    next.generation = Generation(2);
+    next.budget.count = Some(3);
+    next.budget.slices[0].size = 3;
+    s.rotate_policy(&next, true, now()).unwrap();
+    assert_eq!(s.remaining_count(None), Some(1));
+    assert_eq!(s.counts().remaining(CustodianId([2; 32])), Some(0));
+    s = rtk_codec::from_slice(&rtk_codec::to_vec(&s).unwrap()).unwrap();
+    let d = destination();
+    let a = adapter();
+    let mut use_context = context(&d, &a);
+    run(&next, &mut s, &mut l, &use_context, 1, now()).unwrap();
+    use_context.release = ReleaseId([2; 16]);
+    assert_eq!(
+        run(&next, &mut s, &mut l, &use_context, 2, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    next.generation = Generation(3);
+    next.budget.count = Some(6);
+    next.budget.slices[0].size = 3;
+    next.recipients.push(child.recipients[0].clone());
+    next.budget.slices.push(SliceGrant {
+        size: 3,
+        ..input.grant.clone()
+    });
+    s.rotate_policy(&next, true, now()).unwrap();
+    use_context.custodian = input.grant.custodian;
+    use_context.count_slice = input.grant.id;
+    use_context.leak_slice = input.leakage.child;
+    assert_eq!(
+        run(&next, &mut s, &mut l, &use_context, 2, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
     for failure in 0..6 {
         let mut s = UseState::new(&p, now()).unwrap();
         let mut l = ledger();
@@ -772,6 +811,18 @@ fn restored_use_machine_discards_local_slices_and_uses_live_register() {
         if mode == BudgetMode::Partitioned {
             assert_eq!(
                 run(&p, &mut restored, &mut l, &c, 2, now())
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::SecretBudgetExhausted
+            );
+            let mut next = p.clone();
+            next.generation = Generation(2);
+            next.budget.count = Some(200);
+            next.budget.slices[0].size = 200;
+            restored.rotate_policy(&next, true, now()).unwrap();
+            assert_eq!(restored.remaining_count(None), Some(0));
+            assert_eq!(
+                run(&next, &mut restored, &mut l, &c, 2, now())
                     .unwrap_err()
                     .outcome(),
                 Outcome::SecretBudgetExhausted
@@ -1495,6 +1546,234 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
             .outcome(),
         Outcome::SecretBudgetExhausted
     );
+}
+
+#[test]
+fn carried_rotation_cannot_change_budget_mode() {
+    // r2 carry_counts_keeps_the_old_budget_instead_of_the_new_signed_one probe.
+    let mut uncounted = policy();
+    uncounted.budget = BudgetPolicy {
+        mode: BudgetMode::None,
+        count: None,
+        slices: vec![],
+    };
+    let mut counted = policy();
+    counted.budget.count = Some(2);
+    counted.budget.slices[0].size = 2;
+    for (old, mut next) in [
+        (uncounted.clone(), counted.clone()),
+        (counted.clone(), uncounted),
+    ] {
+        next.generation = Generation(2);
+        let mut state = UseState::new(&old, now()).unwrap();
+        let before = rtk_codec::to_vec(&state).unwrap();
+        assert_eq!(
+            state
+                .rotate_policy(&next, true, now())
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+        state.rotate_policy(&next, false, now()).unwrap();
+        let d = destination();
+        let a = adapter();
+        let mut c = context(&d, &a);
+        let mut l = ledger();
+        for n in 1..=5 {
+            c.release = ReleaseId([n; 16]);
+            let result = run(&next, &mut state, &mut l, &c, n, now());
+            if next.budget.mode == BudgetMode::None {
+                assert_eq!(result.unwrap().count(), SpendStamp::Uncounted);
+            } else if n <= 2 {
+                assert_eq!(
+                    result.unwrap().count(),
+                    SpendStamp::Partitioned {
+                        slice: c.count_slice,
+                        ordinal: u64::from(n),
+                    }
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().outcome(),
+                    Outcome::SecretBudgetExhausted
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn carried_rotation_applies_new_signed_budget_and_preserves_spending() {
+    // Extend the r2 count-100 -> count-2 probe to carry actual prior spending,
+    // including spending above the new limit and a later budget increase.
+    for spent in [0u8, 1, 5] {
+        let p = policy();
+        let mut state = UseState::new(&p, now()).unwrap();
+        let d = destination();
+        let a = adapter();
+        let mut c = context(&d, &a);
+        let mut l = ledger();
+        for n in 1..=spent {
+            c.release = ReleaseId([n; 16]);
+            run(&p, &mut state, &mut l, &c, n, now()).unwrap();
+        }
+        let mut next = p.clone();
+        next.generation = Generation(2);
+        next.budget.count = Some(2);
+        next.budget.slices[0].size = 2;
+        state.rotate_policy(&next, true, now()).unwrap();
+        let remaining = 2u64.saturating_sub(u64::from(spent));
+        assert_eq!(state.remaining_count(None), Some(remaining));
+        let path = recipient_path();
+        let panel = rtk_secrets::labels::handle_panel(
+            "ak1".into(),
+            &next,
+            &state,
+            &l,
+            rtk_secrets::custody::CarryMode::S2Bound,
+            path.custody,
+            path.enforcement,
+            &rtk_secrets::epoch::operator_guarantee(
+                &rtk_secrets::epoch::VerifierState::new(set()).unwrap(),
+                None,
+                None,
+            ),
+            false,
+            &rtk_secrets::labels::HandleEvidence::default(),
+        );
+        assert_eq!(panel.handle.budget_remaining(), Some(remaining));
+        state = rtk_codec::from_slice(&rtk_codec::to_vec(&state).unwrap()).unwrap();
+        for n in 1..=5 {
+            c.release = ReleaseId([spent + n; 16]);
+            let before = rtk_codec::to_vec(&state).unwrap();
+            let ledger_before = l.clone();
+            let result = run(&next, &mut state, &mut l, &c, spent + n, now());
+            if u64::from(n) <= remaining {
+                assert_eq!(
+                    result.unwrap().count(),
+                    SpendStamp::Partitioned {
+                        slice: c.count_slice,
+                        ordinal: u64::from(spent + n),
+                    }
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().outcome(),
+                    Outcome::SecretBudgetExhausted
+                );
+                assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+                assert_eq!(l, ledger_before);
+            }
+        }
+        next.generation = Generation(3);
+        next.budget.count = Some(6);
+        next.budget.slices[0].size = 6;
+        state.rotate_policy(&next, true, now()).unwrap();
+        let total_spent = u64::from(spent) + remaining;
+        assert_eq!(state.remaining_count(None), Some(6 - total_spent));
+        c.release = ReleaseId([20; 16]);
+        assert_eq!(
+            run(&next, &mut state, &mut l, &c, 20, now())
+                .unwrap()
+                .count(),
+            SpendStamp::Partitioned {
+                slice: c.count_slice,
+                ordinal: total_spent + 1,
+            }
+        );
+    }
+}
+
+#[test]
+fn carried_rotation_bounds_every_slice_and_the_total_count() {
+    let mut p = policy();
+    p.recipients.push(Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: CustodianId([2; 32]),
+    });
+    p.budget.slices[0].size = 50;
+    p.budget.slices.push(SliceGrant {
+        id: SliceId([2; 16]),
+        custodian: CustodianId([2; 32]),
+        size: 50,
+    });
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    l.transfer(
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        SliceId([2; 16]),
+        CustodianId([2; 32]),
+        12,
+    )
+    .unwrap();
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    for n in 1..=3 {
+        c.release = ReleaseId([n; 16]);
+        run(&p, &mut state, &mut l, &c, n, now()).unwrap();
+    }
+    c.custodian = CustodianId([2; 32]);
+    c.count_slice = SliceId([2; 16]);
+    c.leak_slice = SliceId([2; 16]);
+    c.release = ReleaseId([4; 16]);
+    run(&p, &mut state, &mut l, &c, 4, now()).unwrap();
+    let mut next = p.clone();
+    next.generation = Generation(2);
+    next.budget.count = Some(5);
+    next.budget.slices[0].size = 2;
+    next.budget.slices[1].size = 3;
+    state.rotate_policy(&next, true, now()).unwrap();
+    // The first slice has already spent more than its new size. Subtracting
+    // independently must not let the total exceed five minus four prior uses.
+    assert_eq!(state.remaining_count(Some(CustodianId([1; 32]))), Some(0));
+    assert_eq!(state.remaining_count(Some(CustodianId([2; 32]))), Some(1));
+    assert_eq!(state.remaining_count(None), Some(1));
+    c.release = ReleaseId([5; 16]);
+    assert_eq!(
+        run(&next, &mut state, &mut l, &c, 5, now())
+            .unwrap()
+            .count(),
+        SpendStamp::Partitioned {
+            slice: c.count_slice,
+            ordinal: 2,
+        }
+    );
+    c.release = ReleaseId([6; 16]);
+    assert_eq!(
+        run(&next, &mut state, &mut l, &c, 6, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+}
+
+#[test]
+fn carried_rotation_cannot_reassign_slice_ids_or_owners() {
+    let p = policy();
+    for changed_owner in [false, true] {
+        let mut next = p.clone();
+        next.generation = Generation(2);
+        if changed_owner {
+            next.recipients[0].custodian = CustodianId([2; 32]);
+            next.budget.slices[0].custodian = CustodianId([2; 32]);
+        } else {
+            next.budget.slices[0].id = SliceId([2; 16]);
+        }
+        let mut state = UseState::new(&p, now()).unwrap();
+        let before = rtk_codec::to_vec(&state).unwrap();
+        assert_eq!(
+            state
+                .rotate_policy(&next, true, now())
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+    }
 }
 
 #[test]
