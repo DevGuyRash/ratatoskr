@@ -288,6 +288,7 @@ where
             (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
                 link(server, request, ip).await
             }
+            (Method::GET, path) if path == "/r" || path.starts_with("/r/") => locator_page(),
             _ => not_found(),
         };
     }
@@ -845,6 +846,41 @@ where
         },
         _ => not_found(),
     }
+}
+
+/// The page every web-form locator opens (§6.12): `https://<home-broker>/r#<locator>` keeps the
+/// whole locator in the fragment, which a browser never sends, so this one static page is the
+/// same bytes for every locator. It carries no script (a script could read the fragment) and
+/// loads nothing; the locator is resolved locally.
+const LOCATOR_PAGE: &[u8] = b"<!doctype html>\n\
+<html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"referrer\" content=\"no-referrer\"><title>Ratatoskr locator</title></head>\n\
+<body><h1>Open this locator with Ratatoskr</h1>\n\
+<p>This link points to a message in a Ratatoskr space. The part after the <code>#</code> is the \
+sealed locator; your browser did not send it to this server, and only members of the space can \
+open it.</p>\n\
+<p>Open it on one of your enrolled devices: run <code>rtk open</code> with the whole link, or \
+open the link in your Ratatoskr app.</p>\n\
+</body></html>\n";
+
+/// The static locator page, byte-identical for every request under `/r`.
+fn locator_page() -> Response<Body> {
+    let mut response = respond(
+        StatusCode::OK,
+        "text/html; charset=utf-8",
+        Bytes::from_static(LOCATOR_PAGE),
+    );
+    let headers = response.headers_mut();
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'"),
+    );
+    response
 }
 
 /// The longest link ID served.

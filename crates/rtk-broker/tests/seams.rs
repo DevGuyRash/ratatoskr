@@ -23,8 +23,55 @@ use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 
 on_both! {
     links_are_served_through_the_link_service_behind_one_uniform_not_found => links;
+    every_locator_opens_one_static_page => locator_page;
     a_socketless_member_gets_its_frames_through_a_sink => socketless_member;
     failing_sinks_hold_only_their_share_of_their_own_pool => pool_isolation;
+}
+
+/// `GET /r` (§6.12, DM-6.12-R-PAGE) answers every web-form locator with one static page, byte for
+/// byte, whatever follows `/r` (the locator itself stays in the fragment, which never reaches
+/// the server); the page runs no script and loads nothing, and only `GET` is served.
+async fn locator_page(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let baseline = https.request("GET", "/r", Vec::new(), &[]).await;
+    assert_eq!(baseline.status, 200);
+    let page = String::from_utf8(baseline.body.clone()).unwrap();
+    assert!(page.contains("rtk open"));
+    assert!(
+        !page.to_lowercase().contains("<script"),
+        "no script reads the fragment"
+    );
+    assert!(!page.contains("src="), "nothing is loaded");
+    assert_eq!(baseline.headers["referrer-policy"], "no-referrer");
+    assert_eq!(
+        baseline.headers["content-security-policy"],
+        "default-src 'none'"
+    );
+    for path in ["/r/", "/r/k1.c2VhbGVk", "/r?utm=1", "/r/nested/path?x=y"] {
+        let reply = https.request("GET", path, Vec::new(), &[]).await;
+        assert_eq!(reply.status, 200, "{path}");
+        assert_eq!(reply.body, baseline.body, "{path}");
+        for name in [
+            "content-type",
+            "cache-control",
+            "referrer-policy",
+            "x-robots-tag",
+        ] {
+            assert_eq!(
+                reply.headers.get(name),
+                baseline.headers.get(name),
+                "{path} {name}"
+            );
+        }
+    }
+    let not_found = https.request("GET", "/no-such-page", Vec::new(), &[]).await;
+    for (method, path) in [("POST", "/r"), ("GET", "/rx")] {
+        let reply = https.request(method, path, Vec::new(), &[]).await;
+        assert_eq!(reply.status, 404, "{method} {path}");
+        assert_eq!(reply.body, not_found.body);
+    }
+    broker.stop().await;
 }
 
 /// A link service double: `rep` is a `repeatable` box (every `GET` serves it), `once` a
