@@ -905,3 +905,34 @@ async fn configured_processes(env: Env) {
     a.stop().await;
     b.stop().await;
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+    /// A peer's bytes are untrusted input: decoding arbitrary bytes as a link message never
+    /// panics, and a route header round-trips exactly.
+    #[test]
+    fn link_messages_decode_without_panicking(
+        bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..2048),
+        message in proptest::prelude::any::<[u8; 32]>(),
+        path in proptest::collection::vec(proptest::prelude::any::<[u8; 32]>(), 0..9),
+        hops_left in proptest::prelude::any::<u8>(),
+        id in proptest::prelude::any::<u64>(),
+    ) {
+        let _ = PeerMessage::decode(&bytes);
+        let request = PeerMessage::Deliver {
+            route: Route {
+                message,
+                path: path.into_iter().map(BrokerId).collect(),
+                hops_left,
+            },
+            device: rtk_types::DeviceId::from_bytes([7; 16]),
+            frame: Frame::wrap(id, &rtk_broker::wire::Accepted { seq: None }).unwrap(),
+        };
+        let encoded = request.encode().unwrap();
+        proptest::prop_assert_eq!(PeerMessage::decode(&encoded).unwrap(), request);
+        let mut truncated = encoded;
+        truncated.pop();
+        proptest::prop_assert!(PeerMessage::decode(&truncated).is_err());
+    }
+}
