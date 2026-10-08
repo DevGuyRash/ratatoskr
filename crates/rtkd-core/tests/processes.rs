@@ -20,6 +20,31 @@ fn main() {
         agent(&args[1..]);
         return;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(layer) = args.first().and_then(|a| a.strip_prefix("deny-")) {
+        denied_layer(layer);
+        return;
+    }
+    #[cfg(unix)]
+    if args.first().is_some_and(|a| a == "verifier") {
+        wrong_token_child();
+        return;
+    }
+    #[cfg(unix)]
+    if args.first().is_some_and(|a| a == "authority") {
+        impostor_parent();
+        return;
+    }
+    #[cfg(unix)]
+    if args.first().is_some_and(|a| a == "impostor") {
+        let bootstrap = read_child_bootstrap(ProcessRole::Authority).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(run_child(bootstrap, child_body)).is_err());
+        return;
+    }
     #[cfg(unix)]
     if let Ok(role) = ProcessRole::parse(&args) {
         let bootstrap = read_child_bootstrap(role).expect("bootstrap");
@@ -33,8 +58,34 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
-    kernel_confinement();
-    #[cfg(unix)]
+    {
+        kernel_confinement();
+        for layer in ["user", "landlock", "seccomp"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("deny-{layer}"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{layer} fail-closed child: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let host = probe_host(&SandboxLauncher::new(std::env::current_exe().unwrap())).unwrap();
+        assert!(!host.sandbox.complete_construction);
+        assert_eq!(
+            classify(&host, ClassContext::default())
+                .require_x2()
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+        println!("native sandbox unavailable: capability-absent asserted");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -42,12 +93,16 @@ fn main() {
             .build()
             .unwrap();
         runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), supervisor_lifecycle())
-                .await
-                .expect("bounded process test");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                supervisor_lifecycle().await;
+                rejected_children_never_become_ready().await;
+                bounded_calls_and_shutdown().await;
+            })
+            .await
+            .expect("bounded process test");
         });
     }
-    println!("processes: real confinement, IPC, crashes and shutdown passed");
+    println!("processes: supported runtime paths and unsupported-construction refusals passed");
 }
 
 #[cfg(unix)]
@@ -55,6 +110,29 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
     assert!(
         std::env::var_os("HOME").is_none(),
         "parent environment must not cross role boundary"
+    );
+    if context.role == ProcessRole::Witness {
+        return Ok(());
+    }
+    let key_store = tempfile::tempdir()?;
+    assert_eq!(
+        ServiceSeparation::observe(&context.channel, key_store.path())
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent,
+        "same-user process is never system SC-2"
+    );
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let target = std::fs::read_link(entry?.path())?;
+        assert!(
+            !target.to_string_lossy().contains("role-key-marker"),
+            "role inherited an endpoint key descriptor"
+        );
+    }
+    assert!(
+        context.tokens.is_active(context.channel.token_id()),
+        "WASM-compatible role registry must authenticate its own stream"
     );
     context.ready()?;
     loop {
@@ -79,6 +157,19 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
 }
 #[cfg(unix)]
 async fn supervisor_lifecycle() {
+    #[cfg(target_os = "linux")]
+    let (_key_directory, _key_file) = {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("role-key-marker");
+        std::fs::write(&path, b"private-marker").unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        nix::fcntl::fcntl(
+            &file,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
+        (directory, file)
+    };
     let executable = std::env::current_exe().unwrap();
     let plan = SupervisorPlan {
         executable,
@@ -101,10 +192,6 @@ async fn supervisor_lifecycle() {
     assert_eq!(restart.delay(0), Duration::from_millis(50));
     assert_eq!(restart.delay(10), Duration::from_millis(100));
     let supervisor = Supervisor::start(plan, restart, Arc::new(rtk_env::SystemClock)).unwrap();
-    assert_eq!(
-        supervisor.require_peers().unwrap_err().outcome(),
-        Outcome::TargetUnavailable
-    );
     let mut custodian = supervisor.role(ProcessRole::Custodian).unwrap();
     let mut broker = supervisor.role(ProcessRole::Broker).unwrap();
     let initial = custodian.wait_running().await.unwrap();
@@ -130,10 +217,13 @@ async fn supervisor_lifecycle() {
         b"application-frame"
     );
     for incarnation in 1..=2 {
-        assert!(custodian.call(b"crash".to_vec()).await.is_err());
         assert_eq!(
-            supervisor.require_peers().unwrap_err().outcome(),
-            Outcome::TargetUnavailable
+            custodian
+                .call(b"crash".to_vec())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::OutcomeUnknown { reason: None }
         );
         let restarted = custodian.wait_running().await.unwrap();
         assert!(matches!(restarted,RoleState::Running {incarnation:n,..} if n==incarnation));
@@ -192,6 +282,10 @@ fn kernel_confinement() {
         "agent".into(),
         marker.to_string_lossy().into(),
         inherited.as_raw_fd().to_string(),
+        std::fs::read_link("/proc/self/ns/ipc")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
     ];
     request.workspace = Some(workspace.path().to_owned());
     let (mut gate, inside) = UnixStream::pair().unwrap();
@@ -260,6 +354,10 @@ fn kernel_confinement() {
         "agent".into(),
         marker.to_string_lossy().into(),
         inherited.as_raw_fd().to_string(),
+        std::fs::read_link("/proc/self/ns/ipc")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
     ];
     request.workspace = Some(workspace.path().to_owned());
     let mut child = launcher.launch(request, inside).unwrap();
@@ -277,12 +375,23 @@ fn agent(args: &[String]) {
     use nix::{
         sys::{
             ptrace,
-            uio::{RemoteIoVec, process_vm_readv},
+            uio::{RemoteIoVec, process_vm_readv, process_vm_writev},
         },
         unistd::Pid,
     };
-    use std::io::IoSliceMut;
+    use std::io::{IoSlice, IoSliceMut};
     assert_eq!(std::process::id(), 1, "target must be PID 1");
+    assert_ne!(
+        std::fs::read_link("/proc/self/ns/ipc")
+            .unwrap()
+            .to_string_lossy(),
+        args[2],
+        "host IPC must not bypass the gate"
+    );
+    assert_eq!(
+        nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_CORE).unwrap(),
+        (0, 0)
+    );
     assert!(
         !std::path::Path::new(&args[0]).exists(),
         "custodian path must be absent from mount view"
@@ -296,9 +405,24 @@ fn agent(args: &[String]) {
         std::fs::write("/proc/1/oom_score_adj", b"1").is_err(),
         "Landlock denies proc writes"
     );
+    // Loopback can host Part B's unchanged-tool proxy, but there is no host/external route.
+    let local_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_client = std::net::TcpStream::connect(local_proxy.local_addr().unwrap()).unwrap();
+    let (_accepted, _) = local_proxy.accept().unwrap();
+    drop(proxy_client);
     assert!(
-        std::net::TcpStream::connect("127.0.0.1:80").is_err(),
-        "network must go through inherited gate"
+        std::net::TcpStream::connect_timeout(
+            &"192.0.2.1:443".parse().unwrap(),
+            Duration::from_secs(1)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        std::os::unix::net::UnixStream::connect("/workspace/host.sock")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(nix::libc::EPERM),
+        "new UNIX sockets must not bypass the inherited gate"
     );
     assert_eq!(ptrace::traceme(), Err(nix::errno::Errno::EPERM));
     let mut bytes = [0u8; 1];
@@ -307,6 +431,14 @@ fn agent(args: &[String]) {
         process_vm_readv(
             Pid::from_raw(1),
             &mut local,
+            &[RemoteIoVec { base: 0, len: 1 }]
+        ),
+        Err(nix::errno::Errno::EPERM)
+    );
+    assert_eq!(
+        process_vm_writev(
+            Pid::from_raw(1),
+            &[IoSlice::new(b"x")],
             &[RemoteIoVec { base: 0, len: 1 }]
         ),
         Err(nix::errno::Errno::EPERM)
@@ -330,4 +462,147 @@ fn agent(args: &[String]) {
     std::io::stdout().flush().unwrap();
     let mut command = [0];
     std::io::stdin().read_exact(&mut command).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn denied_layer(layer: &str) {
+    use seccompiler::{SeccompAction, SeccompFilter};
+    let syscall = match layer {
+        "user" => nix::libc::SYS_unshare,
+        "landlock" => nix::libc::SYS_landlock_restrict_self,
+        "seccomp" => nix::libc::SYS_seccomp,
+        _ => panic!("unknown test layer"),
+    };
+    let filter = SeccompFilter::new(
+        [(syscall, vec![])].into_iter().collect(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(nix::libc::EPERM as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap();
+    let program: seccompiler::BpfProgram = filter.try_into().unwrap();
+    seccompiler::apply_filter(&program).unwrap();
+    let launcher = SandboxLauncher::new(std::env::current_exe().unwrap());
+    let host = probe_host(&launcher).unwrap();
+    assert!(
+        !host.sandbox.complete_construction,
+        "a denied layer must never earn X2"
+    );
+    assert_eq!(host.sandbox.refusal, Some(Outcome::CapabilityAbsent));
+    let (_outside, gate) = std::os::unix::net::UnixStream::pair().unwrap();
+    let error = match launcher.launch(SandboxRequest::new("/usr/bin/true"), gate) {
+        Err(e) => e,
+        Ok(_) => panic!("sandbox launched despite denied {layer}"),
+    };
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    let report = classify(&host, ClassContext::default());
+    assert_eq!(report.sc.class, CustodianClass::Sc3);
+    assert_eq!(report.delegate.class, DelegateClass::D2);
+    assert_eq!(
+        report.require_x2().unwrap_err().outcome(),
+        Outcome::CapabilityAbsent
+    );
+}
+#[cfg(unix)]
+fn raw_bootstrap() -> zeroize::Zeroizing<Vec<u8>> {
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    std::io::stdin().take(8192).read_to_end(&mut bytes).unwrap();
+    assert!(bytes.len() >= 36);
+    bytes
+}
+#[cfg(unix)]
+fn wrong_token_child() {
+    let bytes = raw_bootstrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&bytes[36..]).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let token = rtk_ipc::TokenRegistry::new()
+            .mint(&mut rand_core::OsRng)
+            .unwrap();
+        let result = rtk_ipc::connect_unix_with_server_uid(
+            metadata["socket"].as_str().unwrap(),
+            &token,
+            metadata["supervisor_uid"].as_u64().unwrap() as u32,
+        )
+        .await;
+        assert!(matches!(result, Err(rtk_ipc::IpcError::TokenRejected)));
+    });
+}
+#[cfg(unix)]
+fn impostor_parent() {
+    let bytes = raw_bootstrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("impostor")
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+#[cfg(unix)]
+async fn rejected_children_never_become_ready() {
+    // Wrong per-client token, a correct-token same-UID grandchild with the wrong kernel PID,
+    // and an authenticated role that exits before readiness are all fail-closed.
+    for role in [
+        ProcessRole::Verifier,
+        ProcessRole::Authority,
+        ProcessRole::Witness,
+    ] {
+        let supervisor = Supervisor::start(
+            SupervisorPlan {
+                executable: std::env::current_exe().unwrap(),
+                children: vec![ChildSpec {
+                    role,
+                    required: true,
+                }],
+            },
+            RestartPolicy {
+                max_restarts: 0,
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+        )
+        .unwrap();
+        let mut handle = supervisor.role(role).unwrap();
+        assert_eq!(
+            handle.wait_running().await.unwrap_err().outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert_eq!(
+            supervisor.require_peers().unwrap_err().outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert!(handle.call(b"must not execute".to_vec()).await.is_err());
+        supervisor.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn bounded_calls_and_shutdown() {
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(std::env::current_exe().unwrap()),
+        RestartPolicy::default(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let mut handle = supervisor.role(ProcessRole::Custodian).unwrap();
+    handle.wait_running().await.unwrap();
+    let mut callers = tokio::task::JoinSet::new();
+    // All admitted requests block until cancellation. A finite request queue must reject excess
+    // work instead of admitting unlimited waiting callers; no timer establishes this ordering.
+    for _ in 0..32 {
+        let caller = handle.clone();
+        callers.spawn(async move { caller.call(b"wait-for-stop".to_vec()).await });
+    }
+    let first = callers.join_next().await.unwrap().unwrap().unwrap_err();
+    assert_eq!(first.outcome(), Outcome::Overloaded);
+    supervisor.shutdown().await.unwrap();
+    while let Some(result) = callers.join_next().await {
+        assert!(result.unwrap().is_err());
+    }
+    assert!(matches!(handle.state(), RoleState::Stopped));
 }

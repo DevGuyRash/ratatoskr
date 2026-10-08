@@ -211,13 +211,15 @@ mod linux_or_unix {
             if let Some(path) = &mut request.workspace {
                 *path = path.canonicalize()?;
             }
-            let (child, root, status) = self.start(Some(request), gate, "launch")?;
+            let (mut child, root, status) = self.start(Some(request), gate, "launch")?;
             if status.outcome.is_some() {
                 return Err(Error::absent("sandbox layer could not be applied"));
             }
-            let namespace_init = status
-                .host_pid
-                .ok_or_else(|| Error::absent("namespace init identity"))?;
+            let Some(namespace_init) = status.host_pid else {
+                let _ = child.kill();
+                child.wait()?;
+                return Err(Error::absent("namespace init identity"));
+            };
             Ok(SandboxChild {
                 child,
                 root,
@@ -367,12 +369,7 @@ mod linux {
         if let Some(request) = &plan.request {
             request.validate()?;
         }
-        if fs::read_dir("/proc/self/task")?.count() != 1 {
-            return Err(Error::absent(
-                "sandbox requires a single thread before Tokio",
-            ));
-        }
-        close_inherited()?;
+        crate::process::prepare_child_process()?;
         match stage {
             "probe-user" => {
                 layer(unshare(CloneFlags::CLONE_NEWUSER), "user namespace")?;
@@ -402,25 +399,6 @@ mod linux {
             host_pid: None,
         })
     }
-    fn close_inherited() -> Result<()> {
-        let entries = fs::read_dir("/proc/self/fd")?
-            .map(|e| e.map(|e| e.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        for name in entries {
-            if let Some(fd) = name
-                .to_str()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|fd| *fd > 2)
-            {
-                // The read_dir descriptor was closed by collection; an EBADF for it is harmless.
-                match unistd::close(fd) {
-                    Ok(()) | Err(nix::errno::Errno::EBADF) => {}
-                    Err(_) => return Err(Error::absent("inherited descriptors")),
-                }
-            }
-        }
-        Ok(())
-    }
     fn keeper(plan: &Plan, raw: &str) -> Result<i32> {
         let executable = std::env::current_exe()?;
         let (uid, gid) = (unistd::getuid().as_raw(), unistd::getgid().as_raw());
@@ -429,9 +407,10 @@ mod linux {
                 CloneFlags::CLONE_NEWUSER
                     | CloneFlags::CLONE_NEWNS
                     | CloneFlags::CLONE_NEWPID
-                    | CloneFlags::CLONE_NEWNET,
+                    | CloneFlags::CLONE_NEWNET
+                    | CloneFlags::CLONE_NEWIPC,
             ),
-            "user/mount/PID/network namespaces",
+            "user/mount/PID/network/IPC namespaces",
         )?;
         layer(fs::write("/proc/self/setgroups", "deny"), "setgroups")?;
         layer(
@@ -699,7 +678,6 @@ mod linux {
             libc::SYS_chroot,
             libc::SYS_unshare,
             libc::SYS_setns,
-            libc::SYS_socket,
             libc::SYS_socketpair,
             libc::SYS_recvmsg,
             libc::SYS_recvmmsg,
@@ -729,6 +707,35 @@ mod linux {
         let arch = layer(std::env::consts::ARCH.try_into(), "seccomp architecture")?;
         let mut rules: BTreeMap<_, Vec<SeccompRule>> =
             denied.into_iter().map(|n| (n, vec![])).collect();
+        // AF_INET/AF_INET6 work only inside the empty network namespace. This leaves loopback
+        // usable for Part B's tool proxy; there is still no veth/default route. Other families
+        // (notably pathname UNIX, netlink, packet and vsock) cannot create a bypass to the host.
+        let socket_rule = layer(
+            SeccompRule::new(vec![
+                layer(
+                    SeccompCondition::new(
+                        0,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::Ne,
+                        libc::AF_INET as u64,
+                    ),
+                    "socket IPv4 condition",
+                )?,
+                layer(
+                    SeccompCondition::new(
+                        0,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::Ne,
+                        libc::AF_INET6 as u64,
+                    ),
+                    "socket IPv6 condition",
+                )?,
+            ]),
+            "socket rule",
+        )?;
+        #[cfg(target_arch = "x86_64")]
+        rules.insert(libc::SYS_socket | 0x4000_0000, vec![socket_rule.clone()]);
+        rules.insert(libc::SYS_socket, vec![socket_rule]);
         let mut clone_rules = Vec::new();
         for flag in [
             libc::CLONE_NEWUSER,

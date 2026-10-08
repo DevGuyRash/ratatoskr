@@ -62,7 +62,7 @@ impl LanService {
 }
 pub struct LanDiscovery {
     daemon: ServiceDaemon,
-    events: mdns_sd::Receiver<ServiceEvent>,
+    events: Option<mdns_sd::Receiver<ServiceEvent>>,
     stopped: bool,
 }
 impl LanDiscovery {
@@ -71,13 +71,15 @@ impl LanDiscovery {
         let events = match daemon.browse(SERVICE_TYPE) {
             Ok(events) => events,
             Err(_) => {
-                let _ = daemon.shutdown();
+                if let Ok(stopped) = daemon.shutdown() {
+                    let _ = stopped.recv_timeout(Duration::from_secs(3));
+                }
                 return Err(Error::absent("mDNS browse"));
             }
         };
         Ok(Self {
             daemon,
-            events,
+            events: Some(events),
             stopped: false,
         })
     }
@@ -92,8 +94,17 @@ impl LanDiscovery {
         if timeout > Duration::from_secs(30) {
             return Err(Error::malformed("mDNS wait bound"));
         }
-        let event = match self.events.recv_timeout(timeout) {
+        let events = self.events.as_ref().ok_or_else(|| {
+            Error::refused(rtk_types::Outcome::TargetUnavailable, "mDNS daemon stopped")
+        })?;
+        let event = match events.recv_timeout(timeout) {
             Ok(e) => e,
+            Err(_) if events.is_disconnected() => {
+                return Err(Error::refused(
+                    rtk_types::Outcome::TargetUnavailable,
+                    "mDNS daemon stopped",
+                ));
+            }
             Err(_) => return Ok(None),
         };
         let ServiceEvent::ServiceResolved(info) = event else {
@@ -118,6 +129,9 @@ impl LanDiscovery {
     }
     fn stop(&mut self) -> Result<()> {
         if !self.stopped {
+            // mdns-sd can block on its bounded browse sender. Disconnect the receiver before
+            // waiting for shutdown so a caller that stopped consuming cannot strand its thread.
+            drop(self.events.take());
             self.daemon
                 .stop_browse(SERVICE_TYPE)
                 .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "stop mDNS browse"))?;

@@ -107,6 +107,8 @@ mod unix {
     /// Read once from the child's private pipe before Tokio. Tokens never appear in argv, env,
     /// configuration, temporary files or Debug. A new seed/token is minted after every restart.
     pub fn read_child_bootstrap(role: ProcessRole) -> Result<ChildBootstrap> {
+        #[cfg(target_os = "linux")]
+        crate::process::prepare_child_process()?;
         let mut input = std::io::stdin().lock();
         let mut entropy = Zeroizing::new([0; 32]);
         input.read_exact(&mut *entropy)?;
@@ -159,11 +161,24 @@ mod unix {
         Ok((registry, token))
     }
 
+    struct RevokeOnDrop {
+        tokens: TokenRegistry,
+        id: rtk_ipc::TokenId,
+    }
+    impl Drop for RevokeOnDrop {
+        fn drop(&mut self) {
+            self.tokens.revoke(self.id);
+        }
+    }
+
     pub struct RoleContext {
         pub role: ProcessRole,
         /// Application traffic has its own authenticated stream so the lifetime monitor can keep
         /// recv pending while a role body waits for work or performs an operation.
         pub channel: AuthenticatedUnixStream,
+        /// This incarnation's private supervisor registry, usable by rtk-wasm's host loop. Never
+        /// replace it with an agent-facing registry or expose it to guest code.
+        pub tokens: TokenRegistry,
         pub cancellation: CancellationToken,
         ready: Option<oneshot::Sender<()>>,
     }
@@ -185,7 +200,11 @@ mod unix {
         F: FnOnce(RoleContext) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let (_, token) = token_from_entropy(bootstrap.entropy)?;
+        let (tokens, token) = token_from_entropy(bootstrap.entropy)?;
+        let _revoke = RevokeOnDrop {
+            tokens: tokens.clone(),
+            id: token.id(),
+        };
         let connect = || {
             rtk_ipc::connect_unix_with_server_uid(
                 &bootstrap.metadata.socket,
@@ -208,6 +227,7 @@ mod unix {
         let work = body(RoleContext {
             role: bootstrap.metadata.role,
             channel,
+            tokens: tokens.clone(),
             cancellation: cancellation.clone(),
             ready: Some(ready),
         });
@@ -216,10 +236,10 @@ mod unix {
         tokio::select! {
             result=&mut work=>return result,
             result=wait_ready=>{result.map_err(|_|Error::refused(Outcome::TargetUnavailable,"role not ready"))?;},
-            _=monitor.recv()=>{cancellation.cancel();return work.await;}
+            _=monitor.recv()=>{tokens.revoke(token.id());cancellation.cancel();return work.await;}
         }
         monitor.send(READY).await?;
-        tokio::select! {result=&mut work=>result,_=monitor.recv()=>{cancellation.cancel();work.await}}
+        tokio::select! {result=&mut work=>result,_=monitor.recv()=>{tokens.revoke(token.id());cancellation.cancel();work.await}}
     }
 
     struct Call {
@@ -268,6 +288,7 @@ mod unix {
             }
         }
         /// Bounded request/reply IPC for the role body. Part B owns the payload's typed schema.
+        /// A lost reply after admission is `outcome-unknown`; requests are never resent on restart.
         pub async fn call(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
             self.check()?;
             if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
@@ -284,7 +305,7 @@ mod unix {
     }
     pub struct Supervisor {
         handles: BTreeMap<ProcessRole, (bool, RoleHandle)>,
-        tasks: JoinSet<()>,
+        tasks: JoinSet<Result<()>>,
         cancel: CancellationToken,
     }
     impl Supervisor {
@@ -293,6 +314,9 @@ mod unix {
             restart: RestartPolicy,
             clock: Arc<dyn Clock>,
         ) -> Result<Self> {
+            if !cfg!(any(target_os = "linux", target_os = "macos")) {
+                return Err(Error::absent("authenticated role IPC construction"));
+            }
             if !plan.executable.is_absolute()
                 || plan.children.is_empty()
                 || plan.children.len() > 32
@@ -364,7 +388,7 @@ mod unix {
             self.cancel.cancel();
             let mut failed = false;
             while let Some(result) = self.tasks.join_next().await {
-                failed |= result.is_err();
+                failed |= !matches!(result, Ok(Ok(())));
             }
             if failed {
                 Err(Error::refused(Outcome::Failed, "supervisor task failed"))
@@ -380,23 +404,38 @@ mod unix {
         }
     }
 
-    struct OwnedChild(Child, i32);
+    struct OwnedChild(Child, Option<i32>);
     impl OwnedChild {
-        async fn stop(&mut self) {
-            self.kill_group();
-            let _ = self.0.start_kill();
-            let _ = self.0.wait().await;
+        async fn stop(&mut self) -> Result<()> {
+            let group_result = self.kill_group();
+            let direct_result = if self.0.id().is_some() {
+                self.0.start_kill()
+            } else {
+                Ok(())
+            };
+            let waited = self.0.wait().await;
+            group_result?;
+            direct_result?;
+            waited?;
+            self.1 = None;
+            Ok(())
         }
-        fn kill_group(&self) {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(self.1),
+        fn kill_group(&self) -> Result<()> {
+            let Some(pid) = self.1 else {
+                return Ok(());
+            };
+            match nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
                 nix::sys::signal::Signal::SIGKILL,
-            );
+            ) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+                Err(error) => Err(Error::Io(std::io::Error::from_raw_os_error(error as i32))),
+            }
         }
     }
     impl Drop for OwnedChild {
         fn drop(&mut self) {
-            self.kill_group();
+            let _ = self.kill_group();
             let _ = self.0.start_kill();
         }
     }
@@ -443,7 +482,7 @@ mod unix {
             .ok_or_else(|| Error::refused(Outcome::Failed, "child PID"))?;
         let mut child = OwnedChild(
             spawned,
-            i32::try_from(pid).map_err(|_| Error::malformed("child PID"))?,
+            Some(i32::try_from(pid).map_err(|_| Error::malformed("child PID"))?),
         );
         let metadata = BootstrapMetadata {
             socket,
@@ -483,7 +522,7 @@ mod unix {
             }),
             result => {
                 tokens.revoke(token.id());
-                child.stop().await;
+                child.stop().await?;
                 match result {
                     Ok(Err(e)) => Err(e),
                     _ => Err(Error::refused(
@@ -521,7 +560,7 @@ mod unix {
         publish: watch::Sender<RoleState>,
         guard: PeerRequired,
         mut calls: mpsc::Receiver<Call>,
-    ) {
+    ) -> Result<()> {
         let mut attempt = 0;
         loop {
             publish.send_replace(RoleState::Starting);
@@ -549,8 +588,11 @@ mod unix {
                         _=&mut monitor=>break,
                         call=calls.recv()=>{
                             let Some(call)=call else {break};
-                            let request=async {session.application.send(&call.payload).await?;session.application.recv().await.map_err(Error::from)};
-                            let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::TargetUnavailable,"role stopping")),_= &mut monitor=>Err(Error::refused(Outcome::TargetUnavailable,"role monitor lost")),r=tokio::time::timeout(CALL_TIMEOUT,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
+                            let request=async {
+                                let exchange=async {session.application.send(&call.payload).await?;session.application.recv().await};
+                                exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
+                            };
+                            let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(CALL_TIMEOUT,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
                             let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
                             let _=call.reply.send(result);if failed {break}
                         }
@@ -564,7 +606,10 @@ mod unix {
             });
             if let Some(mut session) = incarnation.take() {
                 session.tokens.revoke(session.token.id());
-                session.child.stop().await;
+                if let Err(error) = session.child.stop().await {
+                    publish.send_replace(RoleState::Failed(rtk_types::HasOutcome::outcome(&error)));
+                    return Err(error);
+                }
                 drop(session);
             }
             while let Ok(call) = calls.try_recv() {
@@ -578,12 +623,13 @@ mod unix {
             }
             if attempt >= restart.max_restarts {
                 publish.send_replace(RoleState::Failed(Outcome::TargetUnavailable));
-                return;
+                return Ok(());
             }
             let delay = restart.delay(attempt);
             attempt += 1;
             tokio::select! {biased;_=cancel.cancelled()=>break,_=tokio::time::sleep(delay)=>{}}
         }
         publish.send_replace(RoleState::Stopped);
+        Ok(())
     }
 }

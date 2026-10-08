@@ -350,6 +350,8 @@ pub struct PlatformReport {
     pub tier_one: bool,
     pub sc: ClassReport<CustodianClass>,
     pub x: ClassReport<EnforcementClass>,
+    /// Explicit outside-the-gate paths for unconfined declarations (§12.6).
+    pub unmediated_paths: &'static [&'static str],
     pub cc: ClassReport<ControllerSeparation>,
     pub delegate: ClassReport<DelegateClass>,
     pub sc2_unavailable: Option<Unavailable>,
@@ -448,6 +450,16 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
         install,
         tier_one: row.is_some_and(|r| r.tier_one),
         sc,
+        unmediated_paths: if x.class == EnforcementClass::X2 {
+            &[]
+        } else {
+            &[
+                "network outside the gate",
+                "filesystem outside the gate",
+                "process execution outside the gate",
+                "credentials outside the gate",
+            ]
+        },
         x,
         cc,
         delegate,

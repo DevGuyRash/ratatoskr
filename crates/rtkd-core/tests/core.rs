@@ -24,6 +24,17 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     assert_eq!(again.credentials(), config.credentials());
     assert_eq!(again.bounds(), config.bounds());
     assert!(!again.loopback().enabled);
+    let json = serde_json::to_vec(&config).unwrap();
+    assert_eq!(
+        DaemonConfig::from_json(&json).unwrap().credentials(),
+        config.credentials()
+    );
+    assert_eq!(
+        serde_json::from_slice::<DaemonConfig>(&json)
+            .unwrap()
+            .credentials(),
+        config.credentials()
+    );
     std::fs::write(&path, "[bounds]\nkt-max-staleness=\"25h\"\n").unwrap();
     assert_eq!(
         DaemonConfig::load(&path).unwrap_err().outcome(),
@@ -45,6 +56,15 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     );
     let value = ["gh", "p_", &"x".repeat(40)].concat();
     std::fs::write(&path, format!("[credentials]\nprovider=\"{value}\"\n")).unwrap();
+    let invalid_json = serde_json::json!({"loopback":{"enabled":value.clone()}}).to_string();
+    let json_error = serde_json::from_str::<DaemonConfig>(&invalid_json).unwrap_err();
+    assert!(!json_error.to_string().contains(&value));
+    assert!(
+        !DaemonConfig::from_json(invalid_json.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains(&value)
+    );
     let error = DaemonConfig::load(&path).unwrap_err();
     assert_eq!(error.outcome(), Outcome::PolicyDenied);
     assert!(!format!("{error:?} {error}").contains(&value));
@@ -141,6 +161,16 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
         );
         assert_eq!(report.sc.class, CustodianClass::Sc3);
         assert_eq!(report.x.class, EnforcementClass::X1);
+        assert!(
+            report
+                .unmediated_paths
+                .contains(&"network outside the gate")
+        );
+        assert!(
+            report
+                .unmediated_paths
+                .contains(&"process execution outside the gate")
+        );
         assert_eq!(report.cc.class, ControllerSeparation::Cc3);
         assert_eq!(report.delegate.class, DelegateClass::D2);
         assert_eq!(
@@ -157,6 +187,18 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
                 row.platform,
                 Platform::Linux | Platform::MacOs | Platform::Windows
             )
+        );
+        let hardware = classify(
+            &host,
+            ClassContext {
+                controller: ControllerLocation::SameHostHardwareRequested,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hardware.cc.class, ControllerSeparation::Cc3);
+        assert_eq!(
+            hardware.cc2_unavailable.unwrap().outcome,
+            Outcome::CapabilityAbsent
         );
         let remote = classify(
             &host,
@@ -366,6 +408,8 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(64))]
     #[test]
     fn bounded_untrusted_config_and_role_parsers_do_not_panic(input in ".{0,4096}") {
-        let _=DaemonConfig::from_toml(&input);let _=ProcessRole::parse(&[input]);
+        let _=DaemonConfig::from_toml(&input);
+        if let Ok(request)=serde_json::from_str::<rtkd_core::sandbox::SandboxRequest>(&input) {let _=request.validate();}
+        let _=ProcessRole::parse(&[input]);
     }
 }

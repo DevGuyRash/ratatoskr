@@ -40,6 +40,9 @@ impl LoopbackConfig {
             return Err(Error::denied("loopback address or Origin count"));
         }
         for origin in &self.allowed_origins {
+            if secret_shaped(origin) {
+                return Err(Error::denied("secret-shaped Origin"));
+            }
             let url = url::Url::parse(origin).map_err(|_| Error::malformed("Origin allowlist"))?;
             if !matches!(url.scheme(), "http" | "https")
                 || url.origin().ascii_serialization() != *origin
@@ -91,8 +94,8 @@ impl LoopbackDecision {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(try_from = "RawConfig", into = "RawConfig")]
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(into = "RawConfig")]
 pub struct DaemonConfig(RawConfig);
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -110,6 +113,15 @@ struct RawConfig {
 struct AgentConfig {
     wake_tier: WakeTier,
     wake: WakeLevel,
+}
+impl<'de> Deserialize<'de> for DaemonConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = RawConfig::deserialize(deserializer)
+            .map_err(|_| serde::de::Error::custom("invalid daemon configuration fields"))?;
+        Self::try_from(raw).map_err(|error| serde::de::Error::custom(error.to_string()))
+    }
 }
 impl TryFrom<RawConfig> for DaemonConfig {
     type Error = Error;
@@ -136,6 +148,15 @@ impl DaemonConfig {
         let raw: RawConfig = value
             .try_into()
             .map_err(|_| Error::malformed("configuration fields or handle syntax"))?;
+        raw.try_into()
+    }
+    /// JSON API input shares the file validator and suppresses input-bearing serde diagnostics.
+    pub fn from_json(input: &[u8]) -> Result<Self> {
+        if input.len() > MAX_CONFIG {
+            return Err(Error::malformed("configuration size"));
+        }
+        let raw: RawConfig = serde_json::from_slice(input)
+            .map_err(|_| Error::malformed("JSON configuration fields"))?;
         raw.try_into()
     }
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -167,7 +188,12 @@ impl DaemonConfig {
         if self.0.credentials.len() > 128 || self.0.bounds.len() > Param::ALL.len() {
             return Err(Error::malformed("configuration collection bound"));
         }
-        if self.0.credentials.keys().any(|name| !safe_name(name)) {
+        if self
+            .0
+            .credentials
+            .keys()
+            .any(|name| !safe_name(name) || secret_shaped(name))
+        {
             return Err(Error::malformed("credential handle name"));
         }
         if let Some(path) = &self.0.socket_directory
@@ -175,7 +201,8 @@ impl DaemonConfig {
                 || path
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
-                || path.to_string_lossy().chars().any(char::is_control))
+                || path.to_string_lossy().chars().any(char::is_control)
+                || secret_shaped(&path.to_string_lossy()))
         {
             return Err(Error::malformed("socket directory"));
         }
@@ -186,6 +213,7 @@ impl DaemonConfig {
             let url = url::Url::parse(endpoint).map_err(|_| Error::malformed("broker endpoint"))?;
             if !matches!(url.scheme(), "https" | "wss")
                 || url.host_str().is_none()
+                || url.path() != "/"
                 || !url.username().is_empty()
                 || url.password().is_some()
                 || url.query().is_some()

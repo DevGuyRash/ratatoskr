@@ -109,3 +109,45 @@ impl RoleCommand {
         }
     }
 }
+
+/// Called only in a fresh binary entry, before a runtime or key loading. Both role and sandbox
+/// re-execs use this home for inherited-descriptor and parent-lifetime handling.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_child_process() -> Result<()> {
+    use nix::{
+        sys::{
+            prctl,
+            resource::{Resource, setrlimit},
+            signal::Signal,
+        },
+        unistd,
+    };
+    if std::fs::read_dir("/proc/self/task")?.count() != 1 {
+        return Err(Error::absent(
+            "child entry requires one thread before Tokio",
+        ));
+    }
+    let parent = unistd::getppid();
+    prctl::set_pdeathsig(Signal::SIGKILL).map_err(|_| Error::absent("parent lifetime"))?;
+    if unistd::getppid() != parent {
+        return Err(Error::absent("parent exited during child entry"));
+    }
+    setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|_| Error::absent("core dump suppression"))?;
+    let entries = std::fs::read_dir("/proc/self/fd")?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for name in entries {
+        if let Some(fd) = name
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|fd| *fd > 2)
+        {
+            // The descriptor used by read_dir is already closed after collection.
+            match unistd::close(fd) {
+                Ok(()) | Err(nix::errno::Errno::EBADF) => {}
+                Err(_) => return Err(Error::absent("inherited descriptors")),
+            }
+        }
+    }
+    Ok(())
+}
