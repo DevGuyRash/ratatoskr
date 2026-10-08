@@ -139,11 +139,17 @@ mod invariants {
             crate::org::IDENTITY_AUTHORITY_KEY,
             crate::org::ORG_ROOT_COMPROMISE,
             crate::rotation::DEVICE_KEY_ROTATION,
+            crate::org::ORG_NAMESPACE,
+            crate::successor::SUCCESSOR_FROM,
+            crate::successor::SUCCESSOR_TO,
+            crate::principal_key::PRINCIPAL_KEY_CERTIFICATE,
+            crate::principal_key::PRINCIPAL_KEY_DEVICE_APPROVAL,
         ];
         let tags = classes
             .into_iter()
             .map(|class| class.tag())
+            .chain(std::iter::once(crate::principal_key::ROTATION_DOMAIN))
             .collect::<BTreeSet<_>>();
-        assert_eq!(tags.len(), classes.len());
+        assert_eq!(tags.len(), classes.len() + 1);
     }
 }

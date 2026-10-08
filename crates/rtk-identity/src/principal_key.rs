@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{IdentityAuthorityKeyCertificate, IdentityError, KeyMaterial, OrgRoot, Principal};
 
-const ROTATION_DOMAIN: &str = "ratatoskr.identity.principal-key.rotation";
+pub(crate) const ROTATION_DOMAIN: &str = "ratatoskr.identity.principal-key.rotation";
 pub const PRINCIPAL_KEY_CERTIFICATE: StatementClass = StatementClass::new(
     "ratatoskr.identity.principal-key.certificate",
     KeyClass::IdentityAuthority,

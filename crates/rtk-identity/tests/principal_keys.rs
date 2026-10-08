@@ -12,6 +12,9 @@ struct Fixture {
     key: PrincipalSigningKey,
     next: PrincipalSigningKey,
     state: PrincipalKeyState,
+    issuer: SigningKey,
+    authority: IdentityAuthorityKeyCertificate,
+    root: OrgRoot,
 }
 fn fixture() -> Fixture {
     let mut rng = SeededRng::from_u64(806);
@@ -92,6 +95,9 @@ fn fixture() -> Fixture {
         key,
         next,
         state,
+        issuer,
+        authority,
+        root,
     }
 }
 fn signed(f: &Fixture) -> SignedPrincipalKeyRotation {
@@ -174,14 +180,53 @@ fn principal_rotation_requires_old_principal_and_current_device_and_rejects_repl
 
 proptest! {
     #[test]
-    fn untrusted_principal_rotation_cannot_change_state(signature in any::<[u8;64]>(), principal in any::<[u8;16]>(), generation in any::<u64>()) {
+    fn untrusted_principal_rotation_cannot_change_state(index in 0usize..64, delta in 1u8..=255) {
         let mut f = fixture();
         let before = f.state.clone();
         let mut rotation = signed(&f);
-        rotation.statement.principal = PrincipalId::from_bytes(principal);
-        rotation.statement.generation = generation;
+        let mut signature = rotation.device_signature.to_bytes();
+        signature[index] ^= delta;
         rotation.device_signature = Signature::from_bytes(&signature);
         prop_assert!(f.state.apply_rotation(&rotation, &f.principal, at(3), at(3)).is_err());
         prop_assert_eq!(f.state, before);
     }
+}
+
+#[test]
+fn principal_rotation_cannot_use_a_retired_device_signing_key() {
+    let mut f = fixture();
+    let mut rotation = signed(&f);
+    let mut rng = SeededRng::from_u64(812);
+    let replacement = SigningKey::generate(&mut rng, KeyClass::Device);
+    let mut devices = f.principal.devices().clone();
+    devices
+        .apply_device_key_rotation(
+            DeviceKeyRotation::sign(
+                rotation.statement.approving_device,
+                &f.device,
+                replacement.verifying_key(),
+                at(3),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let principal = Principal::from_verified(
+        &Signed::sign(f.principal.credential().clone(), &f.issuer).unwrap(),
+        &f.authority,
+        &f.root,
+        at(4),
+        devices,
+    )
+    .unwrap();
+    assert_eq!(
+        f.state.apply_rotation(&rotation, &principal, at(4), at(4)),
+        Err(IdentityError::SignatureInvalid)
+    );
+    rotation.device_signature = replacement
+        .sign(PRINCIPAL_KEY_DEVICE_APPROVAL, &rotation.statement)
+        .unwrap();
+    f.state
+        .apply_rotation(&rotation, &principal, at(4), at(4))
+        .unwrap();
+    assert_eq!(f.state.key(), f.next.public_key());
 }
