@@ -498,6 +498,23 @@ fn dropbox_screening_authenticates_importer_and_binds_the_actual_mls_message() {
         let mut substituted = screened.clone();
         substituted.ciphertext.push(1);
         assert!(substituted.verify(d, &deposit, &receiver).is_err());
+        // A receiver-signed screen still cannot introduce wake authority. Re-sign both
+        // layers so the independent wake guard is the only reason for refusal.
+        let world = mls::World::new();
+        let device = world.device_for(201, receiver.principal, KeyCustody::PrincipalHeld);
+        let mut wake = screened.clone();
+        wake.header.statement.wake_requested = WakeLevel::Normal;
+        wake.header = device.signer.sign_statement(wake.header.statement).unwrap();
+        wake.receipt.statement.message_digest = rtk_proto::tagged_digest(
+            "ratatoskr.dropbox.message/1",
+            &(&wake.header, &wake.ciphertext),
+        )
+        .unwrap();
+        wake.receipt = device
+            .signer
+            .sign_statement(wake.receipt.statement)
+            .unwrap();
+        assert!(wake.verify(d, &deposit, &receiver).is_err());
         if secret {
             assert_eq!(
                 screened.receipt.statement.origin,
@@ -505,6 +522,24 @@ fn dropbox_screening_authenticates_importer_and_binds_the_actual_mls_message() {
             );
             assert_eq!(screened.receipt.statement.importer, Some(creator()));
             assert!(deposit.open_external(d, &drop_identity()).is_err());
+            let mut wrong_digest = deposit
+                .authorize(&certificate(), &signer())
+                .unwrap()
+                .statement;
+            wrong_digest.digest[0] ^= 1;
+            let wrong_digest = Signed::sign(wrong_digest, &signer()).unwrap();
+            assert!(
+                PreparedDeposit::secret(
+                    d,
+                    &deposit,
+                    &wrong_digest,
+                    &certificate(),
+                    imported_payload(d.expiry),
+                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
+                    |_| Ok(())
+                )
+                .is_err()
+            );
             let mut auth = deposit.authorize(&certificate(), &signer()).unwrap();
             auth.statement.depositor = PrincipalId::from_bytes([99; 16]);
             assert!(
@@ -846,6 +881,16 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             );
             decision.device_code_approved = true;
             let signed = Signed::sign(decision, &authority_key).unwrap();
+            let rogue_root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+            let uncertified = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+                org,
+                authority_key.verifying_key(),
+                NOW,
+                declaration.expiry,
+                &rogue_root,
+            )
+            .unwrap();
+            assert!(ticket::EnrollmentApproval::verify(&signed, &uncertified, &root, NOW).is_err());
             let mut tampered = signed.clone();
             tampered.statement.device = device();
             assert!(
@@ -860,6 +905,34 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             grant
         };
         let consume = grant.consumption_request(device(), &signer()).unwrap();
+        let mut foreign = consume.statement.clone();
+        foreign.device = request.certificate.statement.device;
+        assert!(
+            store
+                .finish_ticket(
+                    Signed::sign(foreign, &key).unwrap(),
+                    request.certificate.statement.clone(),
+                    IpClass::Public,
+                    ready_facts(&facts()),
+                    &broker
+                )
+                .await
+                .is_err()
+        );
+        let mut not_pending = consume.statement.clone();
+        not_pending.redemption.device = DeviceId::from_bytes([99; 16]);
+        assert!(
+            store
+                .finish_ticket(
+                    Signed::sign(not_pending, &signer()).unwrap(),
+                    certificate(),
+                    IpClass::Public,
+                    ready_facts(&facts()),
+                    &broker
+                )
+                .await
+                .is_err()
+        );
         let mut wrong_scope = consume.statement.clone();
         wrong_scope.declaration_digest = [99; 32];
         assert!(
