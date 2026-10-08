@@ -460,21 +460,45 @@ pub struct TierCWrapper {
     artifact: PathBuf,
 }
 
+/// Inputs used to qualify a Tier C wrapper against a signed release listing and trust policy.
+pub struct TierCWrapperInputs<'a> {
+    /// The adapter listing for the harness and its tested envelope.
+    pub listing: TierCListing,
+    /// The installed harness artifact to hash and bind to the listing.
+    pub artifact: &'a Path,
+    /// The threshold-signed release-channel record for the listing.
+    pub release: &'a TestedListing,
+    /// The release signer set trusted by this caller.
+    pub signers: &'a ReleaseSignerSet,
+    /// The release-log witness policy trusted by this caller.
+    pub witnesses: &'a WitnessPolicy,
+    /// The expected release-log origin.
+    pub release_origin: &'a str,
+    /// The release-log transparency key trusted by this caller.
+    pub release_log_key: &'a TransparencyPublicKey,
+    /// The caller's current time for release freshness checks.
+    pub now: Timestamp,
+    /// The maximum accepted age of the witnessed release record.
+    pub max_staleness: DurationMs,
+    /// The wake level supported by the wrapper.
+    pub wake_level: WakeLevel,
+}
+
 impl TierCWrapper {
     /// Trust anchors and policy come from the release-channel configuration, never the listing.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        listing: TierCListing,
-        artifact: impl AsRef<Path>,
-        release: &TestedListing,
-        signers: &ReleaseSignerSet,
-        witnesses: &WitnessPolicy,
-        release_origin: &str,
-        release_log_key: &TransparencyPublicKey,
-        now: Timestamp,
-        max_staleness: DurationMs,
-        wake_level: WakeLevel,
-    ) -> Result<Self, AdapterError> {
+    pub fn new(inputs: TierCWrapperInputs<'_>) -> Result<Self, AdapterError> {
+        let TierCWrapperInputs {
+            listing,
+            artifact,
+            release,
+            signers,
+            witnesses,
+            release_origin,
+            release_log_key,
+            now,
+            max_staleness,
+            wake_level,
+        } = inputs;
         if wake_level == WakeLevel::Interrupt {
             return Err(AdapterError::InterruptNotSupported);
         }

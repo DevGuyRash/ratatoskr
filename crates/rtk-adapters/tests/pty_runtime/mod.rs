@@ -54,18 +54,18 @@ impl Harness {
             signed_at: Timestamp::from_millis(1),
         };
         let qualification = release::qualification(&listing);
-        let wrapper = TierCWrapper::new(
+        let wrapper = TierCWrapper::new(TierCWrapperInputs {
             listing,
-            program,
-            &qualification,
-            &release::signers(),
-            &release::witnesses(),
-            release::ORIGIN,
-            &release::log_key().public_key(),
-            release::NOW,
-            DurationMs::from_hours(1),
-            WakeLevel::Normal,
-        )
+            artifact: &program,
+            release: &qualification,
+            signers: &release::signers(),
+            witnesses: &release::witnesses(),
+            release_origin: release::ORIGIN,
+            release_log_key: &release::log_key().public_key(),
+            now: release::NOW,
+            max_staleness: DurationMs::from_hours(1),
+            wake_level: WakeLevel::Normal,
+        })
         .unwrap();
         let clock = ManualClock::new(Timestamp::from_millis(1));
         let session = wrapper.launch(Arc::new(clock.clone())).unwrap();

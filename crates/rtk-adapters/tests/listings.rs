@@ -21,18 +21,18 @@ fn qualify(
     artifact: &Path,
     record: &TestedListing,
 ) -> Result<TierCWrapper, AdapterError> {
-    TierCWrapper::new(
+    TierCWrapper::new(TierCWrapperInputs {
         listing,
         artifact,
-        record,
-        &release::signers(),
-        &release::witnesses(),
-        release::ORIGIN,
-        &release::log_key().public_key(),
-        release::NOW,
-        DurationMs::from_hours(1),
-        WakeLevel::Normal,
-    )
+        release: record,
+        signers: &release::signers(),
+        witnesses: &release::witnesses(),
+        release_origin: release::ORIGIN,
+        release_log_key: &release::log_key().public_key(),
+        now: release::NOW,
+        max_staleness: DurationMs::from_hours(1),
+        wake_level: WakeLevel::Normal,
+    })
 }
 
 #[test]
@@ -52,18 +52,18 @@ fn logged_release_listing_can_qualify_the_public_wrapper() {
     ));
     assert!(listing.verify_artifact("relative-binary").is_err());
     assert_eq!(
-        TierCWrapper::new(
+        TierCWrapper::new(TierCWrapperInputs {
             listing,
-            artifact.path(),
-            &record,
-            &release::signers(),
-            &release::witnesses(),
-            release::ORIGIN,
-            &release::log_key().public_key(),
-            release::NOW,
-            DurationMs::from_hours(1),
-            WakeLevel::Interrupt,
-        )
+            artifact: artifact.path(),
+            release: &record,
+            signers: &release::signers(),
+            witnesses: &release::witnesses(),
+            release_origin: release::ORIGIN,
+            release_log_key: &release::log_key().public_key(),
+            now: release::NOW,
+            max_staleness: DurationMs::from_hours(1),
+            wake_level: WakeLevel::Interrupt,
+        })
         .unwrap_err()
         .outcome(),
         Outcome::PolicyDenied
@@ -170,18 +170,18 @@ fn forged_unlogged_unwitnessed_and_stale_records_never_qualify() {
             release::NOW
         };
         assert!(
-            TierCWrapper::new(
-                listing.clone(),
-                artifact.path(),
-                &record,
-                &release::signers(),
-                &release::witnesses(),
-                release::ORIGIN,
-                &release::log_key().public_key(),
+            TierCWrapper::new(TierCWrapperInputs {
+                listing: listing.clone(),
+                artifact: artifact.path(),
+                release: &record,
+                signers: &release::signers(),
+                witnesses: &release::witnesses(),
+                release_origin: release::ORIGIN,
+                release_log_key: &release::log_key().public_key(),
                 now,
-                DurationMs::from_hours(1),
-                WakeLevel::Normal,
-            )
+                max_staleness: DurationMs::from_hours(1),
+                wake_level: WakeLevel::Normal,
+            })
             .is_err(),
             "{attack}"
         );
@@ -193,18 +193,18 @@ fn forged_unlogged_unwitnessed_and_stale_records_never_qualify() {
     let mut zero = release::signers();
     zero.threshold = 0;
     assert!(
-        TierCWrapper::new(
-            self::listing(b"artifact"),
-            artifact.path(),
-            &original,
-            &zero,
-            &release::witnesses(),
-            release::ORIGIN,
-            &release::log_key().public_key(),
-            release::NOW,
-            DurationMs::from_hours(1),
-            WakeLevel::Normal,
-        )
+        TierCWrapper::new(TierCWrapperInputs {
+            listing: self::listing(b"artifact"),
+            artifact: artifact.path(),
+            release: &original,
+            signers: &zero,
+            witnesses: &release::witnesses(),
+            release_origin: release::ORIGIN,
+            release_log_key: &release::log_key().public_key(),
+            now: release::NOW,
+            max_staleness: DurationMs::from_hours(1),
+            wake_level: WakeLevel::Normal,
+        })
         .is_err()
     );
 }
