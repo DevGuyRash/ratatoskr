@@ -123,6 +123,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     tx.discard_mls_state()?;
     // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
     facts::put_marks(tx, &facts::Marks::default())?;
+    tx.delete_prefix(kind::SEQ_GENERATION, &[])?;
     facts::resume_burn_feeds(tx)?;
     for mut record in space::all(tx)? {
         if matches!(record.state, SpaceState::Active | SpaceState::Contradicted) {

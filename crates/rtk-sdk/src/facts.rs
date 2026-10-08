@@ -115,8 +115,23 @@ pub(crate) struct Marks {
     pub kt: Option<KtTreeHead>,
     /// When the KT head was obtained from an authoritative source.
     pub kt_at: Option<Timestamp>,
-    /// The highest sequencer generation seen in a verified annotation.
-    pub sequencer_generation: Option<rtk_types::Generation>,
+}
+
+/// The highest sequencer generation seen in a verified annotation of `space`: generations
+/// belong to each space's own sequencer, so one space's succession fences nothing elsewhere.
+pub(crate) fn sequencer_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Option<rtk_types::Generation>> {
+    tx.get(kind::SEQ_GENERATION, space.as_bytes())
+}
+
+pub(crate) fn put_sequencer_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: rtk_types::Generation,
+) -> Result<()> {
+    tx.put(kind::SEQ_GENERATION, space.as_bytes(), &generation)
 }
 
 const MARKS: &[u8] = b"marks";

@@ -66,7 +66,7 @@ fn high_water(ctx: &Ctx<'_>, space: SpaceId) -> Result<HighWaterMarks> {
     let marks = facts::marks(ctx.tx)?;
     let record = space::find(ctx.tx, space)?;
     Ok(HighWaterMarks {
-        sequencer_generation: marks.sequencer_generation,
+        sequencer_generation: facts::sequencer_generation(ctx.tx, space)?,
         policy_generation: record.map(|r| r.policy.generation),
         burn_feed_head: marks.burn.map(|(head, _)| head),
         revocation_feed_head: marks.revocation.map(|(head, _)| head),
@@ -84,7 +84,7 @@ fn export(
     let record = space::load(ctx.tx, space)?;
     let marks = facts::marks(ctx.tx)?;
     let stamp = FreshnessStamp {
-        sequencer_generation: marks.sequencer_generation.unwrap_or(Generation(0)),
+        sequencer_generation: facts::sequencer_generation(ctx.tx, space)?.unwrap_or(Generation(0)),
         policy_generation: record.policy.generation,
         burn_feed_head: marks.burn.map_or_else(zero_head, |(head, _)| head),
         revocation_feed_head: marks.revocation.map_or_else(zero_head, |(head, _)| head),

@@ -86,6 +86,7 @@ pub(crate) mod kind {
     pub const RECONCILIATION: &str = "reconciliation";
     pub const CONTRADICTION: &str = "contradiction";
     pub const REGISTER_INDEX: &str = "register-index";
+    pub const SEQ_GENERATION: &str = "seq-generation";
 }
 
 /// `space ‖ seq` as an order-preserving key.
@@ -235,6 +236,16 @@ impl Tx<'_> {
         self.tx.execute(
             "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
             params![kind, key],
+        )?;
+        Ok(())
+    }
+
+    /// Delete every record of `kind` whose key starts with `prefix`.
+    pub(crate) fn delete_prefix(&self, kind: &str, prefix: &[u8]) -> Result<()> {
+        let len = i64::try_from(prefix.len()).map_err(|_| SdkError::Invalid("prefix"))?;
+        self.tx.execute(
+            "DELETE FROM sdk_records WHERE kind=?1 AND substr(key,1,?2)=?3",
+            params![kind, len, prefix],
         )?;
         Ok(())
     }

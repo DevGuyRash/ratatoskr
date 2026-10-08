@@ -583,7 +583,7 @@ fn process_delivery(
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
     let record = space::load(ctx.tx, statement.space)?;
-    observe_generation(ctx.tx, statement.generation)?;
+    observe_generation(ctx.tx, statement.space, statement.generation)?;
     let quiet = DeliveryReport {
         message,
         receipts: Vec::new(),
@@ -614,20 +614,20 @@ fn own_delivery(
     Ok(())
 }
 
-/// A sequenced item from an older sequencer generation than this endpoint has seen is fenced;
-/// a newer one raises the sequencer-generation high-water mark (§18.2, §5.1).
-fn observe_generation(tx: &Tx<'_>, generation: rtk_types::Generation) -> Result<()> {
-    let mut marks = facts::marks(tx)?;
-    if let Some(high) = marks.sequencer_generation {
+/// A sequenced item from an older generation of its space's sequencer than this endpoint has
+/// seen is fenced; a newer one raises that space's high-water mark (§18.2, §5.1). Generations
+/// are per space: each space has its own sequencer.
+fn observe_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: rtk_types::Generation,
+) -> Result<()> {
+    let high = facts::sequencer_generation(tx, space)?;
+    if let Some(high) = high {
         rtk_delivery::accept_generation(high, generation)
             .map_err(|e| SdkError::Outcome(e.outcome()))?;
     }
-    marks.sequencer_generation = Some(
-        marks
-            .sequencer_generation
-            .map_or(generation, |g| g.max(generation)),
-    );
-    facts::put_marks(tx, &marks)
+    facts::put_sequencer_generation(tx, space, high.map_or(generation, |g| g.max(generation)))
 }
 
 /// Record the broker's acceptance of an outbox entry: the message joins the history, a commit
@@ -648,7 +648,7 @@ pub(crate) fn accept_entry(
     if statement.header_digest != header.digest()? || statement.space != entry.space {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
-    observe_generation(ctx.tx, statement.generation)?;
+    observe_generation(ctx.tx, statement.space, statement.generation)?;
     let message = statement.message_ref();
     let identity = ctx.identity()?;
     let mls = match &entry.state {
