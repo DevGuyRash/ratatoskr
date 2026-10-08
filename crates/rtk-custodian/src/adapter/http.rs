@@ -6,7 +6,7 @@
 //! DNS answer validated, pinned address, no redirects, size and time caps) and places the
 //! credential in the one header the manifest names. A response that is not 2xx JSON matching
 //! the operation's generated projection becomes the one fixed typed error; raw error bodies
-//! never return. The generated HTTP adapters call [`plan`] and [`finish`]; a build with the
+//! never return. The generated HTTP adapters call `plan` and `finish`; a build with the
 //! framework but no HTTP adapter schema leaves them unused.
 #![allow(dead_code)]
 use super::schema::{fixed_error, outside};

@@ -1,0 +1,35 @@
+# rtk-custodian
+
+The sealed-secret custodian (PRD §7.11, §10.6, §15.1, §17.5, §22.3, §22.8, §25 E1/F2, Appendices F and G). It is the only crate that can name a secret's value: the value type is private, zeroized on drop, and implements neither `Debug`, `Display`, `Clone` nor serialization. Everything outside holds a `SecretHandle`, and no raw sign, MAC or decrypt API exists for a secret. Every decision comes from `rtk-secrets` (budgets, slices, carry, leakage ledgers and Q_L, twin gating, CI-4′ releases, passports, policy verification, V epochs and the anchored head); this crate persists their state, performs the I/O they authorize, and places credentials itself.
+
+## Assembly
+
+`Custodian::open(CustodianConfig)` opens or creates the state and runs before anything is served:
+
+- `store`: `StoreConfig::Sqlite(path)` (WAL, `synchronous=FULL`) or, with the `postgres` feature, `StoreConfig::Postgres(pool)`. Every commit is one database transaction that compare-and-sets the anchored head's sequence and fencing token; a custodian whose view is stale gets `fenced` and halts.
+- `key_store`: the platform key store (the §4.4 key file). It holds the key that wraps the custodian's seeds, and its monotonic counter is advanced after every commit, so a database restored behind it is detected at the next start: every partitioned slice held here is discarded and charged uses are refused with `bound-violated:Q_L`.
+- `clock`, `rng`, `compute` (CPU-bound cryptography runs on the `ComputePool`), `network` (`NetworkConfig`: the operator's `rtk-net` policy, resolver and trust roots; `None` refuses network uses with `capability-absent`), `conformance` (the platform classifier's verified construction facts and this build's digest), `cells` (`CellBackend::Unavailable` in every production build: veiled uses are `capability-absent`), `gate_minted_lifetime`, and `reviewed_adapters` (adapters with a recorded independent review; empty means every adapter is `unreviewed`).
+
+Opening also settles a charged release a crash left open (committed as `sealed` if it never committed, its reservation kept: over-charge, never under-charge) before any use runs.
+
+`rtkd custodian` runs `serve::serve(custodian, ServeConfig, shutdown)`: the ingest socket (local creator) and the use socket (the gate), each an `rtk-ipc` listener checking the peer UID and a per-client token on every connection and the token's liveness on every call. One task per connection, owned by a `JoinSet` that shutdown cancels, at most `MAX_CONNECTIONS`. The supervisor binds each ingest token to its creating principal with `CreatorTokens::bind`.
+
+## Ingest (the local creator)
+
+`rtk secret put` calls `serve::put_secret`: the metadata frame, then the value in frames of at most 64 KiB, straight to the custodian; the endpoint never receives it. Every import enters the uniform pending-activation state (CI-3′) and becomes usable only through `Activate`, the creator's ceremony confirmed on a separated device; an import that joined an existing lineage answers `NeedsPolicy` and is completed with `Finalize`. `generate` creates the value inside the custodian (Ed25519 keys, tokens, MAC keys) and returns only a public part. `exchange` redeems an OAuth authorization code at the issuer through the network policy, optionally with a twin; it is an E3 effect bound to the endpoint's journaled `ext_key` before the issuer is called, its answer is stored for a retry, and a code that may have been sent is never redeemed again. Imported and exchanged values take H = min(declared, estimated). Every path records its creation path and importer.
+
+## The use API (the gate)
+
+`accept` takes a received `secret` message: S1 carry and S2 delivery (the envelope opens only at its own custodian and only with the policy it was sealed for), imports from another device (registered here and activated by the creator's ceremony in `AcceptFacts::activation`), relayed children (their relay certificates and leakage grant verified against KT keys), and rotations (R-CONT keeps the lineage; an independent replacement freezes the old one; an older generation is `epoch-stale`).
+
+`use_secret` runs the eight-step pipeline: `rtk_secrets::UseState::admit` against committed state under the commit lock, with the passport tombstone, the count debit, the leakage reservation and any E2/E3 binding committed before anything is sent. An E2/E3 operation needs `UseEffect::Journaled`; the use is bound to its `ext_key`, so a retry of the same effect epoch resumes without a second spend: a finished use answers its stored result, an E2 call is made again with the same key, a call that failed before sending is made again, and an E3 call that may have started is `outcome-unknown`. Bound adapters build the whole request or object; the custodian places the credential (header, basic auth) or signs, MACs or decrypts. MRA-2 reads run twin-gated; charged predicates and veiled runs release one fixed-length symbol through CI-4′ at their scheduled slot; other outputs are scrubbed (advisory) before they return. Every admitted use and admission refusal is a signed use-ledger entry.
+
+`relay` durably moves uses and leakage bits to the recipient's custodian before re-sealing the value there with the child policy the relayer's endpoint built (it must intersect the parent and name its one slice). `revoke`, `burn`, `explain` (with the rotate-at-source advice in the PRD's words), `ledger`, `register_cell`/`destroy_cell` and `statement` (the signed §25 F2 conformance statement) complete it.
+
+## Adapters
+
+`adapters/*.toml` declare each adapter's closed operation set, typed parameters, credential placement and projection; `build.rs` generates the manifest, parameter and projection types, and the HTTP adapters. Built here: `acme-http` (Appendix G's fixture, feature `adapter-reference`, never in rtkd), `git-commit`, `sshsig`, `jwt`, `webhook-v1a`, `webhook-v1` and `webhook-verify` (feature `adapter-crypto`), `age-decrypt`, `hpke-decrypt` and `openpgp-decrypt` (feature `adapter-decrypt`). Every schema is `unreviewed`: until a review is recorded (`reviewed_adapters`), its uses are admitted only as reveal-equivalent MRA-4 with the creator's controller grant and are never labeled opaque. `Custodian::adapters` reports each adapter's evidence and every §25 E1 queue position; the queue's adapters are not built in this pass and their tools fall back to labeled pass-through. `adapter::harness::check_reflection` runs an operation against a destination fake under two credentials and reports reflecting fields.
+
+## Not in this build
+
+The egress sidecar and pass-through substitution, the credential proxy, the AWS, SSH, PostgreSQL, git-over-HTTPS, registry and LLM adapters, and the remote custodian are pass 2; the hypervisor-backed T-CELL is not built on any host (veiled use is `capability-absent`). The bootstrap V is one operator-run verifier inside the custodian, so rollback resistance and Q_L against the operator are unavailable, and the handle says so.

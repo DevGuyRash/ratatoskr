@@ -11,7 +11,7 @@
 //! `cell-test-backend` feature adds an in-process stand-in that enforces the same channel
 //! contract for tests; it is not T-CELL and rtkd never enables it.
 //!
-//! Every value-dependent observation leaves through [`Custodian::charged_release`]: reserve the
+//! Every value-dependent observation leaves through `Custodian::charged_release`: reserve the
 //! full worst-case charge against every lineage in Λ, persist the reservation and the delivery
 //! barrier, compute, commit the debit and the fixed-length observable under a one-shot V
 //! authorization, persist, and only then emit it at its scheduled bucket boundary.

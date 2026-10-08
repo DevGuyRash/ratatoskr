@@ -2,10 +2,45 @@
 //!
 //! PRD: §7.11 (sealed secrets: envelopes, custodian key, handle, use policy, MRA classes, twin
 //! gating, cells, quantitative opacity, CI-1′–CI-5, R-CONT/R-IND′, budgets, `secret.use`,
-//! relay, lifecycle), §10.6 (secret use and exchange boundaries), §14.3 (credential proxy),
-//! §15.1 (custodian concurrency), §17.5 (credential routing, adapter priority, remote
-//! custodian), §22.3 and §22.8 (adapter evidence, typed secrets and adapters), §24 T35, §25 E1
-//! and F2, Appendices F and G.
+//! relay, lifecycle), §10.6 (secret use and exchange boundaries), §15.1 (custodian
+//! concurrency), §17.5 (credential routing, adapter priority), §22.3 and §22.8 (adapter
+//! evidence, typed secrets and adapters), §24 T35, §25 E1 and F2, Appendices F and G.
+//!
+//! This crate is the only one that can name a secret's value: the value type is private to it,
+//! zeroized on drop, and implements neither `Debug`, `Display`, `Clone` nor serialization.
+//! Everything outside holds a `SecretHandle`. Every decision (budgets, ledgers, Q_L, twins,
+//! releases, passports, policy verification, V epochs) comes from `rtk-secrets`; this crate
+//! persists their state, performs the I/O they authorize, and places credentials itself.
+//!
+//! Public API for the daemon and pass 2:
+//! - [`Custodian::open`] with a [`CustodianConfig`] (store, key store, clock, network, compute
+//!   pool, conformance facts, cell backend, RNG, reviewed adapters). `rtkd custodian` runs
+//!   [`serve::serve`] with a [`serve::ServeConfig`]: the ingest socket for the local creator
+//!   and the use socket for the gate, both over `rtk-ipc`.
+//! - Ingest ([`Custodian::put`], [`Custodian::generate`], [`Custodian::exchange`],
+//!   [`Custodian::activate`], [`Custodian::finalize`]) answer [`protocol::IngestAnswer`]; the
+//!   CLI streams a value with [`serve::put_secret`].
+//! - Gate calls ([`protocol::GateCall`]): [`Custodian::accept`], [`Custodian::register_cell`],
+//!   [`Custodian::destroy_cell`], [`Custodian::use_secret`], [`Custodian::relay`],
+//!   [`Custodian::revoke`], [`Custodian::burn`], [`Custodian::explain`],
+//!   [`Custodian::ledger`], [`Custodian::statement`].
+//! - Adapters: the [`adapter::BoundAdapter`] trait with [`adapter::CredentialPlacement`],
+//!   schema-generated from `adapters/*.toml` (`build.rs`), feature-gated; the evidence registry
+//!   ([`Custodian::adapters`]) and the reflection-declaration harness ([`adapter::harness`]).
+//! - Keys and evidence: [`keys::CustodianKeys`] (backup only on opt-in), the conformance
+//!   statement ([`conformance`]), and veiled-use availability ([`CellBackend`]).
+//!
+//! The value type cannot be named outside this crate:
+//!
+//! ```compile_fail
+//! use rtk_custodian::value::SecretValue;
+//! ```
+//!
+//! Features: `adapter-http` (the HTTP framework), `adapter-reference` (Appendix G's `acme-http`
+//! fixture, never enabled in rtkd), `adapter-crypto` (git commit, sshsig, JWT, Standard
+//! Webhooks signing and verify-mac), `adapter-decrypt` (age, HPKE, OpenPGP), `postgres` (the
+//! state store on PostgreSQL) and `cell-test-backend` (an in-process stand-in for the veiled
+//! cell, for tests only). The default build has none of them.
 #![forbid(unsafe_code)]
 
 mod accept;
