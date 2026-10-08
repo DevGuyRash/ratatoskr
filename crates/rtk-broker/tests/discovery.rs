@@ -26,6 +26,7 @@ use rtk_types::{Discoverability, DurationMs, Generation, Outcome, Seq, SpaceId, 
 on_both! {
     the_directory_lists_only_what_a_right_holder_listed => directory;
     principals_list_themselves_with_declared_availability => availability;
+    principal_cards_are_rebuilt_from_journals_without_the_primary => card_restore;
     a_principal_lists_and_unlists_again_and_its_listing_survives_restarts => relisting;
     a_card_published_through_a_crash_is_listed_after_it => card_through_crash;
     join_requests_are_rate_limited_per_identity_and_org => join_requests;
@@ -298,6 +299,56 @@ fn principal_card(id: &Identity, version: u64, tier: WakeTier, name: &str) -> Si
 /// carries only the wake tier class; a second availability change inside an hour is refused
 /// and succeeds after it (T-DIR-4); starting and stopping the agent changes nothing published
 /// (T-DIR-5); unlisting removes the card.
+async fn card_restore(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    for version in 1..=2 {
+        open_or_refusal::<CardAck>(
+            &client
+                .call(&CardPublish {
+                    card: principal_card(&id, version, WakeTier::D, "Recovered"),
+                })
+                .await,
+        )
+        .unwrap();
+    }
+    client.close().await;
+    broker.stop().await;
+    let backup = Stores::named(&env, "empty-backup").await;
+    let stores = Stores {
+        primary: backup.primary,
+        ..Stores::main(&env)
+    };
+    let broker = env
+        .start_with(&stores, env.seed, Start::default(), None)
+        .await;
+    let listed = search(&Https::new(broker.addr, &env.ca), "recovered").await;
+    assert_eq!(
+        listed.len(),
+        1,
+        "the journal must rebuild the card without the original primary"
+    );
+    assert_eq!(
+        listed[0].statement.version, 2,
+        "card updates are replayable too"
+    );
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    assert!(
+        retry_after(
+            &client
+                .call(&CardPublish {
+                    card: principal_card(&id, 3, WakeTier::A, "Recovered"),
+                })
+                .await
+        )
+        .is_some(),
+        "restore preserves the availability rate history"
+    );
+    client.close().await;
+    broker.stop().await;
+}
+
 async fn availability(env: Env) {
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
     let broker = env
@@ -471,8 +522,7 @@ async fn relisting(env: Env) {
 }
 
 /// A broker process that dies right after a listing's durable journal append (before applying
-/// it) lists the principal with its card once restarted: the card was stored before the
-/// listing committed, so the replay finds it (JNL-19-STARTUP-REPAIR).
+/// it) lists the principal with its journaled card once restarted (JNL-19-STARTUP-REPAIR).
 async fn card_through_crash(env: Env) {
     let state = env.path("broker");
     let config = write_config(&env, &state, "");

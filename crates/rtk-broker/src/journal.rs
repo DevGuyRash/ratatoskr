@@ -44,6 +44,27 @@ use serde::{Deserialize, Serialize};
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::{decode, encode, state_key};
 
+/// Broker data needed to replay an authority event from the journal alone. Core events that
+/// need no supplement retain their original wire encoding; earlier entries remain readable.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct AuthorityData {
+    pub(crate) card: Option<crate::authority::StoredCard>,
+    pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AuthorityRecord {
+    event: AuthorityEvent,
+    data: AuthorityData,
+}
+
+pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, AuthorityData)> {
+    match decode::<AuthorityRecord>(body) {
+        Ok(record) => Ok((record.event, record.data)),
+        Err(_) => Ok((AuthorityEvent::from_body(body)?, AuthorityData::default())),
+    }
+}
+
 /// Whether the broker serves, and what it refuses (§19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -286,6 +307,21 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
     {
+        self.commit_authority_data(lease, event, key, AuthorityData::default(), validate)
+            .await
+    }
+
+    pub(crate) async fn commit_authority_data<V>(
+        &self,
+        lease: SequencerLease,
+        event: &AuthorityEvent,
+        key: rtk_proto::DedupKey,
+        data: AuthorityData,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    {
         self.require_serving()?;
         let scope = event.scope();
         self.settle(scope).await?;
@@ -296,7 +332,14 @@ where
             .applied_head(JournalKind::Authority, scope)
             .await?
             .position;
-        let body = event.to_body()?;
+        let body = if data.card.is_none() && data.credential.is_none() {
+            event.to_body()?
+        } else {
+            encode(&AuthorityRecord {
+                event: event.clone(),
+                data,
+            })?
+        };
         let outcome = match rtk_store::commit_journal_first(
             &self.primary,
             &self.authority,
@@ -827,7 +870,17 @@ fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
 /// The authority apply handler: derive the primary's view from one committed entry.
 fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
     Box::pin(async move {
-        let event = AuthorityEvent::from_body(entry.body()).map_err(store_invalid)?;
+        let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+        if let Some(card) = data.card {
+            tx.put(card_key(), store_encode(&card)?).await?;
+        }
+        if let Some(credential) = data.credential {
+            tx.put(
+                crate::authority::credential_key(),
+                store_encode(&credential)?,
+            )
+            .await?;
+        }
         match &event {
             AuthorityEvent::Revocation { target, at, .. } => {
                 let key = match target {

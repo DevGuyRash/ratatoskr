@@ -160,15 +160,13 @@ async fn scenario(env: Env) {
     broker.stop().await;
 }
 
-/// A revocation of a homed principal whose application failed after its append reaches a peer
-/// that links up afterwards (§18.6): the principal's credential, which the peer needs to check
-/// its org, was kept with the scope before the revocation committed, so the replay to the peer
-/// does not skip it.
+/// A revocation committed through an apply failure still reaches a peer after restoring an
+/// older primary (§18.6, §19). The credential required for federation comes from the journal.
 async fn revocation_through_a_failed_apply(env: Env) {
     use common::peers::{PeerCa, Site, wait_peered};
     let ca = PeerCa::new();
     let b_org = Org::new(false);
-    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let mut a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
     let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
     let options = || Start {
         trust: Some(vec![env.org.anchor.clone(), b_org.anchor.clone()]),
@@ -203,6 +201,20 @@ async fn revocation_through_a_failed_apply(env: Env) {
         "committed, and applied once the journal could be"
     );
 
+    laptop.close().await;
+    a.stop().await;
+    let backup = Stores::named(&env, "revocation-backup").await;
+    a_site.stores.primary = backup.primary;
+    let a = a_site
+        .start(&env, vec![b_site.as_peer(&ca)], options())
+        .await;
+    assert_eq!(
+        Client::establish(a.addr, &env.ca, &phone_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied),
+        "the journal reconstructs revocation state in an older primary"
+    );
     let b = b_site
         .start(&env, vec![a_site.as_peer(&ca)], options())
         .await;
@@ -227,7 +239,6 @@ async fn revocation_through_a_failed_apply(env: Env) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    laptop.close().await;
     a.stop().await;
     b.stop().await;
 }

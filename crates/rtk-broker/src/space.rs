@@ -2203,7 +2203,7 @@ where
             let mut last = from;
             for entry in entries.iter().take_while(|e| e.position() <= applied) {
                 last = entry.position();
-                let notice = match rtk_proto::AuthorityEvent::from_body(entry.body())? {
+                let notice = match crate::journal::authority_record(entry.body())?.0 {
                     rtk_proto::AuthorityEvent::PolicyGeneration { policy, .. } => {
                         Some(Notice::Policy(Box::new(decode(&policy)?)))
                     }

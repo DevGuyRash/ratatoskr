@@ -9,9 +9,7 @@
 use std::sync::Arc;
 
 use rtk_proto::{AuthorityEvent, CardSubject, RevocationTarget, Scope, VisibilityTarget};
-use rtk_store::{
-    ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, SequencerLease,
-};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencerLease};
 use rtk_types::{Discoverability, DurationMs, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -100,10 +98,18 @@ where
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
     let lease = scope_lease(shared, scope).await?;
-    remember_credential(shared, scope, lease, &caller.credential).await?;
     let outcome = shared
         .journals
-        .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+        .commit_authority_data(
+            lease,
+            &event,
+            event.dedup_key()?,
+            crate::journal::AuthorityData {
+                credential: Some(caller.credential.clone()),
+                ..Default::default()
+            },
+            |_| Box::pin(async { Ok(()) }),
+        )
         .await?;
     // Committed and applied: now enforce. Its sessions end and its sends are denied until the
     // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
@@ -117,32 +123,8 @@ where
 
 /// The state key of the credential of the principal a scope's authority events are about
 /// (which names its org).
-fn credential_key() -> rtk_proto::DedupKey {
+pub(crate) fn credential_key() -> rtk_proto::DedupKey {
     crate::wire::state_key("credential", &[])
-}
-
-/// Keep the principal's credential with its scope before an event about it commits: a peer
-/// takes a homed principal's revocation only with the credential showing its org (§18.6), and
-/// a revocation's journal entry has no room for it, so it must already be stored when the entry
-/// is applied, by the commit or by a replay after a crash.
-async fn remember_credential<P, J>(
-    shared: &Shared<P, J>,
-    scope: Scope,
-    lease: SequencerLease,
-    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
-) -> BrokerResult<()>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let mut tx = shared
-        .journals
-        .primary
-        .begin_apply(JournalKind::Authority, scope, Some(lease))
-        .await?;
-    tx.put(credential_key(), encode(credential)?).await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 /// Enforce a committed revocation: the revoked device's (or principal's) sessions end, proxied
@@ -212,10 +194,18 @@ where
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
     let lease = scope_lease(shared, scope).await?;
-    remember_credential(shared, scope, lease, credential).await?;
     shared
         .journals
-        .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+        .commit_authority_data(
+            lease,
+            &event,
+            event.dedup_key()?,
+            crate::journal::AuthorityData {
+                credential: Some(credential.clone()),
+                ..Default::default()
+            },
+            |_| Box::pin(async { Ok(()) }),
+        )
         .await?;
     enforce(shared, sessions, &target);
     tracing::info!("a peer's revocation committed and enforced");
@@ -270,10 +260,10 @@ where
                 break;
             };
             for entry in entries {
-                if let Ok(event @ AuthorityEvent::Revocation { .. }) =
-                    AuthorityEvent::from_body(entry.body())
+                if let Ok((event @ AuthorityEvent::Revocation { .. }, data)) =
+                    crate::journal::authority_record(entry.body())
                 {
-                    events.push((credential.clone(), event));
+                    events.push((data.credential.unwrap_or_else(|| credential.clone()), event));
                 }
             }
             position = last + 1;
@@ -383,27 +373,6 @@ fn visibility_event_key(event: &AuthorityEvent, version: u64) -> BrokerResult<rt
     )?))
 }
 
-/// Store the principal's card record (not an authority event: its listing is).
-async fn store_card<P, J>(
-    shared: &Shared<P, J>,
-    scope: Scope,
-    lease: SequencerLease,
-    record: Vec<u8>,
-) -> BrokerResult<()>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let mut tx = shared
-        .journals
-        .primary
-        .begin_apply(JournalKind::Authority, scope, Some(lease))
-        .await?;
-    tx.put(card_key(), record).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// Show `principal`'s current listing in the directory, from the derived state (nothing while
 /// that cannot be read).
 async fn relist<P, J>(shared: &Shared<P, J>, principal: rtk_types::PrincipalId)
@@ -422,7 +391,7 @@ where
 
 /// Publish or update the caller's own card. A first publication (or one after unlisting) lists
 /// the principal: not for a probationary identity (§13.3), within the card-creation rate per
-/// identity and org, as a visibility change committed journal-first after the card is stored.
+/// identity and org, as a visibility change committed journal-first together with the card and its availability history.
 /// Every publication needs a higher version than the last (an identical resubmission is a
 /// retry), and the declared availability may change at most once an hour, unlisting
 /// notwithstanding; nothing on the card tracks whether the agent runs.
@@ -478,17 +447,14 @@ where
         }
         None => now,
     };
-    let record = encode(&StoredCard {
-        card: card.clone(),
-        availability_changed_at,
-    })?;
-    let lease = scope_lease(shared, scope).await?;
-    let position = if visibility == Discoverability::Listed {
-        if !retry {
-            store_card(shared, scope, lease, record).await?;
-        }
-        None
-    } else {
+    if retry && visibility == Discoverability::Listed {
+        return Ok(CardAck {
+            version: statement.version,
+            position: None,
+        });
+    }
+    let listing = visibility != Discoverability::Listed;
+    if listing {
         if caller.probationary {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -505,31 +471,34 @@ where
                 retry_after: DurationMs::from_millis(shared.rates.card_creation.per_ms),
             });
         }
-        let event = AuthorityEvent::VisibilityChange {
-            target: VisibilityTarget::Principal(caller.principal),
-            visibility: Discoverability::Listed,
-        };
-        let key = visibility_event_key(&event, statement.version)?;
-        if shared.journals.holds(scope, key).await? {
-            // This version was listed and has since been unlisted: listing again takes a new
-            // version.
-            return Err(BrokerError::refused(Outcome::PolicyInputStale));
-        }
-        // The card is stored first, so the listing finds it when its journal entry is applied,
-        // by this commit or by a replay after a crash.
-        if !retry {
-            store_card(shared, scope, lease, record).await?;
-        }
-        let committed = shared
-            .journals
-            .commit_authority_keyed(lease, &event, key, |_| Box::pin(async { Ok(()) }))
-            .await;
-        match committed {
-            Ok(outcome) => Some(ack(&outcome).position),
-            Err(error) => {
-                relist(shared, caller.principal).await;
-                return Err(error);
-            }
+    }
+    let event = AuthorityEvent::VisibilityChange {
+        target: VisibilityTarget::Principal(caller.principal),
+        visibility: Discoverability::Listed,
+    };
+    let key = visibility_event_key(&event, statement.version)?;
+    if listing && shared.journals.holds(scope, key).await? {
+        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+    }
+    let lease = scope_lease(shared, scope).await?;
+    // The card and rate history travel in the same durable append as the listing. An older
+    // primary can reconstruct both; an unsuccessful append changes neither.
+    let data = crate::journal::AuthorityData {
+        card: Some(StoredCard {
+            card: card.clone(),
+            availability_changed_at,
+        }),
+        ..Default::default()
+    };
+    let position = match shared
+        .journals
+        .commit_authority_data(lease, &event, key, data, |_| Box::pin(async { Ok(()) }))
+        .await
+    {
+        Ok(outcome) => listing.then_some(ack(&outcome).position),
+        Err(error) => {
+            relist(shared, caller.principal).await;
+            return Err(error);
         }
     };
     let version = statement.version;
