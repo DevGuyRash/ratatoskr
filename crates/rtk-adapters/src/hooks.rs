@@ -78,11 +78,7 @@ fn install_json_hooks(path: PathBuf) -> Result<HookChange, AdapterError> {
                     ));
                 }
                 if hook.get("command").and_then(Value::as_str) == Some(INBOX_HOOK_COMMAND) {
-                    if !is_our_hook(hook)
-                        || !entry
-                            .get("matcher")
-                            .is_none_or(|matcher| matches!(matcher.as_str(), Some("" | "*")))
-                    {
+                    if !is_our_hook(hook) || !is_unrestricted_group(entry) {
                         return Err(AdapterError::InvalidConfiguration(
                             "existing inbox hook conflicts with the synchronous context hook",
                         ));
@@ -149,6 +145,9 @@ fn uninstall_json_hooks(path: PathBuf) -> Result<HookChange, AdapterError> {
                 }
             }
             entries.retain_mut(|entry| {
+                if !is_unrestricted_group(entry) {
+                    return true;
+                }
                 let has_metadata = entry.as_object().is_some_and(|group| group.len() > 1);
                 let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
                     return true;
@@ -180,6 +179,12 @@ fn is_our_hook(hook: &Value) -> bool {
     hook.as_object().is_some_and(|handler| handler.len() == 2)
         && hook.get("type").and_then(Value::as_str) == Some("command")
         && hook.get("command").and_then(Value::as_str) == Some(INBOX_HOOK_COMMAND)
+}
+
+fn is_unrestricted_group(entry: &Value) -> bool {
+    entry
+        .get("matcher")
+        .is_none_or(|matcher| matches!(matcher.as_str(), Some("" | "*")))
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, AdapterError> {

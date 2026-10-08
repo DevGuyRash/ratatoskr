@@ -208,6 +208,13 @@ fn removal_only_owns_the_handlers_this_build_installs() {
             .as_array_mut()
             .unwrap()
             .push(json!({"matcher":"mine","hooks":[]}));
+        document["hooks"]["SessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "matcher":"startup",
+                "hooks":[{"type":"command","command":INBOX_HOOK_COMMAND}]
+            }));
         document["hooks"]["Stop"] =
             json!([{"hooks":[{"type":"command","command":INBOX_HOOK_COMMAND}]}]);
         document["hooks"]["UserPromptSubmit"]
@@ -221,7 +228,8 @@ fn removal_only_owns_the_handlers_this_build_installs() {
             after["hooks"]["SessionStart"],
             json!([
                 {"hooks":[{"type":"command","command":"user-hook"}]},
-                {"matcher":"mine","hooks":[]}
+                {"matcher":"mine","hooks":[]},
+                {"matcher":"startup","hooks":[{"type":"command","command":INBOX_HOOK_COMMAND}]}
             ])
         );
         assert_eq!(after["hooks"]["Stop"], document["hooks"]["Stop"]);
