@@ -20,6 +20,7 @@ fn published_registry_is_unique_and_excludes_forbidden_primitives() {
         .iter()
         .map(|s| s.id.to_string())
         .chain(rtk_api::mcp_tools().into_iter().map(|t| t.name))
+        .chain(operations().iter().map(|s| s.schema_id().to_string()))
         .chain(rtk_types::capabilities::all().map(|c| c.id().to_owned()));
     for name in names {
         let words: Vec<_> = name.split(['.', '_', '/', '-']).collect();
@@ -30,19 +31,21 @@ fn published_registry_is_unique_and_excludes_forbidden_primitives() {
             );
         }
         if name.contains("search") {
+            let search_name = name.strip_prefix("cli.json.").unwrap_or(&name);
             assert!(
-                name.starts_with("message")
-                    || name.starts_with("directory")
+                search_name.starts_with("message")
+                    || search_name.starts_with("directory")
                     || name == "local-search",
                 "people search: {name}"
             );
         }
         for verb in ["sign", "mac", "decrypt"] {
-            assert!(
-                !(words.contains(&"secret") && words.contains(&verb)),
-                "raw secret oracle: {name}"
-            );
+            assert!(!words.contains(&verb), "raw secret oracle: {name}");
         }
+        assert!(
+            !(words.contains(&"sealed") && words.contains(&"sender")),
+            "sealed sender exposed by {name}"
+        );
     }
 }
 
