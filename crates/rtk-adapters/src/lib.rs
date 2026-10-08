@@ -18,7 +18,4 @@ pub mod pty;
 pub mod skills;
 
 pub use error::{AdapterError, TierCFallbackReason};
-pub use profile::{
-    AdapterProfile, AssistantClassification, AssistantKind, ClassificationStatus,
-    ConstructionFloor, FloorReport,
-};
+pub use profile::AdapterProfile;

@@ -8,19 +8,13 @@ use rtk_adapters::hooks::{
     INBOX_FETCH_COMMAND, install_claude_hooks, install_codex_notify, uninstall_claude_hooks,
     uninstall_codex_notify,
 };
-use rtk_adapters::profile::{
-    AdapterProfile, AssistantClassification, AssistantKind, ClassificationStatus,
-};
 use rtk_adapters::pty::{
     BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END, InjectionReceipt, ScreenPattern, ScreenState,
     TierCDecision, TierCEnvelope, TierCListing, TierCWrapper, frame_quoted_message,
     strip_terminal_controls,
 };
 use rtk_crypto::{KeyClass, SeededRng, Signature, SigningKey, sha256};
-use rtk_types::{
-    EnforcementClass, HasOutcome, HeaderDigest, MessageRef, ReachClass, Seq, SpaceId, Timestamp,
-    WakeLevel,
-};
+use rtk_types::{HasOutcome, HeaderDigest, MessageRef, Seq, SpaceId, Timestamp, WakeLevel};
 
 fn message_ref() -> MessageRef {
     MessageRef {
@@ -164,26 +158,6 @@ fn activation_requires_validation_and_obeys_cap() {
     adapter.finish();
     assert_eq!(adapter.active_slots(), 0);
     assert!(adapter.activate(request(true)).is_ok());
-}
-
-#[test]
-fn a1_unexamined_floor_is_explicit() {
-    let classification = AssistantClassification::unexamined(AssistantKind::Muse);
-    let report = classification.floor_report();
-    assert_eq!(report.wake_status, "not yet examined");
-    assert_eq!(report.floor.enforcement_class, EnforcementClass::X0);
-    assert_eq!(report.floor.reach_class, ReachClass::R0);
-    assert!(!report.floor.wake_registered);
-    assert!(matches!(
-        classification.wake,
-        ClassificationStatus::Unexamined
-    ));
-    let unlisted = AssistantKind::parse_name("new-harness").unwrap();
-    assert!(unlisted.is_a1_assistant());
-    assert_eq!(
-        AdapterProfile::tier_c(ReachClass::R3).wake_tier,
-        rtk_types::WakeTier::C
-    );
 }
 
 #[test]

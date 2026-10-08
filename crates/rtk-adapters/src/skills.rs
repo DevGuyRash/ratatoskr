@@ -1,8 +1,6 @@
 //! Tier E skill and MCP tool descriptions. These are data, not an implicit wake mechanism.
 
-use rtk_types::{EnforcementClass, ReachClass, WakeTier};
-
-use crate::AdapterProfile;
+use rtk_types::{EnforcementClass, WakeTier};
 
 /// A static skill definition that can be rendered into an agent card or local configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,14 +71,4 @@ pub const fn tier_e_skill() -> SkillDefinition {
 /// Returns the static Tier E MCP descriptors.
 pub const fn tier_e_mcp_tools() -> &'static [McpToolDefinition] {
     TIER_E_MCP_TOOLS
-}
-
-/// The profile advertised alongside the Tier E data.
-pub const fn tier_e_profile(reach: ReachClass) -> AdapterProfile {
-    AdapterProfile::new(
-        WakeTier::E,
-        EnforcementClass::X0,
-        reach,
-        rtk_types::CustodianClass::Sc3,
-    )
 }
