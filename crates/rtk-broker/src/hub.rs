@@ -117,6 +117,12 @@ impl Liveness {
         }
     }
 
+    /// A socketless session (its frames go to a sink): it never answers a probe, so a
+    /// connecting session of the device ends it instead of being taken for a clone.
+    pub(crate) fn passive() -> Self {
+        Self::https(std::time::Duration::ZERO)
+    }
+
     /// An HTTPS session, live for `idle` after its last request.
     pub(crate) fn https(idle: std::time::Duration) -> Self {
         Self {
@@ -276,6 +282,32 @@ impl Hub {
                 });
             }
         }
+    }
+
+    /// Register a socketless session of `device`: refused `device-duplicate` while the device
+    /// has a live session, without flagging it (a socketless session is no clone); a session
+    /// that connects later ends it (see [`Liveness::passive`]).
+    pub(crate) fn register_passive(
+        &self,
+        device: DeviceId,
+        link: SessionLink,
+    ) -> Result<(), Outcome> {
+        if self
+            .duplicates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&device)
+        {
+            return Err(Outcome::DeviceDuplicate);
+        }
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let live = sessions.entry(device).or_default();
+        live.retain(|other| !other.tx.is_closed() && other.closer.reason().is_none());
+        if !live.is_empty() {
+            return Err(Outcome::DeviceDuplicate);
+        }
+        live.push(link);
+        Ok(())
     }
 
     /// Forget a session.

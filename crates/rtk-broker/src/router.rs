@@ -1,20 +1,28 @@
-//! Service routing by `(capability, op)` (architecture §4.3).
+//! The seams services plug into (architecture §4.3).
 //!
-//! The broker's own operations are dispatched by the core; every other frame goes to the
-//! service registered for its `(capability, op)`. This is the seam through which `rtk-links`
-//! (link serving and redemption), `rtk-webhooks` (ping and member-delivery webhooks) and
-//! federation handlers plug in without touching the core: they implement [`FrameService`] and
-//! register with [`crate::BrokerBuilder::service`]. A frame whose capability the session did not
-//! select, or for which nothing is registered, is refused with `capability-absent`; nothing is
-//! substituted (§23.4).
+//! - **Frames.** The broker's own operations are dispatched by the core; every other frame goes
+//!   to the service registered for its `(capability, op)`: `rtk-links` (link creation and
+//!   redemption requests), `rtk-webhooks` (webhook registration) and others implement
+//!   [`FrameService`] and register with [`crate::BrokerBuilder::service`]. A frame whose
+//!   capability the session did not select, or for which nothing is registered, is refused
+//!   with `capability-absent`; nothing is substituted (§23.4).
+//! - **Link fetches.** `GET` and `POST` on `/l/<id>` from any reader, without a session (§13.4),
+//!   go to the [`LinkService`] given to [`crate::BrokerBuilder::links`] (`rtk-links`), in the
+//!   links worker pool; the broker owns the URL rules, the response headers, the rate limit
+//!   and the uniform not-found.
+//! - **Socketless members.** A member that cannot hold a socket gets the frames a WSS session
+//!   would carry through a [`FrameSink`] attached with [`crate::Broker::attach_sink`]: the
+//!   member delivery webhook (`rtk-webhooks`, §17.3), and bridge posting and notify delivery,
+//!   each in its own worker pool.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use rtk_proto::{CapabilitySelection, Frame};
-use rtk_types::CapabilityId;
+use rtk_types::{CapabilityId, DeviceId};
 
 use crate::context::Caller;
 use crate::error::{BrokerError, BrokerResult};
@@ -74,4 +82,56 @@ impl Router {
     pub fn route(&self, cap: &CapabilityId, op: &str) -> Option<Arc<dyn FrameService>> {
         self.routes.get(&(cap.clone(), op.to_owned())).cloned()
     }
+}
+
+/// A link fetch (§13.4): `GET` or `POST` on `/l/<id>`. A `GET` never changes state;
+/// redemption and drop-box deposits are `POST`s. Link URLs carry no credentials: the box key
+/// stays in the fragment, which never reaches the broker.
+#[derive(Clone, Debug)]
+pub struct LinkRequest {
+    /// Whether it is a `POST`.
+    pub post: bool,
+    /// The link ID.
+    pub id: String,
+    /// The `Accept` header, if any (an L0 instruction page varies by it).
+    pub accept: Option<String>,
+    /// The body of a `POST` (a redeemer's fresh public key, a deposit's ciphertext).
+    pub body: Bytes,
+}
+
+/// A link's answer, served with `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex` and
+/// `Cache-Control: no-store`, and never as a redirect.
+#[derive(Clone, Debug)]
+pub struct LinkResponse {
+    /// Its media type.
+    pub content_type: String,
+    /// Its body.
+    pub body: Bytes,
+}
+
+/// The link service (`rtk-links`): the answer to a fetch, or `None` for the uniform not-found,
+/// so that an unknown, expired, revoked and already redeemed link are indistinguishable
+/// (§13.4).
+pub trait LinkService: Send + Sync {
+    /// Answer `request`.
+    fn serve(
+        &self,
+        request: LinkRequest,
+    ) -> Pin<Box<dyn Future<Output = Option<LinkResponse>> + Send + '_>>;
+}
+
+/// Where a socketless member's frames go: the frames a WSS session would carry (ciphertext,
+/// annotations, forwarded receipts), in order.
+pub trait FrameSink: Send + Sync {
+    /// The sink's identity for its pool's per-sink bound (a webhook endpoint, a platform).
+    fn key(&self) -> Vec<u8>;
+
+    /// Take `frames` for `device`; once taken, delivering them (and retrying, deduplicated by
+    /// message ID at the member) is the sink's. False ends the session, and a new one resumes
+    /// from the member's cursors.
+    fn deliver(
+        &self,
+        device: DeviceId,
+        frames: Vec<Frame>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
 }

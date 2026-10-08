@@ -131,7 +131,8 @@ type NonceWindow = (VecDeque<([u8; 16], Timestamp)>, HashSet<[u8; 16]>);
 pub(crate) struct Session {
     pub(crate) id: SessionId,
     pub(crate) caller: Caller,
-    /// For a proxied session, the peer homing the device (its requests are never forwarded).
+    /// For a proxied session, the peer homing the device (its requests are never forwarded);
+    /// `None` for a session of a device homed here, connected or socketless.
     pub(crate) origin: Option<rtk_proto::BrokerId>,
     pub(crate) session_key: VerifyingKey,
     pub(crate) selection: CapabilitySelection,
@@ -361,10 +362,53 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        self.server_side(shared, Some(peer), certificate, credential)
+            .await
+    }
+
+    /// A socketless session of a device homed here, whose frames go to a sink instead of a
+    /// connection (§17.3 member delivery webhooks; bridges and notify delivery likewise):
+    /// checked like a proxied session, refused `device-duplicate` while the device has a live
+    /// session, and ended when the device connects.
+    pub(crate) async fn socketless<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        certificate: Signed<rtk_proto::DeviceCertificate>,
+        credential: Signed<rtk_proto::PrincipalCredential>,
+    ) -> BrokerResult<Arc<Session>>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        self.server_side(shared, None, certificate, credential)
+            .await
+    }
+
+    /// A session the broker runs for a device without a connection: proxied for `origin`'s
+    /// device, or socketless for a device homed here.
+    async fn server_side<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        origin: Option<rtk_proto::BrokerId>,
+        certificate: Signed<rtk_proto::DeviceCertificate>,
+        credential: Signed<rtk_proto::PrincipalCredential>,
+    ) -> BrokerResult<Arc<Session>>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
         let now = shared.now();
         let verified = verify_credential(shared, &credential, now)?;
         let statement = certificate.statement.clone();
         if verified.principal_id != statement.principal {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+        if origin.is_none()
+            && shared
+                .federation
+                .as_ref()
+                .is_some_and(|federation| federation.home_of(verified.org).is_some())
+        {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
         verify_certificate(shared, &certificate, now)?;
@@ -392,11 +436,14 @@ impl Sessions {
         )?;
         let (tx, rx) = mpsc::channel(shared.limits.subscription_buffer);
         let closer = Arc::new(Closer::default());
-        let liveness = Arc::new(Liveness::proxied());
+        let liveness = Arc::new(match origin {
+            Some(_) => Liveness::proxied(),
+            None => Liveness::passive(),
+        });
         let session = Arc::new(Session {
             id: SessionId::from_bytes(random()),
             caller: caller.clone(),
-            origin: Some(peer),
+            origin,
             session_key: statement.device_key,
             selection,
             expires: verified
@@ -410,24 +457,22 @@ impl Sessions {
             closer: closer.clone(),
             liveness: liveness.clone(),
         });
-        shared
-            .hub
-            .register(
-                caller.device,
-                SessionLink {
-                    session: session.id,
-                    tx,
-                    closer,
-                    liveness,
-                },
-            )
-            .await
-            .map_err(BrokerError::refused)?;
+        let link = SessionLink {
+            session: session.id,
+            tx,
+            closer,
+            liveness,
+        };
+        match origin {
+            Some(_) => shared.hub.register(caller.device, link).await,
+            None => shared.hub.register_passive(caller.device, link),
+        }
+        .map_err(BrokerError::refused)?;
         self.live
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(session.id, session.clone());
-        tracing::info!(device = %caller.device, ?peer, "proxied session established");
+        tracing::info!(device = %caller.device, ?origin, "server-side session established");
         Ok(session)
     }
 

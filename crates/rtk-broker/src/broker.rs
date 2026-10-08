@@ -11,7 +11,7 @@ use rtk_env::Clock;
 use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{CapabilityId, Discoverability, Timestamp};
+use rtk_types::{CapabilityId, Discoverability, DurationMs, Timestamp};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -54,6 +54,7 @@ pub struct BrokerBuilder<P, J> {
     postgres: bool,
     behind_proxy: bool,
     federation: Option<crate::federation::FederationSettings>,
+    links: Option<Arc<dyn crate::router::LinkService>>,
 }
 
 impl<P, J> BrokerBuilder<P, J>
@@ -99,7 +100,15 @@ where
             postgres: false,
             behind_proxy: false,
             federation: None,
+            links: None,
         }
+    }
+
+    /// Serve link fetches on `/l/<id>` through `service` (§13.4); without one every link
+    /// fetch gets the uniform not-found.
+    pub fn links(mut self, service: Arc<dyn crate::router::LinkService>) -> Self {
+        self.links = Some(service);
+        self
     }
 
     /// Peer with other brokers (§18).
@@ -234,6 +243,12 @@ where
             kt,
             blobs,
             federation,
+            pools: crate::pool::Pools::new(
+                self.limits.pool_workers,
+                self.limits.pool_queue,
+                self.limits.pool_per_sink,
+                DurationMs::from_millis(self.limits.retry_after_ms),
+            ),
             postgres: self.postgres,
         });
         rebuild_directory(&shared).await;
@@ -270,11 +285,12 @@ where
             .map_err(|e| BrokerError::Config(e.to_string()))?;
         let server = Arc::new(Server {
             shared: shared.clone(),
-            sessions,
+            sessions: sessions.clone(),
             router,
             tls: self.tls,
             allowed_origins: self.allowed_origins,
             behind_proxy: self.behind_proxy,
+            links: self.links,
             statement,
         });
         shared.tracker.spawn(serve(server, listener));
@@ -282,6 +298,7 @@ where
         tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
         Ok(Broker {
             shared,
+            sessions,
             local_addr,
             federation_addr,
             report,
@@ -352,6 +369,7 @@ where
 /// A running broker.
 pub struct Broker<P, J> {
     shared: Arc<Shared<P, J>>,
+    sessions: Arc<Sessions>,
     local_addr: SocketAddr,
     federation_addr: Option<SocketAddr>,
     report: RestoreReport,
@@ -370,6 +388,33 @@ where
     /// The address its peer listener listens on, when it federates.
     pub fn federation_addr(&self) -> Option<SocketAddr> {
         self.federation_addr
+    }
+
+    /// Attach a socketless session for a device homed here (§17.3: the member delivery webhook;
+    /// bridge posting and notify delivery likewise), authenticated like any session by the
+    /// device's certificate and its principal's credential and subscribed from `cursors`. The
+    /// frames a WSS session would carry go to `sink`, in order, inside `class`'s worker pool.
+    /// Refused `device-duplicate` while the device has a live session; it ends when the device
+    /// connects, is revoked, its pool has no room, the sink gives up, or it is closed, and a new
+    /// one resumes from the member's cursors.
+    pub async fn attach_sink(
+        &self,
+        class: crate::pool::PoolClass,
+        certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+        credential: rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+        cursors: Vec<rtk_proto::Cursor>,
+        sink: Arc<dyn crate::router::FrameSink>,
+    ) -> BrokerResult<crate::sink::SinkSession> {
+        crate::sink::attach(
+            &self.shared,
+            &self.sessions,
+            class,
+            certificate,
+            credential,
+            cursors,
+            sink,
+        )
+        .await
     }
 
     /// Whether a link to `peer` is up.

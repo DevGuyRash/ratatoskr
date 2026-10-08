@@ -73,6 +73,7 @@ pub(crate) struct Server<P, J> {
     pub(crate) tls: Arc<rustls::ServerConfig>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) behind_proxy: bool,
+    pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
     pub(crate) statement: Bytes,
 }
 
@@ -284,6 +285,9 @@ where
             (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
             (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
             (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
+            (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
+                link(server, request, ip).await
+            }
             _ => not_found(),
         };
     }
@@ -780,6 +784,106 @@ where
             Err(_) => not_found(),
         },
         _ => not_found(),
+    }
+}
+
+/// The longest link ID served.
+const MAX_LINK_ID: usize = 128;
+
+/// A link fetch, `GET` or `POST` on `/l/<id>` (§13.4), answered by the link service in the
+/// links worker pool. The broker owns the URL rules (a short URL-safe ID; no query, since a
+/// link URL never carries a credential), the per-address rate limit, the response headers
+/// (`Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `Cache-Control: no-store`; never
+/// a redirect) and the uniform not-found for every link that is unknown, expired, revoked or
+/// already redeemed, or when no link service runs.
+async fn link<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    let Some(service) = server.links.clone() else {
+        return not_found();
+    };
+    let id = request.uri().path()["/l/".len()..].to_owned();
+    if request.uri().query().is_some()
+        || id.is_empty()
+        || id.len() > MAX_LINK_ID
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return not_found();
+    }
+    if !shared.limiter.allow(
+        "links",
+        &[(Subject::Address(ip), shared.rates.link_fetches)],
+        shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let post = request.method() == Method::POST;
+    let accept = request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = if post {
+        match read_body(request.into_body(), shared.limits.max_body_bytes).await {
+            Some(body) => body,
+            None => return not_found(),
+        }
+    } else {
+        Bytes::new()
+    };
+    let fetch = crate::router::LinkRequest {
+        post,
+        id: id.clone(),
+        accept,
+        body,
+    };
+    let answer = shared
+        .pools
+        .get(crate::pool::PoolClass::Links)
+        .run(id.as_bytes(), service.serve(fetch))
+        .await;
+    match answer {
+        Ok(Some(answer)) => {
+            let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
+                return not_found();
+            };
+            let mut response = respond(StatusCode::OK, "application/octet-stream", answer.body);
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, content_type);
+            headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+            response
+        }
+        Ok(None) => not_found(),
+        Err(BrokerError::Overloaded { retry_after }) => {
+            let mut response = respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                Bytes::from_static(b"overloaded"),
+            );
+            let seconds = retry_after.as_millis().div_ceil(1_000).max(1);
+            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            response
+        }
+        Err(_) => not_found(),
     }
 }
 

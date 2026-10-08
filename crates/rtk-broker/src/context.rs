@@ -67,6 +67,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) kt: crate::kt::KtLog,
     pub(crate) blobs: crate::blob::BlobStore,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
+    pub(crate) pools: crate::pool::Pools,
     pub(crate) postgres: bool,
 }
 

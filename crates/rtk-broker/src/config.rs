@@ -254,6 +254,12 @@ pub struct Limits {
     pub wake_budget_window_ms: u64,
     /// The most ciphertext chunks one attachment may have (each at most a frame).
     pub max_blob_chunks: u32,
+    /// Jobs each worker pool (webhooks, bridges, notify, links) runs at once (§15.1).
+    pub pool_workers: usize,
+    /// Jobs each worker pool holds waiting before `overloaded`.
+    pub pool_queue: usize,
+    /// Places in a pool (running or waiting) one sink, platform or link may hold.
+    pub pool_per_sink: usize,
 }
 
 impl Default for Limits {
@@ -284,6 +290,9 @@ impl Default for Limits {
             wake_recipient_budget: 60,
             wake_budget_window_ms: 60_000,
             max_blob_chunks: 16_384,
+            pool_workers: 32,
+            pool_queue: 1_024,
+            pool_per_sink: 8,
         }
     }
 }
@@ -301,6 +310,9 @@ impl Limits {
             self.subscription_buffer,
             self.catch_up_page,
             self.compute_queue,
+            self.pool_workers,
+            self.pool_queue,
+            self.pool_per_sink,
         ];
         if positive.contains(&0)
             || self.handshake_timeout_ms == 0
@@ -363,6 +375,8 @@ pub struct RateLimits {
     pub sessions: Rate,
     /// Push pings, per device.
     pub pings: Rate,
+    /// Link fetches, per address.
+    pub link_fetches: Rate,
     /// Each limit is divided by this for probationary identities.
     pub probationary_divisor: u32,
     /// The org-wide limit is this multiple of the identity limit.
@@ -379,6 +393,7 @@ impl Default for RateLimits {
             directory_searches: Rate::new(60, 60_000),
             sessions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
+            link_fetches: Rate::new(120, 60_000),
             probationary_divisor: 4,
             org_multiplier: 50,
         }
@@ -535,6 +550,7 @@ transparency_report_cadence = "yearly"
     #[test]
     fn refuses_unknown_fields_and_zero_limits() {
         assert!(BrokerConfig::parse(&format!("{BASE}\n[limits]\nspace_mailbox = 0\n")).is_err());
+        assert!(BrokerConfig::parse(&format!("{BASE}\n[limits]\npool_per_sink = 0\n")).is_err());
         assert!(BrokerConfig::parse(&format!("{BASE}\nsurprise = 1\n")).is_err());
     }
 }
