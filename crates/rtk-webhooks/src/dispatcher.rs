@@ -293,6 +293,7 @@ impl DeliveryJob {
     /// Restoration consumes authenticated journal evidence; never retry an incomplete append.
     /// Obtain `observation` from the authenticated sealed message at the outcome's details_seq.
     /// Without it a failed-definite outcome cannot prove a retryable pre-call failure.
+    /// Successful recovery supersedes any saved observation, even without a journaled outcome.
     #[allow(clippy::too_many_arguments)]
     pub fn recover(
         &mut self,
@@ -305,7 +306,6 @@ impl DeliveryJob {
     ) -> Result<rtk_delivery::RecoveryAction> {
         let args = (self.event.id().clone(), self.event.digest());
         let target = self.target();
-        let applies_outcome = complete && outcome.is_some();
         let action = self.machine.recover_with_pre_call_failure(
             attempt,
             outcome,
@@ -317,9 +317,7 @@ impl DeliveryJob {
             key,
             observation.is_some_and(|o| !o.first_byte_written && o.status.is_none()),
         )?;
-        if applies_outcome && action != rtk_delivery::RecoveryAction::Contradicted {
-            self.pending_outcome = None;
-        }
+        self.pending_outcome = None;
         Ok(action)
     }
 }

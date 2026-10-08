@@ -1,4 +1,4 @@
-//! Restarts at the verifier P3 boundary: durable outcome append before the final outbox save.
+//! Restarts with saved observations before and after the durable outcome append.
 mod common;
 use common::driver::*;
 use rtk_crypto::SeededRng;
@@ -299,7 +299,7 @@ async fn checkpoint_replays_a_newer_committed_reconciliation_before_retry() {
 }
 
 #[tokio::test]
-async fn reconciliation_supersedes_an_observation_without_a_journaled_outcome() {
+async fn recovery_without_outcome_can_be_reconciled_after_restart() {
     for unavailable in [false, true] {
         let f = Fixture::new().await;
         let reg = f.registration(registration::Kind::Egress, 1).await;
@@ -334,6 +334,16 @@ async fn reconciliation_supersedes_an_observation_without_a_journaled_outcome() 
                 .unwrap(),
             RecoveryAction::Reconcile
         );
+        // Recovery supersedes the saved observation. Until reconciliation, an at-most-once
+        // attempt must neither resend nor try to seal that observation again.
+        assert_eq!(
+            attempt(&f, &mut restored, &reg, &keys)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(f.origin.sink.deliveries().len(), 1);
         assert_eq!(f.host.record_count().await, 1);
         let resolution = Signed::sign(
             rtk_proto::ReconciliationRecord {
@@ -386,4 +396,151 @@ async fn reconciliation_supersedes_an_observation_without_a_journaled_outcome() 
             "two attempts, one reconciliation, one outcome"
         );
     }
+}
+
+#[tokio::test]
+async fn recovered_observation_without_outcome_dead_letters_at_horizon() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
+    f.host.details_unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        attempt(&f, &mut job, &reg, &keys)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::JournalUnavailable
+    );
+    let snapshot = durable_snapshot(&f, &job).await;
+    let digest = job.event().digest();
+    drop(job);
+    f.host.details_unavailable.store(false, Ordering::SeqCst);
+    let mut restored = DeliveryJob::restore(&reg, &snapshot, digest).unwrap();
+    let record = restored.machine().effect().record().unwrap().clone();
+    let binding = SignerBinding {
+        device: device(),
+        key: f.executor.signer.verifying_key(),
+    };
+    assert_eq!(
+        restored
+            .recover(record, None, &binding, true, &f.executor.effect_key, None)
+            .unwrap(),
+        RecoveryAction::Reconcile
+    );
+    assert_eq!(restored.machine().state(), OutboundState::OutcomeUnknown);
+    assert_eq!(
+        attempt(&f, &mut restored, &reg, &keys)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert!(f.host.controls.lock().unwrap().is_empty());
+    f.clock
+        .set(common::now().saturating_add(defaults::RETRY_HORIZON));
+    assert_eq!(
+        attempt(&f, &mut restored, &reg, &keys).await.unwrap(),
+        Dispatch::DeadLettered
+    );
+    f.clock
+        .set(common::now().saturating_add(DurationMs::from_hours(25)));
+    assert_eq!(
+        attempt(&f, &mut restored, &reg, &keys).await.unwrap(),
+        Dispatch::Finished(OutboundState::DeadLettered)
+    );
+    assert_eq!(f.origin.sink.deliveries().len(), 1);
+    assert_eq!(f.host.record_count().await, 1);
+    let controls = f.host.controls.lock().unwrap();
+    assert_eq!(controls.len(), 1);
+    let rtk_proto::ControlPayload::Domain { name, body } = &controls[0] else {
+        panic!("missing dead letter")
+    };
+    assert_eq!(name, "webhook-dead-lettered");
+    let report: rtk_webhooks::records::DeadLettered = rtk_codec::from_slice(body).unwrap();
+    assert_eq!(report.event, *restored.event().id());
+    assert_eq!(
+        report.at,
+        common::now().saturating_add(defaults::RETRY_HORIZON)
+    );
+}
+
+#[tokio::test]
+async fn recovered_observation_without_outcome_retries_after_e2_lookup() {
+    let f = Fixture::new().await;
+    let mut config = config(&f.origin.url, registration::Kind::Egress, 1);
+    let origin = rtk_net::Destination::parse(&f.origin.url).unwrap();
+    config.stance = registration::Stance::E2 {
+        lookup_url: format!("{}/lookup", origin.origin().as_str()),
+        idempotency_window: DurationMs::from_days(30),
+    };
+    let reg = f.with_config(config).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 20, &mut keys).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
+    f.host.details_unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        attempt(&f, &mut job, &reg, &keys)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::JournalUnavailable
+    );
+    let snapshot = durable_snapshot(&f, &job).await;
+    let digest = job.event().digest();
+    drop(job);
+    f.host.details_unavailable.store(false, Ordering::SeqCst);
+    let mut restored = DeliveryJob::restore(&reg, &snapshot, digest).unwrap();
+    let record = restored.machine().effect().record().unwrap().clone();
+    let binding = SignerBinding {
+        device: device(),
+        key: f.executor.signer.verifying_key(),
+    };
+    assert_eq!(
+        restored
+            .recover(record, None, &binding, true, &f.executor.effect_key, None)
+            .unwrap(),
+        RecoveryAction::Lookup(
+            restored
+                .machine()
+                .effect()
+                .external_key(&f.executor.effect_key)
+        )
+    );
+    *f.origin.lookup.lock().unwrap() = Some(
+        serde_json::json!({"webhook-id": restored.event().id().as_str(), "status": "not-found"}),
+    );
+    f.dispatcher
+        .lookup(
+            &mut restored,
+            &reg,
+            &f.executor,
+            &f.host,
+            &mut SeededRng::from_u64(44),
+        )
+        .await
+        .unwrap();
+    let snapshot = durable_snapshot(&f, &restored).await;
+    drop(restored);
+    let mut restored = DeliveryJob::restore(&reg, &snapshot, digest).unwrap();
+    assert_eq!(restored.machine().state(), OutboundState::Queued);
+    f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
+    f.clock.set(restored.machine().next_attempt_at().unwrap());
+    assert_eq!(
+        attempt(&f, &mut restored, &reg, &keys).await.unwrap(),
+        Dispatch::Finished(OutboundState::Acknowledged)
+    );
+    f.clock
+        .set(common::now().saturating_add(DurationMs::from_hours(25)));
+    assert_eq!(
+        attempt(&f, &mut restored, &reg, &keys).await.unwrap(),
+        Dispatch::Finished(OutboundState::Acknowledged)
+    );
+    let sent = f.origin.sink.deliveries();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].headers["webhook-id"], sent[1].headers["webhook-id"]);
+    assert_eq!(sent[0].body, sent[1].body);
+    assert_eq!(f.host.record_count().await, 3, "two attempts, one outcome");
+    assert!(f.host.controls.lock().unwrap().is_empty());
 }
