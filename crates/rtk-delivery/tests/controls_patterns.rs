@@ -178,6 +178,11 @@ fn taint_summary_and_fork_crosspost_keep_sources_and_strictest_classes() {
     );
     let copy = plan.ledger_committed(Ok(())).unwrap();
     assert_eq!(copy.lineage.derived_from.len(), 2);
+    input.source_space = s(3);
+    assert_eq!(
+        cross_post_decision(&input).unwrap_err().outcome(),
+        Outcome::Malformed
+    );
 }
 #[test]
 fn floor_rotates_and_commit_reveal_exposes_last_revealer_abort() {
@@ -199,8 +204,21 @@ fn floor_rotates_and_commit_reveal_exposes_last_revealer_abort() {
         .add_commitment(p(2), commit(b"other", &nonce), t(2))
         .unwrap();
     round.begin_reveal(t(2)).unwrap();
-    assert!(round.open(p(1), b"bad".to_vec(), &nonce, t(3)).is_err());
+    assert_eq!(
+        round
+            .open(p(1), b"bad".to_vec(), &nonce, t(3))
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
     round.open(p(1), b"answer".to_vec(), &nonce, t(3)).unwrap();
+    assert_eq!(
+        round
+            .open(p(2), b"other".to_vec(), &nonce, t(20))
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
     assert_eq!(round.close(t(20)).unwrap(), BTreeSet::from([p(2)]));
 }
 #[test]

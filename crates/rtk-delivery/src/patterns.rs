@@ -1,6 +1,6 @@
 //! Specified derived patterns (§6.6). These decisions require re-encryption and ledger I/O in
 //! the SDK; no broker gets sealed source content through this API.
-use crate::{Result, TaintLineage};
+use crate::{DeliveryError, Result, TaintLineage};
 use rtk_types::{
     Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, PrincipalId,
     RetentionClass, SpaceId, Timestamp,
@@ -173,7 +173,9 @@ impl CommitRevealRound {
         now: Timestamp,
     ) -> Result<()> {
         if self.phase != RevealPhase::Revealing || now >= self.reveal_deadline {
-            return Err(Outcome::ExpiredUnacknowledged.into());
+            return Err(DeliveryError::Invalid(
+                "reveal is outside the opening phase",
+            ));
         }
         let c = self
             .commitments
@@ -183,7 +185,7 @@ impl CommitRevealRound {
             return Err(Outcome::CasConflict.into());
         }
         if !verify_opening(c.digest, &answer, nonce) {
-            return Err(Outcome::TargetMismatch.into());
+            return Err(DeliveryError::Invalid("opening does not match commitment"));
         }
         c.opening = Some(answer);
         Ok(())
@@ -257,7 +259,9 @@ pub fn cross_post_decision(a: &DerivationInput) -> Result<DerivationPlan> {
     a.consent.clone()?;
     a.burn.clone()?;
     if a.sources.iter().any(|(r, _)| r.space != a.source_space) {
-        return Err(Outcome::TargetMismatch.into());
+        return Err(DeliveryError::Invalid(
+            "derivative source belongs to another space",
+        ));
     }
     if a.source_label == ConfidentialityLabel::HostConfidential
         && a.target_label == ConfidentialityLabel::Transparent

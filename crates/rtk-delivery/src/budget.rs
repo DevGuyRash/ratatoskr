@@ -208,7 +208,9 @@ impl BudgetLedger {
             .copied()
             .ok_or(Outcome::NotFound)?;
         if child.parent != Some(self.id) || old != child.ceiling {
-            return Err(Outcome::Fenced.into());
+            return Err(DeliveryError::Invalid(
+                "inconsistent budget slice projection",
+            ));
         }
         if child.committed() > u128::from(amount)
             || self.committed() - u128::from(old) + u128::from(amount) > u128::from(self.ceiling)

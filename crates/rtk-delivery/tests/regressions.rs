@@ -39,6 +39,25 @@ fn settled_and_delegated_spend_still_consumes_headroom() {
     );
 }
 #[test]
+fn inconsistent_budget_rebalance_is_a_local_input_error() {
+    let mut parent = BudgetLedger::new(
+        budget(1),
+        BudgetMode::Strict,
+        CredentialControl::Controlled,
+        10,
+        1,
+    );
+    let mut child = parent.delegate_slice(budget(2), 5, 1).unwrap();
+    let mut stale = child.clone();
+    parent.rebalance(&mut child, 6).unwrap();
+    assert_eq!(
+        parent.rebalance(&mut stale, 7).unwrap_err().outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(parent.headroom(), 4);
+    assert_eq!(child.headroom(), 6);
+}
+#[test]
 fn late_timer_does_not_extend_dispute_window() {
     let mut req = RequestLifecycle::submit(r(1), Generation(1), t(0), t(100)).unwrap();
     req.apply(
