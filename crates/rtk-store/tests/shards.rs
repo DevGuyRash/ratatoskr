@@ -384,3 +384,31 @@ async fn retired_source_has_no_ciphertext_after_destination_burn() {
     let result = source.move_space_to(&target, space, lease).await;
     assert!(matches!(result, Err(StoreError::Invalid(_))));
 }
+
+#[tokio::test]
+async fn completed_space_move_can_be_retried_after_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = SqlitePrimaryStore::open(dir.path().join("source.db")).unwrap();
+    let target = SqlitePrimaryStore::open(dir.path().join("target.db")).unwrap();
+    let space = SpaceId::from_bytes([9; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([9; 32]));
+    source
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let mut tx = source.sequenced(space, lease).await.unwrap();
+    tx.append_ciphertext(DedupKey([9; 32]), vec![9])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    source.move_space_to(&target, space, lease).await.unwrap();
+    source.move_space_to(&target, space, lease).await.unwrap();
+    assert_eq!(
+        target
+            .read_space_from(space, Seq(0), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
