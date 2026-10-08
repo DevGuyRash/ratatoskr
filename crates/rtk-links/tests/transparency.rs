@@ -207,6 +207,16 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
     )
     .unwrap();
     let home = HomeKt::verify(route.clone(), &root, NOW).unwrap();
+    let mut wrong_org = route.statement.clone();
+    wrong_org.org_id = OrgId::from_bytes([99; 16]);
+    assert!(
+        HomeKt::verify(
+            rtk_proto::Signed::sign(wrong_org, &org_key).unwrap(),
+            &root,
+            NOW
+        )
+        .is_err()
+    );
     let mut forged_route = route.clone();
     forged_route.statement.vrf = VrfKey::from_secret(&[99; 32]).public_key().to_bytes();
     assert!(HomeKt::verify(forged_route, &root, NOW).is_err());

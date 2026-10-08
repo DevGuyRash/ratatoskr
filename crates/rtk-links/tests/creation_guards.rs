@@ -75,3 +75,48 @@ fn creation_frame_must_match_creator_ledger_and_canonical_row() {
         .is_err()
     );
 }
+
+#[test]
+fn broker_refuses_dropbox_creation_without_the_holder_factor() {
+    let plan = prepare(
+        spec(240, LinkLevel::L1, LinkVerb::Post),
+        &authority(),
+        NOW,
+        &registry(),
+    )
+    .unwrap();
+    let event = plan
+        .disclosure_event(attempt(240), &effect_key(), &signer())
+        .unwrap();
+    let ledger = ledger_from_event(event.clone());
+    let fragment =
+        urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap());
+    let descriptor = dropbox::seal_box(
+        plan.declaration(),
+        &fragment,
+        None,
+        &signer(),
+        &mut rtk_crypto::SeededRng::from_u64(240),
+    )
+    .unwrap();
+    let frame = NewLink::dropbox(
+        plan.activate(&ledger, &effect_key(), NOW).unwrap(),
+        descriptor,
+    )
+    .unwrap()
+    .into_request(vec![1], event, &signer())
+    .unwrap();
+    CreateRequest::verify(frame.clone(), &certificate(), &ledger, NOW).unwrap();
+    let mut without_factor = serde_json::to_value(&frame.statement).unwrap();
+    without_factor["record"]["credential_hash"] = serde_json::Value::Null;
+    let without_factor = serde_json::from_value(without_factor).unwrap();
+    assert!(
+        CreateRequest::verify(
+            Signed::sign(without_factor, &signer()).unwrap(),
+            &certificate(),
+            &ledger,
+            NOW
+        )
+        .is_err()
+    );
+}

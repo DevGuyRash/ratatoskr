@@ -130,9 +130,55 @@ proptest::proptest! {
         let _ = rtk_codec::from_slice::<Signed<rtk_links::wire::InvalidateLink>>(&bytes);
         let _ = rtk_codec::from_slice::<rtk_links::dropbox::ScreenedDeposit>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::ReadRequest>>(&bytes);
+        let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::PostRequest>>(&bytes);
+        let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::PostPermit>>(&bytes);
         let (live, _) = activate(common::spec(221, LinkLevel::L1, LinkVerb::Post));
         let _ = Deposit::from_age(live.declaration(), None, bytes);
     }
+}
+
+#[test]
+fn gateway_post_and_serving_revocation_wire_vectors() {
+    use rtk_links::gateway::*;
+    let request = PostRequest {
+        request: RequestId::from_bytes([81; 16]),
+        link: id(81),
+        space: space(),
+        deposit_digest: [18; 32],
+        expiry: NOW.saturating_add(DurationMs::from_hours(1)),
+        ip: IpClass::Public,
+    };
+    let signed = Signed::sign(request.clone(), &signer()).unwrap();
+    let key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(3),
+        rtk_crypto::KeyClass::Broker,
+    );
+    let permit = Signed::sign(
+        PostPermit {
+            request,
+            redemption: 1,
+            at: NOW,
+        },
+        &key,
+    )
+    .unwrap();
+    let ended = rtk_proto::AuthorityEvent::LinkEnded {
+        space: space(),
+        link: id(81),
+        end: rtk_proto::LinkEnd::ServingRevoked,
+    };
+    assert_eq!(
+        [
+            wire_digest(&signed),
+            wire_digest(&permit),
+            wire_digest(&ended)
+        ],
+        [
+            "e73d6f63fc1b143014441383359f1ce1e6b0072c7c016e126c9cef5e18496dbd",
+            "51ea36121d94bc5d01f5c569c2000651c841553b799700fe4c9d6b9c27e8ea05",
+            "2cef2b858a3a5e74fcfaa5ced7f964c0f5bb653ade64b48b588c08ccd4016193"
+        ]
+    );
 }
 
 #[test]

@@ -135,6 +135,40 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         &signer(),
     )
     .unwrap();
+    let foreign_key = SigningKey::generate(&mut SeededRng::from_u64(700), KeyClass::Device);
+    let foreign_cert = rtk_proto::DeviceCertificate {
+        principal: PrincipalId::from_bytes([70; 16]),
+        device: DeviceId::from_bytes([70; 16]),
+        device_key: foreign_key.verifying_key(),
+        ..certificate()
+    };
+    let mut foreign_invalidation = invalidation.statement.clone();
+    foreign_invalidation.device = foreign_cert.device;
+    assert!(
+        store
+            .invalidate(
+                rtk_proto::Signed::sign(foreign_invalidation, &foreign_key).unwrap(),
+                foreign_cert.clone(),
+                &pool()
+            )
+            .await
+            .is_err()
+    );
+    // A different device of the same principal cannot sign as the declared creator device.
+    let same_principal = rtk_proto::DeviceCertificate {
+        principal: creator(),
+        ..foreign_cert
+    };
+    assert!(
+        store
+            .invalidate(
+                rtk_proto::Signed::sign(invalidation.statement.clone(), &foreign_key).unwrap(),
+                same_principal,
+                &pool()
+            )
+            .await
+            .is_err()
+    );
     let bytes = rtk_codec::to_vec(&invalidation).unwrap();
     store
         .invalidate(
@@ -496,7 +530,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     assert!(
         store
             .authorize_gateway(
-                rtk_proto::Signed::sign(foreign_claim, &signer()).unwrap(),
+                rtk_proto::Signed::sign(foreign_claim.clone(), &signer()).unwrap(),
                 certificate(),
                 ready_facts(&f),
                 &broker
@@ -504,6 +538,47 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .await
             .is_err()
     );
+    let mut wrong_scope = foreign_claim.clone();
+    wrong_scope.scope_digest = [99; 32];
+    let mut consuming_get = foreign_claim.clone();
+    consuming_get.method = Method::Get;
+    for claim in [wrong_scope, consuming_get] {
+        assert!(
+            store
+                .authorize_gateway(
+                    rtk_proto::Signed::sign(claim, &signer()).unwrap(),
+                    gateway_certificate.clone(),
+                    ready_facts(&f),
+                    &broker
+                )
+                .await
+                .is_err()
+        );
+    }
+    store
+        .create(row(84, LinkLevel::L3, RetrievalMode::Repeatable).0, vec![1])
+        .await
+        .unwrap();
+    let repeat = gateway::ReadRequest {
+        link: id(84),
+        ledger: LedgerId::from_bytes([84; 16]),
+        method: Method::Get,
+        ..foreign_claim
+    };
+    for accepted in [true, false] {
+        assert_eq!(
+            store
+                .authorize_gateway(
+                    rtk_proto::Signed::sign(repeat.clone(), &signer()).unwrap(),
+                    gateway_certificate.clone(),
+                    ready_facts(&f),
+                    &broker
+                )
+                .await
+                .is_ok(),
+            accepted
+        );
+    }
     let mut rq = request(6, Method::Post, 1);
     rq.authorization = Some(&authorization);
     rq.gateway = declaration.gateway.as_ref().map(|g| g.principal);
