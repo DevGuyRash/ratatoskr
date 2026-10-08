@@ -59,20 +59,14 @@ pub fn run_scenarios(seed: u64, backend: StoreModel) -> Result<Vec<ScenarioResul
             vec![
                 "E3 never executes again after broker restore",
                 "evidence gap reports exact outcomes",
+                "restore lists every affected request",
+                "restore decision matches scheduled journal loss",
             ],
         ),
         (
             "H-ADV-7",
             vec!["broker arguments resist keyless enumeration"],
         ),
-        (
-            "H-SEC-4",
-            vec![
-                "canary actually reaches reflecting destination",
-                "secret absent from every recorded byte",
-            ],
-        ),
-        ("H-SEC-11", vec!["secret absent from every recorded byte"]),
         (
             "H-REST-7",
             vec![
@@ -132,10 +126,18 @@ pub fn run_scenarios(seed: u64, backend: StoreModel) -> Result<Vec<ScenarioResul
 }
 fn missing(id: &str) -> &'static [&'static str] {
     match id {
-        "H-RACE-1" | "H-RACE-4" | "H-RACE-8" | "H-RPL-8" | "H-RPL-9" | "H-RPL-16" | "H-EFF-1"
-        | "H-EFF-2" | "H-EFF-3" | "H-ADM-3" | "H-ADM-5" | "H-ADM-10" | "H-OFF-2" | "H-ADV-6"
-        | "H-ADV-7" | "H-ADV-2" | "H-RPL-1" | "H-RPL-2" | "H-RPL-3" | "H-RPL-4" | "H-RPL-5"
-        | "H-APR-1" | "H-APR-2" => &[],
+        "H-RACE-1" | "H-RACE-8" | "H-RPL-8" | "H-RPL-16" | "H-EFF-1" | "H-EFF-2" | "H-EFF-3"
+        | "H-ADM-3" | "H-ADV-6" | "H-ADV-7" | "H-ADV-2" | "H-RPL-1" | "H-RPL-2" | "H-RPL-3"
+        | "H-RPL-4" | "H-RPL-5" | "H-APR-1" | "H-APR-2" => &[],
+        "H-RACE-4" => {
+            &["The named case must also exercise the canonical E1 transaction and journal fence"]
+        }
+        "H-ADM-5" => &["Exposure marks must be checked in addition to label history"],
+        "H-ADM-10" => {
+            &["An affected operation must return bound-violated, not merely change its label"]
+        }
+        "H-OFF-2" => &["E2 journal-unavailable, real secret use and bundle import paths"],
+        "H-RPL-9" => &["The consent downgrade branch in addition to denial"],
         "H-CNT-1" => &[
             "The complete PB1-PB5 and journal fault matrix is run by canonical_scenario and storage integration tests, not this one named seed",
         ],

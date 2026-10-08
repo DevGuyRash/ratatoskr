@@ -118,8 +118,8 @@ pub struct CaseReport {
     pub criteria: BTreeMap<String, bool>,
     pub e1_commits: usize,
     pub effects: Vec<EffectReport>,
-    pub budget_total: u64,
-    pub budget_spent: u64,
+    /// Unexecuted whole-scenario obligations; these prevent full rehearsed evidence.
+    pub missing: Vec<String>,
     pub trace: Vec<TraceRecord>,
     pub captures: Vec<Capture>,
     pub trace_digest: [u8; 32],
@@ -174,7 +174,7 @@ fn report(
     Report {
         seed,
         backend,
-        evidence: if passed {
+        evidence: if passed && cases.iter().all(|case| case.missing.is_empty()) {
             EvidenceStatus::Rehearsed
         } else {
             EvidenceStatus::ImplementedUnproven

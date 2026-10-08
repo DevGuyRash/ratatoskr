@@ -27,11 +27,11 @@ fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
             .flat_map(|c| c.criteria.iter().filter(|(_, ok)| !**ok))
             .collect::<Vec<_>>()
     );
-    assert_eq!(sqlite.evidence, EvidenceStatus::Rehearsed);
+    assert_eq!(sqlite.evidence, EvidenceStatus::ImplementedUnproven);
+    assert!(sqlite.cases.iter().all(|c| !c.missing.is_empty()));
     assert_eq!(sqlite.cases.len(), 56);
     for case in &sqlite.cases {
         assert_eq!(case.e1_commits, 1);
-        assert!(case.budget_spent <= case.budget_total);
         assert_eq!(
             case.effects[0].observed_duplicates,
             case.effects[0].external_effects.saturating_sub(1)
@@ -55,7 +55,6 @@ fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
             assert!(e3.handed_to_reconciler);
         }
         assert!(case.effects.iter().all(|e| e.same_ext_key));
-        assert!(case.captures.iter().any(|c| c.sink == "custodian-relay"));
         assert!(case.trace.iter().any(|r| r.machine == "delivery.effect"));
         check_case_trace(case).unwrap();
     }

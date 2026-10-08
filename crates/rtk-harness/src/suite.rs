@@ -178,35 +178,11 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
         spend.reserve(Seq(2), Seq(1), 1, rtk_delivery::CustodianRole::Recipient),
         Outcome::SecretBudgetExhausted,
     );
-    let mut slices = crate::secrets::PartitionedBudget::new(d(1), 1);
-    slices.spend(d(1), now, now)?;
     results.insert(
         "H-RACE-7",
-        vec![
-            check(
-                "sequenced last slot has one winner",
-                conflict && exhausted && spend.total() == 1,
-            ),
-            check(
-                "partitioned last slot serialized",
-                refused(slices.spend(d(1), now, now), Outcome::SecretBudgetExhausted),
-            ),
-        ],
-    );
-    let mut slices = crate::secrets::PartitionedBudget::new(d(1), 1);
-    results.insert(
-        "H-OFF-3",
         vec![check(
-            "stale partitioned slice refuses offline use",
-            refused(
-                slices.spend(
-                    d(1),
-                    now.saturating_add(rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
-                        .saturating_add(DurationMs::from_millis(1)),
-                    now,
-                ),
-                Outcome::PolicyInputStale,
-            ),
+            "sequenced last slot has one winner",
+            conflict && exhausted && spend.total() == 1,
         )],
     );
     // Burn versus delivery and ceiling expiry, through the actual copy machine.

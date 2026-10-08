@@ -293,49 +293,6 @@ fn oversized_trace_fields_are_refused_before_digest_or_decode() {
     assert!(Canary::from_bytes(vec![0; 65_537]).is_err());
 }
 #[test]
-fn slice_transfer_survives_lost_envelope_ack_and_never_copies_count() {
-    let mut budget = PartitionedBudget::new(d(1), 7);
-    let transfer = DedupKey([1; 32]);
-    budget
-        .spend(d(1), Timestamp::UNIX_EPOCH, Timestamp::UNIX_EPOCH)
-        .unwrap();
-    budget.transfer(transfer, d(1), d(2), 3).unwrap();
-    assert!(budget.conserves_count());
-    assert!(budget.slice(d(2)).is_none());
-    budget.transfer(transfer, d(1), d(2), 3).unwrap();
-    budget.deliver_transfer(transfer).unwrap();
-    budget.deliver_transfer(transfer).unwrap();
-    for holder in [d(1), d(2)] {
-        for _ in 0..3 {
-            budget
-                .spend(holder, Timestamp::UNIX_EPOCH, Timestamp::UNIX_EPOCH)
-                .unwrap();
-        }
-        assert_eq!(
-            budget
-                .spend(holder, Timestamp::UNIX_EPOCH, Timestamp::UNIX_EPOCH)
-                .unwrap_err()
-                .outcome(),
-            Outcome::SecretBudgetExhausted
-        );
-    }
-    assert_eq!(budget.spent(), 7);
-    assert!(budget.conserves_count());
-    let mut other = PartitionedBudget::new(d(1), 5);
-    other.transfer(transfer, d(1), d(2), 2).unwrap();
-    other.discard_after_restore(d(2));
-    other.deliver_transfer(transfer).unwrap();
-    assert!(other.conserves_count());
-    assert!(other.slice(d(2)).is_none());
-    assert_eq!(
-        other
-            .spend(d(1), Timestamp::from_millis(300001), Timestamp::UNIX_EPOCH)
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyInputStale
-    );
-}
-#[test]
 fn canary_scan_detects_raw_and_encoded_leaks_without_echoing_them() {
     let value = b"rehearsal-value-that-must-not-leak".to_vec();
     let canary = Canary::from_bytes(value.clone()).unwrap();

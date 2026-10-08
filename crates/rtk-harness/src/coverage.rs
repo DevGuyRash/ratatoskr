@@ -108,13 +108,13 @@ pub struct CombinationRun {
     pub planned_rows: Vec<Configuration>,
     pub observed_capabilities: BTreeSet<CapabilityId>,
 }
-/// Execute the available joint journal/budget/typed-outcome model and leave every other pair
+/// Execute the available joint real journal protocol and leave every other pair
 /// and all not-yet-executed named high-risk groups explicitly uncovered. The returned manifest
 /// is unsigned input to the build evidence publisher, never a release attestation.
 pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<CombinationRun, Error> {
     let mut manifest = EvidenceManifest::new(
         build_hash,
-        "rtk-harness: SQLite-like and PostgreSQL-like models; no runtime evidence",
+        "rtk-harness: real SQLite commit/replay with simulated journals and faults; PostgreSQL unproven",
     );
     let planned_rows = covering_array(&manifest.parameter_partitions)?;
     let schedule = FaultSchedule {
@@ -135,11 +135,6 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             "external calls have an applied journal record",
         ),
         ("journal.authority.first", "authority journal PB-B"),
-        (
-            "secret.budget.partitioned",
-            "slices never overspend across crashes and restore",
-        ),
-        ("core.typed-outcomes", "evidence gap reports exact outcomes"),
     ]
     .into_iter()
     .filter(|(_, criterion)| {
@@ -157,7 +152,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         manifest.set_status(id, EvidenceStatus::Rehearsed)?;
     }
     for pair in &mut manifest.pairs {
-        // These four owners currently have exactly one declared class, exercised together
+        // These two capabilities currently have exactly one declared class, exercised together
         // above. A registry expansion must not inherit this evidence automatically.
         pair.covered = observed_capabilities.contains(&pair.first)
             && observed_capabilities.contains(&pair.second)

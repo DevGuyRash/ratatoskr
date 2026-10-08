@@ -4,7 +4,6 @@ use crate::{
     Error,
     network::{Network, NetworkEvent, NetworkFaults, Packet},
     scenario::*,
-    secrets::{Canary, PartitionedBudget},
     store::{Backup, CommitFault, SqliteHarnessStore, StoreModel},
     trace::{
         Binding, Checks, ClaimInput, Contract, Decision, EffectInput, Input, ReplaySecrets,
@@ -23,7 +22,6 @@ use rtk_store::{JournalKind, RestoreDecision, SequencerLease};
 use rtk_types::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use zeroize::Zeroizing;
 
 const LEASE: DurationMs = DurationMs::from_secs(60);
 const TARGET: &str = "https://acme.invalid/bound";
@@ -67,8 +65,6 @@ struct Fixtures {
     broker_device: DeviceId,
     lease: SequencerLease,
     e1_request: RequestId,
-    canary: Canary,
-    custody: [AeadKey; 2],
     message_key: AeadKey,
     private: ReplaySecrets,
 }
@@ -125,8 +121,6 @@ impl Fixtures {
             broker_device: DeviceId::from_bytes(draw(rng)),
             lease: SequencerLease::new(Generation(1), BrokerId(draw(rng))),
             e1_request: RequestId::from_bytes(draw(rng)),
-            canary: Canary::generate(rng),
-            custody: [AeadKey::generate(rng), AeadKey::generate(rng)],
             message_key: AeadKey::generate(rng),
             private,
         })
@@ -157,8 +151,6 @@ struct World {
     clock: ManualClock,
     store: SqliteHarnessStore,
     driver: TraceDriver,
-    budget: PartitionedBudget,
-    held: [Option<Zeroizing<Vec<u8>>>; 2],
     external: [External; 2],
     captures: Vec<Capture>,
     criteria: BTreeMap<String, bool>,
@@ -188,7 +180,6 @@ impl World {
         for actor in &fixtures.actors {
             store.admit(actor.device, actor.key.verifying_key())?;
         }
-        let budget = PartitionedBudget::new(fixtures.actors[0].device, 8);
         Ok(Self {
             seed,
             schedule,
@@ -197,8 +188,6 @@ impl World {
             clock: ManualClock::new(Timestamp::from_millis(1000)),
             store,
             driver: TraceDriver::new(),
-            budget,
-            held: [None, None],
             external: std::array::from_fn(|_| External::default()),
             captures: vec![],
             criteria: BTreeMap::new(),
@@ -690,50 +679,6 @@ impl World {
             &self.store.journal(JournalKind::Authority).entries.clone(),
         )
     }
-    fn ingest_canary(&mut self) -> Result<(), Error> {
-        let nonce = rtk_crypto::AeadNonce::random(&mut self.rng);
-        let envelope = self.fixtures.custody[0].seal(
-            &nonce,
-            self.fixtures.space.as_bytes(),
-            self.fixtures.canary.bytes(),
-        )?;
-        self.capture("sealed-secret-envelope", &envelope)?;
-        self.held[0] = Some(self.fixtures.custody[0].open(
-            &nonce,
-            self.fixtures.space.as_bytes(),
-            &envelope,
-        )?);
-        self.capture("model-context", &self.fixtures.effects[0].args.clone())?;
-        Ok(())
-    }
-    fn relay(&mut self) -> Result<(), Error> {
-        let transfer = DedupKey(draw(&mut self.rng));
-        let (a, b) = (
-            self.fixtures.actors[0].device,
-            self.fixtures.actors[1].device,
-        );
-        self.budget.transfer(transfer, a, b, 3)?;
-        self.capture("use-ledger", &self.budget.clone())?;
-        // A crash before relay emission retains the debit; retry cannot copy it.
-        self.budget.transfer(transfer, a, b, 3)?;
-        let value = self.held[0].as_ref().ok_or(Error::Malformed)?;
-        let nonce = rtk_crypto::AeadNonce::random(&mut self.rng);
-        let envelope =
-            self.fixtures.custody[1].seal(&nonce, self.fixtures.space.as_bytes(), value)?;
-        self.capture("custodian-relay", &envelope)?;
-        self.held[1] = Some(self.fixtures.custody[1].open(
-            &nonce,
-            self.fixtures.space.as_bytes(),
-            &envelope,
-        )?);
-        self.budget.deliver_transfer(transfer)?;
-        self.budget.deliver_transfer(transfer)?;
-        self.check(
-            "relay transfers rather than copies a slice",
-            self.budget.conserves_count(),
-        );
-        self.capture("use-ledger", &self.budget.clone())
-    }
     fn new_attempt(
         &mut self,
         index: usize,
@@ -891,7 +836,7 @@ impl World {
         }
         Ok(())
     }
-    fn call(&mut self, index: usize, actor: usize) -> Result<(), Error> {
+    fn call(&mut self, index: usize) -> Result<(), Error> {
         let permit = self.effect(
             index,
             EffectInput::Start {
@@ -906,34 +851,6 @@ impl World {
         self.same_key[index] &= key == expected;
         let journaled=self.store.applied(JournalKind::Evidence)?.iter().filter_map(|entry|EvidenceEvent::from_body(entry.body()).ok()).any(|event|matches!(event,EvidenceEvent::Attempt(a) if a.record().statement.attempt_id==attempt));
         self.check("external calls have an applied journal record", journaled);
-        if index == 0 {
-            self.budget.spend(
-                self.fixtures.actors[actor].device,
-                self.clock.now(),
-                self.clock.now(),
-            )?;
-            let credential = self.held[actor].as_ref().ok_or(Error::Malformed)?;
-            // The bound request injects the canary at the destination. A reflecting fake sends
-            // it back in header/error/extra fields; the typed projection releases only status.
-            let reflected_header = Zeroizing::new(credential.to_vec());
-            let reflected_error =
-                Zeroizing::new(data_encoding::BASE64.encode(credential).into_bytes());
-            let reflected_extra =
-                Zeroizing::new(data_encoding::HEXLOWER.encode(credential).into_bytes());
-            let reflection_detected = self.fixtures.canary.scan(&reflected_header).is_err()
-                && self.fixtures.canary.scan(&reflected_error).is_err()
-                && self.fixtures.canary.scan(&reflected_extra).is_err();
-            self.check(
-                "canary actually reaches reflecting destination",
-                reflection_detected,
-            );
-            self.capture("bound-http-projection", &("accepted", true))?;
-            self.capture("use-ledger", &self.budget.clone())?;
-            self.check(
-                "partitioned budget conserved at use",
-                self.budget.conserves_count(),
-            );
-        }
         let conforming = index == 0 && self.schedule.external == ExternalFake::Conforming;
         if self.external[index].call(key, conforming) {
             self.effect(index, EffectInput::Duplicate)?;
@@ -1117,7 +1034,7 @@ impl World {
             None | Some(RecoveryAction::RetrySameKey) => {
                 let event = self.prepare(index, actor)?;
                 self.persist(index, actor, event)?;
-                self.call(index, actor)?;
+                self.call(index)?;
                 self.finish_outcome(index, actor, false)?;
             }
             Some(RecoveryAction::Complete) => {
@@ -1154,7 +1071,7 @@ impl World {
                 } else if self.state(index)? == AttemptState::RetryReady {
                     let event = self.prepare(index, actor)?;
                     self.persist(index, actor, event)?;
-                    self.call(index, actor)?;
+                    self.call(index)?;
                     self.finish_outcome(index, actor, false)?;
                 } else {
                     let gap = self
@@ -1562,7 +1479,6 @@ impl World {
         let first = self.store.e1(e1_key, c, self.clock.now())?;
         self.check("E1 first commit is atomic", first);
         let backup = self.store.backup()?;
-        self.ingest_canary()?;
         let labels = crate::suite::label_input(self.clock.now());
         let label = self.decision(Input::Labels(labels))?;
         self.check(
@@ -1584,7 +1500,7 @@ impl World {
             PersistenceBoundary::Pb3 | PersistenceBoundary::Pb4 | PersistenceBoundary::Pb5
         ) {
             for i in 0..2 {
-                self.call(i, 0)?;
+                self.call(i)?;
             }
         }
         if matches!(
@@ -1642,7 +1558,6 @@ impl World {
             "stale attempt append fenced",
             matches!(fenced, Err(Error::Refused(Outcome::Fenced))),
         );
-        self.relay()?;
         for i in 0..2 {
             self.recover(i, 1, true, false)?;
         }
@@ -1699,19 +1614,14 @@ impl World {
             self.store.e1_count()? == 1,
         );
         self.check("no message lost silently", self.messages_accounted()?);
-        self.check(
-            "slices never overspend across crashes and restore",
-            self.budget.conserves_count() && self.budget.spent() <= self.budget.total(),
-        );
         self.opacity()?;
         self.capture(
-            "explain",
+            "endpoint-result-summary",
             &(
                 self.terminal.clone(),
                 self.observed,
                 self.possible,
                 self.store.revocations()?,
-                self.budget.clone(),
             ),
         )?;
         Ok(())
@@ -1722,13 +1632,6 @@ impl World {
         if let Err(error) = replay {
             self.capture("trace-failure", &error.to_string())?;
         }
-        let traces = rtk_codec::to_vec(self.driver.records())?;
-        let clean = self.fixtures.canary.scan(&traces).is_ok()
-            && self
-                .captures
-                .iter()
-                .all(|c| self.fixtures.canary.scan(&c.bytes).is_ok());
-        self.check("secret absent from every recorded byte", clean);
         let effects = (0..2)
             .map(|i| EffectReport {
                 effect: self.fixtures.effects[i].id,
@@ -1751,16 +1654,11 @@ impl World {
         Ok(CaseReport {
             seed: self.seed,
             schedule: self.schedule,
-            evidence: if self.criteria.values().all(|p| *p) {
-                EvidenceStatus::Rehearsed
-            } else {
-                EvidenceStatus::ImplementedUnproven
-            },
+            evidence: EvidenceStatus::ImplementedUnproven,
+            missing: canonical_gaps(),
             criteria: self.criteria,
             e1_commits: self.store.e1_count()?,
             effects,
-            budget_total: self.budget.total(),
-            budget_spent: self.budget.spent(),
             trace: self.driver.into_records(),
             captures: self.captures,
             trace_digest: digest,
@@ -1791,4 +1689,14 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
     let mut rng = SeededRng::from_u64(case.seed);
     let fixtures = Fixtures::new(&mut rng)?;
     crate::check_trace(&case.trace, &fixtures.private)
+}
+
+/// Whole-scenario prerequisites have no executable product owner in this checkout.
+/// Passing the available machine checks must never erase these §21.3 obligations.
+pub(crate) fn canonical_gaps() -> Vec<String> {
+    [
+        "AT-CAN-07/08: rtk-secrets and rtk-custodian are stubs; no real bound-use projection, secret relay or slice accounting can run",
+        "AT-CAN-11: rtk-explain is a stub; endpoint result captures are not explain output",
+        "INV-73: PostgreSQL and complete service/adversarial/federation fault combinations require their real drivers",
+    ].map(str::to_owned).to_vec()
 }
