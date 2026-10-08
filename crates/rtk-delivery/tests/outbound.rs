@@ -535,7 +535,7 @@ fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
             )
             .unwrap_err()
             .outcome(),
-            Outcome::ExpiredUndelivered
+            Outcome::TimedOut
         );
     }
 }
@@ -699,7 +699,7 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
         )
         .unwrap_err()
         .outcome(),
-        Outcome::ExpiredUndelivered
+        Outcome::TimedOut
     );
 }
 #[test]

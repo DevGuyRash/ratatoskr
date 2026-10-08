@@ -423,7 +423,7 @@ impl NoticeBoard {
             return Err(Outcome::PolicyDenied.into());
         }
         if notice.payload.expiry <= now {
-            return Err(Outcome::ExpiredUndelivered.into());
+            return Err(Outcome::TimedOut.into());
         }
         if self.notices.contains_key(&notice.id) {
             return Err(Outcome::CasConflict.into());

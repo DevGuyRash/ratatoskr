@@ -79,9 +79,9 @@ pub fn retry_after(
     } else {
         rng.next_u64()
     };
-    let due = now
-        .checked_add(DurationMs::from_millis(delay))
-        .ok_or(Outcome::ExpiredUndelivered)?;
+    let Some(due) = now.checked_add(DurationMs::from_millis(delay)) else {
+        return Ok(RetryDecision::DeadLetter);
+    };
     if due.saturating_since(started_at) >= policy.horizon {
         Ok(RetryDecision::DeadLetter)
     } else {

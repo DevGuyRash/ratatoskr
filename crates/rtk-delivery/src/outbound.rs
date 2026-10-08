@@ -654,13 +654,15 @@ impl OutboundMachine {
         Ok(self.state)
     }
     fn check_horizon(&self, now: Timestamp) -> Result<()> {
-        if now < self.queued_at
-            || now.saturating_since(self.queued_at) >= defaults::RETRY_HORIZON
+        if now < self.queued_at {
+            return Err(Outcome::Malformed.into());
+        }
+        if now.saturating_since(self.queued_at) >= defaults::RETRY_HORIZON
             || self
                 .dead_lettered_at
                 .is_some_and(|at| now.saturating_since(at) >= defaults::REDRIVE_WINDOW)
         {
-            return Err(Outcome::ExpiredUndelivered.into());
+            return Err(Outcome::TimedOut.into());
         }
         Ok(())
     }
@@ -673,7 +675,12 @@ impl OutboundMachine {
                 self.effect.state(),
                 AttemptState::NoAttempt | AttemptState::RetryReady
             ));
-        if idle && self.check_horizon(now).is_err() {
+        if idle
+            && matches!(
+                self.check_horizon(now),
+                Err(crate::DeliveryError::Outcome(Outcome::TimedOut))
+            )
+        {
             self.unknown_before_dlq = !matches!(
                 self.effect.state(),
                 AttemptState::NoAttempt | AttemptState::RetryReady
@@ -697,11 +704,12 @@ impl OutboundMachine {
         if self.state != OutboundState::DeadLettered || mode != RedriveMode::Manual {
             return Err(Outcome::PolicyDenied.into());
         }
-        if self
-            .dead_lettered_at
-            .is_none_or(|at| now < at || now.saturating_since(at) >= defaults::REDRIVE_WINDOW)
-        {
-            return Err(Outcome::ExpiredUndelivered.into());
+        let at = self.dead_lettered_at.ok_or(Outcome::Malformed)?;
+        if now < at {
+            return Err(Outcome::Malformed.into());
+        }
+        if now.saturating_since(at) >= defaults::REDRIVE_WINDOW {
+            return Err(Outcome::TimedOut.into());
         }
         match decision {
             AuthorizationDecision::Authorized => {}
