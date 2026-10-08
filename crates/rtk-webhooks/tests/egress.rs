@@ -18,6 +18,33 @@ fn keys() -> SigningKeys {
     SigningKeys::new(Generation(1), WebhookSigner::Ed25519(common::key()), 100).unwrap()
 }
 
+async fn advance_attempt_time(f: &Fixture, millis: u64) {
+    // A registered timer just before the target witnesses timer-driver progress. Advancing
+    // alone does not guarantee that expired timers have been processed before the next poll.
+    let processed = tokio::time::sleep(Duration::from_millis(millis - 1));
+    tokio::pin!(processed);
+    assert_pending(&mut processed).await;
+    f.clock.advance(DurationMs::from_millis(millis));
+    tokio::time::advance(Duration::from_millis(millis)).await;
+    processed.await;
+}
+
+fn assert_response_time(f: &Fixture) {
+    let response = f
+        .trace
+        .records()
+        .into_iter()
+        .find(|record| record.machine == "webhook.outbound.response")
+        .expect("the observed response is traced");
+    // The response's timestamp is captured before persistence. A slow save must not hide
+    // an early timeout by leaving the overall dispatch future pending until the later step.
+    assert_eq!(
+        response.at,
+        f.clock.now(),
+        "response observed before its deadline"
+    );
+}
+
 #[tokio::test]
 async fn terminal_receipts_survive_failed_saves_and_are_published_once() {
     for kind in [registration::Kind::Ping, registration::Kind::Egress] {
@@ -1133,13 +1160,14 @@ async fn twenty_second_absolute_deadline_and_unrelated_sequence_progress() {
                 Duration::ZERO,
                 "unrelated sequencing completes while HTTP is pending"
             );
-            tokio::time::advance(Duration::from_millis(19_999)).await;
+            advance_attempt_time(&f, 19_999).await;
             assert_pending(&mut dispatch).await;
             // Strictly cross the deadline, including Tokio's millisecond rounding.
-            tokio::time::advance(Duration::from_millis(2)).await;
+            advance_attempt_time(&f, 2).await;
             dispatch.await.unwrap();
         }
         assert_eq!(started.elapsed(), Duration::from_millis(20_001));
+        assert_response_time(&f);
         assert_eq!(job.machine().state(), OutboundState::OutcomeUnknown);
     })
     .await;
@@ -1250,12 +1278,13 @@ async fn five_second_tls_miss_is_a_retryable_presend_failure() {
                 _ = &mut attempt => panic!("attempt ended before TLS stalled"),
                 _ = f.origin.tls_stalled.notified() => {}
             }
-            tokio::time::advance(Duration::from_millis(4_999)).await;
+            advance_attempt_time(&f, 4_999).await;
             assert_pending(&mut attempt).await;
-            tokio::time::advance(Duration::from_millis(2)).await;
+            advance_attempt_time(&f, 2).await;
             attempt.await.unwrap();
         }
         assert_eq!(started.elapsed(), Duration::from_millis(5_001));
+        assert_response_time(&f);
         assert!(f.origin.sink.deliveries().is_empty());
         assert_eq!(job.machine().state(), OutboundState::Queued);
         assert_eq!(
