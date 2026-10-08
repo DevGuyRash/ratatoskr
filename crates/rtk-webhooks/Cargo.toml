@@ -34,6 +34,9 @@ age.workspace = true
 
 [dev-dependencies]
 rtk-store.workspace = true
+rtk-store-pg.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
 hmac.workspace = true

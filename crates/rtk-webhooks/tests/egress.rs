@@ -536,6 +536,53 @@ async fn registration_rights_effect_scope_and_quotas_are_enforced() {
     );
     let reg = f.registration(registration::Kind::Egress, 1).await;
     assert!(reg.approval_text().contains(registration::LOSS_OF_CONTROL));
+    let destination = reg
+        .inventory_destination(rtk_labels::inventory::Placement::Service {
+            operator: None,
+            infrastructure: None,
+        })
+        .unwrap();
+    assert!(destination.name.contains("Notify"));
+    assert_eq!(destination.id, destination.expected_id().unwrap());
+    let original = event(&reg, 1);
+    let outside = event::FrozenEvent::egress(
+        event::Egress {
+            id: original.id().clone(),
+            source: "https://endpoint.example/",
+            created: f.clock.now(),
+            message: original.message().unwrap(),
+            ledger: original.ledger().unwrap(),
+            provenance: "member",
+            content: event::Content::Text("outside scope"),
+            attachment_handles: &[],
+            burn: &BurnClass::none(),
+            burn_by: None,
+            effect_scope: EffectScope::Billing,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        dispatcher::DeliveryJob::new(
+            &reg,
+            outside,
+            RequestId::from_bytes([1; 16]),
+            Generation(1),
+            f.clock.now()
+        )
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mut revoked = reg.clone();
+    revoked.apply_authority(&rtk_proto::AuthorityEvent::Revocation {
+        id: rtk_proto::RevocationId([1; 16]),
+        target: rtk_proto::RevocationTarget::Principal(principal()),
+        compromised_since: None,
+        at: f.clock.now(),
+    });
+    assert_eq!(revoked.state(f.clock.now()), State::Removed);
     let mut registry = registration::Registry::new(2, 1).unwrap();
     registry.insert(reg).unwrap();
     assert_eq!(

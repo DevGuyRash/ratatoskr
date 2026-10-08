@@ -1,0 +1,633 @@
+mod common;
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_proto::Signed;
+use rtk_store::{PrimaryStore, SequencedTxn, StateTable};
+use rtk_types::{DurationMs, Outcome, SecretHandleId, WakeLevel};
+use rtk_webhooks::{
+    ingest::*,
+    signing::{MacInput, NoMac, TrustedKey},
+    *,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use zeroize::Zeroizing;
+
+// Reuse the storage crate's real TLS PostgreSQL fixture; exercise only its public store API.
+#[path = "../../rtk-store-pg/tests/support/mod.rs"]
+mod pg_support;
+
+fn profile() -> VerifiedProfile {
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(1), KeyClass::Device);
+    VerifiedProfile::from_signed(
+        Signed::sign(
+            SenderProfile::ratatoskr("https://source.example/".into(), SigningMode::Ed25519),
+            &signer,
+        )
+        .unwrap(),
+        &signer.verifying_key(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn svix_profile_verifies_its_headers_and_never_accepts_an_invalid_signature() {
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(1), KeyClass::Device);
+    let mut declaration =
+        SenderProfile::ratatoskr("https://source.example/".into(), SigningMode::Ed25519);
+    declaration.scheme = Scheme::Standard {
+        mode: SigningMode::Ed25519,
+        headers: HeaderSet::Svix,
+    };
+    let profile = VerifiedProfile::from_signed(
+        Signed::sign(declaration, &signer).unwrap(),
+        &signer.verifying_key(),
+    )
+    .unwrap();
+    let reg = registration(
+        profile,
+        member(),
+        TrustedKey::Ed25519(common::key().verifying_key()),
+    );
+    let bytes = body();
+    let standard = signed(&bytes).await;
+    let mut headers = http::HeaderMap::new();
+    for (to, from) in [
+        ("svix-id", "webhook-id"),
+        ("svix-timestamp", "webhook-timestamp"),
+        ("svix-signature", "webhook-signature"),
+    ] {
+        headers.insert(to, standard[from].clone());
+    }
+    let compute = common::compute();
+    reg.verify(
+        &headers,
+        Zeroizing::new(bytes.clone()),
+        common::now(),
+        &NoMac,
+        &compute,
+    )
+    .await
+    .unwrap();
+    headers.insert("svix-signature", "v1a,invalid".parse().unwrap());
+    assert_eq!(
+        reg.verify(
+            &headers,
+            Zeroizing::new(bytes),
+            common::now(),
+            &NoMac,
+            &compute
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::SignatureInvalid
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+    #[test]
+    fn authenticated_ingest_parsers_reject_hostile_bodies_without_panicking(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..10_000)) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let compute = common::compute();
+            let reg = registration(profile(), member(), TrustedKey::Ed25519(common::key().verifying_key()));
+            let headers = signed(&bytes).await;
+            let _ = reg.verify(&headers, Zeroizing::new(bytes), common::now(), &NoMac, &compute).await;
+        });
+    }
+}
+fn member() -> Placement {
+    Placement::Member {
+        member_controlled_domain: true,
+        tls_passthrough: true,
+        host_holds_secret: false,
+    }
+}
+fn registration(
+    profile: VerifiedProfile,
+    placement: Placement,
+    key: TrustedKey,
+) -> IngestRegistration {
+    IngestRegistration::new(
+        profile,
+        placement,
+        false,
+        Ok(()),
+        DurationMs::from_hours(1),
+        vec![key],
+    )
+    .unwrap()
+}
+async fn signed(body: &[u8]) -> http::HeaderMap {
+    let key = WebhookSigner::Ed25519(common::key());
+    let mut headers = http::HeaderMap::new();
+    SignedWebhookHeaders::sign(
+        &[&key],
+        "event_1",
+        common::now(),
+        body,
+        &NoMac,
+        &common::driver::compute(),
+        None,
+    )
+    .await
+    .unwrap()
+    .insert_into(&mut headers)
+    .unwrap();
+    headers
+}
+fn body() -> Vec<u8> {
+    br#"{"id":"source-event","time":"2021-02-25T15:02:10Z","message":"untrusted"}"#.to_vec()
+}
+
+struct Inbox<P: PrimaryStore> {
+    primary: P,
+    lease: rtk_store::SequencerLease,
+}
+impl<P: PrimaryStore> DurableAccept for Inbox<P> {
+    async fn accept(&self, event: VerifiedIngest) -> Result<Acceptance> {
+        let key = event.dedup_key();
+        let mut tx = self
+            .primary
+            .sequenced(common::driver::space(), self.lease)
+            .await
+            .unwrap();
+        if tx.get_dedup(key).await.unwrap().is_some() {
+            tx.commit().await.unwrap();
+            return Ok(Acceptance {
+                key,
+                duplicate: true,
+            });
+        }
+        let payload = event.into_payload()?;
+        assert_eq!(payload.kind(), rtk_types::Kind::External);
+        tx.put(
+            StateTable::Registers,
+            key,
+            rtk_codec::to_vec(&payload).unwrap(),
+        )
+        .await
+        .unwrap();
+        tx.put_dedup(key, vec![1]).await.unwrap();
+        tx.commit().await.unwrap();
+        Ok(Acceptance {
+            key,
+            duplicate: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn signed_ingest_is_durable_before_ack_and_replays_deduplicate() {
+    let compute = common::driver::compute();
+    let store = Arc::new(common::driver::TestHost::new(compute.clone()).await);
+    let inbox = Inbox {
+        primary: store.primary.clone(),
+        lease: store.lease,
+    };
+    let reg = registration(
+        profile(),
+        member(),
+        TrustedKey::Ed25519(common::key().verifying_key()),
+    );
+    let payload = body();
+    let headers = signed(&payload).await;
+    let first = receive(
+        &reg,
+        &headers,
+        Zeroizing::new(payload.clone()),
+        common::now(),
+        &NoMac,
+        &inbox,
+        &compute,
+    )
+    .await
+    .unwrap();
+    let second = receive(
+        &reg,
+        &headers,
+        Zeroizing::new(payload),
+        common::now(),
+        &NoMac,
+        &inbox,
+        &compute,
+    )
+    .await
+    .unwrap();
+    assert!(!first.duplicate);
+    assert!(second.duplicate);
+    assert_eq!(first.key, second.key);
+    let mut tx = store
+        .primary
+        .sequenced(common::driver::space(), store.lease)
+        .await
+        .unwrap();
+    assert!(
+        tx.get(StateTable::Registers, first.key)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(reg.retention(), DurationMs::from_days(30));
+    assert_eq!(reg.provenance(), Provenance::MemberVerified);
+    assert_eq!(reg.forgeability(), Forgeability::SourceKeyHolder);
+}
+
+#[tokio::test]
+async fn forged_stale_old_and_typed_events_are_refused() {
+    let compute = common::driver::compute();
+    let reg = registration(
+        profile(),
+        member(),
+        TrustedKey::Ed25519(common::key().verifying_key()),
+    );
+    let b = body();
+    let headers = signed(&b).await;
+    assert!(
+        reg.verify(
+            &headers,
+            Zeroizing::new(b"forged".to_vec()),
+            common::now(),
+            &NoMac,
+            &compute
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        reg.verify(
+            &headers,
+            Zeroizing::new(b.clone()),
+            common::now().saturating_add(DurationMs::from_secs(301)),
+            &NoMac,
+            &compute
+        )
+        .await
+        .is_err()
+    );
+    let old = br#"{"time":"2021-01-01T00:00:00Z"}"#.to_vec();
+    let headers = signed(&old).await;
+    assert_eq!(
+        reg.verify(
+            &headers,
+            Zeroizing::new(old),
+            common::now(),
+            &NoMac,
+            &compute
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let typed = br#"{"time":"2021-02-25T15:02:10Z","op":"deploy","args":{}}"#.to_vec();
+    assert_eq!(
+        reg.verify(
+            &signed(&typed).await,
+            Zeroizing::new(typed),
+            common::now(),
+            &NoMac,
+            &compute
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::ProhibitedCombination {
+            rule: "PC-74".parse().unwrap()
+        }
+    );
+    let missing = br#"{"message":"no signed creation time"}"#.to_vec();
+    assert!(
+        reg.verify(
+            &signed(&missing).await,
+            Zeroizing::new(missing),
+            common::now(),
+            &NoMac,
+            &compute
+        )
+        .await
+        .is_err()
+    );
+    let huge = vec![0; rtk_types::defaults::INGEST_BODY_MAX_SIZE as usize + 1];
+    assert_eq!(
+        reg.verify(
+            &http::HeaderMap::new(),
+            Zeroizing::new(huge),
+            common::now(),
+            &NoMac,
+            &compute
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::IngestBodyMaxSize
+        }
+    );
+}
+
+#[tokio::test]
+async fn github_unsigned_delivery_id_never_controls_dedup() {
+    let compute = common::driver::compute();
+    let mac = common::Custodian::vector("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw");
+    let reg = registration(
+        VerifiedProfile::github("github:repo-1".into()).unwrap(),
+        member(),
+        TrustedKey::CompatHmac(SecretHandleId::from_bytes([1; 16])),
+    );
+    assert_eq!(reg.horizon_label(), Some("retry horizon unknown"));
+    assert_eq!(reg.forgeability(), Forgeability::SourceAndMember);
+    let make = |body: &[u8], id: &str| {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-github-delivery", id.parse().unwrap());
+        headers.insert(
+            "x-hub-signature-256",
+            format!(
+                "sha256={}",
+                data_encoding::HEXLOWER.encode(&mac.tag(MacInput::Github { body }))
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers
+    };
+    let body = br#"{"action":"opened","issue":{"number":1}}"#;
+    let a = reg
+        .verify(
+            &make(body, "unsigned-a"),
+            Zeroizing::new(body.to_vec()),
+            common::now(),
+            &mac,
+            &compute,
+        )
+        .await
+        .unwrap();
+    let b = reg
+        .verify(
+            &make(body, "unsigned-b"),
+            Zeroizing::new(body.to_vec()),
+            common::now(),
+            &mac,
+            &compute,
+        )
+        .await
+        .unwrap();
+    assert_eq!(a.dedup_key(), b.dedup_key());
+    assert_eq!(a.dedup_expires(), None);
+    let changed = br#"{"action":"closed","issue":{"number":1}}"#;
+    let c = reg
+        .verify(
+            &make(changed, "unsigned-a"),
+            Zeroizing::new(changed.to_vec()),
+            common::now(),
+            &mac,
+            &compute,
+        )
+        .await
+        .unwrap();
+    assert_ne!(a.dedup_key(), c.dedup_key());
+    let store = Arc::new(common::driver::TestHost::new(compute.clone()).await);
+    let inbox = Inbox {
+        primary: store.primary.clone(),
+        lease: store.lease,
+    };
+    inbox.accept(a).await.unwrap();
+    let later = reg
+        .verify(
+            &make(body, "unsigned-later"),
+            Zeroizing::new(body.to_vec()),
+            common::now().saturating_add(DurationMs::from_days(31)),
+            &mac,
+            &compute,
+        )
+        .await
+        .unwrap();
+    assert!(
+        inbox.accept(later).await.unwrap().duplicate,
+        "missing signed event time cannot expire the tombstone"
+    );
+}
+
+#[tokio::test]
+async fn postgres_ingest_ack_is_durable_and_replay_survives_a_new_connection_pool() {
+    let mut cluster = match rtk_testkit::PgCluster::start_replicated().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let tls = pg_support::TlsPools::configure(&mut cluster).await;
+    let database = cluster.create_database().await;
+    let open = || async {
+        rtk_store_pg::PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&database), 2))
+            .await
+            .unwrap()
+    };
+    let store = open().await;
+    store.ensure_e1_available().await.unwrap();
+    let lease =
+        rtk_store::SequencerLease::new(rtk_types::Generation(1), rtk_proto::BrokerId([1; 32]));
+    store
+        .advance_generation(common::driver::space(), lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let compute = common::driver::compute();
+    let reg = registration(
+        profile(),
+        member(),
+        TrustedKey::Ed25519(common::key().verifying_key()),
+    );
+    let bytes = body();
+    let headers = signed(&bytes).await;
+    let first = receive(
+        &reg,
+        &headers,
+        Zeroizing::new(bytes.clone()),
+        common::now(),
+        &NoMac,
+        &Inbox {
+            primary: store,
+            lease,
+        },
+        &compute,
+    )
+    .await
+    .unwrap();
+    assert!(!first.duplicate);
+    let second = receive(
+        &reg,
+        &headers,
+        Zeroizing::new(bytes),
+        common::now(),
+        &NoMac,
+        &Inbox {
+            primary: open().await,
+            lease,
+        },
+        &compute,
+    )
+    .await
+    .unwrap();
+    assert!(second.duplicate);
+    assert_eq!(first.key, second.key);
+}
+
+#[tokio::test]
+async fn telnyx_signature_timestamp_body_id_and_placement() {
+    use ed25519_dalek::Signer;
+    let compute = common::driver::compute();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let public = Ed25519VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap();
+    let reg = registration(
+        VerifiedProfile::telnyx("telnyx:account-1".into()).unwrap(),
+        Placement::Host,
+        TrustedKey::Ed25519(public),
+    );
+    let body = br#"{"data":{"id":"call-event-1","occurred_at":"2021-02-25T15:02:10Z"}}"#;
+    let mut content = b"1614265330|".to_vec();
+    content.extend_from_slice(body);
+    let mut headers = http::HeaderMap::new();
+    headers.insert("telnyx-timestamp", "1614265330".parse().unwrap());
+    headers.insert(
+        "telnyx-signature-ed25519",
+        data_encoding::BASE64
+            .encode(&key.sign(&content).to_bytes())
+            .parse()
+            .unwrap(),
+    );
+    let accepted = reg
+        .verify(
+            &headers,
+            Zeroizing::new(body.to_vec()),
+            common::now(),
+            &NoMac,
+            &compute,
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.payload().event_id, "call-event-1");
+    assert_eq!(accepted.provenance, Provenance::HostAsserted);
+    assert_eq!(accepted.forgeability, Forgeability::Host);
+    assert_eq!(
+        accepted.granted_wake(WakeLevel::Urgent, WakeLevel::None),
+        WakeLevel::None
+    );
+    assert!(
+        reg.disclosure()
+            .contains("verified by the host, not by a member")
+    );
+    assert!(
+        reg.verify(
+            &headers,
+            Zeroizing::new(body.to_vec()),
+            common::now().saturating_add(DurationMs::from_secs(301)),
+            &NoMac,
+            &compute
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[test]
+fn profile_provenance_placement_and_retention_cannot_be_downgraded() {
+    let key = TrustedKey::Ed25519(common::key().verifying_key());
+    assert!(
+        IngestRegistration::new(
+            profile(),
+            Placement::Host,
+            true,
+            Ok(()),
+            DurationMs::from_days(30),
+            vec![key.clone()]
+        )
+        .is_err()
+    );
+    assert!(
+        IngestRegistration::new(
+            profile(),
+            Placement::Member {
+                member_controlled_domain: false,
+                tls_passthrough: true,
+                host_holds_secret: false
+            },
+            false,
+            Ok(()),
+            DurationMs::from_days(30),
+            vec![key.clone()]
+        )
+        .is_err()
+    );
+    assert!(
+        IngestRegistration::new(
+            profile(),
+            member(),
+            false,
+            Err(Outcome::PolicyDenied),
+            DurationMs::from_days(30),
+            vec![key.clone()]
+        )
+        .is_err()
+    );
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(1), KeyClass::Device);
+    let other = SigningKey::generate(&mut SeededRng::from_u64(2), KeyClass::Device);
+    let mut p = SenderProfile::ratatoskr("source".into(), SigningMode::Ed25519);
+    p.retry_and_redrive_horizon = None;
+    assert!(
+        VerifiedProfile::from_signed(
+            Signed::sign(p.clone(), &signer).unwrap(),
+            &other.verifying_key()
+        )
+        .is_err()
+    );
+    let p =
+        VerifiedProfile::from_signed(Signed::sign(p, &signer).unwrap(), &signer.verifying_key())
+            .unwrap();
+    let reg = registration(p, member(), key);
+    assert_eq!(reg.horizon_label(), Some("retry horizon unknown"));
+    assert_eq!(reg.retention(), DurationMs::from_days(30));
+}
+
+#[tokio::test]
+async fn ack_deadline_never_claims_an_unfinished_durable_accept() {
+    struct Slow(AtomicBool);
+    impl DurableAccept for Slow {
+        async fn accept(&self, event: VerifiedIngest) -> Result<Acceptance> {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            self.0.store(true, Ordering::SeqCst);
+            Ok(Acceptance {
+                key: event.dedup_key(),
+                duplicate: false,
+            })
+        }
+    }
+    let store = Slow(AtomicBool::new(false));
+    let compute = common::driver::compute();
+    let reg = registration(
+        profile(),
+        member(),
+        TrustedKey::Ed25519(common::key().verifying_key()),
+    );
+    let b = body();
+    let started = std::time::Instant::now();
+    let error = receive(
+        &reg,
+        &signed(&b).await,
+        Zeroizing::new(b),
+        common::now(),
+        &NoMac,
+        &store,
+        &compute,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::TimedOut);
+    assert!(!store.0.load(Ordering::SeqCst));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}
