@@ -19,3 +19,15 @@ pub mod skills;
 
 pub use error::{AdapterError, TierCFallbackReason};
 pub use profile::AdapterProfile;
+
+/// Shared handle-only presentation for model-facing adapter outputs.
+fn render_payload(message: &rtk_proto::DispatchableMessage) -> Result<String, AdapterError> {
+    match message.payload() {
+        rtk_proto::DispatchPayload::Secret(handle) => Ok(format!("secret handle: {}", handle.id())),
+        rtk_proto::DispatchPayload::Content(rtk_proto::Payload::Text(text)) => {
+            Ok(text.text.clone())
+        }
+        rtk_proto::DispatchPayload::Content(payload) => serde_json::to_string(payload)
+            .map_err(|_| AdapterError::InvalidInput("dispatch payload")),
+    }
+}

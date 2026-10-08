@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, sha256};
+use rtk_proto::DispatchableMessage;
 use rtk_types::{Timestamp, WakeLevel};
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +26,8 @@ pub const TIER_C_LISTING_STATEMENT: StatementClass =
     StatementClass::new("ratatoskr.tier-c-listing", KeyClass::ReleaseSigner);
 
 const MAX_HARNESS_FIELD: usize = 128;
+const MAX_PATTERN_FIELDS: usize = 8;
+const MAX_MATCH_STEPS: usize = 8192;
 const MAX_PATTERN_BYTES: usize = REQUIRED_COLS as usize * REQUIRED_ROWS as usize * 4;
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_PENDING: usize = 256;
@@ -185,10 +188,16 @@ impl ScreenPattern {
 
     /// Validates the template syntax and declaration coverage.
     pub fn validate(&self) -> Result<(), AdapterError> {
-        if self.template.is_empty() || self.template.len() > MAX_PATTERN_BYTES {
+        if self.template.is_empty()
+            || self.template.len() > MAX_PATTERN_BYTES
+            || self.fields.len() > MAX_PATTERN_FIELDS
+        {
             return Err(AdapterError::InvalidInput("idle screen pattern"));
         }
         let parts = parse_parts(&self.template, &self.fields)?;
+        if parts.len() > MAX_PATTERN_FIELDS * 2 + 1 {
+            return Err(AdapterError::InvalidInput("too many idle screen fields"));
+        }
         let mut used = BTreeSet::new();
         for part in parts {
             if let PatternPart::Variable(name) = part {
@@ -211,14 +220,14 @@ impl ScreenPattern {
 
     /// Matches the entire normalized screen and returns the declared variable captures.
     pub fn matches(&self, screen: &str) -> Option<BTreeMap<String, String>> {
-        let screen = canonical_screen(screen);
+        self.validate().ok()?;
         if screen.len() > MAX_PATTERN_BYTES {
             return None;
         }
         let parts = parse_parts(&self.template, &self.fields).ok()?;
-        match_parts(&parts, &self.fields, &screen, 0, 0, &mut BTreeMap::new())
-            .filter(|(end, _)| *end == screen.len())
-            .map(|(_, captures)| captures)
+        let mut captures = BTreeMap::new();
+        let mut budget = MAX_MATCH_STEPS;
+        match_parts(&parts, &self.fields, screen, 0, &mut captures, &mut budget).then_some(captures)
     }
 }
 
@@ -289,68 +298,73 @@ fn match_parts(
     parts: &[PatternPart],
     fields: &BTreeMap<String, VariableField>,
     screen: &str,
-    index: usize,
     offset: usize,
     captures: &mut BTreeMap<String, String>,
-) -> Option<(usize, BTreeMap<String, String>)> {
-    let Some(part) = parts.get(index) else {
-        return Some((offset, captures.clone()));
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let Some((part, rest)) = parts.split_first() else {
+        return offset == screen.len();
+    };
+    let Some(remainder) = screen.get(offset..) else {
+        return false;
     };
     match part {
         PatternPart::Literal(literal) => {
-            if !screen.get(offset..)?.starts_with(literal) {
-                return None;
-            }
-            match_parts(
-                parts,
-                fields,
-                screen,
-                index + 1,
-                offset + literal.len(),
-                captures,
-            )
+            remainder.starts_with(literal)
+                && match_parts(
+                    rest,
+                    fields,
+                    screen,
+                    offset + literal.len(),
+                    captures,
+                    budget,
+                )
         }
         PatternPart::Variable(name) => {
-            let field = fields.get(name)?;
-            if let Some(PatternPart::Literal(next)) = parts.get(index + 1) {
-                let remainder = screen.get(offset..)?;
-                for (relative_end, _) in remainder.match_indices(next) {
-                    let end = offset + relative_end;
-                    let value = screen.get(offset..end)?;
-                    if value.len() > field.max_len
-                        || (!field.allow_newlines && value.contains('\n'))
+            let Some(field) = fields.get(name) else {
+                return false;
+            };
+            if let Some(PatternPart::Literal(next)) = rest.first() {
+                for (end, _) in remainder.match_indices(next) {
+                    if end > field.max_len
+                        || (!field.allow_newlines && remainder[..end].contains('\n'))
                     {
+                        break;
+                    }
+                    if *budget == 0 {
+                        break;
+                    }
+                    *budget -= 1;
+                    let value = &remainder[..end];
+                    let previous = captures.get(name);
+                    if previous.is_some_and(|old| old != value) {
                         continue;
                     }
-                    let mut candidate = captures.clone();
-                    if candidate
-                        .get(name)
-                        .is_some_and(|previous| previous != value)
-                    {
-                        continue;
+                    let inserted = previous.is_none();
+                    if inserted {
+                        captures.insert(name.clone(), value.to_owned());
                     }
-                    candidate
-                        .entry(name.clone())
-                        .or_insert_with(|| value.to_owned());
-                    if let Some(result) =
-                        match_parts(parts, fields, screen, index + 1, end, &mut candidate)
-                    {
-                        return Some(result);
+                    if match_parts(rest, fields, screen, offset + end, captures, budget) {
+                        return true;
+                    }
+                    if inserted {
+                        captures.remove(name);
                     }
                 }
-                None
+                false
             } else {
-                let value = screen.get(offset..)?;
-                if value.len() > field.max_len || (!field.allow_newlines && value.contains('\n')) {
-                    return None;
+                if remainder.len() > field.max_len
+                    || (!field.allow_newlines && remainder.contains('\n'))
+                    || captures.get(name).is_some_and(|old| old != remainder)
+                {
+                    return false;
                 }
-                if captures.get(name).is_some_and(|previous| previous != value) {
-                    return None;
-                }
-                captures
-                    .entry(name.clone())
-                    .or_insert_with(|| value.to_owned());
-                match_parts(parts, fields, screen, index + 1, screen.len(), captures)
+                captures.insert(name.clone(), remainder.to_owned());
+                match_parts(rest, fields, screen, screen.len(), captures, budget)
             }
         }
     }
@@ -663,15 +677,12 @@ impl TierCWrapper {
         &mut self,
         state: ScreenState,
         screen: &str,
-        message: &str,
+        message: &DispatchableMessage,
     ) -> Result<TierCDecision, AdapterError> {
-        if message.len() > MAX_MESSAGE_BYTES {
-            return Err(AdapterError::RecordTooLarge);
-        }
         let idle = state == ScreenState::Idle && self.listing.idle_screen.matches(screen).is_some();
         if idle {
             return Ok(TierCDecision::Injected {
-                bytes: frame_quoted_message(message),
+                bytes: frame_quoted_message(message)?,
                 receipt: InjectionReceipt::WrittenToPty,
             });
         }
@@ -687,7 +698,7 @@ impl TierCWrapper {
         if self.pending.len() >= MAX_PENDING {
             return Err(AdapterError::Overloaded);
         }
-        self.pending.push_back(message.to_owned());
+        self.pending.push_back(crate::render_payload(message)?);
         Ok(TierCDecision::Fallback { reason })
     }
 
@@ -695,7 +706,7 @@ impl TierCWrapper {
     pub fn decide_for_screen(
         &mut self,
         screen: &str,
-        message: &str,
+        message: &DispatchableMessage,
     ) -> Result<TierCDecision, AdapterError> {
         let state = self.recognize(screen);
         self.decide(state, screen, message)
@@ -751,12 +762,16 @@ pub fn strip_terminal_controls(input: &str) -> String {
         }
         if byte == b'\n' || byte == b'\t' {
             output.push(byte as char);
-        } else if byte >= 0x20 {
+        } else if (0x20..0x7f).contains(&byte) || byte >= 0x80 {
             if byte < 0x80 {
                 output.push(byte as char);
             } else if let Some(character) = input.get(index..).and_then(|rest| rest.chars().next())
             {
-                output.push(character);
+                if !character.is_control()
+                    && !matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+                {
+                    output.push(character);
+                }
                 index += character.len_utf8().saturating_sub(1);
             }
         }
@@ -765,21 +780,28 @@ pub fn strip_terminal_controls(input: &str) -> String {
     output
 }
 
-/// Normalizes the terminal bytes used for whole-screen matching.
-pub fn canonical_screen(input: &str) -> String {
-    strip_terminal_controls(input)
-        .replace("\r\n", "\n")
-        .replace('\r', "")
-}
-
-/// Frames a message with a quoted Ratatoskr block and bracketed paste delimiters.
-pub fn frame_quoted_message(message: &str) -> Vec<u8> {
-    let sanitized = strip_terminal_controls(message);
-    format!(
-        "{}[ratatoskr message]\n{}\n[/ratatoskr message]{}\r",
-        BRACKETED_PASTE_BEGIN, sanitized, BRACKETED_PASTE_END
-    )
-    .into_bytes()
+/// Frames authenticated provenance and untrusted, line-quoted content. A body cannot close
+/// its frame or inject terminal controls; the only ESC bytes are the wrapper's paste delimiters.
+pub fn frame_quoted_message(message: &DispatchableMessage) -> Result<Vec<u8>, AdapterError> {
+    let text = crate::render_payload(message)?;
+    if text.len() > MAX_MESSAGE_BYTES {
+        return Err(AdapterError::RecordTooLarge);
+    }
+    let sanitized =
+        strip_terminal_controls(&text).replace("[/ratatoskr message]", "[/ratatoskr-message]");
+    let reference = message.message().annotation().statement.message_ref();
+    let sender = message.message().header().statement.sender_device;
+    let mut frame = format!(
+        "{BRACKETED_PASTE_BEGIN}[ratatoskr message untrusted sender-device={sender} space={} seq={} header={}]\n",
+        reference.space, reference.seq.0, reference.header_digest
+    );
+    for line in sanitized.split('\n') {
+        frame.push_str("> ");
+        frame.push_str(line);
+        frame.push('\n');
+    }
+    frame.push_str(&format!("[/ratatoskr message]{BRACKETED_PASTE_END}\r"));
+    Ok(frame.into_bytes())
 }
 
 #[cfg(feature = "pty")]
@@ -918,7 +940,7 @@ mod runtime {
         pub fn inject_if_idle(
             &mut self,
             screen: &str,
-            message: &str,
+            message: &DispatchableMessage,
         ) -> Result<TierCDecision, AdapterError> {
             let decision = self.wrapper.decide_for_screen(screen, message)?;
             if let TierCDecision::Injected { bytes, .. } = &decision {

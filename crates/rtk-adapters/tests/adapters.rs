@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 
 use rtk_adapters::pty::{
@@ -15,7 +17,8 @@ fn whole_screen_matching_and_sanitized_framing_are_fail_closed() {
     assert!(pattern.matches("noise READY agent>").is_none());
     assert!(pattern.matches("READY agent> extra").is_none());
     assert_eq!(strip_terminal_controls("a\x1b[31mred\x1b[0m\n✓"), "ared\n✓");
-    let framed = frame_quoted_message("hi\x1b[31m there");
+    let framed =
+        frame_quoted_message(&common::text("hi\x1b[31m there", WakeLevel::Normal)).unwrap();
     assert!(framed.starts_with(BRACKETED_PASTE_BEGIN.as_bytes()));
     assert!(framed.ends_with(format!("{}\r", BRACKETED_PASTE_END).as_bytes()));
     let middle = &framed[BRACKETED_PASTE_BEGIN.len()..framed.len() - BRACKETED_PASTE_END.len() - 1];
@@ -57,7 +60,9 @@ fn screen_parser_never_panics_on_arbitrary_input() {
 #[test]
 fn tier_c_injects_only_at_idle_and_queues_refusals() {
     let (mut wrapper, _artifact) = signed_wrapper();
-    let injected = wrapper.decide_for_screen("READY\n", "hello").unwrap();
+    let injected = wrapper
+        .decide_for_screen("READY\n", &common::text("hello", WakeLevel::Normal))
+        .unwrap();
     assert!(matches!(
         injected,
         TierCDecision::Injected {
@@ -67,30 +72,48 @@ fn tier_c_injects_only_at_idle_and_queues_refusals() {
     ));
     assert!(matches!(
         wrapper
-            .decide(ScreenState::PartialInput, "READY\n", "later")
+            .decide(
+                ScreenState::PartialInput,
+                "READY\n",
+                &common::text("later", WakeLevel::Normal)
+            )
             .unwrap(),
         TierCDecision::Fallback { .. }
     ));
     assert!(matches!(
         wrapper
-            .decide(ScreenState::PermissionPrompt, "READY\n", "later2")
+            .decide(
+                ScreenState::PermissionPrompt,
+                "READY\n",
+                &common::text("later2", WakeLevel::Normal)
+            )
             .unwrap(),
         TierCDecision::Fallback { .. }
     ));
     assert!(matches!(
         wrapper
-            .decide(ScreenState::ConfirmationPrompt, "READY\n", "later3")
+            .decide(
+                ScreenState::ConfirmationPrompt,
+                "READY\n",
+                &common::text("later3", WakeLevel::Normal)
+            )
             .unwrap(),
         TierCDecision::Fallback { .. }
     ));
     assert!(matches!(
         wrapper
-            .decide(ScreenState::Streaming, "READY\n", "later4")
+            .decide(
+                ScreenState::Streaming,
+                "READY\n",
+                &common::text("later4", WakeLevel::Normal)
+            )
             .unwrap(),
         TierCDecision::Fallback { .. }
     ));
     assert!(matches!(
-        wrapper.decide_for_screen("different\n", "later5").unwrap(),
+        wrapper
+            .decide_for_screen("different\n", &common::text("later5", WakeLevel::Normal))
+            .unwrap(),
         TierCDecision::Fallback { .. }
     ));
     assert_eq!(wrapper.pending_len(), 5);
@@ -192,9 +215,13 @@ fn pty_fake_tui_receives_only_idle_injection() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(screen.contains("READY"));
-    let no_write = session.inject_if_idle("PARTIAL", "blocked").unwrap();
+    let no_write = session
+        .inject_if_idle("PARTIAL", &common::text("blocked", WakeLevel::Normal))
+        .unwrap();
     assert!(matches!(no_write, TierCDecision::Fallback { .. }));
-    let write = session.inject_if_idle("READY\n", "hello").unwrap();
+    let write = session
+        .inject_if_idle("READY\n", &common::text("hello", WakeLevel::Normal))
+        .unwrap();
     assert!(matches!(write, TierCDecision::Injected { .. }));
     let _ = session.kill();
 }

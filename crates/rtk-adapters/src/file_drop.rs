@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use rtk_proto::{DispatchPayload, DispatchableMessage, Payload};
+use rtk_proto::DispatchableMessage;
 use rtk_types::{DeviceId, MessageRef};
 use rtk_wake::NotificationFlags;
 use serde::{Deserialize, Serialize};
@@ -104,12 +104,7 @@ impl FileDrop {
         let record = DropContents {
             message: message.message().annotation().statement.message_ref(),
             sender: message.message().header().statement.sender_device,
-            text: match message.payload() {
-                DispatchPayload::Secret(handle) => format!("secret handle: {}", handle.id()),
-                DispatchPayload::Content(Payload::Text(text)) => text.text.clone(),
-                DispatchPayload::Content(payload) => serde_json::to_string(payload)
-                    .map_err(|_| AdapterError::InvalidInput("file-drop payload"))?,
-            },
+            text: crate::render_payload(message)?,
             flags,
         };
         record.validate()?;
