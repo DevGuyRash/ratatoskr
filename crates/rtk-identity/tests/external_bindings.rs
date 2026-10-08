@@ -141,7 +141,6 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 renewed.attestation().clone(),
                 &set,
                 &authorization,
-                &key,
                 certificate,
                 at(2),
                 at(2),
