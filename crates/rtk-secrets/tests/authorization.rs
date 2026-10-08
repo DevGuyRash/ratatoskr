@@ -35,7 +35,7 @@ fn signed_policy_passport_and_exact_pipeline() {
     let result = state
         .admit(&v, &passport, &ctx, &mut ledger(), now())
         .unwrap();
-    assert_eq!(result.class, UseClass::Mediated(MraClass::Mra3));
+    assert_eq!(result.class(), UseClass::Mediated(MraClass::Mra3));
     assert_eq!(state.counts().remaining(CustodianId([1; 32])), Some(99));
     assert!(
         book.redeem(&req, &a, principal(2), req.statement.request_id, now())

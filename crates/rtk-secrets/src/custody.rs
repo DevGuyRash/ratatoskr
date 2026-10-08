@@ -186,6 +186,7 @@ pub enum CryptoOutput {
     Mac,
     Otp,
     Decryption,
+    PublicDecryption,
     LocalDevicePin,
     UnwrapPassphrase,
 }
@@ -200,7 +201,9 @@ pub fn crypto_output(tier: crate::ledger::Tier, output: CryptoOutput) -> OutputD
         CryptoOutput::LocalDevicePin | CryptoOutput::UnwrapPassphrase => {
             OutputDisposition::CustodianOnly
         }
-        CryptoOutput::PublicSignature if tier != crate::ledger::Tier::L => {
+        CryptoOutput::PublicSignature | CryptoOutput::PublicDecryption
+            if tier != crate::ledger::Tier::L =>
+        {
             OutputDisposition::ReturnPublic
         }
         _ => OutputDisposition::AttachAtGate,

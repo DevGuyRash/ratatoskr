@@ -31,6 +31,11 @@ pub struct AdapterAdmission {
     pub parameters_safe: bool,
     pub safe_idempotent_read: bool,
     pub key_bound: bool,
+    /// Reviewed crypto-adapter disposition; missing metadata never admits a key oracle.
+    pub crypto_output: Option<crate::custody::CryptoOutput>,
+    /// Adapter-defined object set and issuer principal named in the authority statement.
+    pub signing_authority: Option<(String, String)>,
+    pub reads_own_verifier: bool,
     pub entire_object_gate_built: bool,
     pub twin_available: bool,
     pub issuer_can_mint_twin: bool,
@@ -76,6 +81,8 @@ pub struct UseContext<'a> {
     pub network_policy_allowed: bool,
     pub adapter: Option<&'a AdapterAdmission>,
     pub contained: Option<ContainedRequest<'a>>,
+    /// Custodian decryption result: format, authenticated integrity, accepted provenance.
+    pub decryption: Option<(crate::custody::DecryptionFormat, bool, bool)>,
     /// Effective authority, approval and andon decisions from the domain evaluators.
     pub authority_allowed: bool,
     pub approvals_satisfied: bool,
@@ -100,16 +107,57 @@ pub enum CredentialAction {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedUse {
-    pub handle: SecretHandleId,
-    pub lineage: rtk_types::LineageId,
-    pub policy_digest: [u8; 32],
-    pub class: UseClass,
-    pub charged: bool,
-    pub count: SpendStamp,
-    pub credential: CredentialAction,
-    pub reveal_equivalent: bool,
-    pub write_residual: bool,
-    pub release: ReleaseId,
+    pub(crate) handle: SecretHandleId,
+    pub(crate) lineage: rtk_types::LineageId,
+    pub(crate) policy_digest: [u8; 32],
+    pub(crate) class: UseClass,
+    pub(crate) charged: bool,
+    pub(crate) count: SpendStamp,
+    pub(crate) credential: CredentialAction,
+    pub(crate) reveal_equivalent: bool,
+    pub(crate) write_residual: bool,
+    pub(crate) release: ReleaseId,
+    pub(crate) response_alphabet: crate::ledger::Charge,
+    output: Option<crate::custody::OutputDisposition>,
+}
+
+impl AdmittedUse {
+    pub fn handle(&self) -> SecretHandleId {
+        self.handle
+    }
+    pub fn lineage(&self) -> rtk_types::LineageId {
+        self.lineage
+    }
+    pub fn policy_digest(&self) -> [u8; 32] {
+        self.policy_digest
+    }
+    pub fn class(&self) -> UseClass {
+        self.class
+    }
+    pub fn charged(&self) -> bool {
+        self.charged
+    }
+    pub fn count(&self) -> SpendStamp {
+        self.count
+    }
+    pub fn credential(&self) -> &CredentialAction {
+        &self.credential
+    }
+    pub fn reveal_equivalent(&self) -> bool {
+        self.reveal_equivalent
+    }
+    pub fn write_residual(&self) -> bool {
+        self.write_residual
+    }
+    pub fn release(&self) -> ReleaseId {
+        self.release
+    }
+    pub fn response_alphabet(&self) -> crate::ledger::Charge {
+        self.response_alphabet
+    }
+    pub fn output(&self) -> Option<crate::custody::OutputDisposition> {
+        self.output
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -303,6 +351,7 @@ impl UseState {
         let mut credential = CredentialAction::UseAtGate;
         let mut write_residual = false;
         let mut candidate = false;
+        let mut output = None;
         match &clause.form {
             UseForm::Bound { .. } => {
                 let a = context
@@ -318,6 +367,23 @@ impl UseState {
                     return Err(Error::outside());
                 }
                 candidate = a.whole_value_candidate;
+                if a.key_bound && a.crypto_output.is_none() {
+                    return Err(Error::denied("crypto output disposition missing"));
+                }
+                if let Some(kind) = a.crypto_output {
+                    if matches!(
+                        kind,
+                        crate::custody::CryptoOutput::Decryption
+                            | crate::custody::CryptoOutput::PublicDecryption
+                    ) {
+                        let (format, authenticated, provenance) = context
+                            .decryption
+                            .ok_or_else(|| Error::from(Outcome::DecryptFailed))?;
+                        crate::custody::check_decryption(format, authenticated, provenance)?;
+                    }
+                    output = Some(crate::custody::crypto_output(ledger.tier(), kind));
+                }
+
                 if class == UseClass::Mediated(MraClass::Mra1)
                     && (!a.key_bound || !a.entire_object_gate_built)
                 {
@@ -508,7 +574,9 @@ impl UseState {
         *ledger = new_ledger;
         self.rates
             .insert((context.custodian, clause.name.clone()), window);
-        let reveal_equivalent = class == UseClass::Mediated(MraClass::Mra4);
+        let reveal_equivalent = class == UseClass::Mediated(MraClass::Mra4)
+            || ledger.tier() == crate::ledger::Tier::L
+                && context.adapter.is_some_and(|a| a.reads_own_verifier);
         if reveal_equivalent && recipient.agent {
             self.revealed_agents.insert(recipient.principal);
             self.rotate_at_source = true;
@@ -525,7 +593,37 @@ impl UseState {
             reveal_equivalent,
             write_residual,
             release: context.release,
+            response_alphabet: clause.response_alphabet,
+            output,
         })
+    }
+    /// D3 records the residual as soon as a controller grants a write without an
+    /// expiring issuer credential, including when that grant is never exercised.
+    pub fn record_high_value_write_grant(
+        &mut self,
+        verified: &VerifiedPolicy<'_>,
+        grant: &VerifiedControllerGrant,
+        now: Timestamp,
+    ) -> Result<()> {
+        let p = verified.policy();
+        self.live(p, now, now)?;
+        let g = grant.grant();
+        let clause = p.clause(&g.use_name)?;
+        if verified.at != now
+            || !p.high_value
+            || !p.recipients.iter().any(|r| r.principal == g.recipient)
+            || !grant.permits(
+                ControllerGrantKind::HighValueWrite,
+                p,
+                g.recipient,
+                clause,
+                now,
+            )
+        {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        self.write_residual = true;
+        Ok(())
     }
     /// D4 records reveal at grant time, even if no use is ever performed. The record
     /// remains until rotation; the pin restricts gate delivery, not this exposure label.

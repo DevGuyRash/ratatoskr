@@ -773,3 +773,49 @@ fn withdrawn_slot_panel_displays_actual_estimate_without_guarantee_label() {
             .any(|s| s.starts_with("slot recovery bound "))
     );
 }
+
+#[test]
+fn key_authority_read_right_and_low_entropy_verifier_labels_follow_adapter() {
+    let mut p = policy();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra1);
+    let state = machine::UseState::new(&p, now()).unwrap();
+    let path = recipient_path();
+    let mut a = adapter();
+    a.key_bound = true;
+    a.crypto_output = Some(custody::CryptoOutput::PublicDecryption);
+    a.reads_own_verifier = true;
+    let adapters = std::collections::BTreeMap::from([(p.uses[0].name.clone(), a)]);
+    for h in [128, 20] {
+        let l = LeakageLedger::new(p.lineage, h, 80, None).unwrap();
+        let panel = handle_panel(
+            "key".into(),
+            &p,
+            &state,
+            &l,
+            custody::CarryMode::S2Bound,
+            path.custody,
+            path.enforcement,
+            &operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
+            false,
+            &HandleEvidence {
+                adapters: Some(&adapters),
+                ..Default::default()
+            },
+        );
+        let labels = panel.handle.labels();
+        assert!(labels.iter().any(|s| s
+            == "your agent can cause the gate to sign git commits as build account within budget"));
+        assert_eq!(
+            labels
+                .iter()
+                .any(|s| s == "read right over everything encrypted to that key"),
+            h == 128
+        );
+        assert_eq!(
+            labels
+                .iter()
+                .any(|s| s == rtk_types::REVEAL_EQUIVALENT_LABEL),
+            h == 20
+        );
+    }
+}

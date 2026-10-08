@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use rtk_secrets::{budget::*, issuance::*, machine::*, *};
+use rtk_secrets::{issuance::*, machine::*, *};
 use rtk_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 fn protocol() -> IssuanceProtocol {
@@ -31,18 +31,39 @@ fn confinement() -> AuthorityConfinement {
     }
 }
 fn admitted(n: u8) -> AdmittedUse {
-    AdmittedUse {
-        handle: policy().handle,
-        lineage: policy().lineage,
-        policy_digest: [1; 32],
-        class: UseClass::Mediated(MraClass::Mra3),
-        charged: true,
-        count: SpendStamp::Uncounted,
-        credential: CredentialAction::UseAtGate,
-        reveal_equivalent: false,
-        write_residual: false,
-        release: ReleaseId([n; 16]),
-    }
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+    use rtk_policy::CapabilityIssuer;
+    use rtk_secrets::{passport::PassportBook, policy::PolicyCredential};
+    let p = policy();
+    let mut rng = SeededRng::from_u64(12);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let verified = cred
+        .verify(issuer.root().unwrap(), &verification(&key))
+        .unwrap();
+    let req = request(&p, &key, n);
+    let att = attestation(&key);
+    let mut book = PassportBook::default();
+    let passport = book
+        .redeem(&req, &att, principal(2), req.statement.request_id, now())
+        .unwrap();
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    c.release = ReleaseId([n; 16]);
+    UseState::new(&p, now())
+        .unwrap()
+        .admit(&verified, &passport, &c, &mut ledger(), now())
+        .unwrap()
 }
 fn start(book: &mut IssuanceBook, n: u8) {
     book.start(
@@ -55,7 +76,7 @@ fn start(book: &mut IssuanceBook, n: u8) {
         protocol(),
         &admitted(n),
         &confinement(),
-        [1; 32],
+        policy().digest().unwrap(),
         now(),
     )
     .unwrap();
@@ -75,17 +96,24 @@ fn issuance_intent_unknown_outcome_and_quarantine_merge() {
     start(&mut b, 1);
     let id = IssuanceId([1; 16]);
     assert_eq!(
-        b.step(id, "mint", PolicyStep::CacheExpired, [1; 32])
-            .unwrap(),
+        b.step(
+            id,
+            "mint",
+            PolicyStep::CacheExpired,
+            policy().digest().unwrap()
+        )
+        .unwrap(),
         IssuanceAction::RevalidatePolicy
     );
     assert_eq!(
-        b.step(id, "mint", PolicyStep::Fresh, [1; 32]).unwrap(),
+        b.step(id, "mint", PolicyStep::Fresh, policy().digest().unwrap())
+            .unwrap(),
         IssuanceAction::Execute("mint".into())
     );
     b.unknown_outcome(id).unwrap();
     assert_eq!(
-        b.step(id, "mint", PolicyStep::Fresh, [1; 32]).unwrap(),
+        b.step(id, "mint", PolicyStep::Fresh, policy().digest().unwrap())
+            .unwrap(),
         IssuanceAction::Reconcile
     );
     b.reconcile(id, Reconciled::Found).unwrap();
@@ -96,7 +124,13 @@ fn issuance_intent_unknown_outcome_and_quarantine_merge() {
     assert!(b.closure_open(id, now()).unwrap());
     start(&mut b, 2);
     let second = IssuanceId([2; 16]);
-    b.step(second, "mint", PolicyStep::Fresh, [1; 32]).unwrap();
+    b.step(
+        second,
+        "mint",
+        PolicyStep::Fresh,
+        policy().digest().unwrap(),
+    )
+    .unwrap();
     b.complete(
         second,
         vec![handle(2)],
@@ -148,12 +182,22 @@ fn authority_confinement_lifetime_abort_and_monitor_refusals() {
     start(&mut b, 1);
     let id = IssuanceId([1; 16]);
     assert!(
-        b.step(id, "unclassified", PolicyStep::Fresh, [1; 32])
-            .is_err()
+        b.step(
+            id,
+            "unclassified",
+            PolicyStep::Fresh,
+            policy().digest().unwrap()
+        )
+        .is_err()
     );
     assert_eq!(
-        b.step(id, "mint", PolicyStep::RevokedOrNarrowed, [1; 32])
-            .unwrap(),
+        b.step(
+            id,
+            "mint",
+            PolicyStep::RevokedOrNarrowed,
+            policy().digest().unwrap()
+        )
+        .unwrap(),
         IssuanceAction::SealAndRevoke
     );
     assert!(b.abort_completed(id, false).is_err());
@@ -191,15 +235,21 @@ fn aborted_inflight_authority_stays_quarantined_and_passport_admission_is_single
             protocol(),
             &admitted(1),
             &confinement(),
-            [1; 32],
+            policy().digest().unwrap(),
             now()
         )
         .is_err()
     );
-    b.step(id, "mint", PolicyStep::Fresh, [1; 32]).unwrap();
+    b.step(id, "mint", PolicyStep::Fresh, policy().digest().unwrap())
+        .unwrap();
     assert_eq!(
-        b.step(id, "mint", PolicyStep::RevokedOrNarrowed, [1; 32])
-            .unwrap(),
+        b.step(
+            id,
+            "mint",
+            PolicyStep::RevokedOrNarrowed,
+            policy().digest().unwrap()
+        )
+        .unwrap(),
         IssuanceAction::SealAndRevoke
     );
     b.seal_during_abort(id, vec![handle(1)], &[], now())
@@ -252,7 +302,8 @@ fn completion_checks_actual_minted_expiry_against_intent_start() {
         let mut book = IssuanceBook::default();
         start(&mut book, 1);
         let id = IssuanceId([1; 16]);
-        book.step(id, "mint", PolicyStep::Fresh, [1; 32]).unwrap();
+        book.step(id, "mint", PolicyStep::Fresh, policy().digest().unwrap())
+            .unwrap();
         let mut emitted = handle(1);
         emitted.issuer_expires = expires;
         assert!(book.complete(id, vec![emitted], &[], now()).is_err());

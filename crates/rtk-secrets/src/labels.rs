@@ -193,6 +193,24 @@ pub fn handle_panel(
     for u in &p.uses {
         let class = current_class(u);
         let adapter = evidence.adapters.and_then(|a| a.get(&u.name));
+        if let Some(a) = adapter {
+            if a.key_bound
+                && let Some((objects, principal)) = &a.signing_authority
+            {
+                labels.push(format!(
+                    "your agent can cause the gate to sign {objects} as {principal} within budget"
+                ));
+            }
+            if a.crypto_output == Some(crate::custody::CryptoOutput::PublicDecryption)
+                && l.tier() != crate::ledger::Tier::L
+            {
+                labels.push("read right over everything encrypted to that key".into());
+            }
+            if l.tier() == crate::ledger::Tier::L && a.reads_own_verifier {
+                labels.push(rtk_types::REVEAL_EQUIVALENT_LABEL.into());
+            }
+        }
+
         let charged = u.charged
             || p.require_charged
             || p.high_value && class == UseClass::Mediated(MraClass::Mra3);

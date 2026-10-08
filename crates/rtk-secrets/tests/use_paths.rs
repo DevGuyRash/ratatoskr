@@ -111,14 +111,14 @@ fn high_value_twin_charged_fallback_and_expiring_write_decisions() {
     let g = grant(&p, ControllerGrantKind::HighValueWrite);
     c.grant = Some(&g);
     let result = run(&p, &mut state, &mut l, &c, 2, now()).unwrap();
-    assert!(result.charged && result.write_residual);
+    assert!(result.charged() && result.write_residual());
     assert_eq!(l.reserved_factor(), 2);
     a.issuer_expiring_credentials = true;
     let c = context(&d, &a);
     let mut state = UseState::new(&p, now()).unwrap();
     let result = run(&p, &mut state, &mut ledger(), &c, 1, now()).unwrap();
     assert!(
-        matches!(result.credential,CredentialAction::MintExpiring{high_value:true,lifetime} if lifetime<=p.expires.saturating_since(now()))
+        matches!(result.credential(),CredentialAction::MintExpiring{high_value:true,lifetime} if *lifetime<=p.expires.saturating_since(now()))
     );
     a.safe_idempotent_read = true;
     a.issuer_can_mint_twin = true;
@@ -148,7 +148,7 @@ fn high_value_twin_charged_fallback_and_expiring_write_decisions() {
             now()
         )
         .unwrap()
-        .charged
+        .charged()
     );
     a.persistent_twin_mismatch = true;
     let c = context(&d, &a);
@@ -161,8 +161,8 @@ fn high_value_twin_charged_fallback_and_expiring_write_decisions() {
         now(),
     )
     .unwrap();
-    assert!(result.charged);
-    assert_eq!(result.class, UseClass::Mediated(MraClass::Mra3));
+    assert!(result.charged());
+    assert_eq!(result.class(), UseClass::Mediated(MraClass::Mra3));
 }
 #[test]
 fn pass_through_requires_exact_controller_grant_and_records_reveal() {
@@ -197,7 +197,7 @@ fn pass_through_requires_exact_controller_grant_and_records_reveal() {
     assert!(
         run(&p, &mut state, &mut ledger(), &c, 2, now())
             .unwrap()
-            .reveal_equivalent
+            .reveal_equivalent()
     );
     assert!(state.revealed_agents().contains(&principal(2)));
     assert!(state.rotate_at_source());
@@ -580,7 +580,7 @@ fn unreviewed_adapter_requires_explicit_mra4_and_floor_evidence_cannot_be_suppre
             now()
         )
         .unwrap()
-        .reveal_equivalent
+        .reveal_equivalent()
     );
     let mut observed = p.evidence.clone();
     observed.destination_mints = true;
@@ -654,7 +654,9 @@ fn restored_use_machine_discards_local_slices_and_uses_live_register() {
             );
         } else {
             assert_eq!(
-                run(&p, &mut restored, &mut l, &c, 2, now()).unwrap().count,
+                run(&p, &mut restored, &mut l, &c, 2, now())
+                    .unwrap()
+                    .count(),
                 SpendStamp::Sequenced {
                     slot: 1,
                     seq: Seq(2),
@@ -679,7 +681,7 @@ fn entropy_pause_only_blocks_uses_that_depend_on_charged_channels() {
     l.register_non_independent(100).unwrap();
     let mut state = UseState::new(&p, now()).unwrap();
     let admitted = run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
-    assert!(!admitted.charged);
+    assert!(!admitted.charged());
     assert_eq!(l.status(), LedgerStatus::Paused);
     p.require_charged = true;
     assert_eq!(
@@ -766,7 +768,7 @@ fn sequenced_last_slot_is_shared_across_independent_custodian_states() {
         let mut state = UseState::new(&p, now()).unwrap();
         let admitted = run(&p, &mut state, &mut ledger(), &c, n, now()).unwrap();
         assert_eq!(
-            admitted.count,
+            admitted.count(),
             SpendStamp::Sequenced {
                 slot: u64::from(n - 1),
                 seq: Seq(u64::from(n)),
@@ -1071,7 +1073,7 @@ fn sampled_twin_comparison_downgrades_every_uncovered_use() {
             now()
         )
         .unwrap()
-        .class,
+        .class(),
         UseClass::Mediated(MraClass::Mra3)
     );
 }
@@ -1102,5 +1104,138 @@ fn charged_projection_uses_the_signed_full_alphabet() {
     assert_eq!(
         p.validate(now()).unwrap_err().outcome(),
         Outcome::PolicyDenied
+    );
+}
+
+#[test]
+fn crypto_disposition_and_decrypt_error_collapse_are_part_of_admission() {
+    use rtk_secrets::custody::{CryptoOutput, DecryptionFormat, OutputDisposition};
+    let mut p = policy();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra1);
+    let d = destination();
+    for output in [
+        CryptoOutput::PublicSignature,
+        CryptoOutput::Mac,
+        CryptoOutput::Otp,
+        CryptoOutput::PublicDecryption,
+        CryptoOutput::LocalDevicePin,
+        CryptoOutput::UnwrapPassphrase,
+    ] {
+        let mut a = adapter();
+        a.key_bound = true;
+        a.crypto_output = Some(output);
+        let mut c = context(&d, &a);
+        c.custody.class = CustodianClass::Sc1;
+        c.decryption = Some((DecryptionFormat::Age, true, true));
+        let mut low = LeakageLedger::new(p.lineage, 20, 80, None).unwrap();
+        let admitted = run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut low,
+            &c,
+            1,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            admitted.output(),
+            Some(
+                if matches!(
+                    output,
+                    CryptoOutput::LocalDevicePin | CryptoOutput::UnwrapPassphrase
+                ) {
+                    OutputDisposition::CustodianOnly
+                } else {
+                    OutputDisposition::AttachAtGate
+                }
+            )
+        );
+    }
+    let mut a = adapter();
+    a.key_bound = true;
+    a.crypto_output = Some(CryptoOutput::PublicDecryption);
+    let mut c = context(&d, &a);
+    c.custody.class = CustodianClass::Sc1;
+    for failed in [
+        None,
+        Some((DecryptionFormat::Age, false, true)),
+        Some((DecryptionFormat::Hpke, true, false)),
+        Some((
+            DecryptionFormat::OpenPgp {
+                integrity_protected: false,
+            },
+            true,
+            true,
+        )),
+    ] {
+        c.decryption = failed;
+        let mut state = UseState::new(&p, now()).unwrap();
+        assert_eq!(
+            run(&p, &mut state, &mut ledger(), &c, 1, now())
+                .unwrap_err()
+                .outcome(),
+            Outcome::DecryptFailed
+        );
+        assert_eq!(state.counts().remaining(c.custodian), Some(100));
+    }
+    c.decryption = Some((DecryptionFormat::Hpke, true, true));
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .unwrap()
+        .output(),
+        Some(OutputDisposition::ReturnPublic)
+    );
+}
+
+#[test]
+fn high_value_write_residual_is_shown_at_grant_before_any_use() {
+    let mut p = policy();
+    p.high_value = true;
+    let g = grant(&p, ControllerGrantKind::HighValueWrite);
+    let mut rng = SeededRng::from_u64(500);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let v = cred
+        .verify(issuer.root().unwrap(), &verification(&key))
+        .unwrap();
+    let mut state = UseState::new(&p, now()).unwrap();
+    state.record_high_value_write_grant(&v, &g, now()).unwrap();
+    assert!(state.write_residual());
+    assert_eq!(state.counts().total_remaining(), Some(100));
+    let path = recipient_path();
+    let panel = labels::handle_panel(
+        "key".into(),
+        &p,
+        &state,
+        &ledger(),
+        custody::CarryMode::S2Bound,
+        path.custody,
+        path.enforcement,
+        &epoch::operator_guarantee(&epoch::VerifierState::new(set()).unwrap(), None, None),
+        false,
+        &labels::HandleEvidence::default(),
+    );
+    assert!(
+        panel
+            .handle
+            .labels()
+            .iter()
+            .any(|s| s == labels::WRITE_RESIDUAL)
     );
 }
