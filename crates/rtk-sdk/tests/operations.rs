@@ -15,7 +15,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{
     ApprovalRequest, BrokerClient, Erasure, LocatorResolution, MentionResult, OutboxId, Quoted,
-    ReplyState, RequestSpec, SpaceKind,
+    ReplyMeta, ReplyState, RequestSpec, SpaceKind,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId,
@@ -178,6 +178,25 @@ async fn replies_resolve_at_the_recipient_with_checked_quotes_and_the_replied_to
         p.alice.endpoint.reply_state(bare).await.unwrap(),
         ReplyState::Resolved(None)
     );
+    // It renders with the cross-thread marker; every ancestor is held, so its depth is verified.
+    assert_eq!(
+        p.alice.endpoint.body(bare).await.unwrap().reply_meta,
+        Some(ReplyMeta {
+            cross_thread: true,
+            depth: 1,
+            depth_verified: true,
+        })
+    );
+    assert!(
+        !p.alice
+            .endpoint
+            .body(quoting)
+            .await
+            .unwrap()
+            .reply_meta
+            .unwrap()
+            .cross_thread
+    );
     assert_eq!(
         p.alice
             .endpoint
@@ -252,6 +271,15 @@ async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable
     assert_eq!(
         carol.endpoint.reply_state(reply).await.unwrap(),
         ReplyState::TargetUnavailable(Some(Quoted::Unverified("before".into())))
+    );
+    // An ancestor is missing here: the claimed depth stands, flagged `depth-unverified`.
+    assert_eq!(
+        carol.endpoint.body(reply).await.unwrap().reply_meta,
+        Some(ReplyMeta {
+            cross_thread: false,
+            depth: 1,
+            depth_verified: false,
+        })
     );
     c.close().await;
     p.close().await;

@@ -102,6 +102,19 @@ pub enum ReplyState {
     TargetMismatch,
 }
 
+/// What a reply's verified structure says at this endpoint (§6.7): whether it answers a message
+/// in another thread (rendered with a cross-thread marker), and its effective depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyMeta {
+    /// The held target is in another thread than the reply.
+    pub cross_thread: bool,
+    /// The effective reply depth: the greater of the claimed and the derived depth when every
+    /// ancestor is held, the claimed depth otherwise.
+    pub depth: u32,
+    /// False when an ancestor is missing here: `depth-unverified`.
+    pub depth_verified: bool,
+}
+
 /// How a quote renders (§6.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Quoted {
@@ -578,6 +591,33 @@ fn record_locator_key(tx: &Tx<'_>, space: SpaceId, bytes: &[u8], current: bool) 
 }
 
 /// The derived reply depth: the claimed depth checked against held ancestors (§6.7 rule 6).
+/// A reply's verified structure here (§6.7 rules 4 and 8).
+pub(crate) fn reply_meta(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> Result<ReplyMeta> {
+    let Some(target) = body.reply_to else {
+        return Ok(ReplyMeta {
+            cross_thread: false,
+            depth: 0,
+            depth_verified: true,
+        });
+    };
+    let thread =
+        receive::message(tx, reply.space, reply.seq)?.map(|held| held.header.statement.thread);
+    let cross_thread = receive::message(tx, target.space, target.seq)?
+        .filter(|held| held.reference() == target)
+        .is_some_and(|held| Some(held.header.statement.thread) != thread);
+    let derived = derived_depth(tx, target)?;
+    Ok(ReplyMeta {
+        cross_thread,
+        depth: match derived {
+            Some(derived) => body
+                .reply_depth
+                .max(u32::try_from(derived).unwrap_or(u32::MAX)),
+            None => body.reply_depth,
+        },
+        depth_verified: derived.is_some(),
+    })
+}
+
 fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
     let mut depth = 0u64;
     let mut current = Some(start);
