@@ -4,6 +4,7 @@
 //! broker.
 
 pub mod broker;
+pub mod pg;
 pub mod raw;
 
 use std::num::NonZeroUsize;
@@ -17,6 +18,11 @@ use rtk_identity::{
     KtAdmissionEvidence, OrgRoot, TicketIssuer,
 };
 use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
+use rtk_net::tls::{ClientTls, TrustRoots};
+use rtk_net::{
+    Dns, Error as NetError, ErrorKind as NetErrorKind, InternalDestination, Network, NetworkPolicy,
+    Origin, Protocol,
+};
 use rtk_policy::{OperationDescriptor, OperationRegistry, Right, SpaceTemplate, TemplateDocument};
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
@@ -27,6 +33,7 @@ use rtk_sdk::{
     PrincipalFacts, SpaceKind, TrustAnchors,
 };
 use rtk_store::{EndpointStore, SqliteJournalStore, SqlitePrimaryStore};
+use rtk_testkit::TestCa;
 use rtk_types::{
     ClientClass, DeviceId, DurationMs, E3Stance, EffectClass, Generation, KeyCustody, OpClass,
     OrgId, PrincipalId, SpaceId, Timestamp,
@@ -377,10 +384,12 @@ impl Member {
         }
     }
 
-    /// Reopen this member's endpoint from its database and key store (a restart).
+    /// Reopen this member's endpoint from its database and key store (a restart). Each run of
+    /// the process draws a fresh random stream, as `OsRng` does.
     pub async fn reopen(&mut self, pki: &Pki) {
         let store = EndpointStore::open(self.dir.path().join("endpoint.db")).unwrap();
-        self.endpoint = Endpoint::open(store, pki.config(self.keystore.clone(), self.seed + 1000))
+        self.seed += 1000;
+        self.endpoint = Endpoint::open(store, pki.config(self.keystore.clone(), self.seed))
             .await
             .unwrap();
     }
@@ -441,6 +450,46 @@ pub async fn join(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, sp
 /// A system-clock deployment.
 pub fn system_pki() -> Pki {
     Pki::new(Arc::new(SystemClock))
+}
+
+/// No name resolution: tests dial loopback IP literals only.
+struct NoDns;
+
+impl Dns for NoDns {
+    fn resolve<'a>(
+        &'a self,
+        _host: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<std::net::IpAddr>, NetError>> + Send + 'a>,
+    > {
+        Box::pin(async { Err(NetError::new(NetErrorKind::Dns)) })
+    }
+}
+
+/// The outbound network an endpoint uses in tests: `rtk-net`'s policy with the operator's
+/// internal-destination grant for `127.0.0.1` on exactly `ports` (HTTPS and WSS), TLS 1.3
+/// pinned to the test CA. No bypass of the destination policy.
+pub fn loopback_network(ca: &TestCa, clock: Arc<dyn Clock>, ports: &[u16]) -> Network {
+    let mut policy = NetworkPolicy::default();
+    for port in ports {
+        policy.allowed_ports.insert((Protocol::Https, *port));
+        policy.allowed_ports.insert((Protocol::Wss, *port));
+        for scheme in ["https", "wss"] {
+            policy.internal_destinations.push(InternalDestination {
+                origin: Origin::parse(&format!("{scheme}://127.0.0.1:{port}")).unwrap(),
+                addresses: ["127.0.0.1".parse().unwrap()].into(),
+            });
+        }
+    }
+    let tls = ClientTls::new(TrustRoots::Private(vec![ca.cert_der()]), None, None, clock).unwrap();
+    Network::new(policy, Arc::new(NoDns), tls)
+}
+
+/// The port of an `https://127.0.0.1:<port>/…` URL.
+pub fn port_of(url: &str) -> u16 {
+    let rest = url.split("://").nth(1).unwrap();
+    let authority = rest.split('/').next().unwrap();
+    authority.rsplit(':').next().unwrap().parse().unwrap()
 }
 
 /// Wait until `predicate` holds for `endpoint`, re-checking on every change.
