@@ -218,6 +218,17 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
         );
         assert!(HomeKt::verify(signed, &root, remote.expiry).is_err());
     }
+    let mut empty_window = route.statement.clone();
+    empty_window.issued_at = NOW.saturating_add(DurationMs::from_millis(1));
+    empty_window.expiry = empty_window.issued_at;
+    assert!(
+        HomeKt::verify(
+            rtk_proto::Signed::sign(empty_window, &org_key).unwrap(),
+            &root,
+            NOW
+        )
+        .is_err()
+    );
     let mut wrong_org = route.statement.clone();
     wrong_org.org_id = OrgId::from_bytes([99; 16]);
     assert!(
@@ -294,6 +305,25 @@ fn provenance_and_exact_handle_proofs_bind_the_fresh_home_kt_head() {
             Outcome::HandleRetired
         );
     }
+    let mut empty_window = forward.statement.clone();
+    empty_window.issued_at = empty_window.until;
+    assert!(
+        verify_handle_lookup(
+            "old@org.example",
+            &home,
+            rates,
+            &freshness,
+            &retired,
+            &note,
+            Some(&rtk_proto::Signed::sign(empty_window, &signer()).unwrap()),
+            forward
+                .statement
+                .until
+                .checked_sub(DurationMs::from_millis(1))
+                .unwrap()
+        )
+        .is_err()
+    );
     let resolved = verify_handle_lookup(
         "old@org.example",
         &home,

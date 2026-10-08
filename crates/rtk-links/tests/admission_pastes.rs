@@ -155,6 +155,18 @@ fn ceremony(
             Outcome::NotAdmitted
         );
     }
+    let mut at_expiry = c.clone();
+    at_expiry.confirmed_at = p.expiry;
+    assert!(
+        verify_ceremony(
+            &p,
+            Some(&Signed::sign(at_expiry, key).unwrap()),
+            devices,
+            context,
+            p.expiry.checked_sub(DurationMs::from_millis(1)).unwrap()
+        )
+        .is_err()
+    );
     c.rendered = rtk_proto::RenderedDigest([0; 32]);
     assert_eq!(
         verify_ceremony(
@@ -944,6 +956,18 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                     .is_err()
                 );
             }
+            let mut empty_window = decision.clone();
+            empty_window.issued_at = NOW.saturating_add(DurationMs::from_millis(1));
+            empty_window.expiry = empty_window.issued_at;
+            assert!(
+                ticket::EnrollmentApproval::verify(
+                    &Signed::sign(empty_window, &authority_key).unwrap(),
+                    &authority_cert,
+                    &root,
+                    NOW
+                )
+                .is_err()
+            );
             let signed = Signed::sign(decision, &authority_key).unwrap();
             let rogue_root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
             let uncertified = rtk_identity::IdentityAuthorityKeyCertificate::sign(

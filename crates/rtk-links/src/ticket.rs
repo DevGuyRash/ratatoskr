@@ -292,6 +292,7 @@ impl EnrollmentApproval {
                     | rtk_identity::EnrollmentMode::DeviceCode
             );
         if d.org != root.org()
+            || d.issued_at >= d.expiry
             || d.issued_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
             || now >= d.expiry
             || d.expiry > authority.expiry

@@ -308,6 +308,7 @@ pub fn verify_ceremony(
         || now < proposal.created_at
         || now >= proposal.expiry
         || c.confirmed_at < proposal.created_at
+        || c.confirmed_at >= proposal.expiry
         || c.confirmed_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
         || c.rendered != rtk_proto::rendered_digest(proposal, &rendered)?
         || !matches!(

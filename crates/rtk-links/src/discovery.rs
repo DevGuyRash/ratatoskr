@@ -56,6 +56,7 @@ impl<'a> HomeKt<'a> {
     fn current(&self, now: Timestamp) -> Result<&HomeKtBinding> {
         let b = self.binding.verify(&self.root.key())?;
         if self.root.is_compromised()
+            || b.issued_at >= b.expiry
             || b.org_id != self.root.org()
             || b.issued_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
             || now >= b.expiry
@@ -137,7 +138,7 @@ pub fn verify_handle_lookup(
                 .find(|c| c.principal == entry.principal && c.device == signed.statement.device)
                 .ok_or_else(retired)?;
             let f = signed.verify(&cert.device_key)?;
-            if f.handle != handle.as_str() || f.issued_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW) || now >= f.until
+            if f.handle != handle.as_str() || f.issued_at >= f.until || f.issued_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW) || now >= f.until
                 || f.until.checked_since(f.issued_at).is_none_or(|d| d > rtk_types::DurationMs::from_days(90))
                 || normalize_handle(&format!("forward@{}", f.org)).is_err()
                 || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::Handle(h) if h.handle == f.handle && h.forward_until == Some(f.until))) {
