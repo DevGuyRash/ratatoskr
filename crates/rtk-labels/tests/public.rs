@@ -1160,6 +1160,7 @@ fn assurance_gates_cover_x0_external_keys_bridges_and_reporting() {
     let key = rtk_labels::ExternalKeyAssurance {
         signature_valid: true,
         algorithm_allowed: true,
+        openpgp_binding_signature_valid: true,
         openpgp_back_signature_valid: true,
         webauthn_user_presence_or_verification: true,
         role_binding_live_at_fresh_kt_head: true,
@@ -1180,7 +1181,7 @@ fn assurance_gates_cover_x0_external_keys_bridges_and_reporting() {
     assert!(bridge.host_operated && bridge.statement.contains("plaintext"));
     assert_eq!(
         rtk_labels::reporting_label(rtk_labels::ReportingMode::DeniabilityKept),
-        "reporting disabled; deniability kept"
+        "reporting disabled; deniability kept, accountability given up"
     );
 }
 

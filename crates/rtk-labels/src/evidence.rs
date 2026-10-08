@@ -40,9 +40,15 @@ impl CapabilityEvidence {
         self.statuses.contains(&status)
     }
     pub fn meets_requirement(&self) -> bool {
-        self.required_statuses()
-            .iter()
-            .all(|status| self.records(*status))
+        !self.statuses.is_empty()
+            && !self.records(EvidenceStatus::Unimplemented)
+            && !self.records(EvidenceStatus::Unreviewed)
+            && (!REVIEW_GATED.contains(&self.capability.as_str())
+                || self.records(EvidenceStatus::Reviewed))
+            && self
+                .required_statuses()
+                .iter()
+                .all(|status| self.records(*status))
     }
     fn required_statuses(&self) -> &'static [EvidenceStatus] {
         match self.requirement {
@@ -68,6 +74,10 @@ impl CapabilityEvidence {
     pub fn best_status(&self) -> EvidenceStatus {
         if self.statuses.contains(&EvidenceStatus::Unimplemented) {
             EvidenceStatus::Unimplemented
+        } else if REVIEW_GATED.contains(&self.capability.as_str())
+            && !self.records(EvidenceStatus::Reviewed)
+        {
+            EvidenceStatus::Unreviewed
         } else if self.meets_requirement() {
             // Operationally-tested is a drill status; keep the most informative present status.
             self.statuses
@@ -135,6 +145,15 @@ pub const NAMED_GROUPS: &[&str] = &[
 /// recorded. The list is intentionally explicit so a new capability cannot silently bypass the
 /// review gate.
 pub const REVIEW_GATED: &[&str] = &[
+    "controller.set",
+    "secret.budget.partitioned",
+    "secret.budget.sequenced",
+    // Integration seams: rtk-types must register these protocols before they can be offered.
+    "reporting.franking",
+    "identity.recovery",
+    "identity.key-material-binding",
+    "extension.endpoint",
+    "extension.broker",
     "core.signature-binding",
     "core.admission-validation",
     "core.verification-states",
@@ -179,6 +198,14 @@ pub struct InterpreterGateProperty {
     pub holds: bool,
 }
 impl InterpreterSwapGate {
+    /// A failed default-runtime gate is also visible to labels, not only a typed refusal.
+    pub fn evidence_label(&self) -> &'static str {
+        if self.authorize().is_ok() {
+            "interpreter gate satisfied"
+        } else {
+            "unproven in this build"
+        }
+    }
     pub fn authorize(&self) -> Result<(), Error> {
         for property in self.properties() {
             if !property.holds {
@@ -511,6 +538,13 @@ impl EvidenceManifest {
     /// Validate the manifest's shape. This method intentionally does not authorize claims: the
     /// caller must use `verify` with the release key and expected build context.
     pub fn validate(&self) -> Result<(), Error> {
+        if self.capabilities.iter().any(|(id, evidence)| {
+            &evidence.capability != id || evidence.configuration != self.configuration
+        }) {
+            return Err(Error::invalid(
+                "capability evidence does not match its manifest context",
+            ));
+        }
         if self
             .capabilities
             .keys()

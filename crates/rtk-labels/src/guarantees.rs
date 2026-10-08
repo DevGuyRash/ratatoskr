@@ -33,6 +33,7 @@ pub fn authority_presentation(class: EnforcementClass) -> (AssuranceLevel, &'sta
 pub struct ExternalKeyAssurance {
     pub signature_valid: bool,
     pub algorithm_allowed: bool,
+    pub openpgp_binding_signature_valid: bool,
     pub openpgp_back_signature_valid: bool,
     pub webauthn_user_presence_or_verification: bool,
     pub role_binding_live_at_fresh_kt_head: bool,
@@ -52,6 +53,15 @@ impl ExternalKeyAssurance {
     }
 
     pub fn properties(&self) -> Vec<AssuranceProperty> {
+        self.properties_with_hardware_attestation(false)
+    }
+
+    /// The crypto/identity driver supplies successful attestation-chain verification against a
+    /// vendor root pinned by this deployment. A declaration alone never establishes provenance.
+    pub fn properties_with_hardware_attestation(
+        &self,
+        verified_to_pinned_vendor_root: bool,
+    ) -> Vec<AssuranceProperty> {
         vec![
             AssuranceProperty {
                 name: "signature valid".into(),
@@ -64,9 +74,9 @@ impl ExternalKeyAssurance {
                 holds: self.algorithm_allowed,
             },
             AssuranceProperty {
-                name: "OpenPGP back-signature valid".into(),
-                assurance: AssuranceLevel::Verified,
-                holds: self.openpgp_back_signature_valid,
+                name: "OpenPGP binding and back-signatures valid".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.openpgp_binding_signature_valid && self.openpgp_back_signature_valid,
             },
             AssuranceProperty {
                 name: "WebAuthn user presence or verification".into(),
@@ -80,8 +90,12 @@ impl ExternalKeyAssurance {
             },
             AssuranceProperty {
                 name: "hardware provenance".into(),
-                assurance: AssuranceLevel::NotProvided,
-                holds: self.hardware_provenance_claimed,
+                assurance: if self.hardware_provenance_claimed && verified_to_pinned_vendor_root {
+                    AssuranceLevel::EnforcedConditional
+                } else {
+                    AssuranceLevel::NotProvided
+                },
+                holds: self.hardware_provenance_claimed && verified_to_pinned_vendor_root,
             },
             AssuranceProperty {
                 name: "external revocation verified".into(),
@@ -167,8 +181,40 @@ pub enum ReportingMode {
 }
 pub fn reporting_label(mode: ReportingMode) -> &'static str {
     match mode {
-        ReportingMode::Enabled => "reporting enabled; moderator reports are verifiable",
-        ReportingMode::DeniabilityKept => "reporting disabled; deniability kept",
+        ReportingMode::Enabled => "reporting enabled; unreviewed; unproven in this build",
+        ReportingMode::DeniabilityKept => {
+            "reporting disabled; deniability kept, accountability given up"
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportingClaim {
+    pub mode: ReportingMode,
+    pub text: String,
+    pub evidence: EvidenceStatus,
+    pub assurance: Option<AssuranceLevel>,
+}
+
+/// Reporting remains gated even while its capability ID awaits rtk-types registration.
+pub fn reporting_claim(mode: ReportingMode, manifest: Option<&VerifiedManifest>) -> ReportingClaim {
+    let (status, proven) = manifest.map_or((EvidenceStatus::Unreviewed, false), |m| {
+        m.evidence_for("reporting.franking", EvidenceRequirement::SecurityGuarantee)
+    });
+    let proven = mode == ReportingMode::Enabled && proven;
+    ReportingClaim {
+        mode,
+        text: if proven {
+            "reporting enabled; moderator reports are verifiable; reported messages are non-deniable to the moderator".into()
+        } else {
+            reporting_label(mode).into()
+        },
+        evidence: if status == EvidenceStatus::Unimplemented {
+            EvidenceStatus::Unreviewed
+        } else {
+            status
+        },
+        assurance: proven.then_some(AssuranceLevel::Enforced),
     }
 }
 impl AssuranceLevel {
@@ -880,7 +926,16 @@ pub fn evaluate(
     let (evidence, proven) = if required == EvidenceRequirement::None {
         (EvidenceStatus::ImplementedUnproven, true)
     } else {
-        manifest.map_or((EvidenceStatus::ImplementedUnproven, false), |m| {
+        let absent = if def
+            .capabilities
+            .iter()
+            .any(|id| crate::evidence::REVIEW_GATED.contains(id))
+        {
+            EvidenceStatus::Unreviewed
+        } else {
+            EvidenceStatus::ImplementedUnproven
+        };
+        manifest.map_or((absent, false), |m| {
             let mut status = EvidenceStatus::OperationallyTested;
             let mut proven = true;
             for capability in def.capabilities {
