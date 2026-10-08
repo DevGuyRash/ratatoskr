@@ -161,3 +161,37 @@ fn catalogue_matches_every_normative_scenario_id() {
     assert_eq!(expected, actual);
     assert_eq!(actual.len(), scenario_registry().len());
 }
+
+#[test]
+fn canonical_criteria_observe_recovery_fences_and_machine_accounting() {
+    for restore in [
+        RestoreVariant::JournalsIntact,
+        RestoreVariant::EvidenceJournalLost,
+    ] {
+        let case = run_case(
+            StoreModel::Sqlite,
+            9,
+            FaultSchedule {
+                boundary: PersistenceBoundary::Pb3,
+                restore,
+                stance: E3Stance::AtMostOnce,
+                external: ExternalFake::Conforming,
+                ..FaultSchedule::for_seed(9)
+            },
+        )
+        .unwrap();
+        for name in [
+            "restore decision matches scheduled journal loss",
+            "machine duplicate counters account for external effects",
+            "E2 lookup precedes retry",
+            "current holder cannot restart ambiguous E3",
+        ] {
+            assert_eq!(
+                case.criteria.get(name),
+                Some(&true),
+                "{name}: {:?}",
+                case.criteria
+            );
+        }
+    }
+}

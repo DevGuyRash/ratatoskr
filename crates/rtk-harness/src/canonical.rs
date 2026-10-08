@@ -912,8 +912,12 @@ impl World {
         }
         let conforming = index == 0 && self.schedule.external == ExternalFake::Conforming;
         if self.external[index].call(key, conforming) {
-            self.observed[index] += 1;
             self.effect(index, EffectInput::Duplicate)?;
+            self.observed[index] = self
+                .driver
+                .effect(self.fixtures.effects[index].id)
+                .ok_or(Error::Malformed)?
+                .observed_duplicate_count();
         }
         self.capture(
             "external-observation",
@@ -973,7 +977,7 @@ impl World {
         index: usize,
         actor: usize,
         complete: bool,
-        restoring: bool,
+        _restoring: bool,
     ) -> Result<(), Error> {
         self.initialize_effect(index)?;
         let e = &self.fixtures.effects[index];
@@ -1001,31 +1005,7 @@ impl World {
             })
             .collect();
         let mut action = None;
-        if !complete {
-            let result = self.effect(index, EffectInput::Gap)?;
-            if let Decision::Recovery(a) = result {
-                action = Some(a);
-            }
-            self.terminal[index] = unknown(true).to_string();
-            self.reconciler[index] = index == 1;
-            let mut checks = self.checks(index)?;
-            checks.evidence_complete = false;
-            let event = self.new_attempt(index, actor, &checks)?;
-            let denied = self.effect(
-                index,
-                EffectInput::Prepare {
-                    event,
-                    binding: self.fixtures.actors[actor].binding(),
-                    checks,
-                },
-            )?;
-            self.check(
-                "evidence gap forbids executor retry",
-                matches!(denied,Decision::Refused(ref o) if *o==unknown(true)),
-            );
-            let _ = action;
-            return Ok(());
-        }
+        let mut unresolved = false;
         for record in attempts {
             let outcome = events.iter().rev().find_map(|e| match e {
                 EvidenceEvent::Outcome(o)
@@ -1035,6 +1015,7 @@ impl World {
                 }
                 _ => None,
             });
+            unresolved = outcome.is_none();
             let binding = self.binding(record.statement.executor)?;
             let outcome = outcome
                 .map(|o| self.binding(o.statement.executor).map(|b| (o, b)))
@@ -1053,62 +1034,157 @@ impl World {
                 _ => return Err(Error::Malformed),
             }
         }
-        let prior = self.driver.effect(effect_id).ok_or(Error::Malformed)?;
-        self.possible[index] = self.possible[index].max(prior.duplicate_count());
+        if !complete {
+            action = match self.effect(index, EffectInput::Gap)? {
+                Decision::Recovery(a) => Some(a),
+                _ => return Err(Error::Malformed),
+            };
+            self.check(
+                "evidence gap chooses lookup or reconciliation",
+                match action {
+                    Some(RecoveryAction::Lookup(k)) => index == 0 && k == expected,
+                    Some(RecoveryAction::Reconcile) => index == 1,
+                    _ => false,
+                },
+            );
+            self.check(
+                "evidence gap retained by machine",
+                self.driver
+                    .effect(effect_id)
+                    .ok_or(Error::Malformed)?
+                    .has_evidence_gap(),
+            );
+            // Probe the replacement holder with otherwise valid checks. A stale lease must not
+            // accidentally substitute `fenced` for the required evidence-gap refusal.
+            let mut checks = self.checks(index)?;
+            checks.claim.holder = self.fixtures.actors[actor].device;
+            checks.claim.lease_expires_at = self.clock.now().saturating_add(LEASE);
+            let event = self.new_attempt(index, actor, &checks)?;
+            let denied = self.effect(
+                index,
+                EffectInput::Prepare {
+                    event,
+                    binding: self.fixtures.actors[actor].binding(),
+                    checks,
+                },
+            )?;
+            self.check(
+                "evidence gap forbids executor retry",
+                matches!(denied, Decision::Refused(ref o) if *o == unknown(true)),
+            );
+        }
+        self.check(
+            "E2 lookup precedes retry",
+            index != 0 || !unresolved || matches!(action, Some(RecoveryAction::Lookup(_))),
+        );
+        let machine = self.driver.effect(effect_id).ok_or(Error::Malformed)?;
+        let possible = machine.duplicate_count();
+        if complete && unresolved && index == 1 && self.schedule.stance == E3Stance::AtLeastOnce {
+            self.check(
+                "at-least-once recovery counts possible duplicates",
+                possible > 0,
+            );
+        }
+        // Preserve machine observations already published by the endpoint before broker restore.
+        self.possible[index] = self.possible[index].max(possible);
         match action {
-            None if !restoring => {
+            None | Some(RecoveryAction::RetrySameKey) => {
                 let event = self.prepare(index, actor)?;
                 self.persist(index, actor, event)?;
                 self.call(index, actor)?;
                 self.finish_outcome(index, actor, false)?;
             }
-            Some(RecoveryAction::Complete) => self.terminal[index] = "confirmed-done".into(),
-            Some(RecoveryAction::Lookup(key)) => {
-                self.same_key[index] &= key == expected;
+            Some(RecoveryAction::Complete) => {
+                self.check(
+                    "confirmed recovery has a terminal machine state",
+                    matches!(
+                        self.state(index)?,
+                        AttemptState::Done | AttemptState::FailedDefinite
+                    ),
+                );
+                self.terminal[index] = match self.state(index)? {
+                    AttemptState::Done => "confirmed-done",
+                    _ => "confirmed-not-done",
+                }
+                .into();
+            }
+            Some(RecoveryAction::Lookup(k)) => {
+                self.same_key[index] &= k == expected;
                 let found = self.external[index]
-                    .lookup(key, self.schedule.external == ExternalFake::Conforming);
-                self.capture("external-lookup", &(key, found))?;
-                self.effect(
+                    .lookup(k, self.schedule.external == ExternalFake::Conforming);
+                self.capture("external-lookup", &(k, found))?;
+                let answer = self.effect(
                     index,
                     EffectInput::Lookup {
                         found: Some(found),
                         complete,
                     },
                 )?;
-                if found {
+                if matches!(answer, Decision::Refused(_)) {
+                    return Err(Error::Malformed);
+                }
+                if found && complete {
                     self.finish_outcome(index, actor, true)?;
-                } else if !restoring {
+                } else if self.state(index)? == AttemptState::RetryReady {
                     let event = self.prepare(index, actor)?;
                     self.persist(index, actor, event)?;
                     self.call(index, actor)?;
                     self.finish_outcome(index, actor, false)?;
                 } else {
-                    self.terminal[index] = unknown(false).to_string();
+                    let gap = self
+                        .driver
+                        .effect(effect_id)
+                        .ok_or(Error::Malformed)?
+                        .has_evidence_gap();
+                    self.terminal[index] = unknown(gap).to_string();
                 }
             }
-            Some(RecoveryAction::RetrySameKey) if !restoring => {
-                let event = self.prepare(index, actor)?;
-                self.persist(index, actor, event)?;
-                self.call(index, actor)?;
-                self.finish_outcome(index, actor, false)?;
+            Some(RecoveryAction::Reconcile | RecoveryAction::Contradicted) => {
+                let machine = self.driver.effect(effect_id).ok_or(Error::Malformed)?;
+                self.terminal[index] = unknown(machine.has_evidence_gap()).to_string();
+                self.reconciler[index] = true;
+                self.check(
+                    "reconciliation follows ambiguous machine state",
+                    self.state(index)? == AttemptState::OutcomeUnknown,
+                );
             }
-            Some(RecoveryAction::Reconcile | RecoveryAction::RetrySameKey) | None => {
-                self.terminal[index] = unknown(false).to_string();
-                self.reconciler[index] = index == 1;
-            }
-            Some(RecoveryAction::Contradicted) => return Err(Error::Refused(unknown(false))),
         }
-        if restoring || self.state(index)? == AttemptState::OutcomeUnknown {
-            let result = self.effect(
+        if index == 1 && self.state(index)? == AttemptState::OutcomeUnknown {
+            let mut checks = self.checks(index)?;
+            checks.claim.holder = self.fixtures.actors[actor].device;
+            checks.claim.lease_expires_at = self.clock.now().saturating_add(LEASE);
+            let event = self.new_attempt(index, actor, &checks)?;
+            let gap = self
+                .driver
+                .effect(effect_id)
+                .ok_or(Error::Malformed)?
+                .has_evidence_gap();
+            let denied = self.effect(
                 index,
-                EffectInput::Start {
-                    checks: self.checks(index)?,
+                EffectInput::Prepare {
+                    event,
+                    binding: self.fixtures.actors[actor].binding(),
+                    checks: checks.clone(),
                 },
             )?;
             self.check(
-                "recovered E3 never silently re-executes",
-                matches!(result, Decision::Refused(_)),
+                "current holder cannot restart ambiguous E3",
+                matches!(denied, Decision::Refused(ref o) if *o == unknown(gap)),
             );
+            // The original attempt's own fence remains valid for this isolated start probe.
+            // A state-machine regression must not hide behind the takeover fence.
+            if let Some(record) = self.driver.effect(effect_id).and_then(|m| m.record()) {
+                checks.claim.holder = record.statement.executor;
+                checks.claim.claim_generation = record.statement.claim_generation;
+            }
+            let denied = self.effect(index, EffectInput::Start { checks })?;
+            self.check(
+                "recovered E3 never silently re-executes",
+                matches!(denied, Decision::Refused(ref o) if *o == unknown(gap)),
+            );
+            if let Decision::Permit { key, .. } = denied {
+                self.external[index].call(key, false);
+            }
         }
         Ok(())
     }
@@ -1177,6 +1253,18 @@ impl World {
             self.store.set_journal(JournalKind::Evidence, image)?;
         }
         let complete = self.restart(input)?;
+        let expected_complete = self.schedule.restore == RestoreVariant::JournalsIntact;
+        self.check(
+            "restore decision matches scheduled journal loss",
+            complete == expected_complete,
+        );
+        self.check(
+            "restore marks every affected request",
+            self.fixtures
+                .effects
+                .iter()
+                .all(|e| self.store.evidence_gap(e.request).ok() == Some(!expected_complete)),
+        );
         self.check(
             "restore preserves committed revocation",
             self.store.revocations()?.len() == 1,
@@ -1193,7 +1281,7 @@ impl World {
             "E3 never executes again after broker restore",
             self.external[1].calls.len() == before[1],
         );
-        if !complete {
+        if self.schedule.restore == RestoreVariant::EvidenceJournalLost {
             self.check(
                 "evidence gap reports exact outcomes",
                 self.terminal
@@ -1354,7 +1442,7 @@ impl World {
             self.schedule.external != ExternalFake::Conforming || e2 == 1,
         );
         self.check(
-            "external duplicates counted and reported",
+            "machine duplicate counters account for external effects",
             self.observed[0] == e2.saturating_sub(1) as u64
                 && self.observed[1] == e3.saturating_sub(1) as u64,
         );
@@ -1384,6 +1472,12 @@ impl World {
                     } else {
                         1
                     },
+        );
+        self.check(
+            "external duplicates counted and reported",
+            self.criteria
+                .get("machine duplicate counters account for external effects")
+                == Some(&true),
         );
         self.broker_restore(&backup)?;
         self.check(
