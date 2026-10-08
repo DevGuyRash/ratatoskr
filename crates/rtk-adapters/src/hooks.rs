@@ -47,26 +47,29 @@ pub fn uninstall_claude_hooks(home: impl AsRef<Path>) -> Result<HookChange, Adap
                     .ok_or(AdapterError::InvalidConfiguration(
                         "Claude lifecycle hook list must be an array",
                     ))?;
-                for entry in entries.iter_mut() {
-                    if let Some(handlers) = entry.get_mut("hooks") {
-                        let handlers =
-                            handlers
-                                .as_array_mut()
-                                .ok_or(AdapterError::InvalidConfiguration(
-                                    "Claude hook group must contain an array",
-                                ))?;
-                        let before = handlers.len();
-                        handlers.retain(|hook| !is_our_hook(hook));
-                        changed |= handlers.len() != before;
+                let had_entries = !entries.is_empty();
+                for entry in entries.iter() {
+                    if entry
+                        .get("hooks")
+                        .is_some_and(|handlers| !handlers.is_array())
+                    {
+                        return Err(AdapterError::InvalidConfiguration(
+                            "Claude hook group must contain an array",
+                        ));
                     }
                 }
-                entries.retain(|entry| {
-                    !entry
-                        .get("hooks")
-                        .and_then(Value::as_array)
-                        .is_some_and(Vec::is_empty)
+                entries.retain_mut(|entry| {
+                    let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut)
+                    else {
+                        return true;
+                    };
+                    let before = handlers.len();
+                    handlers.retain(|hook| !is_our_hook(hook));
+                    let removed = handlers.len() != before;
+                    changed |= removed;
+                    !(removed && handlers.is_empty())
                 });
-                if entries.is_empty() {
+                if had_entries && entries.is_empty() {
                     hooks.shift_remove(*event);
                 }
             }

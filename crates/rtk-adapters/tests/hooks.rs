@@ -103,3 +103,17 @@ fn fifo_configuration_is_refused_without_waiting_for_a_writer() {
     .unwrap();
     assert!(uninstall_claude_hooks(dir.path()).is_err());
 }
+
+#[test]
+fn unrelated_empty_hook_groups_and_events_are_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".claude")).unwrap();
+    let path = dir.path().join(".claude/settings.json");
+    fs::write(&path, serde_json::to_vec(&json!({"hooks":{"SessionStart":[],"Stop":[{"matcher":"mine","hooks":[]},{"hooks":[{"type":"command","command":INBOX_FETCH_COMMAND}]}]}})).unwrap()).unwrap();
+    assert!(uninstall_claude_hooks(dir.path()).unwrap().changed);
+    let document: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        document,
+        json!({"hooks":{"SessionStart":[],"Stop":[{"matcher":"mine","hooks":[]}]}})
+    );
+}
