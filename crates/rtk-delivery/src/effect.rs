@@ -10,7 +10,7 @@ use rtk_types::{
     AttemptId, DeviceId, DurationMs, E3Stance, EffectClass, EffectId, Generation, HasOutcome,
     Outcome, RequestId, Seq, Timestamp, UnknownReason,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Facts supplied from the registry and deployment at classification time.
@@ -29,7 +29,7 @@ pub struct EffectDeclaration {
     pub clock_skew: DurationMs,
 }
 /// Validated classification; construct through `classify_operation`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectClassification {
     class: EffectClass,
     stance: E3Stance,
@@ -96,7 +96,7 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
     })
 }
 /// Other domains' decisions, evaluated afresh by the driver at each boundary.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EffectChecks {
     pub authority: core::result::Result<(), Outcome>,
     pub budget: core::result::Result<(), Outcome>,
@@ -151,7 +151,7 @@ impl EffectChecks {
 }
 /// State persists in the executor's local attempt log. A restarted driver must call `recover`
 /// before another call, using the independent journal's signed records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttemptState {
     NoAttempt,
     AppendPending,
@@ -173,7 +173,7 @@ pub enum JournalResult {
     Unavailable,
     Fenced,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExternalResult {
     Done,
     FailedDefinite,
@@ -230,7 +230,7 @@ pub struct CallPermit {
     pub ext_key: ExtKey,
     pub claim_generation: Generation,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EffectMachine {
     effect: EffectId,
     request: RequestId,

@@ -12,9 +12,9 @@ use rtk_types::{
     E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq, Timestamp,
     defaults,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboundKind {
     EgressWebhook,
     Ping,
@@ -159,7 +159,7 @@ pub fn authorize_notify(a: &NotifyAuthorization) -> Result<()> {
     }
     Ok(())
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboundState {
     Queued,
     Deferred,
@@ -178,7 +178,7 @@ pub enum RedriveMode {
     Automatic,
     Manual,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutboundMachine {
     kind: OutboundKind,
     event_id: EffectId,
@@ -216,6 +216,26 @@ impl OutboundMachine {
             payload_commitment: None,
             unknown_before_dlq: false,
         })
+    }
+    /// Persist in the authenticated local outbox transaction, along with the immutable payload.
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        rtk_codec::to_vec(self).map_err(|_| Outcome::Malformed.into())
+    }
+    /// Restore a trusted local checkpoint. Replay any newer independent evidence before acting.
+    /// In-flight states remain non-callable until `recover` resolves the crash boundary.
+    pub fn restore(bytes: &[u8]) -> Result<Self> {
+        rtk_codec::from_slice_with_limits(
+            bytes,
+            rtk_codec::Limits {
+                max_size: 4 * 1024 * 1024,
+                max_depth: 64,
+                max_seq_len: 100_000,
+            },
+        )
+        .map_err(|_| Outcome::Malformed.into())
+    }
+    pub const fn dead_lettered_at(&self) -> Option<Timestamp> {
+        self.dead_lettered_at
     }
     pub const fn state(&self) -> OutboundState {
         self.state
