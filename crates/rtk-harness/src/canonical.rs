@@ -161,6 +161,7 @@ struct World {
     observed: [u64; 2],
     possible: [u64; 2],
     retry_faults_used: bool,
+    evidence_fault_used: bool,
     local_attempts: BTreeMap<AttemptId, Signed<AttemptRecord>>,
     accepted: BTreeMap<rtk_delivery::SendKey, rtk_delivery::Acceptance>,
     lost_messages: BTreeMap<rtk_delivery::SendKey, Outcome>,
@@ -198,6 +199,7 @@ impl World {
             observed: [0; 2],
             possible: [0; 2],
             retry_faults_used: false,
+            evidence_fault_used: false,
             local_attempts: BTreeMap::new(),
             accepted: BTreeMap::new(),
             lost_messages: BTreeMap::new(),
@@ -356,8 +358,23 @@ impl World {
     ) -> Result<Vec<Packet>, Error> {
         let mut network = Network::new();
         let requests: Vec<_> = packets.iter().map(|p| p.request).collect();
-        for packet in packets {
-            network.send(packet, &self.clock, &mut self.rng, faults)?;
+        if packets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let count = packets.len();
+        let selected = (self.rng.next_u64() % count as u64) as usize;
+        for (index, packet) in packets.into_iter().enumerate() {
+            network.send(
+                packet,
+                &self.clock,
+                &mut self.rng,
+                NetworkFaults {
+                    drop: faults.drop && index == selected,
+                    partition: faults.partition && index == selected,
+                    duplicate: faults.duplicate && index == (selected + 1) % count,
+                    ..faults
+                },
+            )?;
         }
         let events = network.finish(&self.clock);
         for request in requests {
@@ -502,7 +519,8 @@ impl World {
                 ..self.schedule.network
             },
         )?;
-        if delivered.is_empty() {
+        packets.retain(|p| !delivered.iter().any(|d| d.request == p.request));
+        if !packets.is_empty() {
             for p in &mut packets {
                 p.request = RequestId::from_bytes(draw(&mut self.rng));
                 p.deadline = self
@@ -510,7 +528,7 @@ impl World {
                     .now()
                     .saturating_add(DurationMs::from_millis(100));
             }
-            delivered = self.route_packets(
+            delivered.extend(self.route_packets(
                 packets,
                 NetworkFaults {
                     drop: false,
@@ -518,7 +536,7 @@ impl World {
                     delay: false,
                     ..self.schedule.network
                 },
-            )?;
+            )?);
         }
         let mut seen = BTreeSet::new();
         let mut order = Vec::new();
@@ -724,6 +742,32 @@ impl World {
             .store
             .current_claim(self.fixtures.effects[index].request)?
             .ok_or(Error::Malformed)?;
+        if !self.evidence_fault_used && self.schedule.broker != CommitFault::None {
+            self.evidence_fault_used = true;
+            let fault = self.schedule.broker;
+            let failed = self.store.commit_evidence(
+                self.store.lease(),
+                &event,
+                claim,
+                self.clock.now(),
+                fault,
+            );
+            self.check(
+                "evidence journal fault stops acknowledgment",
+                failed.is_err(),
+            );
+            self.restart(self.restore_input()?)?;
+            let dedup = event.dedup_key()?;
+            let applied = self
+                .store
+                .applied(JournalKind::Evidence)?
+                .iter()
+                .any(|e| e.dedup_key() == dedup);
+            self.check(
+                "evidence journal crash replays committed writes",
+                applied == (fault != CommitFault::BeforeAppend),
+            );
+        }
         let mut head = None;
         for _ in 0..copies {
             head = Some(self.store.commit_evidence(

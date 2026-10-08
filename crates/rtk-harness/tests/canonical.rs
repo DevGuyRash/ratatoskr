@@ -220,3 +220,38 @@ fn machine_fences_and_regressed_records_are_observable_criteria() {
         assert_eq!(case.criteria.get(name), Some(&true), "{name}");
     }
 }
+
+#[test]
+fn a_single_lost_request_is_retried_among_delivered_and_duplicated_peers() {
+    use rtk_harness::network::{NetworkEvent, NetworkFaults};
+    let case = run_case(
+        StoreModel::Sqlite,
+        18,
+        FaultSchedule {
+            network: NetworkFaults::ALL,
+            restore: RestoreVariant::None,
+            ..FaultSchedule::for_seed(18)
+        },
+    )
+    .unwrap();
+    let first = case.captures.iter().find(|c| c.sink == "network").unwrap();
+    let events: Vec<NetworkEvent> = rtk_codec::from_slice(&first.bytes).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, NetworkEvent::Dropped(_)))
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, NetworkEvent::Delivered(_)))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, NetworkEvent::Duplicated(_)))
+    );
+    assert!(case.passed(), "{:?}", case.criteria);
+}

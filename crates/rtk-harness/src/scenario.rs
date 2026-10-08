@@ -206,8 +206,36 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
                         stance,
                         external,
                         restore,
-                        broker: CommitFault::AfterAppend,
-                        network: NetworkFaults::ALL,
+                        broker: [
+                            CommitFault::BeforeAppend,
+                            CommitFault::AfterAppend,
+                            CommitFault::DuringApply,
+                            CommitFault::AfterApply,
+                        ][schedules.len() % 4],
+                        network: [
+                            NetworkFaults::default(),
+                            NetworkFaults {
+                                delay: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults {
+                                drop: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults {
+                                reorder: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults {
+                                duplicate: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults {
+                                partition: true,
+                                ..Default::default()
+                            },
+                            NetworkFaults::ALL,
+                        ][schedules.len() % 7],
                     };
                     if schedule.valid_restore_point() {
                         schedules.push(schedule);
