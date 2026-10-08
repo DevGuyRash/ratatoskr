@@ -236,7 +236,7 @@ impl crate::JournalStore for SqliteJournalStore {
         .map_err(sqlite_error)?;
         Ok(AppendOutcome::Committed(entry.head()))
 
-        }).await
+        }).await.map_err(journal_failure)
     }
 
     fn qualification(&self) -> Qualification {

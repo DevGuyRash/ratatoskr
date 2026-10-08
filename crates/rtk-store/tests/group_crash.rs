@@ -69,7 +69,9 @@ async fn crash_mid_group_keeps_every_acknowledged_write_and_retries_once() {
         .unwrap()
         .unwrap();
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("sqlite.before_group_commit"));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("sqlite.before_group_commit"));
+    assert!(!stderr.contains("an uncommitted batch must never acknowledge"));
     let store = SqlitePrimaryStore::open(&path).unwrap();
     let rows = store.read_space_from(space, Seq(0), 100).await.unwrap();
     assert_eq!(rows.len(), 1);

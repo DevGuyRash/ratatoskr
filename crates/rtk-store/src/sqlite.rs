@@ -41,6 +41,7 @@ struct Work {
     weight: u16,
     isolated: bool,
     run: Box<dyn FnOnce(&Connection) -> Completed + Send>,
+    abort: Box<dyn FnOnce() + Send>,
 }
 struct Owner {
     sender: Option<mpsc::Sender<Work>>,
@@ -171,7 +172,8 @@ impl Database {
         isolated: bool,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        let (reply, response) = oneshot::channel();
+        let (reply, mut response) = mpsc::channel(1);
+        let abort_reply = reply.clone();
         self.submit(Work {
             scope,
             weight: 1,
@@ -181,14 +183,19 @@ impl Database {
                 Completed {
                     success: result.is_ok(),
                     finish: Box::new(move |committed| {
-                        let _ =
-                            reply.send(result.and_then(|value| committed.result().map(|()| value)));
+                        let _ = reply
+                            .try_send(result.and_then(|value| committed.result().map(|()| value)));
                     }),
                 }
             }),
+            abort: Box::new(move || {
+                let _ = abort_reply.try_send(Err(StoreError::Backend(
+                    "SQLite transaction rolled back before commit".into(),
+                )));
+            }),
         })
         .await?;
-        response.await.map_err(|_| StoreError::CommitUnknown)?
+        response.recv().await.ok_or(StoreError::CommitUnknown)?
     }
 
     pub async fn read<T: Send + 'static>(
@@ -241,7 +248,8 @@ impl Database {
         check: impl FnOnce(&Connection) -> StoreResult<()> + Send + 'static,
     ) -> StoreResult<Session> {
         let (sender, mut receiver) = mpsc::channel(1);
-        let (ready, waiting) = oneshot::channel();
+        let (ready, mut waiting) = mpsc::channel(1);
+        let abort_ready = ready.clone();
         self.submit(Work {
             scope,
             weight: weight.max(1),
@@ -249,7 +257,7 @@ impl Database {
             run: Box::new(move |db| {
                 let checked = check(db);
                 let valid = checked.is_ok();
-                if ready.send(checked).is_err() || !valid {
+                if ready.blocking_send(checked).is_err() || !valid {
                     return Completed {
                         success: false,
                         finish: Box::new(|_| {}),
@@ -277,11 +285,17 @@ impl Database {
                     finish: Box::new(|_| {}),
                 }
             }),
+            abort: Box::new(move || {
+                let _ = abort_ready.blocking_send(Err(StoreError::Backend(
+                    "SQLite transaction rolled back before commit".into(),
+                )));
+            }),
         })
         .await?;
         waiting
+            .recv()
             .await
-            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))??;
+            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))??;
         Ok(Session {
             sender: Some(sender),
             _database: self.clone(),
@@ -350,6 +364,11 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
         }
         while !rotation.is_empty() {
             let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+                for queue in queues.values_mut() {
+                    for work in queue.drain(..) {
+                        (work.abort)();
+                    }
+                }
                 queues.clear();
                 rotation.clear();
                 break;
