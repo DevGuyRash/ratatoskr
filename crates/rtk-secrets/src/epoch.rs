@@ -389,6 +389,47 @@ impl AnchorGuard {
         self.head.fencing = next;
         Ok(())
     }
+    /// The final commit gate for all staged custodian state, including leakage
+    /// revisions, slice transfers/reconciliation, twin alarms and reservations.
+    /// `digest` covers the complete sealed transaction record, including S_C bytes.
+    pub fn commit_command(&self, digest: [u8; 32], epoch: Epoch) -> Result<[u8; 32]> {
+        rtk_proto::tagged_digest(
+            "ratatoskr.secret.anchored-commit",
+            &(&self.head, digest, epoch),
+        )
+        .map_err(|_| Error::malformed("anchored commit encoding"))
+    }
+    pub fn commit(
+        &mut self,
+        presented: u64,
+        digest: [u8; 32],
+        verifier: &mut VerifierState,
+        authorization: &Authorization,
+        proof: Option<&QuorumEvidence>,
+    ) -> Result<()> {
+        self.require_fence(presented)?;
+        if verifier.epoch() < self.head.epoch || authorization.release.is_some() {
+            return Err(Outcome::EpochStale.into());
+        }
+        let next = self
+            .head
+            .sequence
+            .0
+            .checked_add(1)
+            .ok_or_else(|| Error::from(Outcome::EpochStale))?;
+        verifier.redeem(
+            authorization,
+            self.commit_command(digest, verifier.epoch())?,
+            proof,
+        )?;
+        self.head = AnchoredHead {
+            epoch: verifier.epoch(),
+            sequence: Seq(next),
+            digest,
+            fencing: presented,
+        };
+        Ok(())
+    }
     pub fn head(&self) -> &AnchoredHead {
         &self.head
     }

@@ -268,3 +268,59 @@ fn operator_label_counts_only_actual_current_independent_cosigners() {
         OperatorGuarantee::Unavailable(_)
     ));
 }
+
+#[test]
+fn every_staged_ledger_transition_is_bound_to_online_v_and_the_current_head() {
+    use rtk_secrets::ledger::*;
+    use std::collections::BTreeMap;
+    let mut v = VerifierState::new(set()).unwrap();
+    let mut anchor = AnchorGuard::new(AnchoredHead {
+        epoch: v.epoch(),
+        sequence: Seq(0),
+        digest: [0; 32],
+        fencing: 1,
+    });
+    let mut committed = ledger();
+    for n in 1..=5 {
+        let mut staged = committed.clone();
+        match n {
+            1 => {
+                staged
+                    .reserve(
+                        ReleaseId([1; 16]),
+                        SliceId([1; 16]),
+                        CustodianId([1; 32]),
+                        Charge::bits(1).unwrap(),
+                    )
+                    .unwrap();
+            }
+            2 => staged.consume(ReleaseId([1; 16])).unwrap(),
+            3 => staged
+                .transfer(
+                    SliceId([1; 16]),
+                    CustodianId([1; 32]),
+                    SliceId([2; 16]),
+                    CustodianId([2; 32]),
+                    12,
+                )
+                .unwrap(),
+            4 => staged.revise_entropy_down(110).unwrap(),
+            _ => staged
+                .reconcile_slices(&BTreeMap::from([
+                    (SliceId([1; 16]), 18),
+                    (SliceId([2; 16]), 12),
+                ]))
+                .unwrap(),
+        }
+        let bytes = rtk_codec::to_vec(&staged).unwrap();
+        anchor_snapshot(&mut anchor, &mut v, &bytes, n);
+        committed = rtk_codec::from_slice(&bytes).unwrap();
+        assert_eq!(
+            anchor.head().digest,
+            rtk_crypto::sha256(&rtk_codec::to_vec(&committed).unwrap())
+        );
+    }
+    assert_eq!(committed.spent_bits(), 1.0);
+    assert_eq!(committed.cap(), 30);
+    assert_eq!(committed.status(), LedgerStatus::Active);
+}

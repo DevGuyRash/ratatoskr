@@ -819,3 +819,35 @@ fn key_authority_read_right_and_low_entropy_verifier_labels_follow_adapter() {
         );
     }
 }
+
+#[test]
+fn authenticated_leakage_statements_detect_spend_entropy_and_cap_rollback() {
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+    let mut rng = SeededRng::from_u64(41);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let mut l = ledger();
+    let previous = LedgerStatement::capture(&l, Seq(1), now());
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(1).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    let current = LedgerStatement::capture(&l, Seq(2), now());
+    let signed = rtk_proto::Signed::sign(current, &key).unwrap();
+    signed.verify(&key.verifying_key()).unwrap();
+    signed.statement.verify_successor(&previous).unwrap();
+    for case in 0..4 {
+        let mut next = signed.statement.clone();
+        next.sequence = Seq(3);
+        match case {
+            0 => next.spent_factor = 1,
+            1 => next.cap += 1,
+            2 => next.entropy += 1,
+            _ => next.sequence = Seq(2),
+        }
+        assert!(next.verify_successor(&signed.statement).is_err());
+    }
+}

@@ -118,6 +118,7 @@ pub struct AdmittedUse {
     pub(crate) write_residual: bool,
     pub(crate) release: ReleaseId,
     pub(crate) response_alphabet: crate::ledger::Charge,
+    pub(crate) charge_source: crate::release::ChargeSource,
     output: Option<crate::custody::OutputDisposition>,
 }
 
@@ -594,6 +595,10 @@ impl UseState {
             write_residual,
             release: context.release,
             response_alphabet: clause.response_alphabet,
+            charge_source: crate::release::ChargeSource {
+                slice: context.leak_slice,
+                custodian: context.custodian,
+            },
             output,
         })
     }

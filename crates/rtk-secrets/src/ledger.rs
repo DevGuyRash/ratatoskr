@@ -249,6 +249,18 @@ impl LeakageLedger {
             .insert(release, Reservation { slice, charge });
         Ok(true)
     }
+    pub(crate) fn reserved_by(
+        &self,
+        release: ReleaseId,
+        slice: SliceId,
+        owner: CustodianId,
+        charge: Charge,
+    ) -> bool {
+        self.reservations
+            .get(&release)
+            .is_some_and(|r| r.slice == slice && r.charge == charge)
+            && self.slices.get(&slice).is_some_and(|s| s.owner == owner)
+    }
     pub fn consume(&mut self, release: ReleaseId) -> Result<()> {
         if self.consumed.contains_key(&release) {
             return Ok(());

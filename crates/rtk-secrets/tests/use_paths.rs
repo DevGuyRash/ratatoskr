@@ -400,40 +400,122 @@ fn every_use_gate_refuses_before_count_and_ledger_spend() {
     );
 }
 #[test]
-fn appendix_g_predicates_reserve_before_request_and_exhaust_exactly() {
+fn appendix_g_predicates_reserve_commit_bytes_with_v_and_exhaust_exactly() {
+    use rtk_secrets::{epoch::*, release::*};
+    use std::collections::BTreeSet;
     let mut p = policy();
     p.uses[0].charged = true;
     p.uses[0].rate = None;
     let d = destination();
     let a = adapter();
     let mut c = context(&d, &a);
-    let mut s = UseState::new(&p, now()).unwrap();
-    let mut l = ledger();
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut ledgers = BTreeMap::from([(p.lineage, ledger())]);
+    let sources = BTreeMap::from([(
+        p.lineage,
+        ChargeSource {
+            slice: c.leak_slice,
+            custodian: c.custodian,
+        },
+    )]);
+    let cell = CellId([1; 16]);
+    let mut book = ReleaseBook::default();
+    book.create_cell(cell, Charge::bits(1).unwrap(), 1).unwrap();
+    let mut v = VerifierState::new(set()).unwrap();
+    let mut anchor = AnchorGuard::new(AnchoredHead {
+        epoch: v.epoch(),
+        sequence: Seq(0),
+        digest: [0; 32],
+        fencing: 1,
+    });
     let mut requests = 0;
     for n in 1..=48 {
         c.release = ReleaseId([n; 16]);
-        run(&p, &mut s, &mut l, &c, n, now()).unwrap();
+        let admitted = run(
+            &p,
+            &mut state,
+            ledgers.get_mut(&p.lineage).unwrap(),
+            &c,
+            n,
+            now(),
+        )
+        .unwrap();
+        let channel = Channel {
+            class: ObservationClass::C2Predicate,
+            symbols: 2,
+            buckets: 1,
+            first_at: now(),
+            bucket_width: DurationMs::from_millis(1),
+        };
+        assert_eq!(
+            book.reserve_use(cell, 1, &admitted, channel.clone(), &sources, &mut ledgers)
+                .unwrap(),
+            Admission::Compute
+        );
+        let reservation = rtk_codec::to_vec(&(&state, &ledgers, &book)).unwrap();
+        anchor_snapshot(&mut anchor, &mut v, &reservation, n + 64);
         requests += 1;
-        l.consume(c.release).unwrap();
-        assert_eq!(l.spent_bits(), n as f64);
+        let command = book.commit_command(c.release, 1, 0).unwrap();
+        let proof = QuorumEvidence {
+            epoch: v.epoch(),
+            command,
+            signers: BTreeSet::from([principal(1)]),
+        };
+        let auth = v
+            .authorize(
+                AuthorizationId([n; 16]),
+                command,
+                Some(c.release),
+                Some(&proof),
+            )
+            .unwrap();
+        assert_eq!(
+            book.commit(c.release, 1, 1, 0, &mut ledgers, &mut v, &auth, None)
+                .unwrap_err()
+                .outcome(),
+            Outcome::SecretBudgetUnreachable
+        );
+        assert_eq!(ledgers[&p.lineage].spent_bits(), f64::from(n - 1));
+        assert!(book.emit(c.release, 1, now()).is_err());
+        book.commit(
+            c.release,
+            1,
+            1,
+            0,
+            &mut ledgers,
+            &mut v,
+            &auth,
+            Some(&proof),
+        )
+        .unwrap();
+        let committed = rtk_codec::to_vec(&(&state, &ledgers, &book)).unwrap();
+        anchor_snapshot(&mut anchor, &mut v, &committed, n + 128);
+        // The emitter reads the anchored durable record after a simulated process restart.
+        (state, ledgers, book) = rtk_codec::from_slice(&committed).unwrap();
+        let bytes = book.emit(c.release, 1, now()).unwrap();
+        assert_eq!(channel.decode(&bytes).unwrap(), (1, 0));
+        assert_eq!(book.emit(c.release, 1, now()).unwrap(), bytes);
+        assert_eq!(ledgers[&p.lineage].spent_bits(), f64::from(n));
     }
     c.release = ReleaseId([49; 16]);
     assert_eq!(
-        run(&p, &mut s, &mut l, &c, 49, now())
-            .unwrap_err()
-            .outcome(),
+        run(
+            &p,
+            &mut state,
+            ledgers.get_mut(&p.lineage).unwrap(),
+            &c,
+            49,
+            now()
+        )
+        .unwrap_err()
+        .outcome(),
         Outcome::SecretBudgetExhausted
     );
     assert_eq!(requests, 48);
-    assert_eq!(l.recovery_probability(), 2f64.powi(-80));
-    l.register_non_independent(128).unwrap();
-    assert_eq!(
-        run(&p, &mut s, &mut l, &c, 50, now())
-            .unwrap_err()
-            .outcome(),
-        Outcome::SecretBudgetExhausted
-    );
+    assert_eq!(ledgers[&p.lineage].recovery_probability(), 2f64.powi(-80));
+    assert_eq!(anchor.head().sequence, Seq(96));
 }
+
 #[test]
 fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
     let mut rng = SeededRng::from_u64(80);

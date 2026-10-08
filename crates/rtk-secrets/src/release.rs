@@ -230,6 +230,52 @@ impl ReleaseBook {
         sources: &BTreeMap<LineageId, ChargeSource>,
         ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
     ) -> Result<Admission> {
+        self.reserve_inner(cell, fence, release, channel, extra, sources, ledgers, None)
+    }
+    /// Transfer an admitted use's still-open reservation into its sole durable S_C
+    /// record. The opaque admission binds its charge and source; a consumed debit
+    /// or a request-selected smaller alphabet can never be adopted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_use(
+        &mut self,
+        cell: CellId,
+        fence: u64,
+        admitted: &crate::machine::AdmittedUse,
+        channel: Channel,
+        sources: &BTreeMap<LineageId, ChargeSource>,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+    ) -> Result<Admission> {
+        if !admitted.charged
+            || channel.charge()? != admitted.response_alphabet
+            || sources.get(&admitted.lineage) != Some(&admitted.charge_source)
+        {
+            return Err(Error::denied(
+                "admitted release alphabet or source mismatch",
+            ));
+        }
+        self.reserve_inner(
+            cell,
+            fence,
+            admitted.release,
+            channel,
+            &BTreeSet::from([admitted.lineage]),
+            sources,
+            ledgers,
+            Some(admitted),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_inner(
+        &mut self,
+        cell: CellId,
+        fence: u64,
+        release: ReleaseId,
+        channel: Channel,
+        extra: &BTreeSet<LineageId>,
+        sources: &BTreeMap<LineageId, ChargeSource>,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+        admitted: Option<&crate::machine::AdmittedUse>,
+    ) -> Result<Admission> {
         let c = self.cell(cell, fence)?;
         let charge = channel.charge()?;
         if let Some(r) = self.records.get(&release) {
@@ -267,6 +313,9 @@ impl ReleaseBook {
             l.ensure_active()?;
             match l.reserve(release, source.slice, source.custodian, charge) {
                 Ok(true) => {}
+                Ok(false)
+                    if admitted.is_some_and(|a| a.lineage == *id)
+                        && l.reserved_by(release, source.slice, source.custodian, charge) => {}
                 Ok(false) => return Err(Error::denied("release already owned by another record")),
                 Err(e) if e.outcome == Outcome::SecretBudgetExhausted => {
                     sealed = true;

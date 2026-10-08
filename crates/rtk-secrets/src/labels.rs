@@ -66,6 +66,25 @@ pub struct LedgerStatement {
     pub at: Timestamp,
 }
 impl LedgerStatement {
+    /// Compare authenticated statements in sequence order. Reservations may resolve,
+    /// but spent leakage, the entropy minimum and the creator cap cannot roll back.
+    pub fn verify_successor(&self, previous: &Self) -> crate::Result<()> {
+        if self.lineage != previous.lineage
+            || self.sequence <= previous.sequence
+            || self.at < previous.at
+            || self.entropy > previous.entropy
+            || self.cap > previous.cap
+            || previous.spent_factor == 0
+            || self.spent_factor < previous.spent_factor
+            || !self.spent_factor.is_multiple_of(previous.spent_factor)
+            || self.reserved_factor == 0
+        {
+            return Err(crate::Error::policy(
+                "contradicted: non-monotone leakage statement",
+            ));
+        }
+        Ok(())
+    }
     pub fn capture(l: &LeakageLedger, sequence: Seq, at: Timestamp) -> Self {
         Self {
             lineage: l.id(),

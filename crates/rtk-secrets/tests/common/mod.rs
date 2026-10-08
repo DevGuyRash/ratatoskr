@@ -206,3 +206,50 @@ pub fn set() -> epoch::VerifierSet {
         bootstrap: true,
     }
 }
+
+pub fn anchor_snapshot(
+    anchor: &mut epoch::AnchorGuard,
+    verifier: &mut epoch::VerifierState,
+    sealed_record: &[u8],
+    n: u8,
+) {
+    let digest = rtk_crypto::sha256(sealed_record);
+    let command = anchor.commit_command(digest, verifier.epoch()).unwrap();
+    let proof = epoch::QuorumEvidence {
+        epoch: verifier.epoch(),
+        command,
+        signers: BTreeSet::from([principal(1)]),
+    };
+    let authorization = verifier
+        .authorize(AuthorizationId([n; 16]), command, None, Some(&proof))
+        .unwrap();
+    let before = anchor.head().clone();
+    assert_eq!(
+        anchor
+            .commit(before.fencing, digest, verifier, &authorization, None)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetUnreachable
+    );
+    assert_eq!(anchor.head(), &before);
+    anchor
+        .commit(
+            before.fencing,
+            digest,
+            verifier,
+            &authorization,
+            Some(&proof),
+        )
+        .unwrap();
+    assert!(
+        anchor
+            .commit(
+                before.fencing,
+                digest,
+                verifier,
+                &authorization,
+                Some(&proof)
+            )
+            .is_err()
+    );
+}

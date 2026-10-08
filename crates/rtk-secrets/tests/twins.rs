@@ -374,3 +374,50 @@ fn exhausted_twin_alarm_budget_refuses_before_request_with_budget_outcome() {
     );
     assert!(!ledgers.values().any(LeakageLedger::has_open_reservations));
 }
+
+#[test]
+fn twin_alarm_debit_and_quarantine_share_the_v_authorized_snapshot() {
+    use rtk_secrets::epoch::*;
+    let (mut gate, mut ledgers, charge) = setup();
+    let mut reflection = ReflectionBook::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    let mut anchor = AnchorGuard::new(AnchoredHead {
+        epoch: v.epoch(),
+        sequence: Seq(0),
+        digest: [0; 32],
+        fencing: 1,
+    });
+    gate.prepare(&charge, &mut ledgers).unwrap();
+    let reserved = rtk_codec::to_vec(&(&gate, &ledgers, &reflection)).unwrap();
+    anchor_snapshot(&mut anchor, &mut v, &reserved, 1);
+    assert_eq!(
+        gate.compare(
+            &projection(b"yes"),
+            &projection(b"no"),
+            &BTreeMap::new(),
+            &charge,
+            &mut ledgers,
+            &mut reflection
+        )
+        .unwrap(),
+        TwinDecision::Reissue
+    );
+    assert!(matches!(
+        gate.compare(
+            &projection(b"yes"),
+            &projection(b"no"),
+            &BTreeMap::new(),
+            &charge,
+            &mut ledgers,
+            &mut reflection
+        )
+        .unwrap(),
+        TwinDecision::Quarantined { .. }
+    ));
+    let bytes = rtk_codec::to_vec(&(&gate, &ledgers, &reflection)).unwrap();
+    anchor_snapshot(&mut anchor, &mut v, &bytes, 2);
+    let (restored, charged, _): (TwinGate, BTreeMap<LineageId, LeakageLedger>, ReflectionBook) =
+        rtk_codec::from_slice(&bytes).unwrap();
+    assert!(restored.fallback());
+    assert!(charged.values().all(|l| l.spent_bits() == 1.0));
+}
