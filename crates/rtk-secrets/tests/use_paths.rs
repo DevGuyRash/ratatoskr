@@ -1227,6 +1227,81 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
 }
 
 #[test]
+fn sequenced_count_carry_cannot_reset_spent_allowance_on_rotation() {
+    let mut p = policy();
+    p.budget = BudgetPolicy {
+        mode: BudgetMode::Sequenced,
+        count: Some(2),
+        slices: vec![],
+    };
+    let d = destination();
+    let a = adapter();
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut register = SpendRegister::new(&p).unwrap();
+    let mut l = ledger();
+    for n in 1..=2 {
+        let mut c = context(&d, &a);
+        c.release = ReleaseId([n; 16]);
+        assert_eq!(
+            run(&p, &mut state, &mut l, &c, n, now())
+                .unwrap_err()
+                .outcome(),
+            Outcome::SecretBudgetUnreachable
+        );
+        let won = reserve_use(&mut register, &p, n, c.custodian).unwrap();
+        c.register = Some(&won);
+        run(&p, &mut state, &mut l, &c, n, now()).unwrap();
+    }
+    let mut c = context(&d, &a);
+    assert_eq!(register.remaining(), 0);
+    let mut next = p.clone();
+    next.generation = Generation(2);
+    let before = rtk_codec::to_vec(&state).unwrap();
+    assert_eq!(
+        state
+            .rotate_policy(&next, true, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+    assert_eq!(
+        reserve_use(&mut register, &p, 3, c.custodian)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    // A creator-authorized count reset still rotates to the new generation.
+    state.rotate_policy(&next, false, now()).unwrap();
+    let mut fresh = SpendRegister::new(&next).unwrap();
+    c.release = ReleaseId([3; 16]);
+    let won = reserve_use(&mut fresh, &next, 3, c.custodian).unwrap();
+    c.register = Some(&won);
+    run(&next, &mut state, &mut l, &c, 3, now()).unwrap();
+    assert_eq!(fresh.remaining(), 1);
+
+    // Switching modes must not masquerade as carrying the shared allowance.
+    let mut partitioned_next = policy();
+    partitioned_next.generation = Generation(2);
+    assert_eq!(
+        UseState::new(&p, now())
+            .unwrap()
+            .rotate_policy(&partitioned_next, true, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        UseState::new(&policy(), now())
+            .unwrap()
+            .rotate_policy(&next, true, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
+#[test]
 fn rotations_preserve_terminal_revocation_and_disclosure_history() {
     let p = policy();
     let mut next = p.clone();

@@ -260,6 +260,8 @@ impl UseState {
     pub fn burn(&mut self) {
         self.burned = true;
     }
+    /// Count carry is local to partitioned policies. Sequenced carry is refused because
+    /// this custodian cannot rebind the authoritative spend register to a new policy.
     pub fn rotate_policy(
         &mut self,
         policy: &UsePolicy,
@@ -272,6 +274,12 @@ impl UseState {
         }
         if policy.handle != self.handle || policy.generation <= self.generation {
             return Err(Outcome::EpochStale.into());
+        }
+        if carry_counts
+            && (self.counts.mode() == BudgetMode::Sequenced
+                || policy.budget.mode == BudgetMode::Sequenced)
+        {
+            return Err(Error::policy("sequenced count carry is unsupported"));
         }
         let replacement = if carry_counts {
             None
