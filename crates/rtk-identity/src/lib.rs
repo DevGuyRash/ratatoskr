@@ -65,9 +65,9 @@ pub use enrollment::{
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use handles::{
-    AttestationSignature, BindingState, ExternalRoleBinding, Handle, HandleForward,
-    HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation, RenameEvent,
-    RenameInitiator, normalize_handle,
+    AttestationSignature, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION, ExternalRoleBinding,
+    Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation,
+    RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use org::{
@@ -115,6 +115,8 @@ mod invariants {
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
             crate::enrollment::ENROLLMENT_PROOF,
             crate::handles::IDENTITY_ATTESTATION,
+            crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
+            crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,
             crate::org::ORG_ROOT_ROTATION_SIGNER,
             crate::org::IDENTITY_AUTHORITY_KEY,

@@ -14,6 +14,16 @@ use crate::error::IdentityError;
 use crate::org::OrgRoot;
 use crate::org::check_external_binding_lifetime;
 
+/// Device half of the §4.11 alternative role-binding authorization. Signs the canonical
+/// `rtk_proto::ControllerStatement` whose body is `RoleBinding`.
+pub const DEVICE_ROLE_BINDING_AUTHORIZATION: StatementClass =
+    StatementClass::new("ratatoskr.identity.role-binding.device", KeyClass::Device);
+/// Recovery-signer half of the same authorization; signs the identical canonical payload.
+pub const RECOVERY_ROLE_BINDING_AUTHORIZATION: StatementClass = StatementClass::new(
+    "ratatoskr.identity.role-binding.recovery",
+    KeyClass::RecoverySigner,
+);
+
 pub(crate) const IDENTITY_ATTESTATION: StatementClass = StatementClass::new(
     "ratatoskr.identity.identity-attestation",
     KeyClass::Controller,
@@ -632,6 +642,34 @@ fn verify_attestation_signature(
     }
 }
 
+fn validate_role_binding(
+    attestation: &IdentityAttestation,
+    authorization: &rtk_proto::ControllerStatement,
+    now: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+) -> Result<BindingRole, IdentityError> {
+    rtk_types::defaults::Param::KtMaxStaleness
+        .check(rtk_types::defaults::Value::Duration(kt_max_staleness))
+        .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
+    if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+        return Err(IdentityError::PolicyInputStale);
+    }
+    if authorization.principal != attestation.principal {
+        return Err(IdentityError::PolicyDenied);
+    }
+    let ControllerStatementBody::RoleBinding(binding) = &authorization.body else {
+        return Err(IdentityError::PolicyDenied);
+    };
+    if binding.key != attestation.key
+        || binding.validity_start != attestation.validity_start
+        || binding.expiry != attestation.expiry
+    {
+        return Err(IdentityError::PolicyDenied);
+    }
+    Ok(binding.role)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn authorize_role_binding(
     principal: PrincipalId,
@@ -643,22 +681,15 @@ fn authorize_role_binding(
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
 ) -> Result<(), IdentityError> {
-    rtk_types::defaults::Param::KtMaxStaleness
-        .check(rtk_types::defaults::Value::Duration(kt_max_staleness))
-        .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
-    if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
-        return Err(IdentityError::PolicyInputStale);
-    }
-    if authorization.statement.principal != principal {
-        return Err(IdentityError::PolicyDenied);
-    }
-    let ControllerStatementBody::RoleBinding(binding) = &authorization.statement.body else {
-        return Err(IdentityError::PolicyDenied);
-    };
-    if binding.role != role
-        || binding.key != attestation.key
-        || binding.validity_start != attestation.validity_start
-        || binding.expiry != attestation.expiry
+    if principal != attestation.principal
+        || role
+            != validate_role_binding(
+                attestation,
+                &authorization.statement,
+                now,
+                kt_head_at,
+                kt_max_staleness,
+            )?
     {
         return Err(IdentityError::PolicyDenied);
     }
@@ -869,6 +900,71 @@ impl ExternalRoleBinding {
         }
         Self::new(
             principal,
+            role,
+            attestation.key.clone(),
+            attestation.validity_start,
+            attestation.expiry,
+            status_high_water,
+            attestation,
+            external_key_expiry,
+        )
+    }
+
+    /// Creates a binding through the §4.11 device-plus-recovery alternative. Both signatures
+    /// cover `authorization` under `DEVICE_ROLE_BINDING_AUTHORIZATION` and
+    /// `RECOVERY_ROLE_BINDING_AUTHORIZATION`, respectively. Both attestation directions must
+    /// still verify, including a controller direction from the principal's current set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_verified_by_device_and_recovery(
+        attestation: IdentityAttestation,
+        controller_set: &rtk_proto::ControllerSet,
+        authorization: &rtk_proto::ControllerStatement,
+        device_set: &crate::core::DeviceSet,
+        device_signature: &Signature,
+        recovery_signature: &Signature,
+        external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+        status_high_water: Timestamp,
+        now: Timestamp,
+        kt_head_at: Timestamp,
+        kt_max_staleness: DurationMs,
+        external_key_expiry: Option<Timestamp>,
+    ) -> Result<Self, IdentityError> {
+        let role = validate_role_binding(
+            &attestation,
+            authorization,
+            now,
+            kt_head_at,
+            kt_max_staleness,
+        )?;
+        if attestation.principal != device_set.principal() {
+            return Err(IdentityError::PolicyDenied);
+        }
+        if !device_set.active_device_keys().any(|key| {
+            key.verify(
+                DEVICE_ROLE_BINDING_AUTHORIZATION,
+                authorization,
+                device_signature,
+            )
+            .is_ok()
+        }) || !device_set.recovery_key().is_some_and(|key| {
+            key.verify(
+                RECOVERY_ROLE_BINDING_AUTHORIZATION,
+                authorization,
+                recovery_signature,
+            )
+            .is_ok()
+        }) {
+            return Err(IdentityError::SignatureInvalid);
+        }
+        if !controller_set.keys().iter().any(|key| {
+            attestation
+                .verify_external(key, None, external_openpgp)
+                .is_ok()
+        }) {
+            return Err(IdentityError::SignatureInvalid);
+        }
+        Self::new(
+            attestation.principal,
             role,
             attestation.key.clone(),
             attestation.validity_start,
