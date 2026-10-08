@@ -759,6 +759,30 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(
     let _second_grant = second.authorize_commit(request.clone()).await.unwrap();
     let second_receipt = second.redemption_receipt(request.clone()).await.unwrap();
     let local_receipt = h.a.redemption_receipt(request.clone()).await.unwrap();
+    assert_eq!(
+        h.a.redeem_commit(request.clone(), vec![_grant, _second_grant])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        h.a.redeem_commit_with_receipts(request.clone(), vec![local_receipt.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        h.a.redeem_commit_with_receipts(
+            request.clone(),
+            vec![local_receipt.clone(), local_receipt.clone()]
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
     let receipt =
         h.a.redeem_commit_with_receipts(request, vec![local_receipt, second_receipt.clone()])
             .await
@@ -1245,17 +1269,8 @@ async fn three_members_cannot_use_a_transition_vote_and_keep_an_old_quorum() {
         (Ok(a), Ok(c)) => verify_commit_quorum(&config, &next, &[a.clone(), c.clone()]).is_ok(),
         _ => false,
     };
-    let redeemed = match (&grant_a, &grant_c) {
-        (Ok(a), Ok(c)) => members[0]
-            .1
-            .redeem_commit(next_request.clone(), vec![a.clone(), c.clone()])
-            .await
-            .map(|_| ())
-            .map_err(|e| e.outcome()),
-        _ => Err(Outcome::PolicyDenied),
-    };
     assert_eq!(receipt_a.unwrap_err().outcome(), Outcome::Fenced);
-    receipt_c.unwrap();
+    let receipt_c = receipt_c.unwrap();
     begin_b.unwrap();
     begin_a.unwrap();
     imported.unwrap();
@@ -1263,14 +1278,25 @@ async fn three_members_cannot_use_a_transition_vote_and_keep_an_old_quorum() {
     // C can grant alone, but the old quorum cannot be formed or redeemed.
     grant_c.unwrap();
     assert!(!quorum_ok);
-    assert!(redeemed.is_err());
+    assert_eq!(
+        members[2]
+            .1
+            .redeem_commit_with_receipts(request.clone(), vec![receipt_c.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        members[2]
+            .1
+            .redeem_commit_with_receipts(request.clone(), vec![receipt_c.clone(), receipt_c])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
 }
-// Round-4 V1 probes (reviewer scratch copy only; never committed). Append to tests/verifier.rs:
-// they use its private helpers (prepare_handover, witnessed_head, configuration, facts) and
-// need imports: rtk_proto::Signed and rtk_types::* are already in scope there.
-
-// ---- Round-4 reviewer probes (scratch copy only; never committed) ----
-
 struct Member {
     f: Fixture,
     a: Authority<SqlitePrimaryStore, SqliteJournalStore, rtk_crypto::MemoryKeyStore>,
@@ -1403,7 +1429,7 @@ fn transition_for(
     }
 }
 
-/// V1 residual: a non-voting old member redeems a pre-vote grant after B's durable freeze.
+/// Old grants cannot redeem after a quorum freeze; the successor imports the expired release.
 #[tokio::test]
 async fn probe_r4_nonvoter_redeems_after_durable_freeze() {
     let (template, config, mut m) = three_members(&[(30, 31, 32), (40, 50, 52)]).await;
@@ -1459,12 +1485,12 @@ async fn probe_r4_nonvoter_redeems_after_durable_freeze() {
         .await
         .map(|_| ())
         .map_err(|e| e.outcome());
-    eprintln!(
-        "R4 V1 residual: after B's durable freeze, non-voter C redeems release 50 -> {redeemed:?}; anchored digest lists release 50 as expired: {listed_expired}; fresh successor import of B's anchor -> {imported:?}"
-    );
+    assert_eq!(redeemed, Err(Outcome::PolicyDenied));
+    assert!(listed_expired);
+    assert_eq!(imported, Ok(()));
 }
 
-/// V1 liveness: a vote whose transition cannot reach quorum fences its voter permanently.
+/// A vote remains binding while the other two members continue through receipt quorums.
 #[tokio::test]
 async fn probe_r4_vote_wedge() {
     let (template, _config, mut m) = three_members(&[(30, 31, 32)]).await;
@@ -1515,13 +1541,29 @@ async fn probe_r4_vote_wedge() {
         .await
         .map(|_| ())
         .map_err(|e| e.outcome());
-    // B and C (still a quorum) redeem and continue; A stays fenced.
+    // B and C remain a live quorum. Grants alone are refused; redemption receipts succeed.
+    assert_eq!(
+        m[1].a
+            .redeem_commit(fresh_request.clone(), vec![g_b, g_c])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let receipt_b = m[1]
+        .a
+        .redemption_receipt(fresh_request.clone())
+        .await
+        .unwrap();
+    let receipt_c = m[2]
+        .a
+        .redemption_receipt(fresh_request.clone())
+        .await
+        .unwrap();
     let redeemed = m[1]
         .a
-        .redeem_commit(fresh_request.clone(), vec![g_b, g_c.clone()])
-        .await
-        .map(|_| ())
-        .map_err(|e| e.outcome());
+        .redeem_commit_with_receipts(fresh_request, vec![receipt_b, receipt_c])
+        .await;
     let cmd = m[0].f.command(());
     let a_state = m[0]
         .a
@@ -1529,7 +1571,13 @@ async fn probe_r4_vote_wedge() {
         .await
         .map(|_| ())
         .map_err(|e| e.outcome());
-    eprintln!(
-        "R4 V1 wedge: B's vote on A's transition after B/C traffic -> {vote_b:?}; A abort -> {abort:?}; A begin with its own vote -> {begin_alone:?}; A authorize -> {grant_a:?}; A state query -> {a_state:?}; B redeems with B+C -> {redeemed:?}"
+    assert_eq!(vote_b, Err(Outcome::CasConflict));
+    assert_eq!(abort, Err(Outcome::Fenced));
+    assert_eq!(begin_alone, Err(Outcome::PolicyDenied));
+    assert_eq!(grant_a, Err(Outcome::Fenced));
+    assert_eq!(a_state, Err(Outcome::Fenced));
+    assert_eq!(
+        redeemed.unwrap().statement.authorization.release,
+        LogicalReleaseId([60; 32])
     );
 }
