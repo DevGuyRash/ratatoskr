@@ -306,27 +306,31 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         id: ControllerKeyId,
         network: &rtk_net::Network,
     ) -> Result<Signed<StatusHighWater>> {
-        let mut tx = self.begin_kt().await?;
-        self.require_external_binding(principal, id).await?;
         let wk = key("monitor", &(principal, id))?;
-        let mut watch: Watch = self.db.read(wk).await?.ok_or_else(missing)?;
-        let now = self.clock.now();
-        if now < watch.validity_start || now >= watch.expiry {
+        // Read and validate the current watch before any external I/O. The KT guard and writer
+        // gate are deliberately acquired only after all sources have responded.
+        self.db.sync().await?;
+        self.require_external_binding(principal, id).await?;
+        let initial: Watch = self.db.read(wk).await?.ok_or_else(missing)?;
+        let fetch_now = self.clock.now();
+        if fetch_now < initial.validity_start || fetch_now >= initial.expiry {
             return Err(denied());
         }
         let schedule = poll_schedule(
-            now,
-            watch.high_water.as_ref().map(|s| s.statement.polled_at),
-            watch.next_attempt,
-            watch.registration.polling,
+            fetch_now,
+            initial.high_water.as_ref().map(|s| s.statement.polled_at),
+            initial.next_attempt,
+            initial.registration.polling,
         )?;
         if !schedule.due {
-            return watch
+            return initial
                 .high_water
                 .ok_or(Error::Refused(Outcome::PolicyInputStale));
         }
         let mut observed = vec![];
-        for source in &watch.registration.sources {
+        #[cfg(feature = "openpgp")]
+        let mut external_revocation = None;
+        for source in &initial.registration.sources {
             let request = rtk_net::HttpRequest::new(
                 http::Method::GET,
                 rtk_net::Destination::parse(source.url())?,
@@ -351,7 +355,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             if matches!(source, StatusSource::OpenPgp { .. }) {
                 #[cfg(feature = "openpgp")]
                 {
-                    let material = watch.registration.key.clone();
+                    let material = initial.registration.key.clone();
                     let revoked = self
                         .compute
                         .submit(move || -> Result<Option<ExternalRevocation>> {
@@ -376,9 +380,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                             if cert
                                 .signing_key_expiry(&fingerprint)?
                                 .is_some_and(|expiry| {
-                                    expiry
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .is_ok_and(|d| u128::from(now.as_millis()) >= d.as_millis())
+                                    expiry.duration_since(std::time::UNIX_EPOCH).is_ok_and(|d| {
+                                        u128::from(fetch_now.as_millis()) >= d.as_millis()
+                                    })
                                 })
                             {
                                 return Err(denied());
@@ -387,21 +391,41 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         })?
                         .await??;
                     if let Some(revocation) = revoked {
-                        self.record_external_revocation(principal, id, revocation, &mut tx)
-                            .await?;
-                        self.commit_kt(tx).await?;
-                        return Err(denied());
+                        external_revocation = Some(revocation);
+                        break;
                     }
                 }
                 #[cfg(not(feature = "openpgp"))]
                 return Err(Error::Refused(Outcome::CapabilityAbsent));
             }
         }
+        let mut tx = self.begin_kt().await?;
+        self.require_external_binding(principal, id).await?;
+        let mut watch: Watch = self.db.read(wk).await?.ok_or_else(missing)?;
+        let commit_now = self.clock.now();
+        let current_schedule = poll_schedule(
+            commit_now,
+            watch.high_water.as_ref().map(|s| s.statement.polled_at),
+            watch.next_attempt,
+            watch.registration.polling,
+        )?;
+        if watch != initial || !current_schedule.due {
+            return watch
+                .high_water
+                .ok_or(Error::Refused(Outcome::PolicyInputStale));
+        }
+        #[cfg(feature = "openpgp")]
+        if let Some(revocation) = external_revocation {
+            self.record_external_revocation(principal, id, revocation, &mut tx)
+                .await?;
+            self.commit_kt(tx).await?;
+            return Err(denied());
+        }
         let watermark = self
             .sign(StatusHighWater {
                 principal,
                 key: id,
-                polled_at: now,
+                polled_at: commit_now,
                 sources: observed,
                 advisory_only: watch.registration.sources.iter().any(|s| {
                     matches!(
@@ -412,7 +436,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             })
             .await?;
         watch.high_water = Some(watermark.clone());
-        watch.next_attempt = now
+        watch.next_attempt = commit_now
             .checked_add(watch.registration.polling)
             .ok_or_else(denied)?;
         tx.changes.push(self.db.change(wk, &watch).await?);

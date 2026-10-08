@@ -34,7 +34,7 @@ pub fn require_opaque(purpose: OpaquePurpose) -> Result<()> {
 mod server {
     use super::*;
     use crate::{
-        Authority,
+        Authority, DeviceCodeRequester,
         error::{denied, missing},
         persistence::{Transaction, encode, key},
     };
@@ -162,18 +162,22 @@ mod server {
             rng: &mut dyn rtk_crypto::Rng,
         ) -> Result<Vec<u8>> {
             require_opaque(request.statement.purpose)?;
-            let mut tx = self.db.begin().await?;
+            let mut tx = self.begin_write().await?;
             let r = &request.statement;
+            let request_bytes = r.request.clone();
+            let device = r.device;
             self.registration_device(&request, r.principal, r.device, r.expiry)
                 .await?;
             let credential = encode(&(self.config.org, r.principal, r.purpose))?;
             let setup = self.opaque_setup(&mut tx, rng).await?;
             let response = self
                 .compute
-                .submit(move || {
-                    setup.registration_response(&request.statement.request, &credential)
-                })?
+                .submit(move || setup.registration_response(&request_bytes, &credential))?
                 .await??;
+            if tx.changes.is_empty() {
+                return Ok(response);
+            }
+            self.charge_opaque_write(device).await?;
             self.db.commit(tx).await?;
             Ok(response)
         }
@@ -183,7 +187,7 @@ mod server {
             upload: Zeroizing<Vec<u8>>,
             encrypted_backup: Option<Vec<u8>>,
         ) -> Result<()> {
-            let mut tx = self.db.begin().await?;
+            let mut tx = self.begin_write().await?;
             let a = &authorization.statement;
             require_opaque(a.purpose)?;
             self.registration_device(&authorization, a.principal, a.device, a.expiry)
@@ -231,12 +235,34 @@ mod server {
                     .await?,
             );
             tx.changes.push(self.db.change(nonce, &true).await?);
+            self.charge_opaque_write(a.device).await?;
             self.db.commit(tx).await
         }
         /// The transport owns the exchange until completion, with its ordinary connection
         /// quota. A bounded per-principal process-local budget limits online guesses.
         pub async fn opaque_login(
             &self,
+            principal: PrincipalId,
+            purpose: OpaquePurpose,
+            request: Vec<u8>,
+            rng: &mut dyn rtk_crypto::Rng,
+        ) -> Result<(OpaqueLogin, Vec<u8>)> {
+            let mut requester = [0u8; 32];
+            requester[..16].copy_from_slice(principal.as_bytes());
+            self.opaque_login_with_requester(
+                DeviceCodeRequester::from_bytes(requester),
+                principal,
+                purpose,
+                request,
+                rng,
+            )
+            .await
+        }
+
+        /// Start a login using the broker's opaque connection identity for quota accounting.
+        pub async fn opaque_login_with_requester(
+            &self,
+            requester: DeviceCodeRequester,
             principal: PrincipalId,
             purpose: OpaquePurpose,
             request: Vec<u8>,
@@ -253,12 +279,11 @@ mod server {
                 .read(key("opaque-record", &(principal, purpose))?)
                 .await?;
             self.rate_limit(
-                if stored.is_some() {
-                    crate::authority::RateTable::OpaqueKnown
-                } else {
-                    crate::authority::RateTable::OpaqueUnknown
-                },
-                key("opaque-guesses", &(principal, purpose))?,
+                crate::authority::RateTable::OpaqueLogin,
+                key(
+                    "opaque-guesses",
+                    &(requester.as_bytes(), principal, purpose),
+                )?,
                 5,
             )
             .await?;

@@ -17,6 +17,21 @@ use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
 pub const DEVICE_CODE_LIFETIME: DurationMs = DurationMs::from_millis(600_000);
+pub const MAX_PENDING_DEVICE_CODES: usize = 4096;
+
+/// Opaque broker-derived identity for an unenrolled headless requester. The broker must derive
+/// this from its connection/session state; it is never supplied in the enrollment body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeviceCodeRequester([u8; 32]);
+impl DeviceCodeRequester {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 /// Display the code only to the enrolling user. It is not written to storage or diagnostics.
 pub struct DeviceCode {
@@ -28,7 +43,7 @@ pub struct DeviceCode {
 pub(crate) struct PendingDevice {
     ticket: EnrollmentTicket,
     #[serde(skip)]
-    requester: Option<PrincipalId>,
+    requester: [u8; 32],
     code_digest: [u8; 32],
     proved: Option<(DeviceId, VerifyingKey)>,
     proposal: Option<Proposal>,
@@ -71,14 +86,41 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         rng: &mut dyn Rng,
     ) -> Result<DeviceCode> {
+        let mut requester_key = [0; 32];
+        requester_key[..16].copy_from_slice(requester.as_bytes());
+        self.begin_device_code_inner(requester_key, Some(requester), principal, rng)
+            .await
+    }
+
+    /// Begin device-code enrollment from a headless machine. The broker supplies the opaque
+    /// requester key, so no registered principal is required before the code is displayed.
+    pub async fn begin_device_code_headless(
+        &self,
+        requester: DeviceCodeRequester,
+        principal: PrincipalId,
+        rng: &mut dyn Rng,
+    ) -> Result<DeviceCode> {
+        self.begin_device_code_inner(requester.0, None, principal, rng)
+            .await
+    }
+
+    async fn begin_device_code_inner(
+        &self,
+        requester_key: [u8; 32],
+        authenticated: Option<PrincipalId>,
+        principal: PrincipalId,
+        rng: &mut dyn Rng,
+    ) -> Result<DeviceCode> {
         self.db.sync().await?;
-        let caller = self.principal(requester).await?;
-        if caller.revoked || self.clock.now() >= caller.enrollment.credential.statement.expiry {
-            return Err(missing());
+        if let Some(requester) = authenticated {
+            let caller = self.principal(requester).await?;
+            if caller.revoked || self.clock.now() >= caller.enrollment.credential.statement.expiry {
+                return Err(missing());
+            }
         }
         self.rate_limit(
             crate::authority::RateTable::DeviceCode,
-            key("device-code-begins", &requester)?,
+            key("device-code-begins", &requester_key)?,
             5,
         )
         .await?;
@@ -103,11 +145,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         pending.retain(|_, entry| entry.ticket.expiry > self.clock.now());
         if pending
             .values()
-            .filter(|entry| entry.requester == Some(requester))
+            .filter(|entry| entry.requester == requester_key)
             .count()
             >= 5
         {
-            return Err(Error::Refused(Outcome::Overloaded));
+            return Err(crate::error::overloaded(DurationMs::from_millis(60_000)));
+        }
+        if pending.len() >= MAX_PENDING_DEVICE_CODES {
+            return Err(crate::error::overloaded(DurationMs::from_millis(60_000)));
         }
         if pending.contains_key(&ticket.id.0)
             || pending
@@ -120,7 +165,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             ticket.id.0,
             PendingDevice {
                 ticket: ticket_copy,
-                requester: Some(requester),
+                requester: requester_key,
                 code_digest,
                 proved: None,
                 proposal: None,
@@ -286,12 +331,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(ceremony_error());
         }
         self.validate_plan(&decision.plan)?;
-        self.rate_limit(
-            crate::authority::RateTable::DeviceKt,
-            key("device-kt-writes", &owner)?,
-            5,
-        )
-        .await?;
+        self.charge_device_write(confirmation.statement.device)
+            .await?;
         let result = self
             .record_enrollment(&decision.plan, certificate, pending.ticket.id, &mut tx)
             .await?;

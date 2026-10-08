@@ -1,10 +1,12 @@
-use rtk_types::{HasOutcome, Outcome, ProposalId};
+use rtk_types::{DurationMs, HasOutcome, Outcome, ProposalId};
 
 /// Service refusals retain the shared protocol outcome, without request or secret data.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
     Refused(Outcome),
+    #[error("overloaded; retry-after={retry_after_ms}ms", retry_after_ms = retry_after.as_millis())]
+    Overloaded { retry_after: DurationMs },
     #[error("ceremony-required")]
     CeremonyRequired { proposal: ProposalId },
     #[error(transparent)]
@@ -30,6 +32,7 @@ impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Refused(o) => o.clone(),
+            Self::Overloaded { .. } => Outcome::Overloaded,
             Self::CeremonyRequired { .. } => Outcome::CeremonyRequired,
             Self::Identity(e) => e.outcome(),
             Self::Store(e) => e.outcome(),
@@ -43,10 +46,23 @@ impl HasOutcome for Error {
         }
     }
 }
+impl Error {
+    /// Suggested delay before retrying an overloaded request.
+    pub fn retry_after(&self) -> Option<DurationMs> {
+        match self {
+            Self::Overloaded { retry_after } => Some(*retry_after),
+            _ => None,
+        }
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) fn denied() -> Error {
     Error::Refused(Outcome::PolicyDenied)
 }
 pub(crate) fn missing() -> Error {
     Error::Refused(Outcome::NotAdmitted)
+}
+
+pub(crate) fn overloaded(retry_after: DurationMs) -> Error {
+    Error::Overloaded { retry_after }
 }
