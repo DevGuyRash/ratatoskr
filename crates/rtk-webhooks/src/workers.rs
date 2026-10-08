@@ -96,7 +96,7 @@ impl Workers {
         *state.registrants.entry(registrant).or_default() += 1;
         Ok(Permit {
             pool: self.clone(),
-            sink: sink,
+            sink,
             registrant,
             completed: false,
         })

@@ -192,6 +192,10 @@ impl DeliveryJob {
     /// Restore a trusted outbox checkpoint and the payload digest from authenticated storage.
     /// Replay newer independent journal records before use. A Calling job without a saved
     /// observation requires `recover`; it cannot resend through `attempt`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "matches the fixed local snapshot tuple"
+    )]
     pub fn restore(registration: &Registration, snapshot: &[u8], digest: [u8; 32]) -> Result<Self> {
         let (
             id,
