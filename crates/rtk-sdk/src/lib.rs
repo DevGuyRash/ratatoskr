@@ -60,6 +60,7 @@ mod endpoint;
 mod error;
 mod evidence;
 mod facts;
+mod handoff;
 mod keys;
 mod mention;
 mod ops;
@@ -100,6 +101,7 @@ pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
     RecoveryChange,
 };
+pub use handoff::{IngestEvent, IngestRoute, VerifiedSecret};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
