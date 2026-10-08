@@ -118,11 +118,14 @@ impl DeliveryEntry {
         Ok(())
     }
     fn letter(&mut self, reason: Outcome, now: Timestamp) {
-        // Preserve the first DLQ time across redrives: they cannot renew the retention window.
+        // Quarantine starts the same bounded holding window. Neither a delayed DLQ transfer
+        // nor a later redrive may renew it.
         let at = self
             .dead_letter
             .as_ref()
-            .map_or(now, |entry| entry.dead_lettered_at);
+            .map(|entry| entry.dead_lettered_at)
+            .or_else(|| self.quarantine.as_ref().map(|entry| entry.quarantined_at))
+            .unwrap_or(now);
         self.dead_letter = Some(DeadLetterEntry {
             message: self.item.message,
             request: self.item.request,
@@ -330,7 +333,12 @@ impl DeliveryQueue {
         if !entry.waiting() && entry.state != DeliveryState::Quarantined {
             return Err(Outcome::PolicyDenied.into());
         }
-        if now < entry.started_at {
+        if now < entry.started_at
+            || entry
+                .quarantine
+                .as_ref()
+                .is_some_and(|q| now < q.quarantined_at)
+        {
             return Err(Outcome::Malformed.into());
         }
         entry.letter(reason, now);

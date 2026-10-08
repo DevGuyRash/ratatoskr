@@ -825,6 +825,49 @@ fn moving_quarantine_to_dlq_preserves_recovered_unknown_effects() {
     .unwrap();
     assert_eq!(m.state(), OutboundState::Queued);
 }
+
+#[test]
+fn quarantined_outbound_redrive_expires_seven_days_after_quarantine() {
+    let (mut m, key, _) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    let quarantined_at = t(2);
+    let record = m
+        .withhold(Outcome::PolicyInputStale, Seq(2), quarantined_at)
+        .unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(record, &key).unwrap(),
+            &binding(&key, d(1)),
+            &checks(),
+            quarantined_at,
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    m.schedule_retry(
+        RetryPolicy::webhook(5, 1).unwrap(),
+        quarantined_at,
+        &mut SeededRng::from_u64(1),
+    )
+    .unwrap();
+    for days in [6, 7, 400] {
+        let mut m = OutboundMachine::restore(&m.snapshot().unwrap()).unwrap();
+        let transferred_at = quarantined_at.saturating_add(DurationMs::from_days(days));
+        m.dead_letter_quarantine(transferred_at).unwrap();
+        assert_eq!(m.dead_lettered_at(), Some(quarantined_at));
+        let result = m.redrive(
+            RedriveMode::Manual,
+            AuthorizationDecision::Authorized,
+            m.effect().classification(),
+            transferred_at,
+        );
+        if days < 7 {
+            result.unwrap();
+            assert_eq!(m.state(), OutboundState::Queued);
+        } else {
+            assert_eq!(result.unwrap_err().outcome(), Outcome::TimedOut);
+        }
+    }
+}
 #[test]
 fn e2_and_duplicate_tolerant_variants_keep_event_id() {
     for (class, stance) in [

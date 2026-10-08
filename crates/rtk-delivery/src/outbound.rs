@@ -431,11 +431,12 @@ impl OutboundMachine {
         if self.state != OutboundState::Quarantined {
             return Err(Outcome::PolicyDenied.into());
         }
-        if self
+        let quarantined_at = self
             .quarantine
             .as_ref()
-            .is_none_or(|entry| now < entry.quarantined_at)
-        {
+            .ok_or(Outcome::Malformed)?
+            .quarantined_at;
+        if now < quarantined_at {
             return Err(Outcome::Malformed.into());
         }
         self.unknown_before_dlq = !matches!(
@@ -443,7 +444,7 @@ impl OutboundMachine {
             AttemptState::NoAttempt | AttemptState::RetryReady
         );
         self.state = OutboundState::DeadLettered;
-        self.dead_lettered_at.get_or_insert(now);
+        self.dead_lettered_at.get_or_insert(quarantined_at);
         Ok(())
     }
     /// G6: called immediately before connecting/writing. The driver re-checks consent, authority,

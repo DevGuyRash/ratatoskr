@@ -764,3 +764,56 @@ fn unknown_effect_redrive_requires_the_drivers_current_recovery_decision() {
     );
     queue.begin(m(1), &allowed(&item), t(3)).unwrap();
 }
+
+#[test]
+fn quarantined_message_redrive_expires_seven_days_after_quarantine() {
+    for days in [6, 7, 400] {
+        let mut item = delivery(EffectClass::E1, None, m(1));
+        item.deadline = t(u64::MAX);
+        let policy = RetryPolicy::webhook(5, 1).unwrap();
+        let mut queue = DeliveryQueue::new(policy, 1).unwrap();
+        queue.enqueue(item.clone(), t(1)).unwrap();
+        queue.begin(m(1), &allowed(&item), t(1)).unwrap();
+        let quarantined_at = t(10);
+        queue
+            .failed(
+                m(1),
+                Outcome::Malformed,
+                quarantined_at,
+                &mut SeededRng::from_u64(1),
+            )
+            .unwrap();
+        let mut queue =
+            DeliveryQueue::from_stored(policy, 1, [queue.entry(m(1)).unwrap().clone()]).unwrap();
+        let before = queue.entry(m(1)).unwrap().clone();
+        assert_eq!(
+            queue
+                .dead_letter(m(1), Outcome::Malformed, t(9))
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed
+        );
+        assert_eq!(queue.entry(m(1)), Some(&before));
+        let transferred_at = quarantined_at.saturating_add(DurationMs::from_days(days));
+        assert_eq!(queue.next_ready(transferred_at), None);
+        queue
+            .dead_letter(m(1), Outcome::Malformed, transferred_at)
+            .unwrap();
+        assert_eq!(
+            queue
+                .entry(m(1))
+                .unwrap()
+                .dead_letter()
+                .unwrap()
+                .dead_lettered_at,
+            quarantined_at
+        );
+        let result = queue.redrive(m(1), RedriveMode::Manual, &allowed(&item), transferred_at);
+        if days < 7 {
+            result.unwrap();
+            queue.begin(m(1), &allowed(&item), transferred_at).unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().outcome(), Outcome::TimedOut);
+        }
+    }
+}
