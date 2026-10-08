@@ -4,8 +4,19 @@ use rtk_harness::{
 };
 use rtk_types::{E3Stance, EvidenceStatus, HasOutcome, Outcome};
 #[test]
-fn canonical_whole_path_matrix_drives_both_stores_and_all_crashes() {
+fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
     let sqlite = canonical_scenario(StoreModel::Sqlite);
+    for c in sqlite.cases.iter().filter(|c| !c.passed()) {
+        eprintln!(
+            "{:?}: {:?}",
+            c.schedule,
+            c.captures
+                .iter()
+                .filter(|c| c.sink == "driver-failure")
+                .map(|c| rtk_codec::from_slice::<String>(&c.bytes))
+                .collect::<Vec<_>>()
+        );
+    }
     assert!(
         sqlite.passed,
         "{:?}; failed criteria: {:?}",
@@ -18,10 +29,6 @@ fn canonical_whole_path_matrix_drives_both_stores_and_all_crashes() {
     );
     assert_eq!(sqlite.evidence, EvidenceStatus::Rehearsed);
     assert_eq!(sqlite.cases.len(), 56);
-    let pg = canonical_scenario(StoreModel::PostgreSql);
-    assert!(pg.passed, "{:?}", pg.failures);
-    assert_eq!(sqlite.trace_digest, pg.trace_digest);
-    assert_eq!(sqlite.cases, pg.cases);
     for case in &sqlite.cases {
         assert_eq!(case.e1_commits, 1);
         assert!(case.budget_spent <= case.budget_total);
@@ -91,7 +98,7 @@ fn seed_replay_preserves_full_faulted_transcript_and_detects_divergence() {
     let spec = FaultSchedule::for_seed(127);
     let a = run_case(StoreModel::Sqlite, u64::MAX, spec).unwrap();
     assert!(a.passed(), "{:?}", a.criteria);
-    let b = run_case(StoreModel::PostgreSql, u64::MAX, spec).unwrap();
+    let b = run_case(StoreModel::Sqlite, u64::MAX, spec).unwrap();
     assert_eq!(a, b);
     let mut changed = a.clone();
     let last = changed.trace.last_mut().unwrap();
@@ -102,7 +109,7 @@ fn seed_replay_preserves_full_faulted_transcript_and_detects_divergence() {
 #[test]
 fn thousands_of_parallel_seeds_are_reproducible_and_joined() {
     let reports = run_seeds(0..1024).unwrap();
-    assert_eq!(reports.len(), 2048);
+    assert_eq!(reports.len(), 1024);
     for report in &reports {
         assert!(
             report.passed,
@@ -115,7 +122,7 @@ fn thousands_of_parallel_seeds_are_reproducible_and_joined() {
     for seed in [0, 1, 7, 31, 63, 127, 255, 511, 1023] {
         let sequential = run_seeds([seed]).unwrap();
         assert_eq!(
-            &reports[seed as usize * 2..seed as usize * 2 + 2],
+            &reports[seed as usize..seed as usize + 1],
             sequential.as_slice()
         );
     }

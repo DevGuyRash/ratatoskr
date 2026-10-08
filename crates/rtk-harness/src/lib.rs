@@ -1,7 +1,7 @@
 //! Deterministic rehearsal models and trace checking for PRD §15.4, §19 and §21.2–21.4.
 //!
 //! [`canonical_scenario`] runs the executor-crash and broker-restore matrix for one
-//! [`StoreModel`]. [`run_seeds`] samples finite fault schedules on both models using bounded,
+//! [`StoreModel`]. [`run_seeds`] samples finite fault schedules on SQLite using bounded,
 //! joined threads. [`Report`] and [`CaseReport`] retain seeds, schedules, criteria, typed
 //! outcomes and replayable observations; passing simulations have `rehearsed` evidence only.
 //!
@@ -11,9 +11,9 @@
 //! [`run_scenarios`] reports execution and explicit gaps for every permanent H-* scenario;
 //! [`coverage`] plans parameter pairs without treating planned rows as executed evidence.
 //!
-//! These are SQLite-like and PostgreSQL-like in-memory models. Database internals, real
-//! process/OS faults, actual custodian adapters, and unavailable identity/policy/service
-//! assemblies require their owners and `rtk-e2e`; no model run proves those implementations.
+//! Storage uses the production SQLite backend and rtk-store commit/replay functions, with
+//! per-run independent journal faults. Real process/OS faults, PostgreSQL, custodian adapters
+//! and unavailable identity/policy/service assemblies still require their owners and `rtk-e2e`.
 #![forbid(unsafe_code)]
 
 mod error;

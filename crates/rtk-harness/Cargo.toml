@@ -19,6 +19,9 @@ rtk-retention.workspace = true
 rtk-wake.workspace = true
 rtk-labels.workspace = true
 rtk-store.workspace = true
+tokio.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
+tempfile.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

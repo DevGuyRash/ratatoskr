@@ -5,7 +5,7 @@ use crate::{
     network::{Network, NetworkEvent, NetworkFaults, Packet},
     scenario::*,
     secrets::{Canary, PartitionedBudget},
-    store::{Backup, CommitFault, MemoryStore, StoreModel},
+    store::{Backup, CommitFault, SqliteHarnessStore, StoreModel},
     trace::{
         Binding, Checks, ClaimInput, Contract, Decision, EffectInput, Input, ReplaySecrets,
         SequencerInput, StoredSend, TraceDriver, WakeInput, trace_digest,
@@ -19,7 +19,7 @@ use rtk_proto::{
     ExtKey, HeaderBurnClass, IdempotencyKey, JournalHead, OutcomeStatus, RevocationId,
     RevocationTarget, Scope, Signed,
 };
-use rtk_store::{JournalKind, RestoreDecision, SeqClaim, SequencerLease};
+use rtk_store::{JournalKind, RestoreDecision, SequencerLease};
 use rtk_types::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,7 +155,7 @@ struct World {
     fixtures: Fixtures,
     rng: SeededRng,
     clock: ManualClock,
-    store: MemoryStore,
+    store: SqliteHarnessStore,
     driver: TraceDriver,
     budget: PartitionedBudget,
     held: [Option<Zeroizing<Vec<u8>>>; 2],
@@ -175,13 +175,16 @@ impl World {
     fn new(backend: StoreModel, seed: u64, schedule: FaultSchedule) -> Result<Self, Error> {
         let mut rng = SeededRng::from_u64(seed);
         let fixtures = Fixtures::new(&mut rng)?;
-        let store = MemoryStore::new(
+        let store = SqliteHarnessStore::new(
             backend,
             fixtures.revocation.scope(),
             Scope::Space(fixtures.space),
             fixtures.lease,
             fixtures.broker_device,
-        );
+        )?;
+        for actor in &fixtures.actors {
+            store.admit(actor.device, actor.key.verifying_key())?;
+        }
         let budget = PartitionedBudget::new(fixtures.actors[0].device, 8);
         Ok(Self {
             seed,
@@ -262,7 +265,7 @@ impl World {
     fn checks(&self, index: usize) -> Result<Checks, Error> {
         let claim = self
             .store
-            .current_claim(self.fixtures.effects[index].request)
+            .current_claim(self.fixtures.effects[index].request)?
             .ok_or(Error::Malformed)?;
         Ok(Checks::allowed(
             claim,
@@ -270,13 +273,19 @@ impl World {
         ))
     }
     fn acquire(&mut self, request: RequestId, actor: usize) -> Result<Claim, Error> {
-        let prior = self.store.current_claim(request);
+        let prior = self.store.current_claim(request)?;
+        let floor = self
+            .store
+            .claims(self.clock.now())?
+            .iter()
+            .find(|c| c.request == request)
+            .map_or(Generation(0), |c| c.generation);
         let holder = self.fixtures.actors[actor].device;
         Self::unit(self.decision(Input::Claim {
             request,
             input: ClaimInput::Init {
-                last: prior.map_or(Generation(0), |c| c.claim_generation),
-                claim: prior,
+                last: floor,
+                claim: prior.filter(|c| c.claim_generation == floor),
                 eligible: BTreeSet::new(),
                 declined: BTreeSet::new(),
                 quorum: true,
@@ -289,9 +298,17 @@ impl World {
                 lease: LEASE,
             },
         })?;
-        let actual = self
-            .store
-            .acquire_claim(request, holder, self.clock.now(), LEASE)?;
+        let actual = self.store.acquire_claim(
+            request,
+            holder,
+            self.fixtures
+                .effects
+                .iter()
+                .find(|e| e.request == request)
+                .map_or(EffectClass::E1, |e| e.class),
+            self.clock.now(),
+            LEASE,
+        )?;
         self.check(
             "claim decisions match committed state",
             matches!(expected,Decision::Claim(c) if c==actual),
@@ -392,7 +409,7 @@ impl World {
         id: IdempotencyKey,
         body: Vec<u8>,
     ) -> Result<Seq, Error> {
-        let rows = self.store.send_rows();
+        let rows = self.store.send_rows()?;
         let next = rows
             .last()
             .map_or(Some(1), |r| r.accepted.seq.0.checked_add(1))
@@ -561,34 +578,20 @@ impl World {
         );
         Ok(())
     }
-    fn restore_input(&self) -> crate::store::RestoreInput {
-        let claims = self
-            .fixtures
-            .effects
-            .iter()
-            .map(|e| SeqClaim {
-                request: e.request,
-                generation: Generation(1),
-                executor: self.fixtures.actors[0].device,
-                executor_key: self.fixtures.actors[0].key.verifying_key(),
-                effect_class: e.class,
-                claimable_at: Timestamp::from_millis(1000),
-                closed_at: None,
-            })
-            .collect();
+    fn restore_input(&self) -> Result<crate::store::RestoreInput, Error> {
         self.store.restore_input(
-            claims,
             Some(self.store.journal(JournalKind::Authority).head),
             Some(self.store.journal(JournalKind::Evidence).head),
-            Timestamp::from_millis(1000),
+            self.clock.now(),
         )
     }
     fn restart(&mut self, mut input: crate::store::RestoreInput) -> Result<bool, Error> {
         // Images in the trace are exactly the images inspected by the model store.
         input.authority = self.store.journal(JournalKind::Authority).clone();
         input.evidence = self.store.journal(JournalKind::Evidence).clone();
-        input.authority_applied = self.store.applied_head(JournalKind::Authority).position;
-        input.evidence_applied = self.store.applied_head(JournalKind::Evidence).position;
+        input.authority_applied = self.store.applied_head(JournalKind::Authority)?.position;
+        input.evidence_applied = self.store.applied_head(JournalKind::Evidence)?.position;
+        input.claims = self.store.claims(input.witnessed_at)?;
         let replay = self.decision(Input::Restore(Box::new(input.clone())))?;
         let actual = self.store.restart(&input)?;
         let serving = actual == RestoreDecision::Serve;
@@ -625,7 +628,7 @@ impl World {
             "failed append has no authority effect",
             failed.is_err() && self.store.revocations()?.is_empty(),
         );
-        self.restart(self.restore_input())?;
+        self.restart(self.restore_input()?)?;
         let fault = self.schedule.broker;
         let result = self
             .store
@@ -636,7 +639,7 @@ impl World {
         );
         if fault != CommitFault::None {
             self.check("broker fault injected", result.is_err());
-            self.restart(self.restore_input())?;
+            self.restart(self.restore_input()?)?;
         }
         if fault == CommitFault::BeforeAppend {
             self.check(
@@ -655,7 +658,7 @@ impl World {
         if matches!(fault, CommitFault::AfterAppend | CommitFault::DuringApply) {
             self.check(
                 "authority journal PB-B",
-                self.store.applied_head(JournalKind::Authority).position == 1,
+                self.store.applied_head(JournalKind::Authority)?.position == 1,
             );
         }
         self.capture(
@@ -750,7 +753,7 @@ impl World {
         let copies = self.reliable(bytes.clone(), actor, false, true)?;
         let claim = self
             .store
-            .current_claim(self.fixtures.effects[index].request)
+            .current_claim(self.fixtures.effects[index].request)?
             .ok_or(Error::Malformed)?;
         let mut head = None;
         for _ in 0..copies {
@@ -877,7 +880,7 @@ impl World {
         let e = &self.fixtures.effects[index];
         let expected = ExtKey(rtk_crypto::ext_key(&e.key, &e.id, 0));
         self.same_key[index] &= key == expected;
-        let journaled=self.store.applied(JournalKind::Evidence).iter().filter_map(|entry|EvidenceEvent::from_body(entry.body()).ok()).any(|event|matches!(event,EvidenceEvent::Attempt(a) if a.record().statement.attempt_id==attempt));
+        let journaled=self.store.applied(JournalKind::Evidence)?.iter().filter_map(|entry|EvidenceEvent::from_body(entry.body()).ok()).any(|event|matches!(event,EvidenceEvent::Attempt(a) if a.record().statement.attempt_id==attempt));
         self.check("external calls have an applied journal record", journaled);
         if index == 0 {
             self.budget.spend(
@@ -984,7 +987,7 @@ impl World {
             == expected;
         let events: Vec<_> = self
             .store
-            .applied(JournalKind::Evidence)
+            .applied(JournalKind::Evidence)?
             .iter()
             .map(|entry| EvidenceEvent::from_body(entry.body()))
             .collect::<Result<_, _>>()?;
@@ -1165,16 +1168,14 @@ impl World {
             !self.external[1].effects.is_empty(),
         );
         let before: [usize; 2] = std::array::from_fn(|i| self.external[i].calls.len());
-        let mut input = self.restore_input();
-        self.store.load_backup(backup);
+        let input = self.restore_input()?;
+        self.store.load_backup(backup)?;
         if self.schedule.restore == RestoreVariant::EvidenceJournalLost {
             let mut image = self.store.journal(JournalKind::Evidence).clone();
             image.entries.clear();
             image.head = JournalHead::genesis(image.scope);
             self.store.set_journal(JournalKind::Evidence, image)?;
         }
-        input.authority_applied = 0;
-        input.evidence_applied = 0;
         let complete = self.restart(input)?;
         self.check(
             "restore preserves committed revocation",
@@ -1202,6 +1203,7 @@ impl World {
             let denied = self.store.acquire_claim(
                 RequestId::from_bytes(draw(&mut self.rng)),
                 self.fixtures.actors[1].device,
+                EffectClass::E3,
                 self.clock.now(),
                 LEASE,
             );
@@ -1253,12 +1255,12 @@ impl World {
         self.requests()?;
         let c = self
             .store
-            .current_claim(self.fixtures.e1_request)
+            .current_claim(self.fixtures.e1_request)?
             .ok_or(Error::Malformed)?;
         let e1_key = DedupKey(rtk_crypto::sha256(c.request_id.as_bytes()));
         let first = self.store.e1(e1_key, c, self.clock.now())?;
         self.check("E1 first commit is atomic", first);
-        let backup = self.store.backup();
+        let backup = self.store.backup()?;
         self.revocation()?;
         self.ingest_canary()?;
         let labels = crate::suite::label_input(self.clock.now());
@@ -1312,12 +1314,12 @@ impl World {
         );
         let b = self
             .store
-            .current_claim(self.fixtures.e1_request)
+            .current_claim(self.fixtures.e1_request)?
             .ok_or(Error::Malformed)?;
         let duplicate = self.store.e1(e1_key, b, self.clock.now())?;
         self.check(
             "E1 exactly once across takeover",
-            !duplicate && self.store.e1_count() == 1,
+            !duplicate && self.store.e1_count()? == 1,
         );
         // Recheck stale attempt writes against stored claims rather than a caller-supplied current claim.
         let stale_checks = Checks::allowed(
@@ -1386,7 +1388,7 @@ impl World {
         self.broker_restore(&backup)?;
         self.check(
             "E1 survives modeled broker backup",
-            self.store.e1_count() == 1,
+            self.store.e1_count()? == 1,
         );
         self.check(
             "no message lost silently",
@@ -1454,7 +1456,7 @@ impl World {
                 EvidenceStatus::ImplementedUnproven
             },
             criteria: self.criteria,
-            e1_commits: self.store.e1_count(),
+            e1_commits: self.store.e1_count()?,
             effects,
             budget_total: self.budget.total(),
             budget_spent: self.budget.spent(),

@@ -187,7 +187,7 @@ fn report(
 }
 /// Boundary × stance × provider matrix, plus both restore variants whenever an E3 call occurred.
 /// PB2 at-most-once is rehearsed without restore: its surfaced lost work is the intended tradeoff.
-/// These are in-memory model results, never real database or runtime evidence.
+/// These runs exercise real SQLite transactions with simulated executor/network faults.
 pub fn canonical_scenario(backend: StoreModel) -> Report {
     canonical_scenario_with_seed(backend, 0)
 }
@@ -233,7 +233,7 @@ pub fn check_case_trace(case: &CaseReport) -> Result<crate::TraceCheck, Error> {
 }
 
 /// Thousands of independent sampled schedules. Uses at most the available CPU count (capped at
-/// 32), joins every worker even on failure, and returns both model backends in input-seed order.
+/// 32), joins every worker even on failure, and returns SQLite runs in input-seed order.
 /// `canonical_scenario` separately runs the exhaustive boundary matrix.
 pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Error> {
     let seeds: Vec<_> = seeds.into_iter().collect();

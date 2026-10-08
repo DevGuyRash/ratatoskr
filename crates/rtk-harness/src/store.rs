@@ -1,33 +1,33 @@
-//! In-memory §19 storage. SQLite serializes the database writer; PostgreSQL serializes
-//! each scope's fence row. Neither model is evidence about either database implementation.
+//! Real SQLite transactions and the shared rtk-store commit/replay protocol.
+//! The independent journal is an in-memory fault-injection boundary, outside primary backups.
 use crate::Error;
 use rtk_delivery::{
-    Acceptance, Claim, QuorumStatus, SendRequest, Sequencer, SequencerConfig, SequencerDecision,
+    Claim, QuorumStatus, SendRequest, Sequencer, SequencerConfig, SequencerDecision,
     StoredAcceptance,
 };
 use rtk_proto::{
     AuthorityEvent, DedupKey, EntryHash, EvidenceEvent, JournalEntry, JournalHead, Scope,
 };
 use rtk_store::{
-    AppendOutcome, EvidenceGap, JournalHealth, JournalKind, JournalStore, Qualification,
-    RestoreDecision, SeqClaim, SequencerLease, StoreError, StoreResult,
+    AppendOutcome, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind, JournalStore,
+    PrimaryStore, Qualification, RestoreDecision, SeqClaim, SequencedTxn, SequencerLease,
+    SqlitePrimaryStore, StateTable, StoreError, StoreResult,
 };
 use rtk_types::{DeviceId, Generation, Outcome, RequestId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     future::Future,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StoreModel {
     Sqlite,
-    PostgreSql,
 }
 impl StoreModel {
-    pub const ALL: [Self; 2] = [Self::Sqlite, Self::PostgreSql];
+    pub const ALL: [Self; 1] = [Self::Sqlite];
 }
 
 /// An injected stop, not an OS crash. `DuringApply` discards the entire derived transaction.
@@ -71,10 +71,10 @@ impl JournalImage {
 
 /// Ready-only implementation of the production journal interface, used for restore inspection.
 /// Writes enforce the same CAS and dedup contract as the model's commit path.
-pub struct MemoryJournal(Mutex<JournalImage>);
+pub struct MemoryJournal(Mutex<JournalImage>, CommitFault);
 impl MemoryJournal {
     pub fn new(image: JournalImage) -> Self {
-        Self(Mutex::new(image))
+        Self(Mutex::new(image), CommitFault::None)
     }
     pub fn image(&self) -> StoreResult<JournalImage> {
         self.0
@@ -146,7 +146,15 @@ impl JournalStore for MemoryJournal {
         dedup_key: DedupKey,
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
-        self.with(|i| append(i, scope, position, lease, prev_hash, dedup_key, body))
+        if self.1 == CommitFault::BeforeAppend {
+            return Err(StoreError::Unavailable);
+        }
+        let result =
+            self.with(|i| append(i, scope, position, lease, prev_hash, dedup_key, body))?;
+        if self.1 == CommitFault::AfterAppend {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(result)
     }
     fn qualification(&self) -> Qualification {
         self.image()
@@ -246,83 +254,153 @@ pub fn restore_decision(input: &RestoreInput) -> Result<RestoreDecision, Error> 
     ))
 }
 
-#[derive(Clone, Debug, Default)]
+/// An actual SQLite snapshot. Journals are deliberately not part of this backup.
 pub struct Backup {
-    authority: Vec<JournalEntry>,
-    evidence: Vec<JournalEntry>,
-    sends: Vec<StoredAcceptance>,
-    e1: BTreeSet<DedupKey>,
-    claims: BTreeMap<RequestId, Claim>,
+    file: tempfile::NamedTempFile,
 }
-/// Model store for one canonical space and its authority scope. Journals never enter a backup.
-pub struct MemoryStore {
-    model: StoreModel,
-    primary: Backup,
+
+/// Driver over the production SQLite backend; no commit or replay algorithm lives here.
+pub struct SqliteHarnessStore {
+    primary: SqlitePrimaryStore,
+    runtime: tokio::runtime::Runtime,
+    compute: Arc<rtk_crypto::ComputePool>,
+    directory: tempfile::TempDir,
     authority: JournalImage,
     evidence: JournalImage,
     lease: SequencerLease,
-    locks: BTreeSet<Scope>,
     serving: bool,
     holder: DeviceId,
 }
-impl MemoryStore {
+fn storage_io(_: impl std::fmt::Display) -> Error {
+    Error::Refused(Outcome::JournalUnavailable)
+}
+fn key(bytes: &[u8]) -> DedupKey {
+    DedupKey(rtk_crypto::sha256(bytes))
+}
+fn encode(value: &impl Serialize) -> StoreResult<Vec<u8>> {
+    rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()))
+}
+fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResult<T> {
+    rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))
+}
+/// Domain application only. The protocol owns chain verification, progress and transactions.
+fn apply_entry<'a, T: ApplyTxn>(
+    tx: &'a mut T,
+    entry: &'a JournalEntry,
+) -> rtk_store::ApplyFuture<'a> {
+    Box::pin(async move {
+        // Authority and evidence have different scopes in this fixture.
+        if matches!(entry.scope(), Scope::Space(_)) {
+            let event = EvidenceEvent::from_body(entry.body())
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+            let fence = match &event {
+                EvidenceEvent::Attempt(a) => Some((
+                    a.record().statement.request_id,
+                    a.record().statement.executor,
+                    a.record().statement.claim_generation,
+                )),
+                EvidenceEvent::Outcome(o) => Some((
+                    o.statement.request_id,
+                    o.statement.executor,
+                    o.statement.claim_generation,
+                )),
+                _ => None,
+            };
+            if let Some((request, executor, generation)) = fence {
+                let mut claim = tx.claim(request).await?.ok_or(StoreError::Fenced)?;
+                if generation > claim.generation {
+                    let bytes = tx
+                        .get(rtk_store::device_key_id(executor))
+                        .await?
+                        .ok_or(StoreError::Fenced)?;
+                    claim.executor_key = decode(&bytes)?;
+                    claim.executor = executor;
+                    claim.generation = generation;
+                    tx.put_claim(claim).await?;
+                }
+            }
+        } else {
+            AuthorityEvent::from_body(entry.body())
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        }
+        tx.put(entry.dedup_key(), encode(entry)?).await
+    })
+}
+impl SqliteHarnessStore {
     pub fn new(
-        model: StoreModel,
+        _model: StoreModel,
         authority_scope: Scope,
         evidence_scope: Scope,
         lease: SequencerLease,
         holder: DeviceId,
-    ) -> Self {
-        Self {
-            model,
-            primary: Backup::default(),
+    ) -> Result<Self, Error> {
+        let directory = tempfile::tempdir().map_err(storage_io)?;
+        let primary = SqlitePrimaryStore::open(directory.path().join("primary.db"))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(storage_io)?;
+        let Scope::Space(space) = evidence_scope else {
+            return Err(Error::Malformed);
+        };
+        runtime.block_on(primary.advance_generation(space, lease.generation, lease.holder))?;
+        let compute = Arc::new(
+            rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)
+                .map_err(storage_io)?,
+        );
+        Ok(Self {
+            primary,
+            runtime,
+            compute,
+            directory,
             authority: JournalImage::empty(authority_scope, lease),
             evidence: JournalImage::empty(evidence_scope, lease),
             lease,
-            locks: BTreeSet::new(),
             serving: true,
             holder,
+        })
+    }
+    fn space(&self) -> Result<rtk_types::SpaceId, Error> {
+        match self.evidence.scope {
+            Scope::Space(s) => Ok(s),
+            _ => Err(Error::Malformed),
         }
     }
-    pub fn advance_fence(&mut self, lease: SequencerLease, holder: DeviceId) -> Result<(), Error> {
-        if !self.locks.is_empty() {
-            return Err(Error::Refused(Outcome::Overloaded));
+    fn ensure_serving(&self) -> Result<(), Error> {
+        if self.serving {
+            Ok(())
+        } else {
+            Err(Error::Refused(Outcome::JournalUnavailable))
         }
-        if lease.generation <= self.lease.generation {
-            return Err(Error::Refused(Outcome::Fenced));
-        }
-        self.lease = lease;
-        self.holder = holder;
-        for journal in [&mut self.authority, &mut self.evidence] {
-            journal.lease = lease;
-            journal.head.generation = lease.generation;
-        }
-        Ok(())
     }
     pub fn lease(&self) -> SequencerLease {
         self.lease
     }
-    pub fn model(&self) -> StoreModel {
-        self.model
-    }
-    pub fn backup(&self) -> Backup {
-        self.primary.clone()
-    }
     pub fn serving(&self) -> bool {
         self.serving
     }
-    /// Models waiting for BEGIN IMMEDIATE or a scope's FOR UPDATE lock. False means queued.
-    pub fn lock(&mut self, scope: Scope) -> bool {
-        if (self.model == StoreModel::Sqlite && !self.locks.is_empty())
-            || self.locks.contains(&scope)
-        {
-            return false;
-        }
-        self.locks.insert(scope);
-        true
+    pub fn backup(&self) -> Result<Backup, Error> {
+        let file = tempfile::NamedTempFile::new().map_err(storage_io)?;
+        rusqlite::Connection::open(self.directory.path().join("primary.db"))
+            .map_err(storage_io)?
+            .backup("main", file.path(), None)
+            .map_err(storage_io)?;
+        Ok(Backup { file })
     }
-    pub fn unlock(&mut self, scope: Scope) {
-        self.locks.remove(&scope);
+    pub fn load_backup(&mut self, backup: &Backup) -> Result<(), Error> {
+        self.crash();
+        rusqlite::Connection::open(self.directory.path().join("primary.db"))
+            .map_err(storage_io)?
+            .restore(
+                "main",
+                backup.file.path(),
+                None::<fn(rusqlite::backup::Progress)>,
+            )
+            .map_err(storage_io)?;
+        Ok(())
+    }
+    pub fn crash(&mut self) {
+        self.serving = false;
     }
     pub fn journal(&self, kind: JournalKind) -> &JournalImage {
         match kind {
@@ -338,57 +416,26 @@ impl MemoryStore {
             JournalKind::Authority => &mut self.authority,
             JournalKind::Evidence => &mut self.evidence,
         } = image;
-        self.serving = false;
+        self.crash();
         Ok(())
     }
-    pub fn applied(&self, kind: JournalKind) -> &[JournalEntry] {
-        match kind {
-            JournalKind::Authority => &self.primary.authority,
-            JournalKind::Evidence => &self.primary.evidence,
-        }
+    pub fn applied_head(&self, kind: JournalKind) -> Result<JournalHead, Error> {
+        Ok(self
+            .runtime
+            .block_on(self.primary.applied_head(kind, self.journal(kind).scope))?)
     }
-    pub fn applied_head(&self, kind: JournalKind) -> JournalHead {
-        self.applied(kind).last().map_or_else(
-            || JournalHead::genesis(self.journal(kind).scope),
-            JournalEntry::head,
-        )
-    }
-    fn catch_up(&mut self, kind: JournalKind, fault: CommitFault) -> Result<(), Error> {
-        let image = self.journal(kind);
-        if !image.available {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
-        }
-        let current = self.applied_head(kind);
-        let suffix: Vec<_> = image
-            .entries
-            .iter()
-            .filter(|e| e.position() > current.position)
-            .cloned()
-            .collect();
-        let next = rtk_proto::verify_chain(&current, &suffix)?;
-        if next.position != image.head.position || next.hash != image.head.hash {
-            return Err(Error::Malformed);
-        }
-        for entry in &suffix {
-            match kind {
-                JournalKind::Authority => {
-                    AuthorityEvent::from_body(entry.body())?;
-                }
-                JournalKind::Evidence => {
-                    EvidenceEvent::from_body(entry.body())?;
-                }
+    pub fn applied(&self, kind: JournalKind) -> Result<Vec<JournalEntry>, Error> {
+        let journal = self.journal(kind);
+        let mut entries = Vec::new();
+        for entry in &journal.entries {
+            if let Some(bytes) =
+                self.runtime
+                    .block_on(self.primary.state(kind, journal.scope, entry.dedup_key()))?
+            {
+                entries.push(decode(&bytes)?);
             }
         }
-        if fault == CommitFault::DuringApply {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
-        }
-        // Rebuild and swap the transaction: both domain records and applied_through advance together.
-        match kind {
-            JournalKind::Authority => &mut self.primary.authority,
-            JournalKind::Evidence => &mut self.primary.evidence,
-        }
-        .extend(suffix);
-        Ok(())
+        Ok(entries)
     }
     pub fn commit_authority(
         &mut self,
@@ -396,14 +443,26 @@ impl MemoryStore {
         event: &AuthorityEvent,
         fault: CommitFault,
     ) -> Result<JournalHead, Error> {
-        self.commit(
-            JournalKind::Authority,
+        self.ensure_serving()?;
+        let journal = MemoryJournal(Mutex::new(self.authority.clone()), fault);
+        let result = self.runtime.block_on(rtk_store::commit_authority_event(
+            &self.primary,
+            &journal,
             lease,
-            event.scope(),
-            event.dedup_key()?,
-            event.to_body()?,
-            fault,
-        )
+            event,
+            |_| Box::pin(async { Ok(()) }),
+            &|tx, entry| {
+                Box::pin(async move {
+                    apply_entry(tx, entry).await?;
+                    if fault == CommitFault::DuringApply {
+                        return Err(StoreError::Unavailable);
+                    }
+                    Ok(())
+                })
+            },
+        ));
+        self.authority = journal.image()?;
+        self.committed(result, fault)
     }
     pub fn commit_evidence(
         &mut self,
@@ -413,142 +472,133 @@ impl MemoryStore {
         now: Timestamp,
         fault: CommitFault,
     ) -> Result<JournalHead, Error> {
-        let (request, executor, generation) = match event {
-            EvidenceEvent::Attempt(a) => {
-                let r = &a.record().statement;
-                (r.request_id, r.executor, r.claim_generation)
-            }
-            EvidenceEvent::Outcome(o) => {
-                let r = &o.statement;
-                (r.request_id, r.executor, r.claim_generation)
-            }
-            _ => return Err(Error::Refused(Outcome::PolicyDenied)),
-        };
-        let current = self
-            .primary
-            .claims
-            .get(&request)
-            .ok_or(Error::Refused(Outcome::Fenced))?;
-        if request != claim.request_id
-            || current != &claim
-            || !current.accepts(executor, generation, now)
-        {
-            return Err(Error::Refused(Outcome::Fenced));
-        }
-        self.commit(
-            JournalKind::Evidence,
+        self.ensure_serving()?;
+        let journal = MemoryJournal(Mutex::new(self.evidence.clone()), fault);
+        let result = self.runtime.block_on(rtk_store::commit_evidence_event(
+            &self.primary,
+            &journal,
+            self.space()?,
             lease,
-            self.evidence.scope,
-            event.dedup_key()?,
-            event.to_body()?,
-            fault,
-        )
+            event,
+            self.compute.clone(),
+            move |tx| {
+                Box::pin(async move {
+                    let bytes = tx
+                        .get_sequenced(StateTable::Registers, key(claim.request_id.as_bytes()))
+                        .await?
+                        .ok_or(StoreError::Fenced)?;
+                    let current: Claim = decode(&bytes)?;
+                    if !current.accepts(claim.holder, claim.claim_generation, now) {
+                        return Err(StoreError::Fenced);
+                    }
+                    Ok(())
+                })
+            },
+            &|tx, entry| {
+                Box::pin(async move {
+                    apply_entry(tx, entry).await?;
+                    if fault == CommitFault::DuringApply {
+                        return Err(StoreError::Unavailable);
+                    }
+                    Ok(())
+                })
+            },
+        ));
+        self.evidence = journal.image()?;
+        self.committed(result, fault)
     }
-    fn commit(
+    fn committed(
         &mut self,
-        kind: JournalKind,
-        lease: SequencerLease,
-        scope: Scope,
-        key: DedupKey,
-        body: Vec<u8>,
+        result: StoreResult<AppendOutcome>,
         fault: CommitFault,
     ) -> Result<JournalHead, Error> {
-        if !self.serving {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
-        }
-        if lease != self.lease {
-            return Err(Error::Refused(Outcome::Fenced));
-        }
-        if !self.lock(scope) {
-            return Err(Error::Refused(Outcome::Overloaded));
-        }
-        let result = (|| {
-            self.catch_up(kind, CommitFault::None)?;
-            if fault == CommitFault::BeforeAppend {
-                return Err(Error::Refused(Outcome::JournalUnavailable));
-            }
-            let prior = self.applied_head(kind);
-            let position = prior.position.checked_add(1).ok_or(Error::Malformed)?;
-            let journal = match kind {
-                JournalKind::Authority => &mut self.authority,
-                JournalKind::Evidence => &mut self.evidence,
-            };
-            let result = append(journal, scope, position, lease, prior.hash, key, body)?;
-            if fault == CommitFault::AfterAppend {
-                return Err(Error::Refused(Outcome::JournalUnavailable));
-            }
-            self.catch_up(kind, fault)?;
-            if fault == CommitFault::AfterApply {
-                return Err(Error::Refused(Outcome::JournalUnavailable));
-            }
-            Ok(match result {
-                AppendOutcome::Committed(h) => h,
-                AppendOutcome::Deduplicated(e) => e.head(),
-            })
-        })();
-        self.unlock(scope);
         if fault != CommitFault::None {
             self.crash();
         }
-        result
+        if fault == CommitFault::AfterApply {
+            return Err(Error::Refused(Outcome::JournalUnavailable));
+        }
+        Ok(match result? {
+            AppendOutcome::Committed(h) => h,
+            AppendOutcome::Deduplicated(e) => e.head(),
+        })
     }
-    pub fn crash(&mut self) {
-        self.serving = false;
-        self.locks.clear();
-    }
-    pub fn load_backup(&mut self, backup: &Backup) {
-        self.primary = backup.clone();
-        self.crash();
+    pub fn claims(&self, since: Timestamp) -> Result<Vec<SeqClaim>, Error> {
+        Ok(self
+            .runtime
+            .block_on(self.primary.claims_since(since))?
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect())
     }
     pub fn restore_input(
         &self,
-        claims: Vec<SeqClaim>,
         authority_witness: Option<JournalHead>,
         evidence_witness: Option<JournalHead>,
         witnessed_at: Timestamp,
-    ) -> RestoreInput {
-        RestoreInput {
+    ) -> Result<RestoreInput, Error> {
+        Ok(RestoreInput {
             authority: self.authority.clone(),
             evidence: self.evidence.clone(),
-            authority_applied: self.applied_head(JournalKind::Authority).position,
-            evidence_applied: self.applied_head(JournalKind::Evidence).position,
+            authority_applied: self.applied_head(JournalKind::Authority)?.position,
+            evidence_applied: self.applied_head(JournalKind::Evidence)?.position,
             authority_witness,
             evidence_witness,
-            claims,
+            claims: self.claims(witnessed_at)?,
             witnessed_at,
-        }
+        })
     }
     pub fn restart(&mut self, input: &RestoreInput) -> Result<RestoreDecision, Error> {
-        // The supplied heads/claims are witnessed observations; the actual journal/primary inputs
-        // are always obtained from this store, not from caller assertions of completeness.
+        self.serving = false;
         let actual = self.restore_input(
-            input.claims.clone(),
             input.authority_witness,
             input.evidence_witness,
             input.witnessed_at,
-        );
+        )?;
         let decision = restore_decision(&actual)?;
-        self.serving = false;
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
+            let witness = match kind {
+                JournalKind::Authority => input.authority_witness,
+                JournalKind::Evidence => input.evidence_witness,
+            };
             if inspect(
                 self.journal(kind).clone(),
-                self.applied_head(kind).position,
-                match kind {
-                    JournalKind::Authority => input.authority_witness,
-                    JournalKind::Evidence => input.evidence_witness,
-                },
+                self.applied_head(kind)?.position,
+                witness,
             )?
             .complete()
             {
-                self.catch_up(kind, CommitFault::None)?;
+                self.runtime.block_on(rtk_store::replay_journal(
+                    &self.primary,
+                    &MemoryJournal::new(self.journal(kind).clone()),
+                    kind,
+                    self.journal(kind).scope,
+                    &apply_entry,
+                ))?;
             }
         }
+        self.runtime.block_on(rtk_store::mark_evidence_gaps(
+            &self.primary,
+            &MemoryJournal::new(self.evidence.clone()),
+            self.space()?,
+            input.witnessed_at,
+            input.evidence_witness,
+        ))?;
         self.serving = decision == RestoreDecision::Serve;
         Ok(decision)
     }
+    pub fn evidence_gap(&self, request: RequestId) -> Result<bool, Error> {
+        Ok(self
+            .runtime
+            .block_on(self.primary.state(
+                JournalKind::Evidence,
+                self.evidence.scope,
+                rtk_store::evidence_gap_id(request),
+            ))?
+            .is_some())
+    }
     pub fn revocations(&self) -> Result<Vec<rtk_proto::RevocationId>, Error> {
-        self.primary
-            .authority
+        self.applied(JournalKind::Authority)?
             .iter()
             .map(|e| Ok(AuthorityEvent::from_body(e.body())?))
             .filter_map(|v| match v {
@@ -558,74 +608,8 @@ impl MemoryStore {
             })
             .collect()
     }
-    /// E1's effect, dedup key and claim fence are one indivisible primary mutation.
-    pub fn e1(&mut self, key: DedupKey, presented: Claim, now: Timestamp) -> Result<bool, Error> {
-        if !self.serving {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
-        }
-        let scope = self.evidence.scope;
-        if !self.lock(scope) {
-            return Err(Error::Refused(Outcome::Overloaded));
-        }
-        let result = (|| {
-            let current = self
-                .primary
-                .claims
-                .get(&presented.request_id)
-                .ok_or(Error::Refused(Outcome::Fenced))?;
-            if !current.accepts(presented.holder, presented.claim_generation, now) {
-                return Err(Error::Refused(Outcome::Fenced));
-            }
-            Ok(self.primary.e1.insert(key))
-        })();
-        self.unlock(scope);
-        result
-    }
-    pub fn current_claim(&self, request: RequestId) -> Option<Claim> {
-        self.primary.claims.get(&request).copied()
-    }
-    /// Re-read the stored claim under the modeled writer lock before allocating its next fence.
-    pub fn acquire_claim(
-        &mut self,
-        request: RequestId,
-        holder: DeviceId,
-        now: Timestamp,
-        duration: rtk_types::DurationMs,
-    ) -> Result<Claim, Error> {
-        if !self.serving {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
-        }
-        let scope = self.evidence.scope;
-        if !self.lock(scope) {
-            return Err(Error::Refused(Outcome::Overloaded));
-        }
-        let result = (|| {
-            let prior = self.current_claim(request);
-            let mut coordinator = rtk_delivery::ClaimCoordinator::from_stored(
-                request,
-                prior.map_or(Generation(0), |c| c.claim_generation),
-                prior,
-                BTreeSet::new(),
-                BTreeSet::new(),
-            )?;
-            coordinator.set_quorum(QuorumStatus::Established);
-            let next = coordinator.acquire(holder, now, duration)?;
-            self.primary.claims.insert(request, next);
-            Ok(next)
-        })();
-        self.unlock(scope);
-        result
-    }
-    pub fn send_rows(&self) -> Vec<StoredAcceptance> {
-        self.primary.sends.clone()
-    }
-    /// Abstract authority evaluation for the modeled revocation; signature and identity admission
-    /// remain inputs from the unavailable identity/policy owners.
     pub fn authorize_principal(&self, principal: rtk_types::PrincipalId) -> Result<(), Error> {
-        if !self.serving {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
-        }
-        for entry in &self.primary.authority {
+        for entry in self.applied(JournalKind::Authority)? {
             if matches!(AuthorityEvent::from_body(entry.body())?, AuthorityEvent::Revocation { target: rtk_proto::RevocationTarget::Principal(p), .. } if p == principal)
             {
                 return Err(Error::Refused(Outcome::PolicyDenied));
@@ -633,67 +617,211 @@ impl MemoryStore {
         }
         Ok(())
     }
-    pub fn e1_count(&self) -> usize {
-        self.primary.e1.len()
+    /// Admission is fixture input; verification and fenced claims are the product store's.
+    pub fn admit(
+        &self,
+        device: DeviceId,
+        public_key: rtk_crypto::VerifyingKey,
+    ) -> Result<(), Error> {
+        self.runtime.block_on(async {
+            let mut tx = self
+                .primary
+                .begin_apply(JournalKind::Evidence, self.evidence.scope, Some(self.lease))
+                .await?;
+            tx.put(rtk_store::device_key_id(device), encode(&public_key)?)
+                .await?;
+            tx.commit().await
+        })?;
+        Ok(())
     }
-    /// Decision from rows under the fence, including after duplicate processes submit a send.
+    pub fn current_claim(&self, request: RequestId) -> Result<Option<Claim>, Error> {
+        self.runtime.block_on(async {
+            let mut tx = self.primary.sequenced(self.space()?, self.lease).await?;
+            let bytes = tx
+                .get(StateTable::Registers, key(request.as_bytes()))
+                .await?;
+            Ok(bytes.map(|b| decode(&b)).transpose()?)
+        })
+    }
+    pub fn acquire_claim(
+        &mut self,
+        request: RequestId,
+        holder: DeviceId,
+        class: rtk_types::EffectClass,
+        now: Timestamp,
+        duration: rtk_types::DurationMs,
+    ) -> Result<Claim, Error> {
+        self.ensure_serving()?;
+        self.runtime.block_on(async {
+            let public_key = self
+                .primary
+                .state(
+                    JournalKind::Evidence,
+                    self.evidence.scope,
+                    rtk_store::device_key_id(holder),
+                )
+                .await?
+                .ok_or(Error::Refused(Outcome::Fenced))?;
+            let mut tx = self.primary.sequenced(self.space()?, self.lease).await?;
+            let prior: Option<Claim> = tx
+                .get(StateTable::Registers, key(request.as_bytes()))
+                .await?
+                .map(|b| decode(&b))
+                .transpose()?;
+            let stored = tx.get_claim(request).await?;
+            let floor = stored.as_ref().map_or(Generation(0), |c| c.generation);
+            let mut coordinator = rtk_delivery::ClaimCoordinator::from_stored(
+                request,
+                floor,
+                prior.filter(|c| c.claim_generation == floor),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            )?;
+            coordinator.set_quorum(QuorumStatus::Established);
+            let next = coordinator.acquire(holder, now, duration)?;
+            tx.put_claim(SeqClaim {
+                request,
+                generation: next.claim_generation,
+                executor: holder,
+                executor_key: decode(&public_key)?,
+                effect_class: class,
+                claimable_at: stored.map_or(now, |c| c.claimable_at),
+                closed_at: None,
+            })
+            .await?;
+            tx.put(
+                StateTable::Registers,
+                key(request.as_bytes()),
+                encode(&next)?,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(next)
+        })
+    }
+    pub fn e1(&mut self, dedup: DedupKey, presented: Claim, now: Timestamp) -> Result<bool, Error> {
+        self.ensure_serving()?;
+        self.runtime.block_on(async {
+            let mut tx = self.primary.sequenced(self.space()?, self.lease).await?;
+            let bytes = tx
+                .get(StateTable::Registers, key(presented.request_id.as_bytes()))
+                .await?
+                .ok_or(Error::Refused(Outcome::Fenced))?;
+            let current: Claim = decode(&bytes)?;
+            if !current.accepts(presented.holder, presented.claim_generation, now) {
+                return Err(Error::Refused(Outcome::Fenced));
+            }
+            let first = tx.get_dedup(dedup).await?.is_none();
+            if first {
+                let count: u64 = tx
+                    .get(StateTable::Registers, key(b"e1-count"))
+                    .await?
+                    .map(|b| decode(&b))
+                    .transpose()?
+                    .unwrap_or(0);
+                tx.put(
+                    StateTable::Registers,
+                    key(b"e1-count"),
+                    encode(&(count + 1))?,
+                )
+                .await?;
+                tx.put_dedup(dedup, vec![1]).await?;
+            }
+            tx.commit().await?;
+            Ok(first)
+        })
+    }
+    pub fn e1_count(&self) -> Result<usize, Error> {
+        self.runtime.block_on(async {
+            let mut tx = self.primary.sequenced(self.space()?, self.lease).await?;
+            Ok(tx
+                .get(StateTable::Registers, key(b"e1-count"))
+                .await?
+                .map(|b| decode(&b))
+                .transpose()?
+                .unwrap_or(0))
+        })
+    }
+    pub fn send_rows(&self) -> Result<Vec<StoredAcceptance>, Error> {
+        self.runtime.block_on(async {
+            let mut tx = self.primary.sequenced(self.space()?, self.lease).await?;
+            let rows: Vec<crate::trace::StoredSend> = tx
+                .get(StateTable::Registers, key(b"sends"))
+                .await?
+                .map(|b| decode(&b))
+                .transpose()?
+                .unwrap_or_default();
+            Ok(rows
+                .into_iter()
+                .map(|r| StoredAcceptance {
+                    key: r.key,
+                    accepted: r.accepted,
+                    scheduled: r.scheduled,
+                })
+                .collect())
+        })
+    }
     pub fn send(
         &mut self,
         request: SendRequest,
         now: Timestamp,
     ) -> Result<SequencerDecision, Error> {
-        if !self.serving {
-            return Err(Error::Refused(Outcome::JournalUnavailable));
-        }
+        self.ensure_serving()?;
         if self.evidence.scope != Scope::Space(request.space)
             || request.generation != self.lease.generation
             || request.holder != self.holder
         {
             return Err(Error::Refused(Outcome::Fenced));
         }
-        let scope = self.evidence.scope;
-        if !self.lock(scope) {
-            return Err(Error::Refused(Outcome::Overloaded));
-        }
-        let result = self.send_locked(request, now);
-        self.unlock(scope);
-        result
-    }
-    fn send_locked(
-        &mut self,
-        request: SendRequest,
-        now: Timestamp,
-    ) -> Result<SequencerDecision, Error> {
-        let next = self
-            .primary
-            .sends
-            .last()
-            .map_or(Some(1), |r| r.accepted.seq.0.checked_add(1))
-            .ok_or(Error::Malformed)?;
-        let mut seq = Sequencer::from_stored(
-            request.space,
-            self.lease.generation,
-            request.holder,
-            Seq(next),
-            SequencerConfig::default(),
-            self.primary.sends.clone(),
-        )?;
-        seq.set_quorum(QuorumStatus::Established);
-        let result = seq.accept(now, request.clone())?;
-        seq.commit(request.clone(), &result)?;
-        if let SequencerDecision::Accepted(accepted) = result {
-            self.primary.sends.push(StoredAcceptance {
-                key: request.key(),
-                accepted,
-                scheduled: true,
-            });
-        }
-        Ok(result)
-    }
-    pub fn accepted(&self) -> impl Iterator<Item = (RequestId, Acceptance)> + '_ {
-        self.primary
-            .sends
-            .iter()
-            .map(|e| (e.key.request, e.accepted))
+        self.runtime.block_on(async {
+            let mut tx = self.primary.sequenced(request.space, self.lease).await?;
+            let mut rows: Vec<crate::trace::StoredSend> = tx
+                .get(StateTable::Registers, key(b"sends"))
+                .await?
+                .map(|b| decode(&b))
+                .transpose()?
+                .unwrap_or_default();
+            let next = rows
+                .last()
+                .map_or(Some(1), |r| r.accepted.seq.0.checked_add(1))
+                .ok_or(Error::Malformed)?;
+            let mut seq = Sequencer::from_stored(
+                request.space,
+                self.lease.generation,
+                request.holder,
+                Seq(next),
+                SequencerConfig::default(),
+                rows.iter()
+                    .map(|r| StoredAcceptance {
+                        key: r.key,
+                        accepted: r.accepted,
+                        scheduled: r.scheduled,
+                    })
+                    .collect(),
+            )?;
+            seq.set_quorum(QuorumStatus::Established);
+            let result = seq.accept(now, request.clone())?;
+            seq.commit(request.clone(), &result)?;
+            if let SequencerDecision::Accepted(accepted) = result {
+                let item = tx
+                    .append_ciphertext(
+                        key(&encode(&request.key())?),
+                        request.header_digest.as_bytes().to_vec(),
+                    )
+                    .await?;
+                if item.seq != accepted.seq {
+                    return Err(Error::Malformed);
+                }
+                rows.push(crate::trace::StoredSend {
+                    key: request.key(),
+                    accepted,
+                    scheduled: true,
+                });
+                tx.put(StateTable::Registers, key(b"sends"), encode(&rows)?)
+                    .await?;
+            }
+            tx.commit().await?;
+            Ok(result)
+        })
     }
 }

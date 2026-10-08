@@ -492,7 +492,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** SQLite (§22.6 A-09) for endpoint state, embedded brokers and the SQLite journal store (`rtk-store`), WAL with `synchronous=FULL`. `rtk-store` runs one writer thread per shard and answers over Tokio channels, with bounded WAL-reader work.
 - **Alternatives considered:** `sqlx` (async facade over a single-writer engine adds nothing; Ratatoskr runs a writer thread per shard); `libsql`/`limbo` (forks, younger).
 - **Attack surface:** privileged position — reads and writes all local state; files can be planted by a local attacker (bundles are parsed elsewhere); unsafe/native — 377 `unsafe` sites (FFI) and SQLite's C core compiled by `libsqlite3-sys` (INV-1, a build script with a C compiler); reachable code — SQL execution of first-party statements only; publishers — 12 crates beneath it; maintenance — active; ownership — rusqlite organization (SQLite by Hipp et al.).
-- **Features:** `default-features = false`; `bundled` (a pinned SQLite instead of the system library). The default `cache` (a prepared-statement cache) is off: `rtk-store` prepares its first-party statements itself and uses no cache.
+- **Features:** `default-features = false`; `bundled` (a pinned SQLite instead of the system library). `rtk-harness` adds `backup` for SQLite snapshots in commit/replay restore tests; this calls SQLite’s online backup API rather than copying a live WAL database. The default `cache` (a prepared-statement cache) is off: `rtk-store` prepares its first-party statements itself and uses no cache.
 
 ### `tokio-postgres`
 
