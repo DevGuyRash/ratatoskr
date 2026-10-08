@@ -1,0 +1,222 @@
+mod common;
+use common::driver::*;
+use rtk_env::Clock;
+use rtk_types::{
+    BurnClass, BurnTrigger, DurationMs, Generation, HeaderDigest, MessageRef, Outcome, Param,
+    RegistrationId, SecretHandleId, Seq,
+};
+use rtk_webhooks::{cloudevents::PingData, event::*, registration::*, rotation::SigningKeys, *};
+use std::io::Read;
+
+#[test]
+fn egress_handles_secrets_burns_sizes_and_age_without_truncating() {
+    fn make<'a>(content: Content<'a>, burn: &'a BurnClass) -> Egress<'a> {
+        let message = MessageRef {
+            space: space(),
+            seq: Seq(1),
+            header_digest: HeaderDigest::from_bytes([1; 32]),
+        };
+        Egress {
+            id: EventId::egress(RegistrationId::from_bytes([1; 16]), message, Generation(1))
+                .unwrap(),
+            source: "https://source.example/",
+            created: common::now(),
+            message,
+            ledger: rtk_proto::LedgerId([1; 16]),
+            provenance: "member",
+            content,
+            attachment_handles: &[],
+            burn,
+            burn_by: Some(common::now().saturating_add(DurationMs::from_hours(1))),
+            effect_scope: EffectScope::Notify,
+        }
+    }
+    let no_burn = BurnClass::none();
+    let event = FrozenEvent::egress(
+        make(
+            Content::Secret(SecretHandleId::from_bytes([1; 16])),
+            &no_burn,
+        ),
+        None,
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(event.bytes()).unwrap();
+    assert_eq!(
+        json["data"]["text"],
+        SecretHandleId::from_bytes([1; 16]).to_string()
+    );
+    assert!(json["data"]["burn-by"].as_str().unwrap().ends_with('Z'));
+    for trigger in [BurnTrigger::ViewOnce, BurnTrigger::AfterNReads { n: 2 }] {
+        assert_eq!(
+            FrozenEvent::egress(
+                make(Content::Text("no export"), &BurnClass::new([trigger])),
+                None
+            )
+            .err()
+            .unwrap()
+            .outcome(),
+            Outcome::ProhibitedCombination {
+                rule: "PC-65".parse().unwrap()
+            }
+        );
+    }
+    let huge = "x".repeat(rtk_types::defaults::EGRESS_EVENT_MAX_SIZE as usize);
+    assert_eq!(
+        FrozenEvent::egress(make(Content::Text(&huge), &no_burn), None)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::EgressEventMaxSize
+        }
+    );
+    assert_eq!(
+        huge.len(),
+        rtk_types::defaults::EGRESS_EVENT_MAX_SIZE as usize
+    );
+    let identity = age::x25519::Identity::generate();
+    let sealed = FrozenEvent::egress(
+        make(Content::Text("private message"), &no_burn),
+        Some(&identity.to_public()),
+    )
+    .unwrap();
+    assert_eq!(sealed.content_type(), "application/octet-stream");
+    let snapshot = sealed.snapshot().unwrap();
+    let restored = FrozenEvent::restore(&snapshot, sealed.digest()).unwrap();
+    assert_eq!(restored.bytes(), sealed.bytes());
+    assert!(FrozenEvent::restore(&snapshot, [0; 32]).is_err());
+    assert!(!sealed.bytes().windows(15).any(|s| s == b"private message"));
+    let decryptor = age::Decryptor::new(sealed.bytes()).unwrap();
+    let mut reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .unwrap();
+    let mut clear = Vec::new();
+    reader.read_to_end(&mut clear).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&clear).unwrap();
+    assert_eq!(json["data"]["text"], "private message");
+}
+
+#[test]
+fn ping_coalescing_is_bounded_and_burn_metadata_stays_out() {
+    let mut queue = PingCoalescer::new(1).unwrap();
+    let id = RegistrationId::from_bytes([1; 16]);
+    let data = PingData {
+        subscription: "sub".into(),
+        space: "opaque".into(),
+        cursor: Some(1),
+        kind: Some("text".into()),
+        wake_granted: Some(true),
+    };
+    queue.push(id, data.clone(), false).unwrap();
+    queue
+        .push(
+            id,
+            PingData {
+                cursor: Some(2),
+                ..data.clone()
+            },
+            true,
+        )
+        .unwrap();
+    queue
+        .push(
+            id,
+            PingData {
+                cursor: Some(3),
+                ..data.clone()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        queue
+            .push(RegistrationId::from_bytes([2; 16]), data.clone(), false)
+            .unwrap_err()
+            .outcome(),
+        Outcome::Overloaded
+    );
+    let event = queue
+        .take(
+            id,
+            EventId::new("ping_1").unwrap(),
+            "https://broker.example/",
+            common::now(),
+        )
+        .unwrap()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(event.bytes()).unwrap();
+    assert!(json["data"]["cursor"].is_null());
+    assert!(json["data"]["kind"].is_null());
+    assert_eq!(json["data"].as_object().unwrap().len(), 3);
+    assert!(event.bytes().len() <= 4096);
+    assert!(
+        FrozenEvent::ping(
+            EventId::new("p").unwrap(),
+            "https://broker.example/",
+            common::now(),
+            PingData {
+                subscription: "x".repeat(4096),
+                ..data
+            },
+            false
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn rotation_keeps_pins_and_queued_keys_until_both_conditions_hold() {
+    let f = Fixture::new().await;
+    let mut reg = f.registration(Kind::Egress, 1).await;
+    let mut keys =
+        SigningKeys::new(Generation(1), WebhookSigner::Ed25519(common::key()), 10).unwrap();
+    let first = EventId::new("old_event").unwrap();
+    keys.queue(first.clone()).unwrap();
+    keys.rotate(
+        Generation(2),
+        WebhookSigner::Ed25519(Ed25519SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(2),
+        )),
+        &mut reg,
+        f.clock.now(),
+    )
+    .unwrap();
+    assert!(reg.challenge_due(f.clock.now()));
+    reg.may_deliver(f.clock.now()).unwrap();
+    let new = EventId::new("new_event").unwrap();
+    keys.queue(new.clone()).unwrap();
+    assert_eq!(
+        keys.signers(&new, Generation(2)).unwrap().len(),
+        2,
+        "new events retain the old pinned signature during overlap"
+    );
+    assert!(
+        keys.retire_ready(f.clock.now().saturating_add(DurationMs::from_days(2)))
+            .is_empty()
+    );
+    keys.sink_pinned(Generation(2)).unwrap();
+    assert!(
+        keys.retire_ready(f.clock.now().saturating_add(DurationMs::from_days(2)))
+            .is_empty(),
+        "queued old event still holds key"
+    );
+    keys.finalized(&first);
+    assert!(
+        keys.retire_ready(f.clock.now()).is_empty(),
+        "horizon has not elapsed"
+    );
+    assert_eq!(
+        keys.retire_ready(f.clock.now().saturating_add(DurationMs::from_days(1))),
+        vec![Generation(1)]
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn cloud_event_and_profile_parsers_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..10000)) {
+        let _ = cloudevents::CloudEvent::from_json(&bytes);
+        let _ = FrozenEvent::restore(&bytes, [0; 32]);
+        let key = rtk_crypto::SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(6), rtk_crypto::KeyClass::Device);
+        let _ = ingest::VerifiedProfile::decode_signed(&bytes, &key.verifying_key());
+    }
+}

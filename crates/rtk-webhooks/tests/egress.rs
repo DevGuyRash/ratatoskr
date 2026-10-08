@@ -1,0 +1,842 @@
+mod common;
+use common::driver::*;
+use rtk_delivery::OutboundState;
+use rtk_env::Clock;
+use rtk_store::{JournalStore, PrimaryStore, Scope, SequencedTxn};
+use rtk_types::*;
+use rtk_webhooks::{
+    dispatcher::Dispatch,
+    registration::{self, EffectScope, Stance, State},
+    rotation::SigningKeys,
+    signing::{NoMac, TrustedKey},
+    *,
+};
+use std::{sync::atomic::Ordering, time::Duration};
+
+fn keys() -> SigningKeys {
+    SigningKeys::new(Generation(1), WebhookSigner::Ed25519(common::key()), 100).unwrap()
+}
+
+#[tokio::test]
+async fn signing_preflight_failure_leaves_the_unjournaled_job_retryable() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut correct_keys = keys();
+    let mut job = f.job(&reg, 1, &mut correct_keys).await;
+    let missing_keys = keys();
+    let mut rng = rtk_crypto::SeededRng::from_u64(2);
+    assert!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &missing_keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(job.machine().state(), OutboundState::Queued);
+    assert_eq!(f.host.record_count().await, 0);
+    assert!(f.origin.sink.deliveries().is_empty());
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &correct_keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+}
+
+#[tokio::test]
+async fn verified_egress_journals_before_send_and_preserves_payload() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let public = common::key().verifying_key();
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    assert_eq!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rtk_crypto::SeededRng::from_u64(2)
+            )
+            .await
+            .unwrap(),
+        Dispatch::Finished(OutboundState::Acknowledged)
+    );
+    assert_eq!(f.host.record_count().await, 2);
+    let traces = f.trace.records();
+    assert!(traces.iter().all(rtk_env::TraceRecord::digest_matches));
+    assert!(
+        traces
+            .iter()
+            .any(|t| t.machine == "webhook.egress.authorize")
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|t| t.machine == "webhook.outbound.response")
+    );
+    let deliveries = f.origin.sink.deliveries();
+    assert_eq!(deliveries.len(), 1);
+    let delivery = &deliveries[0];
+    assert_eq!(delivery.body.as_ref(), job.event().bytes());
+    signing::verify(
+        delivery.headers["webhook-id"].to_str().unwrap(),
+        delivery.headers["webhook-timestamp"].to_str().unwrap(),
+        delivery.headers["webhook-signature"].to_str().unwrap(),
+        &delivery.body,
+        &[TrustedKey::Ed25519(public)],
+        f.clock.now(),
+        &NoMac,
+        &f.dispatcher.compute,
+    )
+    .await
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&delivery.body).unwrap();
+    assert_eq!(json["data"]["trust"], "untrusted");
+    assert!(json["data"]["disclosure_ledger_id"].is_array());
+    assert_eq!(
+        job.machine().disclosure_state(),
+        Some(rtk_proto::DisclosureState::Acknowledged)
+    );
+    assert!(
+        job.event()
+            .check_payload(b"new policy changed payload")
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn unavailable_journal_and_freshness_denials_send_nothing() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    for outcome in [
+        Outcome::PolicyStaleSyncRequired,
+        Outcome::PolicyInputStale,
+        Outcome::BurnedBeforeDelivery,
+        Outcome::PolicyDenied,
+    ] {
+        *f.host.consent.lock().unwrap() = Some(outcome.clone());
+        let mut job = f
+            .job(
+                &reg,
+                10 + keys.active_generation().0 as u8
+                    + (if outcome == Outcome::PolicyDenied {
+                        3
+                    } else if outcome == Outcome::BurnedBeforeDelivery {
+                        2
+                    } else if outcome == Outcome::PolicyInputStale {
+                        1
+                    } else {
+                        0
+                    }),
+                &mut keys,
+            )
+            .await;
+        let result = f
+            .dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rtk_crypto::SeededRng::from_u64(1),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Dispatch::Deferred(_) | Dispatch::Rejected(_)
+        ));
+    }
+    *f.host.consent.lock().unwrap() = None;
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.host.unavailable.store(true, Ordering::SeqCst);
+    let error = f
+        .dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rtk_crypto::SeededRng::from_u64(2),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::JournalUnavailable);
+    assert!(f.origin.sink.deliveries().is_empty());
+}
+
+#[tokio::test]
+async fn definite_refusals_and_ambiguous_statuses_use_delivery_machine() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    for (i, status) in [400, 401, 403, 404, 410, 413, 422, 408, 425, 429, 500, 503]
+        .into_iter()
+        .enumerate()
+    {
+        f.clock.advance(DurationMs::from_mins(1));
+        f.origin.sink.set_reply(rtk_testkit::Reply::Fail(status));
+        let mut job = f.job(&reg, (i + 1) as u8, &mut keys).await;
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rtk_crypto::SeededRng::from_u64(i as u64),
+            )
+            .await
+            .unwrap();
+        let expected = if (400..500).contains(&status) && ![408, 425, 429].contains(&status) {
+            OutboundState::Rejected
+        } else {
+            OutboundState::OutcomeUnknown
+        };
+        assert_eq!(job.machine().state(), expected);
+        let before = f.origin.sink.deliveries().len();
+        assert!(
+            f.dispatcher
+                .attempt(
+                    &mut job,
+                    &reg,
+                    &keys,
+                    &f.executor,
+                    &f.host,
+                    &NoMac,
+                    &mut rtk_crypto::SeededRng::from_u64(i as u64)
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(f.origin.sink.deliveries().len(), before);
+    }
+}
+
+#[tokio::test]
+async fn ping_retries_same_event_breaker_trips_and_manual_redrive_is_bounded() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Ping, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(429));
+    let mut rng = rtk_crypto::SeededRng::from_u64(3);
+    for _ in 0..2 {
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng,
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.machine().state(), OutboundState::Queued);
+        let due = job.machine().next_attempt_at().unwrap();
+        assert!(due.saturating_since(f.clock.now()) <= DurationMs::from_secs(10));
+        f.clock.set(due.saturating_add(DurationMs::from_secs(1)));
+    }
+    let before = f.origin.sink.deliveries();
+    assert_eq!(before.len(), 2);
+    assert_eq!(
+        before[0].headers["webhook-id"],
+        before[1].headers["webhook-id"]
+    );
+    assert_eq!(before[0].body, before[1].body);
+    assert_ne!(
+        before[0].headers["webhook-timestamp"],
+        before[1].headers["webhook-timestamp"]
+    );
+    assert_eq!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Overloaded
+    );
+    assert_eq!(job.machine().state(), OutboundState::Queued);
+    f.clock
+        .set(common::now().saturating_add(defaults::RETRY_HORIZON));
+    assert_eq!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng
+            )
+            .await
+            .unwrap(),
+        Dispatch::DeadLettered
+    );
+    f.dispatcher.redrive(&mut job, &reg, &f.host).await.unwrap();
+    f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+    assert_eq!(f.origin.sink.deliveries()[2].body, before[0].body);
+}
+
+#[tokio::test]
+async fn ping_transport_failures_retry_even_for_refusing_http_statuses() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Ping, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(404));
+    let mut rng = rtk_crypto::SeededRng::from_u64(3);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Queued);
+    f.clock.set(job.machine().next_attempt_at().unwrap());
+    f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+    let deliveries = f.origin.sink.deliveries();
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(deliveries[0].body, deliveries[1].body);
+}
+
+#[tokio::test]
+async fn challenge_lapse_rotation_and_journaled_removal() {
+    let f = Fixture::new().await;
+    let mut reg = registration::Registration::propose(
+        config(&f.origin.url, registration::Kind::Egress, 1),
+        checks(),
+        &f.dispatcher.network,
+        f.clock.now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reg.state(f.clock.now()), State::Proposed);
+    reg.publish(&f.host, f.clock.now()).await.unwrap();
+    assert!(reg.may_deliver(f.clock.now()).is_err());
+    let signer = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(4),
+        rtk_crypto::KeyClass::Device,
+    );
+    reg.challenge(
+        &signer,
+        &mut rtk_crypto::SeededRng::from_u64(3),
+        f.clock.now(),
+    )
+    .unwrap();
+    assert!(
+        reg.verify_challenge(
+            &f.dispatcher.network,
+            &f.dispatcher.workers,
+            f.clock.as_ref()
+        )
+        .await
+        .is_err()
+    );
+    f.challenge(&mut reg).await;
+    f.clock.advance(DurationMs::from_days(6));
+    assert!(reg.challenge_due(f.clock.now()));
+    reg.may_deliver(f.clock.now()).unwrap();
+    reg.signing_key_rotated();
+    reg.may_deliver(f.clock.now()).unwrap();
+    f.clock.advance(DurationMs::from_days(1));
+    assert_eq!(reg.state(f.clock.now()), State::Lapsed);
+    let mut keys = keys();
+    let mut job = f.job(&reg, 2, &mut keys).await;
+    assert!(matches!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rtk_crypto::SeededRng::from_u64(1)
+            )
+            .await
+            .unwrap(),
+        Dispatch::Deferred(_)
+    ));
+    assert!(f.origin.sink.deliveries().is_empty());
+    f.challenge(&mut reg).await;
+    reg.may_deliver(f.clock.now()).unwrap();
+    let mut backup = reg.clone();
+    f.host.unavailable.store(true, Ordering::SeqCst);
+    assert!(reg.remove(&f.host).await.is_err());
+    reg.may_deliver(f.clock.now()).unwrap();
+    f.host.unavailable.store(false, Ordering::SeqCst);
+    reg.remove(&f.host).await.unwrap();
+    for entry in f
+        .host
+        .authority
+        .read_from(Scope::Space(space()), 1, 10)
+        .await
+        .unwrap()
+    {
+        backup.apply_authority(&rtk_proto::AuthorityEvent::from_body(entry.body()).unwrap());
+    }
+    assert_eq!(backup.state(f.clock.now()), State::Removed);
+}
+
+#[tokio::test]
+async fn slow_response_body_does_not_erase_2xx_or_block_sequencing() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Slow {
+        chunks: 100_000,
+        every: Duration::from_secs(1),
+    });
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        f.dispatcher.attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rtk_crypto::SeededRng::from_u64(4),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+    let mut tx = f
+        .host
+        .primary
+        .sequenced(space(), f.host.lease)
+        .await
+        .unwrap();
+    tx.append_ciphertext(rtk_proto::DedupKey([99; 32]), vec![4, 5])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_burn_after_journal_prevents_first_byte() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.host.deny_after_journal.store(true, Ordering::SeqCst);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rtk_crypto::SeededRng::from_u64(1),
+        )
+        .await
+        .unwrap();
+    assert!(f.origin.sink.deliveries().is_empty());
+    assert_eq!(
+        job.machine().disclosure_state(),
+        Some(rtk_proto::DisclosureState::Rejected)
+    );
+}
+
+#[tokio::test]
+async fn registration_rights_effect_scope_and_quotas_are_enforced() {
+    let f = Fixture::new().await;
+    let mut denied = checks();
+    denied.right = Err(Outcome::PolicyDenied);
+    assert!(
+        registration::Registration::propose(
+            config(&f.origin.url, registration::Kind::Egress, 1),
+            denied,
+            &f.dispatcher.network,
+            f.clock.now()
+        )
+        .await
+        .is_err()
+    );
+    let mut act = config(&f.origin.url, registration::Kind::Egress, 2);
+    act.scope = EffectScope::Deploy;
+    let mut denied = checks();
+    denied.scope_right_and_approval = Err(Outcome::PolicyDenied);
+    assert!(
+        registration::Registration::propose(act, denied, &f.dispatcher.network, f.clock.now())
+            .await
+            .is_err()
+    );
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    assert!(reg.approval_text().contains(registration::LOSS_OF_CONTROL));
+    let mut registry = registration::Registry::new(2, 1).unwrap();
+    registry.insert(reg).unwrap();
+    assert_eq!(
+        registry
+            .insert(f.registration(registration::Kind::Ping, 2).await)
+            .unwrap_err()
+            .outcome(),
+        Outcome::Overloaded
+    );
+}
+
+#[tokio::test]
+async fn e2_lookup_and_named_reconciliation_preserve_identity() {
+    let f = Fixture::new().await;
+    let mut c = config(&f.origin.url, registration::Kind::Egress, 1);
+    let origin = rtk_net::Destination::parse(&f.origin.url).unwrap();
+    c.stance = Stance::E2 {
+        lookup_url: format!("{}/lookup", origin.origin().as_str()),
+        idempotency_window: DurationMs::from_days(30),
+    };
+    let reg = f.with_config(c).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 20, &mut keys).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
+    let mut rng = rtk_crypto::SeededRng::from_u64(44);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::OutcomeUnknown);
+    *f.origin.lookup.lock().unwrap() =
+        Some(serde_json::json!({"webhook-id": job.event().id().as_str(), "status":"not-found"}));
+    f.dispatcher
+        .lookup(&mut job, &reg, &f.executor, &f.host, &mut rng)
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Queued);
+    f.clock.set(job.machine().next_attempt_at().unwrap());
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    *f.origin.lookup.lock().unwrap() =
+        Some(serde_json::json!({"webhook-id": job.event().id().as_str(), "status":"acknowledged"}));
+    f.clock.advance(DurationMs::from_mins(1));
+    f.dispatcher
+        .lookup(&mut job, &reg, &f.executor, &f.host, &mut rng)
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+    let deliveries = f.origin.sink.deliveries();
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(deliveries[0].body, deliveries[1].body);
+
+    for (number, resolution, state) in [
+        (
+            30,
+            rtk_proto::Resolution::ConfirmedDone,
+            OutboundState::Acknowledged,
+        ),
+        (
+            31,
+            rtk_proto::Resolution::Abandoned,
+            OutboundState::Abandoned,
+        ),
+        (
+            32,
+            rtk_proto::Resolution::ConfirmedNotDone,
+            OutboundState::Queued,
+        ),
+    ] {
+        f.clock.advance(DurationMs::from_mins(1));
+        let reg = f.registration(registration::Kind::Egress, number).await;
+        let mut job = f.job(&reg, number, &mut keys).await;
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng,
+            )
+            .await
+            .unwrap();
+        let attempt = &job.machine().effect().record().unwrap().statement;
+        let record = rtk_proto::Signed::sign(
+            rtk_proto::ReconciliationRecord {
+                attempt_id: attempt.attempt_id,
+                effect_id: attempt.effect_id,
+                request_id: attempt.request_id,
+                resolution,
+                reconciler: device(),
+                time: f.clock.now(),
+                next_attempt_epoch: (resolution == rtk_proto::Resolution::ConfirmedNotDone)
+                    .then_some(1),
+            },
+            &f.executor.signer,
+        )
+        .unwrap();
+        let binding = rtk_delivery::SignerBinding {
+            device: device(),
+            key: f.executor.signer.verifying_key(),
+        };
+        assert!(
+            f.dispatcher
+                .reconcile(
+                    &mut job,
+                    record.clone(),
+                    &binding,
+                    rtk_delivery::ReconcilerDecision::NotAuthorized,
+                    &f.host
+                )
+                .await
+                .is_err()
+        );
+        f.dispatcher
+            .reconcile(
+                &mut job,
+                record,
+                &binding,
+                rtk_delivery::ReconcilerDecision::Authorized,
+                &f.host,
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.machine().state(), state);
+        if state == OutboundState::Queued {
+            let original = job.event().bytes().to_vec();
+            f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
+            f.clock.advance(DurationMs::from_mins(1));
+            f.dispatcher
+                .attempt(
+                    &mut job,
+                    &reg,
+                    &keys,
+                    &f.executor,
+                    &f.host,
+                    &NoMac,
+                    &mut rng,
+                )
+                .await
+                .unwrap();
+            assert_eq!(job.machine().effect().attempt_epoch(), 1);
+            assert_eq!(job.event().bytes(), original);
+        }
+    }
+}
+
+#[tokio::test]
+async fn twenty_second_absolute_deadline_and_unrelated_sequence_progress() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin
+        .sink
+        .set_reply(rtk_testkit::Reply::Delay(Duration::from_secs(60)));
+    let start = std::time::Instant::now();
+    let mut rng = rtk_crypto::SeededRng::from_u64(8);
+    let dispatch = f.dispatcher.attempt(
+        &mut job,
+        &reg,
+        &keys,
+        &f.executor,
+        &f.host,
+        &NoMac,
+        &mut rng,
+    );
+    let sequencing = async {
+        f.origin.sink.wait_for(1, Duration::from_secs(3)).await;
+        let mut tx = f
+            .host
+            .primary
+            .sequenced(space(), f.host.lease)
+            .await
+            .unwrap();
+        tx.append_ciphertext(rtk_proto::DedupKey([90; 32]), vec![9])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+    };
+    let (result, ()) = tokio::join!(dispatch, sequencing);
+    result.unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_secs(19) && start.elapsed() < Duration::from_secs(22)
+    );
+    assert_eq!(job.machine().state(), OutboundState::OutcomeUnknown);
+}
+
+#[tokio::test]
+async fn cancelled_in_flight_attempt_recovers_as_unknown_without_resending() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin
+        .sink
+        .set_reply(rtk_testkit::Reply::Delay(Duration::from_secs(60)));
+    let mut rng = rtk_crypto::SeededRng::from_u64(7);
+    {
+        let attempt = f.dispatcher.attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        );
+        tokio::pin!(attempt);
+        tokio::select! { _ = &mut attempt => panic!("stalled sink returned early"), _ = f.origin.sink.wait_for(1, Duration::from_secs(3)) => {} }
+    }
+    assert_eq!(f.host.record_count().await, 1);
+    let record = job.machine().effect().record().unwrap().clone();
+    let snapshot = job.event().snapshot().unwrap();
+    let event = event::FrozenEvent::restore(&snapshot, job.event().digest()).unwrap();
+    let mut restored = dispatcher::DeliveryJob::new(
+        &reg,
+        event,
+        job.request(),
+        job.signing_generation(),
+        job.queued_at(),
+    )
+    .unwrap();
+    assert_eq!(
+        restored
+            .recover(
+                record,
+                None,
+                &rtk_delivery::SignerBinding {
+                    device: device(),
+                    key: f.executor.signer.verifying_key()
+                },
+                true,
+                &f.executor.effect_key
+            )
+            .unwrap(),
+        rtk_delivery::RecoveryAction::Reconcile
+    );
+    assert!(
+        f.dispatcher
+            .attempt(
+                &mut restored,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(f.origin.sink.deliveries().len(), 1);
+}
+
+#[tokio::test]
+async fn five_second_tls_miss_is_a_retryable_presend_failure() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin.stall_tls.store(true, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    let result = f
+        .dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rtk_crypto::SeededRng::from_u64(9),
+        )
+        .await;
+    assert!(start.elapsed() >= Duration::from_secs(4) && start.elapsed() < Duration::from_secs(7));
+    assert!(f.origin.sink.deliveries().is_empty());
+    result.unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Queued);
+    assert_eq!(
+        job.machine().disclosure_state(),
+        Some(rtk_proto::DisclosureState::Rejected)
+    );
+}

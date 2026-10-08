@@ -1,0 +1,444 @@
+use super::network;
+use rtk_delivery::{EffectChecks, EgressAuthorization, JournalResult};
+use rtk_proto::{AuthorityEvent, BrokerId, DedupKey, EvidenceEvent, Scope};
+use rtk_store::*;
+use rtk_types::*;
+use rtk_webhooks::{dispatcher::*, event::*, registration::*, workers::*, *};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub fn space() -> SpaceId {
+    SpaceId::from_bytes([1; 16])
+}
+pub fn device() -> DeviceId {
+    DeviceId::from_bytes([2; 16])
+}
+pub fn principal() -> PrincipalId {
+    PrincipalId::from_bytes([3; 16])
+}
+pub use super::compute;
+pub fn executor() -> Executor {
+    Executor {
+        device: device(),
+        signer: Arc::new(rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(11),
+            rtk_crypto::KeyClass::Device,
+        )),
+        effect_key: Arc::new(rtk_crypto::EffectKey::from_bytes([5; 32])),
+    }
+}
+pub fn worker_limits() -> WorkerLimits {
+    WorkerLimits {
+        total: 4,
+        per_sink: 2,
+        per_registrant: 4,
+        max_sinks: 10,
+        requests_per_minute: 100,
+        breaker_failures: 2,
+        breaker_cooldown: DurationMs::from_secs(30),
+    }
+}
+pub fn config(url: &str, kind: registration::Kind, number: u8) -> Config {
+    Config {
+        id: RegistrationId::from_bytes([number; 16]),
+        kind,
+        registrant: principal(),
+        device: device(),
+        space: space(),
+        space_handle: "opaque".into(),
+        sink_url: url.into(),
+        sink_generation: Generation(1),
+        capability: rtk_proto::CapabilityRef(vec![1]),
+        scope: EffectScope::Notify,
+        stance: Stance::AtMostOnce,
+        selector: "all eligible messages".into(),
+        expires: super::now().saturating_add(DurationMs::from_days(60)),
+        signing_mode: SigningMode::Ed25519,
+    }
+}
+pub fn checks() -> RegistrationChecks {
+    RegistrationChecks {
+        right: Ok(()),
+        space_allows: Ok(()),
+        standing_approval: Ok(()),
+        scope_right_and_approval: Ok(()),
+        own_device: true,
+    }
+}
+pub fn event(reg: &Registration, n: u8) -> FrozenEvent {
+    let message = MessageRef {
+        space: space(),
+        seq: Seq(n as u64),
+        header_digest: HeaderDigest::from_bytes([n; 32]),
+    };
+    if reg.config().kind == registration::Kind::Ping {
+        FrozenEvent::ping(
+            EventId::new(format!("ping_{n}")).unwrap(),
+            "https://broker.example/",
+            super::now(),
+            cloudevents::PingData {
+                subscription: "sub".into(),
+                space: "opaque".into(),
+                cursor: Some(n as u64),
+                kind: None,
+                wake_granted: None,
+            },
+            false,
+        )
+        .unwrap()
+    } else {
+        FrozenEvent::egress(
+            Egress {
+                id: EventId::egress(reg.config().id, message, reg.config().sink_generation)
+                    .unwrap(),
+                source: "https://endpoint.example/",
+                created: super::now(),
+                message,
+                ledger: rtk_proto::LedgerId([n; 16]),
+                provenance: "member",
+                content: Content::Text("message text"),
+                attachment_handles: &[],
+                burn: &BurnClass::none(),
+                burn_by: None,
+                effect_scope: reg.config().scope,
+            },
+            None,
+        )
+        .unwrap()
+    }
+}
+pub struct Fixture {
+    pub ca: rtk_testkit::TestCa,
+    pub origin: network::Origin,
+    pub clock: Arc<rtk_env::ManualClock>,
+    pub dispatcher: Dispatcher,
+    pub executor: Executor,
+    pub host: TestHost,
+    pub trace: Arc<rtk_env::MemorySink>,
+}
+impl Fixture {
+    pub async fn new() -> Self {
+        let ca = rtk_testkit::TestCa::new();
+        let clock = Arc::new(rtk_env::ManualClock::new(super::now()));
+        let origin = network::Origin::start(&ca, clock.clone()).await;
+        let net = network::network(&ca, &[&origin.url], clock.clone());
+        let pool = compute();
+        let host = TestHost::new(pool.clone()).await;
+        let trace = Arc::new(rtk_env::MemorySink::new());
+        Self {
+            ca,
+            origin,
+            clock: clock.clone(),
+            dispatcher: Dispatcher {
+                network: net,
+                workers: Workers::new(worker_limits()).unwrap(),
+                clock,
+                compute: pool,
+                trace: trace.clone(),
+            },
+            executor: executor(),
+            host,
+            trace,
+        }
+    }
+    pub async fn registration(&self, kind: registration::Kind, number: u8) -> Registration {
+        self.with_config(config(&self.origin.url, kind, number))
+            .await
+    }
+    pub async fn with_config(&self, config: Config) -> Registration {
+        let mut reg =
+            Registration::propose(config, checks(), &self.dispatcher.network, self.clock.now())
+                .await
+                .unwrap();
+        reg.publish(&self.host, self.clock.now()).await.unwrap();
+        self.challenge(&mut reg).await;
+        reg
+    }
+    pub async fn challenge(&self, reg: &mut Registration) {
+        let class = if reg.config().kind == registration::Kind::Egress {
+            rtk_crypto::KeyClass::Device
+        } else {
+            rtk_crypto::KeyClass::Broker
+        };
+        let key = rtk_crypto::SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(3), class);
+        self.origin.install(
+            reg.challenge(
+                &key,
+                &mut rtk_crypto::SeededRng::from_u64(4),
+                self.clock.now(),
+            )
+            .unwrap(),
+        );
+        reg.verify_challenge(
+            &self.dispatcher.network,
+            &self.dispatcher.workers,
+            self.clock.as_ref(),
+        )
+        .await
+        .unwrap();
+    }
+    pub async fn job(
+        &self,
+        reg: &Registration,
+        n: u8,
+        keys: &mut rotation::SigningKeys,
+    ) -> DeliveryJob {
+        let event = event(reg, n);
+        let generation = keys.queue(event.id().clone()).unwrap();
+        let job = DeliveryJob::new(
+            reg,
+            event,
+            RequestId::from_bytes([n; 16]),
+            generation,
+            self.clock.now(),
+        )
+        .unwrap();
+        self.host.admit(&job, &self.executor).await;
+        job
+    }
+}
+use rtk_env::Clock;
+
+/// Test assembler uses two real SQLite journals and the production commit/apply protocol.
+/// SQLite is a local durability fixture; it is never relabeled as a production independent C3 store.
+pub struct TestHost {
+    pub primary: SqlitePrimaryStore,
+    pub evidence: SqliteJournalStore,
+    pub authority: SqliteJournalStore,
+    pub lease: SequencerLease,
+    pub compute: Arc<rtk_crypto::ComputePool>,
+    pub unavailable: AtomicBool,
+    pub burn: Mutex<Option<Outcome>>,
+    pub consent: Mutex<Option<Outcome>>,
+    pub deny_after_journal: AtomicBool,
+    _dir: tempfile::TempDir,
+}
+impl TestHost {
+    pub async fn new(compute: Arc<rtk_crypto::ComputePool>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
+        let evidence = SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap();
+        let authority = SqliteJournalStore::open(dir.path().join("authority.db")).unwrap();
+        let lease = SequencerLease::new(Generation(1), BrokerId([1; 32]));
+        primary.ensure_space(space()).await.unwrap();
+        primary
+            .advance_generation(space(), lease.generation, lease.holder)
+            .await
+            .unwrap();
+        evidence
+            .advance_generation(Scope::Space(space()), lease.generation, lease.holder)
+            .await
+            .unwrap();
+        authority
+            .advance_generation(Scope::Space(space()), lease.generation, lease.holder)
+            .await
+            .unwrap();
+        Self {
+            primary,
+            evidence,
+            authority,
+            lease,
+            compute,
+            unavailable: AtomicBool::new(false),
+            burn: Mutex::new(None),
+            consent: Mutex::new(None),
+            deny_after_journal: AtomicBool::new(false),
+            _dir: dir,
+        }
+    }
+    pub async fn admit(&self, job: &DeliveryJob, executor: &Executor) {
+        let mut tx = self
+            .primary
+            .begin_apply(
+                JournalKind::Evidence,
+                Scope::Space(space()),
+                Some(self.lease),
+            )
+            .await
+            .unwrap();
+        tx.put_claim(SeqClaim {
+            request: job.request(),
+            generation: Generation(1),
+            executor: device(),
+            executor_key: executor.signer.verifying_key(),
+            effect_class: job.machine().effect().classification().class(),
+            claimable_at: super::now(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+        tx.put(
+            device_key_id(device()),
+            executor.signer.verifying_key().to_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    pub async fn record_count(&self) -> u64 {
+        self.evidence
+            .head(Scope::Space(space()))
+            .await
+            .unwrap()
+            .position
+    }
+}
+fn store_error(error: StoreError) -> Error {
+    Error::new(error.outcome(), "test store")
+}
+impl RegistrationJournal for TestHost {
+    async fn declare(&self, config: &Config, _: &str, _: Option<&str>) -> Result<()> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(Error::new(Outcome::JournalUnavailable, "test unavailable"));
+        }
+        let mut tx = self
+            .primary
+            .sequenced(space(), self.lease)
+            .await
+            .map_err(store_error)?;
+        tx.put(
+            StateTable::Registers,
+            DedupKey(rtk_crypto::sha256(config.id.as_bytes())),
+            rtk_codec::to_vec(config).unwrap(),
+        )
+        .await
+        .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(())
+    }
+    async fn remove(&self, event: &AuthorityEvent) -> Result<()> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(Error::new(Outcome::JournalUnavailable, "test unavailable"));
+        }
+        commit_authority_event(
+            &self.primary,
+            &self.authority,
+            self.lease,
+            event,
+            |_| Box::pin(async { Ok(()) }),
+            &|tx, entry| {
+                Box::pin(async move { tx.put(entry.dedup_key(), entry.body().to_vec()).await })
+            },
+        )
+        .await
+        .map_err(store_error)?;
+        Ok(())
+    }
+}
+impl Host for TestHost {
+    async fn current(
+        &self,
+        _: &Registration,
+        _: &FrozenEvent,
+        _: Timestamp,
+    ) -> Result<Authorization> {
+        let burn = self.burn.lock().unwrap().clone().map_or(Ok(()), Err);
+        let consent = self.consent.lock().unwrap().clone().map_or(Ok(()), Err);
+        Ok(Authorization {
+            egress: EgressAuthorization {
+                registration: Ok(()),
+                approval: Ok(()),
+                per_principal_burn: false,
+                author_consent: consent.clone(),
+                authority: Ok(()),
+                budget: Ok(()),
+                burn: burn.clone(),
+                network: Ok(()),
+            },
+            checks: EffectChecks {
+                authority: Ok(()),
+                budget: Ok(()),
+                burn,
+                consent,
+                current_holder: device(),
+                claim_generation: Generation(1),
+                lease_expires: Timestamp::from_millis(u64::MAX),
+                deadline: Timestamp::from_millis(u64::MAX),
+                evidence_complete: true,
+                broker_regressed: false,
+            },
+            approvals: Default::default(),
+            host_operated_sink: false,
+        })
+    }
+    async fn journal(
+        &self,
+        event: &EvidenceEvent,
+        job: Option<&DeliveryJob>,
+        _: Option<&str>,
+    ) -> JournalResult {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return JournalResult::Unavailable;
+        }
+        if let Some(job) = job {
+            let payload = job.event();
+            let key = DedupKey(rtk_crypto::sha256(payload.id().as_str().as_bytes()));
+            let mut tx = self.primary.sequenced(space(), self.lease).await.unwrap();
+            let bytes = rtk_codec::to_vec(&(payload.digest(), payload.bytes())).unwrap();
+            if let Some(prior) = tx.get(StateTable::LedgerSlices, key).await.unwrap() {
+                assert_eq!(prior, bytes);
+            }
+            tx.put(StateTable::LedgerSlices, key, bytes).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let result = commit_evidence_event(
+            &self.primary,
+            &self.evidence,
+            space(),
+            self.lease,
+            event,
+            self.compute.clone(),
+            |_| Box::pin(async { Ok(()) }),
+            &|tx, entry| {
+                Box::pin(async move { tx.put(entry.dedup_key(), entry.body().to_vec()).await })
+            },
+        )
+        .await;
+        if matches!(event, EvidenceEvent::Attempt(_))
+            && self.deny_after_journal.load(Ordering::SeqCst)
+        {
+            *self.burn.lock().unwrap() = Some(Outcome::BurnedBeforeDelivery);
+        }
+        match result {
+            Ok(_) => JournalResult::DurableApplied,
+            Err(StoreError::Fenced) => JournalResult::Fenced,
+            Err(error) => panic!("unexpected journal error: {error}"),
+        }
+    }
+    async fn seal_details(&self, _: &FrozenEvent, observation: &Observation) -> Result<Seq> {
+        assert!(
+            self.record_count().await > 0,
+            "journal must precede HTTP observation"
+        );
+        let mut tx = self
+            .primary
+            .sequenced(space(), self.lease)
+            .await
+            .map_err(store_error)?;
+        let key = DedupKey(rtk_crypto::sha256(&rtk_codec::to_vec(observation).unwrap()));
+        let item = tx
+            .append_ciphertext(key, vec![1, 2, 3])
+            .await
+            .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(item.seq)
+    }
+    async fn save(&self, job: &DeliveryJob) -> Result<()> {
+        let mut tx = self
+            .primary
+            .sequenced(space(), self.lease)
+            .await
+            .map_err(store_error)?;
+        tx.put(
+            StateTable::Registers,
+            DedupKey(*job.machine().event_id().as_bytes()),
+            rtk_codec::to_vec(&(job.machine().state(), job.machine().next_attempt_at())).unwrap(),
+        )
+        .await
+        .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(())
+    }
+}

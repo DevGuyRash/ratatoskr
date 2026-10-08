@@ -52,6 +52,8 @@ pub fn key() -> rtk_webhooks::Ed25519SigningKey {
     rtk_webhooks::Ed25519SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(1))
 }
 
+pub mod driver;
+pub mod network;
 
 pub fn call_permit() -> rtk_delivery::CallPermit {
     rtk_delivery::CallPermit {

@@ -120,7 +120,12 @@ impl FrozenEvent {
             return Err(Error::prohibited("PC-65"));
         }
         let text = match input.content {
-            Content::Text(text) => text.to_owned(),
+            Content::Text(text) => {
+                if text.len() > defaults::EGRESS_EVENT_MAX_SIZE as usize {
+                    return Err(Error::bound(Param::EgressEventMaxSize));
+                }
+                text.to_owned()
+            }
             Content::Secret(id) => id.to_string(),
         };
         let mut data =
@@ -199,16 +204,57 @@ impl FrozenEvent {
     }
     /// Private outbox record; persist before the first independent attempt acknowledgment.
     pub fn snapshot(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let record = StoredEvent { id: self.id.clone(), bytes: self.bytes.to_vec(), kind: self.kind, encrypted: self.content_type != cloudevents::CONTENT_TYPE, message: self.message, ledger: self.ledger, scope: self.scope };
-        Ok(Zeroizing::new(rtk_codec::to_vec(&record).map_err(|_| Error::malformed("event outbox encoding"))?))
+        let record = StoredEvent {
+            id: self.id.clone(),
+            bytes: self.bytes.to_vec(),
+            kind: self.kind,
+            encrypted: self.content_type != cloudevents::CONTENT_TYPE,
+            message: self.message,
+            ledger: self.ledger,
+            scope: self.scope,
+        };
+        Ok(Zeroizing::new(
+            rtk_codec::to_vec(&record).map_err(|_| Error::malformed("event outbox encoding"))?,
+        ))
     }
     /// Restore exact bytes using the authenticated digest from the saved journal/ledger. Age
     /// encryption is never rerun during restore, so retries keep the original ciphertext too.
     pub fn restore(snapshot: &[u8], expected_digest: [u8; 32]) -> Result<Self> {
-        let mut record: StoredEvent = rtk_codec::from_slice_with_limits(snapshot, rtk_codec::Limits { max_size: defaults::EGRESS_EVENT_MAX_SIZE as usize + 16 * 1024, max_depth: 16, max_seq_len: 1024 }).map_err(|_| Error::malformed("event outbox record"))?;
-        if rtk_crypto::sha256(&record.bytes) != expected_digest { return Err(Error::new(rtk_types::Outcome::HeaderMismatch, "stored payload digest")); }
-        if (record.kind == PayloadKind::Egress) != (record.message.is_some() && record.ledger.is_some()) || (record.kind == PayloadKind::Ping && (record.message.is_some() || record.ledger.is_some() || record.encrypted)) { return Err(Error::malformed("stored event mechanism")); }
-        Self::freeze(record.id.clone(), Zeroizing::new(std::mem::take(&mut record.bytes)), record.kind, if record.encrypted { "application/octet-stream" } else { cloudevents::CONTENT_TYPE }, record.message, record.ledger, record.scope)
+        let mut record: StoredEvent = rtk_codec::from_slice_with_limits(
+            snapshot,
+            rtk_codec::Limits {
+                max_size: defaults::EGRESS_EVENT_MAX_SIZE as usize + 16 * 1024,
+                max_depth: 16,
+                max_seq_len: 1024,
+            },
+        )
+        .map_err(|_| Error::malformed("event outbox record"))?;
+        if rtk_crypto::sha256(&record.bytes) != expected_digest {
+            return Err(Error::new(
+                rtk_types::Outcome::HeaderMismatch,
+                "stored payload digest",
+            ));
+        }
+        if (record.kind == PayloadKind::Egress)
+            != (record.message.is_some() && record.ledger.is_some())
+            || (record.kind == PayloadKind::Ping
+                && (record.message.is_some() || record.ledger.is_some() || record.encrypted))
+        {
+            return Err(Error::malformed("stored event mechanism"));
+        }
+        Self::freeze(
+            record.id.clone(),
+            Zeroizing::new(std::mem::take(&mut record.bytes)),
+            record.kind,
+            if record.encrypted {
+                "application/octet-stream"
+            } else {
+                cloudevents::CONTENT_TYPE
+            },
+            record.message,
+            record.ledger,
+            record.scope,
+        )
     }
     pub fn id(&self) -> &EventId {
         &self.id
@@ -326,5 +372,7 @@ struct StoredEvent {
     scope: EffectScope,
 }
 impl Drop for StoredEvent {
-    fn drop(&mut self) { zeroize::Zeroize::zeroize(&mut self.bytes); }
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.bytes);
+    }
 }

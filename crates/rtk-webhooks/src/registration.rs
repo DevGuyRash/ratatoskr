@@ -334,7 +334,13 @@ impl Registration {
             .as_ref()
             .ok_or_else(|| Error::malformed("challenge state"))
     }
-    pub async fn verify_challenge(&mut self, network: &Network, now: Timestamp) -> Result<()> {
+    pub async fn verify_challenge(
+        &mut self,
+        network: &Network,
+        workers: &crate::workers::Workers,
+        clock: &dyn rtk_env::Clock,
+    ) -> Result<()> {
+        let now = clock.now();
         if self.state(now) == State::Removed {
             return Err(Error::policy("removed registration"));
         }
@@ -348,19 +354,27 @@ impl Registration {
         {
             return Err(Error::signature("challenge expired"));
         }
+        let destination = https(&challenge.url())?;
+        let permit = workers.acquire(destination.origin(), self.config.registrant, now)?;
         let response = network
             .send(
-                HttpRequest::new(
-                    http::Method::GET,
-                    https(&challenge.url())?,
-                    Zeroizing::new(Vec::new()),
-                ),
+                HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
                 Limits::webhook(),
                 SendProgress::default(),
             )
-            .await?;
+            .await;
+        let now = clock.now();
+        permit.complete(response.as_ref().is_ok_and(|r| r.status.is_success()), now);
+        let response = response?;
         if !response.status.is_success() || response.body.as_slice() != challenge.token.as_bytes() {
             return Err(Error::signature("origin challenge failed"));
+        }
+        if now < challenge.signed.statement.issued
+            || now.saturating_since(challenge.signed.statement.issued)
+                >= defaults::CHALLENGE_REVERIFY_LEAD
+            || now >= self.config.expires
+        {
+            return Err(Error::signature("challenge expired"));
         }
         self.verified_at = Some(now);
         self.pending = None;

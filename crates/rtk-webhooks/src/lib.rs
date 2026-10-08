@@ -7,9 +7,15 @@
 #![forbid(unsafe_code)]
 
 pub mod cloudevents;
+pub mod dispatcher;
 mod error;
+pub mod event;
 pub mod http_signatures;
+pub mod ingest;
+pub mod registration;
+pub mod rotation;
 pub mod signing;
+pub mod workers;
 
 pub use error::{Error, Result};
 pub use signing::{
