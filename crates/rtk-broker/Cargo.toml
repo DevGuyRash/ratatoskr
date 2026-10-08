@@ -79,5 +79,9 @@ required-features = ["postgres"]
 name = "sessions"
 required-features = ["postgres"]
 
+[[test]]
+name = "discovery"
+required-features = ["postgres"]
+
 [lints]
 workspace = true

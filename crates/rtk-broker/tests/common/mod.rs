@@ -284,6 +284,8 @@ pub struct Start {
     pub restored: bool,
     pub push: Option<Arc<RecordingPush>>,
     pub trust: Option<Vec<TrustAnchor>>,
+    /// The broker's clock (the system clock when `None`).
+    pub clock: Option<Arc<rtk_env::ManualClock>>,
 }
 
 impl Default for Start {
@@ -297,6 +299,7 @@ impl Default for Start {
             restored: false,
             push: None,
             trust: None,
+            clock: None,
         }
     }
 }
@@ -473,7 +476,10 @@ impl Env {
             evidence,
             keys,
             leases,
-            Arc::new(rtk_env::SystemClock),
+            match &options.clock {
+                Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
+                None => Arc::new(rtk_env::SystemClock),
+            },
             self.tls(),
             "127.0.0.1:0".parse().unwrap(),
             rtk_broker::operator_statement(&operator()),
@@ -1438,6 +1444,37 @@ pub fn attempt(
         space,
         event: rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
     }
+}
+
+/// A directory card for `space`, signed by `id`'s device.
+pub fn space_card(
+    id: &Identity,
+    space: SpaceId,
+    name: &str,
+    description: &str,
+) -> Signed<rtk_proto::Card> {
+    Signed::sign(
+        rtk_proto::Card {
+            subject: rtk_proto::CardSubject::Space(space),
+            version: 1,
+            name: name.into(),
+            description: description.into(),
+            capabilities: Vec::new(),
+            accepted_operations: vec!["ask".into()],
+            join_mode: Some(rtk_proto::JoinMode::RequestToJoin),
+            admission_key: Some(rtk_crypto::X25519Public::from_bytes([5; 32])),
+            label: rtk_types::ConfidentialityLabel::OpenSealed,
+            label_history: "open-sealed since listing".into(),
+            owner: id.principal,
+            egress: rtk_proto::EgressSummary::default(),
+            availability: None,
+            gateway: None,
+            handle: None,
+            issued_at: now(),
+        },
+        &id.key,
+    )
+    .unwrap()
 }
 
 /// Create a private space owned by the client's principal; its ID.
