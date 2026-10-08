@@ -163,6 +163,7 @@ pub enum EffectInput {
         complete: bool,
     },
     RecordLookup {
+        found: Option<bool>,
         details: Option<Seq>,
         checks: Checks,
     },
@@ -510,9 +511,16 @@ impl Machines {
                     EffectInput::Lookup { found, complete } => {
                         Decision::State(m.lookup_result(lookup(*found), *complete, at)?)
                     }
-                    EffectInput::RecordLookup { details, checks } => Decision::OutcomeRecord(
-                        m.record_lookup(LookupResult::Found, *details, &checks.machine(), at)?,
-                    ),
+                    EffectInput::RecordLookup {
+                        found,
+                        details,
+                        checks,
+                    } => Decision::OutcomeRecord(m.record_lookup(
+                        lookup(*found),
+                        *details,
+                        &checks.machine(),
+                        at,
+                    )?),
                     EffectInput::Duplicate => {
                         m.report_duplicate();
                         Decision::State(m.state())

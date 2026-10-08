@@ -86,6 +86,7 @@ impl Network {
         }
         self.outstanding.insert(packet.request, packet.deadline);
         if faults.drop {
+            self.outstanding.remove(&packet.request);
             self.events.push(NetworkEvent::Dropped(packet.request));
             return Ok(());
         }
@@ -151,10 +152,9 @@ impl Network {
             .any(|e| matches!(e, NetworkEvent::Delivered(p) if p.request == request))
         {
             Some(Ok(()))
-        } else if events
-            .iter()
-            .any(|e| matches!(e, NetworkEvent::TimedOut(r) if *r == request))
-        {
+        } else if events.iter().any(
+            |e| matches!(e, NetworkEvent::TimedOut(r) | NetworkEvent::Dropped(r) if *r == request),
+        ) {
             Some(Err(Outcome::TimedOut))
         } else {
             None

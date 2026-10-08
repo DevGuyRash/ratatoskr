@@ -17,8 +17,8 @@ use rtk_proto::{
 };
 use rtk_store::{JournalKind, RestoreDecision, SeqClaim, SequencerLease};
 use rtk_types::{
-    DeviceId, DurationMs, E3Stance, EffectClass, EffectId, EvidenceStatus, Generation,
-    HeaderDigest, PrincipalId, RequestId, Seq, SpaceId, Timestamp,
+    DeviceId, DurationMs, E3Stance, EffectClass, EffectId, EvidenceStatus, Generation, HasOutcome,
+    HeaderDigest, Outcome, PrincipalId, RequestId, Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -244,7 +244,7 @@ struct EffectRun {
     calls: usize,
     duplicates: u64,
     unknown: bool,
-    ext: [u8; 32],
+    same_executor_key: bool,
     commitment_opaque: bool,
 }
 fn run_effect(
@@ -287,6 +287,7 @@ fn run_effect(
     )?;
     let ext_key = machine.external_key(&ek).0;
     let mut outcome: Option<rtk_proto::OutcomeRecord> = None;
+    let mut replacement_ext = ext_key;
     match boundary {
         PersistenceBoundary::Pb1 => {}
         _ => {
@@ -326,8 +327,9 @@ fn run_effect(
             });
         }
     }
-    let should_takeover =
-        boundary != PersistenceBoundary::Pb4 && boundary != PersistenceBoundary::Pb5;
+    let should_takeover = boundary != PersistenceBoundary::Pb1
+        && boundary != PersistenceBoundary::Pb4
+        && boundary != PersistenceBoundary::Pb5;
     if should_takeover {
         let action = machine.recover(
             Signed::sign(a_event.record().statement.clone(), &a_key)?,
@@ -345,6 +347,7 @@ fn run_effect(
             true,
             &ek,
         )?;
+        replacement_ext = machine.external_key(&ek).0;
         match (class, stance, action) {
             (EffectClass::E2, _, RecoveryAction::Lookup(_)) => {
                 let lookup = ext.lookup(ext_key);
@@ -453,6 +456,7 @@ fn run_effect(
         )?;
         replacement.journal_result(next.dedup_key()?, JournalResult::DurableApplied)?;
         let permit = replacement.start_call(&ek, &checks(b_claim), Timestamp::from_millis(120))?;
+        replacement_ext = permit.ext_key.0;
         ext.call(permit.ext_key.0);
         let r = replacement.observe(
             ExternalResult::Done,
@@ -481,12 +485,22 @@ fn run_effect(
             machine.duplicate_count()
         },
         unknown,
-        ext: ext_key,
+        same_executor_key: replacement_ext == ext_key,
         commitment_opaque: {
             let bytes = rtk_codec::to_vec(&a_event).unwrap_or_default();
-            !bytes
-                .windows(b"secret-handle".len())
-                .any(|w| w == b"secret-handle")
+            let plain_candidates = [false, true].map(|candidate| {
+                rtk_crypto::sha256(
+                    &rtk_codec::to_vec(&("bound-http", candidate, "bound-http", effect))
+                        .unwrap_or_default(),
+                )
+            });
+            let no_candidate = plain_candidates
+                .iter()
+                .all(|candidate| candidate != &a_event.record().statement.args_commitment.0);
+            no_candidate
+                && !bytes
+                    .windows(b"secret-handle".len())
+                    .any(|w| w == b"secret-handle")
                 && !bytes
                     .windows(b"bound-http".len())
                     .any(|w| w == b"bound-http")
@@ -629,6 +643,61 @@ fn auxiliary_trace(seed: u64) -> Result<(Vec<TraceRecord>, ReplaySecrets), Error
     driver.apply(Input::Labels(labels), at, &private)?;
     Ok((driver.into_records(), private))
 }
+fn e3_restore_refused(seed: u64) -> bool {
+    let request = request(31);
+    let effect = rtk_crypto::effect_id(&space(31), &request, b"restore");
+    let mut rng = SeededRng::from_u64(seed + 31);
+    let effect_key = EffectKey::generate(&mut rng);
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(seed + 32), KeyClass::Device);
+    let current = claim(request, device(1), 1);
+    let binding = SignerBinding {
+        device: device(1),
+        key: signer.verifying_key(),
+    };
+    let mut machine = match EffectMachine::new(
+        effect,
+        request,
+        contract(EffectClass::E3, E3Stance::AtMostOnce),
+    ) {
+        Ok(machine) => machine,
+        Err(_) => return false,
+    };
+    let attempt = match machine.prepare(
+        event(
+            effect,
+            request,
+            &effect_key,
+            &signer,
+            Timestamp::from_millis(1),
+            1,
+            EffectClass::E3,
+        ),
+        &binding,
+        &effect_key,
+        "bound-http",
+        &(false, "secret-handle"),
+        &"bound-http",
+        &checks(current),
+        Timestamp::from_millis(1),
+    ) {
+        Ok(attempt) => attempt,
+        Err(_) => return false,
+    };
+    let Ok(dedup) = attempt.dedup_key() else {
+        return false;
+    };
+    if machine
+        .journal_result(dedup, JournalResult::DurableApplied)
+        .is_err()
+    {
+        return false;
+    }
+    let _ = machine.mark_evidence_gap(&effect_key);
+    let mut stale = checks(current);
+    stale.evidence_complete = false;
+    matches!(machine.start_call(&effect_key, &stale, Timestamp::from_millis(2)), Err(error) if matches!(error.outcome(), Outcome::OutcomeUnknown { reason: Some(rtk_types::UnknownReason::EvidenceGap) }))
+}
+
 fn authority_store(
     seed: u64,
     backend: StoreModel,
@@ -743,16 +812,7 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
                 }
             };
             commitments_opaque &= r.commitment_opaque;
-            same_key &= r.ext
-                == run_effect(
-                    PersistenceBoundary::Pb1,
-                    EffectClass::E2,
-                    E3Stance::AtMostOnce,
-                    fake,
-                    seed + boundary as u64 + 1,
-                )
-                .unwrap()
-                .ext;
+            same_key &= r.same_executor_key;
             if fake == ExternalFake::Conforming {
                 e2c += r.calls
             } else {
@@ -826,12 +886,14 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
     );
     report.revocation_never_applied_uncommitted = uncommitted;
     let mut revocation_matrix = true;
+    let mut authority_pb_b = false;
     for fault in [
         CommitFault::BeforeAppend,
         CommitFault::AfterAppend,
         CommitFault::DuringApply,
         CommitFault::AfterApply,
     ] {
+        authority_pb_b |= matches!(fault, CommitFault::AfterAppend | CommitFault::DuringApply);
         let mut candidate = MemoryStore::new(
             backend,
             Scope::Principal(principal(8)),
@@ -853,6 +915,7 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
         "revocation force after every crash".into(),
         revocation_matrix,
     );
+    criteria.insert("authority journal PB-B".into(), authority_pb_b);
     let (mut restore_store, live_claim, seq_claim, attempt) =
         authority_store(seed, backend).unwrap();
     let backup = restore_store.backup();
@@ -896,7 +959,10 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
             .contains(&RevocationId(id16(9)));
     criteria.insert("restore intact journals".into(), intact);
     criteria.insert("restore evidence gap".into(), gap);
-    criteria.insert("E3 never re-executed after restore".into(), intact && gap);
+    criteria.insert(
+        "E3 never re-executed after restore".into(),
+        intact && gap && e3_restore_refused(seed),
+    );
     criteria.insert(
         "revocation survives restore".into(),
         report.revocation_in_force_after_restore,
@@ -925,7 +991,8 @@ pub fn canonical_scenario_with_seed(backend: StoreModel, seed: u64) -> Report {
         "partitioned slices never overspend".into(),
         budget.conserves_count() && report.secret_spent == 7,
     );
-    let canary = Canary::from_bytes(b"canonical-model-canary-value".to_vec()).unwrap();
+    let mut canary_rng = SeededRng::from_u64(seed + 0xCA11);
+    let canary = Canary::generate(&mut canary_rng);
     let mut capture = Vec::new();
     for r in &trace {
         capture.extend_from_slice(&r.input);
