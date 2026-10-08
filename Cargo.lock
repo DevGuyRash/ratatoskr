@@ -4597,6 +4597,21 @@ dependencies = [
 [[package]]
 name = "rtk-explain"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-delivery",
+ "rtk-identity",
+ "rtk-labels",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-retention",
+ "rtk-types",
+ "rtk-wake",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "rtk-ffi"

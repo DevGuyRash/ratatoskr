@@ -1,0 +1,729 @@
+//! Advisory evaluation on an immutable, explicitly named snapshot (§21.5).
+//!
+//! Drivers use the same domain functions at execution boundaries and re-evaluate there.
+//! This is not an authorization token or reservation. All facts here must be authenticated
+//! and visible to the caller. In particular, recipient policy is *only* its published projection.
+use crate::{
+    SnapshotId,
+    consent::{self, PublishedRules},
+};
+use rtk_delivery::{ApprovalBook, ApprovalCandidate, EffectClassification, EffectDeclaration};
+use rtk_labels::{Bounds, ConfigFacts, LabelHistory, LabelInputs, PlaintextInventory};
+use rtk_policy::{ConsentResult, ConsentWorld, OperationRegistry, OperationRequest, Right};
+use rtk_proto::{ConsentAction, PrincipalKind};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp, WakeLevel};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SnapshotSource {
+    ReadOnlyRefresh,
+    CacheOnly,
+}
+
+/// Missing observations remain distinct from permission denial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotEvaluatedReason {
+    UnpublishedConsent,
+    SecretEvaluatorNotWired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Decision {
+    Allowed,
+    Refused(Outcome),
+    Unknown(NotEvaluatedReason),
+}
+impl Decision {
+    pub fn outcome(&self) -> Option<Outcome> {
+        match self {
+            Self::Allowed => None,
+            Self::Refused(o) => Some(o.clone()),
+            Self::Unknown(_) => Some(Outcome::Unknown),
+        }
+    }
+    fn from_outcome(outcome: Option<Outcome>) -> Self {
+        match outcome {
+            None => Self::Allowed,
+            Some(Outcome::Unknown) => Self::Unknown(NotEvaluatedReason::UnpublishedConsent),
+            Some(o) => Self::Refused(o),
+        }
+    }
+    fn result<E: HasOutcome>(result: Result<(), E>) -> Self {
+        Self::from_outcome(result.err().map(|e| e.outcome()))
+    }
+    fn include(&mut self, other: &Self) {
+        if matches!(self, Self::Allowed)
+            || (matches!(self, Self::Unknown(_)) && matches!(other, Self::Refused(_)))
+        {
+            *self = other.clone();
+        }
+    }
+}
+
+/// Verified authority state. This contains a token verification, never the bearer token.
+#[derive(Clone, Debug)]
+pub struct AuthoritySnapshot {
+    pub principal: PrincipalId,
+    pub role_rights: BTreeSet<Right>,
+    pub grants: Vec<rtk_policy::ScopedGrant>,
+    pub token: Option<rtk_policy::TokenVerification>,
+    pub inherited: rtk_policy::InheritedConstraints,
+    pub restrictions: rtk_policy::MandatoryRestrictions,
+    pub member: Option<rtk_policy::MemberDeclaration>,
+    pub minimums: Option<rtk_policy::SpaceMinimums>,
+    pub revoked: bool,
+    pub approval_profile: rtk_policy::ApprovalProfile,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecipientPolicy {
+    pub kind: PrincipalKind,
+    pub published: Option<PublishedRules>,
+    pub quiet_hours_ceiling: WakeLevel,
+    pub local_policy_ceiling: WakeLevel,
+}
+
+#[derive(Clone, Debug)]
+pub struct WakeSnapshot {
+    pub budgets: rtk_wake::WakeBudgetLedger,
+    pub coalescer: rtk_wake::WakeCoalescer,
+    pub cycles: rtk_wake::WakeCycleDetector,
+    pub rights: rtk_wake::WakeRights,
+    pub group: Option<rtk_types::SpaceId>,
+    pub role: Option<rtk_wake::RoleId>,
+    pub message_seq: Option<rtk_types::Seq>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LabelSnapshot {
+    pub inputs: LabelInputs,
+    pub history: LabelHistory,
+    pub inventory: PlaintextInventory,
+    pub exported_objects: rtk_labels::ledger::ExportedObjects,
+}
+
+/// No persistence handles, clocks, private manifests or mutation ports are accepted.
+#[derive(Clone, Debug)]
+pub struct PolicySnapshot {
+    pub id: SnapshotId,
+    pub now: Timestamp,
+    pub source: SnapshotSource,
+    pub registry: OperationRegistry,
+    pub authority: AuthoritySnapshot,
+    pub recipients: BTreeMap<PrincipalId, RecipientPolicy>,
+    pub wake: WakeSnapshot,
+    pub labels: LabelSnapshot,
+    pub combinations: ConfigFacts,
+    pub bounds: Bounds,
+    pub unmet_conditions: BTreeMap<String, BTreeSet<rtk_labels::ConditionId>>,
+    pub approvals: ApprovalBook,
+    pub projections: rtk_policy::ProjectionStore,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecipientAction {
+    pub action: ConsentAction,
+    pub world: ConsentWorld,
+    pub flags: rtk_wake::NotificationFlags,
+}
+
+#[derive(Clone, Debug)]
+pub struct BurnInput {
+    pub envelope: rtk_retention::policy::Envelope,
+    pub class: rtk_proto::HeaderBurnClass,
+    pub acceptance: Option<rtk_retention::policy::AcceptanceContract>,
+    /// The source classes have already been authenticated by the driver's header validation.
+    pub quote: Option<(
+        rtk_retention::derivatives::SourceClass,
+        rtk_retention::derivatives::SourceClass,
+    )>,
+    pub secret_expiry: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApprovalInput {
+    pub context: rtk_delivery::ApprovalContext,
+    pub candidates: Vec<ApprovalCandidate>,
+    pub policy_context: rtk_policy::ApprovalContext,
+    /// Canonical proposal digest, not raw operation arguments.
+    pub decision_digest: [u8; 32],
+}
+
+/// Labels/declarations are metadata prepared by the gathering service, not payloads or URLs
+/// containing credentials. They describe potential readers, not a promise of delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RegistrationPreview {
+    pub form: RegistrationForm,
+    pub readers: Vec<rtk_labels::inventory::Destination>,
+    pub disclosure: rtk_proto::DisclosurePath,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum RegistrationForm {
+    Link {
+        level: rtk_types::LinkLevel,
+        verb: rtk_policy::LinkVerb,
+        retrieval: rtk_policy::RetrievalMode,
+    },
+    Webhook(WebhookKind),
+    Bridge(rtk_proto::BridgeMode),
+    Notify,
+}
+/// Kind vocabulary from §17.3 (no registration type is provided by a lower tier).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebhookKind {
+    Ping,
+    MemberDelivery,
+    Egress,
+    Ingest,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthorInput {
+    pub author: PrincipalId,
+    pub space: rtk_types::SpaceId,
+    pub message_policy: rtk_proto::DerivativePolicy,
+    pub kind: rtk_policy::DerivativeKind,
+    pub attachment: Option<rtk_types::RegistrationId>,
+    pub freshness: rtk_types::DurationMs,
+}
+
+/// Temporary, narrow metadata seam for the parallel `rtk-secrets` implementation.
+/// No secret value, policy token or caller-supplied successful verdict can enter this seam.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SecretInput {
+    pub handle: rtk_types::SecretHandleId,
+    pub recipients: BTreeMap<PrincipalId, SecretRecipient>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SecretRecipient {
+    pub mode: SecretMode,
+    pub uses: BTreeSet<rtk_types::UseClass>,
+    pub enforcement: rtk_types::EnforcementClass,
+    pub custodian: rtk_types::CustodianClass,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum SecretMode {
+    S1,
+    S2Bound,
+    S2Contained,
+    S3,
+}
+
+#[derive(Clone, Debug)]
+pub enum ActionKind {
+    Operation,
+    Send(rtk_wake::WakeRequest),
+    Link(rtk_policy::LinkRequest),
+    Webhook(rtk_delivery::EgressAuthorization),
+    Bridge {
+        authorization: rtk_delivery::BridgeAuthorization,
+        relay_sealed: bool,
+    },
+    Notify(rtk_delivery::NotifyAuthorization),
+    Secret(SecretInput),
+    Admission(Box<rtk_identity::AdmissionRequest>),
+    Template {
+        document: rtk_policy::TemplateDocument,
+        publisher_key: rtk_crypto::VerifyingKey,
+        rights: BTreeSet<Right>,
+        controller: rtk_policy::ControllerProfile,
+    },
+}
+
+/// The action's real evaluator inputs. Schemas/signatures are checked by the owning API;
+/// this crate does not parse command arguments. Class and stance come from the registry.
+#[derive(Clone, Debug)]
+pub struct Action {
+    pub operation: OperationRequest,
+    pub boundary: rtk_policy::Boundary,
+    pub recipients: BTreeMap<PrincipalId, RecipientAction>,
+    pub kind: ActionKind,
+    pub burn: Option<BurnInput>,
+    pub effect: EffectDeclaration,
+    pub approval: Option<ApprovalInput>,
+    pub registration: Option<RegistrationPreview>,
+    pub authors: Vec<AuthorInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecipientReport {
+    pub principal: PrincipalId,
+    pub decision: Decision,
+    pub consent_outcome: Option<Outcome>,
+    pub revealed_rule: Option<rtk_policy::RuleRef>,
+    pub wake: Option<rtk_wake::WakeGrant>,
+    pub notification: Option<rtk_wake::NotificationLevel>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AuthorReport {
+    pub author: PrincipalId,
+    pub verdict: Result<rtk_policy::DerivativeExportDecision, Outcome>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SecretReport {
+    pub requested: SecretInput,
+    pub recipients: BTreeMap<PrincipalId, Decision>,
+    pub reveal_equivalence: Decision,
+    /// `None` means not evaluated, never zero or unlimited.
+    pub aggregate_rate: Option<rtk_types::DurationMs>,
+    pub decision: Decision,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EffectReport {
+    pub classification: Result<EffectClassification, Outcome>,
+    pub approval_requirement: rtk_policy::ApprovalRequirement,
+    pub approval: Decision,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct PreflightReport {
+    pub snapshot_id: SnapshotId,
+    pub at: Timestamp,
+    pub source: SnapshotSource,
+    pub advisory: bool,
+    /// Conjunction of the required gates; wake downgrade is separate from message delivery.
+    pub decision: Decision,
+    pub authority: Decision,
+    pub label: rtk_labels::LabelDecision,
+    pub label_lines: rtk_labels::RenderedLabel,
+    pub history: LabelHistory,
+    pub destinations: PlaintextInventory,
+    pub recipients: Vec<RecipientReport>,
+    pub burn_conflicts: Vec<Outcome>,
+    pub effect: EffectReport,
+    pub action: Decision,
+    pub link: Option<Result<rtk_policy::LinkDecision, Outcome>>,
+    pub registration: Option<RegistrationPreview>,
+    pub authors: Vec<AuthorReport>,
+    pub secret: Option<SecretReport>,
+    pub template: Option<rtk_policy::TemplatePreview>,
+    pub combinations: rtk_labels::CombinationReport,
+    pub unavailable_guarantees: Vec<Result<rtk_labels::GuaranteeView, Outcome>>,
+}
+
+fn authority(
+    snapshot: &PolicySnapshot,
+    action: &Action,
+    operation: &OperationRequest,
+    consent: Option<&ConsentResult>,
+) -> Decision {
+    let a = &snapshot.authority;
+    let d = rtk_policy::effective_authority(&rtk_policy::AuthorityInput {
+        registry: &snapshot.registry,
+        principal: a.principal,
+        operation,
+        role_rights: &a.role_rights,
+        grants: &a.grants,
+        token: a.token.as_ref(),
+        inherited: &a.inherited,
+        restrictions: &a.restrictions,
+        member: a.member.as_ref(),
+        space_minimums: a.minimums.as_ref(),
+        consent,
+        revoked: a.revoked,
+        boundary: action.boundary,
+        now: snapshot.now,
+    });
+    Decision::from_outcome(d.outcome)
+}
+
+/// Pure composition; mutable wake APIs operate only on discarded local clones. The shared
+/// references expose no ability to spend, claim, consume approvals, read once or write journals.
+pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
+    let descriptor = snapshot.registry.resolve(&action.operation.op);
+    let mut declaration = action.effect;
+    declaration.class = Some(descriptor.effect_class);
+    declaration.stance = descriptor.e3_stance;
+    declaration.external_retention = descriptor
+        .external_retention_window
+        .unwrap_or(rtk_types::DurationMs::ZERO);
+    let classification =
+        rtk_delivery::classify_operation(Some(declaration)).map_err(|e| e.outcome());
+    let requirement = rtk_policy::ApprovalRequirement::for_operation(&descriptor);
+    let approval = evaluate_approval(snapshot, action, requirement);
+
+    // Recipient authority is evaluated below with that recipient's own published result.
+    let target_consent = action.operation.target.and_then(|id| {
+        action
+            .recipients
+            .get(&id)
+            .map(|r| recipient_consent(snapshot, id, r))
+    });
+    let authority = authority(snapshot, action, &action.operation, target_consent.as_ref());
+    let recipients = evaluate_recipients(snapshot, action);
+    let mut burn_conflicts = Vec::new();
+    if let Some(burn) = &action.burn {
+        push_error(
+            &mut burn_conflicts,
+            rtk_retention::policy::check_send(&burn.envelope, &burn.class, snapshot.now),
+        );
+        if let Some(contract) = burn.acceptance {
+            push_error(
+                &mut burn_conflicts,
+                contract.check(&burn.envelope, &burn.class, snapshot.now),
+            );
+        }
+        if let Some((reply, target)) = &burn.quote {
+            push_error(
+                &mut burn_conflicts,
+                rtk_retention::derivatives::check_quote_class(reply, target, &burn.envelope),
+            );
+        }
+        if let Some(expiry) = burn.secret_expiry {
+            push_error(
+                &mut burn_conflicts,
+                rtk_retention::policy::check_secret_expiry(&burn.envelope, snapshot.now, expiry),
+            );
+        }
+    }
+    let authors: Vec<_> = action
+        .authors
+        .iter()
+        .map(|a| AuthorReport {
+            author: a.author,
+            verdict: rtk_policy::evaluate_derivative_export_kind(
+                snapshot.now,
+                a.author,
+                a.space,
+                &a.message_policy,
+                &snapshot.projections,
+                a.kind.clone(),
+                a.attachment,
+                a.freshness,
+            )
+            .map_err(|e| e.outcome()),
+        })
+        .collect();
+    let (action_decision, link, secret, template) = evaluate_kind(snapshot, action);
+    let combinations = rtk_labels::combinations::validate(&snapshot.combinations);
+    let mut label = rtk_labels::labels::evaluate(&snapshot.labels.inputs, snapshot.now);
+    rtk_labels::combinations::apply_reductions(&mut label, &snapshot.combinations);
+    let label_lines = label.render_lines(
+        &snapshot.labels.history,
+        &snapshot.labels.inventory,
+        &snapshot.labels.exported_objects,
+    );
+    let unavailable_guarantees = evaluate_bounds(&snapshot.bounds, &snapshot.unmet_conditions);
+    let mut decision = authority.clone();
+    for recipient in &recipients {
+        decision.include(&recipient.decision);
+    }
+    for outcome in &burn_conflicts {
+        decision.include(&Decision::Refused(outcome.clone()));
+    }
+    if let Err(outcome) = &classification {
+        decision.include(&Decision::Refused(outcome.clone()));
+    }
+    decision.include(&approval);
+    decision.include(&action_decision);
+    // The preview names authors whose content would be withheld. Creating a registration
+    // does not require those authors to opt in; delivery authorization checks each crossing.
+    for violation in &combinations.prohibited {
+        decision.include(&Decision::Refused(violation.outcome.clone()));
+    }
+    // Availability is diagnostic, not an unrelated permission gate. Domain evaluators refuse
+    // only the bounds that the particular operation actually requires.
+    PreflightReport {
+        snapshot_id: snapshot.id,
+        at: snapshot.now,
+        source: snapshot.source,
+        advisory: true,
+        decision,
+        authority,
+        label,
+        label_lines,
+        history: snapshot.labels.history.clone(),
+        destinations: snapshot.labels.inventory.clone(),
+        recipients,
+        burn_conflicts,
+        effect: EffectReport {
+            classification,
+            approval_requirement: requirement,
+            approval,
+        },
+        action: action_decision,
+        link,
+        registration: action.registration.clone(),
+        authors,
+        secret,
+        template,
+        combinations,
+        unavailable_guarantees,
+    }
+}
+
+fn push_error<E: HasOutcome>(outcomes: &mut Vec<Outcome>, result: Result<(), E>) {
+    if let Err(error) = result {
+        let outcome = error.outcome();
+        if !outcomes.contains(&outcome) {
+            outcomes.push(outcome);
+        }
+    }
+}
+
+fn recipient_consent(
+    snapshot: &PolicySnapshot,
+    id: PrincipalId,
+    recipient: &RecipientAction,
+) -> ConsentResult {
+    let Some(policy) = snapshot.recipients.get(&id) else {
+        return ConsentResult::Unknown;
+    };
+    consent::evaluate(
+        snapshot.now,
+        policy.published.as_ref(),
+        recipient.action,
+        &recipient.world,
+        policy.kind,
+    )
+}
+
+fn evaluate_recipients(snapshot: &PolicySnapshot, action: &Action) -> Vec<RecipientReport> {
+    let mut budgets = snapshot.wake.budgets.clone();
+    let mut coalescer = snapshot.wake.coalescer.clone();
+    action
+        .recipients
+        .iter()
+        .map(|(id, r)| {
+            let consent = recipient_consent(snapshot, *id, r);
+            let consent_outcome = consent.sender_outcome(r.action);
+            let revealed_rule = match &consent {
+                ConsentResult::Deny { revealed_rule } => revealed_rule.clone(),
+                _ => None,
+            };
+            let mut operation = action.operation.clone();
+            operation.target = Some(*id);
+            let mut decision = authority(snapshot, action, &operation, Some(&consent));
+            // Never predict reach from an absent publication, including governance exemptions.
+            if matches!(consent, ConsentResult::Unknown) {
+                decision = Decision::Unknown(NotEvaluatedReason::UnpublishedConsent);
+            }
+            let mut wake = None;
+            let mut notification = None;
+            if decision == Decision::Allowed {
+                if let (ActionKind::Send(request), Some(policy)) =
+                    (&action.kind, snapshot.recipients.get(id))
+                {
+                    let wake_consent = consent::evaluate(
+                        snapshot.now,
+                        policy.published.as_ref(),
+                        ConsentAction::Wake,
+                        &r.world,
+                        policy.kind,
+                    );
+                    let ceiling = match wake_consent {
+                        ConsentResult::Allow { ceiling } => ceiling.unwrap_or(WakeLevel::Interrupt),
+                        _ => WakeLevel::None,
+                    };
+                    match rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
+                        now: snapshot.now,
+                        sender: snapshot.authority.principal,
+                        recipient: *id,
+                        request,
+                        rights: &snapshot.wake.rights,
+                        consent_ceiling: ceiling,
+                        quiet_hours_ceiling: policy.quiet_hours_ceiling,
+                        budgets: &mut budgets,
+                        coalescer: &mut coalescer,
+                        group: snapshot.wake.group,
+                        role: snapshot.wake.role.as_ref(),
+                        message_seq: snapshot.wake.message_seq,
+                        cycles: &snapshot.wake.cycles,
+                    }) {
+                        Ok(grant) => {
+                            let dispatched = rtk_wake::minimum_dispatch_level(
+                                grant.requested,
+                                Some(grant.granted),
+                                ceiling,
+                                policy.local_policy_ceiling,
+                                &snapshot.wake.rights,
+                                *id,
+                                snapshot.wake.message_seq,
+                            );
+                            let mut flags = r.flags;
+                            flags.mentioned &= consent::evaluate(
+                                snapshot.now,
+                                policy.published.as_ref(),
+                                ConsentAction::Mention,
+                                &r.world,
+                                policy.kind,
+                            )
+                            .is_allow();
+                            flags.replied_to &= consent::evaluate(
+                                snapshot.now,
+                                policy.published.as_ref(),
+                                ConsentAction::ReplyNotification,
+                                &r.world,
+                                policy.kind,
+                            )
+                            .is_allow();
+                            notification = Some(rtk_wake::notification_level(dispatched, flags));
+                            wake = Some(grant);
+                        }
+                        Err(e) => decision = Decision::Refused(e.outcome()),
+                    }
+                } else {
+                    notification = Some(rtk_wake::NotificationLevel::Delivered);
+                }
+            }
+            RecipientReport {
+                principal: *id,
+                decision,
+                consent_outcome,
+                revealed_rule,
+                wake,
+                notification,
+            }
+        })
+        .collect()
+}
+
+fn evaluate_approval(
+    snapshot: &PolicySnapshot,
+    action: &Action,
+    requirement: rtk_policy::ApprovalRequirement,
+) -> Decision {
+    if requirement.threshold == 0 && !requirement.human_required {
+        return Decision::Allowed;
+    }
+    let Some(input) = &action.approval else {
+        return Decision::Refused(if requirement.human_required {
+            Outcome::CeremonyRequired
+        } else {
+            Outcome::PolicyDenied
+        });
+    };
+    let mut context = input.context.clone();
+    context.op = action.operation.op.clone();
+    context.args = action.operation.args.clone();
+    context.threshold = context
+        .threshold
+        .max(usize::from(requirement.threshold))
+        .max(1);
+    context.human_required |= requirement.human_required;
+    let plan = snapshot
+        .approvals
+        .evaluate(&context, &input.candidates, snapshot.now);
+    let mut policy_context = input.policy_context;
+    policy_context.distinct_approvers = if plan.is_ok() {
+        requirement.threshold
+    } else {
+        0
+    };
+    let policy = rtk_policy::evaluate_approval(
+        requirement,
+        snapshot.authority.approval_profile,
+        policy_context,
+        &input.decision_digest,
+    );
+    match policy {
+        rtk_policy::ApprovalDecision::Approved => Decision::result(plan.map(|_| ())),
+        rtk_policy::ApprovalDecision::CeremonyRequired { .. } => {
+            Decision::Refused(Outcome::CeremonyRequired)
+        }
+        rtk_policy::ApprovalDecision::ObjectionWindow { .. } => {
+            Decision::Refused(Outcome::PolicyDenied)
+        }
+        rtk_policy::ApprovalDecision::SeparationRequired => {
+            Decision::Refused(Outcome::SeparationRequired)
+        }
+        rtk_policy::ApprovalDecision::Denied(error) => Decision::Refused(error.outcome()),
+    }
+}
+
+type KindResult = (
+    Decision,
+    Option<Result<rtk_policy::LinkDecision, Outcome>>,
+    Option<SecretReport>,
+    Option<rtk_policy::TemplatePreview>,
+);
+fn evaluate_kind(snapshot: &PolicySnapshot, action: &Action) -> KindResult {
+    let mut link = None;
+    let mut secret = None;
+    let mut template = None;
+    let decision = match &action.kind {
+        ActionKind::Operation | ActionKind::Send(_) => Decision::Allowed,
+        ActionKind::Link(request) => {
+            let mut request = request.clone();
+            request.now = snapshot.now;
+            let verdict =
+                rtk_policy::evaluate_link(&snapshot.registry, &request).map_err(|e| e.outcome());
+            let decision = match &verdict {
+                Ok(_) => Decision::Allowed,
+                Err(o) => Decision::Refused(o.clone()),
+            };
+            link = Some(verdict);
+            decision
+        }
+        ActionKind::Webhook(a) => match rtk_delivery::authorize_egress(a) {
+            rtk_delivery::AuthorizationDecision::Authorized => Decision::Allowed,
+            rtk_delivery::AuthorizationDecision::Deferred(o)
+            | rtk_delivery::AuthorizationDecision::Rejected(o) => Decision::Refused(o),
+        },
+        ActionKind::Bridge {
+            authorization,
+            relay_sealed,
+        } => match rtk_delivery::bridge_route(authorization, *relay_sealed) {
+            rtk_delivery::BridgeRoute::Content => Decision::Allowed,
+            rtk_delivery::BridgeRoute::NotBridged(o)
+            | rtk_delivery::BridgeRoute::Placeholder(o) => Decision::Refused(o),
+        },
+        ActionKind::Notify(a) => Decision::result(rtk_delivery::authorize_notify(a)),
+        ActionKind::Secret(input) => {
+            let unknown = Decision::Unknown(NotEvaluatedReason::SecretEvaluatorNotWired);
+            secret = Some(SecretReport {
+                requested: input.clone(),
+                recipients: input
+                    .recipients
+                    .keys()
+                    .map(|p| (*p, unknown.clone()))
+                    .collect(),
+                reveal_equivalence: unknown.clone(),
+                aggregate_rate: None,
+                decision: unknown.clone(),
+            });
+            unknown
+        }
+        ActionKind::Admission(request) => {
+            Decision::result(rtk_identity::validate_add_commit(request, snapshot.now).map(|_| ()))
+        }
+        ActionKind::Template {
+            document,
+            publisher_key,
+            rights,
+            controller,
+        } => {
+            let result = document.load(publisher_key, snapshot.now).and_then(|doc| {
+                doc.permits_member_rights(rights, *controller)?;
+                template = Some(doc.preview());
+                Ok(())
+            });
+            Decision::result(result)
+        }
+    };
+    (decision, link, secret, template)
+}
+
+/// Every affected guarantee comes from the labels registry; bounds and condition logic are
+/// never reimplemented here. Unknown condition names return the registry's typed failure.
+pub fn evaluate_bounds(
+    bounds: &Bounds,
+    unmet: &BTreeMap<String, BTreeSet<rtk_labels::ConditionId>>,
+) -> Vec<Result<rtk_labels::GuaranteeView, Outcome>> {
+    let mut ids: BTreeSet<String> = unmet.keys().cloned().collect();
+    ids.extend(
+        rtk_labels::guarantees::catalog()
+            .filter(|g| g.bounds.iter().any(|p| bounds.violated.contains(p)))
+            .map(|g| g.id.to_owned()),
+    );
+    let empty = BTreeSet::new();
+    ids.into_iter()
+        .map(|id| {
+            rtk_labels::guarantees::evaluate(&id, bounds, unmet.get(&id).unwrap_or(&empty), None)
+                .map_err(|e| e.outcome())
+        })
+        .collect()
+}
