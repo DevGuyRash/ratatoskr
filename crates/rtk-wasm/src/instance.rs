@@ -656,6 +656,8 @@ impl ExtensionInstance {
         };
         // Finish the allocation reservation on the old account before resetting spend.
         drop(swap_meter);
+        // All old invocations drained; the generation tag fences reused serials.
+        self.inner.next_handle.store(1, Ordering::Release);
         // No old invocations remain; the fresh generation owns fresh spend ceilings.
         {
             let mut account = self.inner.account.lock().map_err(|_| Error::Host)?;

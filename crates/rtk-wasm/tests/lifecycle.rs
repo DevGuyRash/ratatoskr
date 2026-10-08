@@ -445,6 +445,70 @@ fn stateless_swap_also_requires_a_healthy_candidate() {
 }
 
 #[test]
+fn handle_serials_restart_after_activation_and_rollback() {
+    for host in runtimes() {
+        for (create, cap) in [
+            ("buffer_new", Capability::Resources),
+            ("timer_new", Capability::Timer),
+        ] {
+            let wat = |health| {
+                format!(
+                    r#"(module
+                    (import "rtk" "{create}" (func $new (param i64 i64 i64) (result i64)))
+                    (import "rtk" "close" (func $close (param i64 i64 i64) (result i64)))
+                    (func (export "run") (result i32) (local $handle i64)
+                        i64.const 1 i64.const 0 i64.const 0 call $new local.tee $handle
+                        i64.const 0 i64.const 0 call $close drop
+                        local.get $handle i32.wrap_i64)
+                    (func (export "health_check") (result i32) i32.const {health}))"#
+                )
+            };
+            let m = manifest([cap.clone()]);
+            let instance = install(&*host, m.clone(), &wat(0), Budgets::default());
+            // Serials remain monotonic across invocations within each generation,
+            // even when resources are closed, and become reusable only after a swap.
+            for health in [0, 1] {
+                authorize(&instance, [cap.clone()]);
+                for serial in 1..=3 {
+                    assert_eq!(
+                        instance
+                            .invoke(scope(), InvocationInput::Empty)
+                            .unwrap()
+                            .value,
+                        serial
+                    );
+                }
+                let generation = instance.generation().unwrap();
+                let report = instance
+                    .hot_swap(
+                        compiled(&*host, m.clone(), &wat(health)),
+                        vec![],
+                        None,
+                        DurationMs::ZERO,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    report.generation,
+                    Generation(generation.0 + if health == 0 { 1 } else { 2 })
+                );
+                assert!(matches!(
+                    (health, report.status),
+                    (0, SwapStatus::Activated) | (1, SwapStatus::RolledBack { .. })
+                ));
+            }
+            authorize(&instance, [cap]);
+            assert_eq!(
+                instance
+                    .invoke(scope(), InvocationInput::Empty)
+                    .unwrap()
+                    .value,
+                1
+            );
+        }
+    }
+}
+
+#[test]
 fn swapped_guest_cannot_reuse_buffer_or_timer_handles_from_state() {
     for host in runtimes() {
         for (create, consume, cap) in [
@@ -467,6 +531,7 @@ fn swapped_guest_cannot_reuse_buffer_or_timer_handles_from_state() {
                         i32.const 0 i64.const 1 i64.const 0 i64.const 0 call $new i64.store
                         i64.const 0 i64.const 8 i64.const 0 call $write drop
                     else
+                        i64.const 1 i64.const 0 i64.const 0 call $new drop
                         i64.const 0 i64.const 0 i64.const 8 call $read drop
                         i32.const 0 i64.load i64.const 16 i64.const 1 call $use drop
                     end i32.const 0)

@@ -23,7 +23,7 @@ struct Entry {
 }
 
 /// A generation-scoped table. Dropping it aborts all resources of the invocation.
-/// The host uses a shared monotonic serial allocator across invocation tables.
+/// The host shares monotonic serials across invocation tables within a generation.
 pub(crate) struct HandleTable {
     instance: RegistrationId,
     generation: Generation,
