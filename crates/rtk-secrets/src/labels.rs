@@ -141,19 +141,17 @@ pub fn handle_panel(
         labels.push(WRITE_RESIDUAL.into());
     }
     if let Some(recovery) = evidence.recovery {
-        labels.push(format!(
-            "slot recovery bound {}; unevidenced live values {}",
-            recovery.probability, recovery.unevidenced_live_values
-        ));
+        labels.push(if recovery.guarantee_available {
+            format!("slot recovery bound {}; unevidenced live values {}", recovery.probability, recovery.unevidenced_live_values)
+        } else {
+            format!("Unavailable: slot recovery bound withdrawn; actual recovery estimate {}; unevidenced live values {}", recovery.probability, recovery.unevidenced_live_values)
+        });
         for (_, _, death) in &recovery.terms {
             match death {
                 crate::registry::Death::ProbeEvidenced => labels.push(PROBE_EVIDENCED.into()),
                 crate::registry::Death::ClaimedRevoked => labels.push(CLAIMED_REVOKED.into()),
                 _ => {}
             }
-        }
-        if !recovery.guarantee_available {
-            labels.push("Unavailable: slot recovery bound withdrawn".into());
         }
     }
     if let Some(version) = evidence.version {
@@ -319,19 +317,33 @@ pub fn non_independent_rotation(
 pub fn independent_replacement(
     name: &str,
     version: u64,
-    old_exponent: i64,
-    new_exponent: i64,
+    recovery: &crate::registry::Recovery,
 ) -> String {
-    fn exponent(n: i64) -> String {
-        if n < 0 {
-            format!("−{}", n.unsigned_abs())
-        } else {
-            n.to_string()
-        }
+    if !recovery.guarantee_available {
+        return format!("{name} (v{version}), independent; recovery bound unavailable.");
     }
+    let terms: Vec<_> = recovery
+        .terms
+        .iter()
+        .map(|(_, p, _)| {
+            if *p == 0.0 {
+                return "< 2^−1074".to_owned();
+            }
+            let exponent = p.log2();
+            if exponent < 0.0 {
+                format!("2^−{}", -exponent)
+            } else {
+                format!("2^{exponent}")
+            }
+        })
+        .collect();
+    let previous = if terms.len() > 1 {
+        "previous key unevidenced: "
+    } else {
+        ""
+    };
     format!(
-        "{name} (v{version}), independent; previous key unevidenced: recovery bound 2^{} + 2^{}.",
-        exponent(old_exponent),
-        exponent(new_exponent)
+        "{name} (v{version}), independent; {previous}recovery bound {}.",
+        terms.join(" + ")
     )
 }

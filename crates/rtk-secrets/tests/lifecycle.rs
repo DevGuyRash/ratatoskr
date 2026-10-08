@@ -62,6 +62,10 @@ fn anchored_registration_independent_replacement_and_death_evidence() {
     let recovery = r.recovery(SecretHandleId::from_bytes([1; 16]), now());
     assert_eq!(recovery.unevidenced_live_values, 2);
     assert_eq!(recovery.probability, 2f64.powi(-80) + 2f64.powi(-128));
+    assert_eq!(
+        independent_replacement("ak1", 3, &recovery),
+        "ak1 (v3), independent; previous key unevidenced: recovery bound 2^−80 + 2^−128."
+    );
     let mut third = registration(3);
     third.replaces = Some(VersionId([2; 16]));
     assert_eq!(
@@ -209,10 +213,6 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
         "ak1 (v2), lineage ℓ1: 48/48 spent, non-independent rotation."
     );
     assert_eq!(
-        independent_replacement("ak1", 3, -80, -128),
-        "ak1 (v3), independent; previous key unevidenced: recovery bound 2^−80 + 2^−128."
-    );
-    assert_eq!(
         l.register_non_independent(127)
             .unwrap_err()
             .outcome()
@@ -231,7 +231,7 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
         custody::CarryMode::S2Bound,
         path.custody,
         path.enforcement,
-        &operator_guarantee(0, 0, None),
+        &operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
         false,
         &HandleEvidence {
             adapters: Some(&adapters),
@@ -291,7 +291,7 @@ fn handle_panel_shows_issuance_and_death_residuals_and_mra4_words() {
         custody::CarryMode::S2Contained,
         path.custody,
         path.enforcement,
-        &operator_guarantee(0, 0, None),
+        &operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
         false,
         &evidence,
     );
@@ -336,7 +336,7 @@ fn handle_budget_is_for_selected_custodian_and_rates_count_unique_custodians() {
         custody::CarryMode::S2Bound,
         path.custody,
         path.enforcement,
-        &operator_guarantee(1, 1, None),
+        &operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
         false,
         &evidence,
     );
@@ -409,7 +409,7 @@ fn withdrawn_lineage_never_displays_the_old_charged_channel_guarantee() {
         custody::CarryMode::S2Bound,
         path.custody,
         path.enforcement,
-        &operator_guarantee(1, 1, None),
+        &operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
         false,
         &HandleEvidence::default(),
     );
@@ -457,7 +457,7 @@ fn handle_panel_uses_current_twin_and_adapter_quarantine_evidence() {
             custody::CarryMode::S2Bound,
             path.custody,
             path.enforcement,
-            &operator_guarantee(1, 1, None),
+            &operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
             false,
             &evidence,
         );
@@ -555,6 +555,10 @@ fn appendix_g_rotation_and_replacement_count_one_term_per_lineage() {
     let recovery = r.recovery(registration(1).slot, now());
     assert_eq!(recovery.unevidenced_live_values, 2);
     assert_eq!(recovery.probability, 2f64.powi(-80) + 2f64.powi(-128));
+    assert_eq!(
+        independent_replacement("ak1", 3, &recovery),
+        "ak1 (v3), independent; previous key unevidenced: recovery bound 2^−80 + 2^−128."
+    );
     for version in [VersionId([1; 16]), VersionId([2; 16])] {
         assert!(r.usable(version, now()).is_err());
         r.record_death(
@@ -721,4 +725,51 @@ fn probe_death_requires_authentication_all_pins_and_propagation() {
     let recovery = r.recovery(registration(1).slot, now());
     assert_eq!(recovery.unevidenced_live_values, 1);
     assert_eq!(recovery.terms[0].2, Death::ProbeEvidenced);
+}
+
+#[test]
+fn withdrawn_slot_panel_displays_actual_estimate_without_guarantee_label() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    let id = LineageId::from_bytes([1; 16]);
+    r.ledgers_mut()
+        .get_mut(&id)
+        .unwrap()
+        .revise_entropy_down(79)
+        .unwrap();
+    let recovery = r.recovery(registration(1).slot, now());
+    assert!(!recovery.guarantee_available);
+    let p = policy();
+    let state = machine::UseState::new(&p, now()).unwrap();
+    let path = recipient_path();
+    let panel = handle_panel(
+        "ak1".into(),
+        &p,
+        &state,
+        &r.ledgers()[&id],
+        custody::CarryMode::S2Bound,
+        path.custody,
+        path.enforcement,
+        &operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
+        false,
+        &HandleEvidence {
+            recovery: Some(&recovery),
+            ..Default::default()
+        },
+    );
+    assert!(
+        panel
+            .handle
+            .labels()
+            .iter()
+            .any(|s| s.starts_with("Unavailable: slot recovery bound withdrawn"))
+    );
+    assert!(
+        !panel
+            .handle
+            .labels()
+            .iter()
+            .any(|s| s.starts_with("slot recovery bound "))
+    );
 }

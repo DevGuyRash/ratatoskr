@@ -143,12 +143,12 @@ fn leases_fencing_rollback_and_counter_rebinding() {
     binding.rebind(next, true, None).unwrap();
     assert!(!binding.history_verified());
     assert!(matches!(
-        operator_guarantee(0, 0, None),
+        operator_guarantee(&VerifierState::new(set()).unwrap(), None, None),
         OperatorGuarantee::Unavailable(_)
     ));
-    assert_eq!(operator_guarantee(2, 3, None), OperatorGuarantee::Available);
+
     assert_eq!(
-        operator_guarantee(0, 0, Some(&e)),
+        operator_guarantee(&VerifierState::new(set()).unwrap(), None, Some(&e)),
         OperatorGuarantee::Available
     );
 }
@@ -223,4 +223,48 @@ fn verifier_membership_majority_counter_and_fence_checks_are_not_optional() {
     guard.require_fence(5).unwrap();
     guard.takeover(5, 6, true).unwrap();
     guard.require_fence(6).unwrap();
+}
+
+#[test]
+fn operator_label_counts_only_actual_current_independent_cosigners() {
+    let members = BTreeSet::from([principal(1), principal(2), principal(3)]);
+    let mut v = VerifierState::new(VerifierSet {
+        id: ConfigId([1; 32]),
+        members: members.clone(),
+        independent: members,
+        threshold: 2,
+        bootstrap: false,
+    })
+    .unwrap();
+    let mut q = QuorumEvidence {
+        epoch: v.epoch(),
+        command: [1; 32],
+        signers: BTreeSet::from([principal(1), principal(2)]),
+    };
+    assert_eq!(
+        operator_guarantee(&v, Some(&q), None),
+        OperatorGuarantee::Available
+    );
+    q.signers = BTreeSet::from([principal(1), principal(9)]);
+    assert!(matches!(
+        operator_guarantee(&v, Some(&q), None),
+        OperatorGuarantee::Unavailable(_)
+    ));
+    q.signers = BTreeSet::from([principal(1)]);
+    assert!(matches!(
+        operator_guarantee(&v, Some(&q), None),
+        OperatorGuarantee::Unavailable(_)
+    ));
+    q.signers = BTreeSet::from([principal(1), principal(2)]);
+    q.epoch.counter += 1;
+    assert!(matches!(
+        operator_guarantee(&v, Some(&q), None),
+        OperatorGuarantee::Unavailable(_)
+    ));
+    q.epoch = v.epoch();
+    v.observe_conflicting_anchor();
+    assert!(matches!(
+        operator_guarantee(&v, Some(&q), None),
+        OperatorGuarantee::Unavailable(_)
+    ));
 }

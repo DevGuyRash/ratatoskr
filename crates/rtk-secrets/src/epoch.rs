@@ -3,7 +3,7 @@
 //! Signature, attestation and witness validation are performed by the authority/KT driver.
 //! `QuorumEvidence` is their decision input, never a request field accepted from a cell.
 use crate::{AuthorizationId, ConfigId, CounterId, Error, ReleaseId, Result};
-use rtk_types::{Outcome, PrincipalId, Seq, Timestamp, defaults};
+use rtk_types::{Outcome, PrincipalId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -465,17 +465,18 @@ pub enum OperatorGuarantee {
     Unavailable(&'static str),
 }
 pub fn operator_guarantee(
-    independent_signers: u64,
-    independent_members: u64,
+    verifier: &VerifierState,
+    proof: Option<&QuorumEvidence>,
     counter: Option<&HardwareCounterEvidence>,
 ) -> OperatorGuarantee {
-    if defaults::check_v_quorum(
-        independent_signers,
-        independent_members,
-        counter.is_some_and(|c| c.qualifies()),
-    )
-    .is_ok()
-    {
+    let independent_quorum = proof.is_some_and(|p| {
+        verifier.check_quorum(Some(p), p.command).is_ok()
+            && verifier.transition.is_none()
+            && !verifier.set.independent.is_empty()
+            && p.signers.intersection(&verifier.set.independent).count()
+                > verifier.set.independent.len() / 2
+    });
+    if independent_quorum || counter.is_some_and(|c| c.qualifies()) {
         OperatorGuarantee::Available
     } else {
         OperatorGuarantee::Unavailable(
