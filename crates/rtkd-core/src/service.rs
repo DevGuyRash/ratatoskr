@@ -1,5 +1,6 @@
 //! Reviewable systemd/sysusers/tmpfiles output (§17.5). Generation is unprivileged; a system
-//! installer applies these files as root. Merely generating units never earns SC-2 or X2.
+//! installer is not built yet. Installation/uninstallation is gated with `capability-absent`;
+//! merely generating units never earns SC-2 or X2.
 use crate::{Error, Result, process::ProcessRole};
 use std::{
     collections::BTreeSet,
@@ -28,6 +29,18 @@ fn identity(role: ProcessRole) -> String {
     }
 }
 impl SystemInstall {
+    /// Privileged account creation, file installation and service activation are not built.
+    /// Refuse before modifying the requested root, including when called by root.
+    pub fn apply(&self, _root: &Path) -> Result<()> {
+        Err(Error::absent("system service installation is not built"))
+    }
+
+    /// No installation is claimed by this build, so it cannot safely identify an installation
+    /// to remove. Do not delete accounts, service units or state on a guessed ownership basis.
+    pub fn uninstall(&self, _root: &Path) -> Result<()> {
+        Err(Error::absent("system service uninstallation is not built"))
+    }
+
     pub fn generate(request: &SystemInstallRequest) -> Result<Self> {
         let executable = request
             .executable
@@ -82,7 +95,7 @@ impl SystemInstall {
                 ""
             };
             let text = format!(
-                "[Unit]\nDescription=Ratatoskr {}\n{dependencies}After=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser={user}\nGroup={user}\nExecStart={executable} {args}\nEnvironment=RTK_INSTALL_TYPE=system\nEnvironment=RTK_IPC_DIRECTORY=/run/{user}\nStateDirectory={user}\nStateDirectoryMode=0700\nRuntimeDirectory={user}\nRuntimeDirectoryMode=0711\nUMask=0077\nRestart=on-failure\nRestartSec=2s\nKillMode=control-group\nTimeoutStopSec=10s\nNoNewPrivileges=true\nCapabilityBoundingSet=\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\n[Install]\nWantedBy=multi-user.target\n",
+                "[Unit]\nDescription=Ratatoskr {}\n{dependencies}After=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser={user}\nGroup={user}\nExecStart={executable} {args}\nStateDirectory={user}\nStateDirectoryMode=0700\nRuntimeDirectory={user}\nRuntimeDirectoryMode=0711\nUMask=0077\nRestart=on-failure\nRestartSec=2s\nKillMode=control-group\nTimeoutStopSec=10s\nNoNewPrivileges=true\nCapabilityBoundingSet=\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\n[Install]\nWantedBy=multi-user.target\n",
                 role.name()
             );
             files.push(InstallFile {

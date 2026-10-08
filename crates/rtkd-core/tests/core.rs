@@ -314,7 +314,7 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
 }
 
 #[test]
-fn systemd_generation_provisions_separate_accounts_and_private_state_without_root() {
+fn systemd_generation_stages_text_and_installation_refuses_without_mutation() {
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("etc");
     let roles = vec![
@@ -334,6 +334,20 @@ fn systemd_generation_provisions_separate_accounts_and_private_state_without_roo
     .unwrap();
     let files = install.write(&target).unwrap();
     assert_eq!(files.len(), 10);
+    let root = directory.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("unrelated"), "preserved").unwrap();
+    for result in [install.apply(&root), install.uninstall(&root)] {
+        assert_eq!(
+            result.unwrap_err().outcome().to_string(),
+            "capability-absent"
+        );
+    }
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(root.join("unrelated")).unwrap(),
+        "preserved"
+    );
     let users = std::fs::read_to_string(target.join("sysusers.d/ratatoskr.conf")).unwrap();
     assert!(users.contains("u rtk-endpoint "));
     assert!(users.contains("u rtk-custodian "));
@@ -351,6 +365,10 @@ fn systemd_generation_provisions_separate_accounts_and_private_state_without_roo
         let text =
             std::fs::read_to_string(target.join(format!("systemd/system/rtkd-{name}.service")))
                 .unwrap();
+        assert!(
+            !text.contains("Environment="),
+            "no unused installation environment contract"
+        );
         for directive in [
             "NoNewPrivileges=true",
             "StateDirectoryMode=0700",
