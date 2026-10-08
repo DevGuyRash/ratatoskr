@@ -21,6 +21,8 @@ mod journal_sqlite;
 mod label_records;
 #[cfg(feature = "object-journal")]
 mod object_journal;
+#[cfg(feature = "object-journal")]
+mod object_qualification;
 mod primary_sqlite;
 mod restore;
 mod sqlite;
@@ -30,6 +32,8 @@ pub use journal_sqlite::SqliteJournalStore;
 pub use label_records::{LabelRecord, LabelRecordKind, LabelRecordStore};
 #[cfg(feature = "object-journal")]
 pub use object_journal::ObjectJournalStore;
+#[cfg(feature = "object-journal")]
+pub use object_qualification::{ObjectJournalDeployment, StoreResources};
 pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn};
 pub use restore::{
     EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, decide_restore,

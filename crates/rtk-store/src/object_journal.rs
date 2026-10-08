@@ -1,8 +1,8 @@
 //! Conditional S3 object protocol. rtk-net/rtk-broker supplies the pinned, no-redirect,
 //! no-proxy TLS client; rtk-custodian's AWS adapter supplies request signing. This crate
 //! constructs no outbound connections and stores no credentials. C3 deployment/retention
-//! evidence is owned by the broker's operator-statement verifier: until that hand-off is
-//! implemented this backend truthfully reports LocalOnly, never caller-asserted independence.
+//! facts come from the installation verifier; the qualified constructor checks C3 resource
+//! separation and durability, probes CAS and verifies compliance locks on every write.
 use crate::{
     AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
     Scope, SequencerLease, StoreError, StoreResult, encode_scope,
@@ -21,6 +21,7 @@ pub struct ObjectJournalStore<S> {
     client: Client,
     endpoint: String,
     sign: S,
+    retention_days: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
@@ -31,6 +32,7 @@ struct Object {
     status: StatusCode,
     tag: Option<String>,
     body: Vec<u8>,
+    headers: reqwest::header::HeaderMap,
 }
 
 impl<S, F> ObjectJournalStore<S>
@@ -39,8 +41,8 @@ where
     F: Future<Output = StoreResult<Request>> + Send,
 {
     /// Accepts the network owner's configured client and a custodian signing operation.
-    /// HTTPS and a real stale-ETag CAS probe are mandatory. Deployment independence cannot
-    /// be claimed by configuration flags; qualification remains LocalOnly pending C3 evidence.
+    /// HTTPS and a real stale-ETag CAS probe are mandatory. Without deployment evidence
+    /// this constructor remains LocalOnly; use `new_independent` for a C3 journal.
     pub async fn new(client: Client, endpoint: &str, sign: S) -> StoreResult<Self> {
         let url = reqwest::Url::parse(endpoint).map_err(|e| StoreError::Invalid(e.to_string()))?;
         if url.scheme() != "https"
@@ -58,6 +60,7 @@ where
             client,
             endpoint: endpoint.trim_end_matches('/').into(),
             sign,
+            retention_days: None,
         };
         // The probe has its own permanent reserved key; it is never a journal entry.
         let mut old = store
@@ -120,6 +123,45 @@ where
         }
         Ok(store)
     }
+    /// Installation supplies observed resource identities and the provider's synchronous
+    /// acknowledgement contract. Unknown topology cannot qualify. Actual retained versions
+    /// are checked here and on every write, including mutable head/registry versions.
+    pub async fn new_independent(
+        client: Client,
+        endpoint: &str,
+        sign: S,
+        deployment: crate::ObjectJournalDeployment,
+    ) -> StoreResult<Self> {
+        deployment.validate()?;
+        let mut store = Self::new(client, endpoint, sign).await?;
+        store.retention_days = Some(deployment.compliance_retention_days);
+        let old = store
+            .request(Method::GET, "_rtk_retention_probe", None, None)
+            .await?;
+        let condition = if old.status == StatusCode::NOT_FOUND {
+            ("if-none-match", "*".into())
+        } else if old.status.is_success() {
+            (
+                "if-match",
+                old.tag
+                    .ok_or_else(|| StoreError::Invalid("retention probe missing ETag".into()))?,
+            )
+        } else {
+            return Err(StoreError::Unavailable);
+        };
+        let result = store
+            .request(
+                Method::PUT,
+                "_rtk_retention_probe",
+                Some(vec![0]),
+                Some(condition),
+            )
+            .await?;
+        if !result.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(store)
+    }
     fn key(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
         Ok(format!("{}/{}", hex(&encode_scope(scope)?), suffix))
     }
@@ -135,10 +177,31 @@ where
                 "object body exceeds journal limit".into(),
             ));
         }
+        let retain_until = if method == Method::PUT {
+            self.retention_days
+                .map(|days| {
+                    time::OffsetDateTime::now_utc()
+                        .checked_add(time::Duration::days(days as i64))
+                        .ok_or_else(|| StoreError::Invalid("object retention date overflow".into()))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let mut builder = self
             .client
             .request(method, format!("{}/{key}", self.endpoint))
             .timeout(Duration::from_secs(10));
+        if let Some(until) = retain_until {
+            builder = builder
+                .header("x-amz-object-lock-mode", "COMPLIANCE")
+                .header(
+                    "x-amz-object-lock-retain-until-date",
+                    until
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .map_err(|e| StoreError::Invalid(e.to_string()))?,
+                );
+        }
         if let Some(body) = body {
             builder = builder.body(body);
         }
@@ -190,6 +253,7 @@ where
             ));
         }
         let status = response.status();
+        let response_headers = response.headers().clone();
         let tag = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -209,7 +273,43 @@ where
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(Object { status, tag, body })
+        if status.is_success()
+            && let Some(until) = retain_until
+        {
+            // GET exposes the retention of the stored version (PUT need not echo it).
+            let stored = Box::pin(self.request(Method::GET, key, None, None)).await?;
+            let version = stored
+                .headers
+                .get("x-amz-version-id")
+                .and_then(|v| v.to_str().ok());
+            let mode = stored
+                .headers
+                .get("x-amz-object-lock-mode")
+                .and_then(|v| v.to_str().ok());
+            let retained = stored
+                .headers
+                .get("x-amz-object-lock-retain-until-date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
+            if !stored.status.is_success()
+                || version.is_none_or(|v| v.is_empty() || v == "null")
+                || mode != Some("COMPLIANCE")
+                || retained.is_none_or(|v| v < until)
+            {
+                return Err(StoreError::Invalid(
+                    "object store did not retain a compliance-locked version".into(),
+                ));
+            }
+        }
+        Ok(Object {
+            status,
+            tag,
+            body,
+            headers: response_headers,
+        })
     }
     async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
         let object = self
@@ -474,7 +574,13 @@ where
         Ok(AppendOutcome::Committed(entry.head()))
     }
     fn qualification(&self) -> Qualification {
-        Qualification::LocalOnly
+        if self.retention_days.is_some() {
+            Qualification::Independent {
+                kind: crate::IndependentKind::ObjectStore,
+            }
+        } else {
+            Qualification::LocalOnly
+        }
     }
 }
 fn encode<T: Serialize>(value: &T) -> StoreResult<Vec<u8>> {

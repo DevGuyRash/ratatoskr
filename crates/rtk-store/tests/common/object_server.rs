@@ -1,0 +1,219 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+type ObjectRecord = (Vec<u8>, String);
+type Objects = HashMap<String, ObjectRecord>;
+
+#[derive(Clone, Default)]
+pub struct FakeStore {
+    pub objects: Arc<Mutex<Objects>>,
+    next_tag: Arc<Mutex<u64>>,
+    pub ignore_cas: Arc<std::sync::atomic::AtomicBool>,
+    pub ignore_absence: Arc<std::sync::atomic::AtomicBool>,
+    pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
+    retention: Arc<Mutex<HashMap<String, (String, String)>>>,
+}
+
+pub async fn fake_s3() -> (
+    String,
+    FakeStore,
+    tokio::task::JoinHandle<()>,
+    reqwest::Client,
+) {
+    let ca = rtk_testkit::TestCa::new();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(ca.client_config())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let store = FakeStore::default();
+    let state = store.clone();
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            while connections.try_join_next().is_some() {}
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let state = state.clone();
+            let acceptor = acceptor.clone();
+            connections.spawn(async move {
+                let Ok(mut socket) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let (head, body_prefix) = loop {
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break (request[..index].to_vec(), request[index + 4..].to_vec());
+                    }
+                    if request.len() > 64 * 1024 {
+                        return;
+                    }
+                };
+                let text = String::from_utf8_lossy(&head);
+                let mut lines = text.lines();
+                let Some(request_line) = lines.next() else {
+                    return;
+                };
+                let mut fields = request_line.split_whitespace();
+                let method = fields.next().unwrap_or("");
+                let path = fields.next().unwrap_or("").to_owned();
+                let mut authorization = String::new();
+                let mut content_length = 0_usize;
+                let mut if_match = None;
+                let mut if_none_match = false;
+                let mut lock_mode = None;
+                let mut lock_until = None;
+                for line in lines {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("x-amz-object-lock-mode") {
+                            lock_mode = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("x-amz-object-lock-retain-until-date") {
+                            lock_until = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("authorization") {
+                            authorization = value.trim().to_owned();
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        } else if name.eq_ignore_ascii_case("if-match") {
+                            if_match = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("if-none-match") {
+                            if_none_match = value.trim() == "*";
+                        }
+                    }
+                }
+                let mut body = body_prefix;
+                while body.len() < content_length {
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        return;
+                    }
+                    body.extend_from_slice(&buffer[..count]);
+                }
+                assert_eq!(
+                    authorization,
+                    auth(method, &path, &body),
+                    "authenticated request bytes"
+                );
+                let (status, response_body, tag) = {
+                    let mut objects = state.objects.lock().unwrap();
+                    let mut response_body = Vec::new();
+                    let mut tag = None;
+                    let status = match method {
+                        "GET" => {
+                            if let Some((value, current_tag)) = objects.get(&path) {
+                                response_body = value.clone();
+                                tag = Some(current_tag.clone());
+                                "200 OK"
+                            } else {
+                                "404 Not Found"
+                            }
+                        }
+                        "PUT" => {
+                            let existing = objects.get(&path).cloned();
+                            let allowed = if if_none_match {
+                                existing.is_none()
+                            } else {
+                                if_match.as_deref()
+                                    == existing.as_ref().map(|(_, tag)| tag.as_str())
+                            };
+                            let allowed = allowed
+                                || (if_match.is_some()
+                                    && state.ignore_cas.load(std::sync::atomic::Ordering::SeqCst));
+                            let allowed =
+                                allowed && !(path.contains("/dedup/") && if_match.is_some());
+                            let allowed = allowed
+                                || (if_none_match
+                                    && state
+                                        .ignore_absence
+                                        .load(std::sync::atomic::Ordering::SeqCst));
+                            if !allowed {
+                                "412 Precondition Failed"
+                            } else {
+                                let mut counter = state.next_tag.lock().unwrap();
+                                *counter += 1;
+                                let new_tag = format!("\"{}\"", *counter);
+                                objects.insert(path.clone(), (body, new_tag.clone()));
+                                if !state.ignore_retention.load(std::sync::atomic::Ordering::SeqCst) && let (Some(mode),Some(until)) = (lock_mode,lock_until) {
+                                    state.retention.lock().unwrap().insert(path.clone(), (mode,until));
+                                }
+                                tag = Some(new_tag);
+                                "200 OK"
+                            }
+                        }
+                        _ => "405 Method Not Allowed",
+                    };
+                    (status, response_body, tag)
+                };
+                let mut response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    response_body.len()
+                );
+                if let Some(tag) = tag {
+                    response.push_str(&format!("ETag: {tag}\r\n"));
+                }
+                if let Some((mode,until)) = state.retention.lock().unwrap().get(&path) {
+                    response.push_str(&format!("x-amz-version-id: retained-version\r\nx-amz-object-lock-mode: {mode}\r\nx-amz-object-lock-retain-until-date: {until}\r\n"));
+                }
+                response.push_str("\r\n");
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all(&response_body).await;
+            });
+        }
+    });
+    (format!("https://{}", address), store, task, client)
+}
+
+fn auth(method: &str, path: &str, body: &[u8]) -> String {
+    let mut bytes = method.as_bytes().to_vec();
+    bytes.extend_from_slice(path.as_bytes());
+    bytes.extend_from_slice(body);
+    let mac = rtk_crypto::hmac_sha256(b"test-only-custodian-key", &bytes);
+    format!(
+        "RTK-Test-HMAC {}",
+        mac.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+pub fn sign(
+    mut request: reqwest::Request,
+) -> std::future::Ready<rtk_store::StoreResult<reqwest::Request>> {
+    let signature = auth(
+        request.method().as_str(),
+        request.url().path(),
+        request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .unwrap_or_default(),
+    );
+    request
+        .headers_mut()
+        .insert(reqwest::header::AUTHORIZATION, signature.parse().unwrap());
+    std::future::ready(Ok(request))
+}
+
+pub fn deployment() -> rtk_store::ObjectJournalDeployment {
+    let resources = |name: &str| rtk_store::StoreResources {
+        storage: [format!("{name}-storage")].into(),
+        credentials: [format!("{name}-role")].into(),
+        backup_repositories: [format!("{name}-backup")].into(),
+    };
+    rtk_store::ObjectJournalDeployment {
+        primary: resources("primary"),
+        journal: resources("journal"),
+        synchronous_ack_domains: ["region-a".into(), "region-b".into()].into(),
+        backup_retention_days: 30,
+        compliance_retention_days: 37,
+    }
+}
