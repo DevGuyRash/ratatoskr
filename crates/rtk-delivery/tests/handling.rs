@@ -319,3 +319,47 @@ fn a_recorded_burn_never_retries_or_redrives_and_unknown_effects_stay_unknown() 
         }
     }
 }
+
+#[test]
+fn a_hung_handler_reports_its_deadline_without_permitting_a_second_attempt() {
+    let mut item = delivery(EffectClass::E3, Some(r(1)), m(1));
+    item.deadline = t(10);
+    let policy = RetryPolicy::webhook(10, 10).unwrap();
+    let mut queue = DeliveryQueue::new(policy, 2).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    queue.begin(m(1), &allowed(&item), t(2)).unwrap();
+    let mut queue =
+        DeliveryQueue::from_stored(policy, 2, [queue.entry(m(1)).unwrap().clone()]).unwrap();
+    assert_eq!(queue.next_ready(t(10)), None);
+    assert_eq!(
+        queue.entry(m(1)).unwrap().outcome(),
+        Some(&Outcome::TimedOut)
+    );
+    assert_eq!(queue.entry(m(1)).unwrap().state(), DeliveryState::Handling);
+    assert_eq!(
+        queue
+            .begin(m(1), &allowed(&item), t(10))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        queue
+            .redrive(m(1), RedriveMode::Manual, &allowed(&item), t(10))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    queue
+        .failed(
+            m(1),
+            Outcome::OutcomeUnknown { reason: None },
+            t(11),
+            &mut SeededRng::from_u64(1),
+        )
+        .unwrap();
+    assert_eq!(
+        queue.entry(m(1)).unwrap().outcome(),
+        Some(&Outcome::OutcomeUnknown { reason: None })
+    );
+}

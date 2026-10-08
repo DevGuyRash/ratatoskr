@@ -202,10 +202,16 @@ impl DeliveryQueue {
         self.entries.get(&message)
     }
     /// Expire waiting rows and select a due message, skipping poison, DLQ and in-flight work.
-    /// Commit these timeout records even when no message is ready.
+    /// A hung handler reports its deadline but stays held until its result is recovered, so a
+    /// timeout cannot authorize a concurrent retry. Commit timeout records even with no ready item.
     pub fn next_ready(&mut self, now: Timestamp) -> Option<MessageRef> {
-        for entry in self.entries.values_mut().filter(|entry| entry.waiting()) {
-            if entry.deadline(self.policy, now).is_err() && now >= entry.started_at {
+        for entry in self.entries.values_mut() {
+            if entry.state == DeliveryState::Handling && now >= entry.item.deadline {
+                entry.outcome = Some(Outcome::TimedOut);
+            } else if entry.waiting()
+                && entry.deadline(self.policy, now).is_err()
+                && now >= entry.started_at
+            {
                 entry.letter(Outcome::TimedOut, now);
             }
         }
@@ -229,6 +235,7 @@ impl DeliveryQueue {
         checks.check(entry.item.effect)?;
         entry.next_at = now;
         entry.state = DeliveryState::Handling;
+        entry.outcome = None;
         Ok(())
     }
     /// Records successful message handling, not the success of an external effect.
