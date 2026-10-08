@@ -275,14 +275,13 @@ impl OperationSpec {
             (self.request)(&mut g)
         };
         let mut root = serde_json::to_value(body).expect("schema is JSON");
-        if !response {
-            if let Some(name) = root
+        if !response
+            && let Some(name) = root
                 .get("$ref")
                 .and_then(Value::as_str)
                 .and_then(|r| r.strip_prefix("#/$defs/"))
-            {
-                root = g.definitions()[name].clone();
-            }
+        {
+            root = g.definitions()[name].clone();
         }
         root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
         root["$id"] = json!(format!(
