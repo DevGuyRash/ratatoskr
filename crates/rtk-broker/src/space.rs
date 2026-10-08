@@ -2281,6 +2281,9 @@ async fn fanout_task<P, J>(
                 subscribers.retain(|_, (recipient, _)| recipient.device != device);
             }
             Fanout::Item(committed) => {
+                // A slow fan-out (tests slow it here) backs accepted messages up against the
+                // space's queue limit, past which senders get `overloaded` (§15.2).
+                let _ = rtk_env::failpoint!("broker.before_fanout");
                 let item = match sign_item(&shared, space, *committed).await {
                     Ok(item) => Arc::new(item),
                     Err(error) => {

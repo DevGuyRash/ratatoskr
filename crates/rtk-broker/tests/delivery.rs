@@ -22,6 +22,7 @@ on_both! {
     concurrent_senders_get_one_gap_free_order_per_space => concurrent_senders;
     a_message_to_a_large_space_is_stored_once => store_once_fan_out;
     attachments_move_as_encrypted_chunks => attachments;
+    a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
 }
 
 /// Two authenticated clients interleave sends; both see one order, the broker's, with every
@@ -712,4 +713,80 @@ async fn attachments(env: Env) {
     outsider.close().await;
     alice.close().await;
     broker.stop().await;
+}
+
+/// Fan-out amplification is bounded (SEC-15.2-FANOUT-COALESCE): a broker process whose fan-out
+/// is slowed (a failpoint) holds at most its space queue limit of accepted messages awaiting
+/// fan-out; a burst from four senders into a space with subscribed members past that limit gets
+/// typed `overloaded` with the configured delay, the senders retry with the same idempotency
+/// key, and every message is sequenced once and reaches every member in order.
+async fn fan_out_limit(env: Env) {
+    let config = write_config(
+        &env,
+        &env.path("state"),
+        "space_queue_limit = 2\nretry_after_ms = 20\n",
+    );
+    let process = Process::spawn(&config, Some("broker.before_fanout=sleep(15)"), false).await;
+    let owner_id = env.org.identity();
+    let mut owner = Client::connect(process.addr, &env.ca, &owner_id).await;
+    let mut members = Vec::new();
+    for _ in 0..3 {
+        members.push(Client::connect(process.addr, &env.ca, &env.org.identity()).await);
+    }
+    let mut senders = Vec::new();
+    for _ in 0..4 {
+        senders.push(Client::connect(process.addr, &env.ca, &env.org.identity()).await);
+    }
+    let mut everyone: Vec<&mut Client> = members.iter_mut().chain(senders.iter_mut()).collect();
+    let (space, added) = space_with(&mut owner, &mut everyone).await;
+
+    const PER_SENDER: usize = 10;
+    let mut tasks = tokio::task::JoinSet::new();
+    for (n, mut sender) in senders.into_iter().enumerate() {
+        tasks.spawn(async move {
+            let mut overloaded = Vec::new();
+            for i in 0..PER_SENDER {
+                let body = format!("{n}:{i}").into_bytes();
+                let message = message(&sender.id, space, 1, &Spec::text(), &body);
+                loop {
+                    let reply = sender.call(&message).await;
+                    if let Some(delay) = retry_after(&reply) {
+                        overloaded.push(delay);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay.as_millis()))
+                            .await;
+                        continue;
+                    }
+                    open_or_refusal::<SendAccepted>(&reply).unwrap();
+                    break;
+                }
+            }
+            (sender, overloaded)
+        });
+    }
+    let mut overloaded = Vec::new();
+    let mut done = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        let (sender, refusals) = result.unwrap();
+        overloaded.extend(refusals);
+        done.push(sender);
+    }
+    assert!(!overloaded.is_empty(), "the burst met the fan-out limit");
+    assert!(
+        overloaded
+            .iter()
+            .all(|delay| *delay == DurationMs::from_millis(20))
+    );
+    let total = 4 * PER_SENDER as u64;
+    let expected: Vec<u64> = (added + 1..=added + total).collect();
+    for member in &mut members {
+        let got = items_through(member, added + total, WAIT).await;
+        let messages: Vec<Item> = got.into_iter().filter(|item| item.seq() > added).collect();
+        let seqs: Vec<u64> = messages.iter().map(Item::seq).collect();
+        assert_eq!(seqs, expected, "every message once, in order");
+    }
+    for client in done.into_iter().chain(members) {
+        client.close().await;
+    }
+    owner.close().await;
+    process.stop().await;
 }
