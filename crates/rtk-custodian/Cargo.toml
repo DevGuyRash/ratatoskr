@@ -79,5 +79,9 @@ bytes.workspace = true
 name = "http_use"
 required-features = ["adapter-reference"]
 
+[[test]]
+name = "crypto"
+required-features = ["adapter-crypto", "adapter-decrypt"]
+
 [lints]
 workspace = true
