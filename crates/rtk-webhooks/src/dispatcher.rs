@@ -42,7 +42,7 @@ pub struct Authorization {
     pub host_operated_sink: bool,
 }
 /// Stable non-secret observation to seal as outcome details. A 2xx acknowledges receipt only.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Observation {
     pub status: Option<u16>,
     pub first_byte_written: bool,
@@ -90,6 +90,7 @@ impl Executor {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PendingOutcome {
     observation: Observation,
     withheld: bool,
@@ -162,6 +163,47 @@ impl DeliveryJob {
             queued: now,
             pending_outcome: None,
         })
+    }
+    /// Persist atomically in the private authenticated endpoint outbox; contains plaintext.
+    pub fn snapshot(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let event = self.event.snapshot()?;
+        let machine = self.machine.snapshot()?;
+        rtk_codec::to_vec(&(
+            self.registration,
+            self.generation,
+            self.request,
+            self.signing_generation,
+            event.as_slice(),
+            machine,
+            self.queued,
+            &self.pending_outcome,
+        ))
+        .map(Zeroizing::new)
+        .map_err(|_| Error::malformed("job snapshot"))
+    }
+    /// Restore a trusted outbox checkpoint and the payload digest from authenticated storage.
+    /// Replay newer independent journal records before use. A Calling job without a saved
+    /// observation requires `recover`; it cannot resend through `attempt`.
+    pub fn restore(registration: &Registration, snapshot: &[u8], digest: [u8; 32]) -> Result<Self> {
+        let (id, generation, request, signing_generation, bytes, machine, queued, pending_outcome):
+            (RegistrationId, Generation, RequestId, Generation, Vec<u8>, Vec<u8>, Timestamp, Option<PendingOutcome>) =
+            rtk_codec::from_slice_with_limits(snapshot, rtk_codec::Limits {
+                max_size: 6 * 1024 * 1024, max_depth: 64, max_seq_len: 2 * 1024 * 1024,
+            }).map_err(|_| Error::malformed("job snapshot"))?;
+        let bytes = Zeroizing::new(bytes);
+        let event = FrozenEvent::restore(&bytes, digest)?;
+        let mut job = Self::new(registration, event, request, signing_generation, queued)?;
+        let machine = OutboundMachine::restore(&machine)?;
+        if id != job.registration
+            || generation != job.generation
+            || machine.event_id() != job.machine.event_id()
+            || machine.effect().classification() != job.machine.effect().classification()
+        {
+            return Err(Error::new(Outcome::HeaderMismatch, "job snapshot binding"));
+        }
+        job.machine = machine;
+        job.pending_outcome = pending_outcome;
+        Ok(job)
     }
     pub fn event(&self) -> &FrozenEvent {
         &self.event
@@ -459,6 +501,8 @@ impl Dispatcher {
                     .await;
             }
         };
+        // The durable Calling checkpoint closes the crash window before any request byte.
+        host.save(job).await?;
         let progress = SendProgress::default();
         let limits = if job.event.kind() == PayloadKind::Ping {
             Limits::ping()

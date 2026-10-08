@@ -468,7 +468,7 @@ impl Host for TestHost {
         tx.put(
             StateTable::Registers,
             DedupKey(*job.machine().event_id().as_bytes()),
-            rtk_codec::to_vec(&(job.machine().state(), job.machine().next_attempt_at())).unwrap(),
+            job.snapshot()?.to_vec(),
         )
         .await
         .map_err(store_error)?;

@@ -891,7 +891,11 @@ async fn e2_lookup_and_named_reconciliation_preserve_identity() {
             .await
             .unwrap();
         assert_eq!(job.machine().state(), state);
+        let snapshot = job.snapshot().unwrap();
+        job = dispatcher::DeliveryJob::restore(&reg, &snapshot, job.event().digest()).unwrap();
+        assert_eq!(job.machine().state(), state);
         if state == OutboundState::Queued {
+            assert_eq!(job.machine().effect().attempt_epoch(), 1);
             let original = job.event().bytes().to_vec();
             f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
             f.clock.advance(DurationMs::from_mins(1));
@@ -1120,6 +1124,8 @@ async fn observed_success_survives_local_outcome_failures_without_resending() {
             .await
             .is_err()
     );
+    let snapshot = job.snapshot().unwrap();
+    job = dispatcher::DeliveryJob::restore(&reg, &snapshot, job.event().digest()).unwrap();
     f.host.details_unavailable.store(false, Ordering::SeqCst);
     f.host
         .fail_current_after_details
@@ -1220,5 +1226,90 @@ async fn burn_after_connect_prevents_the_first_request_byte() {
     assert_eq!(
         job.machine().disclosure_state(),
         Some(rtk_proto::DisclosureState::Rejected)
+    );
+}
+
+#[tokio::test]
+async fn restart_preserves_backoff_and_the_original_redrive_deadline() {
+    let f = Fixture::new().await;
+    let mut reg = f.registration(registration::Kind::Ping, 1).await;
+    let mut signing = keys();
+    let mut job = f.job(&reg, 1, &mut signing).await;
+    let original = job.event().bytes().to_vec();
+    let mut rng = rtk_crypto::SeededRng::from_u64(7);
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
+    for failure in 1..=3 {
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &signing,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng,
+            )
+            .await
+            .unwrap();
+        let due = job.machine().next_attempt_at();
+        assert!(
+            due.unwrap().saturating_since(f.clock.now())
+                <= DurationMs::from_secs(5 * (1 << (failure - 1)))
+        );
+        let mut tx = f
+            .host
+            .primary
+            .sequenced(space(), f.host.lease)
+            .await
+            .unwrap();
+        let stored = tx
+            .get(
+                rtk_store::StateTable::Registers,
+                rtk_proto::DedupKey(*job.machine().event_id().as_bytes()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        job = dispatcher::DeliveryJob::restore(&reg, &stored, job.event().digest()).unwrap();
+        assert_eq!(job.machine().failures(), failure);
+        assert_eq!(job.machine().next_attempt_at(), due);
+        assert_eq!(job.event().bytes(), original);
+        f.clock.advance(DurationMs::from_mins(1));
+    }
+    f.clock
+        .set(common::now().saturating_add(defaults::RETRY_HORIZON));
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &signing,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    let dlq = job.machine().dead_lettered_at().unwrap();
+    let snapshot = job.snapshot().unwrap();
+    f.clock.set(dlq.saturating_add(DurationMs::from_days(6)));
+    f.challenge(&mut reg).await;
+    let mut day6 = dispatcher::DeliveryJob::restore(&reg, &snapshot, job.event().digest()).unwrap();
+    f.dispatcher
+        .redrive(&mut day6, &reg, &f.host)
+        .await
+        .unwrap();
+    assert_eq!(day6.event().id(), job.event().id());
+    assert_eq!(day6.machine().dead_lettered_at(), Some(dlq));
+    f.clock.set(dlq.saturating_add(DurationMs::from_days(8)));
+    let mut day8 = dispatcher::DeliveryJob::restore(&reg, &snapshot, job.event().digest()).unwrap();
+    assert_eq!(
+        f.dispatcher
+            .redrive(&mut day8, &reg, &f.host)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::ExpiredUndelivered
     );
 }
