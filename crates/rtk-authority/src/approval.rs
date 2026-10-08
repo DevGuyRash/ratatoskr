@@ -306,7 +306,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(Error::Refused(Outcome::SeparationRequired));
         }
-        confirmation.verify(&public)?;
+        if proposal.class == CeremonyClass::HumanApproval {
+            let set = self.device_set(&human)?.ok_or_else(denied)?;
+            rtk_identity::require_human_separation(
+                Some(confirmation),
+                Some(&set),
+                proposal,
+                rendered,
+            )?;
+        } else {
+            confirmation.verify(&public)?;
+        }
         if principal != proposal.principal
             || c.proposal != proposal.id
             || c.class != proposal.class

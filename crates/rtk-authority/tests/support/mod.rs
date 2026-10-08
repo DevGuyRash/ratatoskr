@@ -241,6 +241,7 @@ impl Fixture {
             EnrollmentMode::OrgManaged
         };
         let command = self.command(IssueTicket {
+            admitting_device: None,
             plan: plan.clone(),
             mode,
             lifetime: DurationMs::from_hours(1),

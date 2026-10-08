@@ -109,6 +109,7 @@ async fn added_device_can_veto_reidentification_and_blocks_new_ticket() {
                     nonce: [50; 16],
                     expiry: f.clock.now().saturating_add(DurationMs::from_hours(1)),
                     request: IssueTicket {
+                        admitting_device: None,
                         plan: attack_plan.clone(),
                         mode: rtk_identity::EnrollmentMode::AgentTicket,
                         lifetime: DurationMs::from_hours(1),

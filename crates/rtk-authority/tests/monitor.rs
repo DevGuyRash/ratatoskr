@@ -21,6 +21,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let ticket = a
         .issue_ticket(
             f.command(IssueTicket {
+                admitting_device: None,
                 plan: plan.clone(),
                 mode: rtk_identity::EnrollmentMode::HumanFirstDevice,
                 lifetime: DurationMs::from_hours(1),

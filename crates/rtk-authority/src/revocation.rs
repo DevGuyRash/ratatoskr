@@ -286,6 +286,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .await?,
         );
         let record = TicketRecord {
+            admitting_device: None,
             ticket,
             plan: request.replacement,
         };

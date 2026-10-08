@@ -128,6 +128,7 @@ impl HumanEnrollment {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueTicket {
+    pub admitting_device: Option<DeviceId>,
     pub plan: EnrollmentPlan,
     pub mode: EnrollmentMode,
     pub lifetime: DurationMs,
@@ -152,6 +153,7 @@ pub struct IssuedTicket {
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TicketRecord {
+    pub admitting_device: Option<DeviceId>,
     pub ticket: EnrollmentTicket,
     pub plan: EnrollmentPlan,
 }
@@ -164,6 +166,7 @@ pub struct EnrollmentResult {
 /// Authoritative state, retaining signed admission evidence and revocation tombstones.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalRecord {
+    pub authority_certificate: IdentityAuthorityKeyCertificate,
     pub enrollment: EnrollmentResult,
     pub recovery_key: Option<VerifyingKey>,
     pub revoked: bool,
@@ -487,7 +490,18 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             request.lifetime,
             rng,
         )?;
+        let admitting_device = if request.mode == EnrollmentMode::AgentTicket {
+            let device = request.admitting_device.ok_or_else(denied)?;
+            self.active_device(device).await?;
+            Some(device)
+        } else {
+            if request.admitting_device.is_some() {
+                return Err(denied());
+            }
+            None
+        };
         let record = TicketRecord {
+            admitting_device,
             ticket,
             plan: request.plan,
         };
@@ -545,7 +559,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             r.request.lifetime,
             rng,
         )?;
+        if r.request
+            .admitting_device
+            .is_some_and(|device| device != r.device)
+        {
+            return Err(denied());
+        }
         let record = TicketRecord {
+            admitting_device: Some(r.device),
             ticket,
             plan: r.request.plan.clone(),
         };
@@ -614,22 +635,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             signed
         } else {
             let cert = certificate.ok_or_else(missing)?;
-            let signer = match cert.statement.admitted_by {
-                Admitter::Device(d)
-                    if d == claim.device && record.plan.kind == PrincipalKind::Human =>
-                {
-                    claim.device_key
-                }
-                Admitter::Device(d) => {
-                    if let TicketIssuer::Principal(parent) = record.ticket.issuer
-                        && self.db.read::<PrincipalId>(key("device", &d)?).await? != Some(parent)
-                    {
-                        return Err(denied());
-                    }
-                    self.active_device(d).await?
-                }
-                _ => return Err(denied()),
+            let Admitter::Device(device) = cert.statement.admitted_by else {
+                return Err(denied());
             };
+            if record.admitting_device != Some(device) {
+                return Err(denied());
+            }
+            let signer = self.active_device(device).await?;
             cert.verify(&signer)?;
             self.check_certificate(
                 &cert.statement,
@@ -816,6 +828,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             certificate,
         };
         let mut record = PrincipalRecord {
+            authority_certificate: self.config.authority.clone(),
             enrollment: result.clone(),
             recovery_key: plan.recovery_key,
             revoked: false,
@@ -857,6 +870,50 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read(key("principal", &principal)?)
             .await?
             .ok_or_else(missing)
+    }
+    // The identity crate has no cross-principal first-admission constructor yet (M5).
+    // Reuse its chain validator for the first-admission forms it can represent.
+    pub(crate) fn device_set(
+        &self,
+        record: &PrincipalRecord,
+    ) -> Result<Option<rtk_identity::DeviceSet>> {
+        let first = &record.enrollment.certificate;
+        let mut set = match first.statement.admitted_by {
+            Admitter::Device(d) if d == first.statement.device => {
+                rtk_identity::DeviceSet::from_initial(
+                    first.clone(),
+                    &first.statement.device_key,
+                    record.recovery_key,
+                )?
+            }
+            Admitter::OrgEnrollment(_) => rtk_identity::DeviceSet::from_initial_org(
+                first.clone(),
+                &record.authority_certificate,
+                &self.root,
+                first.statement.issued_at,
+                record.enrollment.credential.statement.kind,
+                record.recovery_key,
+            )?,
+            _ => return Ok(None),
+        };
+        for certificate in record.devices.iter().skip(1) {
+            let signer = match certificate.statement.admitted_by {
+                Admitter::Device(id) => record
+                    .devices
+                    .iter()
+                    .find(|d| d.statement.device == id)
+                    .map(|d| d.statement.device_key)
+                    .ok_or_else(missing)?,
+                Admitter::RecoverySigner(_) => record.recovery_key.ok_or_else(missing)?,
+                _ => return Err(denied()),
+            };
+            set.admit_certificate(
+                certificate.clone(),
+                &signer,
+                certificate.statement.issued_at,
+            )?;
+        }
+        Ok(Some(set))
     }
     pub(crate) async fn active_device(&self, device: DeviceId) -> Result<VerifyingKey> {
         let principal: PrincipalId = self
@@ -937,7 +994,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     ) -> Result<()> {
         let mut tx = self.db.begin().await?;
         let c = &certificate.statement;
-        certificate.verify(&self.active_device(c.device).await?)?;
+        self.active_device(c.device).await?;
         if c.issued_at > self.clock.now() {
             return Err(denied());
         }
@@ -952,6 +1009,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)?;
         let mut entry = self.kt_entry(&record).await?;
+        let device = record
+            .devices
+            .iter()
+            .find(|d| d.statement.device == c.device)
+            .ok_or_else(missing)?;
+        rtk_identity::verify_custodian_key_certificate(&certificate, &device.statement)?;
         entry.custodian_keys.retain(|old| old.device != c.device);
         entry.custodian_keys.push(c.clone());
         tx.changes.push(
@@ -992,7 +1055,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             _ => return Err(denied()),
         };
-        certificate.verify(&signer)?;
+        if let Some(mut set) = self.device_set(&record)? {
+            set.admit_certificate(certificate.clone(), &signer, self.clock.now())?;
+        } else {
+            certificate.verify(&signer)?;
+        }
         proof.verify(&c.device_key)?;
         if proof.statement.certificate_digest
             != rtk_proto::tagged_digest("ratatoskr.authority.device-certificate", &certificate)?

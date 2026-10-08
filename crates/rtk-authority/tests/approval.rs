@@ -57,6 +57,7 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let issued = a
         .issue_ticket(
             f.command(IssueTicket {
+                admitting_device: None,
                 plan,
                 mode: rtk_identity::EnrollmentMode::OrgManaged,
                 lifetime: DurationMs::from_hours(1),

@@ -24,6 +24,7 @@ async fn human_ticket_refuses_operator_controller_and_recovery_keys() {
     let result = a
         .issue_ticket(
             f.command(IssueTicket {
+                admitting_device: None,
                 plan,
                 mode: EnrollmentMode::HumanFirstDevice,
                 lifetime: DurationMs::from_hours(1),
@@ -74,6 +75,7 @@ async fn org_managed_ticket_requires_the_provisioned_three_key_set() {
     assert!(
         a.issue_ticket(
             f.command(IssueTicket {
+                admitting_device: None,
                 plan,
                 mode: EnrollmentMode::OrgManaged,
                 lifetime: DurationMs::from_hours(1)
@@ -82,6 +84,55 @@ async fn org_managed_ticket_requires_the_provisioned_three_key_set() {
         )
         .await
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn operator_ticket_is_bound_to_its_named_admitting_device() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (named, _) = f.enroll(&a, 60, PrincipalKind::Human).await;
+    let (other, other_key) = f.enroll(&a, 61, PrincipalKind::Human).await;
+    let plan = f.plan(62, PrincipalKind::Agent);
+    let issued = a
+        .issue_ticket(
+            f.command(IssueTicket {
+                admitting_device: Some(named.certificate.statement.device),
+                plan: plan.clone(),
+                mode: EnrollmentMode::AgentTicket,
+                lifetime: DurationMs::from_hours(1),
+            }),
+            &mut f.rng,
+        )
+        .await
+        .unwrap();
+    let device = DeviceId::from_bytes([62; 16]);
+    let key = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let proof = EnrollmentProof::sign(&issued.ticket, &issued.token, device, &key).unwrap();
+    let cert = Signed::sign(
+        DeviceCertificate {
+            principal: plan.principal,
+            device,
+            device_key: key.verifying_key(),
+            client_class: plan.client_class,
+            key_custody: plan.key_custody,
+            admitted_by: Admitter::Device(other.certificate.statement.device),
+            issued_at: f.clock.now(),
+        },
+        &other_key,
+    )
+    .unwrap();
+    assert_eq!(
+        a.enroll(issued.ticket.id, issued.token, proof, Some(cert))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
     );
 }
 
@@ -98,6 +149,7 @@ async fn human_keys_are_bound_to_device_proof_and_ceremony() {
     let issued = a
         .issue_ticket(
             f.command(IssueTicket {
+                admitting_device: None,
                 plan: plan.clone(),
                 mode: EnrollmentMode::HumanFirstDevice,
                 lifetime: DurationMs::from_hours(1),
@@ -181,6 +233,7 @@ async fn human_keys_are_bound_to_device_proof_and_ceremony() {
     let duplicate = a
         .issue_ticket(
             f.command(IssueTicket {
+                admitting_device: None,
                 plan,
                 mode: EnrollmentMode::HumanFirstDevice,
                 lifetime: DurationMs::from_hours(1),
@@ -365,6 +418,7 @@ async fn expired_enrollment_ticket_is_refused() {
         .await;
     let plan = f.org_plan(&a, 9).await;
     let command = f.command(IssueTicket {
+        admitting_device: None,
         plan,
         mode: EnrollmentMode::OrgManaged,
         lifetime: DurationMs::from_millis(1),
@@ -402,6 +456,7 @@ async fn wrong_possession_proof_does_not_consume_ticket_and_replay_is_refused() 
     let issued = a
         .issue_ticket(
             f.command(IssueTicket {
+                admitting_device: None,
                 plan,
                 mode: EnrollmentMode::OrgManaged,
                 lifetime: DurationMs::from_hours(1),
@@ -470,6 +525,7 @@ async fn root_authorized_rotation_fences_old_service_configuration() {
     let current = f.open(p, j).await;
     let plan = f.org_plan(&current, 6).await;
     let command = f.command(IssueTicket {
+        admitting_device: None,
         plan,
         mode: EnrollmentMode::OrgManaged,
         lifetime: DurationMs::from_hours(1),
@@ -505,6 +561,7 @@ async fn parent_ticket_requires_parent_admission_and_new_key_possession() {
                 .now()
                 .saturating_add(DurationMs::from_millis(60_000)),
             request: IssueTicket {
+                admitting_device: None,
                 plan: plan.clone(),
                 mode: EnrollmentMode::AgentTicket,
                 lifetime: DurationMs::from_hours(1),
