@@ -54,6 +54,9 @@ where
     if cursors.len() > 1_024 {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
+    // Fail-closed (§19 step 3): no webhook is emitted, nothing is posted through a bridge, and
+    // no notice is sent.
+    shared.journals.require_not_fail_closed()?;
     let session = sessions.socketless(shared, certificate, credential).await?;
     let subscribed = async {
         let mut outbox = session.outbox.lock().await;

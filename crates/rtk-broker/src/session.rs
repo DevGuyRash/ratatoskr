@@ -89,6 +89,20 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
     }
 }
 
+/// Whether `(cap, op)` only reads what is already stored (the cursor reads a fail-closed broker
+/// still serves, §19): a cursor read, a resume of delivery from cursors, an attachment chunk
+/// read, and ending the session.
+fn is_read(cap: &str, op: &str) -> bool {
+    cap == caps::SIGNATURE_BINDING
+        && matches!(
+            op,
+            core_ops::CURSOR_READ
+                | core_ops::SESSION_RESUME
+                | core_ops::SESSION_CLOSE
+                | wire::ops::BLOB_GET
+        )
+}
+
 /// The capabilities this broker offers: every active mandatory-security capability, plus the
 /// optional ones it implements: PostgreSQL fencing on that backend, and the capabilities its
 /// registered services handle (each one registered and active, checked at registration).
@@ -1121,7 +1135,15 @@ where
             .collect();
     }
     let started = tokio::time::Instant::now();
-    let result = dispatch_inner(shared, sessions, router, session, frame).await;
+    let result = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
+        && !is_read(frame.cap.as_str(), &frame.op)
+    {
+        // Fail-closed (§19 step 3): cursor reads only. Nothing is dispatched, admitted,
+        // forwarded, registered or handed to a service.
+        Err(BrokerError::refused(Outcome::JournalUnavailable))
+    } else {
+        dispatch_inner(shared, sessions, router, session, frame).await
+    };
     if matches!(result, Err(BrokerError::Refused(Outcome::NotFound))) {
         // The uniform not-found also takes uniform time (§13.9): an identifier that does not
         // exist, one that is private, and one the caller may not see are answered alike.

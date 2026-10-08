@@ -16,8 +16,59 @@ use rtk_types::{EffectClass, Generation, Outcome, Seq, UnknownReason};
 on_both! {
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
-    an_incomplete_evidence_journal_marks_evidence_gaps => evidence_gap;
+    an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
+    a_restore_over_local_journals_keeps_e2_e3_and_authority_closed => local_restore;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
+}
+
+/// A link service that serves every link, a frame service that answers every frame, and a sink
+/// that takes every frame: a fail-closed broker must reach none of them.
+#[derive(Default)]
+struct Everything {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl rtk_broker::LinkService for Everything {
+    fn serve(
+        &self,
+        _: rtk_broker::LinkRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<rtk_broker::LinkResponse>> + Send + '_>,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Some(rtk_broker::LinkResponse {
+                content_type: "text/plain".into(),
+                body: bytes::Bytes::from_static(b"served"),
+            })
+        })
+    }
+}
+
+impl rtk_broker::FrameService for Everything {
+    fn handle(
+        &self,
+        request: rtk_broker::ServiceRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<rtk_proto::Frame>> + Send + '_>>
+    {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { vec![request.frame] })
+    }
+}
+
+impl rtk_broker::FrameSink for Everything {
+    fn key(&self) -> Vec<u8> {
+        b"everything".to_vec()
+    }
+
+    fn deliver(
+        &self,
+        _: rtk_types::DeviceId,
+        _: Vec<rtk_proto::Frame>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { true })
+    }
 }
 
 fn scope_bytes(scope: Scope) -> SqlParam {
@@ -103,16 +154,42 @@ async fn crash_after_append(env: Env) {
 }
 
 /// An authority journal with an entry missing from its hash chain cannot be shown complete: the
-/// broker starts fail-closed (AT-RST-4). Sessions and cursor reads work; sends, space creation
-/// and authority events are refused with `journal-unavailable`.
+/// broker starts fail-closed (AT-RST-3, AT-RST-4). Sessions, cursor reads, resumes and
+/// attachment reads work; everything else is refused `journal-unavailable` and reaches nothing:
+/// sends, space creation, authority events, receipts, denials, push registration, attachment
+/// writes, the frames of registered services, socketless members (no webhook, bridge post or
+/// notice), and the public surfaces derived from the authority journal (no link is served, and
+/// no directory listing or feed is published).
 async fn broken_authority_chain(env: Env) {
-    let broker = env.start(Start::default()).await;
+    let everything = std::sync::Arc::new(Everything::default());
+    let l1: rtk_types::CapabilityId = "link.l1".parse().unwrap();
+    let options = || Start {
+        links: Some(everything.clone()),
+        services: vec![(l1.clone(), "link.create", everything.clone())],
+        ..Start::default()
+    };
+    let broker = env.start(options()).await;
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
     let sent = send_text(&mut alice, space, 1, b"before the damage").await;
+    let chunk = vec![3u8; 64];
+    let blob = rtk_crypto::sha256(&chunk);
+    let put = rtk_broker::blob::BlobPut {
+        space,
+        blob,
+        index: 0,
+        chunk: chunk.clone(),
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&alice.call(&put).await).unwrap();
+    let seal = rtk_broker::blob::BlobSeal {
+        space,
+        blob,
+        chunks: 1,
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&alice.call(&seal).await).unwrap();
     let mut policy = rtk_broker::SpacePolicy::new_private(alice_id.principal);
     policy.generation = Generation(2);
     policy.max_hops = 4;
@@ -132,7 +209,7 @@ async fn broken_authority_chain(env: Env) {
         .await;
     assert_eq!(removed, 1);
 
-    let broker = env.start(Start::default()).await;
+    let broker = env.start(options()).await;
     assert_eq!(broker.mode, ServingMode::FailClosed);
     assert!(
         broker
@@ -143,7 +220,8 @@ async fn broken_authority_chain(env: Env) {
         "the report names the broken scope: {:?}",
         broker.report.failures
     );
-    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut bob =
+        Client::connect_offering(broker.addr, &env.ca, &bob_id, std::slice::from_ref(&l1)).await;
     let read = bob.frame(&CursorRead {
         space,
         after: Seq(added - 1),
@@ -169,41 +247,144 @@ async fn broken_authority_chain(env: Env) {
             .any(|item| item.seq() == sent.annotation.statement.seq.0),
         "the stored message is readable"
     );
-    let reply = bob
-        .call(&message(&bob_id, space, 1, &Spec::text(), b"no"))
+    resume(&mut bob, space, added).await;
+    // Catch-up delivers the policy notice sequenced before the damage first, then the message.
+    let got = items(&mut bob, 2, WAIT).await;
+    assert!(
+        got.iter()
+            .any(|item| item.body() == Some(b"before the damage".to_vec())),
+        "a resume catches up from the stored log: {got:?}"
+    );
+    let chunk_read = bob
+        .call(&rtk_broker::blob::BlobGet {
+            space,
+            blob,
+            index: 0,
+        })
         .await;
-    assert_eq!(refused(&reply), Outcome::JournalUnavailable);
-    let reply = bob
-        .call(&SpaceCreate {
+    let got: rtk_broker::blob::BlobChunk = open_or_refusal(&chunk_read).unwrap();
+    assert_eq!(got.chunk, chunk, "attachment reads are served");
+
+    let unavailable = |reply: &rtk_proto::Frame, what: &str| {
+        assert_eq!(refused(reply), Outcome::JournalUnavailable, "{what}");
+    };
+    unavailable(
+        &bob.call(&message(&bob_id, space, 1, &Spec::text(), b"no"))
+            .await,
+        "a send",
+    );
+    unavailable(
+        &bob.call(&SpaceCreate {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(bob_id.principal),
         })
-        .await;
-    assert_eq!(refused(&reply), Outcome::JournalUnavailable);
+        .await,
+        "a space creation",
+    );
     let revoke = RevokeSubmit {
         id: RevocationId::from_bytes(random16()),
         target: RevocationTarget::Principal(bob_id.principal),
         compromised_since: None,
         requested_at: now(),
     };
-    let reply = bob.call(&revoke).await;
-    assert_eq!(refused(&reply), Outcome::JournalUnavailable);
+    unavailable(&bob.call(&revoke).await, "an authority event");
+    unavailable(
+        &bob.call(&rtk_broker::blob::BlobPut {
+            space,
+            blob: [4; 32],
+            index: 0,
+            chunk: vec![1],
+        })
+        .await,
+        "an attachment write",
+    );
+    unavailable(
+        &bob.call(&rtk_broker::blob::BlobDelete { space, blob })
+            .await,
+        "an attachment delete",
+    );
+    unavailable(
+        &bob.call(&rtk_broker::wire::PushRegister {
+            platform: rtk_broker::wire::PushPlatform::Fcm,
+            token: b"token".to_vec(),
+        })
+        .await,
+        "a push registration",
+    );
+    let receipt = rtk_proto::Receipt::new(
+        rtk_proto::ReceiptKind::DeliveredToEndpoint,
+        rtk_proto::ReceiptSubject::Message(rtk_types::MessageRef {
+            space,
+            seq: sent.annotation.statement.seq,
+            header_digest: sent.annotation.statement.header_digest,
+        }),
+        rtk_proto::Issuer::Device(bob_id.device),
+        now(),
+    )
+    .unwrap();
+    unavailable(
+        &bob.call(&rtk_proto::Receipts {
+            receipts: vec![rtk_proto::Signed::sign(receipt, &bob_id.key).unwrap()],
+        })
+        .await,
+        "receipts",
+    );
+    let service = bob.corr_frame(rtk_proto::Frame {
+        cap: l1.clone(),
+        op: "link.create".into(),
+        corr: 0,
+        body: Vec::new(),
+    });
+    unavailable(&bob.call_frame(service).await, "a service frame");
     bob.close().await;
+
+    let https = Https::new(broker.addr, &env.ca);
+    for path in [
+        "/l/anything",
+        "/v1/directory?q=",
+        &format!(
+            "/v1/feeds/{}.json",
+            data_encoding::HEXLOWER.encode(space.as_bytes())
+        ),
+    ] {
+        let reply = https.request("GET", path, Vec::new(), &[]).await;
+        assert_eq!(reply.status, 503, "{path}");
+        assert_eq!(reply.body, b"journal-unavailable", "{path}");
+    }
+    let sink = broker
+        .running
+        .attach_sink(
+            rtk_broker::PoolClass::Webhooks,
+            &env.org.identity(),
+            Vec::new(),
+            everything.clone(),
+        )
+        .await;
+    assert_eq!(
+        sink.err(),
+        Some(Outcome::JournalUnavailable),
+        "no member webhook"
+    );
+    assert_eq!(
+        everything.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no link, service or sink was reached"
+    );
     broker.stop().await;
 }
 
-/// An execution-evidence journal that lost its tail cannot be shown complete (AT-RST-6): every
-/// open E2/E3 request is marked `outcome-unknown: evidence-gap` in the restore report and stays
-/// so (an attempt for it gets that outcome, so nothing re-executes it), new attempts are refused
-/// with `journal-unavailable`, and ordinary messages keep flowing.
+/// An execution-evidence journal that lost its tail cannot be shown complete (§19 steps 3 and 4,
+/// AT-RST-6): the broker starts fail-closed like for the authority journal, and every open
+/// E2/E3 request is marked `outcome-unknown: evidence-gap` in the restore report (and no E1
+/// request); attempts and sends are refused `journal-unavailable`, cursor reads are served.
 async fn evidence_gap(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
-    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
     let attempted = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let reply = bob
         .call(&attempt(
@@ -232,7 +413,7 @@ async fn evidence_gap(env: Env) {
     assert_eq!(removed, 1, "the evidence journal lost its tail");
 
     let broker = env.start(Start::default()).await;
-    assert_eq!(broker.mode, ServingMode::EvidenceGap);
+    assert_eq!(broker.mode, ServingMode::FailClosed);
     let gap = Outcome::OutcomeUnknown {
         reason: Some(UnknownReason::EvidenceGap),
     };
@@ -264,7 +445,82 @@ async fn evidence_gap(env: Env) {
             EffectClass::E3,
         ))
         .await;
-    assert_eq!(refused(&reply), gap, "never re-executed");
+    assert_eq!(
+        refused(&reply),
+        Outcome::JournalUnavailable,
+        "never re-executed"
+    );
+    let reply = alice
+        .call(&message(&alice_id, space, 1, &Spec::text(), b"no"))
+        .await;
+    assert_eq!(refused(&reply), Outcome::JournalUnavailable, "no dispatch");
+    let read = bob
+        .call(&CursorRead {
+            space,
+            after: Seq(added),
+            max: 16,
+        })
+        .await;
+    assert!(
+        Item::from_frame(&read).is_some() || read.open::<CursorEnd>().is_ok(),
+        "cursor reads are served"
+    );
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// A restore from a backup over journals that live in no independent store (§5.1: an embedded
+/// broker without one) cannot prove the journals complete, so E2/E3 work and authority changes
+/// stay closed while messages flow: the restored broker serves in `evidence-gap` mode, every
+/// open E2/E3 request is marked `outcome-unknown: evidence-gap` (and its attempt gets that
+/// outcome, so nothing re-executes it), a new attempt and every authority event (a space
+/// creation, a revocation) are refused `journal-unavailable`, and members keep sending.
+async fn local_restore(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    let e1 = request_and_claim(&mut bob, space, EffectClass::E1).await;
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start(Start {
+            restored: true,
+            ..Start::default()
+        })
+        .await;
+    assert_eq!(broker.mode, ServingMode::EvidenceGap);
+    let marked: Vec<_> = broker
+        .report
+        .evidence_gaps
+        .iter()
+        .map(|(_, gap)| gap.request_id)
+        .collect();
+    assert_eq!(marked, vec![open], "the open E2/E3 request, and not {e1:?}");
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let reply = bob
+        .call(&attempt(
+            &bob_id,
+            space,
+            open,
+            Generation(1),
+            EffectClass::E3,
+        ))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        },
+        "never re-executed"
+    );
     let fresh = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let reply = bob
         .call(&attempt(
@@ -275,12 +531,36 @@ async fn evidence_gap(env: Env) {
             EffectClass::E3,
         ))
         .await;
+    assert_eq!(refused(&reply), Outcome::JournalUnavailable, "no new E2/E3");
+    let reply = alice
+        .call(&SpaceCreate {
+            space: rtk_types::SpaceId::from_bytes(random16()),
+            epoch: 0,
+            policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+        })
+        .await;
     assert_eq!(
         refused(&reply),
         Outcome::JournalUnavailable,
-        "new E2/E3 attempts are refused"
+        "no authority event"
     );
-    send_text(&mut alice, space, 1, b"messages still flow").await;
+    let revoke = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Principal(alice_id.principal),
+        compromised_since: None,
+        requested_at: now(),
+    };
+    assert_eq!(
+        refused(&alice.call(&revoke).await),
+        Outcome::JournalUnavailable
+    );
+    resume(&mut bob, space, 0).await;
+    let sent = send_text(&mut alice, space, 1, b"messages flow").await;
+    let got = items_through(&mut bob, sent.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(
+        got.last().and_then(Item::body),
+        Some(b"messages flow".to_vec())
+    );
     alice.close().await;
     bob.close().await;
     broker.stop().await;

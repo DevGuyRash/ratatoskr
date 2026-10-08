@@ -11,14 +11,16 @@
 //!   journal entry after `applied_through`, for every scope either the journal or the primary's
 //!   scope registry names.
 //! - **Restore (§19).** Each journal's health is inspected ([`rtk_store::inspect_journal`]);
-//!   [`rtk_store::decide_restore`] decides. Two fail-closed modes follow (architecture §5): an
-//!   incomplete authority journal is full fail-closed (cursor reads only); an incomplete evidence
-//!   journal marks every E2/E3 request since the last witnessed head
-//!   `outcome-unknown: evidence-gap` and refuses new E2/E3 attempts. A restore from a backup
-//!   (`restored = true`) also fails closed over a `LocalOnly` journal, which can never prove its
-//!   completeness. Witness checkpointing of journal heads is `rtk-kt`'s; without configured
-//!   witnessed heads, completeness is judged against the primary's applied positions, and the
-//!   gap window starts at the epoch (over-marking, never under-marking).
+//!   [`rtk_store::decide_restore`] decides. When either journal is unavailable, has a gap in its
+//!   hash chain, or is behind its last witnessed head, the broker is fail-closed (§19 step 3): no
+//!   dispatch, admission, claims, links, webhooks, bridge posts, notices, E2/E3 attempts or
+//!   authority events; cursor reads only. An incomplete evidence journal also marks every E2/E3
+//!   request since the last witnessed head `outcome-unknown: evidence-gap` (step 4). A restore
+//!   from a backup (`restored = true`) over a `LocalOnly` journal, which can never prove its
+//!   completeness, keeps E2/E3 work and authority changes fail-closed while messages flow
+//!   (§5.1). Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
+//!   heads, completeness is judged against the primary's applied positions, and the gap window
+//!   starts at the epoch (over-marking, never under-marking).
 //!
 //! Failpoints: `journal.before_append`, `journal.after_append`, `journal.after_domain_write`
 //! and `journal.after_apply` (in `rtk-store`), plus `broker.after_authority_commit` before the
@@ -48,11 +50,13 @@ use crate::wire::{decode, encode, state_key};
 pub enum ServingMode {
     /// Both journals are complete.
     Serving,
-    /// The evidence journal cannot be shown complete: the evidence-gap requests are
-    /// `outcome-unknown: evidence-gap` and new E2/E3 attempts are refused.
+    /// Restored from a backup over a journal with no independent store, which can never prove
+    /// its completeness (§5.1): the evidence-gap requests are `outcome-unknown: evidence-gap`,
+    /// and new E2/E3 attempts and authority events are refused; messages flow.
     EvidenceGap,
-    /// The authority journal cannot be shown complete: no dispatch, admission, claims, authority
-    /// events or E2/E3 attempts; cursor reads only.
+    /// A journal is unavailable, has a gap in its hash chain, or is behind its last witnessed
+    /// head (§19 step 3): no dispatch, admission, claims, links, webhooks, bridge posts,
+    /// notices, E2/E3 attempts or authority events; cursor reads only.
     FailClosed,
 }
 
@@ -128,6 +132,14 @@ where
         Ok(())
     }
 
+    /// Refuse an authority event unless both journals are complete.
+    fn require_serving(&self) -> BrokerResult<()> {
+        if self.mode() != ServingMode::Serving {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        Ok(())
+    }
+
     fn journal(&self, kind: JournalKind) -> &J {
         match kind {
             JournalKind::Authority => &self.authority,
@@ -195,7 +207,7 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
     {
-        self.require_not_fail_closed()?;
+        self.require_serving()?;
         self.ensure_registered(JournalKind::Authority, event.scope())
             .await?;
         let outcome = rtk_store::commit_authority_event(
@@ -394,14 +406,17 @@ where
                 ));
             }
         }
-        let mode = match decision {
+        let mode = match &decision {
             RestoreDecision::Serve => ServingMode::Serving,
             RestoreDecision::FailClosed {
                 failures: decided, ..
             } => {
+                // An unavailable, gapped or behind journal of either kind is fail-closed (§19
+                // step 3); a journal that is merely local-only after a restore keeps E2/E3 and
+                // authority changes closed (§5.1).
                 if decided
                     .iter()
-                    .any(|(kind, _)| *kind == JournalKind::Authority)
+                    .any(|(_, failure)| *failure != RestoreFailure::LocalOnly)
                 {
                     ServingMode::FailClosed
                 } else {
@@ -409,8 +424,18 @@ where
                 }
             }
         };
+        // Evidence gaps are marked exactly when the execution-evidence journal cannot be shown
+        // complete (§19 step 4), not because the authority journal could not.
+        let evidence_incomplete = match &decision {
+            RestoreDecision::Serve => false,
+            RestoreDecision::FailClosed {
+                failures: decided, ..
+            } => decided
+                .iter()
+                .any(|(kind, _)| *kind == JournalKind::Evidence),
+        };
         let mut evidence_gaps = Vec::new();
-        if mode != ServingMode::Serving {
+        if evidence_incomplete {
             evidence_gaps = self.mark_gaps().await;
         }
         self.set_mode(mode);
@@ -463,9 +488,9 @@ where
         }
     }
 
-    /// Mark every E2/E3 request with an open claim in a space with E2/E3 work
-    /// `outcome-unknown: evidence-gap` (INV-RST-5): no witnessed head is configured, so the
-    /// window starts at the epoch.
+    /// Mark every E2/E3 request with an open claim in a space whose evidence journal cannot be
+    /// shown complete `outcome-unknown: evidence-gap` (INV-RST-5): no witnessed head is
+    /// configured, so the window starts at the epoch.
     async fn mark_gaps(&self) -> Vec<(SpaceId, EvidenceGap)> {
         let mut spaces = BTreeSet::new();
         if let Ok(claims) = self.primary.claims_since(Timestamp::UNIX_EPOCH).await {
@@ -485,35 +510,7 @@ where
                 gaps.extend(marked.into_iter().map(|gap| (space, gap)));
             }
         }
-        if gaps.is_empty()
-            && let Ok(claims) = self.primary.claims_since(Timestamp::UNIX_EPOCH).await
-        {
-            // A complete-looking but LocalOnly evidence journal still leaves every open E2/E3
-            // claim unprovable after a restore.
-            for (space, claim) in claims {
-                if claim.effect_class != rtk_types::EffectClass::E1 && claim.closed_at.is_none() {
-                    let gap = EvidenceGap::new(claim.request);
-                    if self.persist_gap(space, &gap).await.is_ok() {
-                        gaps.push((space, gap));
-                    }
-                }
-            }
-        }
         gaps
-    }
-
-    async fn persist_gap(&self, space: SpaceId, gap: &EvidenceGap) -> BrokerResult<()> {
-        let mut tx = self
-            .primary
-            .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
-            .await?;
-        tx.put(
-            evidence_gap_id(gap.request_id),
-            gap.outcome.to_string().into_bytes(),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
     }
 }
 

@@ -448,6 +448,18 @@ where
             | "/v1/poll"
             | "/v1/events"
     );
+    let fail_closed = server.shared.journals.mode() == crate::journal::ServingMode::FailClosed;
+    if fail_closed
+        && (path.starts_with("/l/") || path.starts_with("/v1/feeds/") || path == "/v1/directory")
+    {
+        // Fail-closed (§19 step 3): no link is served, and nothing derived from an authority
+        // journal that cannot be shown complete (listings, feeds) is published.
+        return closing(respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"journal-unavailable"),
+        ));
+    }
     if !session_path {
         return match (method, path.as_str()) {
             (Method::GET, "/v1/operator-statement") => respond(
