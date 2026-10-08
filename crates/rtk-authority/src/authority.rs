@@ -742,7 +742,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 claim.device_key,
                 now,
             )?;
-            self.charge_device_write(claim.device).await?;
             cert
         };
         let result = self
@@ -834,7 +833,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             claim.device_key,
             now,
         )?;
-        self.charge_device_write(claim.device).await?;
         rtk_identity::DeviceSet::from_initial(
             value.certificate.clone(),
             &claim.device_key,
@@ -1208,7 +1206,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(dk).await?.is_some() || self.db.raw(kk).await?.is_some() {
             return Err(Error::Refused(Outcome::DeviceDuplicate));
         }
-        self.charge_device_write(c.device).await?;
+        // Admission belongs to the authenticated admitting device or recovery principal.
+        // Keep its budget separate from custodian rotations during device linking.
+        self.rate_limit(
+            RateTable::DeviceKt,
+            key("device-admissions", &c.admitted_by)?,
+            5,
+        )
+        .await?;
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
         record.devices.push(certificate.clone());
