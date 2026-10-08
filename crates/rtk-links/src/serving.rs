@@ -830,9 +830,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .admit_deposit(&request, deposit, credential, facts, broker, gateway)
             .await?;
         let now = self.clock.now();
-        if gateway.is_some_and(|(claim, _)| claim.expiry <= now) {
-            return Err(Error::hidden());
-        }
         if let Some(key) = replay_key {
             tx.put_sequenced(StateTable::Receipts, key, encode(&(request.link, now))?)
                 .await?;

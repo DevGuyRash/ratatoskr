@@ -88,6 +88,97 @@ macro_rules! both_backends {
     };
 }
 
+both_backends!(
+    expired_gateway_post_never_reaches_screening,
+    |store, broker, clock| {
+        let (claim, certificate, deposit, declaration) = gateway_post(&store, 181, 3).await;
+        let screened = screened_deposit(&declaration, &deposit);
+        let screens = std::cell::Cell::new(0);
+        // Equality expires a claim, even while its link remains live.
+        for expiry in [NOW, Timestamp::from_millis(NOW.as_millis() - 1)] {
+            let claim = Signed::sign(
+                PostRequest {
+                    expiry,
+                    ..claim.statement.clone()
+                },
+                &signer(),
+            )
+            .unwrap();
+            let result = store
+                .deposit_gateway(
+                    claim,
+                    certificate.clone(),
+                    &deposit,
+                    |_, _| async {
+                        screens.set(screens.get() + 1);
+                        Ok(screened.clone())
+                    },
+                    ready_facts(&facts()),
+                    &broker,
+                )
+                .await;
+            assert_eq!(result.unwrap_err().outcome(), Outcome::NotFound);
+            assert_eq!(screens.get(), 0);
+            assert_eq!(
+                store.inspect(declaration.link).await.unwrap().redemptions(),
+                0
+            );
+            assert!(
+                store
+                    .deposit_outbox(declaration.link, 1)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+);
+
+both_backends!(
+    gateway_post_expiring_during_screening_is_not_committed,
+    |store, broker, clock| {
+        let (claim, certificate, deposit, declaration) = gateway_post(&store, 182, 3).await;
+        let expiry = NOW.saturating_add(DurationMs::from_mins(1));
+        assert!(expiry < declaration.expiry);
+        let claim = Signed::sign(
+            PostRequest {
+                expiry,
+                ..claim.statement
+            },
+            &signer(),
+        )
+        .unwrap();
+        let screened = screened_deposit(&declaration, &deposit);
+        let screens = std::cell::Cell::new(0);
+        let result = store
+            .deposit_gateway(
+                claim,
+                certificate,
+                &deposit,
+                |_, _| async {
+                    screens.set(screens.get() + 1);
+                    clock.set(expiry);
+                    Ok(screened)
+                },
+                ready_facts(&facts()),
+                &broker,
+            )
+            .await;
+        assert_eq!(result.unwrap_err().outcome(), Outcome::NotFound);
+        assert_eq!(screens.get(), 1);
+        let row = store.inspect(declaration.link).await.unwrap();
+        assert_eq!(row.state(expiry), State::Live);
+        assert_eq!(row.redemptions(), 0);
+        assert!(
+            store
+                .deposit_outbox(declaration.link, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);
+
 async fn gateway_post<P: JournalApplier, J: JournalStore>(
     store: &LinkStore<'_, P, J>,
     n: u8,
