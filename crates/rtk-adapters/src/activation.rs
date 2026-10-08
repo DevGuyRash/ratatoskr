@@ -58,20 +58,32 @@ impl Briefing {
             .chain(self.open_requests.iter())
             .chain(self.inherited_constraints.iter())
         {
-            if value.len() > MAX_BRIEFING_TEXT || value.chars().any(char::is_control) {
+            if value.len() > MAX_BRIEFING_TEXT
+                || value
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+            {
                 return Err(AdapterError::InvalidInput("briefing text"));
             }
         }
         for message in &self.unread_messages {
             if message.summary.len() > MAX_BRIEFING_TEXT
-                || message.summary.chars().any(char::is_control)
+                || message
+                    .summary
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
             {
                 return Err(AdapterError::InvalidInput("briefing message"));
             }
         }
         for register in &self.followed_registers {
-            if register.value.len() > MAX_BRIEFING_TEXT
-                || register.value.chars().any(char::is_control)
+            if register.name.len() > MAX_BRIEFING_TEXT
+                || register.name.chars().any(char::is_control)
+                || register.value.len() > MAX_BRIEFING_TEXT
+                || register
+                    .value
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
             {
                 return Err(AdapterError::InvalidInput("briefing register"));
             }

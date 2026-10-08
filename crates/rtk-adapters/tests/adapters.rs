@@ -281,3 +281,26 @@ fn pty_fake_tui_receives_only_idle_injection() {
     assert!(matches!(write, TierCDecision::Injected { .. }));
     let _ = session.kill();
 }
+
+#[test]
+fn multiline_briefing_is_valid() {
+    let mut briefing = Briefing::empty();
+    briefing
+        .unread_messages
+        .push(rtk_adapters::activation::BriefingMessage {
+            message: message_ref(),
+            summary: "first\nsecond".to_owned(),
+        });
+    briefing.open_requests.push("a\nb".to_owned());
+    briefing
+        .followed_registers
+        .push(rtk_adapters::activation::RegisterValue {
+            name: "plan".to_owned(),
+            value: "a\nb".to_owned(),
+        });
+    briefing.inherited_constraints.push("a\nb".to_owned());
+    briefing
+        .active_notices
+        .push("line one\nline two\tindent".to_owned());
+    assert!(briefing.render().is_ok());
+}
