@@ -201,6 +201,9 @@ pub struct UseState {
     /// Persist with the entire custodian snapshot and admitted use. IDs are never reusable
     /// across rotations, restarts or sessions; this is not an in-memory cache.
     releases: BTreeSet<ReleaseId>,
+    /// Child-policy digests already emitted with sequenced reservations. Persist with
+    /// the transfer so a winner cannot authorize another child after a restart.
+    relayed: BTreeSet<[u8; 32]>,
 }
 impl UseState {
     pub fn new(policy: &UsePolicy, now: Timestamp) -> Result<Self> {
@@ -218,6 +221,7 @@ impl UseState {
             rates: BTreeMap::new(),
             used: BTreeSet::new(),
             releases: BTreeSet::new(),
+            relayed: BTreeSet::new(),
             revealed_agents: BTreeSet::new(),
             rotate_at_source: policy
                 .uses
@@ -844,6 +848,10 @@ impl UseState {
         if ledger.id() != p.lineage {
             return Err(Error::denied("wrong relay lineage"));
         }
+        let child_digest = child.digest()?;
+        if self.relayed.contains(&child_digest) {
+            return Err(Error::denied("sequenced relay already consumed"));
+        }
         let mut next_ledger = ledger.clone();
         next_ledger.transfer(
             input.leakage.source,
@@ -866,7 +874,8 @@ impl UseState {
                 input
                     .register
                     .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
-                    .validate(p, input.source_custodian, child.digest()?, input.grant.size)?;
+                    .validate(p, input.source_custodian, child_digest, input.grant.size)?;
+                self.relayed.insert(child_digest);
             }
             BudgetMode::None => {}
         }

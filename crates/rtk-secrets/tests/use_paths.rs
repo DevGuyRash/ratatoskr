@@ -1041,6 +1041,22 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
     assert_eq!(decision.policy.budget.mode, BudgetMode::Partitioned);
     assert_eq!(decision.transferred, 2);
     assert_eq!(register.remaining(), 1);
+    let snapshot = rtk_codec::to_vec(&state).unwrap();
+    let mut restored: UseState = rtk_codec::from_slice(&snapshot).unwrap();
+    // Changing the leakage slice must not let the same count winner emit another child.
+    input.leakage.child = SliceId([3; 16]);
+    let before = l.clone();
+    for replay in [&mut state, &mut restored] {
+        assert!(matches!(
+            replay
+                .relay(&verified, &child, &input, &mut l, now())
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::SecretUseDenied { .. }
+        ));
+        assert_eq!(l, before);
+    }
     let mut child_state = UseState::new(&decision.policy, now()).unwrap();
     let d = destination();
     let a = adapter();
