@@ -449,6 +449,7 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
                 base_version: Some(1),
                 rules: vec![
                     deny,
+                    allow(rtk_proto::ConsentAction::Contact),
                     allow(rtk_proto::ConsentAction::Admission),
                     allow(rtk_proto::ConsentAction::Dispatch),
                     allow(rtk_proto::ConsentAction::Wake),

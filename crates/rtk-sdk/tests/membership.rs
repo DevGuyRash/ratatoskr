@@ -361,3 +361,144 @@ async fn thread_titles_stay_sealed_and_pairing_is_unavailable() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 175, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 176, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 177, PrincipalKind::Human).await;
+    let dave = Member::enroll(&pki, 178, PrincipalKind::Agent).await;
+    for peer in [&bob, &carol, &dave] {
+        introduce(&alice, peer).await;
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let direct = || pki.template(SpaceTemplate::Direct);
+
+    // No direct space yet: `rtk dm bob` creates one; Bob's contact consent allows it.
+    let rtk_sdk::DirectSpace::Created { space, invitation } = alice
+        .endpoint
+        .open_direct(direct(), bob.principal, false)
+        .await
+        .unwrap()
+    else {
+        panic!("a new direct space");
+    };
+    let admission = pki.committer_admission(space, bob.principal, &alice);
+    alice
+        .endpoint
+        .record_committer_admission(admission.clone())
+        .await
+        .unwrap();
+    bob.endpoint
+        .record_committer_admission(admission)
+        .await
+        .unwrap();
+    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(invitation).await.unwrap()
+    else {
+        panic!("contact allowed");
+    };
+    let pending = alice.endpoint.admit(*offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    // Again: the pair's direct space is reused; `--new` makes another.
+    assert_eq!(
+        alice
+            .endpoint
+            .open_direct(direct(), bob.principal, false)
+            .await
+            .unwrap(),
+        rtk_sdk::DirectSpace::Existing(space)
+    );
+    let rtk_sdk::DirectSpace::Created { space: second, .. } = alice
+        .endpoint
+        .open_direct(direct(), bob.principal, true)
+        .await
+        .unwrap()
+    else {
+        panic!("another direct space");
+    };
+    assert_ne!(second, space);
+
+    // Carol's contact consent says ask: the invitation waits in her airlock.
+    use rtk_proto::ConsentAction::{Admission, Contact, Dispatch, Wake};
+    carol
+        .narrow_consent(
+            &pki,
+            vec![
+                rtk_proto::ConsentRule::new(
+                    rtk_proto::ConsentSubject::Anyone,
+                    Contact,
+                    rtk_proto::ConsentDecision::Ask,
+                    None,
+                    rtk_proto::ConsentScope::Global,
+                    // Within the allowance it replaces: a narrowing never outlives it.
+                    Some(
+                        pki.now()
+                            .saturating_add(rtk_types::DurationMs::from_days(29)),
+                    ),
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            ],
+            &[Admission, Dispatch, Wake],
+        )
+        .await;
+    let rtk_sdk::DirectSpace::Created { invitation, .. } = alice
+        .endpoint
+        .open_direct(direct(), carol.principal, false)
+        .await
+        .unwrap()
+    else {
+        panic!("a new direct space");
+    };
+    assert!(matches!(
+        carol
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap(),
+        JoinDecision::Held { .. }
+    ));
+    // Dave's says deny: no join-consent, no Welcome; the invitation ends.
+    dave.narrow_consent(
+        &pki,
+        vec![
+            rtk_proto::ConsentRule::new(
+                rtk_proto::ConsentSubject::Principal(alice.principal),
+                rtk_proto::ConsentAction::Contact,
+                rtk_proto::ConsentDecision::Deny,
+                None,
+                rtk_proto::ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+        &[Contact, Admission, Dispatch, Wake],
+    )
+    .await;
+    let rtk_sdk::DirectSpace::Created { invitation, .. } = alice
+        .endpoint
+        .open_direct(direct(), dave.principal, false)
+        .await
+        .unwrap()
+    else {
+        panic!("a new direct space");
+    };
+    assert_eq!(
+        dave.endpoint.consider_invitation(invitation).await.unwrap(),
+        JoinDecision::Declined
+    );
+    a.close().await;
+    b.close().await;
+}

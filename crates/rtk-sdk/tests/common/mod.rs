@@ -394,6 +394,7 @@ impl Member {
                     version: 1,
                     base_version: None,
                     rules: vec![
+                        rule(ConsentAction::Contact),
                         rule(ConsentAction::Admission),
                         rule(ConsentAction::Dispatch),
                         rule(ConsentAction::Wake),
@@ -433,6 +434,44 @@ impl Member {
 }
 
 impl Member {
+    /// Narrow this member's consent manifest (version 1 → 2): the enrollment allowances for
+    /// `keep` stay, within their original expiry, and `rules` are added (a deny for a subject,
+    /// or an ask that replaces an allowance left out of `keep`).
+    pub async fn narrow_consent(&self, pki: &Pki, rules: Vec<ConsentRule>, keep: &[ConsentAction]) {
+        let now = pki.now();
+        let allow = |action| {
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                action,
+                ConsentDecision::Allow,
+                None,
+                ConsentScope::Global,
+                Some(now.saturating_add(DurationMs::from_days(29))),
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let mut all = rules;
+        for action in keep {
+            all.push(allow(*action));
+        }
+        self.endpoint
+            .configure_consent(
+                Some(ConsentManifest {
+                    principal: self.principal,
+                    version: 2,
+                    base_version: Some(1),
+                    rules: all,
+                    issued_at: now,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
     /// A copy of the endpoint database as it is on disk (a disk snapshot or backup).
     pub fn snapshot(&self) -> Vec<u8> {
         std::fs::read(&self.db).unwrap()
