@@ -1,0 +1,758 @@
+//! Sans-I/O str0m endpoint and ICE-lite forwarder. Feed UDP and monotonic time,
+//! then send the returned datagrams. SDP must travel over an authenticated channel.
+//! No endpoint ever accepts a remote address other than its configured forwarder.
+use crate::{
+    BuildGate, Error,
+    keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_BYTES, FRAME_MILLIS, MediaCrypto},
+    machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
+};
+use rtk_types::DeviceId;
+#[cfg(feature = "test-support")]
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    panic::{AssertUnwindSafe, catch_unwind},
+    time::{Duration, Instant},
+};
+use str0m::{
+    Candidate, Event, Input, Output, Rtc, RtcConfig,
+    change::{SdpAnswer, SdpOffer, SdpPendingOffer},
+    media::{Direction, Frequency, MediaData, MediaKind, MediaTime, Mid},
+    net::{Protocol, Receive},
+    rtp::{Extension, ExtensionMap},
+};
+use zeroize::Zeroizing;
+
+pub const MAX_SDP_BYTES: usize = 64 * 1024;
+const MAX_DATAGRAM_BYTES: usize = 2048;
+
+/// DTLS/SRTP/SRTCP/STUN only. No decrypted media is returned by the forwarder.
+#[derive(Clone, Debug)]
+pub struct Datagram {
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+    pub contents: Vec<u8>,
+}
+
+/// Synthetic 32 kbit/s, 20 ms Opus-sized input; not an Opus encoder or audible audio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "test-support", derive(Serialize, Deserialize))]
+pub enum Voice {
+    Speaking,
+    #[default]
+    Silent,
+}
+impl Voice {
+    pub fn frame(self) -> [u8; FRAME_BYTES] {
+        [if self == Self::Speaking { 0x55 } else { 0 }; FRAME_BYTES]
+    }
+}
+
+/// Plaintext stays at the endpoint and is zeroized when the consumer releases it.
+pub struct ReceivedFrame {
+    pub sender: DeviceId,
+    pub plaintext: Zeroizing<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub struct EndpointOutput {
+    pub datagrams: Vec<Datagram>,
+    pub media: Vec<ReceivedFrame>,
+    pub rejected_frames: u64,
+}
+
+fn rtc_config(lite: bool, mode: SpeakingMode) -> RtcConfig {
+    let mut extensions = ExtensionMap::empty();
+    extensions.set(4, Extension::RtpMid);
+    if mode == SpeakingMode::Visible {
+        extensions.set(1, Extension::AudioLevel);
+    }
+    Rtc::builder()
+        .set_ice_lite(lite)
+        .clear_codecs()
+        .enable_opus(true, false)
+        .set_extension_map(extensions)
+        .set_stats_interval(None)
+}
+
+// Every mutation is immediately drained to Timeout before the next mutation.
+struct Session {
+    rtc: Rtc,
+    timeout: Instant,
+    connected: bool,
+    uplink: Option<Mid>,
+    downlinks: Vec<Mid>,
+}
+#[derive(Default)]
+struct Batch {
+    packets: Vec<Datagram>,
+    media: Vec<MediaData>,
+}
+impl Session {
+    fn new(
+        now: Instant,
+        local: SocketAddr,
+        lite: bool,
+        mode: SpeakingMode,
+    ) -> Result<(Self, Batch), Error> {
+        let rtc = guarded(|| Ok(rtc_config(lite, mode).build(now)))?;
+        let mut session = Self {
+            rtc,
+            timeout: now,
+            connected: false,
+            uplink: None,
+            downlinks: Vec::new(),
+        };
+        let mut batch = session.drain()?;
+        let candidate = Candidate::host(local, "udp").map_err(|_| Error::Malformed)?;
+        session.rtc.add_local_candidate(candidate);
+        batch.append(session.drain()?);
+        Ok((session, batch))
+    }
+    fn drain(&mut self) -> Result<Batch, Error> {
+        guarded(|| {
+            let mut out = Batch::default();
+            for _ in 0..512 {
+                match self.rtc.poll_output().map_err(|_| Error::Transport)? {
+                    Output::Timeout(at) => {
+                        self.timeout = at;
+                        return Ok(out);
+                    }
+                    Output::Transmit(packet) => out.packets.push(Datagram {
+                        source: packet.source,
+                        destination: packet.destination,
+                        contents: packet.contents.to_vec(),
+                    }),
+                    Output::Event(Event::Connected) => self.connected = true,
+                    Output::Event(Event::Closed) => return Err(Error::Transport),
+                    Output::Event(Event::MediaAdded(media)) => match media.direction {
+                        Direction::RecvOnly => {
+                            self.uplink = Some(media.mid);
+                        }
+                        Direction::SendOnly => self.downlinks.push(media.mid),
+                        _ => return Err(Error::Nonconforming),
+                    },
+                    Output::Event(Event::MediaData(data)) => out.media.push(data),
+                    _ => {}
+                }
+            }
+            Err(Error::Transport)
+        })
+    }
+    fn input(&mut self, input: Input<'_>) -> Result<Batch, Error> {
+        guarded(|| self.rtc.handle_input(input).map_err(|_| Error::Transport))?;
+        self.drain()
+    }
+}
+impl Batch {
+    fn append(&mut self, other: Self) {
+        self.packets.extend(other.packets);
+        self.media.extend(other.media);
+    }
+}
+fn guarded<T>(operation: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    catch_unwind(AssertUnwindSafe(operation)).map_err(|_| Error::Transport)?
+}
+
+/// One endpoint, one remote (the SFU). The only keys it owns are SFrame epoch keys
+/// and WebRTC's per-hop ephemeral state. It has no device signing key or MLS group.
+pub struct Endpoint {
+    session: Option<Session>,
+    crypto: Option<MediaCrypto>,
+    pending: Option<SdpPendingOffer>,
+    local: SocketAddr,
+    forwarder: SocketAddr,
+    send_mid: Mid,
+    mode: SpeakingMode,
+    next_frame: Option<Instant>,
+    media_ticks: u64,
+    last_now: Instant,
+}
+impl Endpoint {
+    pub fn new(
+        gate: BuildGate,
+        keys: EpochKeys,
+        cap: usize,
+        mode: SpeakingMode,
+        local: SocketAddr,
+        forwarder: SocketAddr,
+        now: Instant,
+    ) -> Result<(Self, String, EndpointOutput), Error> {
+        gate.check()?;
+        if !(2..=MAX_PARTICIPANTS).contains(&cap)
+            || local.port() == 0
+            || forwarder.port() == 0
+            || local.ip().is_unspecified()
+            || forwarder.ip().is_unspecified()
+            || forwarder.ip().is_multicast()
+        {
+            return Err(Error::Malformed);
+        }
+        let crypto = MediaCrypto::new(keys)?;
+        let (mut session, mut batch) = Session::new(now, local, false, mode)?;
+        let (send_mid, offer, pending) = guarded(|| {
+            let mut change = session.rtc.sdp_api();
+            let send_mid =
+                change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+            for _ in 1..cap {
+                change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            }
+            let (offer, pending) = change.apply().ok_or(Error::Transport)?;
+            Ok((send_mid, offer, pending))
+        })?;
+        batch.append(session.drain()?);
+        // These format parameters declare the fixed encoder profile. The actual
+        // endpoint also checks every frame's length and schedules independently of voice.
+        let offer = mark_cbr(&offer.to_sdp_string());
+        let mut endpoint = Self {
+            session: Some(session),
+            crypto: Some(crypto),
+            pending: Some(pending),
+            local,
+            forwarder,
+            send_mid,
+            mode,
+            next_frame: None,
+            media_ticks: 0,
+            last_now: now,
+        };
+        let out = endpoint.output(batch, now)?;
+        Ok((endpoint, offer, out))
+    }
+    pub fn is_connected(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.connected)
+    }
+    pub fn is_closed(&self) -> bool {
+        self.session.is_none()
+    }
+    pub fn close(&mut self) {
+        self.session = None;
+        self.crypto = None;
+        self.pending = None;
+        self.next_frame = None;
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.session
+            .as_ref()
+            .map(|s| self.next_frame.map_or(s.timeout, |f| f.min(s.timeout)))
+    }
+    pub fn install_epoch(&mut self, keys: EpochKeys) -> Result<(), Error> {
+        self.crypto
+            .as_mut()
+            .ok_or(Error::Inactive)?
+            .install_epoch(keys)
+    }
+    pub fn accept_answer(&mut self, answer: &str, now: Instant) -> Result<EndpointOutput, Error> {
+        let result = (|| {
+            self.check_time(now)?;
+            validate_answer(answer, self.forwarder)?;
+            let answer =
+                guarded(|| SdpAnswer::from_sdp_string(answer).map_err(|_| Error::Malformed))?;
+            let pending = self.pending.take().ok_or(Error::Conflict)?;
+            let session = self.session.as_mut().ok_or(Error::Inactive)?;
+            guarded(|| {
+                session
+                    .rtc
+                    .sdp_api()
+                    .accept_answer(pending, answer)
+                    .map_err(|_| Error::Transport)
+            })?;
+            let batch = session.drain()?;
+            self.output(batch, now)
+        })();
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+    pub fn receive(
+        &mut self,
+        now: Instant,
+        source: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<EndpointOutput, Error> {
+        if source != self.forwarder || bytes.len() > MAX_DATAGRAM_BYTES {
+            return Err(Error::PolicyDenied);
+        }
+        self.check_time(now)?;
+        let received =
+            Receive::new(Protocol::Udp, source, self.local, bytes).map_err(|_| Error::Malformed)?;
+        let result = (|| {
+            let batch = self
+                .session
+                .as_mut()
+                .ok_or(Error::Inactive)?
+                .input(Input::Receive(now, received))?;
+            self.output(batch, now)
+        })();
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+    /// Run on the call clock. Missed slots are skipped, never emitted as a burst.
+    /// Network scheduling can affect timing, voice never affects hidden-mode timing.
+    pub fn tick(&mut self, now: Instant, voice: Voice) -> Result<EndpointOutput, Error> {
+        let result = self.tick_inner(now, voice);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+    fn tick_inner(&mut self, now: Instant, voice: Voice) -> Result<EndpointOutput, Error> {
+        self.check_time(now)?;
+        let session = self.session.as_mut().ok_or(Error::Inactive)?;
+        let batch = if now >= session.timeout {
+            session.input(Input::Timeout(now))?
+        } else {
+            Batch::default()
+        };
+        let mut out = self.output(batch, now)?;
+        if let Some(at) = self.next_frame
+            && now >= at
+        {
+            let elapsed = u64::try_from(now.duration_since(at).as_millis())
+                .map_err(|_| Error::CounterExhausted)?;
+            let slots = elapsed / FRAME_MILLIS + 1;
+            self.next_frame = Some(
+                at.checked_add(Duration::from_millis(
+                    slots
+                        .checked_mul(FRAME_MILLIS)
+                        .ok_or(Error::CounterExhausted)?,
+                ))
+                .ok_or(Error::CounterExhausted)?,
+            );
+            self.media_ticks = self
+                .media_ticks
+                .checked_add(slots)
+                .ok_or(Error::CounterExhausted)?;
+            if self.mode == SpeakingMode::Hidden || voice == Voice::Speaking {
+                let data = self
+                    .crypto
+                    .as_mut()
+                    .ok_or(Error::Inactive)?
+                    .encrypt(&voice.frame())?;
+                let session = self.session.as_mut().ok_or(Error::Inactive)?;
+                guarded(|| {
+                    let writer = session.rtc.writer(self.send_mid).ok_or(Error::Transport)?;
+                    let pt = writer.payload_params().next().ok_or(Error::Transport)?.pt();
+                    let writer = if self.mode == SpeakingMode::Visible {
+                        writer.audio_level(-20, true)
+                    } else {
+                        writer
+                    };
+                    writer
+                        .write(
+                            pt,
+                            now,
+                            MediaTime::new(
+                                self.media_ticks
+                                    .checked_mul(960)
+                                    .ok_or(Error::CounterExhausted)?,
+                                Frequency::FORTY_EIGHT_KHZ,
+                            ),
+                            data,
+                        )
+                        .map_err(|_| Error::Transport)
+                })?;
+                let batch = session.drain()?;
+                let extra = self.output(batch, now)?;
+                out.datagrams.extend(extra.datagrams);
+                out.media.extend(extra.media);
+                out.rejected_frames += extra.rejected_frames;
+            }
+        }
+        Ok(out)
+    }
+    fn check_time(&mut self, now: Instant) -> Result<(), Error> {
+        if now < self.last_now {
+            return Err(Error::Malformed);
+        }
+        self.last_now = now;
+        Ok(())
+    }
+    fn output(&mut self, batch: Batch, now: Instant) -> Result<EndpointOutput, Error> {
+        if batch
+            .packets
+            .iter()
+            .any(|p| p.destination != self.forwarder)
+        {
+            return Err(Error::PolicyDenied);
+        }
+        if self.is_connected() && self.next_frame.is_none() {
+            self.next_frame = Some(now);
+        }
+        let mut out = EndpointOutput {
+            datagrams: batch.packets,
+            ..Default::default()
+        };
+        for media in batch.media {
+            match self
+                .crypto
+                .as_mut()
+                .ok_or(Error::Inactive)?
+                .decrypt(&media.data)
+            {
+                Ok((sender, plaintext)) => out.media.push(ReceivedFrame { sender, plaintext }),
+                Err(_) => out.rejected_frames += 1, // expected during staggered epoch delivery
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct Leg {
+    session: Session,
+    slot: usize,
+}
+
+/// Reference SFU: only SDP, device IDs, WebRTC hop state and opaque payloads.
+/// It cannot accept EpochKeys, and has no MediaCrypto or exporter field.
+/// Hidden conformance rests on the SDP profile, payload size and RTP marker.
+/// Voice extensions are not negotiated or parsed in that mode.
+pub struct Forwarder {
+    call: CallId,
+    revision: u64,
+    local: SocketAddr,
+    mode: SpeakingMode,
+    cap: usize,
+    legs: BTreeMap<DeviceId, Leg>,
+    last_now: Instant,
+}
+#[derive(Default)]
+pub struct ForwarderOutput {
+    pub datagrams: Vec<Datagram>,
+    /// Number of accepted SFrame payloads, without retaining a copy of their bytes.
+    pub relayed: u64,
+    pub disconnected: Vec<DeviceId>,
+}
+impl Forwarder {
+    pub fn new(
+        gate: BuildGate,
+        call: &Call,
+        local: SocketAddr,
+        now: Instant,
+    ) -> Result<Self, Error> {
+        gate.check()?;
+        call.require_active()?;
+        if !(2..=MAX_PARTICIPANTS).contains(&call.cap())
+            || local.port() == 0
+            || local.ip().is_unspecified()
+        {
+            return Err(Error::Malformed);
+        }
+        Ok(Self {
+            call: call.id(),
+            revision: call.revision(),
+            local,
+            mode: call.mode(),
+            cap: call.cap(),
+            legs: BTreeMap::new(),
+            last_now: now,
+        })
+    }
+    pub fn participant_count(&self) -> usize {
+        self.legs.len()
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.legs.values().map(|l| l.session.timeout).min()
+    }
+    /// The authenticated daemon supplies the Call, whose join operation checked
+    /// rights, current MLS membership, media profile and capacity. Never deserialize
+    /// this authority from an untrusted public signaling request.
+    pub fn join(
+        &mut self,
+        call: &Call,
+        device: DeviceId,
+        offer: &str,
+        now: Instant,
+    ) -> Result<(String, ForwarderOutput), Error> {
+        self.check_call(call)?;
+        call.require_active()?;
+        self.check_time(now)?;
+        if !call.participants().contains_key(&device) {
+            return Err(Error::PolicyDenied);
+        }
+        if self.legs.contains_key(&device) {
+            return Err(Error::Conflict);
+        }
+        if self.legs.len() >= self.cap {
+            return Err(Error::ParticipantCap);
+        }
+        validate_offer(offer, self.cap, self.mode)?;
+        let offer = guarded(|| SdpOffer::from_sdp_string(offer).map_err(|_| Error::Malformed))?;
+        let (mut session, mut batch) = Session::new(now, self.local, true, self.mode)?;
+        let answer = guarded(|| {
+            session
+                .rtc
+                .sdp_api()
+                .accept_offer(offer)
+                .map_err(|_| Error::Malformed)
+        })?;
+        batch.append(session.drain()?);
+        // MediaAdded is emitted after DTLS connects, not during SDP acceptance.
+        let slot = (0..self.cap)
+            .find(|slot| self.legs.values().all(|leg| leg.slot != *slot))
+            .ok_or(Error::ParticipantCap)?;
+        self.legs.insert(device, Leg { session, slot });
+        Ok((
+            answer.to_sdp_string(),
+            ForwarderOutput {
+                datagrams: batch.packets,
+                ..Default::default()
+            },
+        ))
+    }
+    pub fn sync_call(&mut self, call: &Call) -> Result<Vec<DeviceId>, Error> {
+        self.check_call(call)?;
+        let removed = self
+            .legs
+            .keys()
+            .filter(|id| !call.is_active() || !call.participants().contains_key(id))
+            .copied()
+            .collect();
+        self.legs
+            .retain(|id, _| call.is_active() && call.participants().contains_key(id));
+        Ok(removed)
+    }
+    pub fn leave(&mut self, device: DeviceId) {
+        self.legs.remove(&device);
+    }
+    pub fn receive(
+        &mut self,
+        now: Instant,
+        source: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<ForwarderOutput, Error> {
+        self.check_time(now)?;
+        if bytes.len() > MAX_DATAGRAM_BYTES {
+            return Err(Error::Malformed);
+        }
+        let received =
+            Receive::new(Protocol::Udp, source, self.local, bytes).map_err(|_| Error::Malformed)?;
+        let input = Input::Receive(now, received);
+        let mut selected = None;
+        for (id, leg) in &self.legs {
+            if guarded(|| Ok(leg.session.rtc.accepts(&input)))? {
+                selected = Some(*id);
+                break;
+            }
+        }
+        let Some(id) = selected else {
+            return Ok(ForwarderOutput::default());
+        };
+        let result = self
+            .legs
+            .get_mut(&id)
+            .ok_or(Error::Inactive)?
+            .session
+            .input(input);
+        match result {
+            Ok(batch) => self.forward(id, batch),
+            Err(_) => {
+                self.leave(id);
+                Ok(ForwarderOutput {
+                    disconnected: vec![id],
+                    ..Default::default()
+                })
+            }
+        }
+    }
+    pub fn tick(&mut self, now: Instant) -> Result<ForwarderOutput, Error> {
+        self.check_time(now)?;
+        let ids: Vec<_> = self
+            .legs
+            .iter()
+            .filter(|(_, l)| now >= l.session.timeout)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut out = ForwarderOutput::default();
+        for id in ids {
+            let Some(leg) = self.legs.get_mut(&id) else {
+                continue;
+            };
+            match leg.session.input(Input::Timeout(now)) {
+                Ok(batch) => out.append(self.forward(id, batch)?),
+                Err(_) => {
+                    self.leave(id);
+                    out.disconnected.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn forward(&mut self, from: DeviceId, batch: Batch) -> Result<ForwarderOutput, Error> {
+        let mut out = ForwarderOutput {
+            datagrams: batch.packets,
+            ..Default::default()
+        };
+        let source = self.legs.get(&from).ok_or(Error::Inactive)?;
+        if source.session.connected
+            && (source.session.uplink.is_none() || source.session.downlinks.len() != self.cap - 1)
+        {
+            self.leave(from);
+            out.disconnected.push(from);
+            return Ok(out);
+        }
+        let slot = source.slot;
+        let uplink = source.session.uplink;
+        for data in batch.media {
+            if Some(data.mid) != uplink
+                || data.data.len() != ENCRYPTED_FRAME_BYTES
+                || (self.mode == SpeakingMode::Hidden && data.audio_start_of_talk_spurt)
+            {
+                self.leave(from);
+                out.disconnected.push(from);
+                return Ok(out);
+            }
+            out.relayed += 1;
+            for (id, leg) in &mut self.legs {
+                if *id == from || !leg.session.connected {
+                    continue;
+                }
+                let index = if slot > leg.slot { slot - 1 } else { slot };
+                let sent = guarded(|| {
+                    let mid = *leg.session.downlinks.get(index).ok_or(Error::Transport)?;
+                    let writer = leg.session.rtc.writer(mid).ok_or(Error::Transport)?;
+                    let pt = writer.match_params(data.params).ok_or(Error::Transport)?;
+                    writer
+                        .write(pt, data.network_time, data.time, data.data.clone())
+                        .map_err(|_| Error::Transport)
+                })
+                .and_then(|()| leg.session.drain());
+                match sent {
+                    Ok(batch) => out.datagrams.extend(batch.packets),
+                    Err(_) => out.disconnected.push(*id),
+                }
+            }
+        }
+        for id in &out.disconnected {
+            self.legs.remove(id);
+        }
+        Ok(out)
+    }
+    fn check_call(&mut self, call: &Call) -> Result<(), Error> {
+        if call.id() != self.call
+            || call.cap() != self.cap
+            || call.mode() != self.mode
+            || call.revision() < self.revision
+        {
+            return Err(Error::PolicyDenied);
+        }
+        self.revision = call.revision();
+        Ok(())
+    }
+    fn check_time(&mut self, now: Instant) -> Result<(), Error> {
+        if now < self.last_now {
+            return Err(Error::Malformed);
+        }
+        self.last_now = now;
+        Ok(())
+    }
+}
+impl ForwarderOutput {
+    fn append(&mut self, other: Self) {
+        self.datagrams.extend(other.datagrams);
+        self.relayed += other.relayed;
+        self.disconnected.extend(other.disconnected);
+    }
+}
+
+fn mark_cbr(sdp: &str) -> String {
+    sdp.lines()
+        .map(|line| {
+            if line.starts_with("a=fmtp:") {
+                format!("{line};cbr=1;usedtx=0\r\n")
+            } else {
+                format!("{line}\r\n")
+            }
+        })
+        .collect()
+}
+
+/// Bounded join-profile parser, followed by str0m's SDP parser. Hidden offers must
+/// declare CBR/no DTX and cannot negotiate voice extensions, video or data channels.
+pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<SendProfile, Error> {
+    if sdp.len() > MAX_SDP_BYTES || !(2..=MAX_PARTICIPANTS).contains(&cap) {
+        return Err(Error::Malformed);
+    }
+    let mut media = 0;
+    let mut send = 0;
+    let mut recv = 0;
+    let mut cbr = 0;
+    let mut profile = SendProfile {
+        constant_bitrate: true,
+        dtx: false,
+        voice_metadata: false,
+    };
+    for line in sdp.lines() {
+        if line.starts_with("m=") {
+            if line.starts_with("m=video ") {
+                return Err(Error::VideoUnavailable);
+            }
+            if !line.starts_with("m=audio ") {
+                return Err(Error::Malformed);
+            }
+            media += 1;
+        }
+        if line == "a=sendonly" {
+            send += 1;
+        }
+        if line == "a=recvonly" {
+            recv += 1;
+        }
+        if line.starts_with("a=fmtp:") {
+            let parameters = line.split_once(' ').map_or("", |(_, v)| v);
+            let parameters: Vec<_> = parameters.split(';').map(str::trim).collect();
+            if parameters.contains(&"cbr=1") && parameters.contains(&"usedtx=0") {
+                cbr += 1;
+            }
+            profile.dtx |= parameters
+                .iter()
+                .any(|p| p.starts_with("usedtx=") && *p != "usedtx=0");
+            profile.constant_bitrate &= !parameters
+                .iter()
+                .any(|p| p.starts_with("cbr=") && *p != "cbr=1");
+        }
+        if line.starts_with("a=extmap:") && !line.ends_with(" urn:ietf:params:rtp-hdrext:sdes:mid")
+        {
+            profile.voice_metadata = true;
+        }
+    }
+    if media != cap || send != 1 || recv != cap - 1 {
+        return Err(Error::Nonconforming);
+    }
+    profile.constant_bitrate &= cbr == cap;
+    profile.check(mode)?;
+    Ok(profile)
+}
+fn validate_answer(sdp: &str, forwarder: SocketAddr) -> Result<(), Error> {
+    if sdp.len() > MAX_SDP_BYTES || !sdp.lines().any(|l| l == "a=ice-lite") {
+        return Err(Error::Malformed);
+    }
+    let mut candidates = 0;
+    for line in sdp.lines().filter(|l| l.starts_with("a=candidate:")) {
+        let parts: Vec<_> = line.split_whitespace().collect();
+        let ip = parts
+            .get(4)
+            .ok_or(Error::Malformed)?
+            .parse()
+            .map_err(|_| Error::Malformed)?;
+        let port = parts
+            .get(5)
+            .ok_or(Error::Malformed)?
+            .parse()
+            .map_err(|_| Error::Malformed)?;
+        if SocketAddr::new(ip, port) != forwarder
+            || !parts.get(2).is_some_and(|v| v.eq_ignore_ascii_case("udp"))
+        {
+            return Err(Error::PolicyDenied);
+        }
+        candidates += 1;
+    }
+    if candidates == 0 {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}

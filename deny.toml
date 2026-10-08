@@ -51,6 +51,13 @@ wildcards = "deny"
 # dependency without a version is not a wildcard.
 allow-wildcard-paths = true
 skip = [
+    # str0m 0.24's dimpl 0.7 and sctp-proto 0.10 fix rand 0.9; the MLS provider
+    # and the workspace's newer RustCrypto crates fix rand 0.10. Record only these
+    # exact intermediate versions; the existing rand 0.8 exceptions stay separate.
+    { crate = "rand@0.9.5", reason = "dimpl 0.7 and sctp-proto 0.10 under str0m 0.24 require rand 0.9; the MLS provider and workspace use rand 0.10" },
+    { crate = "rand_core@0.9.5", reason = "follows str0m's dimpl/sctp-proto rand 0.9 beside the MLS provider's rand_core 0.10" },
+    { crate = "rand_chacha@0.9.0", reason = "rand 0.9 under str0m's dimpl and sctp-proto uses rand_chacha 0.9; hpke-rs-rust-crypto uses rand_chacha 0.10" },
+    { crate = "getrandom@0.3.4", reason = "rand_core 0.9 under str0m's dimpl and sctp-proto uses getrandom 0.3; rand 0.10 uses getrandom 0.4" },
     { crate = "base64@0.21.7", reason = "signed_note 0.2.0 is frozen on base64 0.21; the workspace uses 0.23/0.22 elsewhere" },
     { crate = "thiserror@1.0.69", reason = "signed_note 0.2.0 is frozen on thiserror 1 while the workspace is on thiserror 2" },
     { crate = "thiserror-impl@1.0.69", reason = "proc-macro companion of signed_note's frozen thiserror 1 dependency" },

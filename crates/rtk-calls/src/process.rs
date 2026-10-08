@@ -1,0 +1,388 @@
+//! Process drivers. A single bounded ComputePool job owns the RTC state at a time;
+//! all codec/DTLS/SFrame work runs there, off the Tokio executor. A pending IPC read
+//! is pinned across UDP and timer events, so partial key frames cannot be cancelled.
+use crate::{
+    BuildGate, Error,
+    ipc::{Bootstrap, Command, Control, Response, Stats},
+    keys::EpochKeys,
+    media::{Datagram, Endpoint, EndpointOutput, Forwarder, ForwarderOutput, Voice},
+};
+use rtk_crypto::ComputePool;
+use rtk_env::{Clock, SystemClock};
+use rtk_types::HasOutcome;
+use std::{
+    net::SocketAddr,
+    num::NonZeroUsize,
+    time::{Duration, Instant},
+};
+use tokio::net::UdpSocket;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Media,
+    Forwarder,
+}
+enum Engine {
+    Empty,
+    Media(Box<Endpoint>),
+    Forwarder(Forwarder),
+}
+struct State {
+    engine: Engine,
+    keys: Option<EpochKeys>,
+    voice: Voice,
+    stats: Stats,
+    role: Role,
+    gate: BuildGate,
+}
+impl State {
+    fn collect_media(&mut self, out: EndpointOutput) -> Vec<Datagram> {
+        for frame in out.media {
+            let n = self.stats.received.entry(frame.sender).or_default();
+            *n = n.saturating_add(1);
+        }
+        self.stats.rejected = self.stats.rejected.saturating_add(out.rejected_frames);
+        out.datagrams
+    }
+    fn collect_forwarder(&mut self, out: ForwarderOutput) -> Vec<Datagram> {
+        self.stats.forwarded = self.stats.forwarded.saturating_add(out.relayed);
+        out.datagrams
+    }
+    fn tick(&mut self, now: Instant) -> Result<Vec<Datagram>, Error> {
+        match &mut self.engine {
+            Engine::Empty => Ok(Vec::new()),
+            Engine::Media(endpoint) => {
+                let out = endpoint.tick(now, self.voice)?;
+                Ok(self.collect_media(out))
+            }
+            Engine::Forwarder(forwarder) => {
+                let out = forwarder.tick(now)?;
+                Ok(self.collect_forwarder(out))
+            }
+        }
+    }
+    fn receive(
+        &mut self,
+        now: Instant,
+        source: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<Vec<Datagram>, Error> {
+        match &mut self.engine {
+            Engine::Empty => Ok(Vec::new()),
+            Engine::Media(endpoint) => {
+                let out = endpoint.receive(now, source, bytes)?;
+                Ok(self.collect_media(out))
+            }
+            Engine::Forwarder(forwarder) => {
+                let out = forwarder.receive(now, source, bytes)?;
+                Ok(self.collect_forwarder(out))
+            }
+        }
+    }
+    fn command(
+        &mut self,
+        command: Command,
+        local: Option<SocketAddr>,
+        now: Instant,
+    ) -> Result<(Response, Vec<Datagram>), Error> {
+        let mut packets = Vec::new();
+        let response = match command {
+            Command::InstallEpoch(keys) => {
+                if self.role != Role::Media {
+                    return Err(Error::PolicyDenied);
+                }
+                match &mut self.engine {
+                    Engine::Media(endpoint) => endpoint.install_epoch(keys)?,
+                    Engine::Empty => {
+                        if self.keys.is_some() {
+                            return Err(Error::Conflict);
+                        }
+                        self.keys = Some(keys);
+                    }
+                    Engine::Forwarder(_) => return Err(Error::PolicyDenied),
+                }
+                Response::Ack
+            }
+            Command::Control(control) => match control {
+                Control::StartMedia {
+                    forwarder,
+                    cap,
+                    mode,
+                    ..
+                } => {
+                    if self.role != Role::Media || !matches!(self.engine, Engine::Empty) {
+                        return Err(Error::PolicyDenied);
+                    }
+                    let keys = self.keys.take().ok_or(Error::Inactive)?;
+                    let local = local.ok_or(Error::Inactive)?;
+                    let (endpoint, offer, out) =
+                        Endpoint::new(self.gate, keys, cap, mode, local, forwarder, now)?;
+                    packets = self.collect_media(out);
+                    self.engine = Engine::Media(Box::new(endpoint));
+                    Response::Ready {
+                        local,
+                        offer: Some(offer),
+                    }
+                }
+                Control::StartForwarder { call, .. } => {
+                    if self.role != Role::Forwarder || !matches!(self.engine, Engine::Empty) {
+                        return Err(Error::PolicyDenied);
+                    }
+                    let local = local.ok_or(Error::Inactive)?;
+                    self.engine = Engine::Forwarder(Forwarder::new(self.gate, &call, local, now)?);
+                    Response::Ready { local, offer: None }
+                }
+                Control::AcceptAnswer { sdp } => {
+                    let Engine::Media(endpoint) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    let out = endpoint.accept_answer(&sdp, now)?;
+                    packets = self.collect_media(out);
+                    Response::Ack
+                }
+                #[cfg(feature = "test-support")]
+                Control::SetVoice(voice) => {
+                    if self.role != Role::Media {
+                        return Err(Error::PolicyDenied);
+                    }
+                    self.voice = voice;
+                    Response::Ack
+                }
+                Control::Join {
+                    call,
+                    device,
+                    offer,
+                } => {
+                    let Engine::Forwarder(forwarder) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    let (answer, out) = forwarder.join(&call, device, &offer, now)?;
+                    packets = self.collect_forwarder(out);
+                    Response::Answer(answer)
+                }
+                Control::SyncCall(call) => {
+                    let Engine::Forwarder(forwarder) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    forwarder.sync_call(&call)?;
+                    Response::Ack
+                }
+                Control::Stats => {
+                    self.stats.connected = match &self.engine {
+                        Engine::Empty => false,
+                        Engine::Media(endpoint) => endpoint.is_connected(),
+                        Engine::Forwarder(forwarder) => forwarder.participant_count() > 0,
+                    };
+                    Response::Stats(self.stats.clone())
+                }
+                Control::Stop => {
+                    self.engine = Engine::Empty;
+                    self.keys = None;
+                    Response::Ack
+                }
+            },
+        };
+        Ok((response, packets))
+    }
+    fn deadline(&self) -> Option<Instant> {
+        match &self.engine {
+            Engine::Empty => None,
+            Engine::Media(e) => e.deadline(),
+            Engine::Forwarder(f) => f.deadline(),
+        }
+    }
+}
+
+/// Run a component using an already authenticated daemon connection. The connection
+/// owns its lifetime: EOF/malformed command stops media and drops all keys. The caller
+/// must discard the stream on cancellation. No detached tasks or channels are created.
+pub async fn run(
+    role: Role,
+    gate: BuildGate,
+    mut control: rtk_ipc::AuthenticatedUnixStream,
+) -> Result<(), Error> {
+    gate.check()?;
+    let pool =
+        ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::MIN).map_err(|_| Error::Transport)?;
+    let mut state = State {
+        engine: Engine::Empty,
+        keys: None,
+        voice: Voice::Silent,
+        stats: Stats::default(),
+        role,
+        gate,
+    };
+    let mut socket: Option<UdpSocket> = None;
+    let origin = Instant::now();
+    let origin_time = SystemClock.now();
+    let mut last = origin;
+    let now = |last: &mut Instant| {
+        let elapsed = SystemClock.now().saturating_since(origin_time);
+        *last = origin
+            .checked_add(Duration::from_millis(elapsed.as_millis()))
+            .unwrap_or(*last)
+            .max(*last);
+        *last
+    };
+    loop {
+        let bytes = {
+            let incoming = control.recv();
+            tokio::pin!(incoming);
+            loop {
+                let current = now(&mut last);
+                let wait = state.deadline().map_or(Duration::from_secs(3600), |at| {
+                    at.saturating_duration_since(current)
+                });
+                let mut buffer = [0; 2048];
+                tokio::select! {
+                    result = &mut incoming => break Zeroizing::new(result?),
+                    received = receive_udp(&socket, &mut buffer) => {
+                        let (size, source) = received?;
+                        let current = now(&mut last);
+                        let (next, result) = pool
+                            .submit(move || {
+                                let result = state.receive(current, source, &buffer[..size]);
+                                (state, result)
+                            })
+                            .map_err(|_| Error::Transport)?
+                            .await
+                            .map_err(|_| Error::Transport)?;
+                        state = next;
+                        match result {
+                            Ok(packets) => transmit(&socket, packets).await?,
+                            Err(Error::Malformed | Error::PolicyDenied) => {},
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    () = tokio::time::sleep(wait) => {
+                        let current = now(&mut last);
+                        let (next, result) = pool
+                            .submit(move || {
+                                let result = state.tick(current);
+                                (state, result)
+                            })
+                            .map_err(|_| Error::Transport)?
+                            .await
+                            .map_err(|_| Error::Transport)?;
+                        state = next;
+                        transmit(&socket, result?).await?;
+                    }
+                }
+            }
+        };
+        // The SFU rejects the key opcode before interpreting any secret-bearing
+        // payload. It never constructs EpochKeys even for a hostile controller.
+        if role == Role::Forwarder && bytes.first() == Some(&1) {
+            return Err(Error::PolicyDenied);
+        }
+        let command = Command::decode(&bytes)?;
+        let stop = matches!(command, Command::Control(Control::Stop));
+        let bind = match &command {
+            Command::Control(
+                Control::StartMedia { bind, .. } | Control::StartForwarder { bind, .. },
+            ) => Some(*bind),
+            _ => None,
+        };
+        if let Some(bind) = bind {
+            if socket.is_some() {
+                return Err(Error::Conflict);
+            }
+            socket = Some(UdpSocket::bind(bind).await?);
+        }
+        let local = socket.as_ref().map(UdpSocket::local_addr).transpose()?;
+        let current = now(&mut last);
+        let (next, result) = pool
+            .submit(move || {
+                let result = state.command(command, local, current);
+                (state, result)
+            })
+            .map_err(|_| Error::Transport)?
+            .await
+            .map_err(|_| Error::Transport)?;
+        state = next;
+        let response = match result {
+            Ok((response, packets)) => {
+                transmit(&socket, packets).await?;
+                response
+            }
+            Err(error) => Response::Refused {
+                outcome: error.outcome(),
+                reason: error.to_string(),
+            },
+        };
+        // A stuck controller cannot keep keys alive indefinitely while responses queue.
+        // Cancelling a partial send here is safe because run ends and drops the socket.
+        tokio::time::timeout(Duration::from_secs(1), control.send(&response.encode()?))
+            .await
+            .map_err(|_| Error::Transport)??;
+        if stop {
+            return Ok(());
+        }
+    }
+}
+async fn receive_udp(
+    socket: &Option<UdpSocket>,
+    buffer: &mut [u8],
+) -> Result<(usize, SocketAddr), Error> {
+    match socket {
+        Some(socket) => Ok(socket.recv_from(buffer).await?),
+        None => std::future::pending().await,
+    }
+}
+async fn transmit(socket: &Option<UdpSocket>, packets: Vec<Datagram>) -> Result<(), Error> {
+    for packet in packets {
+        let socket = socket.as_ref().ok_or(Error::Inactive)?;
+        if socket.local_addr()? != packet.source {
+            return Err(Error::PolicyDenied);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            socket.send_to(&packet.contents, packet.destination),
+        )
+        .await
+        .map_err(|_| Error::Transport)??;
+    }
+    Ok(())
+}
+
+/// Binaries accept only `--synthetic-test SOCKET EXPECTED_DAEMON_UID` in a build
+/// explicitly compiled with test-support. Normal invocation always preserves the gate.
+pub fn main_for(role: Role) -> std::process::ExitCode {
+    let result = (|| {
+        let mut args = std::env::args().skip(1);
+        let test = args.next().as_deref() == Some("--synthetic-test");
+        let gate = match test {
+            #[cfg(feature = "test-support")]
+            true => BuildGate::for_test(),
+            _ => BuildGate::current(),
+        };
+        gate.check()?;
+        let path = args.next().ok_or(Error::Malformed)?;
+        let uid = args
+            .next()
+            .ok_or(Error::Malformed)?
+            .parse()
+            .map_err(|_| Error::Malformed)?;
+        if args.next().is_some() {
+            return Err(Error::Malformed);
+        }
+        let bootstrap = Bootstrap::read_from(&mut std::io::stdin().lock())?;
+        let (_, token) = bootstrap.registry()?;
+        drop(bootstrap);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let stream = rtk_ipc::connect_unix_with_server_uid(path, &token, uid).await?;
+                run(role, gate, stream).await
+            })
+    })();
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}: {error}", error.outcome());
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
