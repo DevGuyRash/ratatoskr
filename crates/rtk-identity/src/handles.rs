@@ -1055,7 +1055,7 @@ impl ExternalRoleBinding {
 
     /// Revokes the binding at a KT sequence and optionally marks a suspect range.
     pub fn revoke(&mut self, at: Timestamp, compromised_since: Option<Timestamp>) {
-        self.revoked_at = Some(self.revoked_at.map_or(at, |old| old.max(at)));
+        self.revoked_at = Some(self.revoked_at.map_or(at, |old| old.min(at)));
         self.compromised_since = match (self.compromised_since, compromised_since) {
             (Some(old), Some(new)) => Some(old.min(new)),
             (old, new) => old.or(new),

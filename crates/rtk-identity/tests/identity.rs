@@ -228,6 +228,86 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     };
     let accepted = validate_add_commit(&request, Timestamp::from_millis(11)).unwrap();
     assert_eq!(accepted.device(), candidate_id);
+    for (bad, check, now) in [
+        {
+            let mut bad = request.clone();
+            bad.certificate.signature = Signature::from_bytes(&[0; 64]);
+            (bad, AdmissionCheck::CertificateChain, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.committer.signature = Signature::from_bytes(&[0; 64]);
+            (bad, AdmissionCheck::CommitterRight, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.committer.statement.space = SpaceId::from_bytes([99; 16]);
+            bad.committer = Signed::sign(bad.committer.statement, &broker).unwrap();
+            (bad, AdmissionCheck::CommitterRight, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.certificate.statement.client_class = ClientClass::HostTrusting;
+            bad.certificate = Signed::sign(bad.certificate.statement, &first_key).unwrap();
+            bad.device_set = set.clone();
+            (bad, AdmissionCheck::ClientClass, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.lock = MembershipLock::Solo(inviter);
+            (bad, AdmissionCheck::MembershipCriteria, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.lock = MembershipLock::BridgedPair {
+                parties: [
+                    inviter,
+                    PrincipalId::from_bytes([98; 16]),
+                    PrincipalId::from_bytes([99; 16]),
+                ]
+                .into_iter()
+                .collect(),
+            };
+            (bad, AdmissionCheck::MembershipCriteria, 11)
+        },
+        (request.clone(), AdmissionCheck::KeyTransparency, 3_600_012),
+        {
+            let mut bad = request.clone();
+            bad.kt.witness_operators = vec!["same".into(), "same".into()];
+            (bad, AdmissionCheck::KeyTransparency, 11)
+        },
+    ] {
+        assert_eq!(
+            validate_add_commit(&bad, Timestamp::from_millis(now)).unwrap_err(),
+            IdentityError::AdmissionRejected { check }
+        );
+    }
+    let consented = JoinState::Invited
+        .allow(
+            request.join_consent.clone().unwrap(),
+            Timestamp::from_millis(10),
+        )
+        .unwrap();
+    assert_eq!(
+        consented
+            .clone()
+            .commit(Timestamp::from_millis(7_200_000))
+            .unwrap_err(),
+        IdentityError::AdmissionRejected {
+            check: AdmissionCheck::JoinConsent
+        }
+    );
+    let pending_welcome = consented
+        .commit(Timestamp::from_millis(11))
+        .unwrap()
+        .accept_commit(accepted)
+        .unwrap();
+    assert_eq!(
+        pending_welcome
+            .process_welcome(rtk_proto::ConsentDecision::Allow)
+            .unwrap(),
+        JoinState::Joined
+    );
 
     // A signed continuity rotation keeps the recorded certificate valid, but admission and
     // fresh join consent must use the new device key.
@@ -1620,6 +1700,16 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         Timestamp::from_millis(500),
         Some(Timestamp::from_millis(200)),
     );
+    assert_eq!(
+        binding.state(
+            Timestamp::from_millis(300),
+            DurationMs::from_hours(1),
+            Timestamp::from_millis(300),
+            Timestamp::from_millis(300),
+            DurationMs::from_hours(1)
+        ),
+        Ok(BindingState::Suspect)
+    );
     binding.revoke(Timestamp::from_millis(200), None);
     assert_eq!(
         binding.state(
@@ -1629,7 +1719,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
             Timestamp::from_millis(300),
             DurationMs::from_hours(1),
         ),
-        Ok(BindingState::Suspect)
+        Ok(BindingState::Revoked)
     );
     assert_eq!(
         binding

@@ -1,0 +1,5 @@
+These fixtures were generated with OpenSSH `ssh-keygen -Y sign -n ratatoskr-controller` and GnuPG `--armor --detach-sign` using fresh Ed25519 test keys. Only the public keys, signed canonical payloads, and signatures are retained; the temporary private keys and GnuPG agent were removed after generation.
+
+`external_bindings.rs` reconstructs and checks every signed payload with `rtk_crypto::signed_bytes`. The attestation payload uses principal `[50; 16]`, validity start 1 ms, expiry 1000 ms, the public key in this directory, and direction `external-to-controller`; the controller payload is a reveal of handle `[51; 16]` by that principal, with signed time 1 ms. These are synthetic decision-core times. OpenPGP key creation and signature metadata use the reference tool's actual generation time.
+
+To regenerate, generate fresh SSH and OpenPGP Ed25519 keys in a temporary directory, export only their public material, encode the stated payloads using the test's canonical structures, sign each `.bin` with its matching reference tool, and replace the public fixtures together. The test checks both verification and byte-for-byte correspondence with the canonical payloads.
