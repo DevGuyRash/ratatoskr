@@ -100,12 +100,10 @@ where
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
     let lease = scope_lease(shared, scope).await?;
-    let credential = encode(&caller.credential)?;
+    remember_credential(shared, scope, lease, &caller.credential).await?;
     let outcome = shared
         .journals
-        .commit_authority(lease, &event, move |tx| {
-            Box::pin(async move { tx.put(credential_key(), credential).await })
-        })
+        .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
         .await?;
     // Committed and applied: now enforce. Its sessions end and its sends are denied until the
     // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
@@ -121,6 +119,30 @@ where
 /// (which names its org).
 fn credential_key() -> rtk_proto::DedupKey {
     crate::wire::state_key("credential", &[])
+}
+
+/// Keep the principal's credential with its scope before an event about it commits: a peer
+/// takes a homed principal's revocation only with the credential showing its org (§18.6), and
+/// a revocation's journal entry has no room for it, so it must already be stored when the entry
+/// is applied, by the commit or by a replay after a crash.
+async fn remember_credential<P, J>(
+    shared: &Shared<P, J>,
+    scope: Scope,
+    lease: SequencerLease,
+    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut tx = shared
+        .journals
+        .primary
+        .begin_apply(JournalKind::Authority, scope, Some(lease))
+        .await?;
+    tx.put(credential_key(), encode(credential)?).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Enforce a committed revocation: the revoked device's (or principal's) sessions end, proxied
@@ -187,12 +209,10 @@ where
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
     let lease = scope_lease(shared, scope).await?;
-    let credential = encode(credential)?;
+    remember_credential(shared, scope, lease, credential).await?;
     shared
         .journals
-        .commit_authority(lease, &event, move |tx| {
-            Box::pin(async move { tx.put(credential_key(), credential).await })
-        })
+        .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
         .await?;
     enforce(shared, sessions, &target);
     tracing::info!("a peer's revocation committed and enforced");
@@ -352,11 +372,59 @@ where
     Ok((visibility, card))
 }
 
+/// The deduplication key of a principal's visibility change: the change and the card version
+/// it lists or unlists. A retry of one listing or unlisting is recognized; listing again after
+/// an unlisting (always under a higher card version) is a new event.
+fn visibility_event_key(event: &AuthorityEvent, version: u64) -> BrokerResult<rtk_proto::DedupKey> {
+    Ok(rtk_proto::DedupKey(rtk_proto::tagged_digest(
+        "ratatoskr.broker.visibility",
+        &(event, version),
+    )?))
+}
+
+/// Store the principal's card record (not an authority event: its listing is).
+async fn store_card<P, J>(
+    shared: &Shared<P, J>,
+    scope: Scope,
+    lease: SequencerLease,
+    record: Vec<u8>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut tx = shared
+        .journals
+        .primary
+        .begin_apply(JournalKind::Authority, scope, Some(lease))
+        .await?;
+    tx.put(card_key(), record).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Show `principal`'s current listing in the directory, from the derived state (nothing while
+/// that cannot be read).
+async fn relist<P, J>(shared: &Shared<P, J>, principal: rtk_types::PrincipalId)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let card = match principal_listing(shared, principal).await {
+        Ok((Discoverability::Listed, Some(stored))) => Some(stored.card),
+        _ => None,
+    };
+    shared
+        .directory
+        .set(CardSubject::Principal(principal), card);
+}
+
 /// Publish or update the caller's own card. A first publication (or one after unlisting) lists
 /// the principal: not for a probationary identity (§13.3), within the card-creation rate per
-/// identity and org, as a visibility change committed journal-first with the card written in the
-/// same primary transaction. An update needs a higher version, and may change the declared
-/// availability at most once an hour; nothing on the card tracks whether the agent runs.
+/// identity and org, as a visibility change committed journal-first after the card is stored.
+/// Every publication needs a higher version than the last (an identical resubmission is a
+/// retry), and the declared availability may change at most once an hour, unlisting
+/// notwithstanding; nothing on the card tracks whether the agent runs.
 pub(crate) async fn publish_card<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
@@ -386,27 +454,27 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let (visibility, stored) = principal_listing(shared, caller.principal).await?;
-    if let Some(stored) = &stored
-        && statement.version <= stored.card.statement.version
-    {
-        return Err(BrokerError::refused(Outcome::PolicyInputStale));
-    }
-    let availability_changed = stored
-        .as_ref()
-        .is_none_or(|s| s.card.statement.availability != statement.availability);
+    let retry = stored.as_ref().is_some_and(|stored| stored.card == card);
     let availability_changed_at = match &stored {
-        Some(stored) if availability_changed => {
-            let since = now.saturating_since(stored.availability_changed_at);
-            if since < AVAILABILITY_CHANGE {
-                return Err(BrokerError::Overloaded {
-                    retry_after: DurationMs::from_millis(
-                        AVAILABILITY_CHANGE.as_millis() - since.as_millis(),
-                    ),
-                });
+        Some(stored) if retry => stored.availability_changed_at,
+        Some(stored) => {
+            if statement.version <= stored.card.statement.version {
+                return Err(BrokerError::refused(Outcome::PolicyInputStale));
             }
-            now
+            if stored.card.statement.availability == statement.availability {
+                stored.availability_changed_at
+            } else {
+                let since = now.saturating_since(stored.availability_changed_at);
+                if since < AVAILABILITY_CHANGE {
+                    return Err(BrokerError::Overloaded {
+                        retry_after: DurationMs::from_millis(
+                            AVAILABILITY_CHANGE.as_millis() - since.as_millis(),
+                        ),
+                    });
+                }
+                now
+            }
         }
-        Some(stored) => stored.availability_changed_at,
         None => now,
     };
     let record = encode(&StoredCard {
@@ -415,25 +483,23 @@ where
     })?;
     let lease = scope_lease(shared, scope).await?;
     let position = if visibility == Discoverability::Listed {
-        let mut tx = shared
-            .journals
-            .primary
-            .begin_apply(JournalKind::Authority, scope, Some(lease))
-            .await?;
-        tx.put(card_key(), record).await?;
-        tx.commit().await?;
+        if !retry {
+            store_card(shared, scope, lease, record).await?;
+        }
         None
     } else {
         if caller.probationary {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if !shared.limiter.allow_identity(
-            "card-creation",
-            caller,
-            shared.rates.card_creation,
-            &shared.rates,
-            now,
-        ) {
+        if !retry
+            && !shared.limiter.allow_identity(
+                "card-creation",
+                caller,
+                shared.rates.card_creation,
+                &shared.rates,
+                now,
+            )
+        {
             return Err(BrokerError::Overloaded {
                 retry_after: DurationMs::from_millis(shared.rates.card_creation.per_ms),
             });
@@ -442,13 +508,28 @@ where
             target: VisibilityTarget::Principal(caller.principal),
             visibility: Discoverability::Listed,
         };
-        let outcome = shared
+        let key = visibility_event_key(&event, statement.version)?;
+        if shared.journals.holds(scope, key).await? {
+            // This version was listed and has since been unlisted: listing again takes a new
+            // version.
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        // The card is stored first, so the listing finds it when its journal entry is applied,
+        // by this commit or by a replay after a crash.
+        if !retry {
+            store_card(shared, scope, lease, record).await?;
+        }
+        let committed = shared
             .journals
-            .commit_authority(lease, &event, move |tx| {
-                Box::pin(async move { tx.put(card_key(), record).await })
-            })
-            .await?;
-        Some(ack(&outcome).position)
+            .commit_authority_keyed(lease, &event, key, |_| Box::pin(async { Ok(()) }))
+            .await;
+        match committed {
+            Ok(outcome) => Some(ack(&outcome).position),
+            Err(error) => {
+                relist(shared, caller.principal).await;
+                return Err(error);
+            }
+        }
     };
     let version = statement.version;
     shared
@@ -458,7 +539,8 @@ where
 }
 
 /// Unlist the caller's principal: a visibility change committed journal-first; the card leaves
-/// the directory for future searches (it cannot un-publish what was already seen, §13.9).
+/// the directory for future searches (it cannot un-publish what was already seen, §13.9). The
+/// card record stays, with its version and availability history, for the next listing.
 pub(crate) async fn unlist<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
@@ -484,12 +566,18 @@ where
         target: VisibilityTarget::Principal(caller.principal),
         visibility: Discoverability::Unlisted,
     };
-    let outcome = shared
+    let key = visibility_event_key(&event, submit.version)?;
+    let committed = shared
         .journals
-        .commit_authority(lease, &event, |tx| {
-            Box::pin(async move { tx.delete(card_key()).await })
-        })
-        .await?;
+        .commit_authority_keyed(lease, &event, key, |_| Box::pin(async { Ok(()) }))
+        .await;
+    let outcome = match committed {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            relist(shared, caller.principal).await;
+            return Err(error);
+        }
+    };
     shared
         .directory
         .set(CardSubject::Principal(caller.principal), None);

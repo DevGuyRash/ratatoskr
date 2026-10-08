@@ -218,6 +218,24 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
     {
+        self.commit_authority_keyed(lease, event, event.dedup_key()?, validate)
+            .await
+    }
+
+    /// [`Journals::commit_authority`] under the deduplication key `key`, for an event whose own
+    /// content does not tell one occurrence from the next (a principal listed, unlisted and
+    /// listed again): the key names the occurrence, so a retry of it is recognized and a later
+    /// one is not mistaken for it.
+    pub(crate) async fn commit_authority_keyed<V>(
+        &self,
+        lease: SequencerLease,
+        event: &AuthorityEvent,
+        key: rtk_proto::DedupKey,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    {
         self.require_serving()?;
         let scope = event.scope();
         self.settle(scope).await?;
@@ -228,11 +246,13 @@ where
             .applied_head(JournalKind::Authority, scope)
             .await?
             .position;
-        let outcome = match rtk_store::commit_authority_event(
+        let body = event.to_body()?;
+        let outcome = match rtk_store::commit_journal_first(
             &self.primary,
             &self.authority,
+            JournalKind::Authority,
             lease,
-            event,
+            (scope, key, body),
             validate,
             &apply_authority::<P::ApplyTxn>,
         )
@@ -241,7 +261,6 @@ where
             Ok(outcome) => outcome,
             Err(error) => {
                 self.repair(scope).await?;
-                let key = event.dedup_key()?;
                 match self.appended(scope, before, key).await? {
                     // Durable in the journal and now applied: committed.
                     Some(entry) => AppendOutcome::Committed(entry.head()),
@@ -293,6 +312,11 @@ where
             );
             Err(BrokerError::refused(Outcome::JournalUnavailable))
         }
+    }
+
+    /// Whether `scope`'s authority journal holds an entry carrying `key`.
+    pub(crate) async fn holds(&self, scope: Scope, key: rtk_proto::DedupKey) -> BrokerResult<bool> {
+        Ok(self.appended(scope, 0, key).await?.is_some())
     }
 
     /// The entry of `scope` after position `after` carrying `key`, if the journal holds one.

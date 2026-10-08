@@ -160,11 +160,86 @@ async fn scenario(env: Env) {
     broker.stop().await;
 }
 
+/// A revocation of a homed principal whose application failed after its append reaches a peer
+/// that links up afterwards (§18.6): the principal's credential, which the peer needs to check
+/// its org, was kept with the scope before the revocation committed, so the replay to the peer
+/// does not skip it.
+async fn revocation_through_a_failed_apply(env: Env) {
+    use common::peers::{PeerCa, Site, wait_peered};
+    let ca = PeerCa::new();
+    let b_org = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
+    let options = || Start {
+        trust: Some(vec![env.org.anchor.clone(), b_org.anchor.clone()]),
+        ..Start::default()
+    };
+    let a = a_site
+        .start(&env, vec![b_site.as_peer(&ca)], options())
+        .await;
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let mut laptop = Client::connect(a.addr, &env.ca, &laptop_id).await;
+    failpoints::set("journal.after_domain_write", Action::Error);
+    let revoke = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: laptop_id.principal,
+            device: phone_id.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    assert_eq!(
+        refused(&laptop.call(&revoke).await),
+        Outcome::JournalUnavailable
+    );
+    failpoints::remove("journal.after_domain_write");
+    assert_eq!(
+        Client::establish(a.addr, &env.ca, &phone_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied),
+        "committed, and applied once the journal could be"
+    );
+
+    let b = b_site
+        .start(&env, vec![a_site.as_peer(&ca)], options())
+        .await;
+    wait_peered(&a, b_site.id()).await;
+    let scope = SqlParam::Bytes(
+        rtk_codec::to_vec(&rtk_proto::Scope::Principal(laptop_id.principal)).unwrap(),
+    );
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while env
+        .query_count_in(
+            &b_site.stores,
+            Db::Authority,
+            "SELECT count(*) FROM journal_entries WHERE scope = $1",
+            std::slice::from_ref(&scope),
+        )
+        .await
+        < 1
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the revocation reached the peer that linked up later"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    laptop.close().await;
+    a.stop().await;
+    b.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
         if let Some(env) = Env::new(backend).await {
             scenario(env).await;
+        }
+        if let Some(env) = Env::new(backend).await {
+            revocation_through_a_failed_apply(env).await;
         }
     }
 }

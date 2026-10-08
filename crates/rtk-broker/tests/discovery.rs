@@ -26,6 +26,8 @@ use rtk_types::{Discoverability, DurationMs, Generation, Outcome, Seq, SpaceId, 
 on_both! {
     the_directory_lists_only_what_a_right_holder_listed => directory;
     principals_list_themselves_with_declared_availability => availability;
+    a_principal_lists_and_unlists_again_and_its_listing_survives_restarts => relisting;
+    a_card_published_through_a_crash_is_listed_after_it => card_through_crash;
     join_requests_are_rate_limited_per_identity_and_org => join_requests;
     nothing_is_enumerable_and_every_not_found_is_uniform => non_discoverability;
     kt_answers_exact_matches_only => key_transparency;
@@ -387,6 +389,111 @@ async fn availability(env: Env) {
     );
     agent.close().await;
     broker.stop().await;
+}
+
+/// Each listing and unlisting of a principal is its own journaled visibility change (§13.9): a
+/// principal lists, unlists, lists again under a new version, unlists and lists again, and each
+/// step takes effect, also after the broker restarts. Unlisting keeps the card's version and
+/// availability history: listing again needs a higher version than any before, and may not
+/// change the declared availability within the hour; an identical resubmission is a retry.
+async fn relisting(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(start()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let agent_id = env.org.identity();
+    let mut agent = Client::connect(broker.addr, &env.ca, &agent_id).await;
+    let publish = |version, tier| CardPublish {
+        card: principal_card(&agent_id, version, tier, "Relister"),
+    };
+
+    let mut positions = BTreeSet::new();
+    let first = publish(1, WakeTier::D);
+    let ack: CardAck = open_or_refusal(&agent.call(&first).await).unwrap();
+    positions.insert(ack.position.unwrap());
+    let again: CardAck = open_or_refusal(&agent.call(&first).await).unwrap();
+    assert_eq!(again.position, None, "an identical resubmission is a retry");
+    assert_eq!(
+        refused(&agent.call(&publish(1, WakeTier::D)).await),
+        Outcome::PolicyInputStale,
+        "another card at the same version"
+    );
+    let ack: CardAck = open_or_refusal(&agent.call(&CardUnlist { version: 1 }).await).unwrap();
+    positions.insert(ack.position.unwrap());
+    assert!(search(&https, "relister").await.is_empty());
+    assert_eq!(
+        refused(&agent.call(&first).await),
+        Outcome::PolicyInputStale,
+        "the unlisted version is spent, even resubmitted identically"
+    );
+    let changed = agent.call(&publish(2, WakeTier::A)).await;
+    assert!(
+        retry_after(&changed).is_some(),
+        "unlisting does not reset the hourly availability limit"
+    );
+    let ack: CardAck = open_or_refusal(&agent.call(&publish(2, WakeTier::D)).await).unwrap();
+    positions.insert(ack.position.expect("listing again is a new event"));
+    assert_eq!(search(&https, "relister").await.len(), 1);
+    let ack: CardAck = open_or_refusal(&agent.call(&CardUnlist { version: 2 }).await).unwrap();
+    positions.insert(ack.position.expect("unlisting again is a new event"));
+    assert!(search(&https, "relister").await.is_empty());
+    clock.advance(DurationMs::from_millis(3_600_001));
+    let ack: CardAck = open_or_refusal(&agent.call(&publish(3, WakeTier::A)).await).unwrap();
+    positions.insert(ack.position.unwrap());
+    assert_eq!(
+        positions.len(),
+        5,
+        "five distinct journal positions: {positions:?}"
+    );
+    agent.close().await;
+    broker.stop().await;
+
+    let broker = env.start(start()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let listed = search(&https, "relister").await;
+    assert_eq!(listed.len(), 1, "listed after the restart");
+    assert_eq!(listed[0].statement.version, 3);
+    let mut agent = Client::connect(broker.addr, &env.ca, &agent_id).await;
+    open_or_refusal::<CardAck>(&agent.call(&CardUnlist { version: 3 }).await).unwrap();
+    agent.close().await;
+    broker.stop().await;
+    let broker = env.start(start()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    assert!(
+        search(&https, "relister").await.is_empty(),
+        "unlisted after the restart"
+    );
+    broker.stop().await;
+}
+
+/// A broker process that dies right after a listing's durable journal append (before applying
+/// it) lists the principal with its card once restarted: the card was stored before the
+/// listing committed, so the replay finds it (JNL-19-STARTUP-REPAIR).
+async fn card_through_crash(env: Env) {
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let agent_id = env.org.identity();
+    let process = Process::spawn(&config, Some("journal.after_append=crash"), false).await;
+    let mut agent = Client::connect(process.addr, &env.ca, &agent_id).await;
+    let card = principal_card(&agent_id, 1, WakeTier::D, "Survivor");
+    assert!(
+        agent
+            .try_call(&CardPublish { card: card.clone() })
+            .await
+            .is_none(),
+        "the broker died before acknowledging"
+    );
+    let mut process = process;
+    assert!(!process.exit().await.success());
+
+    let process = Process::spawn(&config, None, false).await;
+    let https = Https::new(process.addr, &env.ca);
+    let listed = search(&https, "survivor").await;
+    assert_eq!(listed, vec![card], "the listing and its card both survived");
+    process.stop().await;
 }
 
 /// Join requests go only to Listed or Unlisted spaces that accept them and land as notices in
