@@ -1094,6 +1094,12 @@ impl ExternalRoleBinding {
         if renewed.role != self.role {
             return Err(IdentityError::PolicyDenied);
         }
+        if renewed.validity_start == self.validity_start
+            && renewed.expiry == self.expiry
+            && renewed.status_sources != self.status_sources
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
         renewed.initial_validity_start = self.initial_validity_start;
         renewed.status_high_water = if renewed.status_sources == self.status_sources {
             self.status_high_water
@@ -1390,6 +1396,15 @@ impl ExternalRoleBinding {
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<(), IdentityError> {
+        let ControllerStatementBody::RoleBinding(binding) = &authorization.statement.body else {
+            return Err(IdentityError::PolicyDenied);
+        };
+        if validity_start == self.validity_start
+            && expiry == self.expiry
+            && binding.status_sources != self.status_sources
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
         if validity_start >= self.expiry
             || validity_start < self.validity_start
             || expiry < self.expiry
@@ -1429,9 +1444,6 @@ impl ExternalRoleBinding {
         self.validity_start = validity_start;
         self.expiry = expiry;
         self.attestation = attestation;
-        let ControllerStatementBody::RoleBinding(binding) = &authorization.statement.body else {
-            return Err(IdentityError::PolicyDenied);
-        };
         if self.status_sources != binding.status_sources {
             self.status_high_water = Timestamp::from_millis(0);
             self.status_verified = false;

@@ -180,6 +180,30 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
         )
         .unwrap();
     assert_eq!(extended.expiry(), at(2000));
+    // Different source lists for the same signed interval must not race/roll back each other.
+    let mut competing = authorization.statement.clone();
+    if let ControllerStatementBody::RoleBinding(binding) = &mut competing.body {
+        binding.status_sources = vec!["https://other.example/status".into()];
+    }
+    let competing = SignedControllerStatement::sign_ed25519(competing, &[&controller]).unwrap();
+    let before = extended.clone();
+    assert_eq!(
+        extended.renew(
+            at(500),
+            at(2000),
+            attest(500, 2000),
+            &set,
+            &[],
+            &competing,
+            None,
+            at(601),
+            at(601),
+            DurationMs::from_hours(1),
+            None
+        ),
+        Err(IdentityError::PolicyDenied)
+    );
+    assert_eq!(extended, before);
     let mut revoked = binding.clone();
     let revocation = revoked.revocation_statement(None).unwrap();
     revoked
