@@ -319,9 +319,9 @@
   },
   "evidence": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "6f693227d750224fcea0418205762bd77ca660d22cac4a2b20a503f4ddaf91e6",
-    "response": "033c48594e41316fb4f13171d1d361518c4b85bcfd982cccdd25014bd33dae32",
-    "schema": "cli.json.evidence/2"
+    "request": "6e3af73019881c0d696d7de1d2f30aef7158bf2ee67ac29bdd1f140a4ce1ef41",
+    "response": "dba24838b45be26ebeaceefbb4f010ae325443d9f008bd58a80e824f18b2450f",
+    "schema": "cli.json.evidence/3"
   },
   "explain": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",

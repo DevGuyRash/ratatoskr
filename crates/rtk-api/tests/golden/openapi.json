@@ -2304,6 +2304,81 @@
         ],
         "type": "object"
       },
+      "EvidenceKind": {
+        "oneOf": [
+          {
+            "enum": [
+              "Implementation",
+              "Rehearsal",
+              "RuntimeFaultInjectionAndTrace",
+              "OperationalDrill"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Interoperability": {
+                "properties": {
+                  "implementations": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "required_implementations": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "implementations",
+                  "required_implementations"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "Interoperability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "IndependentReview": {
+                "properties": {
+                  "reviewer": {
+                    "type": "string"
+                  },
+                  "scope": {
+                    "type": "string"
+                  },
+                  "usability_record": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "reviewer",
+                  "scope"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "IndependentReview"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "EvidenceManifest": {
         "properties": {
           "bound_parameters": {
@@ -2367,6 +2442,12 @@
             },
             "type": "object"
           },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/ResultRecord"
+            },
+            "type": "array"
+          },
           "security_relevant_set": {
             "items": {
               "$ref": "#/components/schemas/CapabilityId"
@@ -2398,7 +2479,8 @@
           "parameter_partitions",
           "pairs",
           "groups",
-          "bound_parameters"
+          "bound_parameters",
+          "results"
         ],
         "type": "object"
       },
@@ -2498,6 +2580,49 @@
         },
         "required": [
           "manifest"
+        ],
+        "type": "object"
+      },
+      "EvidenceRun": {
+        "properties": {
+          "build_hash": {
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 32,
+            "minItems": 32,
+            "type": "array"
+          },
+          "case": {
+            "type": "string"
+          },
+          "completed_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "configuration": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EvidenceKind"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/RunOutcome"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ResultTarget"
+          }
+        },
+        "required": [
+          "build_hash",
+          "configuration",
+          "case",
+          "completed_at",
+          "target",
+          "kind",
+          "outcome"
         ],
         "type": "object"
       },
@@ -12037,6 +12162,33 @@
         ],
         "type": "object"
       },
+      "ResultRecord": {
+        "properties": {
+          "artifact_hash": {
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 32,
+            "minItems": 32,
+            "type": "array"
+          },
+          "run": {
+            "$ref": "#/components/schemas/EvidenceRun"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "artifact_hash",
+          "run"
+        ],
+        "type": "object"
+      },
       "ResultRequest": {
         "additionalProperties": false,
         "description": "Return the canonical result payload under the claim generation.",
@@ -12075,6 +12227,66 @@
             },
             "required": [
               "failed"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ResultTarget": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Capability": {
+                "$ref": "#/components/schemas/CapabilityId"
+              }
+            },
+            "required": [
+              "Capability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Pair": {
+                "properties": {
+                  "first": {
+                    "$ref": "#/components/schemas/CapabilityId"
+                  },
+                  "first_class": {
+                    "type": "string"
+                  },
+                  "second": {
+                    "$ref": "#/components/schemas/CapabilityId"
+                  },
+                  "second_class": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "first",
+                  "first_class",
+                  "second",
+                  "second_class"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "Pair"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Group": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "Group"
             ],
             "type": "object"
           }
@@ -12293,6 +12505,13 @@
           "parents"
         ],
         "type": "object"
+      },
+      "RunOutcome": {
+        "enum": [
+          "Passed",
+          "Failed",
+          "Skipped"
+        ]
       },
       "RunRequest": {
         "additionalProperties": false,
@@ -22729,7 +22948,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.evidence/2"
+                          "const": "cli.json.evidence/3"
                         }
                       }
                     }
@@ -22754,7 +22973,7 @@
         },
         "summary": "Read the exact build and configuration evidence manifest, including uncovered combinations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.evidence/2",
+        "x-rtk-json-capability": "cli.json.evidence/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

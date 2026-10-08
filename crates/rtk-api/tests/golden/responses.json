@@ -6707,6 +6707,7 @@
               "default"
             ]
           },
+          "results": [],
           "security_relevant_set": [
             "bridge.email.relay-sealed.hp",
             "bridge.notify.fixed",
@@ -6747,7 +6748,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.evidence/2"
+    "schema": "cli.json.evidence/3"
   },
   "explain": {
     "operation": "explain",

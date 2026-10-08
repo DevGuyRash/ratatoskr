@@ -691,6 +691,90 @@ impl WireSchema for rtk_labels::evidence::GroupCoverage {
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
+#[schemars(rename = "ResultRecord")]
+struct ResultRecordSchema {
+    source: String,
+    artifact_hash: [u8; 32],
+    run: Via<rtk_labels::evidence::EvidenceRun>,
+}
+impl WireSchema for rtk_labels::evidence::ResultRecord {
+    const NAME: &'static str = "ResultRecord";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        ResultRecordSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "EvidenceRun")]
+struct EvidenceRunSchema {
+    build_hash: [u8; 32],
+    configuration: String,
+    case: String,
+    completed_at: Via<Timestamp>,
+    target: Via<rtk_labels::evidence::ResultTarget>,
+    kind: Via<rtk_labels::evidence::EvidenceKind>,
+    outcome: Via<rtk_labels::evidence::RunOutcome>,
+}
+impl WireSchema for rtk_labels::evidence::EvidenceRun {
+    const NAME: &'static str = "EvidenceRun";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        EvidenceRunSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "ResultTarget")]
+enum ResultTargetSchema {
+    Capability(Via<CapabilityId>),
+    Pair {
+        first: Via<CapabilityId>,
+        first_class: String,
+        second: Via<CapabilityId>,
+        second_class: String,
+    },
+    Group(String),
+}
+impl WireSchema for rtk_labels::evidence::ResultTarget {
+    const NAME: &'static str = "ResultTarget";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        ResultTargetSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "EvidenceKind")]
+enum EvidenceKindSchema {
+    Implementation,
+    Rehearsal,
+    RuntimeFaultInjectionAndTrace,
+    Interoperability {
+        implementations: BTreeSet<String>,
+        required_implementations: BTreeSet<String>,
+    },
+    IndependentReview {
+        reviewer: String,
+        scope: String,
+        usability_record: Option<String>,
+    },
+    OperationalDrill,
+}
+impl WireSchema for rtk_labels::evidence::EvidenceKind {
+    const NAME: &'static str = "EvidenceKind";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        EvidenceKindSchema::json_schema(g)
+    }
+}
+
+serde_enums!(rtk_labels::evidence::RunOutcome;
+    rtk_labels::evidence::RunOutcome::Passed,
+    rtk_labels::evidence::RunOutcome::Failed,
+    rtk_labels::evidence::RunOutcome::Skipped);
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
 #[schemars(rename = "EvidenceManifest")]
 struct EvidenceManifestSchema {
     pub build_hash: [u8; 32],
@@ -702,6 +786,7 @@ struct EvidenceManifestSchema {
     pub pairs: Vec<Via<rtk_labels::evidence::PairCoverage>>,
     pub groups: Vec<Via<rtk_labels::evidence::GroupCoverage>>,
     pub bound_parameters: BTreeSet<Via<Param>>,
+    pub results: Vec<Via<rtk_labels::evidence::ResultRecord>>,
 
     #[schemars(length(min = 64, max = 64))]
     pub signature: Option<Vec<u8>>,

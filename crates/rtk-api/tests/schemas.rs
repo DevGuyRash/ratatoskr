@@ -337,6 +337,78 @@ fn completed_response_corpus_agrees_with_serde_and_both_schemas() {
 }
 
 #[test]
+fn evidence_result_records_agree_with_serde_and_response_schemas() {
+    use rtk_labels::evidence::{EvidenceKind, EvidenceRun, ResultRecord, ResultTarget, RunOutcome};
+    use rtk_types::Timestamp;
+
+    let spec = ops::Evidence::spec();
+    let api = openapi();
+    let mut http = api["paths"][spec.path()]["post"]["responses"]["200"]["content"]
+        ["application/json"]["schema"]
+        .clone();
+    http["components"] = api["components"].clone();
+    let validators =
+        [spec.response_schema(), http].map(|schema| jsonschema::validator_for(&schema).unwrap());
+    let targets = [
+        ResultTarget::Capability("space.direct".parse().unwrap()),
+        ResultTarget::Pair {
+            first: "space.direct".parse().unwrap(),
+            first_class: "default".into(),
+            second: "store.postgres.fenced".parse().unwrap(),
+            second_class: "postgres".into(),
+        },
+        ResultTarget::Group("storage-recovery".into()),
+    ];
+    let kinds = [
+        EvidenceKind::Implementation,
+        EvidenceKind::Rehearsal,
+        EvidenceKind::RuntimeFaultInjectionAndTrace,
+        EvidenceKind::Interoperability {
+            implementations: ["reference".into()].into(),
+            required_implementations: ["reference".into()].into(),
+        },
+        EvidenceKind::IndependentReview {
+            reviewer: "review fixture".into(),
+            scope: "schema serialization".into(),
+            usability_record: Some("fixture/record".into()),
+        },
+        EvidenceKind::OperationalDrill,
+    ];
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let run = EvidenceRun {
+            build_hash: [7; 32],
+            configuration: "schema fixture".into(),
+            case: "evidence record serialization".into(),
+            completed_at: Timestamp::from_millis(1000),
+            target: targets[index % targets.len()].clone(),
+            kind,
+            outcome: [RunOutcome::Passed, RunOutcome::Failed, RunOutcome::Skipped][index % 3],
+        };
+        let record =
+            ResultRecord::from_artifact("fixture/result", &rtk_codec::to_vec(&run).unwrap())
+                .unwrap();
+        let mut value = corpus::responses().remove("evidence").unwrap();
+        value["reply"]["result"]["manifest"]["results"] = json!([record]);
+        spec.validate_response(&serde_json::to_vec(&value).unwrap())
+            .unwrap();
+        for validator in &validators {
+            assert!(validator.is_valid(&value), "{:?}", run.kind);
+        }
+        value["reply"]["result"]["manifest"]["results"][0]["run"]
+            .as_object_mut()
+            .unwrap()
+            .remove("completed_at");
+        assert!(
+            spec.validate_response(&serde_json::to_vec(&value).unwrap())
+                .is_err()
+        );
+        for validator in &validators {
+            assert!(!validator.is_valid(&value));
+        }
+    }
+}
+
+#[test]
 fn compact_per_operation_schema_digests() {
     use sha2::{Digest, Sha256};
     let digest = |value: &Value| {
