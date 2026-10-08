@@ -150,6 +150,140 @@ fn proof(
     )]
 }
 
+fn renewal(
+    f: &Fixture,
+    start: u64,
+    expiry: u64,
+) -> (IdentityAttestation, SignedControllerStatement) {
+    let key = KeyMaterial::Ed25519(f.external.verifying_key());
+    let attestation = IdentityAttestation::sign_ed25519(
+        principal_id(),
+        key.clone(),
+        at(start),
+        at(expiry),
+        &f.controller,
+        &f.external,
+        None,
+    )
+    .unwrap();
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                key,
+                role: BindingRole::Controller,
+                validity_start: at(start),
+                expiry: at(expiry),
+                status_sources: f.binding.status_sources().to_vec(),
+            }),
+        },
+        &[&f.controller],
+    )
+    .unwrap();
+    (attestation, authorization)
+}
+
+#[test]
+fn p3_future_renewal_cannot_suspend_the_grant_or_prevent_revocation() {
+    let mut f = fixture();
+    let (attestation, authorization) = renewal(&f, 900, 900_000_001);
+    let before = f.binding.clone();
+    let error = f
+        .binding
+        .renew(
+            at(900),
+            at(900_000_001),
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization,
+            None,
+            at(300),
+            at(300),
+            DurationMs::from_hours(1),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&error).to_string(),
+        "policy-denied"
+    );
+    assert_eq!(f.binding, before);
+    revoke_and_check_no_authority(&mut f, 400);
+}
+
+fn revoke_and_check_no_authority(f: &mut Fixture, sequenced: u64) {
+    let revocation = f.binding.revocation_statement(None).unwrap();
+    f.binding
+        .revoke_by_controllers(
+            &revocation,
+            &proof(&f.controller, &revocation),
+            &f.controllers,
+            &[],
+            at(sequenced),
+            at(500),
+            at(500),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+    assert_eq!(f.binding.revoked_at(), Some(at(sequenced)));
+    let set = ControllerSet::new(
+        1,
+        vec![KeyMaterial::Ed25519(f.external.verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let signed = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(1),
+            body: ControllerStatementBody::Reveal {
+                secret: rtk_types::SecretHandleId::from_bytes([7; 16]),
+            },
+        },
+        &[&f.external],
+    )
+    .unwrap();
+    assert_eq!(
+        valid_controller_signature_count(
+            &set,
+            &signed,
+            std::slice::from_ref(&f.binding),
+            at(1000),
+            at(1000),
+            at(1000),
+            DurationMs::from_hours(1)
+        ),
+        Ok(0)
+    );
+}
+
+#[test]
+fn p4_earlier_sequenced_revocation_survives_an_already_applied_renewal() {
+    let mut f = fixture();
+    let original_id = f.binding.binding_id().unwrap();
+    let (attestation, authorization) = renewal(&f, 450, 900_000_001);
+    f.binding
+        .renew(
+            at(450),
+            at(900_000_001),
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization,
+            None,
+            at(450),
+            at(450),
+            DurationMs::from_hours(1),
+            None,
+        )
+        .unwrap();
+    assert_eq!(f.binding.binding_id().unwrap(), original_id);
+    revoke_and_check_no_authority(&mut f, 400);
+}
+
 #[test]
 fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
     use rtk_proto::Statement;

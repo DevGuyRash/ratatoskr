@@ -933,7 +933,7 @@ pub struct ExternalRoleBinding {
     pub(crate) status_sources: Vec<String>,
     pub(crate) openpgp_certificate: Option<String>,
     pub(crate) verified_webauthn: Option<[u8; 32]>,
-    initial_validity_start: Timestamp,
+    pub(crate) initial_validity_start: Timestamp,
 }
 
 impl ExternalRoleBinding {
@@ -1073,6 +1073,7 @@ impl ExternalRoleBinding {
     ) -> Result<(), IdentityError> {
         if self.revoked_at.is_some()
             || now >= self.expiry
+            || attestation.validity_start > now
             || attestation.validity_start >= self.expiry
             || attestation.validity_start < self.validity_start
             || attestation.expiry < self.expiry
@@ -1406,6 +1407,7 @@ impl ExternalRoleBinding {
             return Err(IdentityError::PolicyDenied);
         }
         if validity_start >= self.expiry
+            || validity_start > now
             || validity_start < self.validity_start
             || expiry < self.expiry
             || now >= self.expiry

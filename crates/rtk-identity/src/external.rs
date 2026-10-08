@@ -149,7 +149,7 @@ impl ExternalRoleBinding {
         at: Timestamp,
         now: Timestamp,
     ) -> Result<(), IdentityError> {
-        if at > now || at < self.validity_start() {
+        if at > now || at < self.initial_validity_start {
             return Err(IdentityError::PolicyDenied);
         }
         let compromised = verify_openpgp_revocation(self.key(), certificate, revocation, at)?;
@@ -200,7 +200,7 @@ impl ExternalRoleBinding {
         if statement.principal != self.principal()
             || statement.binding != self.binding_id()?
             || at > now
-            || at < self.validity_start()
+            || at < self.initial_validity_start
             || statement.compromised_since.is_some_and(|since| since > at)
         {
             return Err(IdentityError::PolicyDenied);
