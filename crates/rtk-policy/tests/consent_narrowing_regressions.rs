@@ -621,3 +621,362 @@ fn overlapping_rewrites_do_not_emit_an_unmatchable_narrowing() {
         }
     }
 }
+
+// Spec 10 §3.8 and acceptance 46: forced pairings remain mergeable beside a temporary deny.
+#[test]
+fn acceptance_46_when_the_edited_allow_has_a_temporary_same_key_deny() {
+    let allow = rule(
+        Anyone,
+        Wake,
+        Allow,
+        Some(WakeLevel::Interrupt),
+        Global,
+        Some(1000),
+        false,
+    );
+    let temp_deny = rule(Anyone, Wake, Deny, None, Global, Some(100), false);
+    let v1 = manifest(1, None, vec![allow.clone()]);
+    let v2 = manifest(2, Some(1), vec![allow.clone(), temp_deny.clone()]);
+    assert!(
+        validate_narrowing(&v1, &v2).is_ok(),
+        "kind 1: add a deny rule in any scope"
+    );
+    let d1 = rule(
+        Principal(principal(1)),
+        Contact,
+        Deny,
+        None,
+        Global,
+        None,
+        false,
+    );
+    let d2 = rule(
+        Principal(principal(2)),
+        Contact,
+        Deny,
+        None,
+        Global,
+        None,
+        false,
+    );
+    let left = manifest(
+        3,
+        Some(2),
+        vec![
+            rule(
+                Anyone,
+                Wake,
+                Allow,
+                Some(WakeLevel::Normal),
+                Global,
+                Some(1000),
+                false,
+            ),
+            temp_deny.clone(),
+            d1.clone(),
+        ],
+    );
+    let right = manifest(
+        3,
+        Some(2),
+        vec![
+            rule(
+                Anyone,
+                Wake,
+                Allow,
+                Some(WakeLevel::None),
+                Global,
+                Some(1000),
+                false,
+            ),
+            temp_deny.clone(),
+            d2.clone(),
+        ],
+    );
+    assert!(validate_narrowing(&v2, &left).is_ok() && validate_narrowing(&v2, &right).is_ok());
+    for (a, b) in [(&left, &right), (&right, &left)] {
+        let merged =
+            merge_narrowings(&v2, a, b).expect("acceptance 46: concurrent narrowings must merge");
+        assert!(merged.rules.contains(&d1) && merged.rules.contains(&d2));
+        assert!(merged.rules.contains(&rule(
+            Anyone,
+            Wake,
+            Allow,
+            Some(WakeLevel::None),
+            Global,
+            Some(1000),
+            false
+        )));
+        assert!(
+            merged.rules.contains(&temp_deny),
+            "the temporary deny is kept through its own expiry"
+        );
+    }
+}
+
+#[test]
+fn acceptance_46_when_the_temporary_deny_is_listed_first() {
+    let allow = rule(
+        Anyone,
+        Wake,
+        Allow,
+        Some(WakeLevel::Interrupt),
+        Global,
+        Some(1000),
+        false,
+    );
+    let temp_deny = rule(Anyone, Wake, Deny, None, Global, Some(100), false);
+    let v2 = manifest(2, Some(1), vec![temp_deny.clone(), allow.clone()]);
+    let d1 = rule(
+        Principal(principal(1)),
+        Contact,
+        Deny,
+        None,
+        Global,
+        None,
+        false,
+    );
+    let d2 = rule(
+        Principal(principal(2)),
+        Contact,
+        Deny,
+        None,
+        Global,
+        None,
+        false,
+    );
+    let left = manifest(
+        3,
+        Some(2),
+        vec![
+            temp_deny.clone(),
+            rule(
+                Anyone,
+                Wake,
+                Allow,
+                Some(WakeLevel::Normal),
+                Global,
+                Some(1000),
+                false,
+            ),
+            d1.clone(),
+        ],
+    );
+    let right = manifest(
+        3,
+        Some(2),
+        vec![
+            temp_deny.clone(),
+            rule(
+                Anyone,
+                Wake,
+                Allow,
+                Some(WakeLevel::None),
+                Global,
+                Some(1000),
+                false,
+            ),
+            d2.clone(),
+        ],
+    );
+    assert!(validate_narrowing(&v2, &left).is_ok() && validate_narrowing(&v2, &right).is_ok());
+    let merged = merge_narrowings(&v2, &left, &right)
+        .expect("acceptance 46: concurrent narrowings must merge");
+    assert!(merged.rules.contains(&d1) && merged.rules.contains(&d2));
+}
+
+#[test]
+fn edit_in_a_group_plus_an_unrelated_added_deny() {
+    let allow = rule(
+        Anyone,
+        Wake,
+        Allow,
+        Some(WakeLevel::Interrupt),
+        Global,
+        Some(1000),
+        false,
+    );
+    let temp_deny = rule(Anyone, Wake, Deny, None, Global, Some(100), false);
+    let v2 = manifest(2, Some(1), vec![allow.clone(), temp_deny.clone()]);
+    let d2 = rule(
+        Principal(principal(2)),
+        Contact,
+        Deny,
+        None,
+        Global,
+        None,
+        false,
+    );
+    let left = manifest(
+        3,
+        Some(2),
+        vec![
+            rule(
+                Anyone,
+                Wake,
+                Allow,
+                Some(WakeLevel::Normal),
+                Global,
+                Some(1000),
+                false,
+            ),
+            temp_deny.clone(),
+        ],
+    );
+    let right = manifest(
+        3,
+        Some(2),
+        vec![allow.clone(), temp_deny.clone(), d2.clone()],
+    );
+    assert!(validate_narrowing(&v2, &left).is_ok() && validate_narrowing(&v2, &right).is_ok());
+    let merged = merge_narrowings(&v2, &left, &right).expect("unrelated narrowings must merge");
+    assert!(merged.rules.contains(&d2));
+}
+
+#[test]
+fn merge_is_stable_when_a_narrowing_is_merged_in_again() {
+    let space_wide = rule(
+        Anyone,
+        Mention,
+        Allow,
+        None,
+        Space(SpaceId::from_bytes([1; 16])),
+        Some(300),
+        false,
+    );
+    let thread_rule = rule(
+        Anyone,
+        Mention,
+        Allow,
+        None,
+        Thread(
+            SpaceId::from_bytes([1; 16]),
+            rtk_types::ThreadId::from_bytes([1; 16]),
+        ),
+        Some(150),
+        false,
+    );
+    let base = manifest(1, None, vec![thread_rule.clone(), space_wide.clone()]);
+    let thread = Thread(
+        SpaceId::from_bytes([1; 16]),
+        rtk_types::ThreadId::from_bytes([1; 16]),
+    );
+    let l = manifest(
+        2,
+        Some(1),
+        vec![
+            thread_rule.clone(),
+            rule(
+                Anyone,
+                Mention,
+                Allow,
+                None,
+                Space(SpaceId::from_bytes([1; 16])),
+                Some(50),
+                false,
+            ),
+        ],
+    );
+    let t = manifest(
+        2,
+        Some(1),
+        vec![
+            rule(Unknown, Mention, Allow, None, thread, Some(100), false),
+            rule(Anyone, Mention, Allow, None, thread, Some(300), false),
+        ],
+    );
+    assert!(validate_narrowing(&base, &l).is_ok());
+    assert!(validate_narrowing(&base, &t).is_ok());
+    let inner = merge_narrowings(&base, &l, &t);
+    let again = inner
+        .as_ref()
+        .ok()
+        .map(|inner| merge_narrowings(&base, &l, inner));
+    for result in std::iter::once(&inner).chain(again.as_ref()) {
+        if let Err(error) = result {
+            assert_eq!(*error, PolicyError::CasConflict);
+        }
+    }
+    // Either both succeed with the same accepted set, or the second is refused; it must not
+    // succeed with a different (narrower) manifest.
+    if let (Ok(inner), Some(Ok(again))) = (&inner, &again) {
+        let at = |m: &ConsentManifest, t: u64| {
+            let w = ConsentWorld {
+                unknown_sender: true,
+                space: Some(SpaceId::from_bytes([1; 16])),
+                thread: Some(rtk_types::ThreadId::from_bytes([1; 16])),
+                ..Default::default()
+            };
+            evaluate_private_consent(
+                Timestamp::from_millis(t),
+                Some(m),
+                Mention,
+                &w,
+                rtk_proto::PrincipalKind::Human,
+                None,
+            )
+        };
+        for time in [0, 60, 100] {
+            assert_eq!(
+                at(inner, time),
+                at(again, time),
+                "merge(l, merge(l, t)) != merge(l, t) at {time}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reference_manifest_with_a_temporary_org_block_still_merges_concurrent_narrowings() {
+    let org = rtk_types::OrgId::from_bytes([1; 16]);
+    let policy = AgentConsentPolicy {
+        own_org: Some(org),
+        ..Default::default()
+    };
+    let v1 = reference_agent_manifest(Timestamp::from_millis(0), principal(9), &policy).unwrap();
+    let block = rule(
+        Org(org),
+        Contact,
+        Deny,
+        None,
+        Global,
+        Some(3_600_000),
+        false,
+    );
+    let mut v2 = v1.clone();
+    v2.version = 2;
+    v2.base_version = Some(1);
+    v2.rules.push(block);
+    assert!(validate_narrowing(&v1, &v2).is_ok());
+    let mut a = v2.clone();
+    a.version = 3;
+    a.base_version = Some(2);
+    let allow = a.rules[0].clone();
+    a.rules[0] = rule(
+        allow.subject().clone(),
+        allow.action(),
+        Ask,
+        None,
+        allow.scope(),
+        allow.expiry().map(|t| t.as_millis()),
+        false,
+    );
+    let mut b = v2.clone();
+    b.version = 3;
+    b.base_version = Some(2);
+    b.rules.push(rule(
+        Principal(principal(4)),
+        Contact,
+        Deny,
+        None,
+        Global,
+        None,
+        false,
+    ));
+    assert!(validate_narrowing(&v2, &a).is_ok() && validate_narrowing(&v2, &b).is_ok());
+    let merged = merge_narrowings(&v2, &a, &b);
+    assert!(
+        merged.is_ok(),
+        "reference manifest + temporary org block: {merged:?}"
+    );
+}

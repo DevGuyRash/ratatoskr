@@ -827,12 +827,18 @@ pub fn merge_narrowings(
         let right_rule = &right.rules[right_index];
         // Distinct values under one base key are ambiguous only when a side edits them.
         // Unchanged groups, identical sides and exact duplicate base rules need no guess.
+        // Another base rule that the chosen rule could equally narrow makes the edit ambiguous.
+        let could_narrow_another = |same_key_only: bool| {
+            base.rules.iter().any(|other| {
+                old != other
+                    && (!same_key_only || same_key(old, other))
+                    && (narrowing_candidate(other, left_rule)
+                        || narrowing_candidate(other, right_rule))
+            })
+        };
         if left.rules != right.rules
             && (left_rule != old || right_rule != old)
-            && base
-                .rules
-                .iter()
-                .any(|other| same_key(old, other) && old != other)
+            && could_narrow_another(true)
         {
             return Err(PolicyError::CasConflict);
         }
@@ -845,6 +851,7 @@ pub fn merge_narrowings(
         } else if [left_rule, right_rule]
             .iter()
             .all(|rule| rule.decision() == ConsentDecision::Allow && rule.ceiling().is_none())
+            && !could_narrow_another(false)
         {
             // Independent subject and scope restrictions can intersect without removing a cap.
             rules.push(merge_rule(left_rule, right_rule)?);
