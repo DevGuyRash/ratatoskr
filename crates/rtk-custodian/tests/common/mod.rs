@@ -3,7 +3,9 @@
 #![allow(dead_code)]
 
 use rtk_crypto::rand_core::{OsRng, RngCore};
-use rtk_crypto::{ComputePool, KeyClass, MemoryKeyStore, SigningKey, VerifyingKey, X25519Public};
+use rtk_crypto::{
+    ComputePool, KeyClass, KeyStore, MemoryKeyStore, SigningKey, VerifyingKey, X25519Public,
+};
 use rtk_custodian::adapter::ParamMap;
 use rtk_custodian::protocol::{
     AcceptFacts, CreatorContext, GateFacts, IngestAnswer, UseAnswer, UseCall, ValueSource,
@@ -134,7 +136,9 @@ impl Creator {
             display_name: "ak1".into(),
             kind: policy.evidence.kind,
             origin,
-            declared_entropy_bits: None,
+            // The creator's declared min-entropy; an imported or exchanged value's H is the
+            // smaller of this and the custodian's own estimate.
+            declared_entropy_bits: Some(128),
             policy: self.bundle(policy, now),
             recipients: vec![CustodianRecipient {
                 principal: principal(AGENT),
@@ -208,7 +212,7 @@ pub fn conformance() -> ConformanceInput {
 /// One custodian's process environment: its database directory, key store, clock and pool.
 pub struct Env {
     pub dir: tempfile::TempDir,
-    pub key_store: Arc<MemoryKeyStore>,
+    pub key_store: Arc<dyn KeyStore>,
     pub clock: Arc<ManualClock>,
     pub compute: Arc<ComputePool>,
 }
@@ -540,9 +544,18 @@ impl rtk_net::Dns for Loopback {
     }
 }
 
-/// The operator's network policy admitting exactly these loopback origins.
+/// The operator's network policy admitting exactly these loopback origins, trusting `ca`.
 pub fn network(
     ca: &rtk_testkit::TestCa,
+    origins: &[&str],
+    clock: Arc<ManualClock>,
+) -> NetworkConfig {
+    network_with_root(ca.cert_der(), origins, clock)
+}
+
+/// The same, from the CA certificate itself (a child process reads it from a file).
+pub fn network_with_root(
+    root: rustls::pki_types::CertificateDer<'static>,
     origins: &[&str],
     clock: Arc<ManualClock>,
 ) -> NetworkConfig {
@@ -562,7 +575,7 @@ pub fn network(
     NetworkConfig {
         policy,
         dns: Arc::new(Loopback),
-        roots: rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
+        roots: rtk_net::tls::TrustRoots::Private(vec![root]),
         clock,
     }
 }
@@ -742,4 +755,109 @@ impl Fake {
             identity_pin: self.pin,
         }
     }
+}
+
+/// The §4.4 key file in `dir`, created on first use: a custodian's key store that survives the
+/// process, for crash tests. It is locked while open, so only one process holds it at a time.
+pub fn key_file(dir: &std::path::Path) -> Arc<dyn KeyStore> {
+    let path = dir.join("custodian.key");
+    let passphrase = rtk_crypto::Passphrase::new("a long and private passphrase for tests".into());
+    let machine = rtk_crypto::MachineId::from_bytes(b"custodian-tests".to_vec());
+    let params = rtk_crypto::Argon2Params {
+        memory_kib: 64 * 1024,
+        passes: 3,
+        parallelism: 1,
+    };
+    let store = if path.exists() {
+        rtk_crypto::FileKeyStore::open(&path, rtk_crypto::Unlock::Passphrase(&passphrase), &machine)
+    } else {
+        rtk_crypto::FileKeyStore::create(
+            &path,
+            rtk_crypto::Unlock::Passphrase(&passphrase),
+            params,
+            &machine,
+        )
+    };
+    Arc::new(store.unwrap())
+}
+
+/// The child half of a crash test: when `RTK_CUSTODIAN_CHILD_DIR` names a prepared directory,
+/// open the custodian there (its database, key file, CA and destination origin), run the
+/// encoded use call, and record the answer. A failpoint configured through `RTK_FAILPOINTS`
+/// aborts the process at its boundary instead.
+pub async fn run_child() {
+    let Ok(dir) = std::env::var("RTK_CUSTODIAN_CHILD_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let root = rustls::pki_types::CertificateDer::from(std::fs::read(dir.join("ca.der")).unwrap());
+    let origin = std::fs::read_to_string(dir.join("origin")).unwrap();
+    let clock = Arc::new(ManualClock::new(START));
+    let mut config = child_config(&dir, clock.clone());
+    config.network = Some(network_with_root(root, &[origin.as_str()], clock));
+    let custodian = Custodian::open(config).await.unwrap();
+    let call: UseCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
+    let answer = custodian.use_secret(call).await;
+    std::fs::write(dir.join("answer"), rtk_codec::to_vec(&answer).unwrap()).unwrap();
+}
+
+/// A custodian configuration over the persistent state in `dir`, with acme-http reviewed.
+pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> CustodianConfig {
+    CustodianConfig {
+        store: StoreConfig::Sqlite(dir.join("custodian.db")),
+        key_store: key_file(dir),
+        clock,
+        network: None,
+        compute: Arc::new(
+            ComputePool::new(
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::new(64).unwrap(),
+            )
+            .unwrap(),
+        ),
+        conformance: conformance(),
+        cells: CellBackend::Unavailable,
+        rng: Box::new(OsRng),
+        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: BTreeSet::from(["acme-http".to_owned()]),
+    }
+}
+
+/// Run `call` in a child process with `failpoint` set to crash; returns once the child died.
+/// The child runs this test binary's `test_name` test.
+pub async fn crash_in_child(
+    dir: &std::path::Path,
+    test_name: &str,
+    call: &UseCall,
+    failpoint: &str,
+) {
+    std::fs::write(dir.join("call"), rtk_codec::to_vec(call).unwrap()).unwrap();
+    let _ = std::fs::remove_file(dir.join("answer"));
+    let exe = std::env::current_exe().unwrap();
+    // A zero core limit: the abort is deliberate.
+    let status = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -c 0; exec \"$0\" --exact \"$1\" --nocapture --test-threads=1")
+        .arg(exe)
+        .arg(test_name)
+        .env("RTK_CUSTODIAN_CHILD_DIR", dir)
+        .env("RTK_FAILPOINTS", format!("{failpoint}=crash"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(120), status)
+        .await
+        .expect("the child finishes")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "the child must crash at {failpoint}: {stderr}"
+    );
+    assert!(
+        stderr.contains(failpoint),
+        "the child crashed at the failpoint, not elsewhere: {stderr}"
+    );
+    assert!(!dir.join("answer").exists());
 }

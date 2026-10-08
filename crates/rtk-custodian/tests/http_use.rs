@@ -1,0 +1,1213 @@
+//! Bound HTTP uses through the custodian against the `acme` fake of Appendix G, over TLS on
+//! loopback with rtk-testkit's test CA: the credential placed at the pinned origin, typed
+//! projections, journaled E3 effects and their crash recovery, concurrency, scrubbing, exchange
+//! with a twin, twin-gated reads, and the charged credential predicate.
+mod common;
+
+use common::*;
+use rtk_custodian::protocol::{ExchangeSpec, IngestAnswer, TwinExchange, UseAnswer, UseCall};
+use rtk_custodian::{Custodian, LedgerEvent};
+use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
+use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
+use rtk_types::{AttemptId, EffectClass, Generation, MraClass, Outcome, SecretKind};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The `acme` destination: bearer keys it accepts, and the misbehaviors a test asks for.
+#[derive(Default)]
+struct Acme {
+    keys: Vec<String>,
+    /// Tokens the issuer hands out for codes `c1` and `c2`.
+    issued: Vec<String>,
+    /// `get_order`'s `total_cents` reflects the key's first digit.
+    reflect: bool,
+    /// `create_order` returns this as the order `id`.
+    echo: Option<String>,
+    redirect: bool,
+    oversize: bool,
+    hangup: bool,
+    delay_ms: u64,
+    orders: u64,
+}
+
+fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'static {
+    move |seen| {
+        let mut s = state.lock().unwrap();
+        if seen.method == "POST" && seen.path == "/token" {
+            let body = String::from_utf8_lossy(&seen.body).into_owned();
+            let code = body
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("code="))
+                .unwrap_or_default();
+            let index = match code {
+                "c1" => 0,
+                "c2" => 1,
+                _ => return Reply::Json(400, json!({"error": "invalid_grant"})),
+            };
+            let token = s.issued[index].clone();
+            s.keys.push(token.clone());
+            return Reply::Json(
+                200,
+                json!({"access_token": token, "token_type": "bearer", "expires_in": 3600}),
+            );
+        }
+        let key = seen
+            .authorization
+            .as_deref()
+            .and_then(|a| a.strip_prefix("Bearer "))
+            .map(str::to_owned);
+        let Some(key) = key.filter(|k| s.keys.contains(k)) else {
+            return Reply::Json(401, json!({"error": "unauthorized"}));
+        };
+        let reply = if let Some(order) = seen.path.strip_prefix("/v1/orders/") {
+            let cents = if s.reflect {
+                i64::from(key.as_bytes()[5] - b'0')
+            } else {
+                4200
+            };
+            Reply::Json(
+                200,
+                json!({"id": order, "status": "paid", "total_cents": cents,
+                       "request_id": data_encoding::HEXLOWER.encode(&random16())}),
+            )
+        } else if seen.path == "/v1/orders" && seen.method == "POST" {
+            if s.hangup {
+                return Reply::Hangup;
+            }
+            if s.redirect {
+                return Reply::Raw(
+                    302,
+                    vec![("location", "https://elsewhere.test/".into())],
+                    vec![],
+                );
+            }
+            if s.oversize {
+                return Reply::Json(201, json!({"outcome": "created", "id": "x".repeat(70_000)}));
+            }
+            s.orders += 1;
+            let id = s
+                .echo
+                .clone()
+                .unwrap_or_else(|| format!("ord-{}", s.orders));
+            Reply::Json(201, json!({"outcome": "created", "id": id}))
+        } else if let Some(prefix) = seen.path.strip_prefix("/v1/keys/verify-prefix/") {
+            Reply::Json(200, json!({"match": key.starts_with(prefix)}))
+        } else {
+            Reply::Json(404, json!({"error": "not found"}))
+        };
+        match s.delay_ms {
+            0 => reply,
+            ms => Reply::Delayed(ms, Box::new(reply)),
+        }
+    }
+}
+
+struct World {
+    env: Env,
+    fake: Fake,
+    acme: Arc<Mutex<Acme>>,
+    creator: Creator,
+    custodian: Custodian,
+}
+
+impl World {
+    async fn start(reviewed: bool) -> Self {
+        let env = Env::new();
+        let state = Arc::new(Mutex::new(Acme::default()));
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, acme(state.clone())).await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
+        if reviewed {
+            config.reviewed_adapters = BTreeSet::from(["acme-http".to_owned()]);
+        }
+        let custodian = Custodian::open(config).await.unwrap();
+        Self {
+            env,
+            fake,
+            acme: state,
+            creator: Creator::new(1),
+            custodian,
+        }
+    }
+
+    fn key(&self) -> rtk_crypto::X25519Public {
+        self.custodian.identity().custodian_key
+    }
+
+    /// A bearer key the fake accepts, imported under `uses`.
+    async fn secret(&self, uses: Vec<UseClause>, count: Option<u64>) -> (UsePolicy, Vec<u8>) {
+        let value = bearer();
+        self.acme
+            .lock()
+            .unwrap()
+            .keys
+            .push(String::from_utf8(value.clone()).unwrap());
+        let policy = policy(
+            &self.creator,
+            self.key(),
+            SecretKind::Token,
+            uses,
+            count,
+            self.env.now(),
+        );
+        import(
+            &self.custodian,
+            &self.creator,
+            &policy,
+            &value,
+            self.env.now(),
+        )
+        .await;
+        (policy, value)
+    }
+
+    fn orders_sent(&self) -> usize {
+        self.fake
+            .seen()
+            .iter()
+            .filter(|s| s.method == "POST" && s.path == "/v1/orders")
+            .count()
+    }
+}
+
+/// An issuer-shaped bearer key: a public prefix and 32 random hex digits (H well above M).
+fn bearer() -> Vec<u8> {
+    let mut value = b"acme_".to_vec();
+    value.extend(data_encoding::HEXLOWER.encode(&random16()).bytes());
+    value
+}
+
+fn create_order(destination: Destination) -> UseClause {
+    let mut clause = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        destination,
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    clause.parameters = BTreeMap::from([
+        ("sku".to_owned(), ParameterRule::Text { max_bytes: 32 }),
+        (
+            "quantity".to_owned(),
+            ParameterRule::Integer { min: 1, max: 1000 },
+        ),
+    ]);
+    clause
+}
+
+fn order(quantity: i64) -> rtk_custodian::adapter::ParamMap {
+    params(&[
+        ("sku", text("widget")),
+        ("quantity", Parameter::Integer(quantity)),
+    ])
+}
+
+fn journaled() -> UseEffect {
+    UseEffect::Journaled {
+        class: ExternalClass::E3,
+        attempt_id: AttemptId::from_bytes(random16()),
+        ext_key: ExtKey(random32()),
+    }
+}
+
+fn json_of(output: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(output).unwrap()
+}
+
+/// SEC-7.11-ADAPTER-HTTP, SEC-7.11-USE-PIPELINE, SEC-7.11-USE-LEDGER, DMN-17.5-CRED-ROUTING,
+/// SEC-22.8-TYPED-ADAPTERS, MED-10.6-SECRET: the custodian builds the request from the typed
+/// operation, places the credential in the one header the manifest names, sends it to the
+/// pinned origin with the journaled external key, and returns only the typed projection.
+#[tokio::test]
+async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns_the_projection() {
+    let world = World::start(true).await;
+    let (policy, value) = world
+        .secret(vec![create_order(world.fake.destination())], Some(10))
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let effect = journaled();
+    let UseEffect::Journaled {
+        attempt_id,
+        ext_key,
+        ..
+    } = effect
+    else {
+        unreachable!()
+    };
+    let call = cell.call(
+        &world.creator,
+        &policy,
+        "bound:acme-http:create_order",
+        &order(2),
+        effect,
+        None,
+        world.env.now(),
+    );
+    let answer = world.custodian.use_secret(call).await;
+    let output = json_of(&done(&answer));
+    assert_eq!(output, json!({"outcome": "created", "id": "ord-1"}));
+    assert!(never_the_value(&answer, &value));
+    let seen = world.fake.seen();
+    assert_eq!(seen.len(), 1);
+    let request = &seen[0];
+    assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        ("POST", "/v1/orders")
+    );
+    assert_eq!(
+        request.authorization.as_deref(),
+        Some(
+            ["Bearer ", std::str::from_utf8(&value).unwrap()]
+                .concat()
+                .as_str()
+        )
+    );
+    assert_eq!(
+        request.idempotency.as_deref(),
+        Some(data_encoding::HEXLOWER.encode(&ext_key.0).as_str())
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+        json!({"sku": "widget", "quantity": 2})
+    );
+    // The signed use-ledger entry records the use, its slice ordinal and its attempt.
+    let entry = answer
+        .ledger
+        .as_ref()
+        .unwrap()
+        .verify(&world.custodian.identity().statement_key)
+        .unwrap();
+    assert_eq!(entry.event, LedgerEvent::Use);
+    assert_eq!(entry.use_name, "bound:acme-http:create_order");
+    assert_eq!(entry.destination, world.fake.origin);
+    assert_eq!(entry.attempt, Some(attempt_id));
+    assert_eq!(entry.outcome, None);
+    assert!(!entry.reveal_equivalent && !entry.echo_detected);
+
+    // Refusals, each typed and recorded: an E3 operation without a journaled attempt, a
+    // parameter outside the clause, an operation the policy never granted.
+    let mut refusals = Vec::new();
+    for (name, params, effect) in [
+        (
+            "bound:acme-http:create_order",
+            order(2),
+            UseEffect::Internal,
+        ),
+        ("bound:acme-http:create_order", order(0), journaled()),
+        ("bound:acme-http:get_order", order(1), journaled()),
+    ] {
+        let call = cell.call(
+            &world.creator,
+            &policy,
+            name,
+            &params,
+            effect,
+            None,
+            world.env.now(),
+        );
+        refusals.push(refusal(&world.custodian.use_secret(call).await));
+    }
+    let outside = Outcome::SecretUseDenied {
+        reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+    };
+    assert_eq!(
+        refusals,
+        vec![Outcome::JournalUnavailable, outside.clone(), outside]
+    );
+    assert_eq!(
+        world.orders_sent(),
+        1,
+        "no refused use reached the destination"
+    );
+
+    // A passport is single-use.
+    let replay = cell.call(
+        &world.creator,
+        &policy,
+        "bound:acme-http:create_order",
+        &order(2),
+        journaled(),
+        None,
+        world.env.now(),
+    );
+    let first = world.custodian.use_secret(replay.clone()).await;
+    assert!(never_the_value(&first, &value));
+    assert!(matches!(
+        world.custodian.use_secret(replay).await.result,
+        UseResult::Refused(_)
+    ));
+    assert_eq!(world.orders_sent(), 2);
+
+    let explanation = world.custodian.explain(policy.handle).await.unwrap();
+    assert_eq!(explanation.handle.budget_remaining(), Some(8));
+    assert_eq!(
+        explanation.spent_bits, 0.0,
+        "an MRA-3 write is released uncharged"
+    );
+    let outcomes: Vec<_> = explanation
+        .ledger
+        .iter()
+        .filter(|e| e.statement.event == LedgerEvent::Use)
+        .map(|e| e.statement.outcome.clone())
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            None,
+            Some(Outcome::JournalUnavailable),
+            Some(Outcome::SecretUseDenied {
+                reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter)
+            }),
+            None
+        ],
+        "every admitted use and admission refusal is in the use ledger"
+    );
+    assert!(
+        explanation
+            .residuals
+            .iter()
+            .any(|r| r.contains("reviewed, not tested"))
+    );
+}
+
+/// SEC-7.11-ADAPTER-HTTP (network policy): a destination outside the operator's network policy
+/// is refused before anything is sent.
+#[tokio::test]
+async fn a_destination_outside_the_network_policy_is_refused_before_sending() {
+    let world = World::start(true).await;
+    let unlisted = Destination::Origin {
+        origin: "https://localhost:9".into(),
+        identity_pin: world.fake.pin,
+    };
+    let (policy, _) = world.secret(vec![create_order(unlisted)], Some(3)).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let call = cell.call(
+        &world.creator,
+        &policy,
+        "bound:acme-http:create_order",
+        &order(1),
+        journaled(),
+        None,
+        world.env.now(),
+    );
+    assert_eq!(
+        refusal(&world.custodian.use_secret(call).await),
+        Outcome::SecretUseDenied { reason: None }
+    );
+    assert!(world.fake.seen().is_empty());
+}
+
+/// SEC-7.11-ADAPTER-REVIEW, SEC-22.3-ADAPTER-OPACITY-GATE, DEC-E1-ADAPTER-QUEUE,
+/// DMN-17.5-ADAPTER-PRIORITY: an adapter without a recorded independent review admits no
+/// mediated use, is never labeled opaque, and shows its evidence status; the E1 queue entries
+/// not built fall back to labeled pass-through.
+#[tokio::test]
+async fn an_unreviewed_adapter_is_never_labeled_opaque_and_admits_no_mediated_use() {
+    let world = World::start(false).await;
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(3))
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let call = cell.call(
+        &world.creator,
+        &policy,
+        "bound:acme-http:create_order",
+        &order(1),
+        journaled(),
+        None,
+        world.env.now(),
+    );
+    assert_eq!(
+        refusal(&world.custodian.use_secret(call).await),
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter)
+        }
+    );
+    assert!(world.fake.seen().is_empty());
+    let label = world
+        .custodian
+        .explain(policy.handle)
+        .await
+        .unwrap()
+        .handle
+        .labels()
+        .iter()
+        .find(|l| l.starts_with("bound:acme-http:create_order: adapter"))
+        .cloned()
+        .unwrap();
+    assert!(label.contains("unreviewed") && label.contains("reveal-equivalent (MRA-4)"));
+
+    let evidence = world.custodian.adapters();
+    let queue: Vec<_> = evidence
+        .iter()
+        .filter(|e| (1..=8).contains(&e.queue))
+        .collect();
+    assert_eq!(
+        queue.iter().map(|e| e.queue).collect::<Vec<_>>(),
+        (1..=8).collect::<Vec<_>>(),
+        "every E1 queue position is reported, in order"
+    );
+    assert!(queue.iter().all(
+        |e| e.status == rtk_custodian::adapter::AdapterStatus::NotBuilt
+            && e.label.contains("pass-through")
+    ));
+    let acme = evidence
+        .iter()
+        .find(|e| e.id == "secret.adapter.acme-http")
+        .unwrap();
+    assert_eq!(acme.evidence, rtk_types::EvidenceStatus::Unreviewed);
+    assert!(!acme.opacity_claim);
+
+    // A recorded review changes the label and admits the reviewed class.
+    let reviewed = World::start(true).await;
+    let acme = reviewed
+        .custodian
+        .adapters()
+        .into_iter()
+        .find(|e| e.id == "secret.adapter.acme-http")
+        .unwrap();
+    assert_eq!(acme.evidence, rtk_types::EvidenceStatus::Reviewed);
+    assert!(acme.opacity_claim);
+}
+
+/// SEC-7.11-ADAPTER-HTTP: no redirect is followed and a non-2xx answer is the one fixed typed
+/// error; an oversized or lost answer of an E3 call is `outcome-unknown`, never retried.
+#[tokio::test]
+async fn redirects_are_not_followed_and_lost_or_oversized_answers_are_outcome_unknown() {
+    let world = World::start(true).await;
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(10))
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let use_it = |effect| {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            effect,
+            None,
+            world.env.now(),
+        )
+    };
+    world.acme.lock().unwrap().redirect = true;
+    assert_eq!(
+        refusal(&world.custodian.use_secret(use_it(journaled())).await),
+        Outcome::Failed
+    );
+    assert_eq!(world.fake.seen().len(), 1, "the redirect was not followed");
+    world.acme.lock().unwrap().redirect = false;
+
+    world.acme.lock().unwrap().oversize = true;
+    assert_eq!(
+        refusal(&world.custodian.use_secret(use_it(journaled())).await),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    world.acme.lock().unwrap().oversize = false;
+
+    world.acme.lock().unwrap().hangup = true;
+    let effect = journaled();
+    assert_eq!(
+        refusal(&world.custodian.use_secret(use_it(effect)).await),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    world.acme.lock().unwrap().hangup = false;
+    // A retry of the same effect epoch is never sent again: E3 at-most-once.
+    let before = world.fake.seen().len();
+    assert_eq!(
+        refusal(&world.custodian.use_secret(use_it(effect)).await),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    assert_eq!(world.fake.seen().len(), before);
+}
+
+/// SEC-7.11-JOURNAL-E2E3, MED-10.6-SECRET: an E3 use binds to its journaled key before it is
+/// sent. Killing the custodian at each boundary and retrying under the same key never spends
+/// twice and never sends twice: a use admitted but not sent is sent once on retry; one whose
+/// call may have started is `outcome-unknown`, left for the endpoint's reconciler.
+#[tokio::test]
+async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(Acme::default()));
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, acme(state.clone())).await;
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(START));
+    let open = || async {
+        let mut config = child_config(dir.path(), clock.clone());
+        config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let creator = Creator::new(1);
+    let custodian = open().await;
+    let value = bearer();
+    state
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![create_order(fake.destination())],
+        Some(10),
+        START,
+    );
+    import(&custodian, &creator, &policy, &value, START).await;
+    let cell = Cell::register(&custodian, START).await;
+    drop(custodian);
+    let orders = || {
+        fake.seen()
+            .iter()
+            .filter(|s| s.path == "/v1/orders")
+            .count()
+    };
+    let attempt = |effect| {
+        cell.call(
+            &creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            effect,
+            None,
+            START,
+        )
+    };
+
+    // Killed after admission, before anything was sent: the retry sends it once.
+    let effect = journaled();
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &attempt(effect),
+        "custodian.use.after_admit",
+    )
+    .await;
+    assert_eq!(orders(), 0);
+    let custodian = open().await;
+    let answer = custodian.use_secret(attempt(effect)).await;
+    assert_eq!(json_of(&done(&answer))["outcome"], "created");
+    assert_eq!(orders(), 1);
+    // A later retry of the finished use answers from the stored result.
+    assert_eq!(
+        done(&custodian.use_secret(attempt(effect)).await),
+        done(&answer)
+    );
+    assert_eq!(orders(), 1);
+    drop(custodian);
+
+    // Killed after the binding said the call may start: E3 never infers "not called".
+    let effect = journaled();
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &attempt(effect),
+        "custodian.use.after_calling",
+    )
+    .await;
+    let custodian = open().await;
+    assert_eq!(
+        refusal(&custodian.use_secret(attempt(effect)).await),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    assert_eq!(orders(), 1);
+    drop(custodian);
+
+    // Killed after the destination answered, before the result was recorded.
+    let effect = journaled();
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &attempt(effect),
+        "custodian.use.after_call",
+    )
+    .await;
+    assert_eq!(orders(), 2);
+    let custodian = open().await;
+    assert_eq!(
+        refusal(&custodian.use_secret(attempt(effect)).await),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    assert_eq!(orders(), 2, "the call is never made again");
+    // Three effects, three spends: no retry spent again.
+    let explanation = custodian.explain(policy.handle).await.unwrap();
+    assert_eq!(explanation.handle.budget_remaining(), Some(7));
+}
+
+/// The child process of the crash tests in this file.
+#[tokio::test]
+async fn crash_child() {
+    run_child().await;
+}
+
+/// SEC-15.1-CUSTODIAN-CONCURRENCY: uses of different handles proceed in parallel while uses of
+/// one partitioned slice serialize at the commit and never over-decrement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uses_of_different_handles_run_in_parallel_and_one_slice_never_over_decrements() {
+    let world = World::start(true).await;
+    let (first, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    let (second, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let call = |policy: &UsePolicy| {
+        cell.call(
+            &world.creator,
+            policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        )
+    };
+    world.acme.lock().unwrap().delay_ms = 1000;
+    let started = Instant::now();
+    let (a, b) = tokio::join!(
+        world.custodian.use_secret(call(&first)),
+        world.custodian.use_secret(call(&second))
+    );
+    let elapsed = started.elapsed();
+    done(&a);
+    done(&b);
+    assert!(
+        elapsed < Duration::from_millis(1800),
+        "uses of different handles ran one after the other: {elapsed:?}"
+    );
+    world.acme.lock().unwrap().delay_ms = 0;
+
+    // Four uses left on the first slice; twelve contend for them.
+    let calls: Vec<UseCall> = (0..12).map(|_| call(&first)).collect();
+    let mut tasks = tokio::task::JoinSet::new();
+    for c in calls {
+        let custodian = world.custodian.clone();
+        tasks.spawn(async move { custodian.use_secret(c).await });
+    }
+    let mut performed = 0;
+    let mut exhausted = 0;
+    while let Some(answer) = tasks.join_next().await {
+        match answer.unwrap().result {
+            UseResult::Done { .. } => performed += 1,
+            UseResult::Refused(Outcome::SecretBudgetExhausted) => exhausted += 1,
+            UseResult::Refused(other) => panic!("unexpected refusal {other}"),
+        }
+    }
+    assert_eq!((performed, exhausted), (4, 8));
+    assert_eq!(world.orders_sent(), 2 + 4);
+}
+
+/// SEC-7.11-SCRUB, SEC-7.11-REVOKE-BURN (advice): the value echoed raw, base64, hex or
+/// URL-encoded is replaced by the handle and recorded as `secret-echo-detected`; scrubbing is
+/// labeled advisory and the creator is told to rotate at the source.
+#[tokio::test]
+async fn scrubbing_replaces_every_echoed_encoding_and_says_it_is_advisory() {
+    let world = World::start(true).await;
+    // A key with characters that URL encoding changes.
+    let value = [
+        b"ak+/".as_slice(),
+        data_encoding::HEXLOWER.encode(&random16()[..12]).as_bytes(),
+    ]
+    .concat();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let policy = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![create_order(world.fake.destination())],
+        Some(10),
+        world.env.now(),
+    );
+    import(
+        &world.custodian,
+        &world.creator,
+        &policy,
+        &value,
+        world.env.now(),
+    )
+    .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let url: String = value
+        .iter()
+        .map(|&b| match b {
+            b'+' => "%2B".to_owned(),
+            b'/' => "%2F".to_owned(),
+            other => (other as char).to_string(),
+        })
+        .collect();
+    let encodings = [
+        String::from_utf8(value.clone()).unwrap(),
+        data_encoding::BASE64.encode(&value),
+        data_encoding::HEXLOWER.encode(&value),
+        url,
+    ];
+    let handle = policy.handle.to_string();
+    for echoed in encodings {
+        world.acme.lock().unwrap().echo = Some(format!("o-{echoed}"));
+        let call = cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        );
+        let answer = world.custodian.use_secret(call).await;
+        let UseResult::Done {
+            output,
+            echo_detected,
+            ..
+        } = &answer.result
+        else {
+            panic!("performed: {:?}", answer.result);
+        };
+        assert!(*echo_detected, "{echoed}");
+        let output = String::from_utf8(output.clone()).unwrap();
+        assert!(output.contains(&handle), "{output}");
+        assert!(!output.contains(&echoed), "{output}");
+        assert!(answer.ledger.unwrap().statement.echo_detected);
+    }
+    let explanation = world.custodian.explain(policy.handle).await.unwrap();
+    assert!(
+        explanation
+            .advice
+            .iter()
+            .any(|a| a.starts_with(rtk_custodian::lifecycle::ROTATE_AT_SOURCE))
+    );
+    assert!(
+        explanation
+            .handle
+            .labels()
+            .iter()
+            .any(|l| l == rtk_custodian::scrub::SCRUBBING_IS_ADVISORY)
+    );
+}
+
+fn get_order(
+    destination: Destination,
+    class: MraClass,
+    twin: Option<rtk_secrets::VersionId>,
+) -> UseClause {
+    let mut clause = bound(
+        "acme-http",
+        "get_order",
+        "acme",
+        destination,
+        class,
+        EffectClass::E1,
+    );
+    clause.parameters =
+        BTreeMap::from([("order".to_owned(), ParameterRule::Text { max_bytes: 32 })]);
+    clause.twin = twin;
+    clause
+}
+
+/// Exchange a primary and its twin at the fake issuer and hand both to the custodian, with the
+/// primary's `get_order` twin-gated (Appendix G AT-G0).
+async fn exchanged_pair(world: &World) -> (UsePolicy, UsePolicy) {
+    {
+        let mut acme = world.acme.lock().unwrap();
+        acme.issued = vec![
+            format!("acme_0{}", data_encoding::HEXLOWER.encode(&random16())),
+            format!("acme_1{}", data_encoding::HEXLOWER.encode(&random16())),
+        ];
+    }
+    let now = world.env.now();
+    let mut twin = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![get_order(world.fake.destination(), MraClass::Mra3, None)],
+        None,
+        now,
+    );
+    twin.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    let twin_version = rtk_custodian::ingest::version_id(twin.handle, Generation(1));
+    let primary = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![get_order(
+            world.fake.destination(),
+            MraClass::Mra2,
+            Some(twin_version),
+        )],
+        None,
+        now,
+    );
+    let spec = ExchangeSpec {
+        token_url: format!("{}/token", world.fake.origin),
+        client_id: "ratatoskr".into(),
+        code: "c1".into(),
+        redirect_uri: "https://localhost/callback".into(),
+        code_verifier: None,
+        twin: Some(Box::new(TwinExchange {
+            request: world
+                .creator
+                .request(&twin, IngestOrigin::Exchange, world.key(), 0, now),
+            code: "c2".into(),
+            code_verifier: None,
+        })),
+        attempt_id: AttemptId::from_bytes(random16()),
+        ext_key: ExtKey(random32()),
+    };
+    let request = world
+        .creator
+        .request(&primary, IngestOrigin::Exchange, world.key(), 0, now);
+    let answer = world
+        .custodian
+        .exchange(&world.creator.context(), request.clone(), spec.clone())
+        .await;
+    let IngestAnswer::Sealed {
+        payload,
+        exposure,
+        twin: Some(twin_payload),
+        ..
+    } = answer.clone()
+    else {
+        panic!("exchanged with a twin: {answer:?}");
+    };
+    assert_eq!(
+        exposure,
+        vec!["the issuer and the custodian, and nothing on the agent's side".to_owned()]
+    );
+    // E3 at-most-once: the same journaled exchange answers from its stored result and never
+    // redeems a code twice.
+    assert_eq!(
+        world
+            .custodian
+            .exchange(&world.creator.context(), request, spec)
+            .await,
+        answer
+    );
+    let tokens = world
+        .fake
+        .seen()
+        .iter()
+        .filter(|s| s.path == "/token")
+        .count();
+    assert_eq!(tokens, 2);
+    world
+        .custodian
+        .accept(payload, world.creator.facts(IngestOrigin::Exchange))
+        .await
+        .unwrap();
+    let mut facts = world.creator.facts(IngestOrigin::Exchange);
+    facts.twin_of = Some(primary.handle);
+    world.custodian.accept(twin_payload, facts).await.unwrap();
+    (primary, twin)
+}
+
+/// SEC-7.11-CREATE-GEN-EXCH (exchange), APX-G-TWIN-GATED-READ (AT-G0, AT-G1): reads run under
+/// the primary and its twin concurrently; only fields that match are released, the volatile
+/// `request_id` never is, and ordinary reads are uncharged.
+#[tokio::test]
+async fn twin_gated_reads_release_only_matching_fields_and_are_uncharged() {
+    let world = World::start(true).await;
+    let (primary, _) = exchanged_pair(&world).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    for n in 0..5 {
+        let call = cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text(&format!("o{n}")))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        );
+        let output = json_of(&done(&world.custodian.use_secret(call).await));
+        assert_eq!(
+            output,
+            json!({"id": format!("o{n}"), "status": "paid", "total_cents": 4200})
+        );
+    }
+    let reads: Vec<_> = world
+        .fake
+        .seen()
+        .into_iter()
+        .filter(|s| s.path.starts_with("/v1/orders/"))
+        .collect();
+    assert_eq!(reads.len(), 10, "each read ran under both credentials");
+    let keys: BTreeSet<_> = reads.iter().map(|s| s.authorization.clone()).collect();
+    assert_eq!(keys.len(), 2);
+    let explanation = world.custodian.explain(primary.handle).await.unwrap();
+    assert_eq!(explanation.spent_bits, 0.0);
+}
+
+/// APX-G-TWIN-GATED-READ (AT-G7): a destination that reflects the credential makes the pair
+/// disagree; the pair is re-issued once, then the agent receives `sealed`, each lineage is
+/// charged one bit, and the creator is told to rotate at the source.
+#[tokio::test]
+async fn a_reflecting_destination_is_sealed_after_one_reissue() {
+    let world = World::start(true).await;
+    let (primary, _) = exchanged_pair(&world).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    world.acme.lock().unwrap().reflect = true;
+    let call = cell.call(
+        &world.creator,
+        &primary,
+        "bound:acme-http:get_order",
+        &params(&[("order", text("o1"))]),
+        UseEffect::Internal,
+        None,
+        world.env.now(),
+    );
+    let output = done(&world.custodian.use_secret(call).await);
+    assert_eq!(output, rtk_custodian::protocol::SEALED);
+    let reads = world
+        .fake
+        .seen()
+        .iter()
+        .filter(|s| s.path.starts_with("/v1/orders/"))
+        .count();
+    assert_eq!(reads, 4, "the mismatching pair was re-issued exactly once");
+    let explanation = world.custodian.explain(primary.handle).await.unwrap();
+    assert_eq!(explanation.spent_bits, 1.0);
+    assert!(
+        explanation
+            .advice
+            .iter()
+            .any(|a| a.starts_with(rtk_custodian::lifecycle::ROTATE_AT_SOURCE))
+    );
+    // The reflected field is never released afterwards.
+    let call = cell.call(
+        &world.creator,
+        &primary,
+        "bound:acme-http:get_order",
+        &params(&[("order", text("o2"))]),
+        UseEffect::Internal,
+        None,
+        world.env.now(),
+    );
+    let answer = world.custodian.use_secret(call).await;
+    if let UseResult::Done { output, .. } = &answer.result {
+        assert!(!String::from_utf8_lossy(output).contains("total_cents"));
+    }
+}
+
+/// A key whose estimated min-entropy is 84 bits: Q_L = min(48, 84 − 80) = 4 bits.
+fn low_entropy_key() -> Vec<u8> {
+    let mut value = b"0a".to_vec();
+    value.extend(data_encoding::HEXLOWER.encode(&random16()).bytes().take(19));
+    value
+}
+
+fn predicate(destination: Destination) -> UseClause {
+    let mut clause = bound(
+        "acme-http",
+        "verify_key_prefix",
+        "acme",
+        destination,
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    clause.charged = true;
+    clause.parameters =
+        BTreeMap::from([("prefix".to_owned(), ParameterRule::Text { max_bytes: 64 })]);
+    clause
+}
+
+fn probes(fake: &Fake) -> usize {
+    fake.seen()
+        .iter()
+        .filter(|s| s.path.starts_with("/v1/keys/verify-prefix/"))
+        .count()
+}
+
+/// The released symbol of a charged observable (big-endian, first eight bytes).
+fn symbol(output: &[u8]) -> u64 {
+    u64::from_be_bytes(output[..8].try_into().unwrap())
+}
+
+/// APX-G-CHARGED-PREDICATE (AT-G4): each probe reserves its full charge before the request is
+/// sent; at Q_L the next probe is never sent and answers `secret-budget-exhausted` at its
+/// scheduled time.
+#[tokio::test]
+async fn the_charged_predicate_reserves_before_sending_and_stops_at_q_l() {
+    let world = World::start(true).await;
+    let value = low_entropy_key();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let policy = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![predicate(world.fake.destination())],
+        None,
+        world.env.now(),
+    );
+    import(
+        &world.custodian,
+        &world.creator,
+        &policy,
+        &value,
+        world.env.now(),
+    )
+    .await;
+    assert_eq!(world.custodian.explain(policy.handle).await.unwrap().cap, 4);
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let probe = |prefix: &str| {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:verify_key_prefix",
+            &params(&[("prefix", text(prefix))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        )
+    };
+    let started = Instant::now();
+    let matched = done(&world.custodian.use_secret(probe("0a")).await);
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "emitted at its bucket"
+    );
+    assert_eq!(matched.len(), 16, "a fixed-length observable");
+    assert_eq!(symbol(&matched), 1);
+    assert_eq!(
+        symbol(&done(&world.custodian.use_secret(probe("ff")).await)),
+        0
+    );
+    for prefix in ["0a0", "0a1"] {
+        done(&world.custodian.use_secret(probe(prefix)).await);
+    }
+    let explanation = world.custodian.explain(policy.handle).await.unwrap();
+    assert_eq!(
+        (explanation.spent_bits, explanation.remaining_bits),
+        (4.0, 0.0)
+    );
+    assert_eq!(probes(&world.fake), 4);
+
+    let started = Instant::now();
+    let answer = world.custodian.use_secret(probe("0a")).await;
+    assert_eq!(refusal(&answer), Outcome::SecretBudgetExhausted);
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "answered at the scheduled time"
+    );
+    assert_eq!(
+        probes(&world.fake),
+        4,
+        "the destination never saw probe five"
+    );
+    let explanation = world.custodian.explain(policy.handle).await.unwrap();
+    assert_eq!(explanation.spent_bits, 4.0);
+}
+
+/// SEC-7.11-CI4-COMMIT, APX-G-CHARGED-PREDICATE (AT-G6): killed between reserve and commit,
+/// the custodian settles the release at restart as `sealed` with the reservation charged
+/// (over-charge, never under-charge) and nothing computed; killed between commit and emit, it
+/// emits the stored result. Neither is ever computed again.
+#[tokio::test]
+async fn a_crash_inside_a_charged_release_over_charges_and_never_recomputes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(Acme::default()));
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, acme(state.clone())).await;
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(START));
+    let open = || async {
+        let mut config = child_config(dir.path(), clock.clone());
+        config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let creator = Creator::new(1);
+    let custodian = open().await;
+    let value = low_entropy_key();
+    state
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![predicate(fake.destination())],
+        None,
+        START,
+    );
+    import(&custodian, &creator, &policy, &value, START).await;
+    let cell = Cell::register(&custodian, START).await;
+    let probe = || {
+        cell.call(
+            &creator,
+            &policy,
+            "bound:acme-http:verify_key_prefix",
+            &params(&[("prefix", text("0a"))]),
+            UseEffect::Internal,
+            None,
+            START,
+        )
+    };
+    done(&custodian.use_secret(probe()).await);
+    drop(custodian);
+
+    let reserved = probe();
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &reserved,
+        "custodian.release.after_reserve",
+    )
+    .await;
+    let custodian = open().await;
+    let explanation = custodian.explain(policy.handle).await.unwrap();
+    assert_eq!(explanation.spent_bits, 2.0, "the reservation stays charged");
+    assert_eq!(
+        probes(&fake),
+        1,
+        "nothing was computed for the crashed probe"
+    );
+    // The same passport is never computed again.
+    assert!(matches!(
+        custodian.use_secret(reserved).await.result,
+        UseResult::Refused(_)
+    ));
+    assert_eq!(probes(&fake), 1);
+    drop(custodian);
+
+    let committed = probe();
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &committed,
+        "custodian.release.after_commit",
+    )
+    .await;
+    assert_eq!(probes(&fake), 2);
+    let custodian = open().await;
+    let explanation = custodian.explain(policy.handle).await.unwrap();
+    assert_eq!(explanation.spent_bits, 3.0, "charged exactly once");
+    assert!(matches!(
+        custodian.use_secret(committed).await.result,
+        UseResult::Refused(_)
+    ));
+    assert_eq!(probes(&fake), 2);
+}
+
+/// A use answer must never contain the value.
+fn never_the_value(answer: &UseAnswer, value: &[u8]) -> bool {
+    let encoded = rtk_codec::to_vec(answer).unwrap();
+    !encoded.windows(value.len()).any(|w| w == value)
+}

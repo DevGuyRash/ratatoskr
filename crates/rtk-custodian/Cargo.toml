@@ -75,5 +75,9 @@ hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
 bytes.workspace = true
 
+[[test]]
+name = "http_use"
+required-features = ["adapter-reference"]
+
 [lints]
 workspace = true
