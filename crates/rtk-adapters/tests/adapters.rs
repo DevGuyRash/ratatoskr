@@ -1,8 +1,5 @@
 use std::fs;
 
-use rtk_adapters::activation::{
-    ActivationAdapter, ActivationCommand, ActivationRequest, Briefing, ProcessLauncher,
-};
 use rtk_adapters::hooks::{
     INBOX_FETCH_COMMAND, install_claude_hooks, install_codex_notify, uninstall_claude_hooks,
     uninstall_codex_notify,
@@ -13,15 +10,7 @@ use rtk_adapters::pty::{
     strip_terminal_controls,
 };
 use rtk_crypto::{KeyClass, SeededRng, Signature, SigningKey, sha256};
-use rtk_types::{HasOutcome, HeaderDigest, MessageRef, Seq, SpaceId, Timestamp, WakeLevel};
-
-fn message_ref() -> MessageRef {
-    MessageRef {
-        space: SpaceId::from_bytes([7; 16]),
-        seq: Seq(3),
-        header_digest: HeaderDigest::from_bytes([9; 32]),
-    }
-}
+use rtk_types::{Timestamp, WakeLevel};
 
 #[test]
 fn hook_install_uninstall_round_trip_is_idempotent() {
@@ -46,49 +35,6 @@ fn hook_install_uninstall_round_trip_is_idempotent() {
     assert!(codex.contains("rtk"));
     assert!(uninstall_codex_notify(home.path()).unwrap().changed);
     assert!(!uninstall_codex_notify(home.path()).unwrap().changed);
-}
-
-#[derive(Default)]
-struct FakeLauncher {
-    launches: usize,
-}
-
-impl ProcessLauncher for FakeLauncher {
-    type Handle = usize;
-
-    fn launch(
-        &mut self,
-        _command: &ActivationCommand,
-        briefing: &Briefing,
-    ) -> Result<Self::Handle, rtk_adapters::AdapterError> {
-        assert!(briefing.render().unwrap().contains("Secret handles:"));
-        self.launches += 1;
-        Ok(self.launches)
-    }
-}
-
-#[test]
-fn activation_requires_validation_and_obeys_cap() {
-    let command = ActivationCommand::new("claude", Vec::<String>::new()).unwrap();
-    let request = |validated| ActivationRequest {
-        command: command.clone(),
-        briefing: Briefing::empty(),
-        validated,
-    };
-    let mut adapter = ActivationAdapter::new(FakeLauncher::default(), 1);
-    assert_eq!(
-        adapter.activate(request(false)).unwrap_err().outcome(),
-        rtk_types::Outcome::SignatureInvalid
-    );
-    assert_eq!(adapter.activate(request(true)).unwrap().handle, 1);
-    assert_eq!(adapter.active_slots(), 1);
-    assert_eq!(
-        adapter.activate(request(true)).unwrap_err().outcome(),
-        rtk_types::Outcome::Overloaded
-    );
-    adapter.finish();
-    assert_eq!(adapter.active_slots(), 0);
-    assert!(adapter.activate(request(true)).is_ok());
 }
 
 #[test]
@@ -280,27 +226,4 @@ fn pty_fake_tui_receives_only_idle_injection() {
     let write = session.inject_if_idle("READY\n", "hello").unwrap();
     assert!(matches!(write, TierCDecision::Injected { .. }));
     let _ = session.kill();
-}
-
-#[test]
-fn multiline_briefing_is_valid() {
-    let mut briefing = Briefing::empty();
-    briefing
-        .unread_messages
-        .push(rtk_adapters::activation::BriefingMessage {
-            message: message_ref(),
-            summary: "first\nsecond".to_owned(),
-        });
-    briefing.open_requests.push("a\nb".to_owned());
-    briefing
-        .followed_registers
-        .push(rtk_adapters::activation::RegisterValue {
-            name: "plan".to_owned(),
-            value: "a\nb".to_owned(),
-        });
-    briefing.inherited_constraints.push("a\nb".to_owned());
-    briefing
-        .active_notices
-        .push("line one\nline two\tindent".to_owned());
-    assert!(briefing.render().is_ok());
 }

@@ -125,7 +125,7 @@ impl HasOutcome for AdapterError {
                 }
             }
             Self::Overloaded => Outcome::Overloaded,
-            Self::NotValidated => Outcome::SignatureInvalid,
+            Self::NotValidated => Outcome::PolicyDenied,
         }
     }
 }

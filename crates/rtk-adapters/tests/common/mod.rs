@@ -35,7 +35,10 @@ pub fn dispatch(payload: Payload, level: WakeLevel) -> DispatchableMessage {
         wake_targets: if level == WakeLevel::None {
             BTreeSet::new()
         } else {
-            BTreeSet::from([PrincipalId::from_bytes([5; 16])])
+            BTreeSet::from([
+                PrincipalId::from_bytes([5; 16]),
+                PrincipalId::from_bytes([6; 16]),
+            ])
         },
         budget_claim: None,
         burn_class: HeaderBurnClass::default(),

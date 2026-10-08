@@ -1,7 +1,13 @@
 //! Tier D lazy activation and the bounded process-launch seam.
 
-use rtk_types::{MessageRef, SecretHandle, UseClass};
-use rtk_wake::{ActivationLimiter, NotificationFlags};
+use std::collections::BTreeMap;
+use std::io::{Seek, Write};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+
+use rtk_proto::DispatchableMessage;
+use rtk_types::{MessageRef, PrincipalId, SecretHandle, UseClass, WakeLevel};
+use rtk_wake::NotificationFlags;
 
 use crate::AdapterError;
 
@@ -28,19 +34,6 @@ pub struct Briefing {
 }
 
 impl Briefing {
-    /// Constructs an empty briefing that a driver can populate from its durable inbox.
-    pub fn empty() -> Self {
-        Self {
-            unread_messages: Vec::new(),
-            active_notices: Vec::new(),
-            open_requests: Vec::new(),
-            followed_registers: Vec::new(),
-            secret_handles: Vec::new(),
-            inherited_constraints: Vec::new(),
-            flags: NotificationFlags::default(),
-        }
-    }
-
     /// Checks the bounded fields before passing the briefing to a process launcher.
     pub fn validate(&self) -> Result<(), AdapterError> {
         if self.unread_messages.len() > MAX_BRIEFING_ITEMS
@@ -180,9 +173,9 @@ pub struct SecretHandleInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivationCommand {
     /// Executable or configured headless harness command.
-    pub program: String,
+    program: String,
     /// Arguments supplied as distinct argv values.
-    pub args: Vec<String>,
+    args: Vec<String>,
 }
 
 impl ActivationCommand {
@@ -210,100 +203,109 @@ impl ActivationCommand {
     }
 }
 
-/// A validated or unvalidated activation request. The daemon sets `validated` only after the
-/// signed-message, admission, header-honesty and wake-right gates have passed.
+/// Context assembled by the endpoint for one dormant agent. The dispatch evidence is passed
+/// separately to `activate`; there is no caller-set validation flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivationRequest {
-    /// The command to run.
+    pub agent: PrincipalId,
     pub command: ActivationCommand,
-    /// The briefing for this run.
-    pub briefing: Briefing,
-    /// Whether the endpoint completed its validation pipeline.
-    pub validated: bool,
-}
-
-/// The narrow launch seam implemented by the daemon. It owns the process handle and later calls
-/// [`ActivationAdapter::finish`] when the run ends.
-pub trait ProcessLauncher {
-    /// The daemon's process handle type.
-    type Handle;
-
-    /// Launches one headless run with an already validated briefing.
-    fn launch(
-        &mut self,
-        command: &ActivationCommand,
-        briefing: &Briefing,
-    ) -> Result<Self::Handle, AdapterError>;
-}
-
-/// Result of a successful launch.
-#[derive(Debug)]
-pub struct Activation<H> {
-    /// The daemon-owned process handle.
-    pub handle: H,
-    /// The exact briefing sent to the launcher.
     pub briefing: Briefing,
 }
 
-/// Tier D adapter with a hard concurrent-launch cap.
+/// A single-use completion token owned by the caller. It cannot be cloned or fabricated.
 #[derive(Debug)]
-pub struct ActivationAdapter<L> {
-    launcher: L,
-    limiter: ActivationLimiter,
-    active: usize,
+pub struct Activation {
+    agent: PrincipalId,
+    token: Arc<()>,
 }
 
-impl<L> ActivationAdapter<L> {
-    /// Creates a Tier D adapter with at most `concurrency_cap` active runs.
-    pub const fn new(launcher: L, concurrency_cap: usize) -> Self {
+/// Tier D process owner. One run per principal, bounded globally; repeated wakes for a running
+/// principal stay in the durable inbox and return `None`. The runtime is responsible for
+/// confinement and credentials; this launcher grants neither an enforcement nor custody class.
+#[derive(Debug)]
+pub struct ActivationAdapter {
+    concurrency_cap: usize,
+    running: BTreeMap<PrincipalId, (Arc<()>, Child)>,
+}
+
+impl ActivationAdapter {
+    pub fn new(concurrency_cap: usize) -> Self {
         Self {
-            launcher,
-            limiter: ActivationLimiter::new(concurrency_cap),
-            active: 0,
+            concurrency_cap,
+            running: BTreeMap::new(),
         }
     }
 
-    /// Attempts one validated lazy activation. Excess wake work returns `overloaded` before the
-    /// process launcher is called.
+    /// Launches only a normal/urgent dispatch addressed to this agent. Program and arguments
+    /// are passed directly to `Command`, with no shell and only basic identity/locale variables.
+    /// The briefing is an anonymous file on stdin, avoiding a blocking pipe write when a harness
+    /// delays reading it. Failed starts reserve no slot.
     pub fn activate(
         &mut self,
         request: ActivationRequest,
-    ) -> Result<Activation<L::Handle>, AdapterError>
-    where
-        L: ProcessLauncher,
-    {
-        if !request.validated {
+        wake: &DispatchableMessage,
+    ) -> Result<Option<Activation>, AdapterError> {
+        if !matches!(wake.level(), WakeLevel::Normal | WakeLevel::Urgent)
+            || !wake
+                .message()
+                .header()
+                .statement
+                .wake_targets
+                .contains(&request.agent)
+        {
             return Err(AdapterError::NotValidated);
         }
-        request.briefing.validate()?;
-        self.limiter
-            .try_start()
-            .map_err(|_| AdapterError::Overloaded)?;
-        self.active = self.active.saturating_add(1);
-        let briefing = request.briefing;
-        match self.launcher.launch(&request.command, &briefing) {
-            Ok(handle) => Ok(Activation { handle, briefing }),
-            Err(error) => {
-                self.limiter.finish();
-                self.active = self.active.saturating_sub(1);
-                Err(error)
+        if self.running.contains_key(&request.agent) {
+            return Ok(None);
+        }
+        if self.running.len() >= self.concurrency_cap {
+            return Err(AdapterError::Overloaded);
+        }
+        let briefing = request.briefing.render()?;
+        let mut stdin = tempfile::tempfile()?;
+        stdin.write_all(briefing.as_bytes())?;
+        stdin.rewind()?;
+        let mut command = Command::new(&request.command.program);
+        command
+            .args(&request.command.args)
+            .env_clear()
+            .stdin(Stdio::from(stdin));
+        for name in ["PATH", "HOME", "USER", "LANG", "LC_ALL"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
             }
         }
+        let child = command.spawn()?;
+        let token = Arc::new(());
+        self.running
+            .insert(request.agent, (Arc::clone(&token), child));
+        Ok(Some(Activation {
+            agent: request.agent,
+            token,
+        }))
     }
 
-    /// Releases a launch slot after the daemon observes process termination.
-    pub fn finish(&mut self) {
-        self.limiter.finish();
-        self.active = self.active.saturating_sub(1);
+    /// Waits for the exact owned child and consumes its slot once. A token from another adapter
+    /// cannot release a slot here. Calling this twice for one activation is a compile-time error.
+    pub fn finish(&mut self, activation: Activation) -> Result<ExitStatus, AdapterError> {
+        let (token, child) = self
+            .running
+            .get_mut(&activation.agent)
+            .ok_or(AdapterError::InvalidInput("unknown activation"))?;
+        if !Arc::ptr_eq(token, &activation.token) {
+            return Err(AdapterError::InvalidInput("foreign activation"));
+        }
+        let status = child.wait()?;
+        self.running.remove(&activation.agent);
+        Ok(status)
     }
+}
 
-    /// The number of active launch slots currently reserved.
-    pub fn active_slots(&self) -> usize {
-        self.active
-    }
-
-    /// Returns the daemon launcher after stopping use of this adapter.
-    pub fn into_launcher(self) -> L {
-        self.launcher
+impl Drop for ActivationAdapter {
+    fn drop(&mut self) {
+        for (_, mut child) in std::mem::take(&mut self.running).into_values() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
