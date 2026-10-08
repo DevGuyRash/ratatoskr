@@ -891,6 +891,47 @@ fn evidence_claims_require_signature_and_running_build_context() {
 }
 
 #[test]
+fn guarantee_rejects_unknown_unmet_conditions() {
+    use guarantees::ConditionId;
+
+    let ceremony = ConditionId::named("the confirmation channel is outside the agent's control");
+    for unmet in [
+        BTreeSet::from([ConditionId::named(
+            "the confirmation channel is outside the agents control",
+        )]),
+        BTreeSet::from([ConditionId::Parameter(Param::KtWitnessK)]),
+        BTreeSet::from([ceremony.clone(), ConditionId::named("unknown condition")]),
+    ] {
+        let error =
+            guarantees::evaluate("human-ceremonies", &Bounds::ok(), &unmet, None).unwrap_err();
+        assert_eq!(error.outcome(), rtk_types::Outcome::Malformed);
+        assert_eq!(error.reason, "unknown condition");
+    }
+
+    for (id, condition) in [
+        ("human-ceremonies", ceremony),
+        (
+            "host-confidentiality",
+            ConditionId::Parameter(Param::KtWitnessK),
+        ),
+        (
+            "authority",
+            ConditionId::Parameter(Param::CapabilityTokenLifetime),
+        ),
+    ] {
+        let view =
+            guarantees::evaluate(id, &Bounds::ok(), &BTreeSet::from([condition]), None).unwrap();
+        assert!(view.is_unavailable(), "{id}");
+        assert!(
+            view.unavailable
+                .unwrap()
+                .reason
+                .starts_with("condition unmet:")
+        );
+    }
+}
+
+#[test]
 fn guarantee_evidence_uses_registered_capabilities() {
     let mut manifest = EvidenceManifest::new([6; 32], "sqlite");
     let claim_capability = manifest.capabilities.keys().next().cloned().unwrap();

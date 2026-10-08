@@ -829,6 +829,7 @@ fn condition_id(name: &str) -> ConditionId {
 }
 
 /// A condition or bound failure wins over evidence and never degrades to a weaker label.
+/// Unmet conditions must name a condition or bound of the selected guarantee.
 pub fn evaluate(
     id: &str,
     bounds: &Bounds,
@@ -869,6 +870,12 @@ pub fn evaluate(
         detection_does_not_cover: def.detection_does_not_cover.into(),
         maximum_overshoot: def.maximum_overshoot.into(),
     };
+    if unmet_conditions.iter().any(|condition| {
+        !record.conditions.iter().any(|known| &known.id == condition)
+            && !matches!(condition, ConditionId::Parameter(parameter) if dependencies.contains(parameter))
+    }) {
+        return Err(Error::invalid("unknown condition"));
+    }
     let required = requirement(def.assurance);
     let (evidence, proven) = if required == EvidenceRequirement::None {
         (EvidenceStatus::ImplementedUnproven, true)
