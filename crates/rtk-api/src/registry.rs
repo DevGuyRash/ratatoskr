@@ -545,7 +545,7 @@ catalogue! {
     LinkRedeem: "link.redeem", 1, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
     LinkPost: "link.post", 1, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
     LinkRevoke: "link.revoke", 1, LinkRequest => Committed, Link, false, "Revoke future link service without claiming recall.";
-    Paste: "paste", 1, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
+    Paste: "paste", 2, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
     Locate: "locate", 1, LocateRequest => LocateResult, Read, false, "Create a non-authorizing locator for a visible object.";
     LocatorResolve: "locator.resolve", 1, LocatorResolveRequest => MessageView, Read, false, "Resolve a locator with uniform not-visible for private or unknown targets.";
     StateRead: "state.read", 1, StateReadRequest => StateValue, Read, false, "Read a current register value.";

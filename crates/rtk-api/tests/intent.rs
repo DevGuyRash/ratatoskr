@@ -178,6 +178,14 @@ fn staged_transfers_and_exports_are_bounded_and_path_free() {
     );
     check("blob.read", json!({"upload":id,"offset":0,"length":3}));
     check("blob.remove", json!({"upload":id}));
+    check(
+        "paste",
+        json!({"content":{"name":"report.txt","media_type":"text/plain","source":{"kind":"staged","upload":id}},"once":true,"expiry":1000,"passphrase_proposal":null}),
+    );
+    assert_ne!(
+        operation("paste").unwrap().schema_id().as_str(),
+        "cli.json.paste/1"
+    );
     assert!(
         operation("blob.remove")
             .unwrap()

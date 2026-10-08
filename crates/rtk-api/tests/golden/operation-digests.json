@@ -565,9 +565,9 @@
   },
   "paste": {
     "outcomes": "3fa6b6811bf1a7b0ec3f1a8c58c328f6cd6ce13bbb23e4008ee0914e81a554e8",
-    "request": "fefa53044140d079c896146227828639fa12fbdc1087f39f0ebf3797ea98918c",
-    "response": "9fe06b0da96f104f15d0a67633aeb11dd541686d7e7bc011d1e17ff3b31dd478",
-    "schema": "cli.json.paste/1"
+    "request": "dfd5e2bc214caa94228dc3b5c856608cd5edb753f20143cdbd96b6f6aa845dc9",
+    "response": "d667b77ad10cb0a2e9e421d1dca893c5e83d1aeca5333cb8929647547b847ac3",
+    "schema": "cli.json.paste/2"
   },
   "preflight": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",

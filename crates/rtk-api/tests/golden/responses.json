@@ -7724,7 +7724,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/1"
+    "schema": "cli.json.paste/2"
   },
   "preflight": {
     "operation": "preflight",
