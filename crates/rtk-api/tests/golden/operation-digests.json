@@ -367,21 +367,21 @@
   },
   "handle.issue": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
-    "request": "776904839c8c1391d91f0275dd35c60baf000636eb700494dd8367a600d6cd3b",
-    "response": "65575790b6fb965780d66b7a418712743a4dc2cba14673ee01c382b7f4dc6f21",
-    "schema": "cli.json.handle.issue/1"
+    "request": "39decae95fe6d4545c6a027e74cb4bf5058a190f1b5aee1ce899fb8365500e16",
+    "response": "f9c9eb6c0014921a15a8a02d79d637398821e5876632ba518aa2b5676c43941f",
+    "schema": "cli.json.handle.issue/2"
   },
   "handle.rename": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
-    "request": "86357f6973cdcbccea03ece6b509c7e07dbfb9dc8af0881406d60761a7372d82",
-    "response": "61408022e51caa93cc64c199230b7d5e9ae7c149f786f8ac51186c4a026b88c7",
-    "schema": "cli.json.handle.rename/1"
+    "request": "f397bcca307ef32cd02a13e4eaea8f0c82633bf9dfc0c467798df19a6d45f9ba",
+    "response": "eae2318e86864754090b3a1682142f6d610b5804be4c223576755ef0ea9bc299",
+    "schema": "cli.json.handle.rename/2"
   },
   "handle.resolve": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "2fedc184f780cab4e3c6306d6413681f505c4356d2c6c8259d7599a679796c86",
-    "response": "0fafb1403c5e40c0e1d8435f18522ab19d8351cccc62099276ca397dd80043e7",
-    "schema": "cli.json.handle.resolve/1"
+    "request": "7b4f61ad5df680575ddeaae35433af798711f0f44b0e466ecfa9a96d3abd34a9",
+    "response": "3cd18f72e67b1e5005499c9b007ac1bd66fad8b6767dd61133ef96856fab29ec",
+    "schema": "cli.json.handle.resolve/2"
   },
   "inbox": {
     "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",

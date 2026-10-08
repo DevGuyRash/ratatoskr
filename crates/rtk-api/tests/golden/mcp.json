@@ -733,7 +733,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.issue/1:request",
+      "$id": "urn:ratatoskr:cli.json.handle.issue/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -799,7 +799,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.rename/1:request",
+      "$id": "urn:ratatoskr:cli.json.handle.rename/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -18676,7 +18676,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.resolve/1:request",
+      "$id": "urn:ratatoskr:cli.json.handle.resolve/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Exact handle lookup only.",

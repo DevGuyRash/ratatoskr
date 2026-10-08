@@ -462,8 +462,8 @@ catalogue! {
     SubscriptionRequest: "subscription.request", 1, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
     ReputationInspect: "reputation.inspect", 1, PageRequest => Page<ReputationInput>, Read, false, "Read the caller's local reputation inputs and whether their evidence survives.";
     ReputationRespond: "reputation.respond", 1, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
-    HandleIssue: "handle.issue", 1, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
-    HandleRename: "handle.rename", 1, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
+    HandleIssue: "handle.issue", 2, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
+    HandleRename: "handle.rename", 2, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
     Up: "up", 1, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", 1, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
     DaemonStart: "daemon.start", 1, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
@@ -610,5 +610,5 @@ catalogue! {
     Report: "report", 1, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
     IntroductionSend: "introduction.send", 1, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
     DirectorySearch: "directory.search", 1, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
-    HandleResolve: "handle.resolve", 1, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
+    HandleResolve: "handle.resolve", 2, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }

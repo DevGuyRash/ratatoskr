@@ -469,13 +469,15 @@ pub struct HandleRequest {
     pub handle: String,
 }
 
-/// A publicly resolvable principal or space card.
+/// Exact principal binding. Handles are unlisted by default; only a listed principal has a card.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HandleResult {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
     #[schemars(
         description = "Canonical RCE artifact: Card. Signatures and authority are verified by the executor."
     )]
-    pub card: Rce<rtk_proto::Card>,
+    pub card: Option<Rce<rtk_proto::Card>>,
     pub canonical_handle: String,
 }
 

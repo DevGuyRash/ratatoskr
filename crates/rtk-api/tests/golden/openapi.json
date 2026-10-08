@@ -3201,18 +3201,28 @@
         "type": "object"
       },
       "HandleResult": {
-        "description": "A publicly resolvable principal or space card.",
+        "description": "Exact principal binding. Handles are unlisted by default; only a listed principal has a card.",
         "properties": {
           "canonical_handle": {
             "type": "string"
           },
           "card": {
-            "$ref": "#/components/schemas/Rce",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "description": "Canonical RCE artifact: Card. Signatures and authority are verified by the executor."
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
           }
         },
         "required": [
-          "card",
+          "principal",
           "canonical_handle"
         ],
         "type": "object"
@@ -23573,7 +23583,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handle.issue/1"
+                          "const": "cli.json.handle.issue/2"
                         }
                       }
                     }
@@ -23598,7 +23608,7 @@
         },
         "summary": "Ask the org authority to issue a handle under controller policy and non-reuse rules.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handle.issue/1",
+        "x-rtk-json-capability": "cli.json.handle.issue/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -23725,7 +23735,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handle.rename/1"
+                          "const": "cli.json.handle.rename/2"
                         }
                       }
                     }
@@ -23750,7 +23760,7 @@
         },
         "summary": "Rename within the same org with optional bounded forwarding and permanent retirement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handle.rename/1",
+        "x-rtk-json-capability": "cli.json.handle.rename/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -23877,7 +23887,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handle.resolve/1"
+                          "const": "cli.json.handle.resolve/2"
                         }
                       }
                     }
@@ -23902,7 +23912,7 @@
         },
         "summary": "Resolve a known handle exactly without enumeration.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handle.resolve/1",
+        "x-rtk-json-capability": "cli.json.handle.resolve/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

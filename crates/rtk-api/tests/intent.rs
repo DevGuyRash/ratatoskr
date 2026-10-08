@@ -444,3 +444,21 @@ fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
         .collect();
     assert_eq!(descriptions.len(), 7);
 }
+
+#[test]
+fn unlisted_handles_return_the_principal_without_a_card() {
+    let result = json!({"principal":PrincipalId::from_bytes([1;16]),"canonical_handle":"member@example.test","card":null});
+    let decoded: rtk_api::dto::HandleResult = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(json!(decoded), result);
+    for id in ["handle.resolve", "handle.issue", "handle.rename"] {
+        let spec = operation(id).unwrap();
+        let response = json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}});
+        spec.validate_response(&serde_json::to_vec(&response).unwrap())
+            .unwrap();
+        assert!(
+            jsonschema::validator_for(&spec.response_schema())
+                .unwrap()
+                .is_valid(&response)
+        );
+    }
+}
