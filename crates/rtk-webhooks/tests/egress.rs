@@ -1148,73 +1148,81 @@ async fn twenty_second_absolute_deadline_and_unrelated_sequence_progress() {
 #[tokio::test]
 async fn cancelled_in_flight_attempt_recovers_as_unknown_without_resending() {
     with_paused_time(async {
-    let f = Fixture::new().await;
-    let reg = f.registration(registration::Kind::Egress, 1).await;
-    let mut keys = keys();
-    let mut job = f.job(&reg, 1, &mut keys).await;
-    f.origin
-        .sink
-        .set_reply(rtk_testkit::Reply::Delay(Duration::from_secs(60)));
-    let mut rng = rtk_crypto::SeededRng::from_u64(7);
-    let started = tokio::time::Instant::now();
-    {
-        let attempt = f.dispatcher.attempt(
-            &mut job,
-            &reg,
-            &keys,
-            &f.executor,
-            &f.host,
-            &NoMac,
-            &mut rng,
-        );
-        tokio::pin!(attempt);
-        tokio::select! { _ = &mut attempt => panic!("stalled sink returned early"), _ = f.origin.sink.wait_for(1, Duration::from_secs(300)) => {} }
-    }
-    assert_eq!(tokio::time::Instant::now(), started, "cancellation precedes every deadline");
-    assert_eq!(f.host.record_count().await, 1);
-    let record = job.machine().effect().record().unwrap().clone();
-    let snapshot = job.event().snapshot().unwrap();
-    let event = event::FrozenEvent::restore(&snapshot, job.event().digest()).unwrap();
-    let mut restored = dispatcher::DeliveryJob::new(
-        &reg,
-        event,
-        job.request(),
-        job.signing_generation(),
-        job.queued_at(),
-    )
-    .unwrap();
-    assert_eq!(
-        restored
-            .recover(
-                record,
-                None,
-                &rtk_delivery::SignerBinding {
-                    device: device(),
-                    key: f.executor.signer.verifying_key()
-                },
-                true,
-                &f.executor.effect_key,
-                None,
-            )
-            .unwrap(),
-        rtk_delivery::RecoveryAction::Reconcile
-    );
-    assert!(
-        f.dispatcher
-            .attempt(
-                &mut restored,
+        let f = Fixture::new().await;
+        let reg = f.registration(registration::Kind::Egress, 1).await;
+        let mut keys = keys();
+        let mut job = f.job(&reg, 1, &mut keys).await;
+        f.origin
+            .sink
+            .set_reply(rtk_testkit::Reply::Delay(Duration::from_secs(60)));
+        let mut rng = rtk_crypto::SeededRng::from_u64(7);
+        let started = tokio::time::Instant::now();
+        {
+            let attempt = f.dispatcher.attempt(
+                &mut job,
                 &reg,
                 &keys,
                 &f.executor,
                 &f.host,
                 &NoMac,
-                &mut rng
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(f.origin.sink.deliveries().len(), 1);
-    }).await;
+                &mut rng,
+            );
+            tokio::pin!(attempt);
+            tokio::select! {
+                _ = &mut attempt => panic!("stalled sink returned early"),
+                _ = f.origin.sink.wait_for(1, Duration::from_secs(300)) => {}
+            }
+        }
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "cancellation precedes every deadline"
+        );
+        assert_eq!(f.host.record_count().await, 1);
+        let record = job.machine().effect().record().unwrap().clone();
+        let snapshot = job.event().snapshot().unwrap();
+        let event = event::FrozenEvent::restore(&snapshot, job.event().digest()).unwrap();
+        let mut restored = dispatcher::DeliveryJob::new(
+            &reg,
+            event,
+            job.request(),
+            job.signing_generation(),
+            job.queued_at(),
+        )
+        .unwrap();
+        assert_eq!(
+            restored
+                .recover(
+                    record,
+                    None,
+                    &rtk_delivery::SignerBinding {
+                        device: device(),
+                        key: f.executor.signer.verifying_key()
+                    },
+                    true,
+                    &f.executor.effect_key,
+                    None,
+                )
+                .unwrap(),
+            rtk_delivery::RecoveryAction::Reconcile
+        );
+        assert!(
+            f.dispatcher
+                .attempt(
+                    &mut restored,
+                    &reg,
+                    &keys,
+                    &f.executor,
+                    &f.host,
+                    &NoMac,
+                    &mut rng
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(f.origin.sink.deliveries().len(), 1);
+    })
+    .await;
 }
 
 #[tokio::test]
