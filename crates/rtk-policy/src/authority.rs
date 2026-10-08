@@ -795,7 +795,11 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
                 .iter()
                 .filter(move |required| granted.covers(required))
                 .map(move |required| {
-                    if right_is_more_specific(granted, required) {
+                    if granted
+                        .as_str()
+                        .strip_prefix(required.as_str())
+                        .is_some_and(|suffix| suffix.starts_with(':'))
+                    {
                         granted.clone()
                     } else {
                         required.clone()
@@ -907,17 +911,6 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
     }
 
     AuthorizationDecision::allow(input.boundary)
-}
-
-fn right_is_more_specific(granted: &Right, required: &Right) -> bool {
-    if granted == required || granted.as_str().ends_with(":*") {
-        return false;
-    }
-    let required_prefix = required
-        .as_str()
-        .strip_suffix(":*")
-        .unwrap_or(required.as_str());
-    granted.as_str().starts_with(&format!("{required_prefix}:"))
 }
 
 /// A safe default member declaration used when no class floor is configured. It is intentionally

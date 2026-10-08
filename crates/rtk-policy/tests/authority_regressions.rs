@@ -9,6 +9,7 @@ fn right(name: &str) -> Right {
     Right::new(name).unwrap()
 }
 fn verified(
+    now: Timestamp,
     registry: &OperationRegistry,
     operation: &OperationRequest,
     right_name: &str,
@@ -28,28 +29,23 @@ fn verified(
         "endpoint",
         holder,
         [right(right_name)],
-        Timestamp::UNIX_EPOCH,
-        Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_mins(5)),
+        now,
+        now.saturating_add(DurationMs::from_mins(5)),
     );
     claims.constraints = constraints;
     let token = issuer
-        .mint(
-            registry,
-            Timestamp::UNIX_EPOCH,
-            &claims,
-            &mut SeededRng::from_u64(1),
-        )
+        .mint(registry, now, &claims, &mut SeededRng::from_u64(1))
         .unwrap();
     verify_capability(
         registry,
         &token,
         issuer.root().unwrap(),
-        Timestamp::UNIX_EPOCH,
+        now,
         operation,
         "endpoint",
         holder,
         &[],
-        Timestamp::UNIX_EPOCH,
+        now,
     )
     .unwrap()
 }
@@ -61,6 +57,7 @@ fn authority_enforces_token_member_constraints_and_missing_directed_consent() {
     operation.target = Some(PrincipalId::from_bytes([3; 16]));
     let member = MemberDeclaration::default();
     let token = verified(
+        Timestamp::UNIX_EPOCH,
         &registry,
         &operation,
         "send",
@@ -116,9 +113,10 @@ fn authority_enforces_token_member_constraints_and_missing_directed_consent() {
 fn effective_authority_rechecks_cached_token_freshness() {
     let registry = OperationRegistry::core();
     let operation = OperationRequest::new("send", vec![]);
-    let token = verified(&registry, &operation, "send", BTreeSet::new());
+    let issued = Timestamp::from_millis(10_000);
+    let token = verified(issued, &registry, &operation, "send", BTreeSet::new());
     let rights = BTreeSet::new();
-    let mut input = AuthorityInput {
+    let input = AuthorityInput {
         registry: &registry,
         principal: PrincipalId::from_bytes([1; 16]),
         operation: &operation,
@@ -134,41 +132,128 @@ fn effective_authority_rechecks_cached_token_freshness() {
         boundary: Boundary::Dispatch,
         now: Timestamp::UNIX_EPOCH,
     };
-    assert!(effective_authority(&input).allowed);
-    input.now = Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_mins(6));
-    assert_eq!(
-        effective_authority(&input).denied_by,
-        Some(AuthorityConjunct::TokenOrGrantScope)
-    );
+    for boundary in [
+        Boundary::Dispatch,
+        Boundary::Injection,
+        Boundary::ToolCall,
+        Boundary::SecretUse,
+        Boundary::AttemptJournal,
+        Boundary::BudgetReservation,
+        Boundary::ExternalCall,
+        Boundary::EgressDelivery,
+    ] {
+        for (millis, allowed) in [
+            (9_999, false),
+            (10_000, true),
+            (310_000, true),
+            (310_001, false),
+        ] {
+            let decision = effective_authority(&AuthorityInput {
+                boundary,
+                now: Timestamp::from_millis(millis),
+                ..input
+            });
+            assert_eq!(decision.allowed, allowed, "{boundary:?} at {millis}");
+            if !allowed {
+                assert_eq!(
+                    decision.denied_by,
+                    Some(AuthorityConjunct::TokenOrGrantScope)
+                );
+                assert_eq!(decision.outcome, Some(Outcome::PolicyDenied));
+            }
+        }
+    }
 }
 
 #[test]
-fn a_narrow_wake_restriction_does_not_block_a_wildcard_holder() {
+fn restrictions_and_minimums_follow_the_exercised_part_of_wildcard_rights() {
     let registry = OperationRegistry::core();
-    let operation = OperationRequest::new("wake", vec![]);
-    let token = verified(&registry, &operation, "wake:*", BTreeSet::new());
-    let rights = BTreeSet::new();
-    let restrictions = MandatoryRestrictions {
-        denied_rights: [right("wake:interrupt")].into_iter().collect(),
-        ..Default::default()
-    };
-    let input = AuthorityInput {
-        registry: &registry,
-        principal: PrincipalId::from_bytes([1; 16]),
-        operation: &operation,
-        role_rights: &rights,
-        grants: &[],
-        token: Some(&token),
-        inherited: &InheritedConstraints::default(),
-        restrictions: &restrictions,
-        member: Some(&MemberDeclaration::default()),
-        space_minimums: None,
-        consent: None,
-        revoked: false,
-        boundary: Boundary::Dispatch,
-        now: Timestamp::UNIX_EPOCH,
-    };
-    assert!(effective_authority(&input).allowed);
+    let principal = PrincipalId::from_bytes([1; 16]);
+    let space = SpaceId::from_bytes([1; 16]);
+    let absent = BTreeSet::new();
+    for (op, held, exercised, unrelated) in [
+        ("wake", "wake:*", "wake:normal", "wake:interrupt"),
+        (
+            "webhook:register",
+            "webhook:register:ingest:*",
+            "webhook:register:ingest",
+            "webhook:register:egress",
+        ),
+    ] {
+        let mut operation = OperationRequest::new(op, vec![]);
+        operation.space = Some(space);
+        operation.wake_requested = rtk_types::WakeLevel::Normal;
+        let token = verified(
+            Timestamp::UNIX_EPOCH,
+            &registry,
+            &operation,
+            held,
+            BTreeSet::new(),
+        );
+        let rights = [right(held)].into_iter().collect();
+        let grants = [ScopedGrant::new(
+            &registry,
+            principal,
+            right(held),
+            GrantTarget::Space(space),
+            Timestamp::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_mins(5)),
+            Generation(1),
+        )
+        .unwrap()];
+        for source in 0..3 {
+            let input = AuthorityInput {
+                registry: &registry,
+                principal,
+                operation: &operation,
+                role_rights: if source == 1 { &rights } else { &absent },
+                grants: if source == 2 { &grants } else { &[] },
+                token: (source == 0).then_some(&token),
+                inherited: &InheritedConstraints::default(),
+                restrictions: &MandatoryRestrictions::default(),
+                member: Some(&MemberDeclaration::default()),
+                space_minimums: None,
+                consent: None,
+                revoked: false,
+                boundary: Boundary::Dispatch,
+                now: Timestamp::UNIX_EPOCH,
+            };
+            for (restricted, should_allow) in [(unrelated, true), (exercised, false)] {
+                let restrictions = MandatoryRestrictions {
+                    denied_rights: [right(restricted)].into_iter().collect(),
+                    ..Default::default()
+                };
+                let decision = effective_authority(&AuthorityInput {
+                    restrictions: &restrictions,
+                    ..input
+                });
+                assert_eq!(
+                    decision.allowed, should_allow,
+                    "{held} / {restricted} / source {source}"
+                );
+                if !should_allow {
+                    assert_eq!(
+                        decision.denied_by,
+                        Some(AuthorityConjunct::MandatoryRestrictions)
+                    );
+                    assert_eq!(decision.outcome, Some(Outcome::PolicyDenied));
+                }
+                let mut minimums = SpaceMinimums::default();
+                minimums.require(right(restricted), EnforcementClass::X2);
+                let decision = effective_authority(&AuthorityInput {
+                    space_minimums: Some(&minimums),
+                    ..input
+                });
+                assert_eq!(
+                    decision.allowed, should_allow,
+                    "{held} / {restricted} / source {source}"
+                );
+                if !should_allow {
+                    assert_eq!(decision.denied_by, Some(AuthorityConjunct::OperationScope));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -179,7 +264,13 @@ fn signed_role_tightening_and_space_minimums_apply_to_parameterized_authority() 
     let mut operation = OperationRequest::new("spend", vec![]);
     operation.budget = Some("ci".into());
     operation.space = Some(SpaceId::from_bytes([1; 16]));
-    let token = verified(&registry, &operation, "spend:ci", BTreeSet::new());
+    let token = verified(
+        Timestamp::UNIX_EPOCH,
+        &registry,
+        &operation,
+        "spend:ci",
+        BTreeSet::new(),
+    );
     let rights = [right("spend:ci")].into_iter().collect();
     let input = AuthorityInput {
         registry: &registry,
