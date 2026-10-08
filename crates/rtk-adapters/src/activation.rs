@@ -325,6 +325,37 @@ impl ActivationAdapter {
         }))
     }
 
+    /// Polls the exact owned child without blocking. A completed child is reaped and its slot is
+    /// released; the one-use token can still be passed to [`Self::finish`] for the same status.
+    pub fn try_finish(
+        &mut self,
+        activation: &Activation,
+    ) -> Result<Option<ExitStatus>, AdapterError> {
+        if let Some(status) = activation.token.get() {
+            return Ok(Some(*status));
+        }
+        let status = {
+            let (token, child) = self
+                .running
+                .get_mut(&activation.agent)
+                .ok_or(AdapterError::InvalidInput("unknown activation"))?;
+            if !Arc::ptr_eq(token, &activation.token) {
+                return Err(AdapterError::InvalidInput("foreign activation"));
+            }
+            match child.try_wait()? {
+                Some(status) => {
+                    let _ = token.set(status);
+                    Some(status)
+                }
+                None => None,
+            }
+        };
+        if status.is_some() {
+            self.running.remove(&activation.agent);
+        }
+        Ok(status)
+    }
+
     /// Waits for the exact owned child and consumes its slot once. A token from another adapter
     /// cannot release a slot here. Calling this twice for one activation is a compile-time error.
     pub fn finish(&mut self, activation: Activation) -> Result<ExitStatus, AdapterError> {

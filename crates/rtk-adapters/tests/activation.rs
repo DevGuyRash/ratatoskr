@@ -283,3 +283,39 @@ fn agent_output_is_not_sent_to_daemon_streams() {
     let run = adapter.activate(request("/bin/sh", vec!["-c".to_owned(), "test \"$(readlink /proc/$$/fd/1)\" = /dev/null && test \"$(readlink /proc/$$/fd/2)\" = /dev/null".to_owned()]), &common::text("wake", WakeLevel::Normal)).unwrap().unwrap();
     assert!(adapter.finish(run).unwrap().success());
 }
+
+#[test]
+fn try_finish_polls_without_blocking_and_releases_completed_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("poll");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let wake = common::text("wake", WakeLevel::Normal);
+    let mut adapter = ActivationAdapter::new(1);
+    let run = adapter
+        .activate(request("/bin/cat", vec![fifo.display().to_string()]), &wake)
+        .unwrap()
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(adapter.try_finish(&run).unwrap(), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    fs::write(&fifo, b"release").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = adapter.try_finish(&run).unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "child did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(status.success());
+    assert!(adapter.finish(run).unwrap().success());
+    let next = adapter
+        .activate(request("/bin/true", vec![]), &wake)
+        .unwrap()
+        .unwrap();
+    assert!(adapter.finish(next).unwrap().success());
+}
