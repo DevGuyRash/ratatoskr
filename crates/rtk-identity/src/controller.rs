@@ -374,6 +374,7 @@ pub(crate) fn count_controller_proof<T: serde::Serialize>(
 /// live role binding at a fresh KT head; native Ed25519 keys remain directly verifiable.
 /// Supply the adopted WebAuthn verifier for passkey assertions. Missing verification input
 /// yields `policy-input-stale`; each assertion is checked independently without a binding cache.
+#[allow(clippy::too_many_arguments)]
 pub fn valid_controller_signature_count(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,
@@ -397,6 +398,7 @@ pub fn valid_controller_signature_count(
     .len())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn valid_controller_signers(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,

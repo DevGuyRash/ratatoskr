@@ -840,6 +840,7 @@ fn verify_attestation_controller(
     Err(IdentityError::SignatureInvalid)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_binding_attestation(
     attestation: &IdentityAttestation,
     set: &rtk_proto::ControllerSet,
