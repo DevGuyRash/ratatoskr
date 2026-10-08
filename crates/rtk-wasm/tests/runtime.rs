@@ -120,6 +120,12 @@ fn each_non_network_budget_traps_and_releases_resources() {
             assert_eq!(usage.host_allocation, 0);
             assert_eq!(usage.concurrency, 0);
             assert_eq!(instance.active_invocations().unwrap(), 0);
+            let healthy = ExtensionInstance::install(
+                rtk_types::RegistrationId::from_bytes([6; 16]),
+                compiled(&*host, manifest([]), &module(&[], "i32.const 19")),
+                Placement::Endpoint, Budgets::default(), HostServices::default(),
+            ).unwrap();
+            assert_eq!(healthy.invoke(scope(), InvocationInput::Empty).unwrap().value, 19);
         }
     }
 }
