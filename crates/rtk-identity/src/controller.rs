@@ -4,11 +4,12 @@ use std::{collections::BTreeSet, ops::Range};
 
 use rtk_crypto::{KeyClass, VerifyingKey};
 use rtk_proto::{
-    CeremonyClass, CeremonyConfirmation, CeremonyDecision, ControllerKeyId,
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, ControllerKeyId,
     ControllerSet as WireControllerSet, ControllerSetChange, ControllerSignature,
-    ControllerStatementBody, KeyMaterial, Signed, SignedControllerStatement, Statement,
+    ControllerStatementBody, KeyMaterial, Proposal, Signed, SignedControllerStatement, Statement,
+    rendered_digest,
 };
-use rtk_types::{ControllerSeparation, DurationMs, Param, PrincipalId, ProposalId, Timestamp};
+use rtk_types::{ControllerSeparation, DurationMs, Param, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::core::DeviceSet;
@@ -867,32 +868,43 @@ pub fn default_org_managed_set(
 
 /// Returns the typed F1 result for a human-required approval by one key.
 pub fn require_human_separation(
-    class: ControllerSeparation,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device_set: Option<&DeviceSet>,
-    proposal: ProposalId,
-) -> Result<(), IdentityError> {
+    proposal: &Proposal,
+    rendered: &str,
+) -> Result<ControllerSeparation, IdentityError> {
     let Some(signed) = confirmation else {
-        return Err(IdentityError::CeremonyRequired { proposal });
+        return Err(IdentityError::CeremonyRequired {
+            proposal: proposal.id,
+        });
     };
     let Some(device_set) = device_set else {
         return Err(IdentityError::SignatureInvalid);
     };
-    if !device_set
-        .active_device_keys()
-        .any(|key| signed.verify(&key).is_ok())
-    {
-        return Err(IdentityError::SignatureInvalid);
-    }
     let confirmed = &signed.statement;
-    if confirmed.proposal != proposal
-        || confirmed.class != CeremonyClass::HumanApproval
+    let device = device_set
+        .device(confirmed.device)
+        .filter(|device| device.is_active())
+        .ok_or(IdentityError::NotAdmitted)?;
+    signed
+        .verify(&device.current_key())
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    if confirmed.proposal != proposal.id
+        || proposal.principal != device_set.principal()
+        || proposal.class != CeremonyClass::HumanApproval
+        || confirmed.class != proposal.class
         || confirmed.decision != CeremonyDecision::Confirm
+        || confirmed.confirmed_at < proposal.created_at
+        || confirmed.confirmed_at >= proposal.expiry
+        || confirmed.rendered
+            != rendered_digest(proposal, rendered)
+                .map_err(|_| IdentityError::Invalid("ceremony digest"))?
     {
         return Err(IdentityError::PolicyDenied);
     }
-    if class == ControllerSeparation::Cc3 {
-        return Err(IdentityError::SeparationRequired);
+    match confirmed.channel {
+        CeremonyChannel::SeparateDevice => Ok(ControllerSeparation::Cc1),
+        CeremonyChannel::HardwareAuthenticator => Ok(ControllerSeparation::Cc2),
+        CeremonyChannel::SharedShell => Err(IdentityError::SeparationRequired),
     }
-    Ok(())
 }

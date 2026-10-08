@@ -271,7 +271,8 @@ impl DeviceSet {
     }
 
     /// Append a device certificate.  The declared admitting party is checked before the
-    /// certificate is accepted, so a non-member device cannot extend the chain.
+    /// certificate is accepted, so a non-member device cannot extend the chain. This path applies
+    /// authenticated remote chain entries; local device linking uses `admit_certificate_linked`.
     pub fn admit_certificate(
         &mut self,
         signed: Signed<DeviceCertificate>,
@@ -345,6 +346,7 @@ impl DeviceSet {
                 _ => return Err(IdentityError::NotAdmitted),
             }
             || signed.statement.device != link.new_device()
+            || signed.statement.device_key != link.new_key()
         {
             return Err(IdentityError::NotAdmitted);
         }

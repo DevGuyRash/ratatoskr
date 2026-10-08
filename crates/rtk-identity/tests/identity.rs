@@ -433,6 +433,23 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         &new_key,
         Admitter::Device(approving_device),
     );
+    let swapped_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let swapped = DeviceCertificate {
+        device_key: swapped_key.verifying_key(),
+        ..linked_certificate.clone()
+    };
+    assert_eq!(
+        device_set
+            .clone()
+            .admit_certificate_linked(
+                Signed::sign(swapped, &approving_key).unwrap(),
+                &approving_key.verifying_key(),
+                &approved,
+                Timestamp::from_millis(3),
+            )
+            .unwrap_err(),
+        IdentityError::NotAdmitted
+    );
     device_set
         .admit_certificate_linked(
             Signed::sign(linked_certificate, &approving_key).unwrap(),
@@ -1667,7 +1684,8 @@ fn pre_send_hold_and_recovery_authority_are_explicit() {
     assert!(matches!(
         confirm_expansion(
             PreSendDecision::Paused,
-            proposal.id,
+            &proposal,
+            "growth",
             None,
             None,
         ),
@@ -1707,13 +1725,18 @@ fn pre_send_hold_and_recovery_authority_are_explicit() {
     assert_eq!(
         confirm_expansion(
             PreSendDecision::Paused,
-            proposal.id,
+            &proposal,
+            "growth",
             Some(&confirmation),
             Some(&device_set),
         )
         .unwrap(),
         PreSendDecision::Send
     );
+    let proposal = Proposal {
+        class: CeremonyClass::HumanApproval,
+        ..proposal
+    };
     let human_confirmation = Signed::sign(
         CeremonyConfirmation {
             proposal: proposal.id,
@@ -1729,10 +1752,10 @@ fn pre_send_hold_and_recovery_authority_are_explicit() {
     .unwrap();
     assert!(
         require_human_separation(
-            rtk_types::ControllerSeparation::Cc1,
             Some(&human_confirmation),
             Some(&device_set),
-            proposal.id,
+            &proposal,
+            "human approval",
         )
         .is_ok()
     );

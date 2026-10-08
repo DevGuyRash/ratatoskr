@@ -406,14 +406,18 @@ pub struct LinkApproved {
     approving_device: DeviceId,
     /// Newly linked device.
     new_device: DeviceId,
-    /// Digest of the derived short authenticated string.
-    sas_digest: [u8; 32],
+    /// Public key compared in the authenticated linking transcript.
+    new_key: VerifyingKey,
 }
 
 impl LinkApproved {
     /// Existing approving device.
     pub(crate) fn approving_device(&self) -> DeviceId {
         self.approving_device
+    }
+
+    pub(crate) fn new_key(&self) -> VerifyingKey {
+        self.new_key
     }
 
     /// Newly linked device.
@@ -470,6 +474,6 @@ pub fn validate_device_link(
     Ok(LinkApproved {
         approving_device: request.approving_device,
         new_device: request.new_device,
-        sas_digest: rtk_crypto::sha256(request.presented_sas.as_bytes()),
+        new_key: request.new_key,
     })
 }

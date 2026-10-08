@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_proto::{
-    CeremonyClass, CeremonyConfirmation, CeremonyDecision, DeviceCertificate, KeyPackageRef,
-    Signed, Statement,
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, DeviceCertificate,
+    KeyPackageRef, Proposal, Signed, Statement, rendered_digest,
 };
 use rtk_types::{DurationMs, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -322,30 +322,47 @@ pub fn pre_send_check(
 /// outcome with their proposal identifier.
 pub fn confirm_expansion(
     decision: PreSendDecision,
-    proposal: rtk_types::ProposalId,
+    proposal: &Proposal,
+    rendered: &str,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device_set: Option<&DeviceSet>,
 ) -> Result<PreSendDecision, IdentityError> {
     match decision {
         PreSendDecision::Paused => {
             let Some(signed) = confirmation else {
-                return Err(IdentityError::CeremonyRequired { proposal });
+                return Err(IdentityError::CeremonyRequired {
+                    proposal: proposal.id,
+                });
             };
             let Some(device_set) = device_set else {
                 return Err(IdentityError::SignatureInvalid);
             };
-            if !device_set
-                .active_device_keys()
-                .any(|key| signed.verify(&key).is_ok())
-            {
-                return Err(IdentityError::SignatureInvalid);
-            }
             let confirmed = &signed.statement;
-            if confirmed.proposal != proposal
-                || confirmed.class != CeremonyClass::DestinationGrowth
+            let device = device_set
+                .device(confirmed.device)
+                .filter(|device| device.is_active())
+                .ok_or(IdentityError::NotAdmitted)?;
+            signed
+                .verify(&device.current_key())
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            if confirmed.proposal != proposal.id
+                || proposal.principal != device_set.principal()
+                || proposal.class != CeremonyClass::DestinationGrowth
+                || confirmed.class != proposal.class
                 || confirmed.decision != CeremonyDecision::Confirm
+                || confirmed.confirmed_at < proposal.created_at
+                || confirmed.confirmed_at >= proposal.expiry
+                || confirmed.rendered
+                    != rendered_digest(proposal, rendered)
+                        .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             {
                 return Err(IdentityError::PolicyDenied);
+            }
+            if !matches!(
+                confirmed.channel,
+                CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
+            ) {
+                return Err(IdentityError::SeparationRequired);
             }
             Ok(PreSendDecision::Send)
         }
