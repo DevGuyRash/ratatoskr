@@ -21,6 +21,8 @@ struct FakeState {
     lose_next: bool,
     box_: Vec<u8>,
     revoked: bool,
+    leak: Option<&'static str>,
+    version: String,
 }
 struct Fake {
     origin: Origin,
@@ -33,6 +35,7 @@ impl Fake {
         let origin = net::destination(&listener, "https", "/").origin().clone();
         let state = Arc::new(Mutex::new(FakeState {
             box_: cipher(),
+            version: "4.4.0".into(),
             ..FakeState::default()
         }));
         let shared = state.clone();
@@ -93,6 +96,12 @@ impl Fake {
                         } else {
                             (404, vec![])
                         }
+                    } else if path == "/rest/health" {
+                        (
+                            200,
+                            serde_json::to_vec(&serde_json::json!({"version": state.version}))
+                                .unwrap(),
+                        )
                     } else if key.is_empty() {
                         (401, vec![])
                     } else if path == "/rest/v3/short-urls" && method == "POST" {
@@ -114,14 +123,18 @@ impl Fake {
                             // not only as a conventional HTTP 409 conflict.
                             (400, br#"{"type":"https://shlink.io/api/error/non-unique-slug","title":"Invalid custom slug","status":400}"#.to_vec())
                         }
-                    } else if path == "/rest/v3/short-urls" && method == "GET" {
+                    } else if path.starts_with("/rest/v3/short-urls?") && method == "GET" {
                         let rows: Vec<_> = state
                             .rows
                             .values()
-                            .filter(|(owner, _)| owner == &key)
+                            .filter(|(owner, _)| owner == &key || state.leak == Some("list"))
                             .map(|(_, r)| r.clone())
                             .collect();
-                        (200, serde_json::to_vec(&rows).unwrap())
+                        (
+                            200,
+                            serde_json::to_vec(&serde_json::json!({"shortUrls":{"data":rows}}))
+                                .unwrap(),
+                        )
                     } else {
                         let slug = path
                             .strip_prefix("/rest/v3/short-urls/")
@@ -130,9 +143,19 @@ impl Fake {
                             .next()
                             .unwrap();
                         match state.rows.get(slug).cloned() {
-                            Some((owner, row)) if owner == key => {
+                            Some((owner, row))
+                                if owner == key
+                                    || state.leak
+                                        == Some(if path.ends_with("/visits") {
+                                            "visits"
+                                        } else {
+                                            method
+                                        }) =>
+                            {
                                 if method == "DELETE" {
-                                    state.rows.remove(slug);
+                                    if owner == key {
+                                        state.rows.remove(slug);
+                                    }
                                     (204, vec![])
                                 } else {
                                     (200, serde_json::to_vec(&row).unwrap())
@@ -200,16 +223,7 @@ fn handle(n: u8) -> SecretHandle {
         vec![],
     )
 }
-fn proof() -> IsolationConformance {
-    IsolationConformance {
-        version: "test fake shlink v3".into(),
-        lookup_denied: true,
-        list_isolated: true,
-        edit_denied: true,
-        delete_denied: true,
-        visits_denied: true,
-    }
-}
+
 fn checks() -> EffectChecks {
     EffectChecks {
         authority: Ok(()),
@@ -303,7 +317,7 @@ async fn shlink_journal_boundary_retries_key_isolation_and_native_fragment_hygie
         handle(1),
         creator(),
         Custodian,
-        Hosting::SharedOperator(proof()),
+        Hosting::OwnInstance,
         true,
         DurationMs::from_days(30),
     )
@@ -311,7 +325,7 @@ async fn shlink_journal_boundary_retries_key_isolation_and_native_fragment_hygie
     assert_eq!(endpoint.classification().unwrap().class(), EffectClass::E2);
     let mut s = spec(41, LinkLevel::L1, LinkVerb::View);
     s.shortener = Some(server.origin.as_str().into());
-    let plan = machine::prepare(s, &authority(), NOW, &registry()).unwrap();
+    let plan = machine::prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
     let long = PublicLinkUrl::new(server.origin.clone(), id(41)).unwrap();
     let effect = EffectId::from_bytes([44; 32]);
     let command = endpoint
@@ -388,41 +402,74 @@ async fn shlink_journal_boundary_retries_key_isolation_and_native_fragment_hygie
         short.as_str()
     );
     assert_eq!(server.state.lock().unwrap().rows.len(), 1);
-    // All five E5 conformance probes on the tested fake enforce ownership server-side.
-    let path = format!("/rest/v3/short-urls/{}", command.slug());
-    for method in [http::Method::GET, http::Method::PATCH, http::Method::DELETE] {
-        assert_eq!(
-            probe(&network, &server.origin, method, &path, "principal-b")
+    let other = EndpointShlink::attach(
+        server.origin.clone(),
+        handle(2),
+        PrincipalId::from_bytes([99; 16]),
+        Custodian,
+        Hosting::OwnInstance,
+        true,
+        DurationMs::from_days(30),
+    )
+    .unwrap();
+    for leak in ["GET", "list", "PATCH", "DELETE", "visits"] {
+        server.state.lock().unwrap().leak = Some(leak);
+        assert!(
+            conformance(&endpoint, &other, &network, &command, &server.origin)
                 .await
-                .status,
-            404
+                .is_err(),
+            "probe must catch {leak}"
         );
     }
-    assert_eq!(
-        probe(
-            &network,
-            &server.origin,
-            http::Method::GET,
-            &format!("{path}/visits"),
-            "principal-b"
-        )
+    server.state.lock().unwrap().leak = None;
+    let proof = conformance(&endpoint, &other, &network, &command, &server.origin)
         .await
-        .status,
-        404
-    );
-    assert_eq!(
-        probe(
-            &network,
-            &server.origin,
-            http::Method::GET,
-            "/rest/v3/short-urls",
-            "principal-b"
+        .unwrap();
+    assert_eq!(proof.version(), "4.4.0");
+    assert!(
+        EndpointShlink::attach(
+            server.origin.clone(),
+            handle(2),
+            creator(),
+            Custodian,
+            Hosting::SharedOperator(proof.clone()),
+            true,
+            DurationMs::from_days(30)
         )
-        .await
-        .body
-        .as_slice(),
-        b"[]"
+        .is_err()
     );
+    let shared = EndpointShlink::attach(
+        server.origin.clone(),
+        handle(1),
+        creator(),
+        Custodian,
+        Hosting::SharedOperator(proof),
+        true,
+        DurationMs::from_days(30),
+    )
+    .unwrap();
+    server.state.lock().unwrap().version = "4.5.0".into();
+    assert!(shared.lookup(&network, &command).await.is_err());
+    server.state.lock().unwrap().version = "4.4.0".into();
+    assert!(shared.lookup(&network, &command).await.unwrap().is_some());
+    // Reconciliation binds the long URL even when every other shlink field is correct.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .rows
+        .get_mut(command.slug())
+        .unwrap()
+        .1["longUrl"] = serde_json::json!("https://other.example/l/AAAAAAAAAAAAAAAAAAAAAAAAAA");
+    assert!(endpoint.lookup(&network, &command).await.is_err());
+    server
+        .state
+        .lock()
+        .unwrap()
+        .rows
+        .get_mut(command.slug())
+        .unwrap()
+        .1["longUrl"] = serde_json::json!(long.as_str());
     // Native redirect handling carries the fragment only in the client's zeroizing object.
     let fragment = Fragment::generate(server.origin.clone());
     let url = fragment.share(short.as_str()).unwrap();
@@ -476,20 +523,6 @@ async fn shlink_journal_boundary_retries_key_isolation_and_native_fragment_hygie
         .await
         .unwrap();
     assert!(endpoint.lookup(&network, &command).await.unwrap().is_none());
-    let mut failed = proof();
-    failed.list_isolated = false;
-    assert!(
-        EndpointShlink::attach(
-            server.origin.clone(),
-            handle(1),
-            creator(),
-            Custodian,
-            Hosting::SharedOperator(failed),
-            true,
-            DurationMs::from_days(30)
-        )
-        .is_err()
-    );
     let e3 = EndpointShlink::attach(
         server.origin.clone(),
         handle(1),
@@ -566,4 +599,48 @@ async fn locator_pages_are_byte_identical_over_real_tls() {
         assert!(!response.headers.contains_key("set-cookie"));
     }
     server.stop().await;
+}
+
+async fn conformance(
+    owner: &EndpointShlink<Custodian>,
+    other: &EndpointShlink<Custodian>,
+    network: &Network,
+    command: &ShortenCommand,
+    origin: &Origin,
+) -> Result<IsolationConformance> {
+    let (mut edit, ek) = machine(
+        other.classification()?,
+        EffectId::from_bytes([80; 32]),
+        "shortener.probe-edit",
+        command.slug(),
+        origin,
+        true,
+    );
+    let (mut delete, dk) = machine(
+        other.classification()?,
+        EffectId::from_bytes([81; 32]),
+        "shortener.probe-delete",
+        command.slug(),
+        origin,
+        true,
+    );
+    owner
+        .probe_isolation(
+            network,
+            other,
+            command,
+            EffectCall {
+                machine: &mut edit,
+                key: &ek,
+                checks: &checks(),
+                now: NOW,
+            },
+            EffectCall {
+                machine: &mut delete,
+                key: &dk,
+                checks: &checks(),
+                now: NOW,
+            },
+        )
+        .await
 }

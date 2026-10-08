@@ -14,25 +14,17 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use zeroize::Zeroizing;
 
-/// Results of the five required server-side probes on this exact deployed version. This is
-/// operator-authenticated conformance evidence, not a statement supplied by a URL requester.
+/// Evidence produced only by the five server-side probes, for this origin and owner key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IsolationConformance {
-    pub version: String,
-    pub lookup_denied: bool,
-    pub list_isolated: bool,
-    pub edit_denied: bool,
-    pub delete_denied: bool,
-    pub visits_denied: bool,
+    version: String,
+    origin: Origin,
+    owner_key: rtk_types::SecretHandleId,
+    owner: PrincipalId,
 }
 impl IsolationConformance {
-    pub fn shared_allowed(&self) -> bool {
-        !self.version.trim().is_empty()
-            && self.lookup_denied
-            && self.list_isolated
-            && self.edit_denied
-            && self.delete_denied
-            && self.visits_denied
+    pub fn version(&self) -> &str {
+        &self.version
     }
 }
 pub enum Hosting {
@@ -64,6 +56,7 @@ pub struct EndpointShlink<C> {
     custodian: C,
     lookup: bool,
     retention: DurationMs,
+    conformance: Option<IsolationConformance>,
 }
 impl<C: ShlinkCustodian> EndpointShlink<C> {
     pub fn attach(
@@ -75,14 +68,17 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
         lookup: bool,
         retention: DurationMs,
     ) -> Result<Self> {
-        if let Hosting::SharedOperator(proof) = hosting
-            && !proof.shared_allowed()
-        {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "shlink version is own-instance only",
-            ));
-        }
+        let conformance = match hosting {
+            Hosting::OwnInstance => None,
+            Hosting::SharedOperator(proof)
+                if proof.origin == origin
+                    && proof.owner_key == key.id()
+                    && proof.owner == owner =>
+            {
+                Some(proof)
+            }
+            _ => return Err(Error::denied()),
+        };
         if !origin.as_str().starts_with("https://") {
             return Err(Error::denied());
         }
@@ -93,6 +89,7 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             custodian,
             lookup,
             retention,
+            conformance,
         })
     }
     pub fn classification(&self) -> Result<EffectClassification> {
@@ -164,6 +161,7 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             &self.origin,
             self.classification()?.class(),
         )?;
+        self.check_version(network).await?;
         let response = self
             .call(
                 network,
@@ -206,6 +204,7 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
                 "shortener lookup unavailable",
             ));
         }
+        self.check_version(network).await?;
         let response = self
             .call(
                 network,
@@ -243,6 +242,7 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             &self.origin,
             self.classification()?.class(),
         )?;
+        self.check_version(network).await?;
         let response = self
             .call(
                 network,
@@ -260,6 +260,123 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             }
             Err(Error::new(Outcome::Failed, "shlink refused cleanup"))
         }
+    }
+    async fn version(&self, network: &Network) -> Result<String> {
+        let response = self
+            .call(network, http::Method::GET, "/rest/health", vec![], None)
+            .await?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|_| Error::malformed())?;
+        if !response.status.is_success() {
+            return Err(Error::denied());
+        }
+        value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_owned)
+            .ok_or_else(Error::denied)
+    }
+    async fn check_version(&self, network: &Network) -> Result<()> {
+        if let Some(proof) = &self.conformance
+            && self.version(network).await? != proof.version
+        {
+            return Err(Error::denied());
+        }
+        Ok(())
+    }
+    /// Use a disposable URL created by this owner and a distinct principal's author-only key.
+    /// Probe mutations are journaled effects too. A shared instance is enabled only after
+    /// every probe succeeds, and a server version change invalidates the result.
+    pub async fn probe_isolation<D: ShlinkCustodian>(
+        &self,
+        network: &Network,
+        other: &EndpointShlink<D>,
+        command: &ShortenCommand,
+        edit: EffectCall<'_>,
+        delete: EffectCall<'_>,
+    ) -> Result<IsolationConformance> {
+        if self.origin != other.origin
+            || self.key.id() == other.key.id()
+            || self.owner == other.owner
+        {
+            return Err(Error::denied());
+        }
+        self.check_command(command)?;
+        let version = self.version(network).await?;
+        if self.lookup(network, command).await?.is_none() {
+            return Err(Error::denied());
+        }
+        let path = format!("/rest/v3/short-urls/{}", command.slug);
+        let denied = |r: &HttpResponse| matches!(r.status.as_u16(), 401 | 403 | 404);
+        for path in [&path, &format!("{path}/visits")] {
+            if !denied(
+                &other
+                    .call(network, http::Method::GET, path, vec![], None)
+                    .await?,
+            ) {
+                return Err(Error::denied());
+            }
+        }
+        let list = other
+            .call(
+                network,
+                http::Method::GET,
+                &format!("/rest/v3/short-urls?searchTerm={}", command.slug),
+                vec![],
+                None,
+            )
+            .await?;
+        if !list.status.is_success() {
+            return Err(Error::denied());
+        }
+        {
+            let value: serde_json::Value =
+                serde_json::from_slice(&list.body).map_err(|_| Error::malformed())?;
+            let rows = value
+                .pointer("/shortUrls/data")
+                .and_then(|v| v.as_array())
+                .ok_or_else(Error::denied)?;
+            if !list.status.is_success() || !rows.is_empty() {
+                return Err(Error::denied());
+            }
+        }
+        let permit = edit.start(
+            "shortener.probe-edit",
+            &command.slug,
+            &self.origin,
+            other.classification()?.class(),
+        )?;
+        let edit_body = serde_json::to_vec(&serde_json::json!({"longUrl": command.long_url}))
+            .map_err(|_| Error::malformed())?;
+        if !denied(
+            &other
+                .call(network, http::Method::PATCH, &path, edit_body, Some(permit))
+                .await?,
+        ) {
+            return Err(Error::denied());
+        }
+        let permit = delete.start(
+            "shortener.probe-delete",
+            &command.slug,
+            &self.origin,
+            other.classification()?.class(),
+        )?;
+        if !denied(
+            &other
+                .call(network, http::Method::DELETE, &path, vec![], Some(permit))
+                .await?,
+        ) || self.lookup(network, command).await?.is_none()
+            || self.version(network).await? != version
+        {
+            return Err(Error::denied());
+        }
+        Ok(IsolationConformance {
+            version,
+            origin: self.origin.clone(),
+            owner_key: self.key.id(),
+            owner: self.owner,
+        })
     }
     fn check_command(&self, command: &ShortenCommand) -> Result<()> {
         if command.owner != self.owner
