@@ -17,9 +17,11 @@ pub struct SpaceCreateRequest {
     pub discoverability: Discoverability,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
-    pub retention: Option<Rce<RetentionClass>>,
+    #[schemars(with = "Option<Via<RetentionClass>>")]
+    pub retention: Option<RetentionClass>,
     /// Full edited template policy; evaluated together with the explicit constraints above.
-    pub policy: Option<Rce<rtk_policy::TemplatePolicy>>,
+    #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
+    pub policy: Option<rtk_policy::TemplatePolicy>,
 }
 
 /// Current visible space and its earned label.
@@ -53,10 +55,12 @@ pub struct SpaceUpdateRequest {
     pub confidentiality: Option<Confidentiality>,
     #[schemars(with = "Option<Via<Discoverability>>")]
     pub discoverability: Option<Discoverability>,
-    pub retention: Option<Rce<RetentionClass>>,
+    #[schemars(with = "Option<Via<RetentionClass>>")]
+    pub retention: Option<RetentionClass>,
     #[schemars(with = "Option<Vec<Via<CapabilityId>>>")]
     pub required_capabilities: Option<Vec<CapabilityId>>,
-    pub policy: Option<Rce<rtk_policy::TemplatePolicy>>,
+    #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
+    pub policy: Option<rtk_policy::TemplatePolicy>,
 }
 
 /// Create an opaque thread with sealed title and optional retention.
@@ -66,7 +70,8 @@ pub struct ThreadCreateRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub title: String,
-    pub retention: Option<Rce<RetentionClass>>,
+    #[schemars(with = "Option<Via<RetentionClass>>")]
+    pub retention: Option<RetentionClass>,
 }
 
 /// Address an existing thread.
@@ -114,6 +119,8 @@ pub struct AttachmentInput {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum AttachmentSource {
     Inline {
+        #[serde(with = "base64_bytes")]
+        #[schemars(schema_with = "base64_bytes::schema")]
         data: Vec<u8>,
     },
     LocalFile {
@@ -139,17 +146,21 @@ pub struct MessageSendRequest {
     pub idempotency_key: RequestId,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub reply_to: Option<MessageRef>,
-    pub quote: Option<Rce<rtk_proto::Quote>>,
-    pub mentions: Vec<Rce<rtk_proto::Mention>>,
+    pub quote: Option<QuoteInput>,
+    #[schemars(with = "Vec<Via<rtk_proto::Mention>>")]
+    pub mentions: Vec<rtk_proto::Mention>,
     pub refs: Vec<Rce<rtk_proto::Locator>>,
     pub attachments: Vec<AttachmentInput>,
     #[schemars(with = "Via<WakeLevel>")]
     pub wake: WakeLevel,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub wake_targets: Vec<PrincipalId>,
-    pub retention: Option<Rce<RetentionClass>>,
-    pub burn: Option<Rce<BurnClass>>,
-    pub derivative_policy: Option<Rce<rtk_proto::DerivativePolicy>>,
+    #[schemars(with = "Option<Via<RetentionClass>>")]
+    pub retention: Option<RetentionClass>,
+    #[schemars(with = "Option<Vec<Via<BurnTrigger>>>")]
+    pub burn: Option<Vec<BurnTrigger>>,
+    #[schemars(with = "Option<Via<rtk_proto::DerivativePolicy>>")]
+    pub derivative_policy: Option<rtk_proto::DerivativePolicy>,
 }
 
 /// Sequenced message and the separately reported wake result.
@@ -214,6 +225,8 @@ pub struct AttachmentReadRequest {
 #[serde(deny_unknown_fields)]
 pub struct AttachmentChunk {
     pub offset: u64,
+    #[serde(with = "base64_bytes")]
+    #[schemars(schema_with = "base64_bytes::schema")]
     pub data: Vec<u8>,
     pub complete: bool,
 }
@@ -358,7 +371,7 @@ pub struct ResultRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
-    pub result: Rce<rtk_proto::ResultPayload>,
+    pub result: ResultInput,
 }
 
 /// Requester or named authority accepts with evidence; acceptance does not prove correctness.
@@ -408,7 +421,8 @@ pub struct ReconcileRequest {
 pub struct ReactionRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub reaction: Rce<rtk_proto::Reaction>,
+    #[schemars(with = "Via<rtk_proto::Reaction>")]
+    pub reaction: rtk_proto::Reaction,
 }
 
 /// Progress on a request; sealed content only.
@@ -417,7 +431,8 @@ pub struct ReactionRequest {
 pub struct ProgressRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub progress: Rce<rtk_proto::ProgressPayload>,
+    #[schemars(with = "Via<rtk_proto::ProgressPayload>")]
+    pub progress: rtk_proto::ProgressPayload,
 }
 
 /// Post a scoped, expiring notice or its superseding version.
@@ -426,7 +441,8 @@ pub struct ProgressRequest {
 pub struct NoticeRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub notice: Rce<rtk_proto::NoticePayload>,
+    #[schemars(with = "Via<rtk_proto::NoticePayload>")]
+    pub notice: rtk_proto::NoticePayload,
 }
 
 /// Scoped pause/resume/force-close control interpreted by the domain evaluator.
@@ -435,7 +451,11 @@ pub struct NoticeRequest {
 pub struct AndonRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub control: Rce<rtk_proto::AndonControl>,
+    #[schemars(with = "Via<rtk_proto::AndonControl>")]
+    pub control: rtk_proto::AndonControl,
+    #[schemars(with = "Via<rtk_proto::AndonScope>")]
+    pub scope: rtk_proto::AndonScope,
+    pub raised: bool,
 }
 
 /// Cooperative two-phase interrupt, with a required deadline.
@@ -444,14 +464,16 @@ pub struct AndonRequest {
 pub struct InterruptRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub interrupt: Rce<rtk_proto::InterruptPayload>,
+    #[schemars(with = "Via<rtk_proto::InterruptPayload>")]
+    pub interrupt: rtk_proto::InterruptPayload,
 }
 
 /// Request burn with the canonical authorization; no deletion is claimed by this DTO.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BurnRequest {
-    pub request: Rce<rtk_proto::BurnRequest>,
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
 }
 
 /// Request a signed chain checkpoint for the space.
@@ -489,7 +511,7 @@ pub struct StateReadRequest {
 pub struct StateWriteRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub write: Rce<rtk_proto::RegisterWrite>,
+    pub write: RegisterInput,
 }
 
 /// Current or historical register version.
@@ -503,6 +525,8 @@ pub struct StateValue {
     pub seq: Seq,
     #[schemars(with = "Via<PrincipalId>")]
     pub author: PrincipalId,
+    #[serde(with = "base64_bytes")]
+    #[schemars(schema_with = "base64_bytes::schema")]
     pub value: Vec<u8>,
 }
 
@@ -510,7 +534,8 @@ pub struct StateValue {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LocateRequest {
-    pub target: Rce<rtk_proto::LocatorTarget>,
+    #[schemars(with = "Via<rtk_proto::LocatorTarget>")]
+    pub target: rtk_proto::LocatorTarget,
     pub web: bool,
 }
 
@@ -593,7 +618,7 @@ pub enum RequestStateView {
     Disputed,
     DisputeClosed,
 }
-pub type EvidenceRef = Rce<rtk_delivery::AcceptanceEvidence>;
+
 impl From<rtk_delivery::RequestState> for RequestStateView {
     fn from(state: rtk_delivery::RequestState) -> Self {
         match state {

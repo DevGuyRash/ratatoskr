@@ -257,14 +257,14 @@ pub struct ConsentNarrowRequest {
 pub struct KeyRequest {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    pub key: Rce<rtk_proto::ControllerKeyId>,
+    pub key: ControllerKeyId,
 }
 
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KeyView {
-    pub key: Rce<rtk_proto::ControllerKeyId>,
+    pub key: ControllerKeyId,
     pub material: Rce<rtk_proto::KeyMaterial>,
     pub bindings: Vec<Rce<rtk_proto::RoleBinding>>,
     pub revoked: bool,

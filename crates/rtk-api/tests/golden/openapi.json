@@ -7,7 +7,7 @@
         "properties": {
           "evidence": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_delivery__request__AcceptanceEvidence"
+              "$ref": "#/components/schemas/EvidenceRef"
             },
             "type": "array"
           },
@@ -38,12 +38,25 @@
         ],
         "type": "object"
       },
+      "AndonControl": {
+        "enum": [
+          "pause-dispatch",
+          "stop-execution"
+        ],
+        "type": "string"
+      },
       "AndonRequest": {
         "additionalProperties": false,
         "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
         "properties": {
           "control": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__AndonControl"
+            "$ref": "#/components/schemas/AndonControl"
+          },
+          "raised": {
+            "type": "boolean"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/AndonScope"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -51,9 +64,45 @@
         },
         "required": [
           "space",
-          "control"
+          "control",
+          "scope",
+          "raised"
         ],
         "type": "object"
+      },
+      "AndonScope": {
+        "oneOf": [
+          {
+            "enum": [
+              "space"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "thread": {
+                "$ref": "#/components/schemas/ThreadId"
+              }
+            },
+            "required": [
+              "thread"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              }
+            },
+            "required": [
+              "principal"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ApproveRequest": {
         "additionalProperties": false,
@@ -62,7 +111,7 @@
           "approval": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__approval__Approval_"
+                "$ref": "#/components/schemas/Rce"
               },
               {
                 "type": "null"
@@ -86,13 +135,10 @@
             "type": "boolean"
           },
           "data": {
-            "items": {
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
           },
           "offset": {
             "format": "uint64",
@@ -195,13 +241,10 @@
             "additionalProperties": false,
             "properties": {
               "data": {
-                "items": {
-                  "format": "uint8",
-                  "maximum": 255,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
+                "contentEncoding": "base64",
+                "maxLength": 5592408,
+                "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+                "type": "string"
               },
               "kind": {
                 "const": "inline",
@@ -508,14 +551,90 @@
         "additionalProperties": false,
         "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
         "properties": {
-          "request": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__burn__BurnRequest"
+          "message": {
+            "$ref": "#/components/schemas/MessageRef"
           }
         },
         "required": [
-          "request"
+          "message"
         ],
         "type": "object"
+      },
+      "BurnTrigger": {
+        "oneOf": [
+          {
+            "enum": [
+              "view-once",
+              "after-ack",
+              "on-operational-close",
+              "on-dispute-close",
+              "on-space-close"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "after-n-reads": {
+                "properties": {
+                  "n": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "n"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "after-n-reads"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "at-time": {
+                "properties": {
+                  "at": {
+                    "$ref": "#/components/schemas/Timestamp"
+                  }
+                },
+                "required": [
+                  "at"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "at-time"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "after-duration": {
+                "properties": {
+                  "after": {
+                    "$ref": "#/components/schemas/DurationMs"
+                  }
+                },
+                "required": [
+                  "after"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "after-duration"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "CallControlRequest": {
         "additionalProperties": false,
@@ -663,7 +782,7 @@
         "description": "Published card, using the canonical wire record.",
         "properties": {
           "card": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__card__Card"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -689,7 +808,7 @@
         "description": "Canonical signed checkpoint for independent verification.",
         "properties": {
           "checkpoint": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__burn__Checkpoint_"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -835,7 +954,7 @@
           "confirmation": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__ceremony__CeremonyConfirmation_"
+                "$ref": "#/components/schemas/Rce"
               },
               {
                 "type": "null"
@@ -856,7 +975,7 @@
         "description": "Device-signed narrowing; cannot loosen controller policy.",
         "properties": {
           "narrowing": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -892,13 +1011,18 @@
         "description": "Canonical signed consent manifest.",
         "properties": {
           "manifest": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
           "manifest"
         ],
         "type": "object"
+      },
+      "ControllerKeyId": {
+        "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
       },
       "ControllerSeparation": {
         "enum": [
@@ -913,7 +1037,7 @@
         "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
         "properties": {
           "statement": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__consent__SignedControllerStatement"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -926,7 +1050,7 @@
         "description": "Canonical public controller set plus pending changes, vetoes and suspect ranges.",
         "properties": {
           "controller_set": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__identity__ControllerSet"
+            "$ref": "#/components/schemas/Rce"
           },
           "pending": {
             "items": {
@@ -942,7 +1066,7 @@
           },
           "vetoes": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/components/schemas/Rce"
             },
             "type": "array"
           }
@@ -960,7 +1084,7 @@
         "description": "Canonical controller set and pending proposals.",
         "properties": {
           "controller_set": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__identity__ControllerSet"
+            "$ref": "#/components/schemas/Rce"
           },
           "pending": {
             "items": {
@@ -1112,6 +1236,49 @@
         ],
         "type": "object"
       },
+      "DerivativePolicy": {
+        "properties": {
+          "bridge_platforms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "cross_post": {
+            "$ref": "#/components/schemas/DerivativeValue"
+          },
+          "project": {
+            "$ref": "#/components/schemas/DerivativeValue"
+          },
+          "quote": {
+            "$ref": "#/components/schemas/DerivativeValue"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/DerivativeValue"
+          },
+          "webhook": {
+            "$ref": "#/components/schemas/DerivativeValue"
+          }
+        },
+        "required": [
+          "quote",
+          "cross_post",
+          "snapshot",
+          "webhook",
+          "project",
+          "bridge_platforms"
+        ],
+        "type": "object"
+      },
+      "DerivativeValue": {
+        "enum": [
+          "deny",
+          "within-space",
+          "allow"
+        ],
+        "type": "string"
+      },
       "DeviceId": {
         "pattern": "^device:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
@@ -1134,7 +1301,7 @@
         "description": "Canonical signed device certificate.",
         "properties": {
           "certificate": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__identity__DeviceCertificate_"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -1189,7 +1356,7 @@
         "properties": {
           "evidence": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_delivery__request__AcceptanceEvidence"
+              "$ref": "#/components/schemas/EvidenceRef"
             },
             "type": "array"
           },
@@ -1310,7 +1477,7 @@
           "credential": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__identity__PrincipalCredential_"
+                "$ref": "#/components/schemas/Rce"
               },
               {
                 "type": "null"
@@ -1351,6 +1518,79 @@
         ],
         "type": "object"
       },
+      "EvidenceRef": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "message",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/MessageRef"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "artifact-hash",
+                "type": "string"
+              },
+              "value": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "locator",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/Rce"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "test-output",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/MessageRef"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "EvidenceStatus": {
         "enum": [
           "unimplemented",
@@ -1363,6 +1603,34 @@
           "operationally-tested"
         ],
         "type": "string"
+      },
+      "Excerpt": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "secret-handle": {
+                "$ref": "#/components/schemas/SecretHandleId"
+              }
+            },
+            "required": [
+              "secret-handle"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ExplainRequest": {
         "additionalProperties": false,
@@ -1387,13 +1655,13 @@
         "properties": {
           "attempts": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__effect__AttemptRecord"
+              "$ref": "#/components/schemas/Rce"
             },
             "type": "array"
           },
           "authority": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__journal__JournalHead"
+              "$ref": "#/components/schemas/Rce"
             },
             "type": "array"
           },
@@ -1411,7 +1679,7 @@
           },
           "burns": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__burn__BurnNotice_"
+              "$ref": "#/components/schemas/Rce"
             },
             "type": "array"
           },
@@ -1465,7 +1733,7 @@
           },
           "outcomes": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__effect__OutcomeRecord"
+              "$ref": "#/components/schemas/Rce"
             },
             "type": "array"
           },
@@ -1593,7 +1861,7 @@
             "additionalProperties": false,
             "properties": {
               "id": {
-                "$ref": "#/components/schemas/Rce_rtk_proto__ids__RevocationId"
+                "$ref": "#/components/schemas/RevocationId"
               },
               "kind": {
                 "const": "revocation",
@@ -1644,7 +1912,7 @@
             "additionalProperties": false,
             "properties": {
               "id": {
-                "$ref": "#/components/schemas/Rce_rtk_proto__ids__ControllerKeyId"
+                "$ref": "#/components/schemas/ControllerKeyId"
               },
               "kind": {
                 "const": "key",
@@ -1746,7 +2014,7 @@
             "additionalProperties": false,
             "properties": {
               "id": {
-                "$ref": "#/components/schemas/Rce_rtk_proto__body__Locator"
+                "$ref": "#/components/schemas/Rce"
               },
               "kind": {
                 "const": "locator",
@@ -1797,7 +2065,7 @@
             "additionalProperties": false,
             "properties": {
               "id": {
-                "$ref": "#/components/schemas/Rce_rtk_proto__ids__LedgerId"
+                "$ref": "#/components/schemas/LedgerId"
               },
               "kind": {
                 "const": "disclosure",
@@ -1974,7 +2242,7 @@
         "description": "Revoke an identified grant reference, not an exposed bearer value.",
         "properties": {
           "capability_ref": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__header__CapabilityRef"
+            "$ref": "#/components/schemas/Rce"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -1991,7 +2259,7 @@
         "description": "Public grant scope and reference.",
         "properties": {
           "capability_ref": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__header__CapabilityRef"
+            "$ref": "#/components/schemas/Rce"
           },
           "expiry": {
             "$ref": "#/components/schemas/Timestamp"
@@ -2035,7 +2303,7 @@
             "type": "string"
           },
           "card": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__card__Card"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -2095,6 +2363,15 @@
         ],
         "type": "object"
       },
+      "IngestOrigin": {
+        "enum": [
+          "generate",
+          "exchange",
+          "import",
+          "import-from-device"
+        ],
+        "type": "string"
+      },
       "IngestPlacement": {
         "enum": [
           "i1",
@@ -2146,12 +2423,37 @@
         ],
         "type": "object"
       },
+      "InterruptPayload": {
+        "properties": {
+          "deadline": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequestId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "reason",
+          "deadline"
+        ],
+        "type": "object"
+      },
       "InterruptRequest": {
         "additionalProperties": false,
         "description": "Cooperative two-phase interrupt, with a required deadline.",
         "properties": {
           "interrupt": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__InterruptPayload"
+            "$ref": "#/components/schemas/InterruptPayload"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -2215,12 +2517,20 @@
         ],
         "type": "object"
       },
+      "JoinMode": {
+        "enum": [
+          "request-to-join",
+          "invite-only",
+          "auto-admit"
+        ],
+        "type": "string"
+      },
       "JoinRequest": {
         "additionalProperties": false,
         "description": "Request space admission, including signed consent; no bearer in a URL.",
         "properties": {
           "consent": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__identity__JoinConsent"
+            "$ref": "#/components/schemas/Rce"
           },
           "introduction": {
             "anyOf": [
@@ -2247,7 +2557,7 @@
         "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
         "properties": {
           "key": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__ids__ControllerKeyId"
+            "$ref": "#/components/schemas/ControllerKeyId"
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
@@ -2265,7 +2575,7 @@
         "properties": {
           "bindings": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__consent__RoleBinding"
+              "$ref": "#/components/schemas/Rce"
             },
             "type": "array"
           },
@@ -2280,10 +2590,10 @@
             ]
           },
           "key": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__ids__ControllerKeyId"
+            "$ref": "#/components/schemas/ControllerKeyId"
           },
           "material": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__identity__KeyMaterial"
+            "$ref": "#/components/schemas/Rce"
           },
           "revoked": {
             "type": "boolean"
@@ -2352,6 +2662,11 @@
           "reasons"
         ],
         "type": "object"
+      },
+      "LedgerId": {
+        "description": "Lowercase hexadecimal text for the protocol's 16-byte LedgerId.",
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
       },
       "LinkCreateRequest": {
         "additionalProperties": false,
@@ -2436,7 +2751,7 @@
           "capability_ref": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_proto__header__CapabilityRef"
+                "$ref": "#/components/schemas/Rce"
               },
               {
                 "type": "null"
@@ -2457,13 +2772,10 @@
         "description": "Deposit ciphertext in a drop box with scoped send idempotency.",
         "properties": {
           "ciphertext": {
-            "items": {
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
           },
           "idempotency_key": {
             "$ref": "#/components/schemas/RequestId"
@@ -2552,7 +2864,7 @@
         "description": "Seal a locator to an object visible to this member.",
         "properties": {
           "target": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__LocatorTarget"
+            "$ref": "#/components/schemas/LocatorTarget"
           },
           "web": {
             "type": "boolean"
@@ -2569,7 +2881,7 @@
         "description": "Non-authorizing opaque locator and optional home-broker URL.",
         "properties": {
           "locator": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__Locator"
+            "$ref": "#/components/schemas/Rce"
           },
           "url": {
             "type": [
@@ -2583,16 +2895,48 @@
         ],
         "type": "object"
       },
+      "LocatorKind": {
+        "enum": [
+          "message",
+          "thread",
+          "request",
+          "space"
+        ],
+        "type": "string"
+      },
       "LocatorResolveRequest": {
         "additionalProperties": false,
         "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
         "properties": {
           "locator": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__Locator"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
           "locator"
+        ],
+        "type": "object"
+      },
+      "LocatorTarget": {
+        "properties": {
+          "header_digest": {
+            "$ref": "#/components/schemas/HeaderDigest"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LocatorKind"
+          },
+          "seq": {
+            "$ref": "#/components/schemas/Seq"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "kind",
+          "seq",
+          "header_digest"
         ],
         "type": "object"
       },
@@ -2612,6 +2956,71 @@
           "principal"
         ],
         "type": "object"
+      },
+      "Mention": {
+        "properties": {
+          "end": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "start": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/components/schemas/MentionTarget"
+          }
+        },
+        "required": [
+          "target",
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
+      "MentionTarget": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              }
+            },
+            "required": [
+              "principal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "properties": {
+                  "membership_epoch": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "role": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "role",
+                  "membership_epoch"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "role"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "MessageCopyRequest": {
         "additionalProperties": false,
@@ -2710,19 +3119,18 @@
             "type": "array"
           },
           "burn": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Rce_rtk_types__model__BurnClass"
-              },
-              {
-                "type": "null"
-              }
+            "items": {
+              "$ref": "#/components/schemas/BurnTrigger"
+            },
+            "type": [
+              "array",
+              "null"
             ]
           },
           "derivative_policy": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_proto__consent__DerivativePolicy"
+                "$ref": "#/components/schemas/DerivativePolicy"
               },
               {
                 "type": "null"
@@ -2734,14 +3142,14 @@
           },
           "mentions": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__body__Mention"
+              "$ref": "#/components/schemas/Mention"
             },
             "type": "array"
           },
           "quote": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_proto__body__Quote"
+                "$ref": "#/components/schemas/QuoteInput"
               },
               {
                 "type": "null"
@@ -2750,7 +3158,7 @@
           },
           "refs": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__body__Locator"
+              "$ref": "#/components/schemas/Rce"
             },
             "type": "array"
           },
@@ -2767,7 +3175,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_types__model__RetentionClass"
+                "$ref": "#/components/schemas/RetentionClass"
               },
               {
                 "type": "null"
@@ -2836,7 +3244,7 @@
           },
           "refs": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__body__Locator"
+              "$ref": "#/components/schemas/Rce"
             },
             "type": "array"
           },
@@ -2853,7 +3261,7 @@
           "secret": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_types__secret_handle__SecretHandle"
+                "$ref": "#/components/schemas/Rce"
               },
               {
                 "type": "null"
@@ -2881,12 +3289,41 @@
         ],
         "type": "object"
       },
+      "NoticePayload": {
+        "properties": {
+          "expiry": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "supersedes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "scope",
+          "expiry"
+        ],
+        "type": "object"
+      },
       "NoticeRequest": {
         "additionalProperties": false,
         "description": "Post a scoped, expiring notice or its superseding version.",
         "properties": {
           "notice": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__NoticePayload"
+            "$ref": "#/components/schemas/NoticePayload"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -4003,7 +4440,7 @@
           "template_policy": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_policy__templates__TemplatePolicy"
+                "$ref": "#/components/schemas/TemplatePolicy"
               },
               {
                 "type": "null"
@@ -4090,12 +4527,27 @@
           }
         ]
       },
+      "ProgressPayload": {
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "request": {
+            "$ref": "#/components/schemas/RequestId"
+          }
+        },
+        "required": [
+          "request",
+          "note"
+        ],
+        "type": "object"
+      },
       "ProgressRequest": {
         "additionalProperties": false,
         "description": "Progress on a request; sealed content only.",
         "properties": {
           "progress": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__ProgressPayload"
+            "$ref": "#/components/schemas/ProgressPayload"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -4129,7 +4581,7 @@
         "description": "Canonical proposal, rendered by the separated ceremony client.",
         "properties": {
           "proposal": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__ceremony__Proposal"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -4137,496 +4589,46 @@
         ],
         "type": "object"
       },
-      "Rce_rtk_delivery__request__AcceptanceEvidence": {
-        "description": "Canonical RCE bytes of rtk_delivery::request::AcceptanceEvidence; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
+      "QuoteInput": {
+        "additionalProperties": false,
+        "properties": {
+          "excerpt": {
+            "$ref": "#/components/schemas/Excerpt"
+          }
         },
-        "maxItems": 16777216,
-        "type": "array"
+        "required": [
+          "excerpt"
+        ],
+        "type": "object"
       },
-      "Rce_rtk_policy__templates__TemplateDocument": {
-        "description": "Canonical RCE bytes of rtk_policy::templates::TemplateDocument; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
+      "Rce": {
+        "contentEncoding": "base64",
+        "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+        "maxLength": 5592408,
+        "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+        "type": "string"
       },
-      "Rce_rtk_policy__templates__TemplatePolicy": {
-        "description": "Canonical RCE bytes of rtk_policy::templates::TemplatePolicy; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
+      "Reaction": {
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/MessageRef"
+          },
+          "token": {
+            "$ref": "#/components/schemas/ReactionToken"
+          }
         },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__AndonControl": {
-        "description": "Canonical RCE bytes of rtk_proto::body::AndonControl; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__InterruptPayload": {
-        "description": "Canonical RCE bytes of rtk_proto::body::InterruptPayload; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__Locator": {
-        "description": "Canonical RCE bytes of rtk_proto::body::Locator; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__LocatorTarget": {
-        "description": "Canonical RCE bytes of rtk_proto::body::LocatorTarget; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__Mention": {
-        "description": "Canonical RCE bytes of rtk_proto::body::Mention; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__NoticePayload": {
-        "description": "Canonical RCE bytes of rtk_proto::body::NoticePayload; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__ProgressPayload": {
-        "description": "Canonical RCE bytes of rtk_proto::body::ProgressPayload; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__Quote": {
-        "description": "Canonical RCE bytes of rtk_proto::body::Quote; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__Reaction": {
-        "description": "Canonical RCE bytes of rtk_proto::body::Reaction; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__RegisterWrite": {
-        "description": "Canonical RCE bytes of rtk_proto::body::RegisterWrite; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__body__ResultPayload": {
-        "description": "Canonical RCE bytes of rtk_proto::body::ResultPayload; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__burn__BurnRequest": {
-        "description": "Canonical RCE bytes of rtk_proto::burn::BurnRequest; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__card__Card": {
-        "description": "Canonical RCE bytes of rtk_proto::card::Card; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__ceremony__Proposal": {
-        "description": "Canonical RCE bytes of rtk_proto::ceremony::Proposal; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__consent__DerivativePolicy": {
-        "description": "Canonical RCE bytes of rtk_proto::consent::DerivativePolicy; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__consent__RoleBinding": {
-        "description": "Canonical RCE bytes of rtk_proto::consent::RoleBinding; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__consent__SignedControllerStatement": {
-        "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__custodian__IngestRequest": {
-        "description": "Canonical RCE bytes of rtk_proto::custodian::IngestRequest; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__custodian__RelayRequest": {
-        "description": "Canonical RCE bytes of rtk_proto::custodian::RelayRequest; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__custodian__ReserveRequest": {
-        "description": "Canonical RCE bytes of rtk_proto::custodian::ReserveRequest; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__effect__AttemptRecord": {
-        "description": "Canonical RCE bytes of rtk_proto::effect::AttemptRecord; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__effect__OutcomeRecord": {
-        "description": "Canonical RCE bytes of rtk_proto::effect::OutcomeRecord; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__header__CapabilityRef": {
-        "description": "Canonical RCE bytes of rtk_proto::header::CapabilityRef; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__identity__ControllerSet": {
-        "description": "Canonical RCE bytes of rtk_proto::identity::ControllerSet; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__identity__JoinConsent": {
-        "description": "Canonical RCE bytes of rtk_proto::identity::JoinConsent; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__identity__KeyMaterial": {
-        "description": "Canonical RCE bytes of rtk_proto::identity::KeyMaterial; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__ids__ControllerKeyId": {
-        "description": "Canonical RCE bytes of rtk_proto::ids::ControllerKeyId; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__ids__LedgerId": {
-        "description": "Canonical RCE bytes of rtk_proto::ids::LedgerId; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__ids__RevocationId": {
-        "description": "Canonical RCE bytes of rtk_proto::ids::RevocationId; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__journal__JournalHead": {
-        "description": "Canonical RCE bytes of rtk_proto::journal::JournalHead; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__sign__Signed_rtk_proto__approval__Approval_": {
-        "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::approval::Approval>; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__sign__Signed_rtk_proto__burn__BurnNotice_": {
-        "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::burn::BurnNotice>; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__sign__Signed_rtk_proto__burn__Checkpoint_": {
-        "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::burn::Checkpoint>; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__sign__Signed_rtk_proto__ceremony__CeremonyConfirmation_": {
-        "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::ceremony::CeremonyConfirmation>; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_": {
-        "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::consent::ConsentManifest>; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__sign__Signed_rtk_proto__effect__ReconciliationRecord_": {
-        "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::effect::ReconciliationRecord>; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__sign__Signed_rtk_proto__identity__DeviceCertificate_": {
-        "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::identity::DeviceCertificate>; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_proto__sign__Signed_rtk_proto__identity__PrincipalCredential_": {
-        "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::identity::PrincipalCredential>; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_types__model__BurnClass": {
-        "description": "Canonical RCE bytes of rtk_types::model::BurnClass; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_types__model__RetentionClass": {
-        "description": "Canonical RCE bytes of rtk_types::model::RetentionClass; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
-      },
-      "Rce_rtk_types__secret_handle__SecretHandle": {
-        "description": "Canonical RCE bytes of rtk_types::secret_handle::SecretHandle; validated by rtk-codec on decode.",
-        "items": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 16777216,
-        "type": "array"
+        "required": [
+          "target",
+          "token"
+        ],
+        "type": "object"
       },
       "ReactionRequest": {
         "additionalProperties": false,
         "description": "Canonical reaction; never carries operation authority.",
         "properties": {
           "reaction": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__Reaction"
+            "$ref": "#/components/schemas/Reaction"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -4637,6 +4639,17 @@
           "reaction"
         ],
         "type": "object"
+      },
+      "ReactionToken": {
+        "enum": [
+          "agree",
+          "disagree",
+          "seen",
+          "done",
+          "question",
+          "thanks"
+        ],
+        "type": "string"
       },
       "RecipientPrediction": {
         "additionalProperties": false,
@@ -4684,7 +4697,7 @@
         "description": "Resolve an ambiguous attempt through the canonical signed reconciliation record.",
         "properties": {
           "record": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__sign__Signed_rtk_proto__effect__ReconciliationRecord_"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -4709,6 +4722,30 @@
         "required": [
           "principal",
           "lost_devices"
+        ],
+        "type": "object"
+      },
+      "RegisterInput": {
+        "additionalProperties": false,
+        "properties": {
+          "if_seq": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Seq"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "register": {
+            "type": "string"
+          },
+          "value": true
+        },
+        "required": [
+          "register",
+          "value"
         ],
         "type": "object"
       },
@@ -4915,6 +4952,82 @@
           "evidence"
         ],
         "type": "object"
+      },
+      "RelayInput": {
+        "additionalProperties": false,
+        "properties": {
+          "handle": {
+            "$ref": "#/components/schemas/SecretHandleId"
+          },
+          "narrowing": {
+            "contentEncoding": "base64",
+            "description": "Existing Biscuit attenuation block, in padded RFC 4648 base64.",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/RequestId"
+          },
+          "to": {
+            "$ref": "#/components/schemas/RelayTarget"
+          },
+          "uses": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "handle",
+          "to",
+          "narrowing",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "RelayTarget": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              }
+            },
+            "required": [
+              "principal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "space": {
+                    "$ref": "#/components/schemas/SpaceId"
+                  }
+                },
+                "required": [
+                  "space",
+                  "role"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "role"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "Reply": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
@@ -9112,7 +9225,7 @@
           "capability_ref": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_proto__header__CapabilityRef"
+                "$ref": "#/components/schemas/Rce"
               },
               {
                 "type": "null"
@@ -9216,6 +9329,47 @@
           "state",
           "deadline",
           "accepted"
+        ],
+        "type": "object"
+      },
+      "ReserveRequest": {
+        "properties": {
+          "handle": {
+            "$ref": "#/components/schemas/SecretHandleId"
+          },
+          "if_seq": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Seq"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "register": {
+            "type": "string"
+          },
+          "slot": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "uses": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "space",
+          "register",
+          "handle",
+          "slot",
+          "uses"
         ],
         "type": "object"
       },
@@ -10319,6 +10473,26 @@
         ],
         "type": "object"
       },
+      "ResultInput": {
+        "additionalProperties": false,
+        "properties": {
+          "output": {
+            "description": "Validated against the submitted operation's result schema before canonical encoding."
+          },
+          "request": {
+            "$ref": "#/components/schemas/RequestId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ResultStatus"
+          }
+        },
+        "required": [
+          "request",
+          "status",
+          "output"
+        ],
+        "type": "object"
+      },
       "ResultRequest": {
         "additionalProperties": false,
         "description": "Return the canonical result payload under the claim generation.",
@@ -10327,7 +10501,7 @@
             "$ref": "#/components/schemas/Generation"
           },
           "result": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__ResultPayload"
+            "$ref": "#/components/schemas/ResultInput"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -10340,11 +10514,59 @@
         ],
         "type": "object"
       },
+      "ResultStatus": {
+        "oneOf": [
+          {
+            "enum": [
+              "completed"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "failed": {
+                "$ref": "#/components/schemas/Outcome"
+              }
+            },
+            "required": [
+              "failed"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RetentionClass": {
+        "description": "Durations in milliseconds; floor must not exceed ceiling.",
+        "properties": {
+          "ceiling": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "floor": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "floor",
+          "ceiling"
+        ],
+        "type": "object"
+      },
       "RetrievalMode": {
         "enum": [
           "repeatable",
           "once"
         ]
+      },
+      "RevocationId": {
+        "description": "Lowercase hexadecimal text for the protocol's 16-byte RevocationId.",
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
       },
       "RevocationTrace": {
         "additionalProperties": false,
@@ -10370,7 +10592,7 @@
           },
           "disclosures": {
             "items": {
-              "$ref": "#/components/schemas/Rce_rtk_proto__ids__LedgerId"
+              "$ref": "#/components/schemas/LedgerId"
             },
             "type": "array"
           },
@@ -10422,6 +10644,11 @@
           "advice"
         ],
         "type": "object"
+      },
+      "Right": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
       },
       "RoleRequest": {
         "additionalProperties": false,
@@ -10661,6 +10888,74 @@
         ],
         "type": "object"
       },
+      "SecretKind": {
+        "enum": [
+          "token",
+          "password",
+          "login",
+          "ssh-key",
+          "signing-key",
+          "mac-key",
+          "decryption-key",
+          "certificate",
+          "opaque"
+        ],
+        "type": "string"
+      },
+      "SecretMetadataInput": {
+        "additionalProperties": false,
+        "description": "Metadata only; recipient custodian devices and keys are resolved and checked by the daemon.",
+        "properties": {
+          "declared_entropy_bits": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SecretKind"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/IngestOrigin"
+          },
+          "policy": {
+            "contentEncoding": "base64",
+            "description": "Existing creator-signed Biscuit policy, in padded RFC 4648 base64. Never a value.",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
+          },
+          "recipients": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "value_len": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "space",
+          "display_name",
+          "kind",
+          "origin",
+          "policy",
+          "recipients",
+          "value_len"
+        ],
+        "type": "object"
+      },
       "SecretMount": {
         "additionalProperties": false,
         "description": "A handle mounted only toward its declared adapter/origin.",
@@ -10690,7 +10985,7 @@
             "$ref": "#/components/schemas/SecretHandleId"
           },
           "statement": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__consent__SignedControllerStatement"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -10739,7 +11034,7 @@
         "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
         "properties": {
           "metadata": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__custodian__IngestRequest"
+            "$ref": "#/components/schemas/SecretMetadataInput"
           }
         },
         "required": [
@@ -10752,7 +11047,7 @@
         "description": "Canonical relay request with recipient, narrowing and request ID.",
         "properties": {
           "relay": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__custodian__RelayRequest"
+            "$ref": "#/components/schemas/RelayInput"
           }
         },
         "required": [
@@ -10777,7 +11072,7 @@
         "description": "Canonical sequenced-budget reservation request.",
         "properties": {
           "reservation": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__custodian__ReserveRequest"
+            "$ref": "#/components/schemas/ReserveRequest"
           }
         },
         "required": [
@@ -10819,19 +11114,16 @@
             "type": "array"
           },
           "handle": {
-            "$ref": "#/components/schemas/Rce_rtk_types__secret_handle__SecretHandle"
+            "$ref": "#/components/schemas/Rce"
           },
           "mode": {
             "type": "string"
           },
           "policy": {
-            "items": {
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
           },
           "relays": {
             "items": {
@@ -10964,7 +11256,7 @@
         "description": "The canonical non-secret handle, never its envelope or value.",
         "properties": {
           "handle": {
-            "$ref": "#/components/schemas/Rce_rtk_types__secret_handle__SecretHandle"
+            "$ref": "#/components/schemas/Rce"
           }
         },
         "required": [
@@ -11024,7 +11316,7 @@
           "policy": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_policy__templates__TemplatePolicy"
+                "$ref": "#/components/schemas/TemplatePolicy"
               },
               {
                 "type": "null"
@@ -11041,7 +11333,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_types__model__RetentionClass"
+                "$ref": "#/components/schemas/RetentionClass"
               },
               {
                 "type": "null"
@@ -11107,7 +11399,7 @@
           "policy": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_policy__templates__TemplatePolicy"
+                "$ref": "#/components/schemas/TemplatePolicy"
               },
               {
                 "type": "null"
@@ -11126,7 +11418,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_types__model__RetentionClass"
+                "$ref": "#/components/schemas/RetentionClass"
               },
               {
                 "type": "null"
@@ -11234,13 +11526,10 @@
             "$ref": "#/components/schemas/SpaceId"
           },
           "value": {
-            "items": {
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
           }
         },
         "required": [
@@ -11260,7 +11549,7 @@
             "$ref": "#/components/schemas/SpaceId"
           },
           "write": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__body__RegisterWrite"
+            "$ref": "#/components/schemas/RegisterInput"
           }
         },
         "required": [
@@ -11284,7 +11573,7 @@
             ]
           },
           "key": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__ids__ControllerKeyId"
+            "$ref": "#/components/schemas/ControllerKeyId"
           },
           "start": {
             "$ref": "#/components/schemas/Timestamp"
@@ -11306,6 +11595,156 @@
         },
         "required": [
           "create"
+        ],
+        "type": "object"
+      },
+      "TemplateFloor": {
+        "properties": {
+          "max_separation": {
+            "$ref": "#/components/schemas/ControllerSeparation"
+          },
+          "min_controller_keys": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rights": {
+            "items": {
+              "$ref": "#/components/schemas/Right"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "rights",
+          "min_controller_keys",
+          "max_separation"
+        ],
+        "type": "object"
+      },
+      "TemplatePolicy": {
+        "properties": {
+          "agents_only": {
+            "type": "boolean"
+          },
+          "andon_pre_wired": {
+            "type": "boolean"
+          },
+          "anycast": {
+            "type": "boolean"
+          },
+          "approvals_on_e3": {
+            "type": "boolean"
+          },
+          "community_reporting": {
+            "default": false,
+            "type": "boolean"
+          },
+          "confidentiality": {
+            "$ref": "#/components/schemas/Confidentiality"
+          },
+          "contained_secret_named_only": {
+            "default": false,
+            "type": "boolean"
+          },
+          "discoverability": {
+            "$ref": "#/components/schemas/Discoverability"
+          },
+          "expansion_hold": {
+            "type": "boolean"
+          },
+          "floor": {
+            "$ref": "#/components/schemas/TemplateFloor"
+          },
+          "forum_feeds": {
+            "default": false,
+            "type": "boolean"
+          },
+          "forum_reaction_ranking": {
+            "default": false,
+            "type": "boolean"
+          },
+          "forum_search": {
+            "default": false,
+            "type": "boolean"
+          },
+          "history_none": {
+            "type": "boolean"
+          },
+          "incident_auditor": {
+            "type": "boolean"
+          },
+          "incident_retention_floor_days": {
+            "default": null,
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "join_mode": {
+            "$ref": "#/components/schemas/JoinMode"
+          },
+          "min_label": {
+            "$ref": "#/components/schemas/ConfidentialityLabel"
+          },
+          "min_s2_enforcement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnforcementClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "moderation": {
+            "default": false,
+            "type": "boolean"
+          },
+          "probationary_member_limit": {
+            "default": null,
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "publishers_only": {
+            "type": "boolean"
+          },
+          "respond_only_when_addressed": {
+            "default": false,
+            "type": "boolean"
+          },
+          "swarm_budget": {
+            "default": null,
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "discoverability",
+          "confidentiality",
+          "join_mode",
+          "history_none",
+          "expansion_hold",
+          "agents_only",
+          "anycast",
+          "approvals_on_e3",
+          "publishers_only",
+          "incident_auditor",
+          "andon_pre_wired",
+          "min_label",
+          "floor"
         ],
         "type": "object"
       },
@@ -11336,7 +11775,7 @@
             "$ref": "#/components/schemas/Discoverability"
           },
           "document": {
-            "$ref": "#/components/schemas/Rce_rtk_policy__templates__TemplateDocument",
+            "$ref": "#/components/schemas/Rce",
             "description": "The complete existing policy document, including publisher/signature and floors."
           },
           "id": {
@@ -11366,7 +11805,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Rce_rtk_types__model__RetentionClass"
+                "$ref": "#/components/schemas/RetentionClass"
               },
               {
                 "type": "null"
@@ -11732,7 +12171,7 @@
         "description": "Rotate by existing secret handle or public key reference, never by secret value.",
         "properties": {
           "key": {
-            "$ref": "#/components/schemas/Rce_rtk_proto__identity__KeyMaterial"
+            "$ref": "#/components/schemas/Rce"
           },
           "registration": {
             "$ref": "#/components/schemas/RegistrationId"

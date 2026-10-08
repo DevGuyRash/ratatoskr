@@ -50,6 +50,8 @@ pub struct LinkOpenRequest {
 pub struct LinkPostRequest {
     #[schemars(with = "Via<LinkId>")]
     pub link: LinkId,
+    #[serde(with = "base64_bytes")]
+    #[schemars(schema_with = "base64_bytes::schema")]
     pub ciphertext: Vec<u8>,
     #[schemars(with = "Via<RequestId>")]
     pub idempotency_key: RequestId,
@@ -91,7 +93,7 @@ pub struct PasteRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretPutRequest {
-    pub metadata: Rce<rtk_proto::IngestRequest>,
+    pub metadata: SecretMetadataInput,
 }
 
 /// Custodian handoff only. Completed means the plan exists, not that the value has been ingested.
@@ -146,14 +148,15 @@ pub struct SecretUseResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretRelayRequest {
-    pub relay: Rce<rtk_proto::RelayRequest>,
+    pub relay: RelayInput,
 }
 
 /// Canonical sequenced-budget reservation request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretReserveRequest {
-    pub reservation: Rce<rtk_proto::ReserveRequest>,
+    #[schemars(with = "Via<rtk_proto::ReserveRequest>")]
+    pub reservation: rtk_proto::ReserveRequest,
 }
 
 /// Replace public policy metadata using a signed controller decision.

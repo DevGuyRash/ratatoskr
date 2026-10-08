@@ -10,3 +10,6 @@ pub use diagnostics::*;
 pub use governance::*;
 pub use integrations::*;
 pub use messaging::*;
+
+mod intent;
+pub use intent::*;

@@ -4715,6 +4715,7 @@ name = "rtk-api"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "data-encoding",
  "http",
  "http-body-util",
  "hyper",

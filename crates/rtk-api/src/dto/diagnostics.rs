@@ -106,6 +106,8 @@ pub struct SecretTrace {
     pub mode: String,
     pub budget_mode: String,
     pub spending: u64,
+    #[serde(with = "base64_bytes")]
+    #[schemars(schema_with = "base64_bytes::schema")]
     pub policy: Vec<u8>,
     pub uses: Vec<SecretUseTrace>,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
@@ -144,7 +146,7 @@ pub struct ControllerTrace {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SuspectRange {
-    pub key: Rce<rtk_proto::ControllerKeyId>,
+    pub key: ControllerKeyId,
     #[schemars(with = "Via<Timestamp>")]
     pub start: Timestamp,
     #[schemars(with = "Option<Via<Timestamp>>")]
@@ -196,7 +198,8 @@ pub struct PreflightResult {
     pub ceremony_required: bool,
     pub unavailable: Vec<UnavailableGuarantee>,
     /// Full resulting template policy, previewed without creating a space.
-    pub template_policy: Option<Rce<rtk_policy::TemplatePolicy>>,
+    #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
+    pub template_policy: Option<rtk_policy::TemplatePolicy>,
 }
 
 /// An earned label at a known sequenced point.
@@ -270,7 +273,7 @@ pub struct RevocationTrace {
     pub custodian_held_secrets: Vec<SecretHandleId>,
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub contained_use_secrets: Vec<SecretHandleId>,
-    pub disclosures: Vec<Rce<rtk_proto::LedgerId>>,
+    pub disclosures: Vec<LedgerId>,
     pub advice: Vec<String>,
 }
 
@@ -315,10 +318,10 @@ pub enum ExplainTarget {
     Request(#[schemars(with = "Via<RequestId>")] RequestId),
     Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
     Wake(#[schemars(with = "Via<MessageRef>")] MessageRef),
-    Revocation(Rce<rtk_proto::RevocationId>),
+    Revocation(RevocationId),
     Device(#[schemars(with = "Via<DeviceId>")] DeviceId),
     Controller(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
-    Key(Rce<rtk_proto::ControllerKeyId>),
+    Key(ControllerKeyId),
     Link(#[schemars(with = "Via<LinkId>")] LinkId),
     Webhook(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
     Bridge(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
@@ -327,7 +330,7 @@ pub enum ExplainTarget {
     Locator(Rce<rtk_proto::Locator>),
     JoinRequest(#[schemars(with = "Via<RequestId>")] RequestId),
     Consent(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
-    Disclosure(Rce<rtk_proto::LedgerId>),
+    Disclosure(LedgerId),
     Bound(#[schemars(with = "Via<Param>")] Param),
 }
 /// Reuses the exact execution DTO. No second preflight argument grammar exists.

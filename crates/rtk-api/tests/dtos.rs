@@ -41,21 +41,14 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         text: "hello @member".into(),
         idempotency_key: RequestId::from_bytes([4; 16]),
         reply_to: Some(message),
-        quote: Some(
-            Rce::new(&rtk_proto::Quote {
-                excerpt: rtk_proto::Excerpt::Text("hello".into()),
-                excerpt_digest: [5; 32],
-            })
-            .unwrap(),
-        ),
-        mentions: vec![
-            Rce::new(&rtk_proto::Mention {
-                target: rtk_proto::MentionTarget::Principal(PrincipalId::from_bytes([6; 16])),
-                start: 6,
-                end: 13,
-            })
-            .unwrap(),
-        ],
+        quote: Some(QuoteInput {
+            excerpt: rtk_proto::Excerpt::Text("hello".into()),
+        }),
+        mentions: vec![rtk_proto::Mention {
+            target: rtk_proto::MentionTarget::Principal(PrincipalId::from_bytes([6; 16])),
+            start: 6,
+            end: 13,
+        }],
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::Normal,
@@ -106,7 +99,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
 
 #[test]
 fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() {
-    let metadata = rtk_proto::IngestRequest {
+    let metadata = SecretMetadataInput {
         space: message_ref().space,
         display_name: "service credential".into(),
         kind: SecretKind::Token,
@@ -116,8 +109,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
         recipients: vec![],
         value_len: 32,
     };
-    let record = Rce::new(&metadata).unwrap();
-    assert_eq!(record.decode().unwrap(), metadata);
+    let record = metadata;
     assert_request(Request::SecretPut(SecretPutRequest {
         metadata: record.clone(),
     }));
@@ -128,9 +120,6 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
             .decode_request(&serde_json::to_vec(&value).unwrap())
             .is_err()
     );
-    let mut malformed = record.as_bytes().to_vec();
-    malformed.push(0);
-    assert!(Rce::<rtk_proto::IngestRequest>::from_bytes(malformed).is_err());
 }
 
 #[test]
@@ -142,10 +131,10 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
         ExplainTarget::Request(request),
         ExplainTarget::Message(message_ref()),
         ExplainTarget::Wake(message_ref()),
-        ExplainTarget::Revocation(Rce::new(&rtk_proto::RevocationId::from_bytes([4; 16])).unwrap()),
+        ExplainTarget::Revocation(RevocationId([4; 16])),
         ExplainTarget::Device(DeviceId::from_bytes([5; 16])),
         ExplainTarget::Controller(principal),
-        ExplainTarget::Key(Rce::new(&rtk_proto::ControllerKeyId::from_bytes([6; 32])).unwrap()),
+        ExplainTarget::Key(ControllerKeyId([6; 32])),
         ExplainTarget::Link(LinkId::from_bytes([7; 16])),
         ExplainTarget::Webhook(registration),
         ExplainTarget::Bridge(registration),
@@ -160,7 +149,7 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
         ),
         ExplainTarget::JoinRequest(request),
         ExplainTarget::Consent(principal),
-        ExplainTarget::Disclosure(Rce::new(&rtk_proto::LedgerId::from_bytes([10; 16])).unwrap()),
+        ExplainTarget::Disclosure(LedgerId([10; 16])),
         ExplainTarget::Bound(Param::QL),
     ];
     assert_eq!(targets.len(), 17);
@@ -197,7 +186,7 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
         approval_required: true,
         ceremony_required: true,
         unavailable: vec![],
-        template_policy: Some(Rce::new(&rtk_policy::SpaceTemplate::Team.policy()).unwrap()),
+        template_policy: Some(rtk_policy::SpaceTemplate::Team.policy()),
     };
     let response = ops::Preflight::response(Reply::Completed { result }).unwrap();
     let bytes = serde_json::to_vec(&response).unwrap();

@@ -10,7 +10,7 @@ pub const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum page size requested with `PageRequest`.
 pub const MAX_PAGE_ITEMS: u32 = 256;
 
-/// A canonical, non-secret protocol document transported as a JSON byte array.
+/// A canonical, non-secret protocol document transported as a padded RFC 4648 base64 string.
 /// This preserves the existing signed bytes and validators rather than defining
 /// another wire record. No Serialize implementation exists for secret values.
 pub struct Rce<T> {
@@ -23,6 +23,9 @@ impl<T: Serialize + DeserializeOwned> Rce<T> {
         Self::from_bytes(bytes)
     }
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, ApiError> {
+        if bytes.len() > MAX_BINARY_BYTES {
+            return Err(ApiError::new(ErrorKind::SizeLimit));
+        }
         rtk_codec::from_slice::<T>(&bytes).map_err(|_| ApiError::new(ErrorKind::InvalidInput))?;
         Ok(Self {
             bytes,
@@ -60,40 +63,54 @@ impl<T> PartialEq for Rce<T> {
 impl<T> Eq for Rce<T> {}
 impl<T> Serialize for Rce<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.bytes.serialize(serializer)
+        base64_bytes::serialize(&self.bytes, serializer)
     }
 }
 impl<'de, T: Serialize + DeserializeOwned> Deserialize<'de> for Rce<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::from_bytes(Vec::<u8>::deserialize(d)?).map_err(serde::de::Error::custom)
+        Self::from_bytes(base64_bytes::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 impl<T> JsonSchema for Rce<T> {
     fn schema_name() -> Cow<'static, str> {
-        format!(
-            "Rce_{}",
-            std::any::type_name::<T>().replace([':', '<', '>', ' ', ','], "_")
-        )
-        .into()
+        "Rce".into()
     }
     fn schema_id() -> Cow<'static, str> {
-        format!("rtk-api::Rce<{}>", std::any::type_name::<T>()).into()
+        "rtk-api:Rce".into()
     }
     fn json_schema(g: &mut SchemaGenerator) -> Schema {
-        let mut schema = Vec::<u8>::json_schema(g);
-        schema.insert(
-            "description".into(),
-            format!(
-                "Canonical RCE bytes of {}; validated by rtk-codec on decode.",
-                std::any::type_name::<T>()
-            )
-            .into(),
-        );
-        schema.insert(
-            "maxItems".into(),
-            rtk_codec::Limits::DEFAULT.max_size.into(),
-        );
+        let mut schema = base64_bytes::schema(g);
+        schema.insert("description".into(), "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.".into());
         schema
+    }
+}
+
+/// Binary payloads leave room for base64 and the surrounding 8 MiB JSON envelope.
+pub const MAX_BINARY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) mod base64_bytes {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if bytes.len() > MAX_BINARY_BYTES {
+            return Err(serde::ser::Error::custom("binary payload too large"));
+        }
+        s.serialize_str(&data_encoding::BASE64.encode(bytes))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        if text.len() > MAX_BINARY_BYTES.div_ceil(3) * 4 {
+            return Err(serde::de::Error::custom("binary payload too large"));
+        }
+        let bytes = data_encoding::BASE64
+            .decode(text.as_bytes())
+            .map_err(|_| serde::de::Error::custom("invalid padded base64"))?;
+        if bytes.len() > MAX_BINARY_BYTES {
+            return Err(serde::de::Error::custom("binary payload too large"));
+        }
+        Ok(bytes)
+    }
+    pub fn schema(_: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({"type":"string","contentEncoding":"base64", "maxLength":MAX_BINARY_BYTES.div_ceil(3)*4,
+            "pattern":"^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"})
     }
 }
 

@@ -324,6 +324,23 @@
           ],
           "type": "string"
         },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
         "Discoverability": {
           "enum": [
             "listed",
@@ -332,27 +349,47 @@
           ],
           "type": "string"
         },
-        "Rce_rtk_policy__templates__TemplatePolicy": {
-          "description": "Canonical RCE bytes of rtk_policy::templates::TemplatePolicy; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
         },
-        "Rce_rtk_types__model__RetentionClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::RetentionClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "JoinMode": {
+          "enum": [
+            "request-to-join",
+            "invite-only",
+            "auto-admit"
+          ],
+          "type": "string"
+        },
+        "RetentionClass": {
+          "description": "Durations in milliseconds; floor must not exceed ceiling.",
+          "properties": {
+            "ceiling": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "floor": {
+              "minimum": 0,
+              "type": "integer"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "floor",
+            "ceiling"
+          ],
+          "type": "object"
+        },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
         },
         "SpaceCreateRequest": {
           "additionalProperties": false,
@@ -370,7 +407,7 @@
             "policy": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_policy__templates__TemplatePolicy"
+                  "$ref": "#/$defs/TemplatePolicy"
                 },
                 {
                   "type": "null"
@@ -387,7 +424,7 @@
             "retention": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+                  "$ref": "#/$defs/RetentionClass"
                 },
                 {
                   "type": "null"
@@ -404,6 +441,156 @@
             "confidentiality",
             "discoverability",
             "required_capabilities"
+          ],
+          "type": "object"
+        },
+        "TemplateFloor": {
+          "properties": {
+            "max_separation": {
+              "$ref": "#/$defs/ControllerSeparation"
+            },
+            "min_controller_keys": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rights": {
+              "items": {
+                "$ref": "#/$defs/Right"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "rights",
+            "min_controller_keys",
+            "max_separation"
+          ],
+          "type": "object"
+        },
+        "TemplatePolicy": {
+          "properties": {
+            "agents_only": {
+              "type": "boolean"
+            },
+            "andon_pre_wired": {
+              "type": "boolean"
+            },
+            "anycast": {
+              "type": "boolean"
+            },
+            "approvals_on_e3": {
+              "type": "boolean"
+            },
+            "community_reporting": {
+              "default": false,
+              "type": "boolean"
+            },
+            "confidentiality": {
+              "$ref": "#/$defs/Confidentiality"
+            },
+            "contained_secret_named_only": {
+              "default": false,
+              "type": "boolean"
+            },
+            "discoverability": {
+              "$ref": "#/$defs/Discoverability"
+            },
+            "expansion_hold": {
+              "type": "boolean"
+            },
+            "floor": {
+              "$ref": "#/$defs/TemplateFloor"
+            },
+            "forum_feeds": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_reaction_ranking": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_search": {
+              "default": false,
+              "type": "boolean"
+            },
+            "history_none": {
+              "type": "boolean"
+            },
+            "incident_auditor": {
+              "type": "boolean"
+            },
+            "incident_retention_floor_days": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "join_mode": {
+              "$ref": "#/$defs/JoinMode"
+            },
+            "min_label": {
+              "$ref": "#/$defs/ConfidentialityLabel"
+            },
+            "min_s2_enforcement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnforcementClass"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "moderation": {
+              "default": false,
+              "type": "boolean"
+            },
+            "probationary_member_limit": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "publishers_only": {
+              "type": "boolean"
+            },
+            "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "swarm_budget": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "discoverability",
+            "confidentiality",
+            "join_mode",
+            "history_none",
+            "expansion_hold",
+            "agents_only",
+            "anycast",
+            "approvals_on_e3",
+            "publishers_only",
+            "incident_auditor",
+            "andon_pre_wired",
+            "min_label",
+            "floor"
           ],
           "type": "object"
         }
@@ -425,7 +612,7 @@
         "policy": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_policy__templates__TemplatePolicy"
+              "$ref": "#/$defs/TemplatePolicy"
             },
             {
               "type": "null"
@@ -442,7 +629,7 @@
         "retention": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+              "$ref": "#/$defs/RetentionClass"
             },
             {
               "type": "null"
@@ -602,6 +789,23 @@
           ],
           "type": "string"
         },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
         "Discoverability": {
           "enum": [
             "listed",
@@ -610,32 +814,52 @@
           ],
           "type": "string"
         },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "Generation": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
-        "Rce_rtk_policy__templates__TemplatePolicy": {
-          "description": "Canonical RCE bytes of rtk_policy::templates::TemplatePolicy; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "JoinMode": {
+          "enum": [
+            "request-to-join",
+            "invite-only",
+            "auto-admit"
+          ],
+          "type": "string"
         },
-        "Rce_rtk_types__model__RetentionClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::RetentionClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "RetentionClass": {
+          "description": "Durations in milliseconds; floor must not exceed ceiling.",
+          "properties": {
+            "ceiling": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "floor": {
+              "minimum": 0,
+              "type": "integer"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "floor",
+            "ceiling"
+          ],
+          "type": "object"
+        },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -671,7 +895,7 @@
             "policy": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_policy__templates__TemplatePolicy"
+                  "$ref": "#/$defs/TemplatePolicy"
                 },
                 {
                   "type": "null"
@@ -690,7 +914,7 @@
             "retention": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+                  "$ref": "#/$defs/RetentionClass"
                 },
                 {
                   "type": "null"
@@ -704,6 +928,156 @@
           "required": [
             "space",
             "if_generation"
+          ],
+          "type": "object"
+        },
+        "TemplateFloor": {
+          "properties": {
+            "max_separation": {
+              "$ref": "#/$defs/ControllerSeparation"
+            },
+            "min_controller_keys": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rights": {
+              "items": {
+                "$ref": "#/$defs/Right"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "rights",
+            "min_controller_keys",
+            "max_separation"
+          ],
+          "type": "object"
+        },
+        "TemplatePolicy": {
+          "properties": {
+            "agents_only": {
+              "type": "boolean"
+            },
+            "andon_pre_wired": {
+              "type": "boolean"
+            },
+            "anycast": {
+              "type": "boolean"
+            },
+            "approvals_on_e3": {
+              "type": "boolean"
+            },
+            "community_reporting": {
+              "default": false,
+              "type": "boolean"
+            },
+            "confidentiality": {
+              "$ref": "#/$defs/Confidentiality"
+            },
+            "contained_secret_named_only": {
+              "default": false,
+              "type": "boolean"
+            },
+            "discoverability": {
+              "$ref": "#/$defs/Discoverability"
+            },
+            "expansion_hold": {
+              "type": "boolean"
+            },
+            "floor": {
+              "$ref": "#/$defs/TemplateFloor"
+            },
+            "forum_feeds": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_reaction_ranking": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_search": {
+              "default": false,
+              "type": "boolean"
+            },
+            "history_none": {
+              "type": "boolean"
+            },
+            "incident_auditor": {
+              "type": "boolean"
+            },
+            "incident_retention_floor_days": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "join_mode": {
+              "$ref": "#/$defs/JoinMode"
+            },
+            "min_label": {
+              "$ref": "#/$defs/ConfidentialityLabel"
+            },
+            "min_s2_enforcement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnforcementClass"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "moderation": {
+              "default": false,
+              "type": "boolean"
+            },
+            "probationary_member_limit": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "publishers_only": {
+              "type": "boolean"
+            },
+            "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "swarm_budget": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "discoverability",
+            "confidentiality",
+            "join_mode",
+            "history_none",
+            "expansion_hold",
+            "agents_only",
+            "anycast",
+            "approvals_on_e3",
+            "publishers_only",
+            "incident_auditor",
+            "andon_pre_wired",
+            "min_label",
+            "floor"
           ],
           "type": "object"
         }
@@ -739,7 +1113,7 @@
         "policy": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_policy__templates__TemplatePolicy"
+              "$ref": "#/$defs/TemplatePolicy"
             },
             {
               "type": "null"
@@ -758,7 +1132,7 @@
         "retention": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+              "$ref": "#/$defs/RetentionClass"
             },
             {
               "type": "null"
@@ -942,11 +1316,36 @@
           ],
           "type": "string"
         },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
         "Discoverability": {
           "enum": [
             "listed",
             "unlisted",
             "private"
+          ],
+          "type": "string"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
           ],
           "type": "string"
         },
@@ -974,6 +1373,14 @@
           "pattern": "^header:[a-z2-7]{51}[aq]$",
           "type": "string"
         },
+        "JoinMode": {
+          "enum": [
+            "request-to-join",
+            "invite-only",
+            "auto-admit"
+          ],
+          "type": "string"
+        },
         "MessageRef": {
           "properties": {
             "header_digest": {
@@ -993,27 +1400,31 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_policy__templates__TemplatePolicy": {
-          "description": "Canonical RCE bytes of rtk_policy::templates::TemplatePolicy; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "RetentionClass": {
+          "description": "Durations in milliseconds; floor must not exceed ceiling.",
+          "properties": {
+            "ceiling": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "floor": {
+              "minimum": 0,
+              "type": "integer"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "floor",
+            "ceiling"
+          ],
+          "type": "object"
         },
-        "Rce_rtk_types__model__RetentionClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::RetentionClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
         },
         "Seq": {
           "format": "uint64",
@@ -1036,7 +1447,7 @@
             "policy": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_policy__templates__TemplatePolicy"
+                  "$ref": "#/$defs/TemplatePolicy"
                 },
                 {
                   "type": "null"
@@ -1053,7 +1464,7 @@
             "retention": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+                  "$ref": "#/$defs/RetentionClass"
                 },
                 {
                   "type": "null"
@@ -1076,6 +1487,156 @@
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "TemplateFloor": {
+          "properties": {
+            "max_separation": {
+              "$ref": "#/$defs/ControllerSeparation"
+            },
+            "min_controller_keys": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rights": {
+              "items": {
+                "$ref": "#/$defs/Right"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "rights",
+            "min_controller_keys",
+            "max_separation"
+          ],
+          "type": "object"
+        },
+        "TemplatePolicy": {
+          "properties": {
+            "agents_only": {
+              "type": "boolean"
+            },
+            "andon_pre_wired": {
+              "type": "boolean"
+            },
+            "anycast": {
+              "type": "boolean"
+            },
+            "approvals_on_e3": {
+              "type": "boolean"
+            },
+            "community_reporting": {
+              "default": false,
+              "type": "boolean"
+            },
+            "confidentiality": {
+              "$ref": "#/$defs/Confidentiality"
+            },
+            "contained_secret_named_only": {
+              "default": false,
+              "type": "boolean"
+            },
+            "discoverability": {
+              "$ref": "#/$defs/Discoverability"
+            },
+            "expansion_hold": {
+              "type": "boolean"
+            },
+            "floor": {
+              "$ref": "#/$defs/TemplateFloor"
+            },
+            "forum_feeds": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_reaction_ranking": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_search": {
+              "default": false,
+              "type": "boolean"
+            },
+            "history_none": {
+              "type": "boolean"
+            },
+            "incident_auditor": {
+              "type": "boolean"
+            },
+            "incident_retention_floor_days": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "join_mode": {
+              "$ref": "#/$defs/JoinMode"
+            },
+            "min_label": {
+              "$ref": "#/$defs/ConfidentialityLabel"
+            },
+            "min_s2_enforcement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnforcementClass"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "moderation": {
+              "default": false,
+              "type": "boolean"
+            },
+            "probationary_member_limit": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "publishers_only": {
+              "type": "boolean"
+            },
+            "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "swarm_budget": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "discoverability",
+            "confidentiality",
+            "join_mode",
+            "history_none",
+            "expansion_hold",
+            "agents_only",
+            "anycast",
+            "approvals_on_e3",
+            "publishers_only",
+            "incident_auditor",
+            "andon_pre_wired",
+            "min_label",
+            "floor"
+          ],
+          "type": "object"
         }
       },
       "$id": "urn:ratatoskr:cli.json.space.fork:request",
@@ -1108,16 +1669,26 @@
     "description": "Create a thread with a sealed title.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_types__model__RetentionClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::RetentionClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "RetentionClass": {
+          "description": "Durations in milliseconds; floor must not exceed ceiling.",
+          "properties": {
+            "ceiling": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "floor": {
+              "minimum": 0,
+              "type": "integer"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "floor",
+            "ceiling"
+          ],
+          "type": "object"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -1130,7 +1701,7 @@
             "retention": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+                  "$ref": "#/$defs/RetentionClass"
                 },
                 {
                   "type": "null"
@@ -1159,7 +1730,7 @@
         "retention": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+              "$ref": "#/$defs/RetentionClass"
             },
             {
               "type": "null"
@@ -1448,6 +2019,23 @@
           ],
           "type": "string"
         },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
         "Discoverability": {
           "enum": [
             "listed",
@@ -1456,27 +2044,47 @@
           ],
           "type": "string"
         },
-        "Rce_rtk_policy__templates__TemplatePolicy": {
-          "description": "Canonical RCE bytes of rtk_policy::templates::TemplatePolicy; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
         },
-        "Rce_rtk_types__model__RetentionClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::RetentionClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "JoinMode": {
+          "enum": [
+            "request-to-join",
+            "invite-only",
+            "auto-admit"
+          ],
+          "type": "string"
+        },
+        "RetentionClass": {
+          "description": "Durations in milliseconds; floor must not exceed ceiling.",
+          "properties": {
+            "ceiling": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "floor": {
+              "minimum": 0,
+              "type": "integer"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "floor",
+            "ceiling"
+          ],
+          "type": "object"
+        },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
         },
         "SpaceCreateRequest": {
           "additionalProperties": false,
@@ -1494,7 +2102,7 @@
             "policy": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_policy__templates__TemplatePolicy"
+                  "$ref": "#/$defs/TemplatePolicy"
                 },
                 {
                   "type": "null"
@@ -1511,7 +2119,7 @@
             "retention": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+                  "$ref": "#/$defs/RetentionClass"
                 },
                 {
                   "type": "null"
@@ -1541,6 +2149,156 @@
           },
           "required": [
             "create"
+          ],
+          "type": "object"
+        },
+        "TemplateFloor": {
+          "properties": {
+            "max_separation": {
+              "$ref": "#/$defs/ControllerSeparation"
+            },
+            "min_controller_keys": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rights": {
+              "items": {
+                "$ref": "#/$defs/Right"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "rights",
+            "min_controller_keys",
+            "max_separation"
+          ],
+          "type": "object"
+        },
+        "TemplatePolicy": {
+          "properties": {
+            "agents_only": {
+              "type": "boolean"
+            },
+            "andon_pre_wired": {
+              "type": "boolean"
+            },
+            "anycast": {
+              "type": "boolean"
+            },
+            "approvals_on_e3": {
+              "type": "boolean"
+            },
+            "community_reporting": {
+              "default": false,
+              "type": "boolean"
+            },
+            "confidentiality": {
+              "$ref": "#/$defs/Confidentiality"
+            },
+            "contained_secret_named_only": {
+              "default": false,
+              "type": "boolean"
+            },
+            "discoverability": {
+              "$ref": "#/$defs/Discoverability"
+            },
+            "expansion_hold": {
+              "type": "boolean"
+            },
+            "floor": {
+              "$ref": "#/$defs/TemplateFloor"
+            },
+            "forum_feeds": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_reaction_ranking": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_search": {
+              "default": false,
+              "type": "boolean"
+            },
+            "history_none": {
+              "type": "boolean"
+            },
+            "incident_auditor": {
+              "type": "boolean"
+            },
+            "incident_retention_floor_days": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "join_mode": {
+              "$ref": "#/$defs/JoinMode"
+            },
+            "min_label": {
+              "$ref": "#/$defs/ConfidentialityLabel"
+            },
+            "min_s2_enforcement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnforcementClass"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "moderation": {
+              "default": false,
+              "type": "boolean"
+            },
+            "probationary_member_limit": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "publishers_only": {
+              "type": "boolean"
+            },
+            "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "swarm_budget": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "discoverability",
+            "confidentiality",
+            "join_mode",
+            "history_none",
+            "expansion_hold",
+            "agents_only",
+            "anycast",
+            "approvals_on_e3",
+            "publishers_only",
+            "incident_auditor",
+            "andon_pre_wired",
+            "min_label",
+            "floor"
           ],
           "type": "object"
         }
@@ -1699,7 +2457,7 @@
           "description": "Request space admission, including signed consent; no bearer in a URL.",
           "properties": {
             "consent": {
-              "$ref": "#/$defs/Rce_rtk_proto__identity__JoinConsent"
+              "$ref": "#/$defs/Rce"
             },
             "introduction": {
               "anyOf": [
@@ -1740,16 +2498,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__identity__JoinConsent": {
-          "description": "Canonical RCE bytes of rtk_proto::identity::JoinConsent; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "Seq": {
           "format": "uint64",
@@ -1767,7 +2521,7 @@
       "description": "Request space admission, including signed consent; no bearer in a URL.",
       "properties": {
         "consent": {
-          "$ref": "#/$defs/Rce_rtk_proto__identity__JoinConsent"
+          "$ref": "#/$defs/Rce"
         },
         "introduction": {
           "anyOf": [
@@ -1899,13 +2653,10 @@
               "additionalProperties": false,
               "properties": {
                 "data": {
-                  "items": {
-                    "format": "uint8",
-                    "maximum": 255,
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "type": "array"
+                  "contentEncoding": "base64",
+                  "maxLength": 5592408,
+                  "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+                  "type": "string"
                 },
                 "kind": {
                   "const": "inline",
@@ -1960,9 +2711,226 @@
             }
           ]
         },
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "DerivativePolicy": {
+          "properties": {
+            "bridge_platforms": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "cross_post": {
+              "$ref": "#/$defs/DerivativeValue"
+            },
+            "project": {
+              "$ref": "#/$defs/DerivativeValue"
+            },
+            "quote": {
+              "$ref": "#/$defs/DerivativeValue"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/DerivativeValue"
+            },
+            "webhook": {
+              "$ref": "#/$defs/DerivativeValue"
+            }
+          },
+          "required": [
+            "quote",
+            "cross_post",
+            "snapshot",
+            "webhook",
+            "project",
+            "bridge_platforms"
+          ],
+          "type": "object"
+        },
+        "DerivativeValue": {
+          "enum": [
+            "deny",
+            "within-space",
+            "allow"
+          ],
+          "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "Excerpt": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "secret-handle": {
+                  "$ref": "#/$defs/SecretHandleId"
+                }
+              },
+              "required": [
+                "secret-handle"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "HeaderDigest": {
           "pattern": "^header:[a-z2-7]{51}[aq]$",
           "type": "string"
+        },
+        "Mention": {
+          "properties": {
+            "end": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "start": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "target": {
+              "$ref": "#/$defs/MentionTarget"
+            }
+          },
+          "required": [
+            "target",
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        "MentionTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "role": {
+                  "properties": {
+                    "membership_epoch": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "role": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "membership_epoch"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "role"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "MessageRef": {
           "properties": {
@@ -1994,19 +2962,18 @@
               "type": "array"
             },
             "burn": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Rce_rtk_types__model__BurnClass"
-                },
-                {
-                  "type": "null"
-                }
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": [
+                "array",
+                "null"
               ]
             },
             "derivative_policy": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__consent__DerivativePolicy"
+                  "$ref": "#/$defs/DerivativePolicy"
                 },
                 {
                   "type": "null"
@@ -2018,14 +2985,14 @@
             },
             "mentions": {
               "items": {
-                "$ref": "#/$defs/Rce_rtk_proto__body__Mention"
+                "$ref": "#/$defs/Mention"
               },
               "type": "array"
             },
             "quote": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__body__Quote"
+                  "$ref": "#/$defs/QuoteInput"
                 },
                 {
                   "type": "null"
@@ -2034,7 +3001,7 @@
             },
             "refs": {
               "items": {
-                "$ref": "#/$defs/Rce_rtk_proto__body__Locator"
+                "$ref": "#/$defs/Rce"
               },
               "type": "array"
             },
@@ -2051,7 +3018,7 @@
             "retention": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+                  "$ref": "#/$defs/RetentionClass"
                 },
                 {
                   "type": "null"
@@ -2100,74 +3067,52 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "Rce_rtk_proto__body__Locator": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Locator; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "QuoteInput": {
+          "additionalProperties": false,
+          "properties": {
+            "excerpt": {
+              "$ref": "#/$defs/Excerpt"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "excerpt"
+          ],
+          "type": "object"
         },
-        "Rce_rtk_proto__body__Mention": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Mention; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__body__Quote": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Quote; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__consent__DerivativePolicy": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::DerivativePolicy; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_types__model__BurnClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::BurnClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_types__model__RetentionClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::RetentionClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RetentionClass": {
+          "description": "Durations in milliseconds; floor must not exceed ceiling.",
+          "properties": {
+            "ceiling": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "floor": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "floor",
+            "ceiling"
+          ],
+          "type": "object"
+        },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "Seq": {
@@ -2182,6 +3127,11 @@
         "ThreadId": {
           "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "WakeLevel": {
           "enum": [
@@ -2205,19 +3155,18 @@
           "type": "array"
         },
         "burn": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Rce_rtk_types__model__BurnClass"
-            },
-            {
-              "type": "null"
-            }
+          "items": {
+            "$ref": "#/$defs/BurnTrigger"
+          },
+          "type": [
+            "array",
+            "null"
           ]
         },
         "derivative_policy": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__DerivativePolicy"
+              "$ref": "#/$defs/DerivativePolicy"
             },
             {
               "type": "null"
@@ -2229,14 +3178,14 @@
         },
         "mentions": {
           "items": {
-            "$ref": "#/$defs/Rce_rtk_proto__body__Mention"
+            "$ref": "#/$defs/Mention"
           },
           "type": "array"
         },
         "quote": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_proto__body__Quote"
+              "$ref": "#/$defs/QuoteInput"
             },
             {
               "type": "null"
@@ -2245,7 +3194,7 @@
         },
         "refs": {
           "items": {
-            "$ref": "#/$defs/Rce_rtk_proto__body__Locator"
+            "$ref": "#/$defs/Rce"
           },
           "type": "array"
         },
@@ -2262,7 +3211,7 @@
         "retention": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+              "$ref": "#/$defs/RetentionClass"
             },
             {
               "type": "null"
@@ -3074,16 +4023,12 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "Rce_rtk_proto__header__CapabilityRef": {
-          "description": "Canonical RCE bytes of rtk_proto::header::CapabilityRef; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
@@ -3097,7 +4042,7 @@
             "capability_ref": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+                  "$ref": "#/$defs/Rce"
                 },
                 {
                   "type": "null"
@@ -3187,7 +4132,7 @@
         "capability_ref": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+              "$ref": "#/$defs/Rce"
             },
             {
               "type": "null"
@@ -3372,7 +4317,7 @@
           "properties": {
             "evidence": {
               "items": {
-                "$ref": "#/$defs/Rce_rtk_delivery__request__AcceptanceEvidence"
+                "$ref": "#/$defs/EvidenceRef"
               },
               "type": "array"
             },
@@ -3394,20 +4339,117 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_delivery__request__AcceptanceEvidence": {
-          "description": "Canonical RCE bytes of rtk_delivery::request::AcceptanceEvidence; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "EvidenceRef": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "message",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/MessageRef"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "artifact-hash",
+                  "type": "string"
+                },
+                "value": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "locator",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/Rce"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "test-output",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/MessageRef"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -3421,7 +4463,7 @@
       "properties": {
         "evidence": {
           "items": {
-            "$ref": "#/$defs/Rce_rtk_delivery__request__AcceptanceEvidence"
+            "$ref": "#/$defs/EvidenceRef"
           },
           "type": "array"
         },
@@ -3458,7 +4500,7 @@
           "properties": {
             "evidence": {
               "items": {
-                "$ref": "#/$defs/Rce_rtk_delivery__request__AcceptanceEvidence"
+                "$ref": "#/$defs/EvidenceRef"
               },
               "type": "array"
             },
@@ -3480,20 +4522,117 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_delivery__request__AcceptanceEvidence": {
-          "description": "Canonical RCE bytes of rtk_delivery::request::AcceptanceEvidence; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "EvidenceRef": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "message",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/MessageRef"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "artifact-hash",
+                  "type": "string"
+                },
+                "value": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "locator",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/Rce"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "test-output",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/MessageRef"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -3507,7 +4646,7 @@
       "properties": {
         "evidence": {
           "items": {
-            "$ref": "#/$defs/Rce_rtk_delivery__request__AcceptanceEvidence"
+            "$ref": "#/$defs/EvidenceRef"
           },
           "type": "array"
         },
@@ -3867,16 +5006,198 @@
           "minimum": 0,
           "type": "integer"
         },
-        "Rce_rtk_proto__body__ResultPayload": {
-          "description": "Canonical RCE bytes of rtk_proto::body::ResultPayload; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "Outcome": {
+          "anyOf": [
+            {
+              "maxLength": 152,
+              "pattern": "^unsupported-requirement:[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^unsupported-requirement:[a-z]$",
+              "type": "string"
+            },
+            {
+              "maxLength": 149,
+              "pattern": "^capability-withdrawn:[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^capability-withdrawn:[a-z]$",
+              "type": "string"
+            },
+            {
+              "maxLength": 87,
+              "pattern": "^prohibited-combination:[A-Za-z0-9._-]{1,64}$",
+              "type": "string"
+            },
+            {
+              "enum": [
+                "bound-violated:M",
+                "bound-violated:N_import",
+                "bound-violated:N_try",
+                "bound-violated:Q_L",
+                "bound-violated:acceptance-deadline",
+                "bound-violated:airlock-window",
+                "bound-violated:argon2id-memory",
+                "bound-violated:argon2id-passes",
+                "bound-violated:backup-retention",
+                "bound-violated:bundle-max-items",
+                "bound-violated:bundle-max-qr-parts",
+                "bound-violated:bundle-max-size",
+                "bound-violated:bundle-reassembly-timeout",
+                "bound-violated:burn-ceiling",
+                "bound-violated:burn-sync-max-staleness",
+                "bound-violated:capability-token-lifetime",
+                "bound-violated:capability-token-lifetime-sensitive",
+                "bound-violated:challenge-reverify-interval",
+                "bound-violated:challenge-reverify-lead",
+                "bound-violated:consent-freshness",
+                "bound-violated:controller-objection-window",
+                "bound-violated:dedup-retention",
+                "bound-violated:dispute-window",
+                "bound-violated:egress-event-max-size",
+                "bound-violated:external-key-role-binding-lifetime",
+                "bound-violated:external-key-status-polling",
+                "bound-violated:gate-minted-authority-lifetime",
+                "bound-violated:ingest-ack-deadline",
+                "bound-violated:ingest-body-max-size",
+                "bound-violated:kt-max-staleness",
+                "bound-violated:kt-witness-k",
+                "bound-violated:kt-witness-n",
+                "bound-violated:ledger-detail-retention",
+                "bound-violated:link-l0-lifetime",
+                "bound-violated:link-l1-lifetime",
+                "bound-violated:link-l2-lifetime",
+                "bound-violated:link-l3-lifetime",
+                "bound-violated:max-auto-reply-depth",
+                "bound-violated:orp-monitor-cadence",
+                "bound-violated:passphrase-entropy",
+                "bound-violated:ping-max-size",
+                "bound-violated:redrive-window",
+                "bound-violated:response-body-read-max",
+                "bound-violated:retry-backoff-base",
+                "bound-violated:retry-backoff-cap",
+                "bound-violated:retry-horizon",
+                "bound-violated:revocation-feed-freshness",
+                "bound-violated:secret-use-rate",
+                "bound-violated:signature-freshness",
+                "bound-violated:sink-url-max-length",
+                "bound-violated:ticket-lifetime",
+                "bound-violated:twin-comparison-coverage",
+                "bound-violated:twin-gate-reissue",
+                "bound-violated:unevidenced-live-values-per-slot",
+                "bound-violated:unverified-depth-auto-replies",
+                "bound-violated:v-quorum",
+                "bound-violated:webhook-attempt-deadline",
+                "bound-violated:webhook-connect-deadline",
+                "broker-record-regressed",
+                "budget-denied",
+                "budget-unboundable",
+                "bundle-stale",
+                "burn-conflicts-acceptance-contract",
+                "burn-conflicts-retention-floor",
+                "burned-before-delivery",
+                "capability-absent",
+                "cas-conflict",
+                "cell-would-seal",
+                "ceremony-required",
+                "declined-by-executor",
+                "declined-by-recipient-policy",
+                "decrypt-failed",
+                "dependency-burned",
+                "dependency-missing",
+                "device-duplicate",
+                "durably-queued",
+                "epoch-stale",
+                "expired-unacknowledged",
+                "expired-undelivered",
+                "expired-unmet",
+                "extension-budget-exceeded:concurrency",
+                "extension-budget-exceeded:external-requests",
+                "extension-budget-exceeded:fuel",
+                "extension-budget-exceeded:handles",
+                "extension-budget-exceeded:host-allocation",
+                "extension-budget-exceeded:linear-memory",
+                "extension-budget-exceeded:output",
+                "extension-budget-exceeded:wall-clock",
+                "failed",
+                "fenced",
+                "fired",
+                "handle-retired",
+                "handle-unavailable",
+                "header-mismatch",
+                "imported, pending-activation",
+                "issuance-aborted",
+                "journal-unavailable",
+                "leave-pending",
+                "malformed",
+                "mention-unresolved",
+                "no-willing-executor",
+                "not-admitted",
+                "not-found",
+                "not-notified: recipient-policy",
+                "not-visible",
+                "offline-stale",
+                "outcome-unknown",
+                "outcome-unknown: evidence-gap",
+                "overloaded",
+                "policy-denied",
+                "policy-input-stale",
+                "policy-stale: sync required",
+                "quote-denied-by-author",
+                "quote-hidden: sync-required",
+                "quote-not-in-target",
+                "quote-weakens-class",
+                "secret-budget-exhausted",
+                "secret-budget-unreachable",
+                "secret-budget-zero-veiled-refused",
+                "secret-use-denied",
+                "secret-use-denied: outside adapter",
+                "separation-required",
+                "signature-invalid",
+                "target-burned",
+                "target-mismatch",
+                "target-unavailable",
+                "timed-out (state unknown)",
+                "twin-not-distinct",
+                "twin-not-independent",
+                "unknown",
+                "unregistered-target",
+                "unsupported-for-reach-class",
+                "unsupported-for-recipient",
+                "unsupported-requirement",
+                "valid, not delivered",
+                "view-consumed-unconfirmed",
+                "wake-denied",
+                "wake-denied: no-right",
+                "wake-denied: rate-limit",
+                "wake-denied: recipient-policy",
+                "wake-downgraded",
+                "wake-downgraded: no-right",
+                "wake-downgraded: rate-limit",
+                "wake-downgraded: recipient-policy",
+                "withheld"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ResultInput": {
+          "additionalProperties": false,
+          "properties": {
+            "output": {
+              "description": "Validated against the submitted operation's result schema before canonical encoding."
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "status": {
+              "$ref": "#/$defs/ResultStatus"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "request",
+            "status",
+            "output"
+          ],
+          "type": "object"
         },
         "ResultRequest": {
           "additionalProperties": false,
@@ -3886,7 +5207,7 @@
               "$ref": "#/$defs/Generation"
             },
             "result": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__ResultPayload"
+              "$ref": "#/$defs/ResultInput"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -3898,6 +5219,28 @@
             "result"
           ],
           "type": "object"
+        },
+        "ResultStatus": {
+          "oneOf": [
+            {
+              "enum": [
+                "completed"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "failed": {
+                  "$ref": "#/$defs/Outcome"
+                }
+              },
+              "required": [
+                "failed"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -3913,7 +5256,7 @@
           "$ref": "#/$defs/Generation"
         },
         "result": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__ResultPayload"
+          "$ref": "#/$defs/ResultInput"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -3941,7 +5284,7 @@
           "properties": {
             "evidence": {
               "items": {
-                "$ref": "#/$defs/Rce_rtk_delivery__request__AcceptanceEvidence"
+                "$ref": "#/$defs/EvidenceRef"
               },
               "type": "array"
             },
@@ -3959,20 +5302,117 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_delivery__request__AcceptanceEvidence": {
-          "description": "Canonical RCE bytes of rtk_delivery::request::AcceptanceEvidence; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "EvidenceRef": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "message",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/MessageRef"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "artifact-hash",
+                  "type": "string"
+                },
+                "value": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "locator",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/Rce"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "test-output",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/MessageRef"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -3986,7 +5426,7 @@
       "properties": {
         "evidence": {
           "items": {
-            "$ref": "#/$defs/Rce_rtk_delivery__request__AcceptanceEvidence"
+            "$ref": "#/$defs/EvidenceRef"
           },
           "type": "array"
         },
@@ -4020,7 +5460,7 @@
             "approval": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__approval__Approval_"
+                  "$ref": "#/$defs/Rce"
                 },
                 {
                   "type": "null"
@@ -4040,16 +5480,12 @@
           "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "Rce_rtk_proto__sign__Signed_rtk_proto__approval__Approval_": {
-          "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::approval::Approval>; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.approve:request",
@@ -4060,7 +5496,7 @@
         "approval": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__approval__Approval_"
+              "$ref": "#/$defs/Rce"
             },
             {
               "type": "null"
@@ -4092,7 +5528,7 @@
             "confirmation": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__ceremony__CeremonyConfirmation_"
+                  "$ref": "#/$defs/Rce"
                 },
                 {
                   "type": "null"
@@ -4112,16 +5548,12 @@
           "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "Rce_rtk_proto__sign__Signed_rtk_proto__ceremony__CeremonyConfirmation_": {
-          "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::ceremony::CeremonyConfirmation>; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.confirm:request",
@@ -4132,7 +5564,7 @@
         "confirmation": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__ceremony__CeremonyConfirmation_"
+              "$ref": "#/$defs/Rce"
             },
             {
               "type": "null"
@@ -4198,23 +5630,19 @@
     "description": "Record confirmed-done, confirmed-not-done or abandoned in the canonical signed record.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_proto__sign__Signed_rtk_proto__effect__ReconciliationRecord_": {
-          "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::effect::ReconciliationRecord>; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "ReconcileRequest": {
           "additionalProperties": false,
           "description": "Resolve an ambiguous attempt through the canonical signed reconciliation record.",
           "properties": {
             "record": {
-              "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__effect__ReconciliationRecord_"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -4229,7 +5657,7 @@
       "description": "Resolve an ambiguous attempt through the canonical signed reconciliation record.",
       "properties": {
         "record": {
-          "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__effect__ReconciliationRecord_"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -4246,23 +5674,50 @@
     "description": "Send an informational reaction with no authority or wake.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_proto__body__Reaction": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Reaction; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Reaction": {
+          "properties": {
+            "target": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "token": {
+              "$ref": "#/$defs/ReactionToken"
+            }
+          },
+          "required": [
+            "target",
+            "token"
+          ],
+          "type": "object"
         },
         "ReactionRequest": {
           "additionalProperties": false,
           "description": "Canonical reaction; never carries operation authority.",
           "properties": {
             "reaction": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__Reaction"
+              "$ref": "#/$defs/Reaction"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -4273,6 +5728,22 @@
             "reaction"
           ],
           "type": "object"
+        },
+        "ReactionToken": {
+          "enum": [
+            "agree",
+            "disagree",
+            "seen",
+            "done",
+            "question",
+            "thanks"
+          ],
+          "type": "string"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -4285,7 +5756,7 @@
       "description": "Canonical reaction; never carries operation authority.",
       "properties": {
         "reaction": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__Reaction"
+          "$ref": "#/$defs/Reaction"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -4306,12 +5777,27 @@
     "description": "Report sealed progress on a request.",
     "inputSchema": {
       "$defs": {
+        "ProgressPayload": {
+          "properties": {
+            "note": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            }
+          },
+          "required": [
+            "request",
+            "note"
+          ],
+          "type": "object"
+        },
         "ProgressRequest": {
           "additionalProperties": false,
           "description": "Progress on a request; sealed content only.",
           "properties": {
             "progress": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__ProgressPayload"
+              "$ref": "#/$defs/ProgressPayload"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -4323,16 +5809,9 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__body__ProgressPayload": {
-          "description": "Canonical RCE bytes of rtk_proto::body::ProgressPayload; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -4345,7 +5824,7 @@
       "description": "Progress on a request; sealed content only.",
       "properties": {
         "progress": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__ProgressPayload"
+          "$ref": "#/$defs/ProgressPayload"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -4366,6 +5845,11 @@
     "description": "Explain an authorized item and optionally render Mermaid locally.",
     "inputSchema": {
       "$defs": {
+        "ControllerKeyId": {
+          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
         "DeviceId": {
           "pattern": "^device:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -4444,7 +5928,7 @@
               "additionalProperties": false,
               "properties": {
                 "id": {
-                  "$ref": "#/$defs/Rce_rtk_proto__ids__RevocationId"
+                  "$ref": "#/$defs/RevocationId"
                 },
                 "kind": {
                   "const": "revocation",
@@ -4495,7 +5979,7 @@
               "additionalProperties": false,
               "properties": {
                 "id": {
-                  "$ref": "#/$defs/Rce_rtk_proto__ids__ControllerKeyId"
+                  "$ref": "#/$defs/ControllerKeyId"
                 },
                 "kind": {
                   "const": "key",
@@ -4597,7 +6081,7 @@
               "additionalProperties": false,
               "properties": {
                 "id": {
-                  "$ref": "#/$defs/Rce_rtk_proto__body__Locator"
+                  "$ref": "#/$defs/Rce"
                 },
                 "kind": {
                   "const": "locator",
@@ -4648,7 +6132,7 @@
               "additionalProperties": false,
               "properties": {
                 "id": {
-                  "$ref": "#/$defs/Rce_rtk_proto__ids__LedgerId"
+                  "$ref": "#/$defs/LedgerId"
                 },
                 "kind": {
                   "const": "disclosure",
@@ -4682,6 +6166,11 @@
         },
         "HeaderDigest": {
           "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "LedgerId": {
+          "description": "Lowercase hexadecimal text for the protocol's 16-byte LedgerId.",
+          "pattern": "^[0-9a-f]{32}$",
           "type": "string"
         },
         "LinkId": {
@@ -4774,49 +6263,12 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "Rce_rtk_proto__body__Locator": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Locator; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__ids__ControllerKeyId": {
-          "description": "Canonical RCE bytes of rtk_proto::ids::ControllerKeyId; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__ids__LedgerId": {
-          "description": "Canonical RCE bytes of rtk_proto::ids::LedgerId; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__ids__RevocationId": {
-          "description": "Canonical RCE bytes of rtk_proto::ids::RevocationId; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "RegistrationId": {
           "pattern": "^registration:[a-z2-7]{25}[aeimquy4]$",
@@ -4824,6 +6276,11 @@
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RevocationId": {
+          "description": "Lowercase hexadecimal text for the protocol's 16-byte RevocationId.",
+          "pattern": "^[0-9a-f]{32}$",
           "type": "string"
         },
         "SecretHandleId": {
@@ -4895,13 +6352,10 @@
               "additionalProperties": false,
               "properties": {
                 "data": {
-                  "items": {
-                    "format": "uint8",
-                    "maximum": 255,
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "type": "array"
+                  "contentEncoding": "base64",
+                  "maxLength": 5592408,
+                  "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+                  "type": "string"
                 },
                 "kind": {
                   "const": "inline",
@@ -5010,6 +6464,82 @@
             "relay-sealed"
           ]
         },
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
@@ -5020,6 +6550,66 @@
           "enum": [
             "sealed",
             "transparent"
+          ],
+          "type": "string"
+        },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
+        "DerivativePolicy": {
+          "properties": {
+            "bridge_platforms": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "cross_post": {
+              "$ref": "#/$defs/DerivativeValue"
+            },
+            "project": {
+              "$ref": "#/$defs/DerivativeValue"
+            },
+            "quote": {
+              "$ref": "#/$defs/DerivativeValue"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/DerivativeValue"
+            },
+            "webhook": {
+              "$ref": "#/$defs/DerivativeValue"
+            }
+          },
+          "required": [
+            "quote",
+            "cross_post",
+            "snapshot",
+            "webhook",
+            "project",
+            "bridge_platforms"
+          ],
+          "type": "object"
+        },
+        "DerivativeValue": {
+          "enum": [
+            "deny",
+            "within-space",
+            "allow"
           ],
           "type": "string"
         },
@@ -5063,6 +6653,42 @@
           ],
           "type": "string"
         },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
+        "Excerpt": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "secret-handle": {
+                  "$ref": "#/$defs/SecretHandleId"
+                }
+              },
+              "required": [
+                "secret-handle"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "ExternalEffectScope": {
           "enum": [
             "notify",
@@ -5075,6 +6701,15 @@
         },
         "HeaderDigest": {
           "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "IngestOrigin": {
+          "enum": [
+            "generate",
+            "exchange",
+            "import",
+            "import-from-device"
+          ],
           "type": "string"
         },
         "IngestPlacement": {
@@ -5114,6 +6749,14 @@
             "domain"
           ],
           "type": "object"
+        },
+        "JoinMode": {
+          "enum": [
+            "request-to-join",
+            "invite-only",
+            "auto-admit"
+          ],
+          "type": "string"
         },
         "LinkCreateRequest": {
           "additionalProperties": false,
@@ -5195,6 +6838,71 @@
             "enroll"
           ]
         },
+        "Mention": {
+          "properties": {
+            "end": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "start": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "target": {
+              "$ref": "#/$defs/MentionTarget"
+            }
+          },
+          "required": [
+            "target",
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        "MentionTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "role": {
+                  "properties": {
+                    "membership_epoch": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "role": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "membership_epoch"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "role"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "MessageRef": {
           "properties": {
             "header_digest": {
@@ -5225,19 +6933,18 @@
               "type": "array"
             },
             "burn": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Rce_rtk_types__model__BurnClass"
-                },
-                {
-                  "type": "null"
-                }
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": [
+                "array",
+                "null"
               ]
             },
             "derivative_policy": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__consent__DerivativePolicy"
+                  "$ref": "#/$defs/DerivativePolicy"
                 },
                 {
                   "type": "null"
@@ -5249,14 +6956,14 @@
             },
             "mentions": {
               "items": {
-                "$ref": "#/$defs/Rce_rtk_proto__body__Mention"
+                "$ref": "#/$defs/Mention"
               },
               "type": "array"
             },
             "quote": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__body__Quote"
+                  "$ref": "#/$defs/QuoteInput"
                 },
                 {
                   "type": "null"
@@ -5265,7 +6972,7 @@
             },
             "refs": {
               "items": {
-                "$ref": "#/$defs/Rce_rtk_proto__body__Locator"
+                "$ref": "#/$defs/Rce"
               },
               "type": "array"
             },
@@ -5282,7 +6989,7 @@
             "retention": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+                  "$ref": "#/$defs/RetentionClass"
                 },
                 {
                   "type": "null"
@@ -5594,104 +7301,24 @@
           "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "Rce_rtk_policy__templates__TemplatePolicy": {
-          "description": "Canonical RCE bytes of rtk_policy::templates::TemplatePolicy; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "QuoteInput": {
+          "additionalProperties": false,
+          "properties": {
+            "excerpt": {
+              "$ref": "#/$defs/Excerpt"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "excerpt"
+          ],
+          "type": "object"
         },
-        "Rce_rtk_proto__body__Locator": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Locator; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__body__Mention": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Mention; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__body__Quote": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Quote; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__consent__DerivativePolicy": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::DerivativePolicy; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__custodian__IngestRequest": {
-          "description": "Canonical RCE bytes of rtk_proto::custodian::IngestRequest; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_proto__header__CapabilityRef": {
-          "description": "Canonical RCE bytes of rtk_proto::header::CapabilityRef; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_types__model__BurnClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::BurnClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
-        },
-        "Rce_rtk_types__model__RetentionClass": {
-          "description": "Canonical RCE bytes of rtk_types::model::RetentionClass; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
@@ -5705,7 +7332,7 @@
             "capability_ref": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+                  "$ref": "#/$defs/Rce"
                 },
                 {
                   "type": "null"
@@ -5763,22 +7390,116 @@
           ],
           "type": "object"
         },
+        "RetentionClass": {
+          "description": "Durations in milliseconds; floor must not exceed ceiling.",
+          "properties": {
+            "ceiling": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "floor": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "floor",
+            "ceiling"
+          ],
+          "type": "object"
+        },
         "RetrievalMode": {
           "enum": [
             "repeatable",
             "once"
           ]
         },
+        "Right": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "SecretKind": {
+          "enum": [
+            "token",
+            "password",
+            "login",
+            "ssh-key",
+            "signing-key",
+            "mac-key",
+            "decryption-key",
+            "certificate",
+            "opaque"
+          ],
+          "type": "string"
+        },
+        "SecretMetadataInput": {
+          "additionalProperties": false,
+          "description": "Metadata only; recipient custodian devices and keys are resolved and checked by the daemon.",
+          "properties": {
+            "declared_entropy_bits": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "display_name": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/SecretKind"
+            },
+            "origin": {
+              "$ref": "#/$defs/IngestOrigin"
+            },
+            "policy": {
+              "contentEncoding": "base64",
+              "description": "Existing creator-signed Biscuit policy, in padded RFC 4648 base64. Never a value.",
+              "maxLength": 5592408,
+              "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+              "type": "string"
+            },
+            "recipients": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "value_len": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "space",
+            "display_name",
+            "kind",
+            "origin",
+            "policy",
+            "recipients",
+            "value_len"
+          ],
+          "type": "object"
         },
         "SecretPutRequest": {
           "additionalProperties": false,
           "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
           "properties": {
             "metadata": {
-              "$ref": "#/$defs/Rce_rtk_proto__custodian__IngestRequest"
+              "$ref": "#/$defs/SecretMetadataInput"
             }
           },
           "required": [
@@ -5838,7 +7559,7 @@
             "policy": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_policy__templates__TemplatePolicy"
+                  "$ref": "#/$defs/TemplatePolicy"
                 },
                 {
                   "type": "null"
@@ -5855,7 +7576,7 @@
             "retention": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_types__model__RetentionClass"
+                  "$ref": "#/$defs/RetentionClass"
                 },
                 {
                   "type": "null"
@@ -5889,6 +7610,156 @@
           },
           "required": [
             "create"
+          ],
+          "type": "object"
+        },
+        "TemplateFloor": {
+          "properties": {
+            "max_separation": {
+              "$ref": "#/$defs/ControllerSeparation"
+            },
+            "min_controller_keys": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rights": {
+              "items": {
+                "$ref": "#/$defs/Right"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "rights",
+            "min_controller_keys",
+            "max_separation"
+          ],
+          "type": "object"
+        },
+        "TemplatePolicy": {
+          "properties": {
+            "agents_only": {
+              "type": "boolean"
+            },
+            "andon_pre_wired": {
+              "type": "boolean"
+            },
+            "anycast": {
+              "type": "boolean"
+            },
+            "approvals_on_e3": {
+              "type": "boolean"
+            },
+            "community_reporting": {
+              "default": false,
+              "type": "boolean"
+            },
+            "confidentiality": {
+              "$ref": "#/$defs/Confidentiality"
+            },
+            "contained_secret_named_only": {
+              "default": false,
+              "type": "boolean"
+            },
+            "discoverability": {
+              "$ref": "#/$defs/Discoverability"
+            },
+            "expansion_hold": {
+              "type": "boolean"
+            },
+            "floor": {
+              "$ref": "#/$defs/TemplateFloor"
+            },
+            "forum_feeds": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_reaction_ranking": {
+              "default": false,
+              "type": "boolean"
+            },
+            "forum_search": {
+              "default": false,
+              "type": "boolean"
+            },
+            "history_none": {
+              "type": "boolean"
+            },
+            "incident_auditor": {
+              "type": "boolean"
+            },
+            "incident_retention_floor_days": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "join_mode": {
+              "$ref": "#/$defs/JoinMode"
+            },
+            "min_label": {
+              "$ref": "#/$defs/ConfidentialityLabel"
+            },
+            "min_s2_enforcement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnforcementClass"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "moderation": {
+              "default": false,
+              "type": "boolean"
+            },
+            "probationary_member_limit": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "publishers_only": {
+              "type": "boolean"
+            },
+            "respond_only_when_addressed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "swarm_budget": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "discoverability",
+            "confidentiality",
+            "join_mode",
+            "history_none",
+            "expansion_hold",
+            "agents_only",
+            "anycast",
+            "approvals_on_e3",
+            "publishers_only",
+            "incident_auditor",
+            "andon_pre_wired",
+            "min_label",
+            "floor"
           ],
           "type": "object"
         },
@@ -6783,7 +8654,7 @@
           "description": "Revoke an identified grant reference, not an exposed bearer value.",
           "properties": {
             "capability_ref": {
-              "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+              "$ref": "#/$defs/Rce"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -6795,16 +8666,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__header__CapabilityRef": {
-          "description": "Canonical RCE bytes of rtk_proto::header::CapabilityRef; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -6817,7 +8684,7 @@
       "description": "Revoke an identified grant reference, not an exposed bearer value.",
       "properties": {
         "capability_ref": {
-          "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+          "$ref": "#/$defs/Rce"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -6987,7 +8854,7 @@
           "description": "Device-signed narrowing; cannot loosen controller policy.",
           "properties": {
             "narrowing": {
-              "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -6995,16 +8862,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_": {
-          "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::consent::ConsentManifest>; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.consent.narrow:request",
@@ -7013,7 +8876,7 @@
       "description": "Device-signed narrowing; cannot loosen controller policy.",
       "properties": {
         "narrowing": {
-          "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7035,7 +8898,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7043,16 +8906,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.consent.loosen:request",
@@ -7061,7 +8920,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7083,7 +8942,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7091,16 +8950,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.consent.replace:request",
@@ -7109,7 +8964,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7131,7 +8986,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7139,16 +8994,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.consent.bridge-opt-in:request",
@@ -7157,7 +9008,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7179,7 +9030,7 @@
           "description": "Device-signed narrowing; cannot loosen controller policy.",
           "properties": {
             "narrowing": {
-              "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7187,16 +9038,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_": {
-          "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::consent::ConsentManifest>; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.consent.withdraw:request",
@@ -7205,7 +9052,7 @@
       "description": "Device-signed narrowing; cannot loosen controller policy.",
       "properties": {
         "narrowing": {
-          "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__consent__ConsentManifest_"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7227,7 +9074,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7235,16 +9082,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.consent.answer:request",
@@ -7253,7 +9096,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7275,7 +9118,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7283,16 +9126,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.consent.derivative-relax:request",
@@ -7301,7 +9140,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7362,7 +9201,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7370,16 +9209,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.controller.change:request",
@@ -7388,7 +9223,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7410,7 +9245,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7418,16 +9253,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.controller.veto:request",
@@ -7436,7 +9267,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7458,7 +9289,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -7466,16 +9297,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.controller.revert:request",
@@ -7484,7 +9311,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -7837,7 +9664,7 @@
             "capability_ref": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+                  "$ref": "#/$defs/Rce"
                 },
                 {
                   "type": "null"
@@ -7853,16 +9680,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__header__CapabilityRef": {
-          "description": "Canonical RCE bytes of rtk_proto::header::CapabilityRef; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.link.open:request",
@@ -7873,7 +9696,7 @@
         "capability_ref": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+              "$ref": "#/$defs/Rce"
             },
             {
               "type": "null"
@@ -7909,7 +9732,7 @@
             "capability_ref": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+                  "$ref": "#/$defs/Rce"
                 },
                 {
                   "type": "null"
@@ -7925,16 +9748,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__header__CapabilityRef": {
-          "description": "Canonical RCE bytes of rtk_proto::header::CapabilityRef; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.link.redeem:request",
@@ -7945,7 +9764,7 @@
         "capability_ref": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_proto__header__CapabilityRef"
+              "$ref": "#/$defs/Rce"
             },
             {
               "type": "null"
@@ -7979,13 +9798,10 @@
           "description": "Deposit ciphertext in a drop box with scoped send idempotency.",
           "properties": {
             "ciphertext": {
-              "items": {
-                "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
-                "type": "integer"
-              },
-              "type": "array"
+              "contentEncoding": "base64",
+              "maxLength": 5592408,
+              "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+              "type": "string"
             },
             "idempotency_key": {
               "$ref": "#/$defs/RequestId"
@@ -8012,13 +9828,10 @@
       "description": "Deposit ciphertext in a drop box with scoped send idempotency.",
       "properties": {
         "ciphertext": {
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "type": "array"
+          "contentEncoding": "base64",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "idempotency_key": {
           "$ref": "#/$defs/RequestId"
@@ -8112,13 +9925,10 @@
               "additionalProperties": false,
               "properties": {
                 "data": {
-                  "items": {
-                    "format": "uint8",
-                    "maximum": 255,
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "type": "array"
+                  "contentEncoding": "base64",
+                  "maxLength": 5592408,
+                  "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+                  "type": "string"
                 },
                 "kind": {
                   "const": "inline",
@@ -8287,12 +10097,16 @@
     "description": "Create a non-authorizing locator for a visible object.",
     "inputSchema": {
       "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
         "LocateRequest": {
           "additionalProperties": false,
           "description": "Seal a locator to an object visible to this member.",
           "properties": {
             "target": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__LocatorTarget"
+              "$ref": "#/$defs/LocatorTarget"
             },
             "web": {
               "type": "boolean"
@@ -8304,16 +10118,46 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__body__LocatorTarget": {
-          "description": "Canonical RCE bytes of rtk_proto::body::LocatorTarget; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "LocatorKind": {
+          "enum": [
+            "message",
+            "thread",
+            "request",
+            "space"
+          ],
+          "type": "string"
+        },
+        "LocatorTarget": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "kind": {
+              "$ref": "#/$defs/LocatorKind"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "space",
+            "kind",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.locate:request",
@@ -8322,7 +10166,7 @@
       "description": "Seal a locator to an object visible to this member.",
       "properties": {
         "target": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__LocatorTarget"
+          "$ref": "#/$defs/LocatorTarget"
         },
         "web": {
           "type": "boolean"
@@ -8348,7 +10192,7 @@
           "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
           "properties": {
             "locator": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__Locator"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -8356,16 +10200,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__body__Locator": {
-          "description": "Canonical RCE bytes of rtk_proto::body::Locator; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.locator.resolve:request",
@@ -8374,7 +10214,7 @@
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
       "properties": {
         "locator": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__Locator"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -8479,16 +10319,34 @@
     "description": "Write a register with compare-and-set semantics.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_proto__body__RegisterWrite": {
-          "description": "Canonical RCE bytes of rtk_proto::body::RegisterWrite; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "RegisterInput": {
+          "additionalProperties": false,
+          "properties": {
+            "if_seq": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Seq"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "register": {
+              "type": "string"
+            },
+            "value": true
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "register",
+            "value"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -8502,7 +10360,7 @@
               "$ref": "#/$defs/SpaceId"
             },
             "write": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__RegisterWrite"
+              "$ref": "#/$defs/RegisterInput"
             }
           },
           "required": [
@@ -8521,7 +10379,7 @@
           "$ref": "#/$defs/SpaceId"
         },
         "write": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__RegisterWrite"
+          "$ref": "#/$defs/RegisterInput"
         }
       },
       "required": [
@@ -8715,29 +10573,103 @@
     "description": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_proto__custodian__IngestRequest": {
-          "description": "Canonical RCE bytes of rtk_proto::custodian::IngestRequest; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "IngestOrigin": {
+          "enum": [
+            "generate",
+            "exchange",
+            "import",
+            "import-from-device"
+          ],
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SecretKind": {
+          "enum": [
+            "token",
+            "password",
+            "login",
+            "ssh-key",
+            "signing-key",
+            "mac-key",
+            "decryption-key",
+            "certificate",
+            "opaque"
+          ],
+          "type": "string"
+        },
+        "SecretMetadataInput": {
+          "additionalProperties": false,
+          "description": "Metadata only; recipient custodian devices and keys are resolved and checked by the daemon.",
+          "properties": {
+            "declared_entropy_bits": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "display_name": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/SecretKind"
+            },
+            "origin": {
+              "$ref": "#/$defs/IngestOrigin"
+            },
+            "policy": {
+              "contentEncoding": "base64",
+              "description": "Existing creator-signed Biscuit policy, in padded RFC 4648 base64. Never a value.",
+              "maxLength": 5592408,
+              "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+              "type": "string"
+            },
+            "recipients": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "value_len": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "space",
+            "display_name",
+            "kind",
+            "origin",
+            "policy",
+            "recipients",
+            "value_len"
+          ],
+          "type": "object"
         },
         "SecretPutRequest": {
           "additionalProperties": false,
           "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
           "properties": {
             "metadata": {
-              "$ref": "#/$defs/Rce_rtk_proto__custodian__IngestRequest"
+              "$ref": "#/$defs/SecretMetadataInput"
             }
           },
           "required": [
             "metadata"
           ],
           "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.secret.put:request",
@@ -8746,7 +10678,7 @@
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
       "properties": {
         "metadata": {
-          "$ref": "#/$defs/Rce_rtk_proto__custodian__IngestRequest"
+          "$ref": "#/$defs/SecretMetadataInput"
         }
       },
       "required": [
@@ -8971,29 +10903,110 @@
     "description": "Relay a handle with policy intersection and budget transfer.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_proto__custodian__RelayRequest": {
-          "description": "Canonical RCE bytes of rtk_proto::custodian::RelayRequest; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RelayInput": {
+          "additionalProperties": false,
+          "properties": {
+            "handle": {
+              "$ref": "#/$defs/SecretHandleId"
+            },
+            "narrowing": {
+              "contentEncoding": "base64",
+              "description": "Existing Biscuit attenuation block, in padded RFC 4648 base64.",
+              "maxLength": 5592408,
+              "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+              "type": "string"
+            },
+            "request_id": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "to": {
+              "$ref": "#/$defs/RelayTarget"
+            },
+            "uses": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "handle",
+            "to",
+            "narrowing",
+            "request_id"
+          ],
+          "type": "object"
+        },
+        "RelayTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "role": {
+                  "properties": {
+                    "role": {
+                      "type": "string"
+                    },
+                    "space": {
+                      "$ref": "#/$defs/SpaceId"
+                    }
+                  },
+                  "required": [
+                    "space",
+                    "role"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "role"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "SecretRelayRequest": {
           "additionalProperties": false,
           "description": "Canonical relay request with recipient, narrowing and request ID.",
           "properties": {
             "relay": {
-              "$ref": "#/$defs/Rce_rtk_proto__custodian__RelayRequest"
+              "$ref": "#/$defs/RelayInput"
             }
           },
           "required": [
             "relay"
           ],
           "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.secret.relay:request",
@@ -9002,7 +11015,7 @@
       "description": "Canonical relay request with recipient, narrowing and request ID.",
       "properties": {
         "relay": {
-          "$ref": "#/$defs/Rce_rtk_proto__custodian__RelayRequest"
+          "$ref": "#/$defs/RelayInput"
         }
       },
       "required": [
@@ -9019,29 +11032,72 @@
     "description": "Reserve a sequenced secret-budget slice.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_proto__custodian__ReserveRequest": {
-          "description": "Canonical RCE bytes of rtk_proto::custodian::ReserveRequest; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "ReserveRequest": {
+          "properties": {
+            "handle": {
+              "$ref": "#/$defs/SecretHandleId"
+            },
+            "if_seq": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Seq"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "register": {
+              "type": "string"
+            },
+            "slot": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "uses": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "space",
+            "register",
+            "handle",
+            "slot",
+            "uses"
+          ],
+          "type": "object"
+        },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "SecretReserveRequest": {
           "additionalProperties": false,
           "description": "Canonical sequenced-budget reservation request.",
           "properties": {
             "reservation": {
-              "$ref": "#/$defs/Rce_rtk_proto__custodian__ReserveRequest"
+              "$ref": "#/$defs/ReserveRequest"
             }
           },
           "required": [
             "reservation"
           ],
           "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.secret.reserve:request",
@@ -9050,7 +11106,7 @@
       "description": "Canonical sequenced-budget reservation request.",
       "properties": {
         "reservation": {
-          "$ref": "#/$defs/Rce_rtk_proto__custodian__ReserveRequest"
+          "$ref": "#/$defs/ReserveRequest"
         }
       },
       "required": [
@@ -9067,16 +11123,12 @@
     "description": "Change secret policy using a signed controller statement.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
@@ -9090,7 +11142,7 @@
               "$ref": "#/$defs/SecretHandleId"
             },
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -9109,7 +11161,7 @@
           "$ref": "#/$defs/SecretHandleId"
         },
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -9747,16 +11799,12 @@
     "description": "Rotate signing material with queued-event overlap and origin revalidation.",
     "inputSchema": {
       "$defs": {
-        "Rce_rtk_proto__identity__KeyMaterial": {
-          "description": "Canonical RCE bytes of rtk_proto::identity::KeyMaterial; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         },
         "RegistrationId": {
           "pattern": "^registration:[a-z2-7]{25}[aeimquy4]$",
@@ -9771,7 +11819,7 @@
           "description": "Rotate by existing secret handle or public key reference, never by secret value.",
           "properties": {
             "key": {
-              "$ref": "#/$defs/Rce_rtk_proto__identity__KeyMaterial"
+              "$ref": "#/$defs/Rce"
             },
             "registration": {
               "$ref": "#/$defs/RegistrationId"
@@ -9800,7 +11848,7 @@
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
       "properties": {
         "key": {
-          "$ref": "#/$defs/Rce_rtk_proto__identity__KeyMaterial"
+          "$ref": "#/$defs/Rce"
         },
         "registration": {
           "$ref": "#/$defs/RegistrationId"
@@ -10229,7 +12277,7 @@
             "confirmation": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__ceremony__CeremonyConfirmation_"
+                  "$ref": "#/$defs/Rce"
                 },
                 {
                   "type": "null"
@@ -10249,16 +12297,12 @@
           "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "Rce_rtk_proto__sign__Signed_rtk_proto__ceremony__CeremonyConfirmation_": {
-          "description": "Canonical RCE bytes of rtk_proto::sign::Signed<rtk_proto::ceremony::CeremonyConfirmation>; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.bridge.confirm:request",
@@ -10269,7 +12313,7 @@
         "confirmation": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Rce_rtk_proto__sign__Signed_rtk_proto__ceremony__CeremonyConfirmation_"
+              "$ref": "#/$defs/Rce"
             },
             {
               "type": "null"
@@ -11420,12 +13464,64 @@
     "description": "Post an expiring scoped notice.",
     "inputSchema": {
       "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "NoticePayload": {
+          "properties": {
+            "expiry": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "scope": {
+              "type": "string"
+            },
+            "supersedes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MessageRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "scope",
+            "expiry"
+          ],
+          "type": "object"
+        },
         "NoticeRequest": {
           "additionalProperties": false,
           "description": "Post a scoped, expiring notice or its superseding version.",
           "properties": {
             "notice": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__NoticePayload"
+              "$ref": "#/$defs/NoticePayload"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -11437,20 +13533,19 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__body__NoticePayload": {
-          "description": "Canonical RCE bytes of rtk_proto::body::NoticePayload; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "$id": "urn:ratatoskr:cli.json.notice.post:request",
@@ -11459,7 +13554,7 @@
       "description": "Post a scoped, expiring notice or its superseding version.",
       "properties": {
         "notice": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__NoticePayload"
+          "$ref": "#/$defs/NoticePayload"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -11559,12 +13654,25 @@
     "description": "Pause, resume or force-close a scope with canonical control data.",
     "inputSchema": {
       "$defs": {
+        "AndonControl": {
+          "enum": [
+            "pause-dispatch",
+            "stop-execution"
+          ],
+          "type": "string"
+        },
         "AndonRequest": {
           "additionalProperties": false,
           "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
           "properties": {
             "control": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__AndonControl"
+              "$ref": "#/$defs/AndonControl"
+            },
+            "raised": {
+              "type": "boolean"
+            },
+            "scope": {
+              "$ref": "#/$defs/AndonScope"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -11572,23 +13680,56 @@
           },
           "required": [
             "space",
-            "control"
+            "control",
+            "scope",
+            "raised"
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__body__AndonControl": {
-          "description": "Canonical RCE bytes of rtk_proto::body::AndonControl; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "AndonScope": {
+          "oneOf": [
+            {
+              "enum": [
+                "space"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "thread": {
+                  "$ref": "#/$defs/ThreadId"
+                }
+              },
+              "required": [
+                "thread"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "principal"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         }
       },
@@ -11598,7 +13739,13 @@
       "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
       "properties": {
         "control": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__AndonControl"
+          "$ref": "#/$defs/AndonControl"
+        },
+        "raised": {
+          "type": "boolean"
+        },
+        "scope": {
+          "$ref": "#/$defs/AndonScope"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -11606,7 +13753,9 @@
       },
       "required": [
         "space",
-        "control"
+        "control",
+        "scope",
+        "raised"
       ],
       "type": "object"
     },
@@ -11619,12 +13768,37 @@
     "description": "Request a cooperative interrupt with its deadline.",
     "inputSchema": {
       "$defs": {
+        "InterruptPayload": {
+          "properties": {
+            "deadline": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "request": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "reason",
+            "deadline"
+          ],
+          "type": "object"
+        },
         "InterruptRequest": {
           "additionalProperties": false,
           "description": "Cooperative two-phase interrupt, with a required deadline.",
           "properties": {
             "interrupt": {
-              "$ref": "#/$defs/Rce_rtk_proto__body__InterruptPayload"
+              "$ref": "#/$defs/InterruptPayload"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -11636,20 +13810,18 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__body__InterruptPayload": {
-          "description": "Canonical RCE bytes of rtk_proto::body::InterruptPayload; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "$id": "urn:ratatoskr:cli.json.interrupt:request",
@@ -11658,7 +13830,7 @@
       "description": "Cooperative two-phase interrupt, with a required deadline.",
       "properties": {
         "interrupt": {
-          "$ref": "#/$defs/Rce_rtk_proto__body__InterruptPayload"
+          "$ref": "#/$defs/InterruptPayload"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -11683,25 +13855,46 @@
           "additionalProperties": false,
           "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
           "properties": {
-            "request": {
-              "$ref": "#/$defs/Rce_rtk_proto__burn__BurnRequest"
+            "message": {
+              "$ref": "#/$defs/MessageRef"
             }
           },
           "required": [
-            "request"
+            "message"
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__burn__BurnRequest": {
-          "description": "Canonical RCE bytes of rtk_proto::burn::BurnRequest; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
           },
-          "maxItems": 16777216,
-          "type": "array"
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.burn:request",
@@ -11709,12 +13902,12 @@
       "additionalProperties": false,
       "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
       "properties": {
-        "request": {
-          "$ref": "#/$defs/Rce_rtk_proto__burn__BurnRequest"
+        "message": {
+          "$ref": "#/$defs/MessageRef"
         }
       },
       "required": [
-        "request"
+        "message"
       ],
       "type": "object"
     },
@@ -12067,7 +14260,7 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+              "$ref": "#/$defs/Rce"
             }
           },
           "required": [
@@ -12075,16 +14268,12 @@
           ],
           "type": "object"
         },
-        "Rce_rtk_proto__consent__SignedControllerStatement": {
-          "description": "Canonical RCE bytes of rtk_proto::consent::SignedControllerStatement; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.key.bind:request",
@@ -12093,7 +14282,7 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce_rtk_proto__consent__SignedControllerStatement"
+          "$ref": "#/$defs/Rce"
         }
       },
       "required": [
@@ -12110,12 +14299,17 @@
     "description": "Revoke a key in its exact authority scope.",
     "inputSchema": {
       "$defs": {
+        "ControllerKeyId": {
+          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
         "KeyRequest": {
           "additionalProperties": false,
           "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
           "properties": {
             "key": {
-              "$ref": "#/$defs/Rce_rtk_proto__ids__ControllerKeyId"
+              "$ref": "#/$defs/ControllerKeyId"
             },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
@@ -12130,17 +14324,6 @@
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
-        },
-        "Rce_rtk_proto__ids__ControllerKeyId": {
-          "description": "Canonical RCE bytes of rtk_proto::ids::ControllerKeyId; validated by rtk-codec on decode.",
-          "items": {
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 16777216,
-          "type": "array"
         }
       },
       "$id": "urn:ratatoskr:cli.json.key.revoke:request",
@@ -12149,7 +14332,7 @@
       "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
       "properties": {
         "key": {
-          "$ref": "#/$defs/Rce_rtk_proto__ids__ControllerKeyId"
+          "$ref": "#/$defs/ControllerKeyId"
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"

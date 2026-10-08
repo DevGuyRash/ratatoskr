@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 rtk-types.workspace = true
 rtk-codec.workspace = true
+data-encoding.workspace = true
 rtk-proto.workspace = true
 rtk-policy.workspace = true
 rtk-delivery.workspace = true
