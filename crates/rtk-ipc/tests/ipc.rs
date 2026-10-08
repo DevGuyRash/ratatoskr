@@ -158,7 +158,7 @@ async fn disconnected_peer_fails_authentication_without_stopping_accepts() {
 }
 
 #[tokio::test]
-async fn silent_handshake_times_out_and_maps_to_timed_out() {
+async fn silent_handshake_times_out_before_any_operation_is_available() {
     let (registry, _, _) = tokens();
     let directory = tempdir().expect("temporary directory");
     let socket = directory.path().join("ipc.sock");
@@ -180,7 +180,7 @@ async fn silent_handshake_times_out_and_maps_to_timed_out() {
         Err(error) => error,
     };
     assert!(matches!(error, IpcError::HandshakeTimedOut));
-    assert_eq!(error.outcome(), rtk_types::Outcome::TimedOut);
+    assert_eq!(error.outcome(), rtk_types::Outcome::TargetUnavailable);
 }
 
 #[tokio::test]

@@ -120,9 +120,9 @@ impl HasOutcome for IpcError {
             | IpcError::OriginRejected
             | IpcError::AuthorizationRejected
             | IpcError::InsecureSocketPath => Outcome::PolicyDenied,
-            IpcError::PeerRequired => Outcome::TargetUnavailable,
+            // Authentication has not completed, so no operation can have started.
+            IpcError::PeerRequired | IpcError::HandshakeTimedOut => Outcome::TargetUnavailable,
             IpcError::CapabilityAbsent => Outcome::CapabilityAbsent,
-            IpcError::HandshakeTimedOut => Outcome::TimedOut,
             IpcError::FrameTooLarge { .. }
             | IpcError::MalformedFrame
             | IpcError::UnexpectedEof
