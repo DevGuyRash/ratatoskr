@@ -18,6 +18,24 @@ fn keys() -> SigningKeys {
 }
 
 #[tokio::test]
+async fn approval_discloses_compat_forgeability_and_human_expiry() {
+    let f = Fixture::new().await;
+    let mut cfg = config(&f.origin.url, registration::Kind::Egress, 1);
+    cfg.signing_mode = SigningMode::CompatHmac;
+    let reg = f.with_config(cfg).await;
+    assert!(
+        reg.approval_text()
+            .unwrap()
+            .contains("compat-hmac: both sides can forge it")
+    );
+    assert!(
+        reg.approval_text()
+            .unwrap()
+            .contains(&cloudevents::format_timestamp(reg.config().expires).unwrap())
+    );
+}
+
+#[tokio::test]
 async fn removed_and_expired_registrations_release_quota() {
     let f = Fixture::new().await;
     let reg = f.registration(registration::Kind::Ping, 1).await;
@@ -614,7 +632,11 @@ async fn registration_rights_effect_scope_and_quotas_are_enforced() {
             .is_err()
     );
     let reg = f.registration(registration::Kind::Egress, 1).await;
-    assert!(reg.approval_text().contains(registration::LOSS_OF_CONTROL));
+    assert!(
+        reg.approval_text()
+            .unwrap()
+            .contains(registration::LOSS_OF_CONTROL)
+    );
     let destination = reg
         .inventory_destination(rtk_labels::inventory::Placement::Service {
             operator: None,
@@ -976,7 +998,7 @@ async fn approved_duplicate_tolerant_egress_retries_and_counts_duplicate_count()
     let mut config = config(&f.origin.url, registration::Kind::Egress, 1);
     config.stance = registration::Stance::DuplicateTolerant;
     let reg = f.with_config(config).await;
-    assert!(reg.approval_text().contains("duplicates possible"));
+    assert!(reg.approval_text().unwrap().contains("duplicates possible"));
     let mut keys = keys();
     let mut job = f.job(&reg, 1, &mut keys).await;
     let mut rng = rtk_crypto::SeededRng::from_u64(3);

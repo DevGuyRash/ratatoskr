@@ -247,13 +247,14 @@ impl Registration {
             .map_err(|_| Error::malformed("inventory destination"))?;
         Ok(destination)
     }
-    pub fn approval_text(&self) -> String {
-        format!(
-            "approves future deliveries matching {} until {}. Sink: {}. Declared external effect scope: {:?}. {} {}{}{}",
+    pub fn approval_text(&self) -> Result<String> {
+        Ok(format!(
+            "approves future deliveries matching {} until {}. Sink: {}. Declared external effect scope: {:?}. Signing: {}. {} {}{}{}",
             self.config.selector,
-            self.config.expires.as_millis(),
+            crate::cloudevents::format_timestamp(self.config.expires)?,
             self.config.sink_url,
             self.config.scope,
+            self.config.signing_mode.label(),
             LOSS_OF_CONTROL,
             RETENTION_NOTICE,
             if self.config.scope == EffectScope::Unknown {
@@ -266,7 +267,7 @@ impl Registration {
             } else {
                 ""
             }
-        )
+        ))
     }
     pub async fn publish(
         &mut self,
@@ -279,7 +280,7 @@ impl Registration {
         journal
             .declare(
                 &self.config,
-                &self.approval_text(),
+                &self.approval_text()?,
                 self.internal_exception(),
             )
             .await?;
