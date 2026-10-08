@@ -111,7 +111,13 @@ mod enabled {
             );
             let (client, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
             let (server, response) = authority
-                .opaque_login(principal, purpose, request, &mut f.rng)
+                .opaque_login(
+                    crate::support::requester(principal),
+                    principal,
+                    purpose,
+                    request,
+                    &mut f.rng,
+                )
                 .await
                 .unwrap();
             let (finalization, session, _) = client.finish(&passphrase, &response).unwrap();
@@ -131,6 +137,7 @@ mod enabled {
             assert!(
                 authority
                     .opaque_login(
+                        crate::support::requester(PrincipalId::from_bytes([n; 16])),
                         PrincipalId::from_bytes([n; 16]),
                         OpaquePurpose::BackupRetrieval,
                         vec![],
@@ -148,6 +155,7 @@ mod enabled {
             let (_, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
             let result = authority
                 .opaque_login(
+                    crate::support::requester(PrincipalId::from_bytes([150; 16])),
                     PrincipalId::from_bytes([150; 16]),
                     OpaquePurpose::GatewaySession,
                     request,
@@ -165,6 +173,7 @@ mod enabled {
                 let (_, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
                 let result = authority
                     .opaque_login(
+                        crate::support::requester(candidate),
                         candidate,
                         OpaquePurpose::GatewaySession,
                         request,
@@ -180,7 +189,13 @@ mod enabled {
             let (_, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
             assert!(
                 authority
-                    .opaque_login(candidate, OpaquePurpose::BridgeSession, request, &mut f.rng)
+                    .opaque_login(
+                        crate::support::requester(candidate),
+                        candidate,
+                        OpaquePurpose::BridgeSession,
+                        request,
+                        &mut f.rng
+                    )
                     .await
                     .is_ok()
             );
@@ -190,7 +205,13 @@ mod enabled {
         for (purpose, passphrase, export, backup) in &records {
             let (client, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
             let (server, response) = authority
-                .opaque_login(principal, *purpose, request, &mut f.rng)
+                .opaque_login(
+                    crate::support::requester(principal),
+                    principal,
+                    *purpose,
+                    request,
+                    &mut f.rng,
+                )
                 .await
                 .unwrap();
             let (finalization, session, recovered_export) =
@@ -208,6 +229,7 @@ mod enabled {
         let (client, request) = OpaqueClientLogin::start(&mut f.rng, &records[0].1).unwrap();
         let (_, response) = authority
             .opaque_login(
+                crate::support::requester(principal),
                 principal,
                 OpaquePurpose::BackupRetrieval,
                 request,
@@ -218,7 +240,13 @@ mod enabled {
         assert!(client.finish(&records[0].1, &response).is_err());
         let (client, request) = OpaqueClientLogin::start(&mut f.rng, &records[0].1).unwrap();
         let (server, response) = authority
-            .opaque_login(principal, records[0].0, request, &mut f.rng)
+            .opaque_login(
+                crate::support::requester(principal),
+                principal,
+                records[0].0,
+                request,
+                &mut f.rng,
+            )
             .await
             .unwrap();
         let (finalization, _, _) = client.finish(&records[0].1, &response).unwrap();
@@ -232,6 +260,7 @@ mod enabled {
         let (client, request) = OpaqueClientLogin::start(&mut f.rng, &records[2].1).unwrap();
         let (server, response) = authority
             .opaque_login(
+                crate::support::requester(principal),
                 principal,
                 OpaquePurpose::BackupRetrieval,
                 request,

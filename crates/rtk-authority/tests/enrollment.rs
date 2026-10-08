@@ -278,7 +278,7 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let before_code = a.journal_head().await.unwrap();
     let code = a
         .begin_device_code(
-            human.credential.statement.principal_id,
+            crate::support::requester(human.credential.statement.principal_id),
             plan.principal,
             &mut f.rng,
         )
@@ -351,17 +351,25 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     // quota metadata is not serialized into durable polling results.
     let requester = human.credential.statement.principal_id;
     for _ in 0..4 {
-        a.begin_device_code(requester, plan.principal, &mut f.rng)
-            .await
-            .unwrap();
+        a.begin_device_code(
+            crate::support::requester(requester),
+            plan.principal,
+            &mut f.rng,
+        )
+        .await
+        .unwrap();
     }
     f.clock.advance(DurationMs::from_millis(60_000));
     assert_eq!(
-        a.begin_device_code(requester, plan.principal, &mut f.rng)
-            .await
-            .err()
-            .unwrap()
-            .outcome(),
+        a.begin_device_code(
+            crate::support::requester(requester),
+            plan.principal,
+            &mut f.rng
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
         Outcome::Overloaded
     );
     f.clock.advance(DEVICE_CODE_LIFETIME);
@@ -686,7 +694,11 @@ async fn device_code_pending_capacity_is_per_authenticated_requester() {
         let mut target = [0xAB; 16];
         target[..2].copy_from_slice(&n.to_be_bytes());
         let result = a
-            .begin_device_code(attacker, PrincipalId::from_bytes(target), &mut f.rng)
+            .begin_device_code(
+                crate::support::requester(attacker),
+                PrincipalId::from_bytes(target),
+                &mut f.rng,
+            )
             .await;
         if n < 5 {
             result.unwrap();
@@ -695,24 +707,24 @@ async fn device_code_pending_capacity_is_per_authenticated_requester() {
         }
     }
     let target = PrincipalId::from_bytes([42; 16]);
-    a.begin_device_code(requester, target, &mut f.rng)
+    a.begin_device_code(crate::support::requester(requester), target, &mut f.rng)
         .await
         .unwrap();
     f.clock.advance(DurationMs::from_millis(540_000));
     // The attacker's five pending slots survive the rate window, but affect only it.
     assert_eq!(
-        a.begin_device_code(attacker, target, &mut f.rng)
+        a.begin_device_code(crate::support::requester(attacker), target, &mut f.rng)
             .await
             .err()
             .unwrap()
             .outcome(),
         Outcome::Overloaded
     );
-    a.begin_device_code(requester, target, &mut f.rng)
+    a.begin_device_code(crate::support::requester(requester), target, &mut f.rng)
         .await
         .unwrap();
     f.clock.advance(DurationMs::from_millis(60_000));
-    a.begin_device_code(attacker, target, &mut f.rng)
+    a.begin_device_code(crate::support::requester(attacker), target, &mut f.rng)
         .await
         .unwrap();
     assert_eq!(a.journal_head().await.unwrap(), before);

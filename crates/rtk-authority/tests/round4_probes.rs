@@ -841,9 +841,9 @@ async fn probe_headless_begin_without_session() {
         )
         .await;
     let target = PrincipalId::from_bytes([42; 16]);
-    let requester = DeviceCodeRequester::from_bytes([0x42; 32]);
+    let requester = RequesterKey::from_bytes([0x42; 32]);
     let r = a
-        .begin_device_code_headless(requester, target, &mut f.rng)
+        .begin_device_code(requester, target, &mut f.rng)
         .await
         .map(|_| ())
         .map_err(|e| e.outcome());
@@ -1105,7 +1105,13 @@ async fn probe_n4_existence_oracle_under_saturation() {
         id[..2].copy_from_slice(&n.to_be_bytes());
         let (_, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
         let _ = a
-            .opaque_login(PrincipalId::from_bytes(id), purpose, request, &mut f.rng)
+            .opaque_login(
+                crate::support::requester(PrincipalId::from_bytes(id)),
+                PrincipalId::from_bytes(id),
+                purpose,
+                request,
+                &mut f.rng,
+            )
             .await;
     }
     let fill = t.elapsed();
@@ -1119,7 +1125,13 @@ async fn probe_n4_existence_oracle_under_saturation() {
     ] {
         let (_, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
         let r = a
-            .opaque_login(candidate, purpose, request, &mut f.rng)
+            .opaque_login(
+                crate::support::requester(candidate),
+                candidate,
+                purpose,
+                request,
+                &mut f.rng,
+            )
             .await;
         verdicts.push((label, r.map(|_| ()).map_err(|e| e.outcome().to_string())));
     }

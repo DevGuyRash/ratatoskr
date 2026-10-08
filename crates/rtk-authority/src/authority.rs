@@ -223,6 +223,20 @@ impl Statement for AuthorityFeedRequest {
     }
 }
 
+/// Opaque broker-derived identity for a requester. The broker must derive
+/// this from its connection/session state; it is never supplied in the request body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RequesterKey([u8; 32]);
+impl RequesterKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 // Each operation has independent bounded capacity. Unknown OPAQUE accounts must
 // never allocate in a registered principal's table.
 #[derive(Clone, Copy)]
@@ -232,7 +246,11 @@ pub(crate) enum RateTable {
     Handle,
     DeviceKt,
     #[cfg(feature = "opaque")]
-    OpaqueLogin,
+    OpaqueBackupRequester,
+    #[cfg(feature = "opaque")]
+    OpaqueBridgeRequester,
+    #[cfg(feature = "opaque")]
+    OpaqueGatewayRequester,
     #[cfg(feature = "opaque")]
     OpaqueWrite,
 }
@@ -250,7 +268,9 @@ pub struct Authority<P, J, K> {
     pub(crate) compute: Arc<ComputePool>,
     pub(crate) pending_devices:
         tokio::sync::Mutex<std::collections::BTreeMap<[u8; 16], crate::device_code::PendingDevice>>,
-    pub(crate) rates: [tokio::sync::Mutex<RateBuckets>; 6],
+    #[cfg(feature = "opaque")]
+    pub(crate) opaque_guesses: [tokio::sync::Mutex<Vec<(Timestamp, u32)>>; 3],
+    pub(crate) rates: [tokio::sync::Mutex<RateBuckets>; 8],
     pub(crate) kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
     pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
     pub(crate) kt_guard: Arc<tokio::sync::Mutex<()>>,
@@ -395,6 +415,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             kt_guard: Arc::new(tokio::sync::Mutex::new(())),
             writer_guard: Arc::new(tokio::sync::Mutex::new(())),
             verifier_guard: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "opaque")]
+            opaque_guesses: std::array::from_fn(|_| {
+                tokio::sync::Mutex::new(vec![(Timestamp::from_millis(0), 0); 4096])
+            }),
             rates: std::array::from_fn(|_| tokio::sync::Mutex::new(Default::default())),
             pending_devices: tokio::sync::Mutex::new(Default::default()),
         })
@@ -1108,7 +1132,29 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             *since <= now && now.saturating_since(*since) < DurationMs::from_millis(60_000)
         });
         if !rates.contains_key(&bucket.0) && rates.len() >= 4096 {
-            return Err(overloaded(DurationMs::from_millis(60_000)));
+            let (oldest, since) = rates
+                .iter()
+                .min_by_key(|(_, (since, _))| *since)
+                .map(|(key, (since, _))| (*key, *since))
+                .ok_or_else(denied)?;
+            #[cfg(feature = "opaque")]
+            let evict = matches!(
+                table,
+                RateTable::OpaqueBackupRequester
+                    | RateTable::OpaqueBridgeRequester
+                    | RateTable::OpaqueGatewayRequester
+            );
+            #[cfg(not(feature = "opaque"))]
+            let evict = false;
+            if evict {
+                rates.remove(&oldest);
+            } else {
+                return Err(overloaded(
+                    since
+                        .saturating_add(DurationMs::from_millis(60_000))
+                        .saturating_since(now),
+                ));
+            }
         }
         let (since, count) = rates.entry(bucket.0).or_insert((now, 0));
         if *count >= limit {

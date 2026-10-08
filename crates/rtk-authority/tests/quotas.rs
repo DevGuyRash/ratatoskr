@@ -7,7 +7,7 @@ use std::sync::Arc;
 use support::Fixture;
 
 #[tokio::test]
-async fn unauthenticated_begins_cannot_exhaust_registered_callers() {
+async fn one_headless_requester_cannot_exhaust_another_requester() {
     let mut f = Fixture::new();
     let a = f
         .open(
@@ -23,22 +23,26 @@ async fn unauthenticated_begins_cannot_exhaust_registered_callers() {
         id[..2].copy_from_slice(&n.to_be_bytes());
         let result = a
             .begin_device_code(
-                PrincipalId::from_bytes(id),
+                rtk_authority::RequesterKey::from_bytes([99; 32]),
                 PrincipalId::from_bytes(id),
                 &mut f.rng,
             )
             .await;
-        assert_eq!(result.err().unwrap().outcome(), Outcome::NotAdmitted);
+        if n < 5 {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.err().unwrap().outcome(), Outcome::Overloaded);
+        }
     }
     a.resolve_handle(principal, "someone@example.org")
         .await
         .unwrap();
     let target = PrincipalId::from_bytes([42; 16]);
-    a.begin_device_code(principal, target, &mut f.rng)
+    a.begin_device_code(crate::support::requester(principal), target, &mut f.rng)
         .await
         .unwrap();
     f.clock.advance(DurationMs::from_millis(540_000));
-    a.begin_device_code(principal, target, &mut f.rng)
+    a.begin_device_code(crate::support::requester(principal), target, &mut f.rng)
         .await
         .unwrap();
     assert_eq!(a.journal_head().await.unwrap(), before);
@@ -73,4 +77,34 @@ async fn a_forward_clock_excursion_does_not_poison_a_rate_bucket() {
         assert_eq!(error.outcome(), Outcome::Overloaded);
         assert!(error.retry_after().is_some());
     }
+}
+
+#[tokio::test]
+async fn pending_limit_reports_the_earliest_owned_expiry() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let requester = rtk_authority::RequesterKey::from_bytes([55; 32]);
+    for n in 0..5 {
+        a.begin_device_code(requester, PrincipalId::from_bytes([n; 16]), &mut f.rng)
+            .await
+            .unwrap();
+        f.clock.advance(DurationMs::from_millis(1000));
+    }
+    f.clock.advance(DurationMs::from_millis(60_000));
+    let error = a
+        .begin_device_code(requester, PrincipalId::from_bytes([77; 16]), &mut f.rng)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.outcome(), Outcome::Overloaded);
+    assert_eq!(error.retry_after(), Some(DurationMs::from_millis(535_000)));
+    f.clock.advance(error.retry_after().unwrap());
+    a.begin_device_code(requester, PrincipalId::from_bytes([77; 16]), &mut f.rng)
+        .await
+        .unwrap();
 }

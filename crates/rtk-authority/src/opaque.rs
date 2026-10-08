@@ -34,7 +34,7 @@ pub fn require_opaque(purpose: OpaquePurpose) -> Result<()> {
 mod server {
     use super::*;
     use crate::{
-        Authority, DeviceCodeRequester,
+        Authority, RequesterKey,
         error::{denied, missing},
         persistence::{Transaction, encode, key},
     };
@@ -238,31 +238,10 @@ mod server {
             self.charge_opaque_write(a.device).await?;
             self.db.commit(tx).await
         }
-        /// The transport owns the exchange until completion, with its ordinary connection
-        /// quota. A bounded per-principal process-local budget limits online guesses.
+        /// Start a login using the broker's opaque connection identity for quota accounting.
         pub async fn opaque_login(
             &self,
-            principal: PrincipalId,
-            purpose: OpaquePurpose,
-            request: Vec<u8>,
-            rng: &mut dyn rtk_crypto::Rng,
-        ) -> Result<(OpaqueLogin, Vec<u8>)> {
-            let mut requester = [0u8; 32];
-            requester[..16].copy_from_slice(principal.as_bytes());
-            self.opaque_login_with_requester(
-                DeviceCodeRequester::from_bytes(requester),
-                principal,
-                purpose,
-                request,
-                rng,
-            )
-            .await
-        }
-
-        /// Start a login using the broker's opaque connection identity for quota accounting.
-        pub async fn opaque_login_with_requester(
-            &self,
-            requester: DeviceCodeRequester,
+            requester: RequesterKey,
             principal: PrincipalId,
             purpose: OpaquePurpose,
             request: Vec<u8>,
@@ -272,21 +251,44 @@ mod server {
             if request.len() > 4096 {
                 return Err(Error::Refused(Outcome::Malformed));
             }
-            self.db.sync().await?;
+            // Requester budgets are independent per purpose and evict the oldest requester
+            // at capacity. They never share storage with account guess budgets.
+            use crate::authority::RateTable;
+            let (purpose_index, table) = match purpose {
+                OpaquePurpose::BackupRetrieval => (0, RateTable::OpaqueBackupRequester),
+                OpaquePurpose::BridgeSession => (1, RateTable::OpaqueBridgeRequester),
+                OpaquePurpose::GatewaySession => (2, RateTable::OpaqueGatewayRequester),
+                _ => return Err(denied()),
+            };
+            self.rate_limit(table, key("opaque-requester", requester.as_bytes())?, 5)
+                .await?;
             let now = self.clock.now();
+            {
+                // Fixed hashed counters allocate nothing for unknown accounts. Collisions can
+                // only tighten the budget; rotating requester keys cannot reset an account.
+                let hash = key("opaque-guesses", &principal)?.0;
+                let slot = usize::from(u16::from_be_bytes([hash[0], hash[1]])) % 4096;
+                let mut guesses = self.opaque_guesses[purpose_index].lock().await;
+                let (since, count) = &mut guesses[slot];
+                let window = DurationMs::from_millis(60_000);
+                if *since > now || now.saturating_since(*since) >= window {
+                    (*since, *count) = (now, 0);
+                }
+                if *count >= 5 {
+                    return Err(crate::error::overloaded(
+                        since.saturating_add(window).saturating_since(now),
+                    ));
+                }
+                if *count == 0 {
+                    *since = now;
+                }
+                *count += 1;
+            }
+            self.db.sync().await?;
             let stored: Option<StoredOpaqueRecord> = self
                 .db
                 .read(key("opaque-record", &(principal, purpose))?)
                 .await?;
-            self.rate_limit(
-                crate::authority::RateTable::OpaqueLogin,
-                key(
-                    "opaque-guesses",
-                    &(requester.as_bytes(), principal, purpose),
-                )?,
-                5,
-            )
-            .await?;
             let envelope: HpkeEnvelope = self
                 .db
                 .read(key("opaque-setup", &())?)

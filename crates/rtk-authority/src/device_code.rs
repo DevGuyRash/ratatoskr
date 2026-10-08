@@ -1,6 +1,6 @@
 //! Headless enrollment: PoP binds the pending key; a live human device signs the certificate.
 use crate::{
-    Authority, EnrollmentPlan, EnrollmentResult, Error, PrincipalRecord, Result,
+    Authority, EnrollmentPlan, EnrollmentResult, Error, PrincipalRecord, RequesterKey, Result,
     error::{denied, missing},
     persistence::{encode, key},
 };
@@ -18,20 +18,6 @@ use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestam
 use serde::{Deserialize, Serialize};
 pub const DEVICE_CODE_LIFETIME: DurationMs = DurationMs::from_millis(600_000);
 pub const MAX_PENDING_DEVICE_CODES: usize = 4096;
-
-/// Opaque broker-derived identity for an unenrolled headless requester. The broker must derive
-/// this from its connection/session state; it is never supplied in the enrollment body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DeviceCodeRequester([u8; 32]);
-impl DeviceCodeRequester {
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
 
 /// Display the code only to the enrolling user. It is not written to storage or diagnostics.
 pub struct DeviceCode {
@@ -77,47 +63,16 @@ impl DeviceCodeDecision {
     }
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
-    /// `requester` comes from the broker's authenticated session (e.g. the result of
-    /// authenticate_device), never from request-body data. The enrolling target is
-    /// separate: changing it must not buy another caller's quota or pending slots.
+    /// Begin enrollment using the broker's connection/session quota identity, including for
+    /// an unenrolled headless machine. The target principal never supplies quota identity.
     pub async fn begin_device_code(
         &self,
-        requester: PrincipalId,
-        principal: PrincipalId,
-        rng: &mut dyn Rng,
-    ) -> Result<DeviceCode> {
-        let mut requester_key = [0; 32];
-        requester_key[..16].copy_from_slice(requester.as_bytes());
-        self.begin_device_code_inner(requester_key, Some(requester), principal, rng)
-            .await
-    }
-
-    /// Begin device-code enrollment from a headless machine. The broker supplies the opaque
-    /// requester key, so no registered principal is required before the code is displayed.
-    pub async fn begin_device_code_headless(
-        &self,
-        requester: DeviceCodeRequester,
-        principal: PrincipalId,
-        rng: &mut dyn Rng,
-    ) -> Result<DeviceCode> {
-        self.begin_device_code_inner(requester.0, None, principal, rng)
-            .await
-    }
-
-    async fn begin_device_code_inner(
-        &self,
-        requester_key: [u8; 32],
-        authenticated: Option<PrincipalId>,
+        requester: RequesterKey,
         principal: PrincipalId,
         rng: &mut dyn Rng,
     ) -> Result<DeviceCode> {
         self.db.sync().await?;
-        if let Some(requester) = authenticated {
-            let caller = self.principal(requester).await?;
-            if caller.revoked || self.clock.now() >= caller.enrollment.credential.statement.expiry {
-                return Err(missing());
-            }
-        }
+        let requester_key = *requester.as_bytes();
         self.rate_limit(
             crate::authority::RateTable::DeviceCode,
             key("device-code-begins", &requester_key)?,
@@ -143,16 +98,21 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let ticket_copy = crate::persistence::decode(&encode(&ticket)?)?;
         let mut pending = self.pending_devices.lock().await;
         pending.retain(|_, entry| entry.ticket.expiry > self.clock.now());
-        if pending
+        let own: Vec<_> = pending
             .values()
             .filter(|entry| entry.requester == requester_key)
-            .count()
-            >= 5
-        {
-            return Err(crate::error::overloaded(DurationMs::from_millis(60_000)));
-        }
-        if pending.len() >= MAX_PENDING_DEVICE_CODES {
-            return Err(crate::error::overloaded(DurationMs::from_millis(60_000)));
+            .collect();
+        let next_expiry = if own.len() >= 5 {
+            own.iter().map(|entry| entry.ticket.expiry).min()
+        } else if pending.len() >= MAX_PENDING_DEVICE_CODES {
+            pending.values().map(|entry| entry.ticket.expiry).min()
+        } else {
+            None
+        };
+        if let Some(expiry) = next_expiry {
+            return Err(crate::error::overloaded(
+                expiry.saturating_since(self.clock.now()),
+            ));
         }
         if pending.contains_key(&ticket.id.0)
             || pending

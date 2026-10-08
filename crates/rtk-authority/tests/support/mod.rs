@@ -340,3 +340,10 @@ impl Fixture {
         (Signed::sign(value, device_key).unwrap(), confirmation)
     }
 }
+
+/// A broker-derived test session identity, independent of an enrollment target.
+pub fn requester(caller: PrincipalId) -> RequesterKey {
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(caller.as_bytes());
+    RequesterKey::from_bytes(bytes)
+}

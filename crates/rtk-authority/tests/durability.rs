@@ -23,7 +23,11 @@ async fn device_code_concurrent_proofs_have_one_winner() {
     let mut first = SeededRng::from_u64(33);
     let mut copy = SeededRng::from_u64(33);
     let code = a
-        .begin_device_code(requester, plan.principal, &mut first)
+        .begin_device_code(
+            crate::support::requester(requester),
+            plan.principal,
+            &mut first,
+        )
         .await
         .unwrap();
     let (_, token) = rtk_identity::EnrollmentTicket::issue(
@@ -129,11 +133,15 @@ async fn added_device_can_veto_reidentification_and_blocks_new_ticket() {
         .await
         .unwrap();
     assert_eq!(
-        a.begin_device_code(principal, attack_plan.principal, &mut f.rng)
-            .await
-            .err()
-            .unwrap()
-            .outcome(),
+        a.begin_device_code(
+            crate::support::requester(principal),
+            attack_plan.principal,
+            &mut f.rng
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
         Outcome::PolicyDenied
     );
     let impostor = SigningKey::generate(&mut f.rng, KeyClass::Device);
@@ -297,16 +305,24 @@ async fn read_quotas_do_not_contend_with_revocation_and_feed_is_private() {
     assert_eq!(a.journal_head().await.unwrap().position, start.position + 1);
     let before_codes = a.journal_head().await.unwrap();
     for i in 0..5 {
-        a.begin_device_code(requester, PrincipalId::from_bytes([40 + i; 16]), &mut f.rng)
-            .await
-            .unwrap();
+        a.begin_device_code(
+            crate::support::requester(requester),
+            PrincipalId::from_bytes([40 + i; 16]),
+            &mut f.rng,
+        )
+        .await
+        .unwrap();
     }
     assert_eq!(
-        a.begin_device_code(requester, PrincipalId::from_bytes([49; 16]), &mut f.rng)
-            .await
-            .err()
-            .unwrap()
-            .outcome(),
+        a.begin_device_code(
+            crate::support::requester(requester),
+            PrincipalId::from_bytes([49; 16]),
+            &mut f.rng
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
         Outcome::Overloaded
     );
     assert_eq!(a.journal_head().await.unwrap(), before_codes);
