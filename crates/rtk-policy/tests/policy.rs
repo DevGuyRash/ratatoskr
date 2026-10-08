@@ -959,6 +959,7 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
         Timestamp::from_millis(1_000),
         "broker",
         holder,
+        None,
         &mut SeededRng::from_u64(83),
     )
     .unwrap();
@@ -970,6 +971,7 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
                 Timestamp::from_millis(1_000),
                 ConsentAction::Contact,
                 WakeLevel::None,
+                &ConsentWorld::default(),
                 &[],
                 Timestamp::from_millis(1_000)
             )
@@ -981,6 +983,7 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
                 Timestamp::from_millis(1_000),
                 ConsentAction::Wake,
                 WakeLevel::Normal,
+                &ConsentWorld::default(),
                 &[],
                 Timestamp::from_millis(1_000)
             )
@@ -992,6 +995,7 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
                 Timestamp::from_millis(1_000),
                 ConsentAction::Wake,
                 WakeLevel::Urgent,
+                &ConsentWorld::default(),
                 &[],
                 Timestamp::from_millis(1_000)
             )
@@ -1003,6 +1007,7 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
                 Timestamp::from_millis(1_000),
                 ConsentAction::Dispatch,
                 WakeLevel::None,
+                &ConsentWorld::default(),
                 &[],
                 Timestamp::from_millis(1_000)
             )
@@ -1022,6 +1027,7 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
         Timestamp::from_millis(1_000),
         "broker",
         holder,
+        None,
         &mut SeededRng::from_u64(84),
     )
     .unwrap();
@@ -1031,6 +1037,7 @@ fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
                 Timestamp::from_millis(1_000),
                 ConsentAction::Contact,
                 WakeLevel::None,
+                &ConsentWorld::default(),
                 &[],
                 Timestamp::from_millis(1_000),
             )

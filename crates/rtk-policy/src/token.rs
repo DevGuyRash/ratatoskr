@@ -988,12 +988,31 @@ fn constraint_text(constraint: &Constraint) -> String {
         Constraint::WakeCeiling(level) => format!("wake:{level}"),
         Constraint::MinimumEnforcement(class) => format!("enforcement:{class}"),
         Constraint::MinimumControllerSeparation(class) => format!("controller:{class}"),
+        Constraint::RateLimit { maximum, window } => {
+            format!("rate:{maximum}:{}", window.as_millis())
+        }
         Constraint::NoExternalEffects => "no-external-effects".to_owned(),
         Constraint::Named(name) => format!("named:{name}"),
     }
 }
 
 fn parse_constraint(value: &str) -> Result<Constraint, PolicyError> {
+    if let Some(rate) = value.strip_prefix("rate:") {
+        let (maximum, window) = rate.split_once(':').ok_or(PolicyError::InvalidToken)?;
+        let maximum = maximum
+            .parse::<u64>()
+            .map_err(|_| PolicyError::InvalidToken)?;
+        let window = window
+            .parse::<u64>()
+            .map_err(|_| PolicyError::InvalidToken)?;
+        if maximum == 0 || window == 0 {
+            return Err(PolicyError::InvalidToken);
+        }
+        return Ok(Constraint::RateLimit {
+            maximum,
+            window: rtk_types::DurationMs::from_millis(window),
+        });
+    }
     if let Some(value) = value.strip_prefix("operation:") {
         return Ok(Constraint::Operation(value.to_owned()));
     }

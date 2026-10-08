@@ -227,6 +227,11 @@ pub enum Constraint {
     Target(PrincipalId),
     /// Restrict the highest permitted wake level.
     WakeCeiling(WakeLevel),
+    /// Limit requests in an externally maintained window; the boundary supplies its counter.
+    RateLimit {
+        maximum: u64,
+        window: rtk_types::DurationMs,
+    },
     /// Require a minimum enforcement class.
     MinimumEnforcement(EnforcementClass),
     /// Require separated controller material.
@@ -281,6 +286,11 @@ impl InheritedConstraints {
             Constraint::MinimumControllerSeparation(minimum) => member
                 .map(|m| m.controller_separation <= *minimum)
                 .unwrap_or(false),
+            Constraint::RateLimit { maximum, window } => {
+                operation.rate_usage.is_some_and(|(observed_window, used)| {
+                    observed_window == *window && used < *maximum
+                })
+            }
             Constraint::NoExternalEffects => operation.effect_class == EffectClass::E1,
             // A free-form constraint has no policy handler in this crate. Unknown constraints
             // therefore deny until a named operation-specific handler is added at the boundary.
@@ -306,6 +316,11 @@ impl InheritedConstraints {
                 Constraint::Operation(op) => operation.op == *op,
                 Constraint::Target(target) => operation.target == Some(*target),
                 Constraint::WakeCeiling(ceiling) => operation.wake_requested <= *ceiling,
+                Constraint::RateLimit { maximum, window } => {
+                    operation.rate_usage.is_some_and(|(observed_window, used)| {
+                        observed_window == *window && used < *maximum
+                    })
+                }
                 Constraint::NoExternalEffects => operation.effect_class == EffectClass::E1,
                 Constraint::MinimumEnforcement(_) | Constraint::MinimumControllerSeparation(_) => {
                     true
@@ -577,6 +592,9 @@ pub struct OperationRequest {
     pub wake_requested: WakeLevel,
     /// Effect class of the operation.
     pub effect_class: EffectClass,
+    /// Window and count observed atomically at the boundary, before admitting this request.
+    /// The broker owns counter storage and must include every prior admitted request.
+    pub rate_usage: Option<(rtk_types::DurationMs, u64)>,
     /// Budget name, when the operation spends.
     pub budget: Option<String>,
 }
@@ -592,6 +610,7 @@ impl OperationRequest {
             thread: None,
             wake_requested: WakeLevel::None,
             effect_class: EffectClass::E1,
+            rate_usage: None,
             budget: None,
         }
     }

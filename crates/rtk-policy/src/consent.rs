@@ -116,6 +116,8 @@ pub struct ConsentWorld {
     pub space_confidentiality: Option<Confidentiality>,
     /// Destination named by a space-posture request.
     pub destination: Option<String>,
+    /// Window and prior-request count from the broker's atomic rate-limit counter.
+    pub rate_usage: Option<(rtk_types::DurationMs, u64)>,
     /// Effect class supplied by the operation registry for dispatch.
     pub operation_effect_class: Option<EffectClass>,
 }
@@ -148,6 +150,7 @@ pub struct BrokerConsentFilter {
     pub closed_to_introductions: bool,
     /// Optional wake ceiling.
     pub wake_ceiling: Option<WakeLevel>,
+    manifest: ConsentManifest,
     token: CapabilityToken,
     root: CapabilityRoot,
     holder: [u8; 32],
@@ -188,6 +191,8 @@ pub fn evaluate_published_consent(
 impl BrokerConsentFilter {
     /// Issue a broker filter for explicitly opted-in coarse rules. Named allow-lists remain
     /// endpoint-only unless their individual rule is deliberately selected by the caller.
+    /// An optional (maximum, window) rate limit is enforced using injected counter observations.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue(
         manifest: &ConsentManifest,
         opt_in: &BTreeSet<RuleRef>,
@@ -195,52 +200,56 @@ impl BrokerConsentFilter {
         now: Timestamp,
         audience: impl Into<String>,
         holder: [u8; 32],
+        rate_limit: Option<(u64, rtk_types::DurationMs)>,
         rng: &mut dyn rtk_crypto::Rng,
     ) -> Result<Self, PolicyError> {
         let audience = audience.into();
-        let mut selected = BTreeMap::<ConsentAction, Vec<&ConsentRule>>::new();
-        for rule in &manifest.rules {
-            if opt_in.contains(&RuleRef::from_rule(rule)) && rule_live(rule, now) {
-                selected.entry(rule.action()).or_default().push(rule);
-            }
-        }
-        let mut actions = BTreeSet::new();
-        let mut closed_to_introductions = false;
-        let mut wake_ceiling = None;
-        let mut rights = BTreeSet::new();
-        let mut constraints = BTreeSet::new();
-        for (action, rules) in selected {
-            // This coarse token has no sender fact. Named allow-lists stay endpoint-only until a
-            // broker request carries the same subject facts through the shared engine.
-            if !rules.iter().all(|rule| {
-                matches!(
-                    rule.subject(),
-                    ConsentSubject::Anyone | ConsentSubject::ViaBridge | ConsentSubject::Unknown
-                )
-            }) {
-                continue;
-            }
-            actions.insert(action);
-            if rules
+        let mut selected = manifest.clone();
+        selected
+            .rules
+            .retain(|rule| opt_in.contains(&RuleRef::from_rule(rule)));
+        // Refuse an unsupported or misspelled opt-in rather than silently leaving it unenforced.
+        if opt_in.iter().any(|reference| {
+            !selected
+                .rules
                 .iter()
-                .any(|rule| rule.decision() != ConsentDecision::Allow)
-            {
-                if action == ConsentAction::Contact {
-                    closed_to_introductions = true;
-                }
-                continue;
+                .any(|rule| RuleRef::from_rule(rule) == *reference)
+        }) || selected
+            .rules
+            .iter()
+            .any(|rule| rule.bridge().is_some() || rule.derivative().is_some())
+        {
+            return Err(PolicyError::PolicyDenied);
+        }
+        let actions: BTreeSet<_> = selected.rules.iter().map(ConsentRule::action).collect();
+        let closed_to_introductions = selected.rules.iter().any(|rule| {
+            rule.action() == ConsentAction::Contact
+                && *rule.subject() == ConsentSubject::Anyone
+                && rule.scope() == ConsentScope::Global
+                && rule.decision() != ConsentDecision::Allow
+        });
+        let wake_ceiling = selected
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.action() == ConsentAction::Wake
+                    && *rule.subject() == ConsentSubject::Anyone
+                    && rule.scope() == ConsentScope::Global
+            })
+            .filter_map(ConsentRule::ceiling)
+            .min();
+        let mut rights = actions
+            .iter()
+            .map(|action| action_right(*action))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let mut constraints = BTreeSet::new();
+        if let Some((maximum, window)) = rate_limit {
+            if maximum == 0 || window.as_millis() == 0 || actions.is_empty() {
+                return Err(PolicyError::PolicyDenied);
             }
-            rights.insert(action_right(action)?);
-            if action == ConsentAction::Wake {
-                wake_ceiling = rules.iter().filter_map(|rule| rule.ceiling()).min();
-                if let Some(ceiling) = wake_ceiling {
-                    constraints.insert(crate::authority::Constraint::WakeCeiling(ceiling));
-                }
-            }
+            constraints.insert(crate::authority::Constraint::RateLimit { maximum, window });
         }
         if rights.is_empty() {
-            // Biscuit authority blocks require at least one right. This inert marker keeps a
-            // deny-only closed-to-introductions filter representable; it is never an action right.
             rights.insert(Right::literal("consent:filter"));
         }
         let claims = CapabilityClaims::new(
@@ -267,6 +276,7 @@ impl BrokerConsentFilter {
             disclosed_to_host: true,
             closed_to_introductions,
             wake_ceiling,
+            manifest: selected,
             token,
             root,
             holder,
@@ -281,11 +291,13 @@ impl BrokerConsentFilter {
 
     /// Evaluate an opted-in coarse action at the broker boundary. Unselected actions remain
     /// endpoint-only and are therefore accepted for delivery to the endpoint.
+    #[allow(clippy::too_many_arguments)]
     pub fn permits(
         &self,
         now: Timestamp,
         action: ConsentAction,
         wake: WakeLevel,
+        world: &ConsentWorld,
         revoked: &[Vec<u8>],
         revocation_as_of: Timestamp,
     ) -> Result<bool, PolicyError> {
@@ -294,6 +306,7 @@ impl BrokerConsentFilter {
         }
         let mut operation = OperationRequest::new(action_operation(action)?, Vec::new());
         operation.wake_requested = wake;
+        operation.rate_usage = world.rate_usage;
         match verify_capability(
             &OperationRegistry::core(),
             &self.token,
@@ -305,10 +318,46 @@ impl BrokerConsentFilter {
             revoked,
             revocation_as_of,
         ) {
-            Ok(_) => Ok(true),
-            Err(PolicyError::PolicyDenied) => Ok(false),
-            Err(error) => Err(error),
+            Ok(_) => {}
+            Err(PolicyError::PolicyDenied) => return Ok(false),
+            Err(error) => return Err(error),
         }
+        let action_rules: Vec<_> = self
+            .manifest
+            .rules
+            .iter()
+            .filter(|rule| rule.action() == action)
+            .collect();
+        let matches = |rule: &&ConsentRule| {
+            scope_matches(rule.scope(), world) && subject_matches(rule.subject(), world)
+        };
+        let has_allow_list = action_rules
+            .iter()
+            .any(|rule| rule.decision() == ConsentDecision::Allow);
+        if has_allow_list
+            && !action_rules
+                .iter()
+                .filter(|rule| matches(rule))
+                .any(|rule| rule.decision() == ConsentDecision::Allow && rule_live(rule, now))
+        {
+            return Ok(false);
+        }
+        if !action_rules.iter().any(matches) {
+            return Ok(true);
+        }
+        Ok(
+            match evaluate_private_consent(
+                now,
+                Some(&self.manifest),
+                action,
+                world,
+                PrincipalKind::Human,
+                None,
+            ) {
+                ConsentResult::Allow { ceiling } => ceiling.is_none_or(|ceiling| wake <= ceiling),
+                _ => false,
+            },
+        )
     }
 }
 
