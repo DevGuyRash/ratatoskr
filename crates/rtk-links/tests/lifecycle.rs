@@ -1,0 +1,191 @@
+mod common;
+use common::*;
+use rtk_links::{machine::*, *};
+use rtk_types::*;
+
+#[test]
+fn c1_defaults_maxima_caps_and_modes() {
+    for (level, verb, default, max) in [
+        (
+            LinkLevel::L0,
+            LinkVerb::View,
+            DurationMs::from_days(90),
+            DurationMs::from_days(365),
+        ),
+        (
+            LinkLevel::L1,
+            LinkVerb::View,
+            DurationMs::from_days(7),
+            DurationMs::from_days(30),
+        ),
+        (
+            LinkLevel::L2,
+            LinkVerb::Post,
+            DurationMs::from_days(7),
+            DurationMs::from_days(30),
+        ),
+        (
+            LinkLevel::L3,
+            LinkVerb::View,
+            DurationMs::from_hours(1),
+            DurationMs::from_hours(24),
+        ),
+        (
+            LinkLevel::L1,
+            LinkVerb::JoinGuest,
+            DurationMs::from_hours(24),
+            DurationMs::from_days(7),
+        ),
+        (
+            LinkLevel::L2,
+            LinkVerb::Enroll,
+            DurationMs::from_hours(24),
+            DurationMs::from_days(7),
+        ),
+    ] {
+        let plan = prepare(spec(1, level, verb), &authority(), NOW, &registry()).unwrap();
+        assert_eq!(plan.declaration().expiry, NOW.saturating_add(default));
+        let mut capped = authority();
+        let cap = NOW.saturating_add(DurationMs::from_mins(10));
+        capped.ceiling_at = Some(cap);
+        let capped_plan = prepare(spec(1, level, verb), &capped, NOW, &registry()).unwrap();
+        assert_eq!(capped_plan.declaration().expiry, cap);
+        capped.ceiling_at = Some(NOW);
+        assert_eq!(
+            prepare(spec(1, level, verb), &capped, NOW, &registry())
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+        let mut s = spec(2, level, verb);
+        s.expiry = Some(
+            NOW.saturating_add(max)
+                .saturating_add(DurationMs::from_millis(1)),
+        );
+        assert!(matches!(
+            prepare(s, &authority(), NOW, &registry())
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::BoundViolated { .. }
+        ));
+        if matches!(verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+            assert_eq!(plan.declaration().mode, RetrievalMode::Once);
+            assert_eq!(plan.declaration().uses, Some(1));
+        }
+    }
+    let mut s = spec(3, LinkLevel::L1, LinkVerb::View);
+    let mut a = source(1);
+    a.burn_at = Some(NOW.saturating_add(DurationMs::from_days(2)));
+    let mut b = source(2);
+    b.ceiling_at = Some(NOW.saturating_add(DurationMs::from_days(1)));
+    s.sources = vec![a, b];
+    let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+    assert_eq!(
+        plan.declaration().expiry,
+        NOW.saturating_add(DurationMs::from_days(1))
+    );
+    assert!(plan.declaration().serving_only);
+}
+
+#[test]
+fn creation_rights_ceiling_immutable_scope_and_denials() {
+    for right in ["link:create:*", "declassify"] {
+        let mut a = authority();
+        a.rights.retain(|r| r.as_str() != right);
+        assert!(prepare(spec(1, LinkLevel::L1, LinkVerb::View), &a, NOW, &registry()).is_err());
+    }
+    for (level, verb) in [
+        (LinkLevel::L0, LinkVerb::Post),
+        (LinkLevel::L3, LinkVerb::Enroll),
+        (LinkLevel::L3, LinkVerb::JoinGuest),
+    ] {
+        assert!(prepare(spec(1, level, verb), &authority(), NOW, &registry()).is_err());
+    }
+    for right in rtk_policy::link_rights_ceiling(&registry()) {
+        let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
+        s.grants.insert(right);
+        assert!(prepare(s, &authority(), NOW, &registry()).is_err());
+    }
+    for kind in [0, 1, 2] {
+        let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
+        let mut a = source(1);
+        if kind == 0 {
+            a.kind = Kind::Secret;
+        } else {
+            a.per_principal_burn = true;
+        }
+        s.sources.push(a);
+        assert!(prepare(s, &authority(), NOW, &registry()).is_err());
+    }
+    let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
+    let mut denied = source(2);
+    denied.derivative_allowed = false;
+    s.sources = vec![source(1), denied];
+    let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+    assert_eq!(plan.declaration().skipped.len(), 1);
+    assert_eq!(
+        plan.declaration().scope,
+        rtk_proto::ApprovalScope::Resolved(vec![(Seq(1), HeaderDigest::from_bytes([1; 32]))])
+    );
+    let mut a = authority();
+    a.source_label = ConfidentialityLabel::HostConfidential;
+    assert!(prepare(spec(1, LinkLevel::L3, LinkVerb::View), &a, NOW, &registry()).is_err());
+    assert!(
+        prepare(
+            spec(1, LinkLevel::L1, LinkVerb::JoinGuest),
+            &a,
+            NOW,
+            &registry()
+        )
+        .is_err()
+    );
+    a.locked = true;
+    let mut s = spec(1, LinkLevel::L1, LinkVerb::JoinGuest);
+    s.approve_on_redeem = true;
+    assert!(prepare(s, &a, NOW, &registry()).is_err());
+}
+
+#[test]
+fn enrollment_links_cannot_unlock_membership() {
+    let mut a = authority();
+    a.locked = true;
+    for verb in [LinkVerb::JoinGuest, LinkVerb::Enroll] {
+        let mut s = spec(22, LinkLevel::L2, verb);
+        s.approve_on_redeem = true;
+        assert!(prepare(s, &a, NOW, &registry()).is_err());
+    }
+}
+
+#[test]
+fn ledger_precedes_activation_and_n_times_replay_is_refused() {
+    let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
+    s.uses = Some(2);
+    let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+    assert!(
+        plan.activate(
+            &rtk_labels::DisclosureLedger::new(space()),
+            &effect_key(),
+            NOW
+        )
+        .is_err()
+    );
+    let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
+    s.uses = Some(2);
+    let (live, ledger) = activate(s);
+    assert_eq!(ledger.entries().count(), 1);
+    let mut row = LinkRecord::new(live, Some(cipher()), None).unwrap();
+    row.redeem([1; 32], IpClass::Public, &facts(), NOW).unwrap();
+    assert!(row.redeem([1; 32], IpClass::Public, &facts(), NOW).is_err());
+    assert_eq!(row.redemptions(), 1);
+    row.redeem([2; 32], IpClass::Public, &facts(), NOW).unwrap();
+    assert_eq!(row.state(NOW), State::Consumed);
+    assert!(!row.ciphertext_present());
+    assert_eq!(
+        row.redeem([3; 32], IpClass::Public, &facts(), NOW)
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+}

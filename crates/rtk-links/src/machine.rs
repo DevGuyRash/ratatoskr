@@ -1,0 +1,732 @@
+//! Deterministic creation and redemption decisions. Persist a changed row under the space
+//! fence before returning its object or receipt. Every input is a current authenticated fact.
+use crate::{Error, GatewayDeclaration, LinkVerb, Result, RetrievalMode};
+use rtk_crypto::{Rng, sha256};
+use rtk_labels::DisclosureLedger;
+use rtk_policy::{LinkDecision, LinkRequest, LinkVerdict, OperationRegistry, Right};
+use rtk_proto::{ApprovalScope, DisclosurePath, DisclosureState, LedgerId};
+use rtk_types::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedGateway {
+    pub principal: PrincipalId,
+    pub origin: String,
+    pub declaration: GatewayDeclaration,
+}
+/// Projection targets carry the signed manifest digest and the separate MLS space, never a
+/// claim that a thread is a narrower membership boundary within its source group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinTarget {
+    Space,
+    Projection {
+        space: SpaceId,
+        thread: ThreadId,
+        manifest_digest: [u8; 32],
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropReceiver {
+    pub principal: PrincipalId,
+    pub encryption_key: rtk_crypto::X25519Public,
+    pub secret: bool,
+}
+/// Source metadata resolved and authorized by the creating endpoint, after signature checks.
+#[derive(Clone)]
+pub struct SnapshotSource {
+    pub message: MessageRef,
+    pub kind: Kind,
+    pub derivative_allowed: bool,
+    pub per_principal_burn: bool,
+    pub burn_at: Option<Timestamp>,
+    pub ceiling_at: Option<Timestamp>,
+}
+#[derive(Clone)]
+pub struct CreateSpec {
+    pub id: LinkId,
+    pub creator: PrincipalId,
+    pub device: DeviceId,
+    pub space: SpaceId,
+    pub ledger: LedgerId,
+    pub level: LinkLevel,
+    pub verb: LinkVerb,
+    pub mode: Option<RetrievalMode>,
+    pub expiry: Option<Timestamp>,
+    /// Counts successful POSTs only. A repeatable GET never consumes a use or promises a
+    /// download limit. Once and membership tickets always have exactly one use.
+    pub uses: Option<u32>,
+    pub sources: Vec<SnapshotSource>,
+    pub grants: BTreeSet<Right>,
+    pub gateway: Option<NamedGateway>,
+    pub shortener: Option<String>,
+    pub approve_on_redeem: bool,
+    pub join_target: Option<JoinTarget>,
+    pub guest_threads: BTreeSet<ThreadId>,
+    pub enrollment_org: Option<OrgId>,
+    pub receiver: Option<DropReceiver>,
+    pub reader: ReachClass,
+}
+#[derive(Clone)]
+pub struct CreationAuthority {
+    /// Effective rights after token, role, scope and consent intersection in rtk-policy.
+    pub rights: BTreeSet<Right>,
+    pub level_enabled: bool,
+    pub creator_active: bool,
+    /// Must be nonempty: the IDs returned by CapabilityToken::revocation_ids for the
+    /// authenticated creator token and its ancestors. Bootstrap must issue a token first.
+    /// These IDs are non-secret. Serving lifetime is independent of token mint TTL.
+    pub creator_revocation_ids: Vec<Vec<u8>>,
+    pub source_label: ConfidentialityLabel,
+    /// Absolute end of the space's remaining burn ceiling, if any. This applies to
+    /// handles, drop boxes and tickets too, even when there are no snapshot sources.
+    pub ceiling_at: Option<Timestamp>,
+    pub locked: bool,
+    pub gateway_accepted: bool,
+    pub approval_required: bool,
+    /// Verified approval over the exact immutable scope. The runner consumes it atomically
+    /// at the creation commit; prepare/preflight never consumes an approval.
+    pub approved_scope: Option<[u8; 32]>,
+}
+
+/// Sealed `link-created` control payload and room-indicator entry. No fragment or credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Declaration {
+    pub link: LinkId,
+    pub space: SpaceId,
+    pub creator: PrincipalId,
+    pub device: DeviceId,
+    pub creator_revocation_ids: Vec<Vec<u8>>,
+    pub ledger: LedgerId,
+    pub level: LinkLevel,
+    pub verb: LinkVerb,
+    pub mode: RetrievalMode,
+    pub scope: ApprovalScope,
+    pub skipped: Vec<MessageRef>,
+    pub created_at: Timestamp,
+    pub expiry: Timestamp,
+    pub uses: Option<u32>,
+    pub gateway: Option<NamedGateway>,
+    pub shortener: Option<String>,
+    pub approve_on_redeem: bool,
+    pub join_target: Option<JoinTarget>,
+    pub guest_threads: BTreeSet<ThreadId>,
+    pub enrollment_org: Option<OrgId>,
+    pub receiver: Option<DropReceiver>,
+    pub source_label: ConfidentialityLabel,
+    pub serving_only: bool,
+}
+impl Declaration {
+    pub fn control_message(&self) -> Result<rtk_proto::ControlPayload> {
+        Ok(rtk_proto::ControlPayload::Domain {
+            name: "link-created".into(),
+            body: rtk_codec::to_vec(self)?,
+        })
+    }
+    pub fn audience(&self) -> &'static str {
+        match self.level {
+            LinkLevel::L0 => "instructions only; no content or authority",
+            LinkLevel::L1 | LinkLevel::L2 => "holders of link; age encrypted, not MLS protected",
+            LinkLevel::L3 => {
+                "gateway operator, credential holders and their fetching/processing services"
+            }
+        }
+    }
+    pub fn shortener_disclosure(&self) -> Option<String> {
+        self.shortener
+            .as_ref()
+            .map(|origin| format!("shortener {origin} sees click metadata."))
+    }
+}
+pub struct CreationPlan {
+    declaration: Declaration,
+    pub decision: LinkDecision,
+}
+impl CreationPlan {
+    pub fn declaration(&self) -> &Declaration {
+        &self.declaration
+    }
+    /// Signed write-before-effect record for the existing evidence journal/EffectRunner.
+    pub fn disclosure_event(
+        &self,
+        mut attempt: rtk_proto::AttemptRecord,
+        effect_key: &rtk_crypto::EffectKey,
+        signer: &rtk_crypto::SigningKey,
+    ) -> Result<rtk_proto::AttemptEvent> {
+        let d = &self.declaration;
+        if attempt.executor != d.device || attempt.time != d.created_at {
+            return Err(Error::denied());
+        }
+        attempt.disclosure_ref = Some(d.ledger);
+        attempt.args_commitment = rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
+            effect_key,
+            "link.create",
+            d,
+            &d.space,
+            &attempt.effect_id,
+        )?);
+        let intent = rtk_proto::DisclosureIntent {
+            ledger_id: d.ledger,
+            attempt_id: attempt.attempt_id,
+            space: d.space,
+            object: disclosed_object(d),
+            path: DisclosurePath::Link(d.level),
+            recipient_class: if d.level == LinkLevel::L3 {
+                rtk_proto::RecipientClass::Gateway
+            } else {
+                rtk_proto::RecipientClass::LinkHolders
+            },
+            host_operated: d
+                .gateway
+                .as_ref()
+                .is_some_and(|g| !g.declaration.independent()),
+            actor: d.device,
+            time: d.created_at,
+            expiry: Some(d.expiry),
+        };
+        Ok(rtk_proto::AttemptEvent::new(
+            rtk_proto::Signed::sign(attempt, signer)?,
+            Some(rtk_proto::Signed::sign(intent, signer)?),
+            BTreeSet::new(),
+        )?)
+    }
+    /// A label ledger entry can reach Possible only after its signed intent was durably
+    /// acknowledged. This guard precedes storage of the live row and sealed declaration.
+    pub fn activate(
+        self,
+        ledger: &DisclosureLedger,
+        effect_key: &rtk_crypto::EffectKey,
+        now: Timestamp,
+    ) -> Result<LedgeredLink> {
+        check_ledger(
+            ledger,
+            &self.declaration,
+            DisclosurePath::Link(self.declaration.level),
+            now,
+        )?;
+        let attempt = ledger
+            .entry(self.declaration.ledger)
+            .ok_or_else(Error::denied)?
+            .attempt();
+        let commitment = rtk_crypto::args_commitment(
+            effect_key,
+            "link.create",
+            &self.declaration,
+            &self.declaration.space,
+            &attempt.effect_id,
+        )?;
+        if commitment != attempt.args_commitment.0 {
+            return Err(Error::denied());
+        }
+        Ok(LedgeredLink(self.declaration))
+    }
+}
+pub struct LedgeredLink(pub(crate) Declaration);
+impl LedgeredLink {
+    pub fn declaration(&self) -> &Declaration {
+        &self.0
+    }
+}
+
+pub fn prepare(
+    spec: CreateSpec,
+    authority: &CreationAuthority,
+    now: Timestamp,
+    registry: &OperationRegistry,
+) -> Result<CreationPlan> {
+    let right = Right::new(format!("link:create:{:?}", spec.level))?;
+    let has = |required: &Right| authority.rights.iter().any(|r| r.covers(required));
+    if !authority.creator_active || !authority.level_enabled || !has(&right) {
+        return Err(Error::denied());
+    }
+    if authority.creator_revocation_ids.is_empty()
+        || authority.creator_revocation_ids.len() > 64
+        || authority
+            .creator_revocation_ids
+            .iter()
+            .any(|id| id.is_empty() || id.len() > 512)
+    {
+        return Err(Error::denied());
+    }
+    let ticket = matches!(spec.verb, LinkVerb::JoinGuest | LinkVerb::Enroll);
+    if spec.level != LinkLevel::L0 && !has(&Right::new("declassify")?) {
+        return Err(Error::denied());
+    }
+    if ticket
+        && !has(&Right::new(if spec.verb == LinkVerb::Enroll {
+            "enroll"
+        } else {
+            "invite"
+        })?)
+    {
+        return Err(Error::denied());
+    }
+    if spec.sources.len() > 100_000 || spec.uses == Some(0) {
+        return Err(Error::malformed());
+    }
+    let mode = spec.mode.unwrap_or(
+        if ticket || (spec.level == LinkLevel::L3 && spec.verb == LinkVerb::View) {
+            RetrievalMode::Once
+        } else {
+            RetrievalMode::Repeatable
+        },
+    );
+    if (ticket && mode != RetrievalMode::Once)
+        || (spec.level == LinkLevel::L0
+            && (mode != RetrievalMode::Repeatable || spec.uses.is_some()))
+        || (mode == RetrievalMode::Once && spec.uses.is_some_and(|n| n != 1))
+    {
+        return Err(Error::denied());
+    }
+    if (spec.verb == LinkVerb::JoinGuest) != spec.join_target.is_some()
+        || (spec.verb == LinkVerb::Post) != spec.receiver.is_some()
+    {
+        return Err(Error::denied());
+    }
+    if spec.approve_on_redeem && !ticket {
+        return Err(Error::denied());
+    }
+    if (spec.verb == LinkVerb::Enroll) != spec.enrollment_org.is_some()
+        || (spec.verb != LinkVerb::JoinGuest && !spec.guest_threads.is_empty())
+        || (spec.verb == LinkVerb::JoinGuest && spec.guest_threads.is_empty())
+        || (spec.verb != LinkVerb::View && !spec.sources.is_empty())
+    {
+        return Err(Error::denied());
+    }
+    if spec.level == LinkLevel::L0 && (!spec.sources.is_empty() || !spec.grants.is_empty()) {
+        return Err(Error::denied());
+    }
+    if spec.level == LinkLevel::L3 {
+        let gateway = spec.gateway.as_ref().ok_or_else(Error::denied)?;
+        if !authority.gateway_accepted {
+            return Err(Error::denied());
+        }
+        rtk_net::Origin::parse(&gateway.origin)?;
+    } else if spec.gateway.is_some() {
+        return Err(Error::denied());
+    }
+    if let Some(shortener) = &spec.shortener {
+        if ticket {
+            return Err(Error::denied());
+        }
+        rtk_net::Origin::parse(shortener)?;
+    }
+    let (parameter, default) = lifetime(spec.level, ticket);
+    let requested = spec
+        .expiry
+        .unwrap_or(now.checked_add(default).ok_or_else(Error::malformed)?);
+    let duration = requested
+        .checked_since(now)
+        .filter(|d| *d != DurationMs::ZERO)
+        .ok_or_else(Error::denied)?;
+    parameter
+        .check(rtk_types::defaults::Value::Duration(duration))
+        .map_err(|outcome| Error::new(outcome, "link lifetime"))?;
+    let mut expiry = authority
+        .ceiling_at
+        .map_or(requested, |cap| requested.min(cap));
+    let mut earliest = authority.ceiling_at;
+    let mut scope = Vec::new();
+    let mut skipped = Vec::new();
+    let mut contains_secret = false;
+    let mut contains_per_principal = false;
+    for source in spec.sources {
+        if source.message.space != spec.space {
+            return Err(Error::denied());
+        }
+        if !source.derivative_allowed {
+            skipped.push(source.message);
+            continue;
+        }
+        contains_secret |= source.kind == Kind::Secret;
+        contains_per_principal |= source.per_principal_burn;
+        for cap in [source.burn_at, source.ceiling_at].into_iter().flatten() {
+            expiry = expiry.min(cap);
+            earliest = Some(earliest.map_or(cap, |old: Timestamp| old.min(cap)));
+        }
+        scope.push((source.message.seq, source.message.header_digest));
+    }
+    if expiry <= now {
+        return Err(Error::new(Outcome::TargetBurned, "source lifetime ended"));
+    }
+    scope.sort();
+    if scope.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(Error::malformed());
+    }
+    let scope = ApprovalScope::Resolved(scope);
+    if authority.approval_required && authority.approved_scope != Some(scope.digest()?) {
+        return Err(Error::denied());
+    }
+    let request = LinkRequest {
+        level: spec.level,
+        verb: spec.verb,
+        retrieval: mode,
+        reader: spec.reader,
+        target_host_confidential: authority.source_label == ConfidentialityLabel::HostConfidential,
+        target_confidentiality: if authority.source_label == ConfidentialityLabel::Transparent {
+            Confidentiality::Transparent
+        } else {
+            Confidentiality::Sealed
+        },
+        target_locked: authority.locked,
+        approve_on_redeem: spec.approve_on_redeem,
+        expiry: Some(expiry),
+        now,
+        contains_view_once: contains_per_principal,
+        contains_secret,
+        earliest_trigger: earliest,
+        author_allows: true,
+        ceiling_rights: spec.grants,
+        gateway: spec.gateway.as_ref().map(|g| g.declaration.clone()),
+        get_only_reader: spec.reader == ReachClass::R0,
+        ..LinkRequest::default()
+    };
+    let decision = rtk_policy::evaluate_link(registry, &request)?;
+    match &decision.verdict {
+        LinkVerdict::SafeOnOpeningPath | LinkVerdict::LabeledDowngrade(_) => {}
+        LinkVerdict::NotAvailable | LinkVerdict::NotHostProof => {
+            return Err(Error::new(
+                Outcome::UnsupportedForReachClass,
+                "reader cannot open link",
+            ));
+        }
+        _ => return Err(Error::denied()),
+    }
+    if !crate::pages::supports(spec.reader, spec.level, spec.verb) {
+        return Err(Error::new(
+            Outcome::UnsupportedForReachClass,
+            "reader cannot perform verb",
+        ));
+    }
+    Ok(CreationPlan {
+        decision,
+        declaration: Declaration {
+            link: spec.id,
+            space: spec.space,
+            creator: spec.creator,
+            device: spec.device,
+            creator_revocation_ids: authority.creator_revocation_ids.clone(),
+            ledger: spec.ledger,
+            level: spec.level,
+            verb: spec.verb,
+            mode,
+            scope,
+            skipped,
+            created_at: now,
+            expiry,
+            uses: if mode == RetrievalMode::Once {
+                Some(1)
+            } else {
+                spec.uses
+            },
+            gateway: spec.gateway,
+            shortener: spec.shortener,
+            approve_on_redeem: spec.approve_on_redeem,
+            join_target: spec.join_target,
+            guest_threads: spec.guest_threads,
+            enrollment_org: spec.enrollment_org,
+            receiver: spec.receiver,
+            source_label: authority.source_label,
+            serving_only: earliest.is_some(),
+        },
+    })
+}
+fn lifetime(level: LinkLevel, ticket: bool) -> (Param, DurationMs) {
+    use rtk_types::defaults::*;
+    if ticket {
+        return (Param::TicketLifetime, TICKET_LIFETIME);
+    }
+    match level {
+        LinkLevel::L0 => (Param::LinkL0Lifetime, LINK_L0_LIFETIME),
+        LinkLevel::L1 => (Param::LinkL1Lifetime, LINK_L1_LIFETIME),
+        LinkLevel::L2 => (Param::LinkL2Lifetime, LINK_L2_LIFETIME),
+        LinkLevel::L3 => (Param::LinkL3Lifetime, LINK_L3_LIFETIME),
+    }
+}
+pub(crate) fn check_ledger(
+    ledger: &DisclosureLedger,
+    declaration: &Declaration,
+    path: DisclosurePath,
+    now: Timestamp,
+) -> Result<()> {
+    let entry = ledger
+        .entry(declaration.ledger)
+        .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing disclosure intent"))?;
+    let intent = entry.intent();
+    if entry.state() != DisclosureState::Possible
+        || !entry.live(now)
+        || intent.space != declaration.space
+        || intent.actor != declaration.device
+        || intent.path != path
+        || intent.expiry != Some(declaration.expiry)
+        || intent.object != disclosed_object(declaration)
+    {
+        return Err(Error::denied());
+    }
+    Ok(())
+}
+pub(crate) fn disclosed_object(declaration: &Declaration) -> rtk_proto::DisclosedObject {
+    if let ApprovalScope::Resolved(items) = &declaration.scope
+        && let [(seq, header_digest)] = items.as_slice()
+    {
+        rtk_proto::DisclosedObject::Message(MessageRef {
+            space: declaration.space,
+            seq: *seq,
+            header_digest: *header_digest,
+        })
+    } else {
+        rtk_proto::DisclosedObject::Space
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum State {
+    Live,
+    Consumed,
+    Revoked,
+    Expired,
+    Burned,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum IpClass {
+    Public,
+    Private,
+    Oblivious,
+    Unknown,
+}
+impl IpClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Oblivious => "oblivious",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+/// Serializable broker data; L3 plaintext and every fragment are structurally absent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRecord {
+    pub(crate) declaration: Declaration,
+    pub(crate) state: State,
+    pub(crate) ciphertext: Option<Vec<u8>>,
+    pub(crate) ciphertext_digest: Option<[u8; 32]>,
+    pub(crate) ciphertext_available: bool,
+    pub(crate) credential_hash: Option<[u8; 32]>,
+    pub(crate) redemptions: u32,
+    pub(crate) fetches: u64,
+    pub(crate) ips: BTreeMap<IpClass, u64>,
+    pub(crate) bound_keys: BTreeSet<[u8; 32]>,
+    pub(crate) pending: Option<crate::ticket::Redemption>,
+}
+impl LinkRecord {
+    pub fn new(
+        link: LedgeredLink,
+        ciphertext: Option<Vec<u8>>,
+        credential: Option<CredentialHash>,
+    ) -> Result<Self> {
+        if matches!(link.0.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+            return Err(Error::denied());
+        }
+        Self::construct(link, ciphertext, credential.map(|c| c.0))
+    }
+    pub fn ticket(
+        link: LedgeredLink,
+        ciphertext: Vec<u8>,
+        credential: &crate::ticket::TicketCredential,
+    ) -> Result<Self> {
+        if !matches!(link.0.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+            || !matches!(link.0.level, LinkLevel::L1 | LinkLevel::L2)
+        {
+            return Err(Error::denied());
+        }
+        let mut row = Self::construct(link, Some(ciphertext), None)?;
+        row.credential_hash = Some(credential.hash());
+        Ok(row)
+    }
+    fn construct(
+        link: LedgeredLink,
+        ciphertext: Option<Vec<u8>>,
+        credential: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        match link.0.level {
+            LinkLevel::L0 if ciphertext.is_some() || credential.is_some() => {
+                return Err(Error::denied());
+            }
+            LinkLevel::L1 | LinkLevel::L2 if credential.is_some() || ciphertext.is_none() => {
+                return Err(Error::denied());
+            }
+            LinkLevel::L3 if ciphertext.is_some() || credential.is_none() => {
+                return Err(Error::denied());
+            }
+            _ => {}
+        }
+        if let Some(boxed) = &ciphertext {
+            crate::linkbox::bounded_age(boxed)?;
+        }
+        Ok(Self {
+            declaration: link.0,
+            state: State::Live,
+            ciphertext_digest: ciphertext.as_ref().map(|b| sha256(b)),
+            ciphertext_available: ciphertext.is_some(),
+            ciphertext,
+            credential_hash: credential,
+            redemptions: 0,
+            fetches: 0,
+            ips: BTreeMap::new(),
+            bound_keys: BTreeSet::new(),
+            pending: None,
+        })
+    }
+    pub fn declaration(&self) -> &Declaration {
+        &self.declaration
+    }
+    pub fn state(&self, now: Timestamp) -> State {
+        if self.state == State::Live && now >= self.declaration.expiry {
+            State::Expired
+        } else {
+            self.state
+        }
+    }
+    pub fn ciphertext_present(&self) -> bool {
+        self.ciphertext_available
+    }
+    pub fn fetches(&self) -> u64 {
+        self.fetches
+    }
+    pub fn redemptions(&self) -> u32 {
+        self.redemptions
+    }
+    pub fn ip_classes(&self) -> &BTreeMap<IpClass, u64> {
+        &self.ips
+    }
+    pub fn check(&self, facts: &ActionFacts, now: Timestamp) -> Result<()> {
+        if self.effective_state(facts, now) != State::Live
+            || now < self.declaration.created_at
+            || !facts.creator_authorized
+            || !facts.visible
+            || facts.burned
+            || !facts.author_allows
+        {
+            return Err(Error::hidden());
+        }
+        if !facts.rate_allowed {
+            return Err(Error::new(Outcome::Overloaded, "link rate limit"));
+        }
+        if self.declaration.level == LinkLevel::L3
+            && (!facts.delegate_authorized || !facts.burn_synchronized)
+        {
+            return Err(Error::hidden());
+        }
+        Ok(())
+    }
+    pub fn effective_state(&self, facts: &ActionFacts, now: Timestamp) -> State {
+        if facts.burned {
+            State::Burned
+        } else if !facts.creator_authorized
+            || !facts.author_allows
+            || self
+                .declaration
+                .creator_revocation_ids
+                .iter()
+                .any(|id| facts.revoked_capabilities.contains(id))
+        {
+            State::Revoked
+        } else {
+            self.state(now)
+        }
+    }
+    pub fn authorize_header(
+        &self,
+        authorization: Option<&str>,
+        gateway: Option<PrincipalId>,
+    ) -> Result<()> {
+        if self.declaration.level != LinkLevel::L3 {
+            return Ok(());
+        }
+        if gateway != self.declaration.gateway.as_ref().map(|g| g.principal) {
+            return Err(Error::hidden());
+        }
+        let supplied = authorization
+            .and_then(|a| a.strip_prefix("Bearer "))
+            .filter(|s| s.len() == 22)
+            .and_then(|s| data_encoding::BASE64URL_NOPAD.decode(s.as_bytes()).ok())
+            .map(Zeroizing::new);
+        let supplied = supplied
+            .filter(|b| b.len() == 16)
+            .ok_or_else(Error::hidden)?;
+        if !self
+            .credential_hash
+            .is_some_and(|expected| bool::from(expected.ct_eq(&sha256(&supplied))))
+        {
+            return Err(Error::hidden());
+        }
+        Ok(())
+    }
+    /// Execute only on a transaction-local row; rollback discards all changes on any error.
+    pub fn redeem(
+        &mut self,
+        fresh_key: [u8; 32],
+        ip: IpClass,
+        facts: &ActionFacts,
+        now: Timestamp,
+    ) -> Result<()> {
+        self.check(facts, now)?;
+        if self.declaration.level == LinkLevel::L0
+            || fresh_key == [0; 32]
+            || self.bound_keys.contains(&fresh_key)
+        {
+            return Err(Error::hidden());
+        }
+        if self.bound_keys.len() >= 100_000 {
+            return Err(Error::new(Outcome::Overloaded, "link redemption capacity"));
+        }
+        self.redemptions = self.redemptions.checked_add(1).ok_or_else(Error::denied)?;
+        self.bound_keys.insert(fresh_key);
+        let count = self.ips.entry(ip).or_default();
+        *count = count.saturating_add(1);
+        if self.declaration.uses.is_some_and(|n| self.redemptions >= n) {
+            self.state = State::Consumed;
+            self.ciphertext = None;
+            self.ciphertext_available = false;
+        }
+        Ok(())
+    }
+    pub(crate) fn end(&mut self, state: State) {
+        self.state = state;
+        self.ciphertext = None;
+        self.ciphertext_available = false;
+    }
+}
+/// Computed by the serving assembler from current authenticated policy/burn projections.
+#[derive(Clone, Debug)]
+pub struct ActionFacts {
+    pub creator_authorized: bool,
+    pub revoked_capabilities: BTreeSet<Vec<u8>>,
+    pub visible: bool,
+    pub rate_allowed: bool,
+    pub burned: bool,
+    pub author_allows: bool,
+    pub delegate_authorized: bool,
+    pub burn_synchronized: bool,
+}
+
+pub struct GatewayCredential(Zeroizing<[u8; 16]>);
+#[derive(Clone, Copy)]
+pub struct CredentialHash([u8; 32]);
+impl GatewayCredential {
+    pub fn generate(rng: &mut dyn Rng) -> Self {
+        let mut token = Zeroizing::new([0; 16]);
+        rng.fill_bytes(token.as_mut());
+        Self(token)
+    }
+    pub fn verifier(&self) -> CredentialHash {
+        CredentialHash(sha256(self.0.as_ref()))
+    }
+    pub fn authorization(&self) -> Zeroizing<String> {
+        let encoded = Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(self.0.as_ref()));
+        Zeroizing::new(format!("Bearer {}", encoded.as_str()))
+    }
+}

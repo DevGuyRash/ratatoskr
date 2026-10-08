@@ -6,10 +6,16 @@
 //! [`rtk_types::EvidenceStatus::Unreviewed`].
 #![forbid(unsafe_code)]
 
+pub mod admission;
+pub mod discovery;
+pub mod dropbox;
 mod error;
 pub mod linkbox;
 pub mod locator;
+pub mod machine;
 pub mod pages;
+pub mod serving;
+pub mod ticket;
 pub mod urls;
 
 pub use error::{Error, Result};

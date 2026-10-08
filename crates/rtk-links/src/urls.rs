@@ -65,12 +65,14 @@ impl PublicLinkUrl {
 pub struct Fragment {
     pub(crate) identity: age::x25519::Identity,
     origin: Origin,
+    ticket: Option<crate::ticket::TicketCredential>,
 }
 impl Fragment {
     pub fn generate(origin: Origin) -> Self {
         Self {
             identity: age::x25519::Identity::generate(),
             origin,
+            ticket: None,
         }
     }
     pub fn origin(&self) -> &Origin {
@@ -81,7 +83,23 @@ impl Fragment {
         Zeroizing::new(self.identity.to_string().expose_secret().to_owned())
     }
     pub fn expose_fragment(&self) -> Zeroizing<String> {
-        Zeroizing::new(format!("v1.{}.{}", BASE64URL_NOPAD.encode(self.origin.as_str().as_bytes()), self.identity_text().as_str()))
+        let mut value = Zeroizing::new(format!(
+            "v1.{}.{}",
+            BASE64URL_NOPAD.encode(self.origin.as_str().as_bytes()),
+            self.identity_text().as_str()
+        ));
+        if let Some(ticket) = &self.ticket {
+            value.push('.');
+            value.push_str(&ticket.expose_for_fragment());
+        }
+        value
+    }
+    pub fn with_ticket(mut self, ticket: crate::ticket::TicketCredential) -> Self {
+        self.ticket = Some(ticket);
+        self
+    }
+    pub fn ticket(&self) -> Option<&crate::ticket::TicketCredential> {
+        self.ticket.as_ref()
     }
     pub fn parse(input: &str) -> Result<Self> {
         if input.len() > 1536 {
@@ -100,12 +118,17 @@ impl Fragment {
             .ok_or_else(Error::malformed)?
             .parse()
             .map_err(|_| Error::malformed())?;
+        let ticket = parts
+            .next()
+            .map(crate::ticket::TicketCredential::parse)
+            .transpose()?;
         if parts.next().is_some() {
             return Err(Error::malformed());
         }
         Ok(Self {
             identity,
             origin,
+            ticket,
         })
     }
     /// Appends only after shortening. The public URL can never obtain the identity.
@@ -150,7 +173,7 @@ impl OpenUrl {
     /// A shortener may redirect once to the pinned final origin. Redirects never replace or
     /// transmit the original fragment. Cross-origin redirects from the pinned origin fail.
     pub fn redirect(&mut self, location: &str) -> Result<()> {
-        if self.destination.origin() == self.fragment.origin() {
+        if self.verify_final_origin().is_ok() {
             return Err(Error::denied());
         }
         let target = PublicLinkUrl::parse(location)?;

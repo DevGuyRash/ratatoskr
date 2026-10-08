@@ -18,7 +18,6 @@ rtk-policy.workspace = true
 rtk-identity.workspace = true
 rtk-labels.workspace = true
 rtk-delivery.workspace = true
-rtk-retention.workspace = true
 rtk-net.workspace = true
 rtk-store.workspace = true
 rtk-kt.workspace = true
@@ -30,6 +29,10 @@ subtle.workspace = true
 data-encoding.workspace = true
 url.workspace = true
 http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
 tokio.workspace = true
 age = { workspace = true, features = ["armor"] }
 bech32.workspace = true
@@ -43,6 +46,10 @@ rtk-testkit.workspace = true
 rtk-store-pg.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+rustls.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
