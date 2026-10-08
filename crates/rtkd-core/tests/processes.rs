@@ -120,6 +120,8 @@ fn main() {
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(30), async {
                 supervisor_lifecycle().await;
+                supervisor_recovers_its_budget_after_a_stable_incarnation().await;
+                supervisor_deadlines_and_start_failures_are_visible().await;
                 rejected_children_never_become_ready().await;
                 bounded_calls_and_shutdown().await;
             })
@@ -138,6 +140,9 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
     );
     if context.role == ProcessRole::Witness {
         return Ok(());
+    }
+    if context.role == ProcessRole::ExtHost {
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     let key_store = tempfile::tempdir()?;
     assert_eq!(
@@ -172,6 +177,10 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
             }
             b"crash" => std::process::exit(23),
             b"clean-exit" => return Ok(()),
+            b"slow" => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                context.channel.send(b"completed").await?;
+            }
             b"wait-for-stop" => {
                 context.cancellation.cancelled().await;
                 return Ok(());
@@ -213,6 +222,7 @@ async fn supervisor_lifecycle() {
         max_restarts: 2,
         initial_backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(100),
+        ..Default::default()
     };
     assert_eq!(restart.delay(0), Duration::from_millis(50));
     assert_eq!(restart.delay(10), Duration::from_millis(100));
@@ -261,7 +271,7 @@ async fn supervisor_lifecycle() {
     assert!(custodian.call(b"crash".to_vec()).await.is_err());
     assert_eq!(
         custodian.wait_running().await.unwrap_err().outcome(),
-        Outcome::TargetUnavailable
+        Outcome::OutcomeUnknown { reason: None }
     );
     assert!(supervisor.require_peers().is_err());
     let broker_pid = match broker.state() {
@@ -276,6 +286,134 @@ async fn supervisor_lifecycle() {
         "shutdown returns only after reaping child"
     );
     assert!(broker.call(b"after-shutdown".to_vec()).await.is_err());
+}
+
+#[cfg(unix)]
+async fn supervisor_recovers_its_budget_after_a_stable_incarnation() {
+    let clock = Arc::new(rtk_env::ManualClock::default());
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(std::env::current_exe().unwrap()),
+        RestartPolicy {
+            max_restarts: 1,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    role.wait_running().await.unwrap();
+    for generation in 1..=3 {
+        // Only the injected clock establishes stable uptime; no scheduling delay resets it.
+        if generation > 1 {
+            clock.advance(rtk_types::DurationMs::from_millis(50));
+        }
+        assert_eq!(
+            role.call(b"crash".to_vec()).await.unwrap_err().outcome(),
+            Outcome::OutcomeUnknown { reason: None }
+        );
+        assert!(
+            matches!(role.wait_running().await.unwrap(), RoleState::Running { incarnation, .. } if incarnation == generation)
+        );
+    }
+    assert!(role.call(b"crash".to_vec()).await.is_err());
+    assert_eq!(
+        role.wait_running().await.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    supervisor.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+async fn supervisor_deadlines_and_start_failures_are_visible() {
+    let plan = SupervisorPlan {
+        executable: std::env::current_exe().unwrap(),
+        children: vec![ChildSpec {
+            role: ProcessRole::ExtHost,
+            required: true,
+        }],
+    };
+    for (start_timeout, expected) in [
+        (Duration::from_millis(20), Some(Outcome::TimedOut)),
+        (Duration::from_secs(2), None),
+    ] {
+        let supervisor = Supervisor::start(
+            plan.clone(),
+            RestartPolicy {
+                max_restarts: 0,
+                start_timeout,
+                call_timeout: Duration::from_secs(2),
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+        )
+        .unwrap();
+        let mut role = supervisor.role(ProcessRole::ExtHost).unwrap();
+        if let Some(outcome) = expected {
+            assert_eq!(role.wait_running().await.unwrap_err().outcome(), outcome);
+            assert_eq!(role.state(), RoleState::Failed(outcome));
+        } else {
+            role.wait_running().await.unwrap();
+            assert_eq!(role.call(b"slow".to_vec()).await.unwrap(), b"completed");
+        }
+        supervisor.shutdown().await.unwrap();
+    }
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(std::env::current_exe().unwrap()),
+        RestartPolicy {
+            max_restarts: 0,
+            call_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    role.wait_running().await.unwrap();
+    assert_eq!(
+        role.call(b"slow".to_vec())
+            .await
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "timed-out (state unknown)"
+    );
+    assert_eq!(
+        role.wait_running().await.unwrap_err().outcome(),
+        Outcome::TimedOut
+    );
+    supervisor.shutdown().await.unwrap();
+
+    let missing = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(missing.path().join("missing-executable")),
+        RestartPolicy {
+            max_restarts: 0,
+            ..Default::default()
+        },
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    assert_eq!(
+        role.wait_running().await.unwrap_err().outcome(),
+        Outcome::Failed
+    );
+    assert_eq!(role.state(), RoleState::Failed(Outcome::Failed));
+    supervisor.shutdown().await.unwrap();
+    for policy in [
+        RestartPolicy {
+            start_timeout: Duration::ZERO,
+            ..Default::default()
+        },
+        RestartPolicy {
+            call_timeout: Duration::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(Supervisor::start(plan.clone(), policy, Arc::new(rtk_env::SystemClock)).is_err());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -668,10 +806,13 @@ async fn rejected_children_never_become_ready() {
         )
         .unwrap();
         let mut handle = supervisor.role(role).unwrap();
-        assert_eq!(
-            handle.wait_running().await.unwrap_err().outcome(),
-            Outcome::TargetUnavailable
+        let cause = handle.wait_running().await.unwrap_err().outcome();
+        // Either the process exit or the truncated readiness frame can be observed first.
+        assert!(
+            matches!(cause, Outcome::TargetUnavailable | Outcome::Malformed),
+            "{role:?}: {cause}"
         );
+        assert_eq!(handle.state(), RoleState::Failed(cause));
         assert_eq!(
             supervisor.require_peers().unwrap_err().outcome(),
             Outcome::TargetUnavailable

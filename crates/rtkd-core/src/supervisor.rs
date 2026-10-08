@@ -11,6 +11,10 @@ pub struct RestartPolicy {
     pub max_restarts: u32,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
+    /// Maximum initialization time before readiness, in (0, 24h].
+    pub start_timeout: Duration,
+    /// Maximum admitted application exchange time, in (0, 24h]. A timeout discards the stream.
+    pub call_timeout: Duration,
 }
 impl Default for RestartPolicy {
     fn default() -> Self {
@@ -18,6 +22,8 @@ impl Default for RestartPolicy {
             max_restarts: 5,
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(5),
+            start_timeout: Duration::from_secs(3),
+            call_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -88,8 +94,6 @@ mod unix {
     };
     use zeroize::{Zeroize, Zeroizing};
     const BOOT_LIMIT: usize = 4096;
-    const START_TIMEOUT: Duration = Duration::from_secs(3);
-    const CALL_TIMEOUT: Duration = Duration::from_secs(10);
     const READY: &[u8] = b"role-ready-v1";
 
     #[derive(Serialize, Deserialize)]
@@ -324,6 +328,11 @@ mod unix {
                 || restart.initial_backoff.is_zero()
                 || restart.max_backoff < restart.initial_backoff
                 || restart.max_backoff > Duration::from_secs(60)
+                || [restart.start_timeout, restart.call_timeout]
+                    .iter()
+                    .any(|timeout| {
+                        timeout.is_zero() || *timeout > Duration::from_secs(24 * 60 * 60)
+                    })
             {
                 return Err(Error::malformed("supervisor limits"));
             }
@@ -456,6 +465,8 @@ mod unix {
         executable: &std::path::Path,
         role: ProcessRole,
         guard: &PeerRequired,
+        deadline: Duration,
+        cancel: &CancellationToken,
     ) -> Result<Incarnation> {
         let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
         let socket = directory.path().join("peer.sock");
@@ -511,8 +522,17 @@ mod unix {
             }
             Ok::<_, Error>((monitor.hold(guard), application))
         };
-        match tokio::time::timeout(START_TIMEOUT, handshake).await {
-            Ok(Ok((monitor, application))) => Ok(Incarnation {
+        let started = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::refused(Outcome::TargetUnavailable, "role startup cancelled")),
+            status = child.0.wait() => match status {
+                Ok(_) => Err(Error::refused(Outcome::TargetUnavailable, "child exited before readiness")),
+                Err(error) => Err(error.into()),
+            },
+            result = tokio::time::timeout(deadline, handshake) => result.unwrap_or_else(|_| Err(Error::refused(Outcome::TimedOut, "child readiness timeout"))),
+        };
+        match started {
+            Ok((monitor, application)) => Ok(Incarnation {
                 child,
                 monitor,
                 application,
@@ -520,16 +540,10 @@ mod unix {
                 token,
                 _directory: directory,
             }),
-            result => {
+            Err(error) => {
                 tokens.revoke(token.id());
                 child.stop().await?;
-                match result {
-                    Ok(Err(e)) => Err(e),
-                    _ => Err(Error::refused(
-                        Outcome::TargetUnavailable,
-                        "child readiness timeout",
-                    )),
-                }
+                Err(error)
             }
         }
     }
@@ -562,6 +576,7 @@ mod unix {
         mut calls: mpsc::Receiver<Call>,
     ) -> Result<()> {
         let mut attempt = 0;
+        let mut generation: u32 = 0;
         loop {
             publish.send_replace(RoleState::Starting);
             if cancel.is_cancelled() {
@@ -569,13 +584,25 @@ mod unix {
             }
             // Startup has its own finite handshake deadline and owns cleanup; shutdown waits
             // for that boundary instead of dropping a startup future before its child is reaped.
-            let mut incarnation = start_child(&executable, role, &guard).await.ok();
+            let (mut incarnation, mut last_outcome) = match start_child(
+                &executable,
+                role,
+                &guard,
+                restart.start_timeout,
+                &cancel,
+            )
+            .await
+            {
+                Ok(session) => (Some(session), Outcome::TargetUnavailable),
+                Err(error) => (None, rtk_types::HasOutcome::outcome(&error)),
+            };
             if let Some(session) = incarnation.as_mut() {
                 let pid = session.child.0.id().unwrap_or(0);
+                let running_at = clock.now();
                 publish.send_replace(RoleState::Running {
                     pid,
-                    incarnation: attempt,
-                    at: clock.now(),
+                    incarnation: generation,
+                    at: running_at,
                 });
                 // Monitor stays pinned across application requests. Framing futures canceled by
                 // a child exit, timeout or shutdown are discarded together with their stream.
@@ -592,11 +619,17 @@ mod unix {
                                 let exchange=async {session.application.send(&call.payload).await?;session.application.recv().await};
                                 exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
                             };
-                            let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(CALL_TIMEOUT,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
+                            let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(restart.call_timeout,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
+                            if let Err(error) = &result { last_outcome = rtk_types::HasOutcome::outcome(error); }
                             let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
                             let _=call.reply.send(result);if failed {break}
                         }
                     }
+                }
+                if u128::from(clock.now().saturating_since(running_at).as_millis())
+                    >= restart.max_backoff.as_millis()
+                {
+                    attempt = 0;
                 }
             }
             // Invalidate availability before awaiting process cleanup or considering a restart.
@@ -622,11 +655,12 @@ mod unix {
                 break;
             }
             if attempt >= restart.max_restarts {
-                publish.send_replace(RoleState::Failed(Outcome::TargetUnavailable));
+                publish.send_replace(RoleState::Failed(last_outcome));
                 return Ok(());
             }
             let delay = restart.delay(attempt);
             attempt += 1;
+            generation = generation.saturating_add(1);
             tokio::select! {biased;_=cancel.cancelled()=>break,_=tokio::time::sleep(delay)=>{}}
         }
         publish.send_replace(RoleState::Stopped);
