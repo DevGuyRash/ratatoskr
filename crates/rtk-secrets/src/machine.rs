@@ -186,6 +186,15 @@ impl AdmittedUse {
     }
 }
 
+struct AdmissionPlan {
+    class: UseClass,
+    charged: bool,
+    credential: CredentialAction,
+    write_residual: bool,
+    candidate: bool,
+    output: Option<crate::custody::OutputDisposition>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UseState {
     handle: SecretHandleId,
@@ -358,20 +367,30 @@ impl UseState {
         }
         check_freshness(as_of, now, policy.revocation_freshness)
     }
-    /// All validation precedes local mutation. Refusal leaves this state and ledger unchanged.
-    /// For sequenced budgets, first call with `register: None`; only
-    /// `secret-budget-unreachable` permits the driver to reserve at the spend register.
-    /// Then call again with the same verified passport and the durable winner. A winner
-    /// already spent at the external register is never refunded by a local refusal.
-    /// Exact failure outcomes should also be recorded in the sealed use ledger by the driver.
-    pub fn admit(
-        &mut self,
+    /// Revalidate an already-spent effect before replay or resumption. The driver proves
+    /// the durable binding (caller, policy digest, parameters, and external key) first.
+    /// Every admission check before rates/count/leakage spending is shared with `admit`.
+    /// This does not authorize a new use or consume a second allowance.
+    pub fn check_retry(
+        &self,
         policy: &VerifiedPolicy<'_>,
         passport: &VerifiedPassport<'_>,
         context: &UseContext<'_>,
-        ledger: &mut LeakageLedger,
+        ledger: &LeakageLedger,
         now: Timestamp,
-    ) -> Result<AdmittedUse> {
+    ) -> Result<()> {
+        self.preflight(policy, passport, context, ledger, now)
+            .map(|_| ())
+    }
+
+    fn preflight(
+        &self,
+        policy: &VerifiedPolicy<'_>,
+        passport: &VerifiedPassport<'_>,
+        context: &UseContext<'_>,
+        ledger: &LeakageLedger,
+        now: Timestamp,
+    ) -> Result<AdmissionPlan> {
         let p = policy.policy();
         let request = passport.request();
         let nonce = (request.cell_key.to_bytes(), request.nonce);
@@ -497,7 +516,7 @@ impl UseState {
                     ));
                 }
                 class = a.effective_class(clause, p.lineage, p.creator);
-                if p.high_value && !a.key_bound {
+                if p.high_value && class != UseClass::Mediated(MraClass::Mra1) {
                     if a.safe_idempotent_read
                         && a.issuer_can_mint_twin
                         && !a.twin.is_some_and(|g| g.fallback())
@@ -545,7 +564,11 @@ impl UseState {
                         "fallback requires reviewed-not-tested acknowledgment",
                     ));
                 }
-                if a.key_bound && !p.require_charged && !clause.charged {
+                if a.key_bound
+                    && class == UseClass::Mediated(MraClass::Mra1)
+                    && !p.require_charged
+                    && !clause.charged
+                {
                     charged = false;
                 }
             }
@@ -637,6 +660,47 @@ impl UseState {
             ) if context.journal_acknowledged => {}
             _ => return Err(Outcome::JournalUnavailable.into()),
         }
+        Ok(AdmissionPlan {
+            class,
+            charged,
+            credential,
+            write_residual,
+            candidate,
+            output,
+        })
+    }
+
+    /// All validation precedes local mutation. Refusal leaves this state and ledger unchanged.
+    /// For sequenced budgets, first call with `register: None`; only
+    /// `secret-budget-unreachable` permits the driver to reserve at the spend register.
+    /// Then call again with the same verified passport and the durable winner. A winner
+    /// already spent at the external register is never refunded by a local refusal.
+    /// Exact failure outcomes should also be recorded in the sealed use ledger by the driver.
+    pub fn admit(
+        &mut self,
+        policy: &VerifiedPolicy<'_>,
+        passport: &VerifiedPassport<'_>,
+        context: &UseContext<'_>,
+        ledger: &mut LeakageLedger,
+        now: Timestamp,
+    ) -> Result<AdmittedUse> {
+        let AdmissionPlan {
+            class,
+            charged,
+            credential,
+            write_residual,
+            candidate,
+            output,
+        } = self.preflight(policy, passport, context, ledger, now)?;
+        let p = policy.policy();
+        let request = passport.request();
+        let nonce = (request.cell_key.to_bytes(), request.nonce);
+        let clause = p.clause(&request.use_name)?;
+        let recipient = p
+            .recipients
+            .iter()
+            .find(|r| r.principal == passport.caller() && r.custodian == context.custodian)
+            .ok_or_else(|| Error::denied("wrong recipient custodian"))?;
         let mut counts = self.counts.clone();
         let mut new_ledger = ledger.clone();
         let mut window = self

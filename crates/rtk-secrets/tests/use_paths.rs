@@ -2543,3 +2543,21 @@ fn crypto_authority_statement_is_required_before_key_use() {
         assert!(!panel.handle.labels().iter().any(|s| s == labels::KEY_BOUND));
     }
 }
+
+#[test]
+fn high_value_symmetric_crypto_keeps_the_bearer_response_charge() {
+    // D3 exempts MRA-1, not every operation implemented with cryptographic primitives.
+    // A twinless symmetric read remains MRA-3 and must be charged.
+    let mut p = policy();
+    p.high_value = true;
+    let d = destination();
+    let mut a = adapter();
+    a.key_bound = true;
+    a.crypto_output = Some(rtk_secrets::custody::CryptoOutput::Mac);
+    let c = context(&d, &a);
+    let mut l = ledger();
+    let mut state = UseState::new(&p, now()).unwrap();
+    let admitted = run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
+    assert!(admitted.charged());
+    assert_eq!(admitted.class(), UseClass::Mediated(MraClass::Mra3));
+}
