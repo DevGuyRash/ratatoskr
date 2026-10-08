@@ -30,6 +30,7 @@ type Step = Result<(), String>;
 /// surfaces), which the default workspace run never compiles; ci also lints and tests them with
 /// every feature on.
 const ALL_FEATURES_PACKAGES: &[&str] = &[
+    "rtk-adapters",
     "rtk-calls",
     "rtk-crypto",
     "rtk-net",
