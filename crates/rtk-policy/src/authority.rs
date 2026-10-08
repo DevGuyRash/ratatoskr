@@ -517,10 +517,10 @@ impl SpaceMinimums {
     /// Check a declaration against all requirements it tries to exercise.
     pub fn permits(&self, rights: &BTreeSet<Right>, member: &MemberDeclaration) -> bool {
         rights.iter().all(|right| {
-            self.requirements
-                .get(right)
-                .map(|minimum| member.enforcement >= *minimum)
-                .unwrap_or(true)
+            self.requirements.iter().all(|(restricted, minimum)| {
+                !(restricted.covers(right) || right.covers(restricted))
+                    || member.enforcement >= *minimum
+            })
         })
     }
 
@@ -550,9 +550,12 @@ impl MandatoryRestrictions {
         !self.pause_dispatch
             && !self.stop_execution
             && !self.denied_operations.contains(&operation.op)
-            && required
-                .iter()
-                .all(|right| !self.denied_rights.contains(right))
+            && required.iter().all(|right| {
+                !self
+                    .denied_rights
+                    .iter()
+                    .any(|denied| denied.covers(right) || right.covers(denied))
+            })
     }
 }
 
@@ -728,7 +731,38 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
         );
     }
 
-    if !input.inherited.permits(input.operation, input.member) {
+    // Restrictions apply to the authority actually exercised, including its parameters, not
+    // just the descriptor's bare vocabulary entry (for example spend:ci versus spend).
+    let exercised: BTreeSet<Right> = match input.token {
+        Some(token) => token
+            .rights
+            .iter()
+            .filter(|granted| required.iter().any(|right| granted.covers(right)))
+            .cloned()
+            .collect(),
+        None => input
+            .role_rights
+            .iter()
+            .cloned()
+            .chain(
+                input
+                    .grants
+                    .iter()
+                    .filter(|grant| {
+                        grant.permits(input.registry, input.now, input.principal, input.operation)
+                    })
+                    .map(|grant| grant.right.clone()),
+            )
+            .filter(|granted| required.iter().any(|right| granted.covers(right)))
+            .collect(),
+    };
+    let inherited = input.inherited.attenuate(
+        input
+            .token
+            .into_iter()
+            .flat_map(|token| token.constraints.iter().cloned()),
+    );
+    if !inherited.permits(input.operation, input.member) {
         return AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::DelegationConstraints,
@@ -736,7 +770,7 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
         );
     }
 
-    if !input.restrictions.permits(input.operation, required) {
+    if !input.restrictions.permits(input.operation, &exercised) {
         return AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::MandatoryRestrictions,
@@ -769,7 +803,7 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
 
     if let Some(minimums) = input.space_minimums {
         let member = input.member.cloned().unwrap_or_default();
-        if !minimums.permits(required, &member) {
+        if !minimums.permits(&exercised, &member) {
             return AuthorizationDecision::deny(
                 input.boundary,
                 AuthorityConjunct::OperationScope,
@@ -785,6 +819,17 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
             input.boundary,
             AuthorityConjunct::OperationScope,
             Outcome::PolicyDenied,
+        );
+    }
+
+    if input.operation.target.is_some()
+        && input.consent.is_none()
+        && !input.descriptor.consent_exempt
+    {
+        return AuthorizationDecision::deny(
+            input.boundary,
+            AuthorityConjunct::RecipientConsent,
+            Outcome::Unknown,
         );
     }
 

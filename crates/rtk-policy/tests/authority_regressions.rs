@@ -1,0 +1,225 @@
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_policy::*;
+use rtk_types::{
+    ControllerSeparation, DurationMs, EnforcementClass, Generation, Outcome, PrincipalId, SpaceId,
+    Timestamp,
+};
+use std::collections::BTreeSet;
+fn right(name: &str) -> Right {
+    Right::new(name).unwrap()
+}
+fn verified(
+    registry: &OperationRegistry,
+    operation: &OperationRequest,
+    right_name: &str,
+    constraints: BTreeSet<Constraint>,
+) -> TokenVerification {
+    let holder = biscuit_auth::KeyPair::from(
+        &biscuit_auth::PrivateKey::from_bytes(&[2; 32], biscuit_auth::builder::Algorithm::Ed25519)
+            .unwrap(),
+    )
+    .public()
+    .to_bytes()
+    .try_into()
+    .unwrap();
+    let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
+    let mut claims = CapabilityClaims::new(
+        "issuer",
+        "endpoint",
+        holder,
+        [right(right_name)],
+        Timestamp::UNIX_EPOCH,
+        Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_mins(5)),
+    );
+    claims.constraints = constraints;
+    let token = issuer
+        .mint(
+            registry,
+            Timestamp::UNIX_EPOCH,
+            &claims,
+            &mut SeededRng::from_u64(1),
+        )
+        .unwrap();
+    verify_capability(
+        registry,
+        &token,
+        issuer.root().unwrap(),
+        Timestamp::UNIX_EPOCH,
+        operation,
+        "endpoint",
+        holder,
+        &[],
+        Timestamp::UNIX_EPOCH,
+    )
+    .unwrap()
+}
+#[test]
+fn authority_enforces_token_member_constraints_and_missing_directed_consent() {
+    let registry = OperationRegistry::core();
+    let descriptor = registry.resolve("send");
+    let mut operation = OperationRequest::new("send", vec![]);
+    operation.target = Some(PrincipalId::from_bytes([3; 16]));
+    let member = MemberDeclaration::default();
+    let token = verified(
+        &registry,
+        &operation,
+        "send",
+        [
+            Constraint::MinimumEnforcement(EnforcementClass::X2),
+            Constraint::MinimumControllerSeparation(ControllerSeparation::Cc2),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let mut input = AuthorityInput {
+        registry: &registry,
+        principal: PrincipalId::from_bytes([1; 16]),
+        operation: &operation,
+        descriptor: &descriptor,
+        role_rights: &BTreeSet::new(),
+        grants: &[],
+        token: Some(&token),
+        inherited: &InheritedConstraints::default(),
+        restrictions: &MandatoryRestrictions::default(),
+        member: Some(&member),
+        space_minimums: None,
+        consent: Some(&ConsentResult::Allow { ceiling: None }),
+        revoked: false,
+        policy_generation: Generation(1),
+        current_policy_generation: Generation(1),
+        boundary: Boundary::ExternalCall,
+        now: Timestamp::UNIX_EPOCH,
+    };
+    assert_eq!(
+        effective_authority(&input).denied_by,
+        Some(AuthorityConjunct::DelegationConstraints)
+    );
+    let member = MemberDeclaration {
+        enforcement: EnforcementClass::X2,
+        controller_separation: ControllerSeparation::Cc2,
+        ..Default::default()
+    };
+    input.member = Some(&member);
+    assert!(effective_authority(&input).allowed);
+    input.consent = None;
+    assert_eq!(effective_authority(&input).outcome, Some(Outcome::Unknown));
+}
+#[test]
+fn signed_role_tightening_and_space_minimums_apply_to_parameterized_authority() {
+    let registry = OperationRegistry::core();
+    let descriptor = registry.resolve("spend");
+    let principal = PrincipalId::from_bytes([1; 16]);
+    let mut operation = OperationRequest::new("spend", vec![]);
+    operation.budget = Some("ci".into());
+    operation.space = Some(SpaceId::from_bytes([1; 16]));
+    let token = verified(&registry, &operation, "spend:ci", BTreeSet::new());
+    let rights = [right("spend:ci")].into_iter().collect();
+    let input = AuthorityInput {
+        registry: &registry,
+        principal,
+        operation: &operation,
+        descriptor: &descriptor,
+        role_rights: &rights,
+        grants: &[],
+        token: Some(&token),
+        inherited: &InheritedConstraints::default(),
+        restrictions: &MandatoryRestrictions::default(),
+        member: Some(&MemberDeclaration::default()),
+        space_minimums: None,
+        consent: None,
+        revoked: false,
+        policy_generation: Generation(1),
+        current_policy_generation: Generation(1),
+        boundary: Boundary::BudgetReservation,
+        now: Timestamp::UNIX_EPOCH,
+    };
+    assert!(effective_authority(&input).allowed);
+    let key = SigningKey::generate(&mut SeededRng::from_u64(4), KeyClass::Controller);
+    let old = RoleDocument::unsigned(
+        "spender",
+        1,
+        rights.clone(),
+        BTreeSet::new(),
+        operation.space,
+        Generation(1),
+        Some(principal),
+        "initial",
+    )
+    .unwrap()
+    .sign(&key)
+    .unwrap();
+    let new = RoleDocument::unsigned(
+        "spender",
+        2,
+        BTreeSet::new(),
+        BTreeSet::new(),
+        operation.space,
+        Generation(1),
+        Some(principal),
+        "remove spend",
+    )
+    .unwrap()
+    .sign(&key)
+    .unwrap();
+    let edit = apply_role_edit_verified(
+        &old,
+        new,
+        principal,
+        &[right("role:edit")].into_iter().collect(),
+        &key.verifying_key(),
+        "remove spend",
+        Timestamp::UNIX_EPOCH,
+    )
+    .unwrap();
+    for denied in [
+        edit.tightening_denied_rights,
+        [right("spend:*")].into_iter().collect(),
+    ] {
+        let restrictions = MandatoryRestrictions {
+            denied_rights: denied,
+            ..Default::default()
+        };
+        for token in [Some(&token), None] {
+            assert_eq!(
+                effective_authority(&AuthorityInput {
+                    token,
+                    restrictions: &restrictions,
+                    ..input
+                })
+                .denied_by,
+                Some(AuthorityConjunct::MandatoryRestrictions)
+            );
+        }
+    }
+    for required in ["spend:ci", "spend:*"] {
+        let mut minimums = SpaceMinimums::default();
+        minimums.require(right(required), EnforcementClass::X2);
+        assert_eq!(
+            effective_authority(&AuthorityInput {
+                space_minimums: Some(&minimums),
+                ..input
+            })
+            .denied_by,
+            Some(AuthorityConjunct::OperationScope)
+        );
+    }
+}
+
+use proptest::prelude::*;
+proptest! {
+    #[test]
+    fn authority_is_the_conjunction_of_all_six_terms(mask in 0u8..64, boundary in 0usize..8, args_len in 0usize..128) {
+        let registry = OperationRegistry::core();
+        let descriptor = registry.resolve("send");
+        let mut operation = OperationRequest::new("send", vec![0; if mask & 16 != 0 { args_len } else { 65537 }]);
+        operation.target = Some(PrincipalId::from_bytes([3;16]));
+        let rights = if mask & 1 != 0 { [right("send")].into_iter().collect() } else { BTreeSet::new() };
+        let inherited = InheritedConstraints::new([Constraint::Operation(if mask & 2 != 0 { "send" } else { "other" }.into())].into_iter().collect());
+        let restrictions = MandatoryRestrictions { pause_dispatch: mask & 4 == 0, ..Default::default() };
+        let input = AuthorityInput { registry: &registry, principal: PrincipalId::from_bytes([1;16]), operation: &operation, descriptor: &descriptor, role_rights: &rights, grants: &[], token: None, inherited: &inherited, restrictions: &restrictions, member: None, space_minimums: None, consent: if mask & 32 != 0 { Some(&ConsentResult::Allow { ceiling: None }) } else { None }, revoked: mask & 8 == 0, policy_generation: Generation(1), current_policy_generation: Generation(1), boundary: [Boundary::Dispatch, Boundary::Injection, Boundary::ToolCall, Boundary::SecretUse, Boundary::AttemptJournal, Boundary::BudgetReservation, Boundary::ExternalCall, Boundary::EgressDelivery][boundary], now: Timestamp::UNIX_EPOCH };
+        prop_assert_eq!(effective_authority(&input).allowed, mask == 63);
+        let consent = [ConsentResult::Allow { ceiling: None }, ConsentResult::Ask, ConsentResult::Deny { revealed_rule: None }, ConsentResult::Unknown][boundary % 4].clone();
+        let absent = BTreeSet::new();
+        prop_assert_eq!(effective_authority(&AuthorityInput { role_rights: &absent, consent: Some(&consent), ..input }).denied_by, Some(AuthorityConjunct::TokenOrGrantScope));
+    }
+}
