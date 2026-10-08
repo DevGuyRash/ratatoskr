@@ -34,6 +34,8 @@ on_both! {
     recipients_consent_filters_bound_wakes_and_dispatch => consent_filters;
     push_pings_are_content_free_and_rate_limited => push_pings;
     push_without_provider_credentials_is_capability_absent => push_absent;
+    pings_reach_fcm_naming_only_the_broker => push_fcm;
+    push_providers_come_from_the_configuration => push_configured;
     the_broker_enforces_header_claims_only => header_only;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
 }
@@ -561,6 +563,156 @@ async fn push_pings(env: Env) {
     }
     owner.close().await;
     broker.stop().await;
+}
+
+/// Push through FCM (TRN-5-PUSH) against a conforming FCM fake: a device without a live session
+/// is pinged with a data message naming only the broker, nothing about the message, its space
+/// or its sender; the service account's signed assertion is accepted and its access token
+/// reused across pings; a registration FCM reports unregistered is dropped, so later wakes ping
+/// nothing; APNs, whose provider API needs HTTP/2, answers `capability-absent` even with
+/// credentials configured.
+async fn push_fcm(env: Env) {
+    let fake = common::fcm::FcmFake::start(&env.cert).await;
+    let fcm = rtk_broker::Fcm::new(
+        &fake.service_account(),
+        fake.network(env.ca.cert_der()),
+        &fake.origin(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let push: Arc<dyn rtk_broker::PushDispatcher> =
+        Arc::new(rtk_broker::ProviderPush::new(true, Some(fcm)));
+    let broker = env
+        .start(Start {
+            push: Some(push),
+            limits: Limits {
+                wake_window_ms: 1,
+                compute_threads: 2,
+                ..Limits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let other_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &other_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member, &mut other]).await;
+    for (client, token) in [(&mut member, "fcm-member"), (&mut other, "fcm-other")] {
+        let reply = client
+            .call(&PushRegister {
+                platform: PushPlatform::Fcm,
+                token: token.as_bytes().to_vec(),
+            })
+            .await;
+        open_or_refusal::<Accepted>(&reply).unwrap();
+    }
+    let apns = owner
+        .call(&PushRegister {
+            platform: PushPlatform::Apns,
+            token: b"apns-token".to_vec(),
+        })
+        .await;
+    assert_eq!(refused(&apns), Outcome::CapabilityAbsent);
+    member.close().await;
+    other.close().await;
+    tokio::time::sleep(QUIET).await;
+
+    let messages = |count: usize| {
+        let fake = &fake;
+        async move {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            while fake.messages().len() < count {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "FCM got {count} messages"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            fake.messages()
+        }
+    };
+    let wake = |target: PrincipalId| Spec::text().wake(WakeLevel::Normal, [target]);
+    open_or_refusal::<SendAccepted>(
+        &send(
+            &mut owner,
+            space,
+            &wake(member_id.principal),
+            b"the secret plan",
+        )
+        .await,
+    )
+    .unwrap();
+    let sent = messages(1).await;
+    let expected = serde_json::json!({
+        "message": {
+            "token": "fcm-member",
+            "data": { "broker": data_encoding::HEXLOWER.encode(&broker.id.0) },
+            "android": { "priority": "HIGH" },
+        }
+    });
+    assert_eq!(sent[0], expected, "only: you have something on broker X");
+    assert!(!sent[0].to_string().contains("secret"));
+
+    open_or_refusal::<SendAccepted>(
+        &send(&mut owner, space, &wake(member_id.principal), b"again").await,
+    )
+    .unwrap();
+    messages(2).await;
+    assert_eq!(fake.token_requests(), 1, "the access token is reused");
+
+    fake.forget("fcm-other");
+    open_or_refusal::<SendAccepted>(
+        &send(&mut owner, space, &wake(other_id.principal), b"gone?").await,
+    )
+    .unwrap();
+    tokio::time::sleep(QUIET).await;
+    open_or_refusal::<SendAccepted>(
+        &send(&mut owner, space, &wake(other_id.principal), b"still gone").await,
+    )
+    .unwrap();
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(
+        fake.messages().len(),
+        2,
+        "an unregistered device is pinged no more"
+    );
+
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// A broker process configured with an FCM service account key and APNs credentials accepts
+/// FCM registrations and answers APNs ones `capability-absent`; one given a damaged service
+/// account key refuses to start.
+async fn push_configured(env: Env) {
+    let fake = common::fcm::FcmFake::start(&env.cert).await;
+    let state = env.path("state");
+    std::fs::create_dir_all(&state).unwrap();
+    private_file(&state.join("fcm.json"), &fake.service_account());
+    private_file(&state.join("apns.p8"), b"not read by this build");
+    let push = "[push]\nfcm_credentials = \"fcm.json\"\napns_credentials = \"apns.p8\"\n";
+    let config = write_config(&env, &state, push);
+    let process = Process::spawn(&config, None, false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &env.org.identity()).await;
+    let register = |platform| PushRegister {
+        platform,
+        token: b"token".to_vec(),
+    };
+    open_or_refusal::<Accepted>(&client.call(&register(PushPlatform::Fcm)).await).unwrap();
+    assert_eq!(
+        refused(&client.call(&register(PushPlatform::Apns)).await),
+        Outcome::CapabilityAbsent
+    );
+    client.close().await;
+    process.stop().await;
+
+    private_file(&state.join("fcm.json"), b"{}");
+    let (status, stderr) = Process::refused(&config).await;
+    assert!(!status.success());
+    assert!(stderr.contains("FCM service account"), "{stderr}");
 }
 
 /// Without APNs or FCM credentials, push registration is `capability-absent`: nothing is

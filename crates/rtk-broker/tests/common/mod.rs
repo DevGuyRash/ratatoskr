@@ -4,6 +4,7 @@
 //! MLS framing.
 #![allow(dead_code)]
 
+pub mod fcm;
 pub mod peers;
 
 use std::collections::{BTreeSet, VecDeque};
@@ -22,8 +23,8 @@ use rtk_broker::wire::{
     WelcomeDeliver,
 };
 use rtk_broker::{
-    Broker, BrokerBuilder, BrokerKeys, Leases, PushDispatcher, RecordingPush, RestoreReport,
-    ServingMode, SpacePolicy,
+    Broker, BrokerBuilder, BrokerKeys, Leases, PushDispatcher, RestoreReport, ServingMode,
+    SpacePolicy,
 };
 use rtk_crypto::{ContentCommitment, KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_identity::IdentityAuthorityKeyCertificate;
@@ -284,7 +285,7 @@ pub struct Start {
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
-    pub push: Option<Arc<RecordingPush>>,
+    pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
     pub clock: Option<Arc<rtk_env::ManualClock>>,
@@ -539,7 +540,7 @@ impl Env {
         let leases = Leases::single(keys.broker_id());
         let push: Arc<dyn PushDispatcher> = match &options.push {
             Some(push) => push.clone(),
-            None => Arc::new(rtk_broker::ProviderPush::new(false, false)),
+            None => Arc::new(rtk_broker::ProviderPush::new(false, None)),
         };
         let broker = BrokerBuilder::new(
             primary,
