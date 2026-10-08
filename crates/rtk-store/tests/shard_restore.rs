@@ -3,8 +3,87 @@ mod fixtures;
 use rtk_store::*;
 use rtk_types::{Generation, HasOutcome, Outcome, SpaceId, Timestamp};
 
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn a_later_move_copies_the_source_gate_without_router_traversal() {
+    let _serial = SERIAL.lock().await;
+    let full = RestoreDecision::FailClosed {
+        failures: vec![(JournalKind::Authority, RestoreFailure::HashChainGap)],
+        evidence_gaps: vec![],
+    };
+    let local = RestoreDecision::FailClosed {
+        failures: vec![(JournalKind::Authority, RestoreFailure::LocalOnly)],
+        evidence_gaps: vec![],
+    };
+    for (source_gate, destination_gate, ordinary_allowed) in [
+        (&full, &RestoreDecision::Serve, false),
+        (&full, &local, false),
+        (&local, &full, false),
+        (&local, &RestoreDecision::Serve, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = SqlitePrimaryStore::open(dir.path().join("source.db")).unwrap();
+        let destination_path = dir.path().join("destination.db");
+        let destination = SqlitePrimaryStore::open(&destination_path).unwrap();
+        let space = SpaceId::from_bytes([55; 16]);
+        let lease = SequencerLease::new(Generation(1), rtk_proto::BrokerId::from_bytes([55; 32]));
+        source
+            .advance_generation(space, lease.generation, lease.holder)
+            .await
+            .unwrap();
+        let mut tx = source.sequenced(space, lease).await.unwrap();
+        tx.append_ciphertext(DedupKey([55; 32]), b"before restore".to_vec())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        source.set_restore_decision(source_gate).await.unwrap();
+        destination
+            .set_restore_decision(destination_gate)
+            .await
+            .unwrap();
+
+        source
+            .move_space_to(&destination, space, lease)
+            .await
+            .unwrap();
+        drop(destination);
+        let destination = SqlitePrimaryStore::open(&destination_path).unwrap();
+        assert_eq!(destination.restore_refusal().await.unwrap(), full.refusal());
+        assert_eq!(
+            destination
+                .read_space_from(space, rtk_types::Seq(0), 10)
+                .await
+                .unwrap()[0]
+                .ciphertext,
+            b"before restore"
+        );
+        let admission = destination.sequenced(space, lease).await;
+        if ordinary_allowed {
+            admission.unwrap().commit().await.unwrap();
+        } else {
+            assert_eq!(
+                admission.err().unwrap().outcome(),
+                Outcome::JournalUnavailable,
+                "a full source gate must upgrade a LocalOnly destination; a local source must not weaken a full destination"
+            );
+        }
+        assert_eq!(
+            destination
+                .begin_apply(JournalKind::Authority, Scope::Space(space), Some(lease))
+                .await
+                .err()
+                .unwrap()
+                .outcome()
+                .to_string(),
+            "outcome-unknown: evidence-gap"
+        );
+    }
+}
+
 #[tokio::test]
 async fn restore_covers_completed_and_interrupted_relocation_targets() {
+    let _serial = SERIAL.lock().await;
     for interruption in [
         Some("sqlite.move_after_copy"),
         Some("sqlite.move_after_retire"),
