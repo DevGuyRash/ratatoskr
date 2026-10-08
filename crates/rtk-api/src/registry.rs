@@ -302,13 +302,11 @@ pub(crate) fn validate_response<T>(
             proposal_id,
             result,
             ..
-        } => {
-            if !spec.allows(outcome)
-                || (*outcome == Outcome::CeremonyRequired && proposal_id.is_none())
-                || (spec.build_refusal().is_some() && result.is_some())
-            {
-                return Err(ApiError::new(ErrorKind::InvalidResponse));
-            }
+        } if !spec.allows(outcome)
+            || (*outcome == Outcome::CeremonyRequired && proposal_id.is_none())
+            || (spec.build_refusal().is_some() && result.is_some()) =>
+        {
+            return Err(ApiError::new(ErrorKind::InvalidResponse));
         }
         _ => {}
     }
@@ -340,6 +338,13 @@ macro_rules! catalogue {
         impl Request {
             pub fn operation(&self) -> OperationId { match self { $(Self::$name(_) => OperationId::$name,)+ } }
             pub fn from_json(bytes: &[u8]) -> Result<Self,ApiError> { decode(bytes) }
+            /// Encode only the operation's arguments, checking the transport contract.
+            pub fn arguments_json(&self) -> Result<Vec<u8>,ApiError> {
+                let bytes = match self { $(Self::$name(args) => serde_json::to_vec(args),)+ }
+                    .map_err(|_| ApiError::new(ErrorKind::InvalidInput))?;
+                self.operation().spec().decode_request(&bytes)?;
+                Ok(bytes)
+            }
         }
         /// Concrete, zero-sized operation markers. These are not plugins or execution handlers.
         pub mod ops {

@@ -1,0 +1,469 @@
+#![cfg(unix)]
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
+use rtk_api::{LocalClient, Operation, Request, SSE_END, dto::*, encode_sse_response, ops};
+use rtk_types::{DurationMs, HasOutcome, Outcome, ProposalId, SpaceId};
+use serde_json::json;
+use std::{
+    convert::Infallible,
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    task::JoinSet,
+};
+use zeroize::Zeroizing;
+
+const DEADLINE: Duration = Duration::from_secs(3);
+
+// A real socket is bound before the client starts. JoinSet owns every server task,
+// including unwinding test failures, so no test leaves a detached task or socket.
+struct Server {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+    tasks: JoinSet<()>,
+}
+impl Server {
+    fn new() -> (Self, UnixListener) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        (
+            Self {
+                dir,
+                path,
+                tasks: JoinSet::new(),
+            },
+            listener,
+        )
+    }
+    fn client(&self) -> LocalClient {
+        LocalClient::new(
+            &self.path,
+            std::fs::metadata(self.dir.path()).unwrap().uid(),
+        )
+    }
+    async fn finish(mut self) {
+        tokio::time::timeout(DEADLINE, async {
+            while let Some(result) = self.tasks.join_next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+    fn raw(wire: Vec<u8>) -> Self {
+        let (mut server, listener) = Self::new();
+        server.tasks.spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            // A client rejecting an oversized response may close while we write it.
+            let _ = socket.write_all(&wire).await;
+        });
+        server
+    }
+}
+
+async fn read_request(socket: &mut UnixStream) -> Vec<u8> {
+    let mut request = Vec::new();
+    let mut buf = [0; 1024];
+    loop {
+        let count = socket.read(&mut buf).await.unwrap();
+        assert_ne!(count, 0);
+        request.extend_from_slice(&buf[..count]);
+        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = std::str::from_utf8(&request[..end]).unwrap();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                return request;
+            }
+        }
+    }
+}
+
+fn wire(status: u16, mime: &str, body: &[u8]) -> Vec<u8> {
+    let mut bytes = format!("HTTP/1.1 {status} Test\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn inbox() -> InboxRequest {
+    InboxRequest {
+        page: PageRequest::default(),
+        wait: DurationMs::ZERO,
+        mentioned: false,
+        replied_to: false,
+    }
+}
+
+fn page_reply() -> Response<InboxPage> {
+    ops::Inbox::response(Reply::Completed {
+        result: InboxPage {
+            messages: vec![],
+            next_cursor: Some("cursor-2".into()),
+        },
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn hyper_server_round_trips_typed_and_dynamic_requests() {
+    let (mut server, listener) = Server::new();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    server.tasks.spawn(async move {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let seen = seen.clone();
+            let service = service_fn(move |req: hyper::Request<Incoming>| {
+                let seen = seen.clone();
+                async move {
+                    assert_eq!(req.method(), "POST");
+                    assert_eq!(req.uri().path(), "/v1/operations/inbox");
+                    assert_eq!(req.headers()["host"], "localhost");
+                    assert_eq!(req.headers()["authorization"], "Bearer local-test-client");
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let decoded = ops::Inbox::spec().decode_request(&bytes).unwrap();
+                    seen.lock().unwrap().push(decoded);
+                    Ok::<_, Infallible>(
+                        hyper::Response::builder()
+                            .header("content-type", "application/json; charset=utf-8")
+                            .body(Full::new(Bytes::from(
+                                serde_json::to_vec(&page_reply()).unwrap(),
+                            )))
+                            .unwrap(),
+                    )
+                }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), service)
+                .await
+                .unwrap();
+        }
+    });
+    let mut client = server.client();
+    client
+        .set_token(Zeroizing::new("local-test-client".into()))
+        .unwrap();
+    let typed = client.call::<ops::Inbox>(&inbox(), DEADLINE).await.unwrap();
+    let dynamic = client
+        .execute(&Request::Inbox(inbox()), DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(typed, page_reply());
+    assert_eq!(json!(typed), dynamic);
+    server.finish().await;
+    assert_eq!(
+        *requests.lock().unwrap(),
+        vec![Request::Inbox(inbox()), Request::Inbox(inbox())]
+    );
+}
+
+#[tokio::test]
+async fn exact_ceremony_and_build_refusals() {
+    let proposal = ProposalId::from_bytes([3; 16]);
+    let response = ops::Confirm::response(Reply::ceremony(proposal)).unwrap();
+    let server = Server::raw(wire(
+        200,
+        "application/json",
+        &serde_json::to_vec(&response).unwrap(),
+    ));
+    let result = server
+        .client()
+        .call::<ops::Confirm>(
+            &ConfirmRequest {
+                confirmation: None,
+                proposal,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, response);
+    assert_eq!(result.reply.exit_code(), 7);
+    server.finish().await;
+    let client = LocalClient::new("/nonexistent/ratatoskr/api.sock", 0);
+    assert_eq!(
+        client
+            .call::<ops::Pair>(&Empty {}, DEADLINE)
+            .await
+            .unwrap()
+            .reply
+            .outcome(),
+        Some(&Outcome::CapabilityAbsent)
+    );
+}
+
+#[tokio::test]
+async fn malformed_and_partial_responses_never_claim_definite_failure() {
+    let valid = json!(page_reply());
+    let mut wrong_operation = valid.clone();
+    wrong_operation["operation"] = json!("space.get");
+    let mut wrong_schema = valid.clone();
+    wrong_schema["schema"] = json!("cli.json.space.get");
+    let mut wrong_result = valid.clone();
+    wrong_result["reply"]["result"] = json!({"garbage":true});
+    let mut unknown_outcome = valid.clone();
+    unknown_outcome["reply"] = json!({"status":"reported","outcome":"made-up-outcome"});
+    let mut cases = vec![
+        wire(200, "application/json", b"{"),
+        wire(200, "text/html", &serde_json::to_vec(&valid).unwrap()),
+        wire(302, "application/json", b"{}"),
+        wire(500, "application/json", b"private server internals"),
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{}"
+            .to_vec(),
+        Vec::new(),
+        wire(200, "application/json", &vec![b' '; MAX_JSON_BYTES + 1]),
+    ];
+    for value in [wrong_operation, wrong_schema, wrong_result, unknown_outcome] {
+        cases.push(wire(
+            200,
+            "application/json",
+            &serde_json::to_vec(&value).unwrap(),
+        ));
+    }
+    for bytes in cases {
+        let server = Server::raw(bytes);
+        let error = server
+            .client()
+            .call::<ops::Inbox>(&inbox(), DEADLINE)
+            .await
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+        assert!(!error.to_string().contains("private"));
+        server.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn credentials_and_peer_identity_fail_closed() {
+    let server = Server::raw(wire(401, "application/json", b"{}"));
+    let error = server
+        .client()
+        .call::<ops::Inbox>(&inbox(), DEADLINE)
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::PolicyDenied);
+    assert_eq!(error.status, Some(401));
+    server.finish().await;
+    let (mut server, listener) = Server::new();
+    server.tasks.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            socket.read(&mut byte).await.unwrap(),
+            0,
+            "no credentials or request may reach the wrong UID"
+        );
+    });
+    let uid = std::fs::metadata(server.dir.path())
+        .unwrap()
+        .uid()
+        .wrapping_add(1);
+    let mut client = LocalClient::new(&server.path, uid);
+    assert!(
+        client
+            .set_token(Zeroizing::new("header\r\ninjection".into()))
+            .is_err()
+    );
+    client
+        .set_token(Zeroizing::new("local-test-client".into()))
+        .unwrap();
+    assert_eq!(
+        client
+            .call::<ops::Inbox>(&inbox(), DEADLINE)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn input_errors_are_caught_before_connecting() {
+    let client = LocalClient::new("/nonexistent/ratatoskr/api.sock", 0);
+    assert_eq!(
+        client
+            .call::<ops::SpaceList>(
+                &PageRequest {
+                    limit: 0,
+                    ..PageRequest::default()
+                },
+                DEADLINE
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(
+        client
+            .call::<ops::SpaceGet>(
+                &SpaceRequest {
+                    space: SpaceId::from_bytes([0; 16])
+                },
+                DEADLINE
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetUnavailable
+    );
+}
+
+#[tokio::test]
+async fn typed_sse_preserves_outcomes_and_requires_explicit_completion() {
+    let response =
+        ops::InboxWatch::response(Reply::refused(Outcome::PolicyStaleSyncRequired).unwrap())
+            .unwrap();
+    let event = encode_sse_response(&response).unwrap();
+    let server = Server::raw(wire(
+        200,
+        "text/event-stream",
+        format!(": heartbeat\n\n{event}{SSE_END}").as_bytes(),
+    ));
+    let mut stream = server
+        .client()
+        .subscribe::<ops::InboxWatch>(&inbox(), DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(stream.next(DEADLINE).await.unwrap(), Some(response));
+    assert_eq!(stream.next(DEADLINE).await.unwrap(), None);
+    assert_eq!(stream.next(DEADLINE).await.unwrap(), None);
+    server.finish().await;
+    let server = Server::raw(wire(200, "text/event-stream", event.as_bytes()));
+    let mut stream = server
+        .client()
+        .subscribe::<ops::InboxWatch>(&inbox(), DEADLINE)
+        .await
+        .unwrap();
+    assert!(stream.next(DEADLINE).await.unwrap().is_some());
+    assert_eq!(
+        stream.next(DEADLINE).await.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn timeout_closes_the_owned_connection_and_does_not_retry() {
+    let (mut server, listener) = Server::new();
+    server.tasks.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        let mut byte = [0; 1];
+        assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let error = server
+        .client()
+        .call::<ops::Inbox>(&inbox(), Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::TimedOut);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn cancelled_unary_call_drops_socket_without_detached_driver() {
+    let (mut server, listener) = Server::new();
+    let (submitted, received) = tokio::sync::oneshot::channel();
+    server.tasks.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        submitted.send(()).unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+    });
+    let client = server.client();
+    let request = inbox();
+    tokio::select! {
+        result = client.call::<ops::Inbox>(&request, DEADLINE) => panic!("unexpected result: {result:?}"),
+        _ = received => {}
+    }
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn cancelled_sse_wait_resumes_partial_event_and_drop_closes_socket() {
+    let (mut server, listener) = Server::new();
+    let response = ops::InboxWatch::response(Reply::Completed {
+        result: InboxPage {
+            messages: vec![],
+            next_cursor: Some("next".into()),
+        },
+    })
+    .unwrap();
+    let event = encode_sse_response(&response).unwrap();
+    let (partial_tx, partial_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    server.tasks.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await
+            .unwrap();
+        socket.write_all(&event.as_bytes()[..25]).await.unwrap();
+        partial_tx.send(()).unwrap();
+        resume_rx.await.unwrap();
+        socket.write_all(&event.as_bytes()[25..]).await.unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+    });
+    let mut stream = server
+        .client()
+        .subscribe::<ops::InboxWatch>(&inbox(), DEADLINE)
+        .await
+        .unwrap();
+    tokio::select! {
+        biased;
+        result = stream.next(DEADLINE) => panic!("partial event became a response: {result:?}"),
+        _ = partial_rx => {}
+    }
+    resume_tx.send(()).unwrap();
+    assert_eq!(stream.next(DEADLINE).await.unwrap(), Some(response));
+    drop(stream);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn stream_errors_close_and_do_not_hide_as_success() {
+    for event in [
+        "event: response\ndata: {}\n\n",
+        "event: end\ndata: false\n\n",
+        "event: unexpected\ndata: {}\n\n",
+        "data: \u{0}\n\n",
+    ] {
+        let server = Server::raw(wire(200, "text/event-stream", event.as_bytes()));
+        let mut stream = server
+            .client()
+            .subscribe_request(&Request::InboxWatch(inbox()), DEADLINE)
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.next(DEADLINE).await.unwrap_err().outcome(),
+            Outcome::OutcomeUnknown { reason: None }
+        );
+        assert!(stream.next(DEADLINE).await.unwrap().is_none());
+        server.finish().await;
+    }
+}
