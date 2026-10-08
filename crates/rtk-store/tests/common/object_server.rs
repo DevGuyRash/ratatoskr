@@ -15,7 +15,10 @@ pub struct FakeStore {
     pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
     pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
     pub retention_override: Arc<Mutex<Option<String>>>,
-    retention: Arc<Mutex<HashMap<String, (String, String)>>>,
+    retention: Arc<Mutex<HashMap<String, (String, String, String)>>>,
+    pub same_etag_head_successor: Arc<std::sync::atomic::AtomicBool>,
+    pub same_etag_head_successor_seen: Arc<std::sync::atomic::AtomicBool>,
+    head_put_seen: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeStore {
@@ -25,7 +28,7 @@ impl FakeStore {
             .lock()
             .unwrap()
             .values()
-            .map(|(_, until)| until.clone())
+            .map(|(_, until, _)| until.clone())
             .collect()
     }
 }
@@ -127,6 +130,22 @@ pub async fn fake_s3() -> (
                     let mut tag = None;
                     let status = match method {
                         "GET" => {
+                            if path.ends_with("/head")
+                                && state.head_put_seen.swap(
+                                    false,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                )
+                            {
+                                state.same_etag_head_successor_seen.store(
+                                    true,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                if let Some((_, _, version)) =
+                                    state.retention.lock().unwrap().get_mut(&path)
+                                {
+                                    *version = "successor-version".into();
+                                }
+                            }
                             if let Some((value, current_tag)) = objects.get(&path) {
                                 response_body = value.clone();
                                 tag = Some(current_tag.clone());
@@ -161,7 +180,10 @@ pub async fn fake_s3() -> (
                                 let new_tag = format!("\"{}\"", *counter);
                                 objects.insert(path.clone(), (body, new_tag.clone()));
                                 if !state.ignore_retention.load(std::sync::atomic::Ordering::SeqCst) && let (Some(mode),Some(until)) = (lock_mode,lock_until) {
-                                    state.retention.lock().unwrap().insert(path.clone(), (mode,until));
+                                    state.retention.lock().unwrap().insert(path.clone(), (mode,until,new_tag.clone()));
+                                    if path.ends_with("/head") && state.same_etag_head_successor.load(std::sync::atomic::Ordering::SeqCst) {
+                                        state.head_put_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    }
                                 }
                                 tag = Some(new_tag);
                                 "200 OK"
@@ -179,10 +201,10 @@ pub async fn fake_s3() -> (
                 if let Some(tag) = tag {
                     response.push_str(&format!("ETag: {tag}\r\n"));
                 }
-                if let Some((mode,until)) = state.retention.lock().unwrap().get(&path) {
+                if let Some((mode,until,version)) = state.retention.lock().unwrap().get(&path) {
                     let replacement=state.retention_override.lock().unwrap();
                     let until=replacement.as_deref().unwrap_or(until);
-                    response.push_str(&format!("x-amz-version-id: retained-version\r\nx-amz-object-lock-mode: {mode}\r\nx-amz-object-lock-retain-until-date: {until}\r\n"));
+                    response.push_str(&format!("x-amz-version-id: {version}\r\nx-amz-object-lock-mode: {mode}\r\nx-amz-object-lock-retain-until-date: {until}\r\n"));
                 }
                 response.push_str("\r\n");
                 let _ = socket.write_all(response.as_bytes()).await;

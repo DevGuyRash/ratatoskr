@@ -2,7 +2,7 @@
 
 use rtk_proto::{BrokerId, DedupKey, EntryHash, Scope};
 use rtk_store::{AppendOutcome, JournalStore, ObjectJournalStore, StoreError};
-use rtk_types::{DurationMs, Generation, SpaceId, Timestamp};
+use rtk_types::{DurationMs, Generation, HasOutcome, SpaceId, Timestamp};
 
 // These scenarios exercise process-global storage failpoints. Do not let one scenario
 // inject its crash window into another scenario's independent HTTP fixture.
@@ -330,6 +330,37 @@ async fn qualified_object_retention_uses_the_injected_clock() {
         later.iter().any(|date| !first.contains(date)),
         "retention header did not follow the injected clock"
     );
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn qualified_object_write_rejects_a_same_etag_successor_version() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    state
+        .same_etag_head_successor
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([6; 32]));
+    let result = journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await;
+    assert!(
+        state
+            .same_etag_head_successor_seen
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.outcome().to_string(), "outcome-unknown");
     task.abort();
     let _ = task.await;
 }

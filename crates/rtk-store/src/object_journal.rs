@@ -33,6 +33,7 @@ struct HeadDocument {
 struct Object {
     status: StatusCode,
     tag: Option<String>,
+    version_id: Option<String>,
     body: Vec<u8>,
     headers: reqwest::header::HeaderMap,
 }
@@ -273,6 +274,12 @@ where
             .map(|v| v.to_str().map(str::to_owned))
             .transpose()
             .map_err(|_| StoreError::Invalid("object ETag is not text".into()))?;
+        let version_id = response
+            .headers()
+            .get("x-amz-version-id")
+            .map(|v| v.to_str().map(str::to_owned))
+            .transpose()
+            .map_err(|_| StoreError::Invalid("object version ID is not text".into()))?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| {
             if commit_write {
@@ -307,6 +314,7 @@ where
                 .and_then(|v| v.to_str().ok());
             let put_tag = tag.as_deref();
             let stored_tag = stored.tag.as_deref();
+            let stored_version = stored.version_id.as_deref();
             let mode = stored
                 .headers
                 .get("x-amz-object-lock-mode")
@@ -321,6 +329,8 @@ where
                 });
             if !stored.status.is_success()
                 || version.is_none_or(|v| v.is_empty() || v == "null")
+                || version_id.is_none()
+                || stored_version != version_id.as_deref()
                 || put_tag.is_none()
                 || stored_tag != put_tag
                 || mode != Some("COMPLIANCE")
@@ -338,6 +348,7 @@ where
         Ok(Object {
             status,
             tag,
+            version_id,
             body,
             headers: response_headers,
         })
