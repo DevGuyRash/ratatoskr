@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
+const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 #[derive(Clone)]
 pub struct ObjectJournalStore<S> {
     client: Client,
@@ -204,14 +205,16 @@ where
             .request(method, format!("{}/{key}", self.endpoint))
             .timeout(Duration::from_secs(10));
         if let Some(until) = retain_until {
+            let until = until
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
             builder = builder
                 .header("x-amz-object-lock-mode", "COMPLIANCE")
-                .header(
-                    "x-amz-object-lock-retain-until-date",
-                    until
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .map_err(|e| StoreError::Invalid(e.to_string()))?,
-                );
+                .header("x-amz-object-lock-retain-until-date", &until)
+                // This signed metadata belongs to the same stored version as its lock.
+                // Readers compare the returned retention with this original request,
+                // never with the server's Last-Modified or a later client's clock.
+                .header(REQUESTED_RETENTION, until);
         }
         if let Some(body) = body {
             builder = builder.body(body);
@@ -318,14 +321,7 @@ where
                 .headers
                 .get("x-amz-object-lock-mode")
                 .and_then(|v| v.to_str().ok());
-            let retained = stored
-                .headers
-                .get("x-amz-object-lock-retain-until-date")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| {
-                    time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339)
-                        .ok()
-                });
+            let retained = retention_date(&stored.headers, "x-amz-object-lock-retain-until-date");
             if !stored.status.is_success()
                 || version.is_none_or(|v| v.is_empty() || v == "null")
                 || version_id.is_none()
@@ -334,6 +330,7 @@ where
                 || stored_tag != put_tag
                 || mode != Some("COMPLIANCE")
                 || retained.is_none_or(|v| v < until)
+                || retention_date(&stored.headers, REQUESTED_RETENTION) != Some(until)
             {
                 return Err(if commit_write {
                     StoreError::CommitUnknown
@@ -353,9 +350,9 @@ where
         })
     }
     fn verify_retention(&self, object: &Object) -> StoreResult<()> {
-        let Some(days) = self.retention_days else {
+        if self.retention_days.is_none() {
             return Ok(());
-        };
+        }
         if !object.status.is_success() {
             return Err(StoreError::CommitUnknown);
         }
@@ -367,23 +364,8 @@ where
             .headers
             .get("x-amz-object-lock-mode")
             .and_then(|v| v.to_str().ok());
-        let retained = object
-            .headers
-            .get("x-amz-object-lock-retain-until-date")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339).ok()
-            });
-        // A retry checks the lifetime of this version, not a new retention period beginning
-        // at retry time. Last-Modified and the lock belong to the same GET response/version.
-        let expected = object
-            .headers
-            .get(reqwest::header::LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc2822).ok()
-            })
-            .and_then(|written| written.checked_add(time::Duration::days(days as i64)));
+        let retained = retention_date(&object.headers, "x-amz-object-lock-retain-until-date");
+        let expected = retention_date(&object.headers, REQUESTED_RETENTION);
         if version.is_none_or(|v| v.is_empty() || v == "null")
             || mode != Some("COMPLIANCE")
             || !matches!((retained, expected), (Some(retained), Some(expected)) if retained >= expected)
@@ -409,12 +391,18 @@ where
         if !object.status.is_success() {
             return Err(StoreError::Unavailable);
         }
-        self.verify_retention(&object)?;
         let document: HeadDocument = decode(&object.body)?;
         if document.head.scope != scope || object.tag.is_none() {
             return Err(StoreError::Invalid(
                 "object head scope or ETag mismatch".into(),
             ));
+        }
+        if self.verify_retention(&object).is_err() {
+            // A legacy head or a failed lock verification must not wedge the journal.
+            // Re-lock the same head under its ETag; a concurrent successor fences this
+            // repair. save_head verifies the newly written version before returning it.
+            let tag = self.save_head(&document, object.tag).await?;
+            return Ok((document, Some(tag)));
         }
         Ok((document, object.tag))
     }
@@ -478,7 +466,7 @@ where
         }
         Ok(None)
     }
-    async fn save_head(&self, document: &HeadDocument, tag: Option<String>) -> StoreResult<()> {
+    async fn save_head(&self, document: &HeadDocument, tag: Option<String>) -> StoreResult<String> {
         let condition = tag
             .map(|t| ("if-match", t))
             .unwrap_or(("if-none-match", "*".into()));
@@ -492,7 +480,7 @@ where
             .await?;
         match response.status {
             StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
-            s if s.is_success() => Ok(()),
+            s if s.is_success() => response.tag.ok_or(StoreError::CommitUnknown),
             s if s.is_server_error() => Err(StoreError::CommitUnknown),
             _ => Err(StoreError::Unavailable),
         }
@@ -611,7 +599,7 @@ where
         }
         document.head.generation = generation;
         document.holder = holder;
-        self.save_head(&document, tag).await
+        self.save_head(&document, tag).await.map(|_| ())
     }
     async fn append_cas(
         &self,
@@ -688,6 +676,14 @@ where
 }
 fn encode<T: Serialize>(value: &T) -> StoreResult<Vec<u8>> {
     rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()))
+}
+fn retention_date(
+    headers: &reqwest::header::HeaderMap,
+    name: &str,
+) -> Option<time::OffsetDateTime> {
+    headers.get(name)?.to_str().ok().and_then(|value| {
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+    })
 }
 fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResult<T> {
     rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))

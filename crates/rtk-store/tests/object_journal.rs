@@ -373,6 +373,156 @@ async fn qualified_object_retention_uses_the_injected_clock() {
 }
 
 #[tokio::test]
+async fn qualified_head_survives_server_clock_skew_and_delayed_puts() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_700_000_000_000,
+    )));
+    state
+        .server_time
+        .store(1_700_000_031, std::sync::atomic::Ordering::SeqCst);
+    state
+        .head_write_delay_seconds
+        .store(5, std::sync::atomic::Ordering::SeqCst);
+    let journal = ObjectJournalStore::new_independent(
+        client.clone(),
+        &endpoint,
+        sign,
+        server::deployment(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([8; 32]));
+    journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .append_cas(
+            Scope::Deployment,
+            1,
+            lease,
+            EntryHash::GENESIS,
+            DedupKey([8; 32]),
+            vec![8],
+        )
+        .await
+        .unwrap();
+    let first = journal.head(Scope::Deployment).await.unwrap();
+    assert_eq!(first.position, 1);
+    for (path, modified) in state.last_modified.lock().unwrap().iter() {
+        if path.ends_with("/head") {
+            assert_eq!(
+                time::OffsetDateTime::parse(
+                    modified,
+                    &time::format_description::well_known::Rfc2822
+                )
+                .unwrap()
+                .unix_timestamp(),
+                1_700_000_036
+            );
+        }
+    }
+    // A different client opens the same journal later, without the writer's clock state.
+    clock.advance(DurationMs::from_millis(86_400_000));
+    let reopened =
+        ObjectJournalStore::new_independent(client, &endpoint, sign, server::deployment(), clock)
+            .await
+            .unwrap();
+    assert_eq!(reopened.head(Scope::Deployment).await.unwrap(), first);
+    assert!(matches!(
+        reopened
+            .append_cas(
+                Scope::Deployment,
+                1,
+                lease,
+                EntryHash::GENESIS,
+                DedupKey([8; 32]),
+                vec![8]
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Deduplicated(_)
+    ));
+    reopened
+        .append_cas(
+            Scope::Deployment,
+            2,
+            lease,
+            first.hash,
+            DedupKey([9; 32]),
+            vec![9],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.head(Scope::Deployment).await.unwrap().position, 2);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn failed_head_lock_can_be_repaired_by_a_verified_conditional_write() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([10; 32]));
+    journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let next = rtk_store::SequencerLease::new(Generation(2), BrokerId::from_bytes([11; 32]));
+    state
+        .ignore_retention
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        journal
+            .advance_generation(Scope::Deployment, next.generation, next.holder)
+            .await,
+        Err(StoreError::CommitUnknown)
+    ));
+    assert!(
+        matches!(
+            journal.head(Scope::Deployment).await,
+            Err(StoreError::CommitUnknown)
+        ),
+        "an unverified repair must never make the head usable"
+    );
+    state
+        .ignore_retention
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let head = journal.head(Scope::Deployment).await.unwrap();
+    assert_eq!(head.generation, next.generation);
+    assert_eq!(head.position, 0);
+    assert!(matches!(
+        journal
+            .append_cas(
+                Scope::Deployment,
+                1,
+                next,
+                head.hash,
+                DedupKey([10; 32]),
+                vec![10]
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Committed(_)
+    ));
+    assert_eq!(journal.head(Scope::Deployment).await.unwrap().position, 1);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn qualified_object_write_rejects_a_same_etag_successor_version() {
     let _serial = SERIAL.lock().await;
     let (endpoint, state, task, client) = fake_s3().await;

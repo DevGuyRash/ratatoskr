@@ -18,6 +18,12 @@ pub struct FakeStore {
     pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
     pub retention_override: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<RetentionRecords>>,
+    requested_retention: Arc<Mutex<HashMap<String, String>>>,
+    pub last_modified: Arc<Mutex<HashMap<String, String>>>,
+    /// Independent server clock; zero uses the actual clock for ordinary fixture tests.
+    pub server_time: Arc<std::sync::atomic::AtomicI64>,
+    /// Simulates time spent between request construction and a head version being written.
+    pub head_write_delay_seconds: Arc<std::sync::atomic::AtomicI64>,
     pub same_etag_head_successor: Arc<std::sync::atomic::AtomicBool>,
     pub same_etag_head_successor_seen: Arc<std::sync::atomic::AtomicBool>,
     head_put_seen: Arc<std::sync::atomic::AtomicBool>,
@@ -97,12 +103,15 @@ pub async fn fake_s3() -> (
                 let mut if_none_match = false;
                 let mut lock_mode = None;
                 let mut lock_until = None;
+                let mut requested_until = None;
                 for line in lines {
                     if let Some((name, value)) = line.split_once(':') {
                         if name.eq_ignore_ascii_case("x-amz-object-lock-mode") {
                             lock_mode = Some(value.trim().to_owned());
                         } else if name.eq_ignore_ascii_case("x-amz-object-lock-retain-until-date") {
                             lock_until = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("x-amz-meta-rtk-retain-until") {
+                            requested_until = Some(value.trim().to_owned());
                         } else if name.eq_ignore_ascii_case("authorization") {
                             authorization = value.trim().to_owned();
                         } else if name.eq_ignore_ascii_case("content-length") {
@@ -182,6 +191,18 @@ pub async fn fake_s3() -> (
                                 *counter += 1;
                                 let new_tag = format!("\"{}\"", *counter);
                                 objects.insert(path.clone(), (body, new_tag.clone()));
+                                let server_time = state.server_time.load(std::sync::atomic::Ordering::SeqCst);
+                                let mut written = if server_time == 0 { time::OffsetDateTime::now_utc() } else { time::OffsetDateTime::from_unix_timestamp(server_time).unwrap() };
+                                if path.ends_with("/head") {
+                                    written += time::Duration::seconds(state.head_write_delay_seconds.load(std::sync::atomic::Ordering::SeqCst));
+                                }
+                                state.last_modified.lock().unwrap().insert(path.clone(), written.format(&time::format_description::well_known::Rfc2822).unwrap());
+                                if let Some(until) = requested_until {
+                                    state.requested_retention.lock().unwrap().insert(path.clone(), until);
+                                } else {
+                                    state.requested_retention.lock().unwrap().remove(&path);
+                                }
+                                state.retention.lock().unwrap().remove(&path);
                                 if !state.ignore_retention.load(std::sync::atomic::Ordering::SeqCst) && let (Some(mode),Some(until)) = (lock_mode,lock_until) {
                                     state.retention.lock().unwrap().insert(path.clone(), (mode,until,new_tag.clone()));
                                     if path.ends_with("/head") && state.same_etag_head_successor.load(std::sync::atomic::Ordering::SeqCst) {
@@ -205,11 +226,15 @@ pub async fn fake_s3() -> (
                     response.push_str(&format!("ETag: {tag}\r\n"));
                 }
                 if let Some((mode,until,version)) = state.retention.lock().unwrap().get(&path) {
-                    let written = time::OffsetDateTime::parse(until, &time::format_description::well_known::Rfc3339).unwrap() - time::Duration::days(37);
-                    let modified = written.format(&time::format_description::well_known::Rfc2822).unwrap();
                     let replacement=state.retention_override.lock().unwrap();
                     let until=replacement.as_deref().unwrap_or(until);
-                    response.push_str(&format!("Last-Modified: {modified}\r\nx-amz-version-id: {version}\r\nx-amz-object-lock-mode: {mode}\r\nx-amz-object-lock-retain-until-date: {until}\r\n"));
+                    response.push_str(&format!("x-amz-version-id: {version}\r\nx-amz-object-lock-mode: {mode}\r\nx-amz-object-lock-retain-until-date: {until}\r\n"));
+                }
+                if let Some(modified) = state.last_modified.lock().unwrap().get(&path) {
+                    response.push_str(&format!("Last-Modified: {modified}\r\n"));
+                }
+                if let Some(until) = state.requested_retention.lock().unwrap().get(&path) {
+                    response.push_str(&format!("x-amz-meta-rtk-retain-until: {until}\r\n"));
                 }
                 response.push_str("\r\n");
                 let _ = socket.write_all(response.as_bytes()).await;
