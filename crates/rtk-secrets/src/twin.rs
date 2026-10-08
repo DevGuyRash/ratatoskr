@@ -1,0 +1,429 @@
+//! MRA-2 field comparison and reviewed reflection escalation. Response bytes are borrowed
+//! only for comparison/shape validation; decisions contain field names, never values.
+use crate::ledger::{Charge, LeakageLedger};
+use crate::{CustodianId, Error, ReleaseId, Result, SliceId};
+use rtk_types::{LineageId, Outcome, PrincipalId};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinMetadata {
+    pub primary: LineageId,
+    pub twin: LineageId,
+    pub same_principal: bool,
+    pub same_issuer_scope: bool,
+    pub distinct_fingerprints: bool,
+    pub independent_minting: bool,
+}
+impl TwinMetadata {
+    pub fn validate(&self) -> Result<()> {
+        if self.primary == self.twin || !self.distinct_fingerprints {
+            return Err(Outcome::TwinNotDistinct.into());
+        }
+        if !self.same_principal || !self.same_issuer_scope || !self.independent_minting {
+            return Err(Outcome::TwinNotIndependent.into());
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollisionBound {
+    NearUniform { bits: u32 },
+    Probability { numerator: u64, denominator: u64 },
+}
+impl CollisionBound {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::NearUniform { bits } if *bits <= 4096 => Ok(()),
+            Self::Probability {
+                numerator,
+                denominator,
+            } if *denominator > 0 && *numerator > 0 && numerator <= denominator => Ok(()),
+            _ => Err(Error::policy("invalid collision bound")),
+        }
+    }
+    pub fn probability(&self) -> f64 {
+        match self {
+            Self::NearUniform { bits } => 2f64.powf(-(*bits as f64)),
+            Self::Probability {
+                numerator,
+                denominator,
+            } => *numerator as f64 / *denominator as f64,
+        }
+    }
+    /// Exact collision probability from a complete reduced-space projection histogram.
+    pub fn histogram(counts: &[u32]) -> Result<Self> {
+        let total = counts
+            .iter()
+            .try_fold(0u64, |a, n| a.checked_add(*n as u64))
+            .ok_or_else(|| Error::malformed("histogram overflow"))?;
+        let denominator = total
+            .checked_mul(total)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| Error::malformed("histogram size"))?;
+        let numerator = counts
+            .iter()
+            .try_fold(0u64, |a, n| a.checked_add((*n as u64) * (*n as u64)))
+            .ok_or_else(|| Error::malformed("histogram overflow"))?;
+        Ok(Self::Probability {
+            numerator,
+            denominator,
+        })
+    }
+    pub fn successive(&self, releases: u32) -> f64 {
+        self.probability().powf(releases as f64)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentifierScheme {
+    MonotonicInteger {
+        maximum: u64,
+    },
+    Enumeration(BTreeSet<Vec<u8>>),
+    Timestamp {
+        minimum: u64,
+        maximum: u64,
+    },
+    UuidV4,
+    /// The sidecar independently recomputes this identifier from public inputs. The expected
+    /// bytes are an input to comparison, never asserted by the destination.
+    Recomputed,
+}
+impl IdentifierScheme {
+    fn conforms(&self, value: &[u8], expected: Option<&[u8]>) -> bool {
+        match self {
+            Self::Enumeration(set) => set.contains(value),
+            Self::Recomputed => expected == Some(value),
+            Self::MonotonicInteger { maximum }
+            | Self::Timestamp {
+                minimum: 0,
+                maximum,
+            } => decimal(value).is_some_and(|n| n <= *maximum),
+            Self::Timestamp { minimum, maximum } => {
+                decimal(value).is_some_and(|n| n >= *minimum && n <= *maximum)
+            }
+            Self::UuidV4 => {
+                value.len() == 36
+                    && value.iter().enumerate().all(|(i, b)| {
+                        if [8, 13, 18, 23].contains(&i) {
+                            *b == b'-'
+                        } else {
+                            b.is_ascii_hexdigit()
+                        }
+                    })
+                    && value.get(14) == Some(&b'4')
+                    && value
+                        .get(19)
+                        .is_some_and(|b| matches!(b, b'8' | b'9' | b'a' | b'b' | b'A' | b'B'))
+            }
+        }
+    }
+}
+fn decimal(value: &[u8]) -> Option<u64> {
+    if value.is_empty() || value.len() > 20 || value.len() > 1 && value.first() == Some(&b'0') {
+        return None;
+    }
+    value.iter().try_fold(0u64, |a, b| {
+        if b.is_ascii_digit() {
+            a.checked_mul(10)?.checked_add((b - b'0') as u64)
+        } else {
+            None
+        }
+    })
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FieldRule {
+    Compared {
+        bound: CollisionBound,
+    },
+    Volatile,
+    TwinVariant,
+    SecretDerived,
+    Identifier {
+        scheme: IdentifierScheme,
+        capacity: Charge,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionSchema {
+    pub fields: BTreeMap<String, FieldRule>,
+    pub max_field_bytes: usize,
+}
+impl ProjectionSchema {
+    pub fn validate(&self) -> Result<()> {
+        if self.fields.is_empty() || self.max_field_bytes == 0 || self.max_field_bytes > 64 * 1024 {
+            return Err(Error::policy("invalid projection bounds"));
+        }
+        for rule in self.fields.values() {
+            if let FieldRule::Compared { bound } = rule {
+                bound.validate()?;
+            }
+        }
+        Ok(())
+    }
+    /// Display only. A biased field can never acquire the near-uniform headline.
+    pub fn worst_bound(&self) -> Option<CollisionBound> {
+        self.fields
+            .values()
+            .filter_map(|r| {
+                if let FieldRule::Compared { bound } = r {
+                    Some(bound)
+                } else {
+                    None
+                }
+            })
+            .max_by(|a, b| a.probability().total_cmp(&b.probability()))
+            .cloned()
+    }
+}
+pub struct Projection<'a> {
+    pub fields: BTreeMap<String, &'a [u8]>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TwinDecision {
+    Release {
+        fields: BTreeSet<String>,
+        identifier_charge: Charge,
+    },
+    Reissue,
+    Quarantined {
+        event: ReflectionEvent,
+        rotate_at_source: bool,
+        adapter_review: bool,
+    },
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReflectionBook {
+    suspicions: BTreeMap<(String, String), BTreeSet<PrincipalId>>,
+    quarantined: BTreeSet<String>,
+    dropped: BTreeMap<String, BTreeSet<String>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Baseline {
+    RecurringPerKeyAlphabet,
+    Undetermined,
+    ValueRotationChanged,
+    ValueRotationUnchanged,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Escalation {
+    BenignDrop,
+    HumanReviewAlarm,
+    AdapterQuarantined,
+}
+impl ReflectionBook {
+    pub fn is_quarantined(&self, adapter: &str) -> bool {
+        self.quarantined.contains(adapter)
+    }
+    pub fn record_suspected(&mut self, adapter: &str, field: &str, principal: PrincipalId) {
+        self.suspicions
+            .entry((adapter.into(), field.into()))
+            .or_default()
+            .insert(principal);
+    }
+    /// Human reviewed evidence from independent principals, never an automatic response to
+    /// divergence or a primary/twin swap. A definitive same-identity rotation discriminates.
+    pub fn review(
+        &mut self,
+        adapter: &str,
+        field: &str,
+        baseline: Baseline,
+        human_reviewed: bool,
+        independent_principals: &BTreeSet<PrincipalId>,
+    ) -> Escalation {
+        let reproduced = self
+            .suspicions
+            .get(&(adapter.into(), field.into()))
+            .is_some_and(|s| s.intersection(independent_principals).count() >= 2);
+        if !human_reviewed || !reproduced {
+            return Escalation::HumanReviewAlarm;
+        }
+        match baseline {
+            Baseline::RecurringPerKeyAlphabet | Baseline::ValueRotationUnchanged => {
+                self.dropped
+                    .entry(adapter.into())
+                    .or_default()
+                    .insert(field.into());
+                Escalation::BenignDrop
+            }
+            Baseline::ValueRotationChanged => {
+                self.quarantined.insert(adapter.into());
+                Escalation::AdapterQuarantined
+            }
+            Baseline::Undetermined => Escalation::HumanReviewAlarm,
+        }
+    }
+    pub fn field_dropped(&self, adapter: &str, field: &str) -> bool {
+        self.dropped.get(adapter).is_some_and(|f| f.contains(field))
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TwinGate {
+    pair: TwinMetadata,
+    adapter: String,
+    operation: String,
+    principal: PrincipalId,
+    schema: ProjectionSchema,
+    reissued: bool,
+    quarantined: bool,
+    dropped: BTreeSet<String>,
+}
+pub struct TwinCharge {
+    pub release: ReleaseId,
+    pub primary_slice: SliceId,
+    pub twin_slice: SliceId,
+    pub custodian: CustodianId,
+}
+impl TwinGate {
+    pub fn arm(
+        pair: TwinMetadata,
+        adapter: String,
+        operation: String,
+        principal: PrincipalId,
+        schema: ProjectionSchema,
+    ) -> Result<Self> {
+        pair.validate()?;
+        schema.validate()?;
+        if !schema
+            .fields
+            .values()
+            .any(|r| matches!(r, FieldRule::Compared { .. }))
+        {
+            return Err(Error::policy("twin gate needs compared fields"));
+        }
+        Ok(Self {
+            pair,
+            adapter,
+            operation,
+            principal,
+            schema,
+            reissued: false,
+            quarantined: false,
+            dropped: BTreeSet::new(),
+        })
+    }
+    pub fn fallback(&self) -> bool {
+        self.quarantined
+    }
+    /// The driver runs both requests concurrently, in injected random order on independent
+    /// connections. Call only after reserving any declared identifier capacity; a successful
+    /// comparison is a release decision, not an I/O or durability acknowledgment.
+    pub fn compare(
+        &mut self,
+        primary: &Projection<'_>,
+        twin: &Projection<'_>,
+        recomputed: &BTreeMap<String, Vec<u8>>,
+        charge: &TwinCharge,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+        reflection: &mut ReflectionBook,
+    ) -> Result<TwinDecision> {
+        if reflection.is_quarantined(&self.adapter) {
+            return Err(Error::denied("orp-reflection-detected"));
+        }
+        if self.quarantined {
+            return Ok(TwinDecision::Quarantined {
+                event: ReflectionEvent::Suspected,
+                rotate_at_source: true,
+                adapter_review: true,
+            });
+        }
+        let mut fields = BTreeSet::new();
+        let mut mismatched = BTreeSet::new();
+        let mut capacity = Charge::bits(0)?;
+        for (name, rule) in &self.schema.fields {
+            if self.dropped.contains(name) || reflection.field_dropped(&self.adapter, name) {
+                continue;
+            }
+            let Some(a) = primary.fields.get(name).copied() else {
+                return Err(Error::denied("projection schema mismatch"));
+            };
+            let Some(b) = twin.fields.get(name).copied() else {
+                return Err(Error::denied("projection schema mismatch"));
+            };
+            if a.len() > self.schema.max_field_bytes || b.len() > self.schema.max_field_bytes {
+                return Err(Error::denied("projection schema mismatch"));
+            }
+            match rule {
+                FieldRule::Compared { .. } => {
+                    if a == b {
+                        fields.insert(name.clone());
+                    } else {
+                        mismatched.insert(name.clone());
+                    }
+                }
+                FieldRule::Identifier {
+                    scheme,
+                    capacity: c,
+                } => {
+                    if scheme.conforms(a, recomputed.get(name).map(Vec::as_slice)) {
+                        capacity = capacity.combine(*c)?;
+                        fields.insert(name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if mismatched.is_empty() {
+            if capacity.factor() > 1 {
+                let mut next = ledgers.clone();
+                let l = next
+                    .get_mut(&self.pair.primary)
+                    .ok_or_else(|| Error::denied("missing primary lineage"))?;
+                l.reserve(
+                    charge.release,
+                    charge.primary_slice,
+                    charge.custodian,
+                    capacity,
+                )?;
+                l.consume(charge.release)?;
+                *ledgers = next;
+            }
+            self.reissued = false;
+            return Ok(TwinDecision::Release {
+                fields,
+                identifier_charge: capacity,
+            });
+        }
+        if !self.reissued {
+            self.reissued = true;
+            return Ok(TwinDecision::Reissue);
+        }
+        // Confidentiality always fails closed. If either lineage is exhausted, quarantine still
+        // happens; its one-bit alarm is not released until both debits can be recorded.
+        self.quarantined = true;
+        self.dropped.extend(mismatched.iter().cloned());
+        for field in mismatched {
+            reflection.record_suspected(&self.adapter, &field, self.principal);
+        }
+        let mut next = ledgers.clone();
+        for (id, slice) in [
+            (self.pair.primary, charge.primary_slice),
+            (self.pair.twin, charge.twin_slice),
+        ] {
+            let l = next
+                .get_mut(&id)
+                .ok_or_else(|| Error::denied("missing twin lineage"))?;
+            l.reserve(charge.release, slice, charge.custodian, Charge::bits(1)?)?;
+            l.consume(charge.release)?;
+        }
+        *ledgers = next;
+        Ok(TwinDecision::Quarantined {
+            event: ReflectionEvent::Suspected,
+            rotate_at_source: true,
+            adapter_review: true,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflectionEvent {
+    Suspected,
+    Detected,
+}
+impl ReflectionEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Suspected => "orp-reflection-suspected",
+            Self::Detected => "orp-reflection-detected",
+        }
+    }
+}
