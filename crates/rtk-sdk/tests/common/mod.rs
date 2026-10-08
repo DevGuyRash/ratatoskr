@@ -3,6 +3,7 @@
 //! release keys), endpoints enrolled through the client side of enrollment, and the in-test
 //! broker.
 
+pub mod blobs;
 pub mod broker;
 pub mod kt;
 pub mod pg;

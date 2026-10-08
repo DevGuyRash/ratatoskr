@@ -590,7 +590,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `tempfile`
 
 - **Version · license:** 3.27.0 · `MIT OR Apache-2.0`
-- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`) and atomic write-then-rename of local files.
+- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), atomic write-then-rename of local files, and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).

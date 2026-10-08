@@ -1099,6 +1099,8 @@ impl Endpoint {
 /// The sealed structure of a held message for local surfaces. A secret shows only its handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedBodyView {
+    /// Public attachment metadata; keys remain inside the SDK.
+    pub attachments: Vec<crate::AttachmentInfo>,
     /// The payload, with a secret's envelopes and policy removed.
     pub payload: Payload,
     /// The replied-to message.
@@ -1131,6 +1133,11 @@ impl SealedBodyView {
             other => other.clone(),
         };
         SealedBodyView {
+            attachments: body
+                .attachments
+                .iter()
+                .map(crate::AttachmentInfo::of)
+                .collect(),
             payload,
             reply_to: body.reply_to,
             reply,

@@ -1,0 +1,164 @@
+mod common;
+use common::{Member, Pki, WAIT, direct_space, eventually, introduce};
+use rtk_proto::{Payload, PrincipalKind, TextPayload};
+use rtk_sdk::{BrokerClient, Compose};
+
+async fn attachments<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 4501, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 4502, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    let blobs = common::blobs::Blobs::start(pki).await;
+    let bytes = b"STREAM attachment plaintext canary; ".repeat(7000);
+    let quota = bytes.len() as u64;
+    let first = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(bytes.clone()),
+            "report.txt".into(),
+            "text/plain".into(),
+            quota,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    let info = first.info();
+    let second = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(bytes.clone()),
+            "report.txt".into(),
+            "text/plain".into(),
+            quota,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        info.ciphertext_hash,
+        second.info().ciphertext_hash,
+        "every attachment gets a fresh key"
+    );
+    assert!(!blobs.has_plaintext(b"STREAM attachment plaintext canary"));
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "attached".into(),
+            supersedes: None,
+        }),
+    );
+    compose.attachments.push(first);
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint.body(message).await.unwrap().attachments,
+        vec![info.clone()]
+    );
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(message, 0, quota, &blobs)
+            .await
+            .unwrap()
+            .as_slice(),
+        bytes
+    );
+    blobs.corrupt(space, info.ciphertext_hash, 0);
+    assert!(
+        bob.endpoint
+            .read_attachment(message, 0, quota, &blobs)
+            .await
+            .is_err()
+    );
+    blobs.corrupt(space, info.ciphertext_hash, 0);
+    let header = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|d| d.annotation.statement.message_ref() == message)
+        .unwrap()
+        .header;
+    let tombstone = rtk_proto::Signed::sign(
+        rtk_proto::Tombstone {
+            seq: message.seq,
+            signed_header: header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(
+                alice.endpoint.request_burn(message).await.unwrap(),
+            ),
+            time: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let mut feeds = pki.feeds(2).statement;
+    feeds.tombstones.push(tombstone);
+    bob.endpoint
+        .apply_feeds(rtk_proto::Signed::sign(feeds, &pki.broker).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        bob.endpoint
+            .read_attachment(message, 0, quota, &blobs)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        bob.endpoint.flush_blob_deletions(&blobs, 10).await.unwrap(),
+        1
+    );
+    assert!(!blobs.contains(space, info.ciphertext_hash));
+    let other = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(other).await.unwrap().main_thread;
+    let mut cross = Compose::new(
+        other,
+        thread,
+        Payload::Text(TextPayload {
+            text: "cross-space".into(),
+            supersedes: None,
+        }),
+    );
+    cross.attachments.push(second);
+    assert!(
+        alice.endpoint.send(cross).await.is_err(),
+        "an upload cannot be reused across spaces"
+    );
+    a.close().await;
+    b.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_attachments_over_tls_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    attachments(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_attachments_over_tls_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    attachments(&pki, &broker).await;
+}

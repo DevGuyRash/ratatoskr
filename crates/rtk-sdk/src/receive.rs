@@ -1338,6 +1338,7 @@ pub enum Erasure {
 /// A verified global burn of a message applies to every local copy, and to the excerpts that
 /// quoting replies held here carry of it, whether or not this endpoint held the target.
 pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()> {
+    crate::attachment::global_burn(ctx.tx, notice.space, notice.seq)?;
     if let Some(record) = message(ctx.tx, notice.space, notice.seq)?
         && record.reference().header_digest == notice.header_digest
     {

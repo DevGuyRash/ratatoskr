@@ -34,6 +34,7 @@ http.workspace = true
 rusqlite.workspace = true
 zeroize.workspace = true
 data-encoding.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 rtk-testkit.workspace = true
@@ -48,6 +49,9 @@ rustls.workspace = true
 tokio-tungstenite.workspace = true
 futures = { workspace = true, features = ["std", "async-await"] }
 proptest.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
 
 [lints]
 workspace = true

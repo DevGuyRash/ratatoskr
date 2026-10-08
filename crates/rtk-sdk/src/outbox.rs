@@ -55,6 +55,8 @@ pub enum OutboxStatus {
 /// A message to send. Everything sealed (reply, quote, mentions, locators, payload) stays in
 /// the sealed body; the header carries only what the broker enforces or routes on (§6.3).
 pub struct Compose {
+    /// Separately keyed ciphertext uploads prepared for this exact space.
+    pub attachments: Vec<crate::PreparedAttachment>,
     /// The space.
     pub space: SpaceId,
     /// The thread.
@@ -93,6 +95,7 @@ impl Compose {
     /// A plain message of `payload` in `thread`.
     pub fn new(space: SpaceId, thread: ThreadId, payload: Payload) -> Self {
         Compose {
+            attachments: Vec::new(),
             space,
             thread,
             payload,
@@ -354,6 +357,12 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
     let kind = compose.payload.kind();
     let mut body = SealedBody::new(compose.payload, franking);
+    for prepared in compose.attachments {
+        if prepared.space != compose.space {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        body.attachments.push(prepared.attachment);
+    }
     body.reply_to = compose.reply_to;
     body.quote = compose.quote;
     body.reply_depth = compose.reply_depth;
