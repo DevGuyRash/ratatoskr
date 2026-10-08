@@ -2976,12 +2976,14 @@
         "description": "Start the reference gateway only with an explicit operator/infrastructure declaration.",
         "properties": {
           "custodian": {
-            "type": "string"
+            "$ref": "#/components/schemas/DeviceId",
+            "description": "Registered custodian device; authenticated connection details come from daemon configuration."
           },
           "infrastructure": {
             "type": "string"
           },
           "listen": {
+            "description": "Explicit IP address and port for the gateway listener.",
             "type": "string"
           },
           "operator": {
@@ -12274,11 +12276,16 @@
             "minimum": 0,
             "type": "integer"
           },
-          "trace_path": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "trace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BlobStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Completed caller-owned trace download, retrieved with bounded `blob.read` calls."
           }
         },
         "required": [
@@ -22722,7 +22729,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.gateway.start/1"
+                          "const": "cli.json.gateway.start/2"
                         }
                       }
                     }
@@ -22747,7 +22754,7 @@
         },
         "summary": "Start the gateway with an explicit operator and infrastructure declaration.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.gateway.start/1",
+        "x-rtk-json-capability": "cli.json.gateway.start/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -29697,7 +29704,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.rehearse/1"
+                          "const": "cli.json.rehearse/2"
                         }
                       }
                     }
@@ -29722,7 +29729,7 @@
         },
         "summary": "Run deterministic harness scenarios and return replayable evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.rehearse/1",
+        "x-rtk-json-capability": "cli.json.rehearse/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

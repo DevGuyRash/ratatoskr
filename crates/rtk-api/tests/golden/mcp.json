@@ -9964,7 +9964,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.rehearse/1:request",
+      "$id": "urn:ratatoskr:cli.json.rehearse/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Ask the harness for deterministic scenarios; execution belongs to rtk-harness.",
@@ -16410,17 +16410,23 @@
     "description": "Start the gateway with an explicit operator and infrastructure declaration.",
     "inputSchema": {
       "$defs": {
+        "DeviceId": {
+          "pattern": "^device:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "GatewayRequest": {
           "additionalProperties": false,
           "description": "Start the reference gateway only with an explicit operator/infrastructure declaration.",
           "properties": {
             "custodian": {
-              "type": "string"
+              "$ref": "#/$defs/DeviceId",
+              "description": "Registered custodian device; authenticated connection details come from daemon configuration."
             },
             "infrastructure": {
               "type": "string"
             },
             "listen": {
+              "description": "Explicit IP address and port for the gateway listener.",
               "type": "string"
             },
             "operator": {
@@ -16436,18 +16442,20 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.gateway.start/1:request",
+      "$id": "urn:ratatoskr:cli.json.gateway.start/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start the reference gateway only with an explicit operator/infrastructure declaration.",
       "properties": {
         "custodian": {
-          "type": "string"
+          "$ref": "#/$defs/DeviceId",
+          "description": "Registered custodian device; authenticated connection details come from daemon configuration."
         },
         "infrastructure": {
           "type": "string"
         },
         "listen": {
+          "description": "Explicit IP address and port for the gateway listener.",
           "type": "string"
         },
         "operator": {

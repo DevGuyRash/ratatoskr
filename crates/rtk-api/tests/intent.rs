@@ -492,3 +492,31 @@ fn webhook_rotation_accepts_a_json_public_key_or_only_a_handle() {
         );
     }
 }
+
+#[test]
+fn rehearsal_traces_are_downloads_and_gateway_inputs_are_addresses() {
+    let result = json!({"scenario":"offline","seed":1,"passed":true,"trace":{"upload":"01".repeat(16),"size":12,"complete":true},"outcome":null});
+    let decoded: rtk_api::dto::ScenarioResult = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(json!(decoded), result);
+    let args = json!({"operator":"example","infrastructure":"test","custodian":rtk_types::DeviceId::from_bytes([2;16]),"listen":"127.0.0.1:8080"});
+    check("gateway.start", args.clone());
+    for field in ["custodian", "listen"] {
+        let mut invalid = args.clone();
+        invalid[field] = json!("/private/daemon.sock");
+        assert!(
+            operation("gateway.start")
+                .unwrap()
+                .decode_request(&serde_json::to_vec(&invalid).unwrap())
+                .is_err()
+        );
+    }
+    let spec = operation("rehearse").unwrap();
+    let reply = json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":{"passed":true,"scenarios":[result],"evidence":"rehearsed"}}});
+    spec.validate_response(&serde_json::to_vec(&reply).unwrap())
+        .unwrap();
+    assert!(
+        jsonschema::validator_for(&spec.response_schema())
+            .unwrap()
+            .is_valid(&reply)
+    );
+}

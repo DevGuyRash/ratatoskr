@@ -359,8 +359,11 @@ pub struct NotifyView {
 pub struct GatewayRequest {
     pub operator: String,
     pub infrastructure: String,
-    pub custodian: String,
-    pub listen: String,
+    /// Registered custodian device; authenticated connection details come from daemon configuration.
+    #[schemars(with = "Via<DeviceId>")]
+    pub custodian: DeviceId,
+    /// Explicit IP address and port for the gateway listener.
+    pub listen: std::net::SocketAddr,
 }
 
 /// Public gateway declaration and delegates, never their credentials.

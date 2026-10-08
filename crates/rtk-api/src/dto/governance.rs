@@ -506,7 +506,8 @@ pub struct ScenarioResult {
     pub scenario: String,
     pub seed: u64,
     pub passed: bool,
-    pub trace_path: Option<String>,
+    /// Completed caller-owned trace download, retrieved with bounded `blob.read` calls.
+    pub trace: Option<BlobStatus>,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
 }
