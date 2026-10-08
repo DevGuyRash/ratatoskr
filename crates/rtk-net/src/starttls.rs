@@ -9,11 +9,16 @@ use tokio::{
 
 const MAX_NEGOTIATION_BYTES: usize = 16 * 1024;
 
-pub(crate) async fn negotiate(stream: &mut TcpStream, protocol: Protocol) -> Result<(), ErrorKind> {
+pub(crate) async fn negotiate(
+    stream: &mut TcpStream,
+    protocol: Protocol,
+) -> Result<Option<Vec<u8>>, ErrorKind> {
     let mut remaining = MAX_NEGOTIATION_BYTES;
+    let mut replay = None;
     match protocol {
         Protocol::Smtp => {
-            smtp_reply(stream, &mut remaining, b"220").await?;
+            let (_, greeting) = smtp_reply(stream, &mut remaining, b"220", true).await?;
+            replay = Some(greeting);
             let local = stream.local_addr().map_err(|_| ErrorKind::Tls)?.ip();
             let literal = match local {
                 IpAddr::V4(ip) => ip.to_string(),
@@ -23,14 +28,14 @@ pub(crate) async fn negotiate(stream: &mut TcpStream, protocol: Protocol) -> Res
                 .write_all(format!("EHLO [{literal}]\r\n").as_bytes())
                 .await
                 .map_err(|_| ErrorKind::Tls)?;
-            if !smtp_reply(stream, &mut remaining, b"250").await? {
+            if !smtp_reply(stream, &mut remaining, b"250", false).await?.0 {
                 return Err(ErrorKind::Tls);
             }
             stream
                 .write_all(b"STARTTLS\r\n")
                 .await
                 .map_err(|_| ErrorKind::Tls)?;
-            smtp_reply(stream, &mut remaining, b"220").await?;
+            smtp_reply(stream, &mut remaining, b"220", false).await?;
         }
         Protocol::Imap => {
             let greeting = line(stream, &mut remaining, 8192).await?;
@@ -58,25 +63,31 @@ pub(crate) async fn negotiate(stream: &mut TcpStream, protocol: Protocol) -> Res
         }
         _ => {}
     }
-    Ok(())
+    Ok(replay)
 }
 
 async fn smtp_reply(
     stream: &mut TcpStream,
     remaining: &mut usize,
     expected: &[u8; 3],
-) -> Result<bool, ErrorKind> {
+    capture: bool,
+) -> Result<(bool, Vec<u8>), ErrorKind> {
     let mut starttls = false;
+    let mut captured = Vec::new();
     loop {
         let response = line(stream, remaining, 512).await?;
         if response.get(..3) != Some(expected) {
             return Err(ErrorKind::Tls);
         }
+        if capture {
+            captured.extend_from_slice(&response);
+            captured.extend_from_slice(b"\r\n");
+        }
         if let Some(text) = response.get(4..) {
             starttls |= text.eq_ignore_ascii_case(b"STARTTLS");
         }
         match response.get(3) {
-            None | Some(b' ') => return Ok(starttls),
+            None | Some(b' ') => return Ok((starttls, captured)),
             Some(b'-') => {}
             _ => return Err(ErrorKind::Tls),
         }

@@ -89,6 +89,12 @@ async fn smtp_and_imap_upgrade_the_pinned_socket_before_any_application_write() 
             );
             assert_eq!(stream.internal_exception(), Some(target.origin()));
             assert_eq!(stream.peer_addr(), listener.local_addr().unwrap());
+            if scheme == "smtp" {
+                let expected = b"220-mail.test\r\n220 ready\r\n";
+                let mut greeting = vec![0; expected.len()];
+                stream.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, expected);
+            }
             stream.write_all(b"late").await.unwrap();
             let mut response = Vec::new();
             stream.read_to_end(&mut response).await.unwrap();
