@@ -66,7 +66,7 @@ pub struct LineageRegistry {
     versions: BTreeMap<VersionId, VersionRecord>,
     current: BTreeMap<SecretHandleId, VersionId>,
     ledgers: BTreeMap<LineageId, LeakageLedger>,
-    pending: BTreeMap<VersionId, Registration>,
+    pending: BTreeMap<VersionId, (Registration, Option<Outcome>)>,
     margin: u32,
     n_import: u64,
     epoch: Option<Epoch>,
@@ -143,9 +143,39 @@ impl LineageRegistry {
         if !r.creator_authenticated {
             return Err(Outcome::CeremonyRequired.into());
         }
+        if self.versions.contains_key(&r.version) || self.pending.contains_key(&r.version) {
+            return Err(Error::denied("version already registered"));
+        }
         let command = self.registration_command(&r, fp, v.epoch())?;
+        let cross_import = matches!(
+            r.origin,
+            IngestOrigin::Import | IngestOrigin::ImportFromDevice
+        ) && import_entropy(r.declared_entropy, r.estimated_entropy)
+            >= self.margin;
         let mut next = self.clone();
-        let result = next.register_inner(r, fp, v.epoch(), now)?;
+        let result = match next.register_inner(r.clone(), fp, v.epoch(), now) {
+            Ok(result) => result,
+            Err(error)
+                if cross_import
+                    && !matches!(
+                        error.outcome,
+                        Outcome::BoundViolated {
+                            parameter: Param::NImport
+                        } | Outcome::EpochStale
+                    ) =>
+            {
+                // A fingerprint-dependent refusal must neither disclose equality nor
+                // refund the global oracle allowance. Preserve only the charged import
+                // and its pending refusal, never a partially staged lineage mutation.
+                let (epoch, imports) = (next.epoch, next.imports);
+                next = self.clone();
+                next.epoch = epoch;
+                next.imports = imports;
+                next.pending.insert(r.version, (r, Some(error.outcome)));
+                RegistrationResult::ImportedPendingActivation
+            }
+            Err(error) => return Err(error),
+        };
         v.redeem(authorization, command, proof)?;
         *self = next;
         Ok(result)
@@ -300,7 +330,7 @@ impl LineageRegistry {
             },
         );
         if imported {
-            self.pending.insert(r.version, r);
+            self.pending.insert(r.version, (r, None));
             Ok(RegistrationResult::ImportedPendingActivation)
         } else {
             Ok(RegistrationResult::Registered(lineage))
@@ -325,12 +355,15 @@ impl LineageRegistry {
         authorization: &Authorization,
         proof: Option<&QuorumEvidence>,
     ) -> Result<LineageId> {
-        let pending = self
+        let (pending, refusal) = self
             .pending
             .get(&version)
             .ok_or_else(|| Error::denied("no pending import"))?;
         if !ceremony || pending.principal != principal {
             return Err(Outcome::CeremonyRequired.into());
+        }
+        if let Some(outcome) = refusal {
+            return Err(outcome.clone().into());
         }
         let record = self
             .versions

@@ -950,3 +950,73 @@ fn handle_twin_probability_is_derived_from_the_bound_gates_schema() {
             .any(|s| s == "worst admissible compared field p_f = 0.625")
     );
 }
+
+#[test]
+fn colliding_and_noncolliding_import_failures_share_ack_and_global_allowance() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    let first = LineageId::from_bytes([1; 16]);
+    let l = r.ledgers_mut().get_mut(&first).unwrap();
+    l.allocate(SliceId([1; 16]), CustodianId([1; 32]), 48)
+        .unwrap();
+    l.reserve(
+        ReleaseId([1; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(10).unwrap(),
+    )
+    .unwrap();
+    l.consume(ReleaseId([1; 16])).unwrap();
+    for n in 2..=22 {
+        let mut entry = registration(n);
+        entry.origin = rtk_proto::IngestOrigin::Import;
+        entry.independent = false;
+        entry.declared_entropy = Some(80);
+        let fp = Fingerprint::from_hmac([if n % 2 == 0 { n } else { 1 }; 32]);
+        let command = r.registration_command(&entry, &fp, v.epoch()).unwrap();
+        let proof = QuorumEvidence {
+            epoch: v.epoch(),
+            command,
+            signers: BTreeSet::from([principal(1)]),
+        };
+        let auth = v
+            .authorize(AuthorizationId([n; 16]), command, None, Some(&proof))
+            .unwrap();
+        let result = r.register(entry, &fp, &mut v, &auth, Some(&proof), now());
+        if n <= 21 {
+            assert_eq!(
+                result.unwrap(),
+                RegistrationResult::ImportedPendingActivation
+            );
+        } else {
+            assert_eq!(
+                result.unwrap_err().outcome(),
+                Outcome::BoundViolated {
+                    parameter: Param::NImport
+                }
+            );
+        }
+    }
+    assert_eq!(r.ledgers().len(), 1);
+    r = rtk_codec::from_slice(&rtk_codec::to_vec(&r).unwrap()).unwrap();
+    let version = VersionId([2; 16]);
+    let command = r.activation_command(version, principal(1)).unwrap();
+    let proof = QuorumEvidence {
+        epoch: v.epoch(),
+        command,
+        signers: BTreeSet::from([principal(1)]),
+    };
+    let auth = v
+        .authorize(AuthorizationId([23; 16]), command, None, Some(&proof))
+        .unwrap();
+    assert_eq!(
+        r.activate(version, principal(1), true, &mut v, &auth, Some(&proof))
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::QL
+        }
+    );
+    assert!(r.usable(version, now()).is_err());
+}
