@@ -25,6 +25,7 @@ on_both! {
     two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
     https_holds_each_frame_to_the_frame_limit => https_frame_limit;
+    nothing_runs_on_a_session_after_it_ends => ended_sessions;
     a_revoked_device_loses_its_sessions_and_its_claims => revocation;
     there_is_no_password_login => no_password;
 }
@@ -479,6 +480,95 @@ async fn https_frame_limit(env: Env) {
     let got = items(&mut alice, 1, WAIT).await;
     assert_eq!(got[0].body(), Some(b"within the limit".to_vec()));
     alice.close().await;
+    broker.stop().await;
+}
+
+/// A session's requests run only while it lasts (§4.9): in an HTTPS batch, a request after a
+/// `session.close` is not run and the batch ends with the close; in a WSS batch, a request after
+/// the caller's own revocation is not run and the connection closes `policy-denied`. The closed
+/// HTTPS session is gone for later requests.
+async fn ended_sessions(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&alice_id).await.unwrap();
+    let first = rtk_types::SpaceId::from_bytes(random16());
+    let create = |space| rtk_broker::wire::SpaceCreate {
+        space,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+    };
+    let answers = https
+        .frames(vec![
+            Frame::wrap(1, &rtk_proto::SessionClose { reason: None }).unwrap(),
+            Frame::wrap(2, &create(first)).unwrap(),
+        ])
+        .await;
+    assert!(
+        answers
+            .iter()
+            .all(|frame| frame.open::<rtk_broker::wire::SpaceCreated>().is_err()),
+        "nothing after the close ran: {answers:?}"
+    );
+    assert!(
+        answers
+            .iter()
+            .any(|frame| frame.open::<rtk_proto::SessionClose>().is_ok()),
+        "the batch ends with the close"
+    );
+    let gone = https
+        .authed(
+            "POST",
+            "/v1/frames",
+            rtk_codec::to_vec(&vec![Frame::wrap(3, &create(first)).unwrap()]).unwrap(),
+        )
+        .await;
+    assert_eq!(gone.status, 401, "the closed session is gone");
+
+    let laptop_id = env.org.identity();
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let second = rtk_types::SpaceId::from_bytes(random16());
+    let revoke = laptop.frame(&RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: laptop_id.principal,
+            device: laptop_id.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    });
+    let corr = revoke.corr;
+    let after = laptop.frame(&rtk_broker::wire::SpaceCreate {
+        space: second,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(laptop_id.principal),
+    });
+    laptop.send_frames(vec![revoke, after]).await;
+    let ack = laptop
+        .response(corr)
+        .await
+        .expect("the revocation is acknowledged");
+    open_or_refusal::<AuthorityAck>(&ack).unwrap();
+    assert_eq!(
+        laptop.ended(WAIT).await,
+        Some(Some(Outcome::PolicyDenied)),
+        "the revoked session closes before the next request runs"
+    );
+
+    // Neither space exists: another principal can create both.
+    let bob_id = env.org.identity();
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    for space in [first, second] {
+        let reply = bob
+            .call(&rtk_broker::wire::SpaceCreate {
+                space,
+                epoch: 0,
+                policy: rtk_broker::SpacePolicy::new_private(bob_id.principal),
+            })
+            .await;
+        open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
+    }
+    bob.close().await;
     broker.stop().await;
 }
 

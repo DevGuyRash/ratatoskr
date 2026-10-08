@@ -482,6 +482,12 @@ where
     }
     let mut responses = Vec::new();
     for frame in requests {
+        // A request in the batch after the session ended (a `session.close` earlier in the
+        // batch, a revocation, expiry) is not run: the batch stops with the close.
+        if let Some(reason) = session.ended(server.shared.now()) {
+            responses.extend(close_frame(reason));
+            break;
+        }
         responses.extend(
             dispatch(
                 &server.shared,
@@ -1120,6 +1126,9 @@ where
     let mut last_heard = tokio::time::Instant::now();
     let mut probes: Probes = Vec::new();
     loop {
+        if session.ended(shared.now()).is_some() {
+            return Ok(());
+        }
         // Deliver what is ready, including at most one catch-up page.
         let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
         for frame in &frames {
@@ -1219,15 +1228,15 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             for frame in frames {
-                let resume = frame.cap.as_str() == caps::SIGNATURE_BINDING
-                    && frame.op == core_ops::SESSION_CLOSE;
+                // Nothing in the batch runs once the session ended (closed by the client,
+                // revoked, expired); the connection then closes with the reason.
+                if session.ended(shared.now()).is_some() {
+                    return Ok(());
+                }
                 for response in
                     dispatch(shared, &server.sessions, &server.router, session, frame).await
                 {
                     ws_send(ws, &response, write_timeout).await?;
-                }
-                if resume {
-                    return Ok(());
                 }
             }
             Ok(())

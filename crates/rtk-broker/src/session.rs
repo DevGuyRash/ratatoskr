@@ -598,6 +598,16 @@ where
 }
 
 impl Session {
+    /// Why the session can no longer act, if it cannot: it was closed (ended by the client,
+    /// revoked, taken for a clone, ...) or it expired. Checked before every request is
+    /// dispatched, so nothing runs on a session after it ends.
+    pub(crate) fn ended(&self, now: Timestamp) -> Option<Outcome> {
+        if self.closer.reason().is_none() && self.expires <= now {
+            self.closer.close(Outcome::TimedOut);
+        }
+        self.closer.reason()
+    }
+
     /// Up to `max` frames ready to send: live items already received, then at most one store
     /// page of catch-up work.
     pub(crate) async fn ready_frames<P, J>(
@@ -1028,6 +1038,16 @@ where
     J: JournalStore + Clone + 'static,
 {
     let corr = frame.corr;
+    if let Some(reason) = session.ended(shared.now()) {
+        // The session ended before this request: nothing runs on it.
+        return close_frame(reason)
+            .map(|mut close| {
+                close.corr = corr;
+                close
+            })
+            .into_iter()
+            .collect();
+    }
     let started = tokio::time::Instant::now();
     let result = dispatch_inner(shared, sessions, router, session, frame).await;
     if matches!(result, Err(BrokerError::Refused(Outcome::NotFound))) {
