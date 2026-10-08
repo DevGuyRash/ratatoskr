@@ -700,7 +700,7 @@ fn host_operated_effects_append_an_exposure_mark_before_effect_execution() {
     assert!(
         history
             .render()
-            .contains("delivered to a host-operated destination")
+            .contains("delivered to a host-operated sink")
     );
 }
 
@@ -2292,10 +2292,10 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                 let rendered = reconciled_history.render();
                 match resolution {
                     Resolution::ConfirmedDone => {
-                        assert!(rendered.contains("was delivered to a host-operated destination"));
+                        assert!(rendered.contains("was delivered to a host-operated sink"));
                         assert!(!rendered.contains("possibly delivered"));
-                        assert!(rendered.contains("on 1970-01-01."), "{rendered}");
-                        assert!(!rendered.contains("on 1970-01-04."));
+                        assert!(rendered.contains("on 1 Jan."), "{rendered}");
+                        assert!(!rendered.contains("on 4 Jan."));
                         assert_eq!(reconciled_history.exposures().len(), 2);
                         assert_eq!(reconciled_history.exposures()[0], history.exposures()[0]);
                         assert!(matches!(
@@ -3069,5 +3069,275 @@ fn exported_objects_use_the_prd_example_wording() {
     assert_eq!(
         objects.render(),
         "Objects shared outside this space: 2 live sealed links, 1 live egress webhook, 1 notify registration. Historical: 4 expired links, 1 host-readable disclosure."
+    );
+}
+
+#[test]
+fn removing_a_host_service_requires_a_new_epoch_to_regain_host_confidential() {
+    let mut input = base_input();
+    input.plaintext_services.push(Destination {
+        id: DestinationId([1; 16]),
+        name: "org proxy".into(),
+        kind: DestinationKind::CredentialProxy,
+        placement: Placement::Service {
+            operator: None,
+            infrastructure: None,
+        },
+    });
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    input.plaintext_services.clear();
+    let current = history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(2),
+            },
+            Generation(2),
+            &input,
+            Timestamp::from_millis(2),
+        )
+        .unwrap();
+    assert_eq!(current.decision.label, ConfidentialityLabel::Sealed);
+    history
+        .advance(
+            Position {
+                epoch: Epoch(2),
+                seq: Seq(3),
+            },
+            Generation(2),
+            &input,
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
+    assert!(
+        history
+            .render()
+            .starts_with("Host-confidential since epoch 2.")
+    );
+}
+
+#[test]
+fn host_confidential_render_keeps_label_reduction_notes() {
+    let mut label = labels::evaluate(&base_input(), Timestamp::UNIX_EPOCH);
+    combinations::apply_reductions(
+        &mut label,
+        &ConfigFacts {
+            member_declaration_missing: true,
+            ..ConfigFacts::default()
+        },
+    );
+    assert_eq!(label.label, ConfidentialityLabel::HostConfidential);
+    assert!(
+        label
+            .render()
+            .contains("LR-06: a member's declaration is missing")
+    );
+}
+
+#[test]
+fn all_current_label_inputs_name_the_path_that_prevents_host_confidentiality() {
+    use labels::JoinPath;
+    let now = Timestamp::from_millis(1_000);
+    let host: rtk_types::OperatingParty = "host".parse().unwrap();
+    let independent: rtk_types::OperatingParty = "independent".parse().unwrap();
+    for (placement, expected) in [
+        (
+            Placement::Service {
+                operator: None,
+                infrastructure: None,
+            },
+            ConfidentialityLabel::Sealed,
+        ),
+        (
+            Placement::Service {
+                operator: Some(host.clone()),
+                infrastructure: None,
+            },
+            ConfidentialityLabel::Sealed,
+        ),
+        (
+            Placement::Service {
+                operator: Some(independent.clone()),
+                infrastructure: Some(host.clone()),
+            },
+            ConfidentialityLabel::Sealed,
+        ),
+        (
+            Placement::Service {
+                operator: Some(independent),
+                infrastructure: None,
+            },
+            ConfidentialityLabel::HostConfidential,
+        ),
+        (
+            Placement::EndpointLocal,
+            ConfidentialityLabel::HostConfidential,
+        ),
+    ] {
+        let mut input = base_input();
+        input.host_parties.insert(host.clone());
+        input.plaintext_services.push(Destination {
+            id: DestinationId([1; 16]),
+            name: "credential proxy".into(),
+            kind: DestinationKind::CredentialProxy,
+            placement,
+        });
+        let decision = labels::evaluate(&input, now);
+        assert_eq!(decision.label, expected);
+        assert_eq!(
+            decision.render().contains("host-operated credential proxy"),
+            expected == ConfidentialityLabel::Sealed
+        );
+    }
+    for (approve, expiry, expected) in [
+        (false, 2_000, ConfidentialityLabel::OpenSealed),
+        (true, 2_000, ConfidentialityLabel::HostConfidential),
+        (false, 1_000, ConfidentialityLabel::HostConfidential),
+    ] {
+        let mut input = base_input();
+        input.join_links.push(JoinPath {
+            approve_on_redeem: approve,
+            expires_at: Timestamp::from_millis(expiry),
+        });
+        assert_eq!(labels::evaluate(&input, now).label, expected);
+    }
+    let mut cases = Vec::new();
+    let mut input = base_input();
+    input
+        .standing_host_readable_paths
+        .push("host webhook".into());
+    cases.push((input, "host webhook"));
+    let mut input = base_input();
+    input.host_readable_exports_enabled = true;
+    cases.push((input, "policy enables host-readable exports"));
+    let mut input = base_input();
+    input.release_trust_independent = false;
+    cases.push((input, "release trust: same party as host"));
+    let mut input = base_input();
+    input.operator.declares_release_signer = true;
+    cases.push((input, "release trust: same party as host"));
+    let mut input = base_input();
+    input.operator.declares_enrollment_service = true;
+    cases.push((input, "host operates enrollment service"));
+    let mut input = base_input();
+    input
+        .operator
+        .declares_plaintext_services
+        .push("archive".into());
+    cases.push((input, "host operates archive"));
+    let mut input = base_input();
+    input.kt.independent_witnesses = 1;
+    cases.push((input, "fewer than k independent witnesses"));
+    for (input, path) in cases {
+        let decision = labels::evaluate(&input, now);
+        assert_eq!(decision.label, ConfidentialityLabel::Sealed);
+        assert!(decision.render().contains(path));
+        assert!(!decision.member_embedded_without_witnesses);
+    }
+}
+
+#[test]
+fn history_uses_prd_epoch_range_thread_and_date_wording() {
+    let mut rng = SeededRng::from_u64(403);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([1; 16]);
+    let thread = rtk_types::ThreadId::from_bytes([2; 16]);
+    let mut history = LabelHistory::new();
+    let mut input = base_input();
+    input.admission = AdmissionPolicy::Open;
+    input.host_readable_exports_enabled = true;
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            Timestamp::UNIX_EPOCH,
+        )
+        .unwrap();
+    let event = disclosure_event(&key, 3, space, DisclosurePath::Webhook, true);
+    let mut attempt = event.record().statement.clone();
+    attempt.time = Timestamp::from_millis(61 * 86_400_000);
+    let mut intent = event.disclosure().unwrap().statement.clone();
+    intent.time = attempt.time;
+    intent.object = DisclosedObject::ThreadRange {
+        thread,
+        from: Seq(120),
+        to: Seq(188),
+    };
+    let event = AttemptEvent::new(
+        Signed::sign(attempt.clone(), &key).unwrap(),
+        Some(Signed::sign(intent, &key).unwrap()),
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let mut ledger = DisclosureLedger::new(space);
+    ledger
+        .replay(
+            rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
+            Seq(1),
+            &mut history,
+        )
+        .unwrap();
+    ledger
+        .replay(
+            rtk_proto::EvidenceEvent::Outcome(
+                Signed::sign(
+                    OutcomeRecord {
+                        attempt_id: attempt.attempt_id,
+                        effect_id: attempt.effect_id,
+                        request_id: attempt.request_id,
+                        claim_generation: attempt.claim_generation,
+                        executor: attempt.executor,
+                        time: attempt.time,
+                        status: OutcomeStatus::Done,
+                        details_seq: None,
+                        disclosure_state: Some(DisclosureState::Acknowledged),
+                    },
+                    &key,
+                )
+                .unwrap(),
+            ),
+            Seq(2),
+            &mut history,
+        )
+        .unwrap();
+    input.admission = AdmissionPolicy::HostIndependent;
+    input.host_readable_exports_enabled = false;
+    input.kt.head_at = Some(attempt.time);
+    history
+        .advance(
+            Position {
+                epoch: Epoch(41),
+                seq: Seq(189),
+            },
+            Generation(2),
+            &input,
+            attempt.time,
+        )
+        .unwrap();
+    let text = history.render();
+    assert!(
+        text.starts_with("Host-confidential since epoch 41. Epochs 1 to 40: open-sealed."),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!(
+            "Thread {thread} (seq 120 to 188) was delivered to a host-operated sink on 3 Mar."
+        )),
+        "{text}"
     );
 }
