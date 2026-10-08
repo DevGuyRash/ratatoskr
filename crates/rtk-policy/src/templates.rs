@@ -1,0 +1,460 @@
+use crate::authority::Right;
+use crate::enforcement::{normative_template_floor_rights, template_floor_right};
+use crate::error::PolicyError;
+use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
+use rtk_types::{
+    Confidentiality, ConfidentialityLabel, ControllerSeparation, Discoverability, EnforcementClass,
+    Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Release-signer domain for built-in templates.
+pub const RELEASE_TEMPLATE: StatementClass =
+    StatementClass::new("ratatoskr.template.release", KeyClass::ReleaseSigner);
+/// Org-publisher domain for org templates.
+pub const ORG_TEMPLATE: StatementClass =
+    StatementClass::new("ratatoskr.template.org", KeyClass::Controller);
+
+/// Built-in signed template names from §6.15.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpaceTemplate {
+    Direct,
+    Solo,
+    Team,
+    Swarm,
+    Incident,
+    Community,
+    Forum,
+    Announce,
+    Paste,
+}
+
+impl SpaceTemplate {
+    /// Stable capability-style template ID.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Direct => "template.direct",
+            Self::Solo => "template.solo",
+            Self::Team => "template.team",
+            Self::Swarm => "template.swarm",
+            Self::Incident => "template.incident",
+            Self::Community => "template.community",
+            Self::Forum => "template.forum",
+            Self::Announce => "template.announce",
+            Self::Paste => "template.paste",
+        }
+    }
+
+    /// Built-in template policy before caller edits.
+    pub fn policy(self) -> TemplatePolicy {
+        let mut policy = match self {
+            Self::Direct | Self::Solo => TemplatePolicy {
+                discoverability: Discoverability::Private,
+                confidentiality: Confidentiality::Sealed,
+                join_mode: rtk_proto::JoinMode::InviteOnly,
+                history_none: false,
+                expansion_hold: false,
+                agents_only: false,
+                anycast: false,
+                approvals_on_e3: false,
+                min_s2_enforcement: None,
+                publishers_only: false,
+                incident_auditor: false,
+                andon_pre_wired: false,
+                min_label: ConfidentialityLabel::Sealed,
+                ..Default::default()
+            },
+            Self::Team => TemplatePolicy {
+                discoverability: Discoverability::Private,
+                confidentiality: Confidentiality::Sealed,
+                join_mode: rtk_proto::JoinMode::InviteOnly,
+                history_none: true,
+                expansion_hold: true,
+                agents_only: false,
+                anycast: false,
+                approvals_on_e3: false,
+                min_s2_enforcement: None,
+                publishers_only: false,
+                incident_auditor: false,
+                andon_pre_wired: false,
+                min_label: ConfidentialityLabel::HostConfidential,
+                ..Default::default()
+            },
+            Self::Swarm => TemplatePolicy {
+                discoverability: Discoverability::Private,
+                confidentiality: Confidentiality::Sealed,
+                join_mode: rtk_proto::JoinMode::InviteOnly,
+                history_none: false,
+                expansion_hold: false,
+                agents_only: true,
+                anycast: true,
+                approvals_on_e3: true,
+                min_s2_enforcement: Some(EnforcementClass::X2),
+                publishers_only: false,
+                incident_auditor: false,
+                andon_pre_wired: false,
+                min_label: ConfidentialityLabel::Sealed,
+                ..Default::default()
+            },
+            Self::Incident => TemplatePolicy {
+                discoverability: Discoverability::Private,
+                confidentiality: Confidentiality::Sealed,
+                join_mode: rtk_proto::JoinMode::InviteOnly,
+                history_none: false,
+                expansion_hold: false,
+                agents_only: false,
+                anycast: false,
+                approvals_on_e3: false,
+                min_s2_enforcement: None,
+                publishers_only: false,
+                incident_auditor: true,
+                andon_pre_wired: true,
+                min_label: ConfidentialityLabel::HostConfidential,
+                ..Default::default()
+            },
+            Self::Community => TemplatePolicy {
+                discoverability: Discoverability::Listed,
+                confidentiality: Confidentiality::Sealed,
+                join_mode: rtk_proto::JoinMode::RequestToJoin,
+                history_none: false,
+                expansion_hold: false,
+                agents_only: false,
+                anycast: false,
+                approvals_on_e3: false,
+                min_s2_enforcement: None,
+                publishers_only: false,
+                incident_auditor: false,
+                andon_pre_wired: false,
+                min_label: ConfidentialityLabel::Sealed,
+                ..Default::default()
+            },
+            Self::Forum => TemplatePolicy {
+                discoverability: Discoverability::Listed,
+                confidentiality: Confidentiality::Transparent,
+                join_mode: rtk_proto::JoinMode::RequestToJoin,
+                history_none: false,
+                expansion_hold: false,
+                agents_only: false,
+                anycast: false,
+                approvals_on_e3: false,
+                min_s2_enforcement: None,
+                publishers_only: false,
+                incident_auditor: false,
+                andon_pre_wired: false,
+                min_label: ConfidentialityLabel::Transparent,
+                ..Default::default()
+            },
+            Self::Announce => TemplatePolicy {
+                discoverability: Discoverability::Private,
+                confidentiality: Confidentiality::Sealed,
+                join_mode: rtk_proto::JoinMode::InviteOnly,
+                history_none: false,
+                expansion_hold: false,
+                agents_only: false,
+                anycast: false,
+                approvals_on_e3: false,
+                min_s2_enforcement: None,
+                publishers_only: true,
+                incident_auditor: false,
+                andon_pre_wired: false,
+                min_label: ConfidentialityLabel::Sealed,
+                ..Default::default()
+            },
+            Self::Paste => TemplatePolicy {
+                discoverability: Discoverability::Unlisted,
+                confidentiality: Confidentiality::Sealed,
+                join_mode: rtk_proto::JoinMode::InviteOnly,
+                history_none: false,
+                expansion_hold: false,
+                agents_only: false,
+                anycast: false,
+                approvals_on_e3: false,
+                min_s2_enforcement: None,
+                publishers_only: false,
+                incident_auditor: false,
+                andon_pre_wired: false,
+                min_label: ConfidentialityLabel::Sealed,
+                ..Default::default()
+            },
+        };
+        match self {
+            Self::Swarm => {
+                policy.swarm_budget = Some(1);
+                policy.respond_only_when_addressed = true;
+                policy.contained_secret_named_only = true;
+            }
+            Self::Incident => {
+                policy.incident_retention_floor_days = Some(30);
+            }
+            Self::Community => {
+                policy.community_reporting = true;
+                policy.probationary_member_limit = Some(100);
+            }
+            Self::Forum => {
+                policy.forum_search = true;
+                policy.forum_feeds = true;
+                policy.forum_reaction_ranking = true;
+                policy.moderation = true;
+            }
+            Self::Announce => {
+                policy.respond_only_when_addressed = true;
+            }
+            Self::Direct | Self::Solo | Self::Team | Self::Paste => {}
+        }
+        policy
+    }
+}
+
+/// The full policy that a template preview displays before creation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplatePolicy {
+    pub discoverability: Discoverability,
+    pub confidentiality: Confidentiality,
+    pub join_mode: rtk_proto::JoinMode,
+    pub history_none: bool,
+    pub expansion_hold: bool,
+    pub agents_only: bool,
+    pub anycast: bool,
+    pub approvals_on_e3: bool,
+    pub min_s2_enforcement: Option<EnforcementClass>,
+    pub publishers_only: bool,
+    pub incident_auditor: bool,
+    pub andon_pre_wired: bool,
+    pub min_label: ConfidentialityLabel,
+    pub floor: TemplateFloor,
+    /// Optional policy details shown by previews for specialized templates.
+    #[serde(default)]
+    pub swarm_budget: Option<u32>,
+    #[serde(default)]
+    pub respond_only_when_addressed: bool,
+    #[serde(default)]
+    pub contained_secret_named_only: bool,
+    #[serde(default)]
+    pub incident_retention_floor_days: Option<u32>,
+    #[serde(default)]
+    pub community_reporting: bool,
+    #[serde(default)]
+    pub probationary_member_limit: Option<u32>,
+    #[serde(default)]
+    pub forum_search: bool,
+    #[serde(default)]
+    pub forum_feeds: bool,
+    #[serde(default)]
+    pub forum_reaction_ranking: bool,
+    #[serde(default)]
+    pub moderation: bool,
+}
+
+impl Default for TemplatePolicy {
+    fn default() -> Self {
+        Self {
+            discoverability: Discoverability::Private,
+            confidentiality: Confidentiality::Sealed,
+            join_mode: rtk_proto::JoinMode::InviteOnly,
+            history_none: false,
+            expansion_hold: false,
+            agents_only: false,
+            anycast: false,
+            approvals_on_e3: false,
+            min_s2_enforcement: None,
+            publishers_only: false,
+            incident_auditor: false,
+            andon_pre_wired: false,
+            min_label: ConfidentialityLabel::Sealed,
+            floor: TemplateFloor::default(),
+            swarm_budget: None,
+            respond_only_when_addressed: false,
+            contained_secret_named_only: false,
+            incident_retention_floor_days: None,
+            community_reporting: false,
+            probationary_member_limit: None,
+            forum_search: false,
+            forum_feeds: false,
+            forum_reaction_ranking: false,
+            moderation: false,
+        }
+    }
+}
+
+/// F1's controller/separation floor for built-in multi-party templates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateFloor {
+    /// Rights covered by the floor.
+    pub rights: BTreeSet<Right>,
+    /// Minimum controller key count.
+    pub min_controller_keys: u8,
+    /// Maximum enum value (CC-1 or CC-2) accepted.
+    pub max_separation: ControllerSeparation,
+}
+
+impl Default for TemplateFloor {
+    fn default() -> Self {
+        Self {
+            rights: normative_floor_rights(),
+            min_controller_keys: 2,
+            max_separation: ControllerSeparation::Cc2,
+        }
+    }
+}
+
+/// A controller profile used when applying a high-authority role to a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerProfile {
+    pub key_count: u8,
+    pub separation: ControllerSeparation,
+}
+
+/// A signed template document. Release-signed built-ins and org-signed templates use the same
+/// canonical policy bytes at verification time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateDocument {
+    pub template: SpaceTemplate,
+    /// Stable identity for an organization-owned template.
+    #[serde(default)]
+    pub custom_id: Option<String>,
+    pub policy: TemplatePolicy,
+    pub publisher: TemplatePublisher,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// Template publisher class.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TemplatePublisher {
+    Release,
+    Org(rtk_types::OrgId),
+}
+
+impl TemplateDocument {
+    /// Build a built-in document from the release's policy.
+    pub fn builtin(template: SpaceTemplate) -> Self {
+        Self {
+            template,
+            custom_id: None,
+            policy: template.policy(),
+            publisher: TemplatePublisher::Release,
+            signature: Vec::new(),
+        }
+    }
+
+    /// Sign a template with its publisher's key. Release templates use a release signer; org
+    /// templates use a controller key.
+    pub fn sign(mut self, key: &SigningKey) -> Result<Self, PolicyError> {
+        self.signature.clear();
+        let class = match self.publisher {
+            TemplatePublisher::Release => RELEASE_TEMPLATE,
+            TemplatePublisher::Org(_) => ORG_TEMPLATE,
+        };
+        let signature = key
+            .sign(class, &self)
+            .map_err(|_| PolicyError::SignatureInvalid)?;
+        self.signature = signature.to_bytes().to_vec();
+        Ok(self)
+    }
+
+    /// Verify the publisher signature before applying or previewing the template.
+    pub fn verify(&self, key: &VerifyingKey) -> Result<(), PolicyError> {
+        let bytes: [u8; 64] = self
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| PolicyError::SignatureInvalid)?;
+        let mut unsigned = self.clone();
+        unsigned.signature.clear();
+        let class = match self.publisher {
+            TemplatePublisher::Release => RELEASE_TEMPLATE,
+            TemplatePublisher::Org(_) => ORG_TEMPLATE,
+        };
+        key.verify(class, &unsigned, &Signature::from_bytes(&bytes))
+            .map_err(|_| PolicyError::SignatureInvalid)
+    }
+
+    /// Validate the floor and policy shape before loading.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.signature.len() != 64
+            || matches!(self.publisher, TemplatePublisher::Org(_))
+                && !self
+                    .custom_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err(PolicyError::InvalidTemplate);
+        }
+        if self.policy.floor.min_controller_keys < 2
+            || self.policy.floor.max_separation > ControllerSeparation::Cc2
+            || !normative_floor_rights().iter().all(|required| {
+                self.policy
+                    .floor
+                    .rights
+                    .iter()
+                    .any(|granted| granted.covers(required))
+            })
+        {
+            return Err(PolicyError::InvalidTemplate);
+        }
+        Ok(())
+    }
+
+    /// Verify and validate a document as one atomic load operation.
+    pub fn load(&self, key: &VerifyingKey, _now: Timestamp) -> Result<Self, PolicyError> {
+        self.verify(key)?;
+        self.validate()?;
+        Ok(self.clone())
+    }
+
+    /// Check whether a member may hold the selected rights in this template.
+    pub fn permits_member_rights(
+        &self,
+        rights: &BTreeSet<Right>,
+        controller: ControllerProfile,
+    ) -> Result<(), PolicyError> {
+        self.validate()?;
+        if rights.iter().any(template_floor_right)
+            && (controller.key_count < self.policy.floor.min_controller_keys
+                || controller.separation > self.policy.floor.max_separation)
+        {
+            return Err(PolicyError::SeparationRequired);
+        }
+        Ok(())
+    }
+
+    /// Full policy and resulting label shown by `template.preview`.
+    pub fn preview(&self) -> TemplatePreview {
+        TemplatePreview {
+            template: self.template,
+            policy: self.policy.clone(),
+            earned_label: self.policy.min_label,
+        }
+    }
+}
+
+/// Template preview output; it is also suitable as preflight data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplatePreview {
+    pub template: SpaceTemplate,
+    pub policy: TemplatePolicy,
+    pub earned_label: ConfidentialityLabel,
+}
+
+/// Verify a template floor for a named set of rights.
+pub fn validate_template_floor(
+    template: SpaceTemplate,
+    rights: &BTreeSet<Right>,
+    controller: ControllerProfile,
+) -> Result<(), PolicyError> {
+    let document = TemplateDocument::builtin(template);
+    // Keep the rule registry in one place while allowing an org to raise the floor.
+    if rights.iter().any(template_floor_right)
+        && (controller.key_count < document.policy.floor.min_controller_keys
+            || controller.separation > document.policy.floor.max_separation)
+    {
+        return Err(PolicyError::SeparationRequired);
+    }
+    Ok(())
+}
+
+fn normative_floor_rights() -> BTreeSet<Right> {
+    normative_template_floor_rights().collect()
+}

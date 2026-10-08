@@ -87,7 +87,7 @@ zeroize = { version = "1", default-features = false, features = ["alloc", "deriv
 subtle = { version = "2", default-features = false }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 rand_chacha = { version = "0.3", default-features = false }
-biscuit-auth = "6"
+biscuit-auth = { version = "6.0.0", default-features = false, features = ["datalog-macro"] }
 age = { version = "0.11", default-features = false }
 pgp = { version = "0.21", default-features = false }
 ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519"] }

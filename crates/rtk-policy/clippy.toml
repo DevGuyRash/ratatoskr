@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "biscuit_auth::AuthorizerBuilder::time", reason = "rtk-policy injects time facts" },
+    { path = "biscuit_auth::Biscuit::append", reason = "use injected-key attenuation" },
+    { path = "biscuit_auth::Biscuit::append_third_party", reason = "use injected-key attenuation" },
+    { path = "biscuit_auth::builder::BiscuitBuilder::build", reason = "use build_with_rng" },
+    { path = "biscuit_auth::KeyPair::new", reason = "use injected RNG" },
+]

@@ -239,7 +239,8 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** capability tokens (§22.6 A-11, SP-5) for link tickets, consent filters, secret use policies and delegate credentials, evaluated by one engine on broker, endpoint and preflight (`rtk-policy`).
 - **Alternatives considered:** macaroons (no datalog, weaker attenuation semantics); a first-party token format (rejected by P16).
 - **Attack surface:** privileged position — parses and evaluates tokens presented by remote parties, holds root signing keys; unsafe/native — none in its own source; a build script (protobuf) and proc macros (`biscuit-quote`, `prost-derive`); reachable code — protobuf decoding, signature verification, datalog evaluation (bounded by facts and iterations, never wall-clock time, in `rtk-policy`); publishers — 91 crates beneath it; maintenance — active; ownership — biscuit-auth project (originated at Clever Cloud).
-- **Features:** defaults (`regex-full`, `datalog-macro`, `pem`).
+- **Features:** `default-features = false`; `datalog-macro` is required because biscuit-auth's non-macro builder modules use its generated `ToAnyParam` implementation. `regex-full` and `pem` stay disabled; the policy wrapper uses the bounded Datalog engine, not wall-clock helpers or OS randomness.
+- **Compatibility:** Biscuit 6 fixes an older parser/crypto tree (`base64` 0.13, `sha2` 0.9, `nom` 7, `pkcs8` 0.9 and related proc-macro/error crates). Those duplicate versions are explicitly skipped in `deny.toml`; they are compile-time/parser compatibility dependencies and cannot be converged without changing the adopted implementation.
 
 ### `age`
 
