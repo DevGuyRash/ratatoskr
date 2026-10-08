@@ -440,3 +440,109 @@ fn ciphertext_and_authority_share_space_without_confusing_journal_domains() {
     assert_eq!(messages[0].ciphertext, body);
     assert_eq!(messages[0].seq, Seq(1));
 }
+
+#[test]
+fn admitted_reconciler_uses_the_real_store_verification_key_format() {
+    let (a, e) = scopes();
+    let mut store = new_store(StoreModel::Sqlite, a, e);
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(11), KeyClass::Device);
+    let now = Timestamp::from_millis(1);
+    let request = RequestId::from_bytes([61; 16]);
+    let claim = store
+        .acquire_claim(
+            request,
+            d(1),
+            EffectClass::E3,
+            now,
+            DurationMs::from_secs(60),
+        )
+        .unwrap();
+    let resolution = EvidenceEvent::Reconciliation(
+        Signed::sign(
+            ReconciliationRecord {
+                attempt_id: AttemptId::from_bytes([62; 16]),
+                effect_id: EffectId::from_bytes([63; 32]),
+                request_id: request,
+                resolution: Resolution::ConfirmedDone,
+                next_attempt_epoch: None,
+                reconciler: d(1),
+                time: now,
+            },
+            &signer,
+        )
+        .unwrap(),
+    );
+    store
+        .commit_evidence(lease(), &resolution, claim, now, CommitFault::None)
+        .unwrap();
+    assert_eq!(store.applied(JournalKind::Evidence).unwrap().len(), 1);
+}
+
+#[test]
+fn journal_replay_prevents_reusing_a_post_backup_claim_generation() {
+    let (a, e) = scopes();
+    let mut store = new_store(StoreModel::Sqlite, a, e);
+    let replacement = SigningKey::generate(&mut SeededRng::from_u64(12), KeyClass::Device);
+    store.admit(d(2), replacement.verifying_key()).unwrap();
+    let request = RequestId::from_bytes([71; 16]);
+    let first = store
+        .acquire_claim(
+            request,
+            d(1),
+            EffectClass::E3,
+            Timestamp::UNIX_EPOCH,
+            DurationMs::from_secs(1),
+        )
+        .unwrap();
+    let backup = store.backup().unwrap();
+    let now = Timestamp::from_millis(1001);
+    let second = store
+        .acquire_claim(
+            request,
+            d(2),
+            EffectClass::E3,
+            now,
+            DurationMs::from_secs(1),
+        )
+        .unwrap();
+    assert!(second.claim_generation > first.claim_generation);
+    let record = AttemptRecord {
+        attempt_id: AttemptId::from_bytes([72; 16]),
+        effect_id: EffectId::from_bytes([73; 32]),
+        request_id: request,
+        claim_generation: second.claim_generation,
+        effect_class: EffectClass::E3,
+        executor: d(2),
+        time: now,
+        disclosure_ref: None,
+        args_commitment: ArgsCommitment([74; 32]),
+    };
+    let event = EvidenceEvent::Attempt(Box::new(
+        AttemptEvent::new(
+            Signed::sign(record, &replacement).unwrap(),
+            None,
+            Default::default(),
+        )
+        .unwrap(),
+    ));
+    assert!(
+        store
+            .commit_evidence(lease(), &event, second, now, CommitFault::AfterAppend)
+            .is_err()
+    );
+    let input = store
+        .restore_input(None, Some(store.journal(JournalKind::Evidence).head), now)
+        .unwrap();
+    store.load_backup(&backup).unwrap();
+    assert_eq!(store.restart(&input).unwrap(), RestoreDecision::Serve);
+    let third = store
+        .acquire_claim(
+            request,
+            d(2),
+            EffectClass::E3,
+            Timestamp::from_millis(2002),
+            DurationMs::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(third.claim_generation.0, second.claim_generation.0 + 1);
+}

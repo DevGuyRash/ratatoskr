@@ -69,8 +69,8 @@ impl JournalImage {
     }
 }
 
-/// Ready-only implementation of the production journal interface, used for restore inspection.
-/// Writes enforce the same CAS and dedup contract as the model's commit path.
+/// Synchronous independent-journal fake for the production commit/replay protocol.
+/// Only the backend CAS/dedup storage contract and per-run append faults live here.
 pub struct MemoryJournal(Mutex<JournalImage>, CommitFault);
 impl MemoryJournal {
     pub fn new(image: JournalImage) -> Self {
