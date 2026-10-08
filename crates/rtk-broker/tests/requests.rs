@@ -29,6 +29,7 @@ use rtk_types::{
 on_both! {
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
+    a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
     an_interrupt_needs_its_own_right => interrupts;
     recipients_consent_filters_bound_wakes_and_dispatch => consent_filters;
@@ -270,6 +271,73 @@ async fn claims(env: Env) {
     owner.close().await;
     first.close().await;
     second.close().await;
+    broker.stop().await;
+}
+
+/// An attempt is acknowledged only under a live claim (§10.3, §14.2), even when nobody else has
+/// claimed the request: once the holder's lease has lapsed, after the holder declined, and after
+/// it completed the request, a new attempt at its generation is refused `fenced`. These are the
+/// claim's refusals, not the storage fence's: the space keeps its sequencer generation.
+async fn lapsed_claims(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let worker_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut worker = Client::connect(broker.addr, &env.ca, &worker_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut worker]).await;
+    let generation_of = |reply: &rtk_proto::Frame| {
+        open_or_refusal::<SendAccepted>(reply)
+            .unwrap()
+            .annotation
+            .statement
+            .generation
+    };
+    let before = generation_of(&send(&mut owner, space, &Spec::text(), b"before").await);
+    let attempt_at = |request| attempt(&worker_id, space, request, Generation(1), EffectClass::E3);
+
+    let lapsing = request_and_claim(&mut worker, space, EffectClass::E3).await;
+    let reply = worker.call(&attempt_at(lapsing)).await;
+    open_or_refusal::<rtk_proto::AttemptAck>(&reply).expect("under a live claim");
+    clock.advance(DurationMs::from_millis(
+        Limits::default().claim_lease_ms + 1,
+    ));
+    let reply = worker.call(&attempt_at(lapsing)).await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::Fenced,
+        "the lease lapsed with no successor: no new attempt"
+    );
+
+    let declined = request_and_claim(&mut worker, space, EffectClass::E3).await;
+    let decline = Spec::claim(declined, StateChange::Decline, Generation(1));
+    open_or_refusal::<SendAccepted>(&send(&mut worker, space, &decline, b"no").await).unwrap();
+    let reply = worker.call(&attempt_at(declined)).await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::Fenced,
+        "a declined claim is given up"
+    );
+
+    let completed = request_and_claim(&mut worker, space, EffectClass::E3).await;
+    let done = Spec::claim(completed, StateChange::Complete, Generation(1));
+    open_or_refusal::<SendAccepted>(&send(&mut worker, space, &done, b"done").await).unwrap();
+    let reply = worker.call(&attempt_at(completed)).await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::Fenced,
+        "a completed request is closed"
+    );
+
+    let after = generation_of(&send(&mut owner, space, &Spec::text(), b"after").await);
+    assert_eq!(after, before, "the space kept its sequencer");
+    owner.close().await;
+    worker.close().await;
     broker.stop().await;
 }
 

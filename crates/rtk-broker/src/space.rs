@@ -485,9 +485,19 @@ where
         Ok(lease)
     }
 
-    /// Map a storage fence failure to `fenced` and stop: this broker no longer sequences here.
-    fn fenced<T>(&mut self, result: BrokerResult<T>) -> BrokerResult<T> {
-        if let Err(BrokerError::Refused(Outcome::Fenced)) = &result {
+    /// After a `fenced` refusal, stop when it came from the storage fence: this broker no longer
+    /// sequences here. A decision's own `fenced` (a losing claim contender, a stale claim
+    /// generation) leaves the sequencer in place, so the fence is probed before deposing.
+    async fn fenced<T>(&mut self, result: BrokerResult<T>) -> BrokerResult<T> {
+        if let Err(BrokerError::Refused(Outcome::Fenced)) = &result
+            && let Some(lease) = self.lease
+            && let Err(rtk_store::StoreError::Fenced) = self
+                .shared
+                .journals
+                .primary
+                .sequenced(self.space, lease)
+                .await
+        {
             self.deposed = true;
             tracing::warn!(space = %self.space, "storage fence refused this sequencer; stopping");
         }
@@ -502,7 +512,7 @@ where
                 reply,
             } => {
                 let result = self.create(caller, create).await;
-                let result = self.fenced(result);
+                let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
             Command::Send {
@@ -513,7 +523,7 @@ where
                 reply,
             } => {
                 let result = self.send(caller, message, content, parent).await;
-                let result = self.fenced(result);
+                let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
             Command::Feed { reply } => {
@@ -529,7 +539,7 @@ where
                 reply,
             } => {
                 let result = self.commit(caller, commit, envelope).await;
-                let result = self.fenced(result);
+                let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
             Command::Subscribe {
@@ -564,7 +574,7 @@ where
                 reply,
             } => {
                 let result = self.receipts(caller, receipts).await;
-                let result = self.fenced(result);
+                let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
             Command::Policy {
@@ -573,7 +583,7 @@ where
                 reply,
             } => {
                 let result = self.change_policy(caller, change).await;
-                let result = self.fenced(result);
+                let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
             Command::Burn {
@@ -582,7 +592,7 @@ where
                 reply,
             } => {
                 let result = self.burn(caller, request).await;
-                let result = self.fenced(result);
+                let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
             Command::JoinRequest {
@@ -591,7 +601,7 @@ where
                 reply,
             } => {
                 let result = self.join_request(caller, sealed).await;
-                let result = self.fenced(result);
+                let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
             Command::Evidence {
@@ -600,7 +610,7 @@ where
                 reply,
             } => {
                 let result = self.evidence(caller, event).await;
-                let result = self.fenced(result);
+                let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
             Command::LeaseLost => {
@@ -1977,12 +1987,16 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
+        // A new attempt needs the live claim under the fence: held by this executor, at this
+        // generation, and unexpired (§10.3, §14.2). The store's claim mirror carries no expiry.
+        let mut live_claim = None;
         let attempt_id = match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
                 if record.executor != caller.device {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
+                live_claim = Some((record.request_id, record.claim_generation));
                 record.attempt_id
             }
             EvidenceEvent::Outcome(outcome) => {
@@ -2016,9 +2030,33 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
         };
+        let executor = caller.device;
         let outcome = shared
             .journals
-            .commit_evidence(self.space, lease, &event, |_| Box::pin(async { Ok(()) }))
+            .commit_evidence(self.space, lease, &event, move |tx| {
+                Box::pin(async move {
+                    let Some((request, generation)) = live_claim else {
+                        return Ok(());
+                    };
+                    let record: Option<ClaimRecord> = rtk_store::ApplyTxn::get_sequenced(
+                        tx,
+                        StateTable::Registers,
+                        claim_key(request),
+                    )
+                    .await?
+                    .map(|bytes| rtk_codec::from_slice(&bytes))
+                    .transpose()
+                    .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?;
+                    let held = record
+                        .and_then(|record| record.claim)
+                        .is_some_and(|claim| claim.accepts(executor, generation, now));
+                    if held {
+                        Ok(())
+                    } else {
+                        Err(rtk_store::StoreError::Fenced)
+                    }
+                })
+            })
             .await?;
         let (position, deduplicated) = match &outcome {
             rtk_store::AppendOutcome::Committed(head) => (head.position, false),
