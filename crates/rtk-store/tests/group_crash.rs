@@ -18,10 +18,13 @@ async fn group_crash_child() {
         .await
         .unwrap();
     let mut jobs = tokio::task::JoinSet::new();
+    let acknowledged = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     for n in 3..=11u8 {
         let store = store.clone();
+        let acknowledged = acknowledged.clone();
         let mut job = Box::pin(async move {
             let mut tx = store.sequenced(space, lease()).await.unwrap();
+            acknowledged.acquire().await.unwrap().forget();
             tx.append_ciphertext(DedupKey([n; 32]), vec![n])
                 .await
                 .unwrap();
@@ -42,6 +45,7 @@ async fn group_crash_child() {
     }
     blocker.commit().await.unwrap();
     eprintln!("child observed durable write 2");
+    acknowledged.add_permits(9);
     if let Some(job) = jobs.join_next().await {
         job.unwrap();
     }
