@@ -472,11 +472,19 @@ pub(crate) fn take_receipts(
 }
 
 /// Whether agent automation in a space is paused: a warning never coexists with unrestricted
-/// automation (§20). The space is contradicted, or its membership grew since this device last
-/// acknowledged it (the change is shown first).
-pub(crate) fn automation_paused(record: &SpaceRecord) -> bool {
-    record.state == SpaceState::Contradicted
+/// automation (§20). The space is contradicted, its membership grew since this device last
+/// acknowledged it (the change is shown first), or this endpoint's KT view is stale.
+pub(crate) fn automation_paused(
+    tx: &Tx<'_>,
+    now: rtk_types::Timestamp,
+    record: &SpaceRecord,
+) -> Result<bool> {
+    let kt_stale = facts::marks(tx)?
+        .kt_at
+        .is_none_or(|at| at > now || now.saturating_since(at) > record.policy.kt_max_staleness);
+    Ok(record.state == SpaceState::Contradicted
         || record.membership_generation > record.acknowledged_generation
+        || kt_stale)
 }
 
 /// Pick the next dispatchable message, settling every pending entry the gates hold or discard.
@@ -490,7 +498,7 @@ fn next(ctx: &mut Ctx<'_>, wake_only: bool) -> Result<Option<Dispatched>> {
         if wake_only
             && let Some(record) = space::find(ctx.tx, entry.message.space)?
             && record.state != SpaceState::Contradicted
-            && automation_paused(&record)
+            && automation_paused(ctx.tx, ctx.now, &record)?
         {
             continue;
         }
@@ -554,9 +562,9 @@ impl Endpoint {
     }
 
     /// Whether agent automation in `space` is paused until its warning is resolved or the
-    /// change is acknowledged (§20).
+    /// change is acknowledged (§20): contradicted, unacknowledged growth, or stale KT.
     pub async fn automation_paused(&self, space: SpaceId) -> Result<bool> {
-        self.run(move |ctx| Ok(automation_paused(&space::load(ctx.tx, space)?)))
+        self.run(move |ctx| automation_paused(ctx.tx, ctx.now, &space::load(ctx.tx, space)?))
             .await
     }
 

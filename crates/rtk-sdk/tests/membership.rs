@@ -502,3 +502,33 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_kt_view_pauses_agent_automation_until_it_syncs() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    let start = SystemClock.now().as_millis() - rtk_types::DurationMs::from_hours(2).as_millis();
+    let clock = ManualClock::new(rtk_types::Timestamp::from_millis(start));
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 179, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 180, PrincipalKind::Agent).await;
+    introduce(&alice, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    c.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &carol, space).await;
+    assert!(!carol.endpoint.automation_paused(space).await.unwrap());
+    // Past `kt-max-staleness` (1 h) without a fresh KT head: a warning state.
+    clock.advance(rtk_types::DurationMs::from_mins(61));
+    assert!(carol.endpoint.automation_paused(space).await.unwrap());
+    carol.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    assert!(!carol.endpoint.automation_paused(space).await.unwrap());
+    a.close().await;
+    c.close().await;
+}
