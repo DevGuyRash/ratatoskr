@@ -124,8 +124,10 @@ struct Pending {
     at: Timestamp,
 }
 
-/// The nonces seen inside the replay window, oldest first, with a set for lookups.
-type NonceWindow = (VecDeque<([u8; 16], Timestamp)>, HashSet<[u8; 16]>);
+/// The nonces of accepted HTTPS request proofs, each kept until the last instant its proof is
+/// valid (its timestamp plus the replay window), ordered by that instant, with a set for
+/// lookups.
+type NonceWindow = (BTreeSet<(Timestamp, [u8; 16])>, HashSet<[u8; 16]>);
 
 /// An established session.
 pub(crate) struct Session {
@@ -321,7 +323,7 @@ impl Sessions {
             selection: pending.challenge.statement.selection.clone(),
             expires,
             batch: AtomicU64::new(0),
-            nonces: Mutex::new((VecDeque::new(), HashSet::new())),
+            nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
             live: tokio::sync::Mutex::new(rx),
             subscribed: Mutex::new(BTreeSet::new()),
@@ -450,7 +452,7 @@ impl Sessions {
                 .expiry
                 .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms))),
             batch: AtomicU64::new(0),
-            nonces: Mutex::new((VecDeque::new(), HashSet::new())),
+            nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
             live: tokio::sync::Mutex::new(rx),
             subscribed: Mutex::new(BTreeSet::new()),
@@ -677,7 +679,11 @@ impl Session {
     }
 
     /// Verify an HTTPS request proof over method, path, body hash, timestamp and nonce, inside
-    /// the replay window, with a nonce never seen before in it (§4.9).
+    /// the replay window, with a nonce never accepted before (§4.9). A nonce is remembered until
+    /// its proof can no longer be valid, so a replay is refused for as long as it could pass the
+    /// window; when the session's nonce memory is full of live nonces, a new request is refused
+    /// `overloaded` (retry when the oldest expires) rather than forgetting one that is still
+    /// live.
     pub(crate) fn verify_request(
         &self,
         proof: &Signed<HttpRequestProof>,
@@ -688,7 +694,6 @@ impl Session {
         limits: &crate::config::Limits,
     ) -> BrokerResult<()> {
         let window = DurationMs::from_millis(limits.replay_window_ms);
-        let cache = limits.nonce_cache;
         let statement = proof
             .verify(&self.session_key)
             .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
@@ -706,19 +711,27 @@ impl Session {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
         let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
-        let (order, seen) = &mut *nonces;
-        while let Some((nonce, at)) = order.front().copied() {
-            if now.saturating_since(at) > window || order.len() >= cache {
-                order.pop_front();
-                seen.remove(&nonce);
-            } else {
+        let (by_expiry, seen) = &mut *nonces;
+        while let Some(&(expiry, nonce)) = by_expiry.first() {
+            if expiry >= now {
                 break;
             }
+            by_expiry.pop_first();
+            seen.remove(&nonce);
         }
-        if !seen.insert(statement.nonce) {
+        if seen.contains(&statement.nonce) {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
-        order.push_back((statement.nonce, now));
+        if seen.len() >= limits.nonce_cache {
+            let oldest = by_expiry.first().map_or(now, |(expiry, _)| *expiry);
+            return Err(BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(
+                    oldest.saturating_since(now).as_millis().max(1),
+                ),
+            });
+        }
+        by_expiry.insert((statement.timestamp.saturating_add(window), statement.nonce));
+        seen.insert(statement.nonce);
         Ok(())
     }
 }

@@ -406,43 +406,67 @@ where
     }
 }
 
-/// The session behind an HTTPS request, after checking its proof of possession.
+/// The session behind an HTTPS request, after checking its proof of possession: refused
+/// `signature-invalid`, or `overloaded` with a retry delay when the session's replay memory is
+/// full (see [`unauthenticated`]).
 fn authenticate<P, J>(
     server: &Server<P, J>,
     parts: &http::request::Parts,
     body: &[u8],
-) -> Option<Arc<Session>>
+) -> BrokerResult<Arc<Session>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let shared = &server.shared;
-    let value = parts.headers.get(PROOF_HEADER)?.to_str().ok()?;
-    if value.len() > 4_096 {
-        return None;
-    }
-    let bytes = data_encoding::BASE64URL_NOPAD
-        .decode(value.as_bytes())
-        .ok()?;
-    let proof: Signed<HttpRequestProof> = decode_body(&bytes).ok()?;
+    let invalid = || BrokerError::refused(Outcome::SignatureInvalid);
+    let proof = parts
+        .headers
+        .get(PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() <= 4_096)
+        .and_then(|value| data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).ok())
+        .and_then(|bytes| decode_body::<Signed<HttpRequestProof>>(&bytes).ok())
+        .ok_or_else(invalid)?;
     let now = shared.now();
-    let session = server.sessions.get(proof.statement.session, now)?;
+    let session = server
+        .sessions
+        .get(proof.statement.session, now)
+        .ok_or_else(invalid)?;
     let path = parts
         .uri
         .path_and_query()
         .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned());
-    session
-        .verify_request(
-            &proof,
-            parts.method.as_str(),
-            &path,
-            body,
-            now,
-            &shared.limits,
-        )
-        .ok()?;
+    session.verify_request(
+        &proof,
+        parts.method.as_str(),
+        &path,
+        body,
+        now,
+        &shared.limits,
+    )?;
     session.liveness.heard();
-    Some(session)
+    Ok(session)
+}
+
+/// The answer to a request that failed [`authenticate`].
+fn unauthenticated(error: BrokerError) -> Response<Body> {
+    match error {
+        BrokerError::Overloaded { retry_after } => {
+            overloaded(StatusCode::TOO_MANY_REQUESTS, retry_after)
+        }
+        _ => unauthorized(),
+    }
+}
+
+/// An `overloaded` answer with its retry delay in `Retry-After` (whole seconds, at least one).
+fn overloaded(status: StatusCode, retry_after: rtk_types::DurationMs) -> Response<Body> {
+    let mut response = respond(status, "text/plain", Bytes::from_static(b"overloaded"));
+    let seconds = retry_after.as_millis().div_ceil(1_000).max(1);
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 async fn frames<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
@@ -458,8 +482,9 @@ where
             Bytes::from_static(b"malformed"),
         );
     };
-    let Some(session) = authenticate(&server, &parts, &body) else {
-        return unauthorized();
+    let session = match authenticate(&server, &parts, &body) {
+        Ok(session) => session,
+        Err(error) => return unauthenticated(error),
     };
     let Ok(requests) = decode_body::<Vec<Frame>>(&body) else {
         return frames_response(&[refusal(&BrokerError::refused(Outcome::Malformed))]);
@@ -516,8 +541,9 @@ where
     J: JournalStore + Clone + 'static,
 {
     let (parts, _) = request.into_parts();
-    let Some(session) = authenticate(&server, &parts, &[]) else {
-        return unauthorized();
+    let session = match authenticate(&server, &parts, &[]) {
+        Ok(session) => session,
+        Err(error) => return unauthenticated(error),
     };
     let shared = server.shared.clone();
     let wait = query_value(&parts.uri, "wait_ms")
@@ -559,8 +585,9 @@ where
     J: JournalStore + Clone + 'static,
 {
     let (parts, _) = request.into_parts();
-    let Some(session) = authenticate(&server, &parts, &[]) else {
-        return unauthorized();
+    let session = match authenticate(&server, &parts, &[]) {
+        Ok(session) => session,
+        Err(error) => return unauthenticated(error),
     };
     let shared = server.shared.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(shared.limits.catch_up_page);
@@ -891,16 +918,7 @@ where
         }
         Ok(None) => not_found(),
         Err(BrokerError::Overloaded { retry_after }) => {
-            let mut response = respond(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "text/plain",
-                Bytes::from_static(b"overloaded"),
-            );
-            let seconds = retry_after.as_millis().div_ceil(1_000).max(1);
-            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
-            response
+            overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
         }
         Err(_) => not_found(),
     }

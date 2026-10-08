@@ -21,6 +21,7 @@ use tokio::io::AsyncReadExt;
 on_both! {
     unsigned_mis_signed_replayed_or_foreign_batches_end_the_session => batch_proofs;
     https_requests_need_a_fresh_proof_inside_the_replay_window => https_proofs;
+    a_nonce_is_remembered_while_its_proof_is_valid => nonce_memory;
     each_path_binds_the_session_its_own_way => channel_bindings;
     two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
@@ -151,6 +152,84 @@ async fn https_proofs(env: Env) {
         https
             .request("POST", path, body.clone(), &[(PROOF_HEADER, proof)])
             .await,
+    );
+    broker.stop().await;
+}
+
+/// A nonce stays remembered for as long as its proof could pass the replay window (T-SES-5): with
+/// the session's nonce memory full of live nonces, a new request is refused `overloaded` with a
+/// retry delay and a replay is still refused; once those proofs expire their nonces are
+/// forgotten and new requests pass. A future-dated proof's nonce is kept until that proof
+/// expires, not for one window from its arrival.
+async fn nonce_memory(env: Env) {
+    let window = 10_000;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            limits: Limits {
+                replay_window_ms: window,
+                nonce_cache: 2,
+                compute_threads: 2,
+                ..Limits::default()
+            },
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&env.org.identity()).await.unwrap();
+    let body =
+        rtk_codec::to_vec(&vec![Frame::wrap(1, &SessionResume::default()).unwrap()]).unwrap();
+    let path = "/v1/frames";
+    let send = |at: rtk_types::Timestamp, nonce: [u8; 16]| {
+        let proof = https.proof("POST", path, &body, at, nonce);
+        let https = &https;
+        let body = body.clone();
+        async move {
+            https
+                .request("POST", path, body, &[(PROOF_HEADER, proof)])
+                .await
+        }
+    };
+
+    let start = rtk_env::Clock::now(&*clock);
+    let (a, b) = (random16(), random16());
+    assert_eq!(send(start, a).await.status, 200);
+    assert_eq!(send(start, b).await.status, 200);
+    let full = send(start, random16()).await;
+    assert_eq!(
+        full.status, 429,
+        "full of live nonces: back off, forget none"
+    );
+    assert_eq!(full.body, b"overloaded");
+    let retry: u64 = full.headers["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (1..=window / 1_000).contains(&retry),
+        "retry after {retry}s"
+    );
+    let replay = send(start, a).await;
+    assert_eq!(
+        replay.status, 401,
+        "a replay inside the window is still refused"
+    );
+
+    // Past the window both proofs are invalid, so their nonces are forgotten.
+    clock.advance(DurationMs::from_millis(window + 1));
+    let later = rtk_env::Clock::now(&*clock);
+    assert_eq!(send(later, random16()).await.status, 200);
+    // A proof dated just inside the window's future edge stays valid until then.
+    let ahead = random16();
+    let future = later.saturating_add(DurationMs::from_millis(window - 1_000));
+    assert_eq!(send(future, ahead).await.status, 200);
+    clock.advance(DurationMs::from_millis(window + 1));
+    assert_eq!(
+        send(future, ahead).await.status,
+        401,
+        "one window after its arrival the future-dated proof is still valid, and refused"
     );
     broker.stop().await;
 }
