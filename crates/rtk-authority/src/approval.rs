@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvisionApprovalKey {
     pub principal: PrincipalId,
+    pub accountable_operator: PrincipalId,
 }
 pub fn approval_key_name(principal: PrincipalId) -> String {
     format!("rtk-authority.approval.{principal}")
@@ -37,6 +38,14 @@ pub struct ManifestReview {
     pub version: ReviewedManifest,
     pub confirmation: Signed<CeremonyConfirmation>,
     pub self_review: bool,
+}
+impl Statement for ManifestReview {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.authority.manifest-review-receipt",
+            KeyClass::IdentityAuthority,
+        )
+    }
 }
 impl ReviewedManifest {
     pub fn proposal(&self) -> Result<Proposal> {
@@ -112,6 +121,24 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     ) -> Result<VerifyingKey> {
         let mut tx = self.db.begin().await?;
         let request = self.operator(&command, &mut tx).await?;
+        let operator: PrincipalRecord = self
+            .db
+            .read(key("principal", &request.accountable_operator)?)
+            .await?
+            .ok_or_else(missing)?;
+        if operator.revoked
+            || operator.enrollment.credential.statement.kind != rtk_proto::PrincipalKind::Human
+        {
+            return Err(denied());
+        }
+        if let Some(old) = self
+            .db
+            .read::<PrincipalId>(key("approval-operator", &request.principal)?)
+            .await?
+            && old != request.accountable_operator
+        {
+            return Err(denied());
+        }
         let keys = self.keys.clone();
         let name = approval_key_name(request.principal);
         let public = self
@@ -131,6 +158,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         tx.changes.push(
             self.db
                 .change(key("approval-key", &request.principal)?, &public)
+                .await?,
+        );
+        tx.changes.push(
+            self.db
+                .change(
+                    key("approval-operator", &request.principal)?,
+                    &request.accountable_operator,
+                )
                 .await?,
         );
         self.db.commit(tx).await?;
@@ -180,7 +215,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         command: Signed<OperatorCommand<ReviewedManifest>>,
         confirmation: Signed<CeremonyConfirmation>,
-    ) -> Result<ManifestReview> {
+    ) -> Result<Signed<ManifestReview>> {
         let mut tx = self.db.begin().await?;
         let version = self.operator(&command, &mut tx).await?;
         if version.reviewed_at > self.clock.now()
@@ -195,6 +230,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         self.ceremony(&version.proposal()?, &version.render()?, &confirmation)
             .await?;
+        if let Some(old) = self
+            .db
+            .read::<ManifestReview>(key("manifest-review", &version.manifest.principal)?)
+            .await?
+            && (version.manifest.version <= old.version.manifest.version
+                || version.reviewed_at < old.version.reviewed_at)
+        {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
         for rule in &version.manifest.rules {
             if rule.decision() == ConsentDecision::Allow
                 && rule.expiry().is_none_or(|e| {
@@ -219,7 +263,18 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .await?,
         );
         self.db.commit(tx).await?;
-        Ok(review)
+        self.sign(review).await
+    }
+    /// Verifiable provenance includes the rendering-bound human decision and self-review label.
+    /// Endpoints obtain this alongside any automatically renewed manifest they evaluate.
+    pub async fn manifest_review(&self, principal: PrincipalId) -> Result<Signed<ManifestReview>> {
+        self.db.sync().await?;
+        let review: ManifestReview = self
+            .db
+            .read(key("manifest-review", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        self.sign(review).await
     }
     /// Co-signs only the exact reviewed bounds, or a statement approved in the service by a
     /// named approver other than the requesting operator. A service signature is never itself
@@ -228,6 +283,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut tx = self.db.begin().await?;
         let statement = &request.statement.statement;
         let principal = statement.principal;
+        if self
+            .db
+            .read::<PrincipalId>(key("approval-operator", &principal)?)
+            .await?
+            != Some(request.operator)
+        {
+            return Err(denied());
+        }
         let record: PrincipalRecord = self
             .db
             .read(key("principal", &principal)?)
@@ -293,7 +356,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     && m.rules.iter().all(|r| r.bridge().is_none())
             }
             ControllerStatementBody::ConsentNarrow(m) => {
-                rtk_policy::validate_narrowing(&review.version.manifest, m).is_ok()
+                m.principal == principal
+                    && rtk_policy::validate_narrowing(&review.version.manifest, m).is_ok()
             }
             _ => false,
         };
