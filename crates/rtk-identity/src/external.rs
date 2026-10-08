@@ -294,7 +294,7 @@ impl ExternalRoleBinding {
         if self
             .status_high_water()
             .is_some_and(|at| status.polled_at < at)
-            || status.polled_at < self.validity_start()
+            || status.polled_at < self.initial_validity_start
             || status.polled_at > sequenced_at
             || sequenced_at > now
         {

@@ -291,6 +291,210 @@ fn p4_earlier_sequenced_revocation_survives_an_already_applied_renewal() {
 }
 
 #[test]
+fn p5_earlier_sequenced_signature_survives_an_on_time_renewal() {
+    let mut f = fixture();
+    let set = ControllerSet::new(1, vec![f.binding.key().clone()], 1, 1).unwrap();
+    let signed = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(1),
+            body: ControllerStatementBody::Reveal {
+                secret: rtk_types::SecretHandleId::from_bytes([7; 16]),
+            },
+        },
+        &[&f.external],
+    )
+    .unwrap();
+    let count = |binding: &ExternalRoleBinding, sequenced| {
+        valid_controller_signature_count(
+            &set,
+            &signed,
+            std::slice::from_ref(binding),
+            at(500),
+            at(sequenced),
+            at(500),
+            DurationMs::from_hours(1),
+            None,
+        )
+    };
+    assert_eq!(count(&f.binding, 300), Ok(1));
+    assert_eq!(count(&f.binding, 0), Ok(0));
+    let original_id = f.binding.binding_id().unwrap();
+    let (attestation, authorization) = renewal(&f, 450, 900_000_001);
+    f.binding
+        .renew(
+            at(450),
+            at(900_000_001),
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization,
+            None,
+            at(450),
+            at(450),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(f.binding.binding_id().unwrap(), original_id);
+    assert_eq!(f.binding.validity_start(), at(450));
+    assert_eq!(count(&f.binding, 300), Ok(1));
+    assert_eq!(count(&f.binding, 0), Ok(0));
+}
+
+#[test]
+fn p6_earlier_sequenced_veto_survives_an_on_time_renewal() {
+    let mut f = fixture();
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(f.controller.verifying_key()),
+            f.binding.key().clone(),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    let proposal = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(100),
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                proposed_at: at(100),
+                change: ControllerSetChange::RemoveKey(f.binding.key().id().unwrap()),
+            },
+        },
+        &[&f.controller],
+    )
+    .unwrap();
+    let veto = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(300),
+            body: ControllerStatementBody::Veto {
+                change: proposal.digest().unwrap(),
+            },
+        },
+        &[&f.external],
+    )
+    .unwrap();
+    let evaluate = |binding: &ExternalRoleBinding, now, vetoes: &[_]| {
+        evaluate_controller_change(
+            &set,
+            &proposal,
+            principal_id(),
+            at(now),
+            at(100),
+            DurationMs::from_hours(24),
+            vetoes,
+            None,
+            None,
+            None,
+            f.principal.devices(),
+            &[],
+            std::slice::from_ref(binding),
+            at(now),
+            DurationMs::from_hours(1),
+            None,
+        )
+    };
+    assert!(matches!(
+        evaluate(&f.binding, 100, &[]),
+        Ok(ControllerEvaluation::Pending(_))
+    ));
+    let end = 100 + 24 * 3_600_000;
+    let vetoes = [(veto, at(300))];
+    assert_eq!(
+        evaluate(&f.binding, end, &vetoes),
+        Ok(ControllerEvaluation::Vetoed)
+    );
+    let (attestation, authorization) = renewal(&f, 450, 900_000_001);
+    f.binding
+        .renew(
+            at(450),
+            at(900_000_001),
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization,
+            None,
+            at(450),
+            at(450),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        evaluate(&f.binding, end, &vetoes),
+        Ok(ControllerEvaluation::Vetoed)
+    );
+    assert!(matches!(
+        evaluate(&f.binding, end, &[]),
+        Ok(ControllerEvaluation::Applied(_))
+    ));
+}
+
+#[test]
+fn status_observed_before_renewal_remains_valid_for_the_same_grant() {
+    let mut f = fixture();
+    let mut in_order = f.binding.clone();
+    let update = Signed::sign(
+        BindingStatusUpdate {
+            principal: principal_id(),
+            binding: f.binding.binding_id().unwrap(),
+            sources: f.binding.status_sources().to_vec(),
+            polled_at: at(300),
+        },
+        &f.issuer,
+    )
+    .unwrap();
+    in_order
+        .update_status(
+            &update,
+            &f.principal,
+            &f.authority,
+            &f.root,
+            at(400),
+            at(500),
+        )
+        .unwrap();
+    let (attestation, authorization) = renewal(&f, 450, 900_000_001);
+    for binding in [&mut in_order, &mut f.binding] {
+        binding
+            .renew(
+                at(450),
+                at(900_000_001),
+                attestation.clone(),
+                &f.controllers,
+                &[],
+                &authorization,
+                None,
+                at(450),
+                at(450),
+                DurationMs::from_hours(1),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    f.binding
+        .update_status(
+            &update,
+            &f.principal,
+            &f.authority,
+            &f.root,
+            at(400),
+            at(500),
+        )
+        .unwrap();
+    assert_eq!(f.binding.status_high_water(), Some(at(300)));
+    assert_eq!(f.binding, in_order);
+}
+
+#[test]
 fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
     use rtk_proto::Statement;
     use serde::Serialize;

@@ -1345,7 +1345,8 @@ impl ExternalRoleBinding {
             crate::rotation::StatementStatus::Rejected => BindingState::Expired,
             crate::rotation::StatementStatus::Suspect => BindingState::Suspect,
             crate::rotation::StatementStatus::Valid
-                if sequenced_at < self.validity_start || now < self.validity_start =>
+                if sequenced_at < self.initial_validity_start
+                    || now < self.initial_validity_start =>
             {
                 BindingState::Expired
             }
