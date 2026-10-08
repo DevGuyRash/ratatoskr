@@ -10130,7 +10130,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.rehearse/2:request",
+      "$id": "urn:ratatoskr:cli.json.rehearse/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Ask the harness for deterministic scenarios; execution belongs to rtk-harness.",
@@ -17173,7 +17173,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -17250,7 +17250,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -17319,7 +17319,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -17388,7 +17388,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -17469,7 +17469,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -17840,7 +17840,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.export/2:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.export/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",

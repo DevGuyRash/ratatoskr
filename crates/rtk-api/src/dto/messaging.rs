@@ -730,3 +730,30 @@ pub struct BlobStatus {
     pub size: u64,
     pub complete: bool,
 }
+
+/// A finished caller-owned download; incomplete staging status belongs to `BlobStatus`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CompletedTransfer {
+    pub upload: TransferId,
+    pub size: u64,
+    #[serde(with = "complete_transfer")]
+    #[schemars(with = "bool", extend("const" = true))]
+    pub complete: bool,
+}
+
+mod complete_transfer {
+    use serde::Deserialize;
+
+    pub fn serialize<S: serde::Serializer>(complete: &bool, s: S) -> Result<S::Ok, S::Error> {
+        if !complete {
+            return Err(serde::ser::Error::custom("transfer is incomplete"));
+        }
+        s.serialize_bool(true)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        if !bool::deserialize(d)? {
+            return Err(serde::de::Error::custom("transfer is incomplete"));
+        }
+        Ok(true)
+    }
+}

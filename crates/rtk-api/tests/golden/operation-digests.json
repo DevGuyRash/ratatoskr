@@ -85,9 +85,9 @@
   },
   "bundle.export": {
     "outcomes": "f0a77fb61444eea8c23631f48e13b1011e2f45c565327299340634777e2e4cea",
-    "request": "3b44e22dc64ec2f844166da11d195b21d2e45a6f5c10cbc0296e268bd7763bc8",
-    "response": "2648bc367bc64d9997aba3750b6f72850294dd87b13ec7e6aadc042c2a858a56",
-    "schema": "cli.json.bundle.export/2"
+    "request": "ddb29c1422d28fa3f9bd841709135247734989c341210ef390a6090153075893",
+    "response": "9d2cd2570b3f2e0a81d8d0202bd0f0f418d22d4a84b943e79cc2571e990f65cf",
+    "schema": "cli.json.bundle.export/3"
   },
   "bundle.import": {
     "outcomes": "f0a77fb61444eea8c23631f48e13b1011e2f45c565327299340634777e2e4cea",
@@ -103,27 +103,27 @@
   },
   "call.end": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
-    "request": "a7fe00e4fbc4b8e046978dc2d46cb56fe7273cf8062f73a884ab6556204d5f5b",
-    "response": "233b714a4142e0ea3551c40ff2bb770fb1742d45dccc872ffa09a56c65b65617",
-    "schema": "cli.json.call.end/2"
+    "request": "6f87d6c2cd0388e1032cb828d003e91c7e9ef15379cceb4343fde721981b4bfe",
+    "response": "6034e05a2958d86340128a7d279e423ecac663d3efceff0e262b873c60e6507d",
+    "schema": "cli.json.call.end/3"
   },
   "call.join": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
-    "request": "a587a9b4c257416e02d3206dda46a0344d5ef3c38ccb427ab8c61e766507892e",
-    "response": "f7f5df9b2e6e605c53d8813e87a564b762a4afa4846a1557b0f536aa54bab8e7",
-    "schema": "cli.json.call.join/2"
+    "request": "3853fc28e6841b6c0950fcba12d21bbd1877fa8b0656b31809d458ee6aacc0e1",
+    "response": "28f61fb5ccaa5c6780bcae4e94bca49209c8aa2e42235ac13abf4779fbfd397b",
+    "schema": "cli.json.call.join/3"
   },
   "call.leave": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
-    "request": "1238003423550c37dfa0805a84c74334d70ee1ad46a65ec2acbcbbf255340698",
-    "response": "01e41c2b81d7488f317b7a2000bb9f731b8b3189d279939a965279050294d7c6",
-    "schema": "cli.json.call.leave/2"
+    "request": "01439eadde97c0d961e4405f79e29e88d039b4dad9e7667c59ae9b7827c82a1a",
+    "response": "870e0fcbc6f67caa1544c1812466c7c84fc82cfadee2aedcf4a6381648b517d2",
+    "schema": "cli.json.call.leave/3"
   },
   "call.mute": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
-    "request": "e76cef5aac5989d481b0a5c6863c4b46b747c7b6702caadf8828c7ac93161d5f",
-    "response": "91ccd4d982aea174ae0ba4dc7ddcba2293d361a560d237ea0ff2d9380f69b4b8",
-    "schema": "cli.json.call.mute/2"
+    "request": "caae3791e475ab79a296dd3608e26befc137e65c54f400fb4c28ce13ffe8dd3e",
+    "response": "fc46b29088936584670e8a74b22a8e44d45c2e4dcfe332699c72e21dc8a946c7",
+    "schema": "cli.json.call.mute/3"
   },
   "call.record": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
@@ -139,9 +139,9 @@
   },
   "call.start": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
-    "request": "36ce8f542d4ec0f428fc83bb52516c676044ebf8cc5837ef92badf5bd17a6360",
-    "response": "8f7494e8163241e2b8292ea1c8489f038b695317e868f6ddfbc160835c33ca88",
-    "schema": "cli.json.call.start/2"
+    "request": "53243885b93036e84f793b437a2f91157490e9c88caa3277769a310729cab32b",
+    "response": "cabcbc757679cbd1bc226e64bd19b9c06749b5c1e39547f0ce066fa1294b0c88",
+    "schema": "cli.json.call.start/3"
   },
   "checkpoint": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
@@ -607,9 +607,9 @@
   },
   "rehearse": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "6ed14d9286614381094aaf1935269f09486e9159355bd5a293109f16cceb9fb4",
-    "response": "6203b7035231064f3e52bb27b9b512166bf399fc2d1e4fb897e313186de7309b",
-    "schema": "cli.json.rehearse/2"
+    "request": "34e4a4ff044611ea372ce5f56293abe11f76862a58384e02404bb37b806bd1c5",
+    "response": "b813912c9096efbe60a8053815c49a1f55e70a5d1dce92b9ba6064428516914b",
+    "schema": "cli.json.rehearse/3"
   },
   "report": {
     "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",

@@ -434,8 +434,47 @@ pub struct CallView {
     pub hidden_speaking: bool,
     /// Media evidence status. Without the §22.4 review record, surfaces must display
     /// "unproven in this build"; completing a call never upgrades this assurance.
-    #[schemars(with = "Via<EvidenceStatus>")]
+    #[serde(with = "call_assurance")]
+    #[schemars(schema_with = "call_assurance::schema")]
     pub assurance: EvidenceStatus,
+}
+
+mod call_assurance {
+    use rtk_types::EvidenceStatus;
+    use serde::{Deserialize, Serialize};
+
+    const ALLOWED: [EvidenceStatus; 6] = [
+        EvidenceStatus::Unimplemented,
+        EvidenceStatus::ImplementedUnproven,
+        EvidenceStatus::Unreviewed,
+        EvidenceStatus::Rehearsed,
+        EvidenceStatus::ImplementationTested,
+        EvidenceStatus::InteropTested,
+    ];
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &EvidenceStatus,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        if !ALLOWED.contains(value) {
+            return Err(serde::ser::Error::custom(
+                "call media is unproven in this build",
+            ));
+        }
+        value.serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EvidenceStatus, D::Error> {
+        let value = EvidenceStatus::deserialize(d)?;
+        if !ALLOWED.contains(&value) {
+            return Err(serde::de::Error::custom(
+                "call media is unproven in this build",
+            ));
+        }
+        Ok(value)
+    }
+    pub fn schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type":"string","enum":ALLOWED})
+    }
 }
 
 /// Authorized participant moderation; no caller-provided authority proof booleans.

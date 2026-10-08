@@ -510,6 +510,96 @@ fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
 }
 
 #[test]
+fn calls_cannot_claim_reviewed_media_in_this_build() {
+    let corpus: Value = serde_json::from_str(include_str!("golden/responses.json")).unwrap();
+    for id in [
+        "call.start",
+        "call.join",
+        "call.leave",
+        "call.end",
+        "call.mute",
+    ] {
+        let spec = operation(id).unwrap();
+        let validator = jsonschema::validator_for(&spec.response_schema()).unwrap();
+        for (assurance, valid) in [
+            ("reviewed", false),
+            ("operationally-tested", false),
+            ("unimplemented", true),
+            ("implemented-unproven", true),
+            ("unreviewed", true),
+            ("rehearsed", true),
+            ("implementation-tested", true),
+            ("interop-tested", true),
+        ] {
+            let mut response = corpus[id].clone();
+            response["schema"] = json!(spec.schema_id());
+            response["reply"]["result"]["assurance"] = json!(assurance);
+            assert_eq!(
+                spec.validate_response(&serde_json::to_vec(&response).unwrap())
+                    .is_ok(),
+                valid,
+                "{id}: {assurance}"
+            );
+            assert_eq!(validator.is_valid(&response), valid, "{id}: {assurance}");
+            assert_eq!(
+                serde_json::from_value::<rtk_api::dto::CallView>(
+                    response["reply"]["result"].clone()
+                )
+                .is_ok(),
+                valid
+            );
+        }
+    }
+    let mut view: rtk_api::dto::CallView =
+        serde_json::from_value(corpus["call.join"]["reply"]["result"].clone()).unwrap();
+    view.assurance = rtk_types::EvidenceStatus::Reviewed;
+    assert!(serde_json::to_value(view).is_err());
+}
+
+#[test]
+fn exports_and_rehearsal_traces_require_completed_transfers() {
+    let corpus: Value = serde_json::from_str(include_str!("golden/responses.json")).unwrap();
+    for id in ["bundle.export", "rehearse"] {
+        let spec = operation(id).unwrap();
+        let validator = jsonschema::validator_for(&spec.response_schema()).unwrap();
+        for complete in [false, true] {
+            let mut response = corpus[id].clone();
+            response["schema"] = json!(spec.schema_id());
+            let transfer = if id == "bundle.export" {
+                &mut response["reply"]["result"][0]
+            } else {
+                &mut response["reply"]["result"]["scenarios"][0]["trace"]
+            };
+            transfer["complete"] = json!(complete);
+            assert_eq!(
+                spec.validate_response(&serde_json::to_vec(&response).unwrap())
+                    .is_ok(),
+                complete,
+                "{id}"
+            );
+            assert_eq!(validator.is_valid(&response), complete, "{id}");
+        }
+    }
+    let transfer = rtk_api::dto::CompletedTransfer {
+        upload: rtk_api::dto::TransferId([1; 16]),
+        size: 3,
+        complete: false,
+    };
+    assert!(serde_json::to_value(transfer).is_err());
+    // A chunk upload can legitimately be incomplete until its last write.
+    let mut response = corpus["blob.write"].clone();
+    response["reply"]["result"]["complete"] = json!(false);
+    let spec = operation("blob.write").unwrap();
+    spec.validate_response(&serde_json::to_vec(&response).unwrap())
+        .unwrap();
+    assert!(
+        jsonschema::validator_for(&spec.response_schema())
+            .unwrap()
+            .is_valid(&response)
+    );
+}
+
+#[test]
 fn unlisted_handles_return_the_principal_without_a_card() {
     let result = json!({"principal":PrincipalId::from_bytes([1;16]),"canonical_handle":"member@example.test","card":null});
     let decoded: rtk_api::dto::HandleResult = serde_json::from_value(result.clone()).unwrap();

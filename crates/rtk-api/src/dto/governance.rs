@@ -507,7 +507,7 @@ pub struct ScenarioResult {
     pub seed: u64,
     pub passed: bool,
     /// Completed caller-owned trace download, retrieved with bounded `blob.read` calls.
-    pub trace: Option<BlobStatus>,
+    pub trace: Option<CompletedTransfer>,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
 }
