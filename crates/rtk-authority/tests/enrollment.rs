@@ -631,3 +631,45 @@ async fn parent_ticket_requires_parent_admission_and_new_key_possession() {
         .verify(&parent_key.verifying_key())
         .unwrap();
 }
+
+#[tokio::test]
+async fn device_code_quota_is_per_principal_and_pending_memory_is_bounded() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let before = a.journal_head().await.unwrap();
+    let principal = PrincipalId::from_bytes([42; 16]);
+    for _ in 0..5 {
+        a.begin_device_code(principal, &mut f.rng).await.unwrap();
+    }
+    assert_eq!(
+        a.begin_device_code(principal, &mut f.rng)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Overloaded
+    );
+    for n in 0..251u16 {
+        let mut id = [0; 16];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        a.begin_device_code(PrincipalId::from_bytes(id), &mut f.rng)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        a.begin_device_code(PrincipalId::from_bytes([43; 16]), &mut f.rng)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Overloaded
+    );
+    assert_eq!(a.journal_head().await.unwrap(), before);
+    f.clock.advance(DEVICE_CODE_LIFETIME);
+    a.begin_device_code(principal, &mut f.rng).await.unwrap();
+}

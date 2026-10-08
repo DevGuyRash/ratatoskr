@@ -141,6 +141,52 @@ mod enabled {
             );
         }
         assert_eq!(authority.journal_head().await.unwrap(), before_guesses);
+        // Account existence and purpose must not change the rate-limit bucket shape.
+        // Exhaust one unknown principal, then compare a fresh unknown and a registered ID.
+        let passphrase = &records[0].1;
+        for n in 0..6 {
+            let (_, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
+            let result = authority
+                .opaque_login(
+                    PrincipalId::from_bytes([150; 16]),
+                    OpaquePurpose::GatewaySession,
+                    request,
+                    &mut f.rng,
+                )
+                .await;
+            if n < 5 {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result.err().unwrap().outcome(), Outcome::Overloaded);
+            }
+        }
+        for candidate in [PrincipalId::from_bytes([151; 16]), principal] {
+            for n in 0..6 {
+                let (_, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
+                let result = authority
+                    .opaque_login(
+                        candidate,
+                        OpaquePurpose::GatewaySession,
+                        request,
+                        &mut f.rng,
+                    )
+                    .await;
+                if n < 5 {
+                    assert!(result.is_ok());
+                } else {
+                    assert_eq!(result.err().unwrap().outcome(), Outcome::Overloaded);
+                }
+            }
+            let (_, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
+            assert!(
+                authority
+                    .opaque_login(candidate, OpaquePurpose::BridgeSession, request, &mut f.rng)
+                    .await
+                    .is_ok()
+            );
+        }
+        assert_eq!(authority.journal_head().await.unwrap(), before_guesses);
+        f.clock.advance(DurationMs::from_millis(60_000));
         for (purpose, passphrase, export, backup) in &records {
             let (client, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
             let (server, response) = authority

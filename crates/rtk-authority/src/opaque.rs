@@ -252,12 +252,8 @@ mod server {
                 .db
                 .read(key("opaque-record", &(principal, purpose))?)
                 .await?;
-            let bucket = if stored.is_some() {
-                key("opaque-guesses", &(principal, purpose))?
-            } else {
-                key("opaque-unknown-guesses", &())?
-            };
-            self.rate_limit(bucket, 5).await?;
+            self.rate_limit(key("opaque-guesses", &(principal, purpose))?, 5)
+                .await?;
             let envelope: HpkeEnvelope = self
                 .db
                 .read(key("opaque-setup", &())?)

@@ -65,7 +65,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         rng: &mut dyn Rng,
     ) -> Result<DeviceCode> {
-        self.rate_limit(key("device-code-begins", &())?, 5).await?;
+        self.rate_limit(key("device-code-begins", &principal)?, 5)
+            .await?;
         self.db.sync().await?;
         if self.db.raw(key("reissue", &principal)?).await?.is_some() {
             return Err(denied());
