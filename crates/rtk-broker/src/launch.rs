@@ -101,7 +101,20 @@ fn tls_config(
         .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
     let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
         .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
-    rtk_net::tls::server_config(&identity, None, clock)
+    let proxy = match &config.server.proxy_ca {
+        None => None,
+        Some(path) => {
+            let pem = read(&config.state_path(path))?;
+            let mut roots = Vec::new();
+            for cert in CertificateDer::pem_slice_iter(&pem) {
+                roots.push(
+                    cert.map_err(|_| BrokerError::Config("malformed proxy CA certificate".into()))?,
+                );
+            }
+            Some(rtk_net::tls::TrustRoots::Private(roots))
+        }
+    };
+    rtk_net::tls::server_config(&identity, proxy, clock)
         .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))
 }
 
@@ -245,6 +258,7 @@ where
     .rates(config.rate)
     .trust(trust(config)?)
     .allowed_origins(config.server.allowed_origins.clone())
+    .behind_proxy(config.server.proxy_ca.is_some())
     .kt_origin(KT_ORIGIN)
     .restored(restored)
     .postgres(postgres)

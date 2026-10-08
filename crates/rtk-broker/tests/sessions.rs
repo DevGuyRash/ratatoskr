@@ -1,0 +1,542 @@
+//! Session authentication on every path (§4.9), clone refusal (§4.4), edge hardening, the
+//! absence of passwords (§4.8), and revocation enforced after its journal commit (§4.7). Every
+//! scenario runs on SQLite and on PostgreSQL, over real TLS 1.3 on loopback.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use rtk_broker::PROOF_HEADER;
+use rtk_broker::config::Limits;
+use rtk_broker::wire::{Accepted, AuthorityAck, RevokeSubmit};
+use rtk_crypto::{KeyClass, OsRng, SigningKey};
+use rtk_proto::{
+    Frame, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId, SessionResume,
+    StateChange,
+};
+use rtk_types::{DurationMs, EffectClass, Generation, Outcome};
+use tokio::io::AsyncReadExt;
+
+on_both! {
+    unsigned_mis_signed_replayed_or_foreign_batches_end_the_session => batch_proofs;
+    https_requests_need_a_fresh_proof_inside_the_replay_window => https_proofs;
+    each_path_binds_the_session_its_own_way => channel_bindings;
+    two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
+    hostile_and_slow_connections_are_dropped_while_others_continue => edge;
+    a_revoked_device_loses_its_sessions_and_its_claims => revocation;
+    there_is_no_password_login => no_password;
+}
+
+/// A batch the session key did not sign, a replayed batch number, a batch naming another
+/// session, and a frame sent without a batch are each refused and end their session; a healthy
+/// session on the same broker is untouched (ID-4.9-SESSION).
+async fn batch_proofs(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let healthy_id = env.org.identity();
+    let mut healthy = Client::connect(broker.addr, &env.ca, &healthy_id).await;
+    let space = create_space(&mut healthy).await;
+
+    let id = env.org.identity();
+    let stranger = SigningKey::generate(&mut OsRng, KeyClass::Session);
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let frame = client.frame(&SessionResume::default());
+    let bytes = client.batch_numbered(1, vec![frame], Some(&stranger));
+    client.send_raw(bytes).await;
+    assert_eq!(
+        client.ended(WAIT).await,
+        Some(Some(Outcome::SignatureInvalid))
+    );
+
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let frame = client.frame(&SessionResume::default());
+    let corr = frame.corr;
+    let bytes = client.batch(vec![frame]);
+    client.send_raw(bytes.clone()).await;
+    let reply = client.response(corr).await.unwrap();
+    open_or_refusal::<Accepted>(&reply).unwrap();
+    client.send_raw(bytes).await;
+    assert_eq!(
+        client.ended(WAIT).await,
+        Some(Some(Outcome::SignatureInvalid)),
+        "a replayed batch number is refused"
+    );
+
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let frame = client.frame(&SessionResume::default());
+    let bytes = client.batch_for_session(SessionId::from_bytes(random16()), 1, vec![frame]);
+    client.send_raw(bytes).await;
+    assert_eq!(
+        client.ended(WAIT).await,
+        Some(Some(Outcome::SignatureInvalid))
+    );
+
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let unbatched = Frame::wrap(5, &SessionResume::default()).unwrap();
+    client.send_raw(unbatched.encode().unwrap()).await;
+    assert!(
+        matches!(client.ended(WAIT).await, Some(Some(_))),
+        "an unsigned frame is refused with a typed outcome"
+    );
+
+    let accepted = send_text(&mut healthy, space, 0, b"still here").await;
+    assert!(!accepted.deduplicated);
+    healthy.close().await;
+    broker.stop().await;
+}
+
+/// HTTPS requests carry a session-key proof over method, path, body hash, timestamp and nonce:
+/// a missing proof, a proof from another key, a reused nonce, a timestamp outside the replay
+/// window, and a proof for another body, path or method are each refused with the same 401.
+async fn https_proofs(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut https = Https::new(broker.addr, &env.ca);
+    let session = https.establish(&id).await.unwrap();
+    let mut other = Https::new(broker.addr, &env.ca);
+    other.establish(&env.org.identity()).await.unwrap();
+    let body =
+        rtk_codec::to_vec(&vec![Frame::wrap(1, &SessionResume::default()).unwrap()]).unwrap();
+    let path = "/v1/frames";
+    let refused_with = |reply: Reply| {
+        assert_eq!(reply.status, 401);
+        assert_eq!(reply.body, b"signature-invalid");
+    };
+
+    refused_with(https.request("POST", path, body.clone(), &[]).await);
+    let foreign = other.proof_for(session, "POST", path, &body, now(), random16());
+    refused_with(
+        https
+            .request("POST", path, body.clone(), &[(PROOF_HEADER, foreign)])
+            .await,
+    );
+    let nonce = random16();
+    let proof = https.proof("POST", path, &body, now(), nonce);
+    let reply = https
+        .request("POST", path, body.clone(), &[(PROOF_HEADER, proof.clone())])
+        .await;
+    assert_eq!(reply.status, 200, "a fresh proof is accepted");
+    refused_with(
+        https
+            .request("POST", path, body.clone(), &[(PROOF_HEADER, proof)])
+            .await,
+    );
+    let window = DurationMs::from_millis(Limits::default().replay_window_ms + 60_000);
+    let stale = now().checked_sub(window).unwrap();
+    let early = now().saturating_add(window);
+    for at in [stale, early] {
+        let proof = https.proof("POST", path, &body, at, random16());
+        refused_with(
+            https
+                .request("POST", path, body.clone(), &[(PROOF_HEADER, proof)])
+                .await,
+        );
+    }
+    let proof = https.proof("POST", path, b"another body", now(), random16());
+    refused_with(
+        https
+            .request("POST", path, body.clone(), &[(PROOF_HEADER, proof)])
+            .await,
+    );
+    let proof = https.proof("POST", "/v1/poll", &body, now(), random16());
+    refused_with(
+        https
+            .request("POST", path, body.clone(), &[(PROOF_HEADER, proof)])
+            .await,
+    );
+    let proof = https.proof("GET", path, &body, now(), random16());
+    refused_with(
+        https
+            .request("POST", path, body.clone(), &[(PROOF_HEADER, proof)])
+            .await,
+    );
+    broker.stop().await;
+}
+
+/// Native direct TLS binds the proof to the connection's TLS exporter: a proof carrying another
+/// connection's exporter, or none, is refused. A browser from an allowed origin has no exporter
+/// to bind and is accepted only with a `host-trusting` device certificate; a disallowed origin
+/// is refused before any session exists, on WSS and on HTTPS (with CORS for allowed origins).
+async fn channel_bindings(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let native = env.org.identity();
+    for binding in [Binding::Wrong, Binding::None] {
+        let refused = Client::establish(broker.addr, &env.ca, &native, binding)
+            .await
+            .err();
+        assert_eq!(refused, Some(Outcome::SignatureInvalid), "{binding:?}");
+    }
+    let refused = Client::establish(
+        broker.addr,
+        &env.ca,
+        &native,
+        Binding::Browser("https://app.example"),
+    )
+    .await
+    .err();
+    assert_eq!(
+        refused,
+        Some(Outcome::PolicyDenied),
+        "a browser session is never certified native"
+    );
+    let page = env.org.browser();
+    let refused = Client::establish(
+        broker.addr,
+        &env.ca,
+        &page,
+        Binding::Browser("https://evil.example"),
+    )
+    .await
+    .err();
+    assert_eq!(refused, Some(Outcome::PolicyDenied), "disallowed origin");
+    let mut browser = Client::establish(
+        broker.addr,
+        &env.ca,
+        &page,
+        Binding::Browser("https://app.example"),
+    )
+    .await
+    .unwrap();
+    let space = create_space(&mut browser).await;
+    send_text(&mut browser, space, 0, b"from a browser").await;
+    browser.close().await;
+
+    let other_page = env.org.browser();
+    let mut https = Https::new(broker.addr, &env.ca).browser("https://app.example");
+    https.establish(&other_page).await.unwrap();
+    let reply = https.authed("GET", "/v1/poll?wait_ms=1", Vec::new()).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.headers.get("access-control-allow-origin").unwrap(),
+        "https://app.example"
+    );
+    let preflight = https
+        .request("OPTIONS", "/v1/frames", Vec::new(), &[])
+        .await;
+    assert_eq!(preflight.status, 204);
+    assert!(
+        preflight
+            .headers
+            .get("access-control-allow-headers")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("rtk-proof")
+    );
+    let mut evil = Https::new(broker.addr, &env.ca).browser("https://evil.example");
+    assert_eq!(
+        evil.establish(&env.org.browser()).await.err(),
+        Some(Outcome::PolicyDenied)
+    );
+    broker.stop().await;
+}
+
+/// Two live sessions presenting one device key are both closed with `device-duplicate`, and the
+/// device stays refused (ID-4.4-CLONE). A reconnect after a dropped connection, or while the
+/// earlier session no longer answers the broker's probe, is not a clone.
+async fn clones(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut first = Client::connect(broker.addr, &env.ca, &id).await;
+    let copy = Client::establish(broker.addr, &env.ca, &id, Binding::Exporter)
+        .await
+        .err();
+    assert_eq!(copy, Some(Outcome::DeviceDuplicate));
+    assert_eq!(
+        first.ended(WAIT).await,
+        Some(Some(Outcome::DeviceDuplicate)),
+        "both copies are told"
+    );
+    let again = Client::establish(broker.addr, &env.ca, &id, Binding::Exporter)
+        .await
+        .err();
+    assert_eq!(again, Some(Outcome::DeviceDuplicate), "and stay refused");
+
+    // A dropped connection and an immediate reconnect.
+    let id = env.org.identity();
+    let client = Client::connect(broker.addr, &env.ca, &id).await;
+    client.abort();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+
+    // A session whose endpoint stopped reading (it cannot answer the probe) is ended in favor
+    // of the new one.
+    let space = create_space(&mut client).await;
+    resume(&mut client, space, 0).await;
+    let mut writer = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let writer_id = writer.id.clone();
+    add_members(&mut client, space, 0, &[&writer_id]).await;
+    for i in 0..40u8 {
+        send_text(&mut writer, space, 1, &[i]).await;
+    }
+    let mut replacement = Client::connect(broker.addr, &env.ca, &id).await;
+    resume(&mut replacement, space, 0).await;
+    assert_eq!(
+        client.ended(WAIT).await,
+        Some(Some(Outcome::TimedOut)),
+        "the silent session was ended, not called a clone"
+    );
+    let accepted = send_text(&mut replacement, space, 1, b"still mine").await;
+    assert!(!accepted.deduplicated);
+
+    replacement.close().await;
+    writer.close().await;
+    broker.stop().await;
+}
+
+/// Edge hardening (ID-4.9-EDGE): an oversized frame, a connection that never completes its
+/// TLS handshake, one that never sends a request, one that never establishes a session, a TLS
+/// 1.2-only client, and a client that stops reading are each dropped, while an established
+/// session keeps sending and receiving throughout.
+async fn edge(env: Env) {
+    let limits = Limits {
+        max_frame_bytes: 64 * 1024,
+        handshake_timeout_ms: 1_000,
+        write_timeout_ms: 1_500,
+        compute_threads: 2,
+        ..Limits::default()
+    };
+    let broker = env
+        .start(Start {
+            limits,
+            ..Start::default()
+        })
+        .await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let slow_id = env.org.identity();
+    let mut slow = Client::connect_slow(broker.addr, &env.ca, &slow_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob, &mut slow]).await;
+
+    let mut oversized = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    oversized.try_send_raw(vec![0u8; 100 * 1024]).await;
+    assert!(
+        oversized.ended(WAIT).await.is_some(),
+        "oversized frame drops"
+    );
+
+    let mut silent_tcp = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
+    let mut buffer = [0u8; 64];
+    let closed = tokio::time::timeout(Duration::from_secs(10), silent_tcp.read(&mut buffer))
+        .await
+        .expect("the handshake deadline closes a silent connection");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+
+    let mut silent_tls = tls_connect(broker.addr, &env.ca).await;
+    let closed = tokio::time::timeout(Duration::from_secs(10), silent_tls.read(&mut buffer))
+        .await
+        .expect("the header deadline closes a connection that sends no request");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+
+    let tls = tls_connect(broker.addr, &env.ca).await;
+    let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), recv_frame(&mut ws))
+        .await
+        .expect("the session establishment deadline closes an idle WebSocket");
+    assert!(ended.is_none());
+
+    // A TLS 1.2 ClientHello (no supported_versions extension) is refused with an alert.
+    let mut legacy = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut legacy, &tls12_client_hello())
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), legacy.read_to_end(&mut answer)).await;
+    assert!(
+        answer.is_empty() || answer[0] == 0x15,
+        "TLS 1.2 gets an alert or a closed connection, never a ServerHello"
+    );
+
+    // 0-RTT: the broker issues no session tickets, so a client willing to send early data never
+    // has a session to resume, and every handshake is a full one.
+    let mut config = env.ca.client_config();
+    config.enable_early_data = true;
+    let config = std::sync::Arc::new(config);
+    for _ in 0..2 {
+        let tcp = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(config.clone())
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        let connection = tls.get_ref().1;
+        assert_eq!(
+            connection.handshake_kind(),
+            Some(rustls::HandshakeKind::Full),
+            "no resumption, so no early data"
+        );
+        assert!(!connection.is_early_data_accepted());
+        tokio::io::AsyncWriteExt::write_all(
+            &mut tls,
+            b"GET /v1/operator-statement HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut response = Vec::new();
+        let _ = tls.read_to_end(&mut response).await;
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+    }
+
+    // The slow member stops reading while 300 large messages flow: the broker drops it after
+    // its write deadline instead of stalling the space, while Bob reads along.
+    let reader = tokio::spawn(async move {
+        let got = items(&mut bob, 300, WAIT).await;
+        (bob, got)
+    });
+    let payload = vec![9u8; 32 * 1024];
+    let mut last = 0;
+    for i in 0..300u32 {
+        let mut body = payload.clone();
+        body[..4].copy_from_slice(&i.to_be_bytes());
+        last = send_text(&mut alice, space, 1, &body)
+            .await
+            .annotation
+            .statement
+            .seq
+            .0;
+    }
+    let (mut bob, at_bob) = reader.await.unwrap();
+    assert_eq!(at_bob.last().map(Item::seq), Some(last), "others keep up");
+    // Twice the write deadline passes with the slow client's buffers full.
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!(
+        slow.ended(WAIT).await.is_some(),
+        "the slow client was dropped"
+    );
+    let accepted: SendAccepted = open_or_refusal(
+        &bob.call(&message(&bob_id, space, 1, &Spec::text(), b"after"))
+            .await,
+    )
+    .unwrap();
+    assert!(!accepted.deduplicated);
+
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// Revoking a device (ID-4.7-REVOKE) is acknowledged once its journal append is durable and
+/// applied, then enforced: the device's live session ends, it cannot open another, and its
+/// claim is fenced so another member takes the request at the next claim generation. A
+/// revocation request whose time is outside the replay window is refused as stale.
+async fn revocation(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut laptop, &mut phone]).await;
+    let request = request_and_claim(&mut phone, space, EffectClass::E3).await;
+
+    let stale = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: laptop_id.principal,
+            device: phone_id.device,
+        },
+        compromised_since: None,
+        requested_at: now()
+            .checked_sub(DurationMs::from_millis(3_600_000))
+            .unwrap(),
+    };
+    assert_eq!(
+        refused(&laptop.call(&stale).await),
+        Outcome::PolicyInputStale
+    );
+    let revoke = RevokeSubmit {
+        requested_at: now(),
+        ..stale
+    };
+    let ack: AuthorityAck = open_or_refusal(&laptop.call(&revoke).await).unwrap();
+    assert!(!ack.deduplicated);
+    let scope = SqlParam::Bytes(rtk_codec::to_vec(&Scope::Principal(laptop_id.principal)).unwrap());
+    assert_eq!(
+        env.query_count(
+            Db::Authority,
+            "SELECT count(*) FROM journal_entries WHERE scope = $1",
+            std::slice::from_ref(&scope),
+        )
+        .await,
+        1,
+        "durable in the authority journal when acknowledged"
+    );
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM journal_progress WHERE kind = 'authority' AND scope = $1 AND position = 1",
+            &[scope],
+        )
+        .await,
+        1,
+        "and applied to the primary"
+    );
+    assert_eq!(
+        phone.ended(WAIT).await,
+        Some(Some(Outcome::PolicyDenied)),
+        "its session ends"
+    );
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &phone_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied),
+        "and it cannot open another"
+    );
+    let takeover = Spec::claim(request, StateChange::Claim, Generation(2));
+    let reply = owner
+        .call(&message(&owner_id, space, 1, &takeover, b"takeover"))
+        .await;
+    open_or_refusal::<SendAccepted>(&reply).expect("the revoked holder's claim is fenced");
+    send_text(&mut laptop, space, 1, b"the laptop keeps working").await;
+
+    owner.close().await;
+    laptop.close().await;
+    broker.stop().await;
+}
+
+/// No password endpoint exists (§4.8): every password-shaped path gets the uniform not-found,
+/// byte for byte the response for any unknown path.
+async fn no_password(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let unknown = https
+        .request("GET", "/v1/no-such-thing", Vec::new(), &[])
+        .await;
+    assert_eq!(unknown.status, 404);
+    for (method, path) in [
+        ("POST", "/v1/login"),
+        ("POST", "/v1/session/password"),
+        ("POST", "/v1/auth/password"),
+        ("GET", "/login"),
+        ("POST", "/v1/opaque/login"),
+    ] {
+        let body = br#"{"user":"alice","password":"hunter2"}"#.to_vec();
+        let reply = https.request(method, path, body, &[]).await;
+        assert_eq!(reply.status, unknown.status, "{path}");
+        assert_eq!(reply.body, unknown.body, "{path}");
+        let mut headers = reply.headers.clone();
+        let mut expected = unknown.headers.clone();
+        headers.remove("date");
+        expected.remove("date");
+        assert_eq!(headers, expected, "{path}");
+    }
+    broker.stop().await;
+}
+
+/// A minimal TLS 1.2 ClientHello: version 1.2, two TLS 1.2 cipher suites, no extensions.
+fn tls12_client_hello() -> Vec<u8> {
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2f, 0x00, 0x9c]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    let mut handshake = vec![0x01, 0x00, 0x00, body.len() as u8];
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x01, 0x00, handshake.len() as u8];
+    record.extend_from_slice(&handshake);
+    record
+}

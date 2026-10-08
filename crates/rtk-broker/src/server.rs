@@ -11,6 +11,13 @@
 //! - unauthenticated reads: `GET /v1/operator-statement`, `GET /v1/directory?q=`, and the KT
 //!   reads (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
 //!
+//! Channel binding (§4.9): on native direct TLS a session proof signs the connection's TLS
+//! exporter value; a browser (a request carrying an allowed `Origin`, answered with CORS headers)
+//! has no exporter and must hold a `host-trusting` device certificate; behind the configured
+//! TLS-terminating proxy, which must present a client certificate from the proxy CA, proofs carry
+//! no exporter and no forwarded binding value is accepted. A disallowed `Origin` is refused before
+//! any session exists.
+//!
 //! Every HTTP response carries HSTS. Every unknown path and every identifier that does not
 //! exist, is private, or may not be seen gets the same 404 response (§13.9). Edge hardening
 //! (ID-4.9-EDGE): a bounded number of connections, a TLS-handshake and header deadline, bounded
@@ -47,7 +54,8 @@ use crate::hub::Liveness;
 use crate::limits::Subject;
 use crate::router::Router;
 use crate::session::{
-    Session, Sessions, close_frame, decode_body, decode_frame, dispatch, ready_frame, refusal,
+    ChannelBinding, Session, Sessions, close_frame, decode_body, decode_frame, dispatch,
+    ready_frame, refusal,
 };
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -64,7 +72,21 @@ pub(crate) struct Server<P, J> {
     pub(crate) router: Arc<Router>,
     pub(crate) tls: Arc<rustls::ServerConfig>,
     pub(crate) allowed_origins: Vec<String>,
+    pub(crate) behind_proxy: bool,
     pub(crate) statement: Bytes,
+}
+
+impl<P, J> Server<P, J> {
+    /// The binding a session established over this request gets.
+    fn binding(&self, browser: bool, exporter: [u8; 32]) -> ChannelBinding {
+        if self.behind_proxy {
+            ChannelBinding::Proxied
+        } else if browser {
+            ChannelBinding::Browser
+        } else {
+            ChannelBinding::Exporter(exporter)
+        }
+    }
 }
 
 /// Accept connections until the broker shuts down.
@@ -223,24 +245,82 @@ where
 {
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
-    match (method, path.as_str()) {
+    let session_path = matches!(
+        path.as_str(),
+        "/v1/ws"
+            | "/v1/session/hello"
+            | "/v1/session/prove"
+            | "/v1/frames"
+            | "/v1/poll"
+            | "/v1/events"
+    );
+    if !session_path {
+        return match (method, path.as_str()) {
+            (Method::GET, "/v1/operator-statement") => respond(
+                StatusCode::OK,
+                "application/vnd.ratatoskr.operator-statement",
+                server.statement.clone(),
+            ),
+            (Method::GET, "/v1/directory") => directory(server, request, ip),
+            (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip).await,
+            (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
+            (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
+            _ => not_found(),
+        };
+    }
+    // A browser names its origin; only allowed origins may open or use sessions (§4.9).
+    let origin = match request.headers().get(header::ORIGIN) {
+        None => None,
+        Some(origin) => match origin.to_str() {
+            Ok(text) if server.allowed_origins.iter().any(|a| a == text) => Some(origin.clone()),
+            _ => {
+                return respond(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    Bytes::from_static(b"policy-denied"),
+                );
+            }
+        },
+    };
+    let browser = origin.is_some();
+    let mut response = match (method, path.as_str()) {
+        (Method::OPTIONS, _) if browser => preflight(),
         (Method::GET, "/v1/ws") => websocket(server, request, exporter),
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
-        (Method::POST, "/v1/session/prove") => session_prove(server, request, exporter).await,
+        (Method::POST, "/v1/session/prove") => {
+            let binding = server.binding(browser, exporter);
+            session_prove(server, request, binding).await
+        }
         (Method::POST, "/v1/frames") => frames(server, request).await,
         (Method::GET, "/v1/poll") => poll(server, request).await,
         (Method::GET, "/v1/events") => events(server, request).await,
-        (Method::GET, "/v1/operator-statement") => respond(
-            StatusCode::OK,
-            "application/vnd.ratatoskr.operator-statement",
-            server.statement.clone(),
-        ),
-        (Method::GET, "/v1/directory") => directory(server, request, ip),
-        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip).await,
-        (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
-        (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
         _ => not_found(),
+    };
+    if let Some(origin) = origin {
+        let headers = response.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(header::VARY, HeaderValue::from_static("origin"));
     }
+    response
+}
+
+/// The CORS preflight answer for an allowed browser origin.
+fn preflight() -> Response<Body> {
+    let mut response = respond(StatusCode::NO_CONTENT, "text/plain", Bytes::new());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("content-type, rtk-proof"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    response
 }
 
 async fn session_hello<P, J>(
@@ -272,7 +352,7 @@ where
 async fn session_prove<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
-    exporter: [u8; 32],
+    binding: ChannelBinding,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -294,7 +374,7 @@ where
     let idle = Duration::from_millis(server.shared.limits.long_poll_ms);
     match server
         .sessions
-        .prove(&server.shared, prove, Some(exporter), Liveness::https(idle))
+        .prove(&server.shared, prove, binding, Liveness::https(idle))
         .await
         .and_then(|session| ready_frame(&session))
     {
@@ -692,18 +772,8 @@ where
     if !upgrade || !version {
         return not_found();
     }
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let allowed = origin
-            .to_str()
-            .is_ok_and(|origin| server.allowed_origins.iter().any(|a| a == origin));
-        if !allowed {
-            return respond(
-                StatusCode::FORBIDDEN,
-                "text/plain",
-                Bytes::from_static(b"policy-denied"),
-            );
-        }
-    }
+    // The route allowed any `Origin` present: a browser, which has no TLS exporter to bind.
+    let binding = server.binding(headers.contains_key(header::ORIGIN), exporter);
     let upgraded = hyper::upgrade::on(&mut request);
     let shared = server.shared.clone();
     shared.tracker.spawn(async move {
@@ -717,7 +787,7 @@ where
         let ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        if let Err(error) = ws_session(server, ws, exporter).await {
+        if let Err(error) = ws_session(server, ws, binding).await {
             tracing::debug!(%error, "websocket session ended");
         }
     });
@@ -753,7 +823,7 @@ where
 async fn ws_session<P, J, S>(
     server: Arc<Server<P, J>>,
     mut ws: WebSocketStream<S>,
-    exporter: [u8; 32],
+    binding: ChannelBinding,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -794,7 +864,7 @@ where
                     let liveness = Liveness::wss(probes.clone());
                     match server
                         .sessions
-                        .prove(&shared, prove, Some(exporter), liveness)
+                        .prove(&shared, prove, binding, liveness)
                         .await
                     {
                         Ok(session) => {

@@ -52,6 +52,7 @@ pub struct BrokerBuilder<P, J> {
     kt_origin: String,
     restored: bool,
     postgres: bool,
+    behind_proxy: bool,
 }
 
 impl<P, J> BrokerBuilder<P, J>
@@ -94,6 +95,7 @@ where
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
             postgres: false,
+            behind_proxy: false,
         }
     }
 
@@ -131,6 +133,13 @@ where
     /// (including any `LocalOnly` journal) makes the broker fail closed.
     pub fn restored(mut self, restored: bool) -> Self {
         self.restored = restored;
+        self
+    }
+
+    /// Serve behind a TLS-terminating reverse proxy (§4.9): `tls` must require the proxy's
+    /// client certificate, and session proofs then carry no TLS exporter.
+    pub fn behind_proxy(mut self, behind_proxy: bool) -> Self {
+        self.behind_proxy = behind_proxy;
         self
     }
 
@@ -234,6 +243,7 @@ where
             router: Arc::new(self.router),
             tls: self.tls,
             allowed_origins: self.allowed_origins,
+            behind_proxy: self.behind_proxy,
             statement,
         });
         shared.tracker.spawn(serve(server, listener));

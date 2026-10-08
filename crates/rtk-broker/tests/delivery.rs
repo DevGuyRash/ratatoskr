@@ -359,7 +359,7 @@ async fn lagging_recipient(env: Env) {
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
-    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut bob = Client::connect_slow(broker.addr, &env.ca, &bob_id).await;
     let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
 
     // Bob stops reading. Alice sends 300 messages of 32 KiB, far more than the connection,

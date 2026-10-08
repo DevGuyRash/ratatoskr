@@ -133,6 +133,19 @@ impl Org {
 
     /// Another device of `principal`.
     pub fn device_of(&self, principal: PrincipalId) -> Identity {
+        self.device_of_class(principal, ClientClass::Native)
+    }
+
+    /// A browser session's device: certified `host-trusting`.
+    pub fn browser(&self) -> Identity {
+        self.device_of_class(
+            PrincipalId::from_bytes(random16()),
+            ClientClass::HostTrusting,
+        )
+    }
+
+    /// A new principal's device of `class`.
+    pub fn device_of_class(&self, principal: PrincipalId, class: ClientClass) -> Identity {
         let device = DeviceId::from_bytes(random16());
         let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
         let certificate = Signed::sign(
@@ -140,7 +153,7 @@ impl Org {
                 device,
                 principal,
                 device_key: key.verifying_key(),
-                client_class: ClientClass::Native,
+                client_class: class,
                 key_custody: KeyCustody::PrincipalHeld,
                 admitted_by: Admitter::Device(device),
                 issued_at: Timestamp::UNIX_EPOCH,
@@ -651,7 +664,21 @@ fn pg_values(params: &[SqlParam]) -> Vec<Box<dyn tokio_postgres::types::ToSql + 
 pub type Tls = TlsStream<TcpStream>;
 
 pub async fn tls_connect(addr: SocketAddr, ca: &TestCa) -> Tls {
-    let tcp = TcpStream::connect(addr).await.unwrap();
+    tls_connect_buffered(addr, ca, None).await
+}
+
+/// A TLS connection whose socket receive buffer is fixed at `receive_buffer` bytes (no
+/// autotuning), so a reader that stops reading makes the broker's writes block quickly.
+pub async fn tls_connect_buffered(
+    addr: SocketAddr,
+    ca: &TestCa,
+    receive_buffer: Option<u32>,
+) -> Tls {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    if let Some(size) = receive_buffer {
+        socket.set_recv_buffer_size(size).unwrap();
+    }
+    let tcp = socket.connect(addr).await.unwrap();
     tokio_rustls::TlsConnector::from(Arc::new(ca.client_config()))
         .connect("localhost".try_into().unwrap(), tcp)
         .await
@@ -680,6 +707,8 @@ pub enum Binding {
     Wrong,
     /// No exporter at all.
     None,
+    /// A browser at this origin: no exporter, and an `Origin` header on the upgrade.
+    Browser(&'static str),
 }
 
 /// A WSS client with an established session. A background task reads the connection (as a
@@ -708,6 +737,14 @@ impl Client {
             .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
     }
 
+    /// Connect with a tiny socket receive buffer: once the test stops consuming, the broker's
+    /// writes to this client block within a few kilobytes.
+    pub async fn connect_slow(addr: SocketAddr, ca: &TestCa, id: &Identity) -> Client {
+        Self::establish_with(addr, ca, id, Binding::Exporter, Some(4_096))
+            .await
+            .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+    }
+
     /// Connect and try to establish a session; the refusal's outcome on failure.
     pub async fn establish(
         addr: SocketAddr,
@@ -715,15 +752,41 @@ impl Client {
         id: &Identity,
         binding: Binding,
     ) -> Result<Client, Outcome> {
-        let tls = tls_connect(addr, ca).await;
+        Self::establish_with(addr, ca, id, binding, None).await
+    }
+
+    async fn establish_with(
+        addr: SocketAddr,
+        ca: &TestCa,
+        id: &Identity,
+        binding: Binding,
+        receive_buffer: Option<u32>,
+    ) -> Result<Client, Outcome> {
+        let tls = tls_connect_buffered(addr, ca, receive_buffer).await;
         let bound = match binding {
             Binding::Exporter => Some(exporter(&tls)),
             Binding::Wrong => Some([7; 32]),
-            Binding::None => None,
+            Binding::None | Binding::Browser(_) => None,
         };
-        let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
-            .await
+        let mut upgrade =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                "wss://localhost/v1/ws",
+            )
             .unwrap();
+        if let Binding::Browser(origin) = binding {
+            upgrade
+                .headers_mut()
+                .insert("origin", http::HeaderValue::from_static(origin));
+        }
+        let mut ws = match tokio_tungstenite::client_async(upgrade, tls).await {
+            Ok((ws, _)) => ws,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                if response.status() == http::StatusCode::FORBIDDEN =>
+            {
+                return Err(Outcome::PolicyDenied);
+            }
+            Err(error) => panic!("websocket upgrade failed: {error}"),
+        };
         let session_key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let hello = ClientHello {
             device: id.device,
@@ -789,6 +852,16 @@ impl Client {
     pub fn batch(&mut self, frames: Vec<Frame>) -> Vec<u8> {
         self.batch += 1;
         self.batch_numbered(self.batch, frames, None)
+    }
+
+    /// A batch naming another session, signed with this session's key.
+    pub fn batch_for_session(&self, session: SessionId, batch: u64, frames: Vec<Frame>) -> Vec<u8> {
+        let batch = FrameBatch {
+            session,
+            batch,
+            frames,
+        };
+        rtk_codec::to_vec(&Signed::sign(batch, &self.session_key).unwrap()).unwrap()
     }
 
     /// A batch with an explicit number, signed by `key` (the session key when `None`).
@@ -1461,6 +1534,8 @@ pub struct Https {
     config: Arc<rustls::ClientConfig>,
     pub session: Option<SessionId>,
     session_key: SigningKey,
+    /// A browser's origin, sent on every request; the proof then carries no exporter.
+    pub origin: Option<&'static str>,
 }
 
 impl Https {
@@ -1470,7 +1545,22 @@ impl Https {
             config: Arc::new(ca.client_config()),
             session: None,
             session_key: SigningKey::generate(&mut OsRng, KeyClass::Session),
+            origin: None,
         }
+    }
+
+    /// The same client, as a browser page at `origin`.
+    pub fn browser(mut self, origin: &'static str) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    fn with_origin<'a>(&self, headers: &[(&'a str, String)]) -> Vec<(&'a str, String)> {
+        let mut all = headers.to_vec();
+        if let Some(origin) = self.origin {
+            all.push(("origin", origin.to_owned()));
+        }
+        all
     }
 
     async fn connection(&self) -> (Sender, [u8; 32]) {
@@ -1499,13 +1589,15 @@ impl Https {
         headers: &[(&str, String)],
     ) -> Reply {
         let (mut sender, _) = self.connection().await;
-        send(&mut sender, method, path, body, headers).await
+        let headers = self.with_origin(headers);
+        send(&mut sender, method, path, body, &headers).await
     }
 
     /// Establish a session: hello and prove travel on one connection, whose exporter the proof
     /// binds.
     pub async fn establish(&mut self, id: &Identity) -> Result<SessionId, Outcome> {
         let (mut sender, bound) = self.connection().await;
+        let origin = self.with_origin(&[]);
         let hello = ClientHello {
             device: id.device,
             session_key: self.session_key.verifying_key(),
@@ -1517,9 +1609,12 @@ impl Https {
             "POST",
             "/v1/session/hello",
             Frame::wrap(1, &hello).unwrap().encode().unwrap(),
-            &[],
+            &origin,
         )
         .await;
+        if reply.status == 403 {
+            return Err(Outcome::PolicyDenied);
+        }
         let frame = Frame::decode(&reply.body, rtk_proto::MAX_FRAME_LEN).unwrap();
         let challenge: Signed<BrokerChallenge> = open_or_refusal(&frame)?;
         let proof = SessionProof {
@@ -1527,7 +1622,7 @@ impl Https {
             session: challenge.statement.session,
             session_key: self.session_key.verifying_key(),
             transcript: rtk_proto::transcript(&hello, &challenge).unwrap(),
-            tls_exporter: Some(bound),
+            tls_exporter: self.origin.is_none().then_some(bound),
             expires: FAR,
         };
         let prove = SessionProve {
@@ -1540,13 +1635,38 @@ impl Https {
             "POST",
             "/v1/session/prove",
             Frame::wrap(2, &prove).unwrap().encode().unwrap(),
-            &[],
+            &origin,
         )
         .await;
+        if reply.status == 403 {
+            return Err(Outcome::PolicyDenied);
+        }
         let frame = Frame::decode(&reply.body, rtk_proto::MAX_FRAME_LEN).unwrap();
         let ready: SessionReady = open_or_refusal(&frame)?;
         self.session = Some(ready.session);
         Ok(ready.session)
+    }
+
+    /// A proof naming `session` but signed with this client's session key.
+    pub fn proof_for(
+        &self,
+        session: SessionId,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        at: Timestamp,
+        nonce: [u8; 16],
+    ) -> String {
+        let proof = HttpRequestProof {
+            session,
+            method: method.into(),
+            path: path.into(),
+            body_hash: rtk_crypto::sha256(body),
+            timestamp: at,
+            nonce,
+        };
+        let signed = Signed::sign(proof, &self.session_key).unwrap();
+        data_encoding::BASE64URL_NOPAD.encode(&rtk_codec::to_vec(&signed).unwrap())
     }
 
     /// The `rtk-proof` header value for a request.

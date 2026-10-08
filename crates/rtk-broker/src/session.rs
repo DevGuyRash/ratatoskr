@@ -93,6 +93,22 @@ pub(crate) fn broker_offer(postgres: bool) -> CapabilityOffer {
     CapabilityOffer::local(ids).unwrap_or_default()
 }
 
+/// How a session's proof is bound to the channel it arrived on (§4.9). The session-key
+/// signatures on every batch and request are the baseline on every path; each path adds what it
+/// can on top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelBinding {
+    /// Native direct TLS: the proof signs this connection's TLS exporter value.
+    Exporter([u8; 32]),
+    /// A browser from an allowed `Origin`: the WebSocket API exposes no exporter, and the device
+    /// must be certified `host-trusting` (a browser session is never native, §3.4 path 3).
+    Browser,
+    /// Behind the configured TLS-terminating proxy, which authenticated to the broker with its
+    /// client certificate: an exporter would bind only to the proxy, so the proof carries none;
+    /// no forwarded client-binding value is ever accepted.
+    Proxied,
+}
+
 /// A challenge awaiting the device's proof.
 struct Pending {
     hello: ClientHello,
@@ -186,7 +202,7 @@ impl Sessions {
         &self,
         shared: &Arc<Shared<P, J>>,
         prove: SessionProve,
-        exporter: Option<[u8; 32]>,
+        binding: ChannelBinding,
         liveness: Liveness,
     ) -> BrokerResult<Arc<Session>>
     where
@@ -207,13 +223,28 @@ impl Sessions {
         if certificate.device != pending.hello.device {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
+        if binding == ChannelBinding::Browser
+            && certificate.client_class != rtk_types::ClientClass::HostTrusting
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        let exporter = match binding {
+            ChannelBinding::Exporter(value) => Some(value),
+            ChannelBinding::Browser | ChannelBinding::Proxied => None,
+        };
         let device_key = certificate.device_key;
         let proof = prove.proof.clone();
         let hello = pending.hello.clone();
         let challenge = pending.challenge.clone();
         let verified = run_compute(shared, move || {
-            let statement = proof.verify(&device_key)?;
-            statement.check(&hello, &challenge, exporter)?;
+            // A proof that does not verify, or that names another transcript or channel, is a
+            // failed proof of possession.
+            let statement = proof
+                .verify(&device_key)
+                .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
+            statement
+                .check(&hello, &challenge, exporter)
+                .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
             Ok(statement.clone())
         })
         .await?;

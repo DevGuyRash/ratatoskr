@@ -111,9 +111,14 @@ pub struct ServerConfig {
     pub tls_cert: PathBuf,
     /// The PKCS#8 private key (PEM).
     pub tls_key: PathBuf,
-    /// Browser `Origin` values allowed to open WSS sessions; empty refuses every browser.
+    /// Browser `Origin` values allowed to open sessions; empty refuses every browser.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// The CA (PEM) of the TLS-terminating reverse proxy the broker sits behind, if any. The
+    /// listener then accepts only connections authenticated with a client certificate from it,
+    /// and session proofs carry no TLS exporter (it would bind only to the proxy): the
+    /// session-key proof of possession carries the authentication (§4.9).
+    pub proxy_ca: Option<PathBuf>,
 }
 
 /// Broker state.
