@@ -220,6 +220,7 @@ fn successor_is_two_way_informational_and_forward_deadlines_cannot_be_replayed_l
             at(now),
             at(now),
             DurationMs::from_hours(1),
+            None,
         )
     };
     let verified = verify(&signed, 3).unwrap();

@@ -88,6 +88,7 @@ impl SignedSuccessorAttestation {
         now: Timestamp,
         head: Timestamp,
         max_staleness: DurationMs,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<VerifiedSuccessorAttestation, IdentityError> {
         let statement = &self.statement;
         let old = normalize_handle(&statement.from_handle)?;
@@ -137,6 +138,7 @@ impl SignedSuccessorAttestation {
                 now,
                 head,
                 max_staleness,
+                verifier,
             )? < usize::from(set.use_threshold())
             {
                 return Err(IdentityError::PolicyDenied);

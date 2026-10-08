@@ -69,6 +69,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
         at(2),
         DurationMs::from_hours(1),
         None,
+        None,
     )
     .unwrap();
     // N24: each failed renewal preserves the entire binding, including its authority.
@@ -119,7 +120,8 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
                 at(600),
                 at(600),
                 DurationMs::from_hours(1),
-                None
+                None,
+                None,
             ),
             Err(IdentityError::PolicyDenied)
         );
@@ -139,7 +141,8 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
             at(600),
             at(600),
             DurationMs::from_hours(1),
-            None
+            None,
+            None,
         ),
         Err(IdentityError::PolicyDenied)
     );
@@ -157,7 +160,8 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
                 at(now),
                 at(now),
                 DurationMs::from_hours(1),
-                None
+                None,
+                None,
             ),
             Err(IdentityError::PolicyDenied)
         );
@@ -176,6 +180,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
             at(600),
             DurationMs::from_hours(1),
             None,
+            None,
         )
         .unwrap();
     assert_eq!(extended.expiry(), at(2000));
@@ -193,6 +198,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
                 at(600),
                 at(600),
                 DurationMs::from_hours(1),
+                None,
                 None,
             )
             .unwrap_err();
@@ -221,7 +227,8 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
             at(601),
             at(601),
             DurationMs::from_hours(1),
-            None
+            None,
+            None,
         ),
         Err(IdentityError::PolicyDenied)
     );
@@ -245,6 +252,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
             at(400),
             at(400),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
     let before = revoked.clone();
@@ -260,7 +268,8 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
             at(600),
             at(600),
             DurationMs::from_hours(1),
-            None
+            None,
+            None,
         ),
         Err(IdentityError::PolicyDenied)
     );
@@ -330,7 +339,8 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
             at(2),
             at(2),
             DurationMs::from_hours(1),
-            None
+            None,
+            None,
         )
         .unwrap_err(),
         IdentityError::PolicyDenied
@@ -356,6 +366,7 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
         at(2),
         at(2),
         DurationMs::from_hours(1),
+        None,
         None,
     )
     .unwrap();
@@ -391,7 +402,8 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
                 at(2),
                 at(2),
                 DurationMs::from_hours(1),
-                None
+                None,
+                None,
             )
             .unwrap_err(),
             IdentityError::SignatureInvalid
@@ -415,7 +427,8 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
             at(2),
             at(2),
             DurationMs::from_hours(1),
-            None
+            None,
+            None,
         )
         .unwrap_err(),
         IdentityError::SignatureInvalid
@@ -433,7 +446,8 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
             at(100),
             at(2),
             DurationMs::from_millis(1),
-            None
+            None,
+            None,
         )
         .unwrap_err(),
         IdentityError::PolicyInputStale

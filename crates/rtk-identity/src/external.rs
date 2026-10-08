@@ -26,21 +26,8 @@ pub trait WebAuthnVerifier {
     ) -> Result<(), IdentityError>;
 }
 
-pub(crate) fn webauthn_evidence_digest<T: Serialize>(
-    key: &KeyMaterial,
-    class: StatementClass,
-    value: &T,
-    signature: &ControllerSignature,
-) -> Result<[u8; 32], IdentityError> {
-    rtk_proto::tagged_digest(
-        "ratatoskr.identity.webauthn-evidence",
-        &(key, class.tag(), value, signature),
-    )
-    .map_err(|_| IdentityError::Invalid("WebAuthn evidence"))
-}
-
 pub(crate) fn verify_webauthn<T: Serialize>(
-    verifier: &impl WebAuthnVerifier,
+    verifier: &dyn WebAuthnVerifier,
     key: &KeyMaterial,
     class: StatementClass,
     value: &T,
@@ -156,29 +143,6 @@ impl ExternalRoleBinding {
         self.record_revocation(at, compromised);
         Ok(())
     }
-    /// Verifies and caches only this exact assertion for this bound key and statement. The
-    /// normal controller evaluator still checks sequencing, expiry, revocation and KT freshness.
-    pub fn verify_webauthn_statement<T: Statement>(
-        &mut self,
-        statement: &T,
-        assertion: &ControllerSignature,
-        verifier: &impl WebAuthnVerifier,
-    ) -> Result<(), IdentityError> {
-        verify_webauthn(
-            verifier,
-            self.key(),
-            statement.statement_class(),
-            statement,
-            assertion,
-        )?;
-        self.verified_webauthn = Some(webauthn_evidence_digest(
-            self.key(),
-            statement.statement_class(),
-            statement,
-            assertion,
-        )?);
-        Ok(())
-    }
     /// Constructs the exact payload that the revoking parties must sign.
     pub fn revocation_statement(
         &self,
@@ -221,6 +185,7 @@ impl ExternalRoleBinding {
         now: Timestamp,
         head: Timestamp,
         max_staleness: DurationMs,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<(), IdentityError> {
         self.check_revocation(statement, at, now)?;
         let count = crate::controller::count_controller_proof(
@@ -234,6 +199,7 @@ impl ExternalRoleBinding {
             at,
             head,
             max_staleness,
+            verifier,
         )?;
         if count < usize::from(set.change_threshold()) {
             return Err(IdentityError::PolicyDenied);

@@ -126,6 +126,7 @@ fn fixture() -> Fixture {
         at(2),
         DurationMs::from_hours(1),
         None,
+        None,
     )
     .unwrap();
     Fixture {
@@ -204,6 +205,7 @@ fn p3_future_renewal_cannot_suspend_the_grant_or_prevent_revocation() {
             at(300),
             DurationMs::from_hours(1),
             None,
+            None,
         )
         .unwrap_err();
     assert_eq!(
@@ -226,6 +228,7 @@ fn revoke_and_check_no_authority(f: &mut Fixture, sequenced: u64) {
             at(500),
             at(500),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
     assert_eq!(f.binding.revoked_at(), Some(at(sequenced)));
@@ -255,7 +258,8 @@ fn revoke_and_check_no_authority(f: &mut Fixture, sequenced: u64) {
             at(1000),
             at(1000),
             at(1000),
-            DurationMs::from_hours(1)
+            DurationMs::from_hours(1),
+            None,
         ),
         Ok(0)
     );
@@ -279,6 +283,7 @@ fn p4_earlier_sequenced_revocation_survives_an_already_applied_renewal() {
             at(450),
             DurationMs::from_hours(1),
             None,
+            None,
         )
         .unwrap();
     assert_eq!(f.binding.binding_id().unwrap(), original_id);
@@ -290,7 +295,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
     use rtk_proto::Statement;
     use serde::Serialize;
     // This tests the identity/crypto adapter contract, not a WebAuthn implementation.
-    struct ExpectedChallenge([u8; 32]);
+    struct ExpectedChallenge(Vec<[u8; 32]>);
     impl WebAuthnVerifier for ExpectedChallenge {
         fn verify(
             &self,
@@ -301,7 +306,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
             json: &[u8],
             signature: &[u8],
         ) -> Result<(), IdentityError> {
-            if challenge == self.0
+            if self.0.contains(&challenge)
                 && credential == [1]
                 && cose == [2]
                 && auth == [3]
@@ -353,7 +358,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
         None,
     )
     .unwrap();
-    let verifier = ExpectedChallenge(rtk_crypto::sha256(
+    let verifier = ExpectedChallenge(vec![rtk_crypto::sha256(
         &rtk_crypto::signed_bytes(
             class,
             &Body {
@@ -362,7 +367,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
             },
         )
         .unwrap(),
-    ));
+    )]);
     let authorization = SignedControllerStatement::sign_ed25519(
         ControllerStatement {
             principal: principal_id(),
@@ -384,14 +389,14 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
             &f.controllers,
             &[],
             &authorization,
-            &ExpectedChallenge([0; 32]),
+            &ExpectedChallenge(vec![[0; 32]]),
             at(2),
             at(2),
             DurationMs::from_hours(1)
         )
         .is_err()
     );
-    let mut binding = ExternalRoleBinding::new_verified_passkey(
+    let binding = ExternalRoleBinding::new_verified_passkey(
         attestation,
         &f.controllers,
         &[],
@@ -413,36 +418,54 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
         },
         signatures: vec![(key.id().unwrap(), assertion.clone())],
     };
-    let count = |binding: &ExternalRoleBinding, signed: &SignedControllerStatement| {
+    let mut second = statement.clone();
+    second.statement.signed_at = at(4);
+    let verifier = ExpectedChallenge(
+        [&statement, &second]
+            .into_iter()
+            .map(|signed| {
+                rtk_crypto::sha256(
+                    &rtk_crypto::signed_bytes(
+                        signed.statement.statement_class(),
+                        &signed.statement,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect(),
+    );
+    let count = |signed: &SignedControllerStatement, verifier: Option<&dyn WebAuthnVerifier>| {
         valid_controller_signature_count(
             &set,
             signed,
-            std::slice::from_ref(binding),
+            std::slice::from_ref(&binding),
             at(5),
             at(5),
             at(5),
             DurationMs::from_hours(1),
+            verifier,
         )
     };
-    assert_eq!(count(&binding, &statement), Ok(0));
-    let verifier = ExpectedChallenge(rtk_crypto::sha256(
-        &rtk_crypto::signed_bytes(statement.statement.statement_class(), &statement.statement)
-            .unwrap(),
-    ));
-    binding
-        .verify_webauthn_statement(&statement.statement, &assertion, &verifier)
-        .unwrap();
-    assert_eq!(count(&binding, &statement), Ok(1));
+    let before = binding.clone();
+    assert_eq!(
+        count(&statement, None).unwrap_err().outcome().to_string(),
+        "policy-input-stale"
+    );
+    // Evaluating one assertion cannot overwrite evidence for another statement.
+    for signed in [&statement, &second, &statement] {
+        assert_eq!(count(signed, Some(&verifier)), Ok(1));
+    }
     let mut mutated = statement.clone();
-    mutated.statement.signed_at = at(4);
-    assert_eq!(count(&binding, &mutated), Ok(0));
+    mutated.statement.signed_at = at(6);
+    assert_eq!(count(&mutated, Some(&verifier)), Ok(0));
     mutated = statement.clone();
     mutated.signatures[0].1 = ControllerSignature::WebAuthn {
         authenticator_data: vec![3],
         client_data_json: vec![4],
         signature: vec![6],
     };
-    assert_eq!(count(&binding, &mutated), Ok(0));
+    assert_eq!(count(&mutated, Some(&verifier)), Ok(0));
+    assert_eq!(binding, before);
 }
 
 #[test]
@@ -497,6 +520,7 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
             at(now - 1),
             DurationMs::from_hours(1),
             None,
+            None,
         )
     };
     assert!(create(&f.binding, 10).is_ok());
@@ -511,6 +535,7 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
             at(11),
             at(11),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -547,7 +572,8 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
             at(20),
             at(20),
             at(20),
-            DurationMs::from_hours(1)
+            DurationMs::from_hours(1),
+            None,
         ),
         Err(IdentityError::PolicyDenied)
     );
@@ -563,6 +589,7 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
             at(20),
             at(20),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
     assert!(f.binding.statement_is_suspect(at(15)));
@@ -577,6 +604,7 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
             at(30),
             at(30),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
     assert_eq!(f.binding.revoked_at(), Some(at(20)));
@@ -861,6 +889,7 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
         start,
         DurationMs::from_hours(1),
         None,
+        None,
     )
     .unwrap();
     binding.attach_openpgp_certificate(cert_text).unwrap();
@@ -889,6 +918,7 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
             at(time),
             at(time),
             DurationMs::from_hours(1),
+            None,
         )
     };
     assert_eq!(count(&binding, &statement, 1_700_000_030_000), Ok(1));
@@ -947,7 +977,8 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
             at(1_700_000_200_000),
             at(1_700_000_030_000),
             at(1_700_000_200_000),
-            DurationMs::from_hours(1)
+            DurationMs::from_hours(1),
+            None,
         ),
         Ok(0)
     );
@@ -981,7 +1012,8 @@ fn revocation_and_status_reject_future_compromise_and_foreign_authority() {
                 at(100),
                 at(100),
                 at(100),
-                DurationMs::from_hours(1)
+                DurationMs::from_hours(1),
+                None,
             )
             .unwrap_err()
             .outcome()
@@ -1084,6 +1116,7 @@ fn omitted_binding_never_restores_an_external_ed25519_controller() {
             at(20),
             at(20),
             DurationMs::from_hours(1),
+            None,
         )
     };
     assert_eq!(count(std::slice::from_ref(&f.binding)), Ok(1));
@@ -1098,6 +1131,7 @@ fn omitted_binding_never_restores_an_external_ed25519_controller() {
             at(20),
             at(20),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
     assert_eq!(count(std::slice::from_ref(&f.binding)), Ok(0));
@@ -1208,6 +1242,7 @@ fn openpgp_certificate_metadata_cannot_roll_back() {
         at(1_700_000_300_000),
         at(1_700_000_300_000),
         DurationMs::from_hours(1),
+        None,
         None,
     )
     .unwrap();

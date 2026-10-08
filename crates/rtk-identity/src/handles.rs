@@ -755,6 +755,7 @@ fn authorize_role_binding(
     now: Timestamp,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<(), IdentityError> {
     if principal != attestation.principal
         || role
@@ -776,6 +777,7 @@ fn authorize_role_binding(
         now,
         kt_head_at,
         kt_max_staleness,
+        verifier,
     )? < usize::from(controller_set.change_threshold())
     {
         return Err(IdentityError::PolicyDenied);
@@ -808,6 +810,7 @@ fn verify_attestation_controller(
     now: Timestamp,
     head: Timestamp,
     max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<(), IdentityError> {
     let body = IdentityAttestationBody {
         principal: attestation.principal,
@@ -829,6 +832,7 @@ fn verify_attestation_controller(
             now,
             head,
             max_staleness,
+            verifier,
         )? {
             return Ok(());
         }
@@ -844,8 +848,17 @@ fn verify_binding_attestation(
     now: Timestamp,
     head: Timestamp,
     max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<(), IdentityError> {
-    verify_attestation_controller(attestation, set, bindings, now, head, max_staleness)?;
+    verify_attestation_controller(
+        attestation,
+        set,
+        bindings,
+        now,
+        head,
+        max_staleness,
+        verifier,
+    )?;
     verify_attestation_signature(
         &attestation.external_signature,
         &attestation.key,
@@ -892,6 +905,8 @@ impl BindingState {
 /// Creation and renewal take the endpoint's complete authenticated `controller_bindings`
 /// snapshot alongside its controller set. An empty slice is appropriate only for native
 /// controllers with no external role binding; it must never be selected by broker input.
+/// External Ed25519 keys are explicitly marked in the signed controller set. The optional
+/// verifier is required whenever a controller proof contains a passkey assertion.
 ///
 /// Binding authority cannot be extended without verified renewal:
 /// ```compile_fail
@@ -923,7 +938,6 @@ pub struct ExternalRoleBinding {
     compromised_since: Option<Timestamp>,
     pub(crate) status_sources: Vec<String>,
     pub(crate) openpgp_certificate: Option<String>,
-    pub(crate) verified_webauthn: Option<[u8; 32]>,
     pub(crate) initial_validity_start: Timestamp,
 }
 
@@ -994,7 +1008,7 @@ impl ExternalRoleBinding {
         controller_set: &rtk_proto::ControllerSet,
         controller_bindings: &[ExternalRoleBinding],
         authorization: &SignedControllerStatement,
-        verifier: &impl crate::external::WebAuthnVerifier,
+        verifier: &dyn crate::external::WebAuthnVerifier,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
@@ -1016,6 +1030,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            Some(verifier),
         )?;
         let body = IdentityAttestationBody {
             principal: attestation.principal,
@@ -1031,6 +1046,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            Some(verifier),
         )?;
         let AttestationSignature::WebAuthn(assertion) = &attestation.external_signature else {
             return Err(IdentityError::SignatureInvalid);
@@ -1056,7 +1072,7 @@ impl ExternalRoleBinding {
         controller_set: &rtk_proto::ControllerSet,
         controller_bindings: &[ExternalRoleBinding],
         authorization: &SignedControllerStatement,
-        verifier: &impl crate::external::WebAuthnVerifier,
+        verifier: &dyn crate::external::WebAuthnVerifier,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
@@ -1115,6 +1131,7 @@ impl ExternalRoleBinding {
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<Self, IdentityError> {
         if attestation.key != KeyMaterial::ExternalEd25519(*external_key) {
             return Err(IdentityError::PolicyDenied);
@@ -1129,6 +1146,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )?;
         verify_binding_attestation(
             &attestation,
@@ -1138,6 +1156,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )?;
         Self::new(
             role,
@@ -1162,6 +1181,7 @@ impl ExternalRoleBinding {
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<Self, IdentityError> {
         authorize_role_binding(
             principal,
@@ -1173,6 +1193,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )?;
         verify_binding_attestation(
             &attestation,
@@ -1182,6 +1203,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )?;
         let external_key_expiry =
             verified_external_expiry(&attestation.key, external_openpgp, external_key_expiry)?;
@@ -1211,6 +1233,7 @@ impl ExternalRoleBinding {
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<Self, IdentityError> {
         let role = validate_role_binding(
             &attestation,
@@ -1247,6 +1270,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )?;
         let external_key_expiry =
             verified_external_expiry(&attestation.key, external_openpgp, external_key_expiry)?;
@@ -1281,7 +1305,6 @@ impl ExternalRoleBinding {
             compromised_since: None,
             status_sources: binding.status_sources.clone(),
             openpgp_certificate: None,
-            verified_webauthn: None,
             initial_validity_start: binding.validity_start,
         })
     }
@@ -1365,6 +1388,7 @@ impl ExternalRoleBinding {
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<(), IdentityError> {
         let ControllerStatementBody::RoleBinding(binding) = &authorization.statement.body else {
             return Err(IdentityError::PolicyDenied);
@@ -1402,6 +1426,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )?;
         verify_binding_attestation(
             &attestation,
@@ -1411,6 +1436,7 @@ impl ExternalRoleBinding {
             now,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )?;
         self.validity_start = validity_start;
         self.expiry = expiry;
@@ -1419,7 +1445,6 @@ impl ExternalRoleBinding {
             self.status_high_water = None;
         }
         self.status_sources = binding.status_sources.clone();
-        self.verified_webauthn = None;
         Ok(())
     }
 

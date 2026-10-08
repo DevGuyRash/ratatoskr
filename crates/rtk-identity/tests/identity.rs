@@ -746,6 +746,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         &[],
         Timestamp::from_millis(1),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     assert!(matches!(pending, ControllerEvaluation::Pending(_)));
@@ -774,6 +775,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         &[],
         Timestamp::from_millis(1),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     assert!(matches!(still_pending, ControllerEvaluation::Pending(_)));
@@ -796,6 +798,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         &[],
         Timestamp::from_millis(1),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     assert!(matches!(applied, ControllerEvaluation::Applied(_)));
@@ -910,6 +913,7 @@ fn pending_controller_keys_cannot_sign_high_risk_statements() {
             &[],
             Timestamp::from_millis(2),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap_err(),
         IdentityError::PolicyDenied
@@ -1030,6 +1034,7 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
         &[],
         Timestamp::from_millis(1),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     assert_eq!(result, ControllerEvaluation::Vetoed);
@@ -1071,6 +1076,7 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
             &[],
             Timestamp::from_millis(2),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
         assert_eq!(result, ControllerEvaluation::Deadlocked);
@@ -1935,6 +1941,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         Timestamp::from_millis(2),
         DurationMs::from_hours(1),
         None,
+        None,
     )
     .unwrap();
     let revocation = binding
@@ -1957,6 +1964,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
             Timestamp::from_millis(500),
             Timestamp::from_millis(500),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -1987,6 +1995,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
             Timestamp::from_millis(500),
             Timestamp::from_millis(500),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
     assert_eq!(

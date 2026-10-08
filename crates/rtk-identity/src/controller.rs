@@ -228,6 +228,7 @@ fn verify_controller_signature(
     sequenced_at: Timestamp,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<bool, IdentityError> {
     verify_controller_material(
         key,
@@ -240,6 +241,7 @@ fn verify_controller_signature(
         sequenced_at,
         kt_head_at,
         kt_max_staleness,
+        verifier,
     )
 }
 
@@ -255,6 +257,7 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
     sequenced_at: Timestamp,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<bool, IdentityError> {
     let binding = bindings.iter().find(|binding| {
         binding.principal() == principal
@@ -317,8 +320,8 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
             )
         }
         (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => {
-            let digest = crate::external::webauthn_evidence_digest(key, class, value, signature)?;
-            Ok(binding.is_some_and(|binding| binding.verified_webauthn == Some(digest)))
+            let verifier = verifier.ok_or(IdentityError::PolicyInputStale)?;
+            Ok(crate::external::verify_webauthn(verifier, key, class, value, signature).is_ok())
         }
         _ => Ok(false),
     }
@@ -336,6 +339,7 @@ pub(crate) fn count_controller_proof<T: serde::Serialize>(
     sequenced_at: Timestamp,
     head: Timestamp,
     max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<usize, IdentityError> {
     let mut counted = BTreeSet::new();
     for key in set.keys() {
@@ -355,6 +359,7 @@ pub(crate) fn count_controller_proof<T: serde::Serialize>(
                     sequenced_at,
                     head,
                     max_staleness,
+                    verifier,
                 )?
             {
                 counted.insert(id);
@@ -367,6 +372,8 @@ pub(crate) fn count_controller_proof<T: serde::Serialize>(
 
 /// Verifies controller signatures and counts distinct keys. External keys count only through a
 /// live role binding at a fresh KT head; native Ed25519 keys remain directly verifiable.
+/// Supply the adopted WebAuthn verifier for passkey assertions. Missing verification input
+/// yields `policy-input-stale`; each assertion is checked independently without a binding cache.
 pub fn valid_controller_signature_count(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,
@@ -375,6 +382,7 @@ pub fn valid_controller_signature_count(
     sequenced_at: Timestamp,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<usize, IdentityError> {
     Ok(valid_controller_signers(
         set,
@@ -384,6 +392,7 @@ pub fn valid_controller_signature_count(
         sequenced_at,
         kt_head_at,
         kt_max_staleness,
+        verifier,
     )?
     .len())
 }
@@ -396,6 +405,7 @@ fn valid_controller_signers(
     sequenced_at: Timestamp,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<Vec<ControllerKeyId>, IdentityError> {
     let mut counted = BTreeSet::new();
     for key in set.keys() {
@@ -412,6 +422,7 @@ fn valid_controller_signers(
                     sequenced_at,
                     kt_head_at,
                     kt_max_staleness,
+                    verifier,
                 )?
             {
                 valid = true;
@@ -511,6 +522,7 @@ fn has_controller_veto(
     window: &Range<Timestamp>,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<bool, IdentityError> {
     for (veto, veto_at) in vetoes {
         if !window.contains(veto_at) || *veto_at > now {
@@ -548,6 +560,7 @@ fn has_controller_veto(
                 *veto_at,
                 kt_head_at,
                 kt_max_staleness,
+                verifier,
             )? {
                 return Ok(true);
             }
@@ -649,6 +662,7 @@ pub fn evaluate_controller_change(
     bindings: &[ExternalRoleBinding],
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<ControllerEvaluation, IdentityError> {
     let ControllerStatementBody::ControllerChange {
         base_version,
@@ -676,6 +690,7 @@ pub fn evaluate_controller_change(
         sequenced_at,
         kt_head_at,
         kt_max_staleness,
+        verifier,
     )?;
     let count = signer_ids.len();
     let change_digest = statement
@@ -721,6 +736,7 @@ pub fn evaluate_controller_change(
             &window,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )? || has_device_veto(owner, change_digest, device_veto, device_set, now, &window)
             || has_recovery_veto(
                 owner,
@@ -747,6 +763,7 @@ pub fn evaluate_controller_change(
                 &window,
                 kt_head_at,
                 kt_max_staleness,
+                verifier,
             )?
             && has_controller_veto(
                 set,
@@ -760,6 +777,7 @@ pub fn evaluate_controller_change(
                 &(open.proposed_at..open.window_ends),
                 kt_head_at,
                 kt_max_staleness,
+                verifier,
             )?
         {
             competing_veto = true;
@@ -815,6 +833,7 @@ pub fn evaluate_high_risk_statement(
     bindings: &[ExternalRoleBinding],
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<StatementEvaluation, IdentityError> {
     if device_set.principal() != owner {
         return Err(IdentityError::NotAdmitted);
@@ -833,6 +852,7 @@ pub fn evaluate_high_risk_statement(
         sequenced_at,
         kt_head_at,
         kt_max_staleness,
+        verifier,
     )?;
 
     let count = signer_ids.len();
@@ -872,6 +892,7 @@ pub fn evaluate_high_risk_statement(
             &window,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )? || has_device_veto(owner, digest, device_veto, device_set, now, &window)
             || has_recovery_veto(owner, digest, recovery_veto, device_set, now, &window)
     };

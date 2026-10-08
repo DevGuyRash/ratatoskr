@@ -120,6 +120,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
             at(2),
             DurationMs::from_hours(1),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(binding.key(), &key);
@@ -147,6 +148,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(2),
                 DurationMs::from_hours(1),
                 None,
+                None,
             )
             .unwrap();
         let forged = IdentityAttestation::from_signatures(
@@ -173,6 +175,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(2),
                 DurationMs::from_hours(1),
                 None,
+                None,
             ),
             Err(IdentityError::SignatureInvalid)
         );
@@ -189,7 +192,8 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(2),
                 at(2),
                 DurationMs::from_hours(1),
-                None
+                None,
+                None,
             )
             .unwrap_err(),
             IdentityError::SignatureInvalid
@@ -217,6 +221,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                     at(seq),
                     at(head),
                     DurationMs::from_millis(10),
+                    None,
                 )
             };
             assert_eq!(count(&[], 500, 500, 500), Ok(0));
@@ -248,6 +253,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                     at(400),
                     at(400),
                     DurationMs::from_hours(1),
+                    None,
                 )
                 .unwrap();
             assert_eq!(count(std::slice::from_ref(&revoked), 500, 500, 500), Ok(0));
@@ -269,6 +275,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                     at(600),
                     at(600),
                     DurationMs::from_hours(1),
+                    None,
                 )
                 .unwrap();
             assert_eq!(count(&[revoked], 500, 500, 500), Ok(0));

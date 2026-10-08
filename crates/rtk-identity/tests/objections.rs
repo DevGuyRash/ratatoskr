@@ -65,6 +65,7 @@ fn p1_external_members_do_not_block_a_threshold_controller_change() {
                 &[],
                 at(100),
                 DurationMs::from_hours(1),
+                None,
             )
         };
         let ControllerEvaluation::Applied(next) = evaluate(&signed).unwrap() else {
@@ -256,6 +257,7 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
                         &[],
                         at(now),
                         DurationMs::from_hours(1),
+                        None,
                     )
                     .unwrap();
                     if expected_veto {
@@ -282,6 +284,7 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
                         &[],
                         at(now),
                         DurationMs::from_hours(1),
+                        None,
                     )
                     .unwrap();
                     if expected_veto {
@@ -387,6 +390,7 @@ fn one_key_authority_veto_is_bound_to_root_digest_and_sequence_time() {
                     &[],
                     at(now),
                     DurationMs::from_hours(1),
+                    None,
                 )
                 .map(|result| matches!(result, ControllerEvaluation::Vetoed))
             } else {
@@ -406,6 +410,7 @@ fn one_key_authority_veto_is_bound_to_root_digest_and_sequence_time() {
                     &[],
                     at(now),
                     DurationMs::from_hours(1),
+                    None,
                 )
                 .map(|result| matches!(result, StatementEvaluation::Vetoed))
             };
@@ -498,6 +503,7 @@ fn threshold_changes_apply_immediately_and_removal_clamps_both_thresholds() {
         &[],
         at(100),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     let ControllerEvaluation::Applied(next) = result else {
@@ -533,7 +539,8 @@ fn threshold_changes_apply_immediately_and_removal_clamps_both_thresholds() {
                 &[],
                 &[],
                 at(100),
-                DurationMs::from_hours(1)
+                DurationMs::from_hours(1),
+                None,
             ),
             expected
         );
@@ -584,7 +591,8 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                     &[],
                     &[],
                     at(200),
-                    DurationMs::from_hours(1)
+                    DurationMs::from_hours(1),
+                    None,
                 )
                 .unwrap(),
                 StatementEvaluation::Vetoed
@@ -605,6 +613,7 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                 &[],
                 at(200),
                 DurationMs::from_hours(1),
+                None,
             )
             .unwrap() else {
                 panic!("one verified signer opens a window")
@@ -634,7 +643,8 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                     &[],
                     &[],
                     at(200),
-                    DurationMs::from_hours(1)
+                    DurationMs::from_hours(1),
+                    None,
                 )
                 .unwrap(),
                 ControllerEvaluation::Vetoed
@@ -655,6 +665,7 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                 &[],
                 at(200),
                 DurationMs::from_hours(1),
+                None,
             )
             .unwrap() else {
                 panic!("one verified signer opens a window")
