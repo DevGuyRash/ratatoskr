@@ -1,6 +1,6 @@
 //! Controller key classes, F1 thresholds, objection windows and change evaluation.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 use rtk_crypto::{KeyClass, VerifyingKey};
 use rtk_proto::{
@@ -383,14 +383,17 @@ fn has_controller_veto(
     change_digest: [u8; 32],
     excluded_signers: &[ControllerKeyId],
     allowed_signers: Option<&[ControllerKeyId]>,
-    vetoes: &[SignedControllerStatement],
+    vetoes: &[(SignedControllerStatement, Timestamp)],
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
-    sequenced_at: Timestamp,
+    window: &Range<Timestamp>,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
 ) -> Result<bool, IdentityError> {
-    for veto in vetoes {
+    for (veto, veto_at) in vetoes {
+        if !window.contains(veto_at) || *veto_at > now {
+            continue;
+        }
         let ControllerStatementBody::Veto { change } = veto.statement.body else {
             continue;
         };
@@ -420,7 +423,7 @@ fn has_controller_veto(
                 &one,
                 bindings,
                 now,
-                sequenced_at,
+                *veto_at,
                 kt_head_at,
                 kt_max_staleness,
             )? {
@@ -438,16 +441,22 @@ fn has_authority_veto(
         &Signed<IdentityAuthorityVeto>,
         &IdentityAuthorityKeyCertificate,
         &OrgRoot,
+        Timestamp,
     )>,
     now: Timestamp,
+    window: &Range<Timestamp>,
 ) -> Result<bool, IdentityError> {
-    let Some((signed, certificate, root)) = authority_veto else {
+    let Some((signed, certificate, root, veto_at)) = authority_veto else {
         return Ok(false);
     };
-    if signed.statement.principal != principal || signed.statement.change != change_digest {
+    if !window.contains(&veto_at)
+        || veto_at > now
+        || signed.statement.principal != principal
+        || signed.statement.change != change_digest
+    {
         return Ok(false);
     }
-    certificate.verify(root, now)?;
+    certificate.verify(root, veto_at)?;
     signed
         .verify(&certificate.key)
         .map(|_| true)
@@ -457,25 +466,37 @@ fn has_authority_veto(
 fn has_device_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    veto: Option<&Signed<DeviceControllerVeto>>,
+    veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
     device_set: &DeviceSet,
+    now: Timestamp,
+    window: &Range<Timestamp>,
 ) -> bool {
-    let Some(signed) = veto else { return false };
-    signed.statement.principal == principal
+    let Some((signed, veto_at)) = veto else {
+        return false;
+    };
+    window.contains(&veto_at)
+        && veto_at <= now
+        && signed.statement.principal == principal
         && signed.statement.change == change_digest
         && device_set
             .active_device_keys()
             .any(|key| signed.verify(&key).is_ok())
 }
 
-fn has_recovery_veto(
+pub(crate) fn has_recovery_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    veto: Option<&Signed<RecoveryControllerVeto>>,
+    veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
     device_set: &DeviceSet,
+    now: Timestamp,
+    window: &Range<Timestamp>,
 ) -> bool {
-    let Some(signed) = veto else { return false };
-    signed.statement.principal == principal
+    let Some((signed, veto_at)) = veto else {
+        return false;
+    };
+    window.contains(&veto_at)
+        && veto_at <= now
+        && signed.statement.principal == principal
         && signed.statement.change == change_digest
         && device_set
             .recovery_key()
@@ -483,7 +504,8 @@ fn has_recovery_veto(
 }
 
 /// Evaluates a signed controller-set change under path 1 (threshold) or path 2 (one key plus
-/// objection window).  For path 2, `vetoed` is the set of independently observed vetoes.
+/// objection window). Veto times come from the authenticated journal/KT position, never the
+/// signer. Callers supply the device set and controller set at the evaluated sequence.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_controller_change(
     set: &WireControllerSet,
@@ -492,14 +514,15 @@ pub fn evaluate_controller_change(
     now: Timestamp,
     sequenced_at: Timestamp,
     objection_window: DurationMs,
-    vetoes: &[SignedControllerStatement],
+    vetoes: &[(SignedControllerStatement, Timestamp)],
     authority_veto: Option<(
         &Signed<IdentityAuthorityVeto>,
         &IdentityAuthorityKeyCertificate,
         &OrgRoot,
+        Timestamp,
     )>,
-    device_veto: Option<&Signed<DeviceControllerVeto>>,
-    recovery_veto: Option<&Signed<RecoveryControllerVeto>>,
+    device_veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
+    recovery_veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
     device_set: &DeviceSet,
     pending: &[PendingChange],
     bindings: &[ExternalRoleBinding],
@@ -576,8 +599,9 @@ pub fn evaluate_controller_change(
         return Err(IdentityError::PolicyDenied);
     }
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
+    let window = sequenced_at..window_ends;
     let current_veto = if set.is_single_key() {
-        has_authority_veto(owner, change_digest, authority_veto, now)?
+        has_authority_veto(owner, change_digest, authority_veto, now, &window)?
     } else {
         has_controller_veto(
             set,
@@ -588,11 +612,18 @@ pub fn evaluate_controller_change(
             vetoes,
             bindings,
             now,
-            sequenced_at,
+            &window,
             kt_head_at,
             kt_max_staleness,
-        )? || has_device_veto(owner, change_digest, device_veto, device_set)
-            || has_recovery_veto(owner, change_digest, recovery_veto, device_set)
+        )? || has_device_veto(owner, change_digest, device_veto, device_set, now, &window)
+            || has_recovery_veto(
+                owner,
+                change_digest,
+                recovery_veto,
+                device_set,
+                now,
+                &window,
+            )
     };
     let mut competing_veto = false;
     for open in pending {
@@ -607,7 +638,7 @@ pub fn evaluate_controller_change(
                 vetoes,
                 bindings,
                 now,
-                sequenced_at,
+                &window,
                 kt_head_at,
                 kt_max_staleness,
             )?
@@ -620,7 +651,7 @@ pub fn evaluate_controller_change(
                 vetoes,
                 bindings,
                 now,
-                sequenced_at,
+                &(open.proposed_at..open.window_ends),
                 kt_head_at,
                 kt_max_staleness,
             )?
@@ -664,12 +695,24 @@ pub fn evaluate_high_risk_statement(
     now: Timestamp,
     sequenced_at: Timestamp,
     objection_window: DurationMs,
-    vetoes: &[SignedControllerStatement],
+    vetoes: &[(SignedControllerStatement, Timestamp)],
+    authority_veto: Option<(
+        &Signed<IdentityAuthorityVeto>,
+        &IdentityAuthorityKeyCertificate,
+        &OrgRoot,
+        Timestamp,
+    )>,
+    device_veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
+    recovery_veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
+    device_set: &DeviceSet,
     pending: &[PendingChange],
     bindings: &[ExternalRoleBinding],
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
 ) -> Result<StatementEvaluation, IdentityError> {
+    if device_set.principal() != owner {
+        return Err(IdentityError::NotAdmitted);
+    }
     if statement_risk(&statement.statement) != StatementRisk::HighRisk {
         return Err(IdentityError::Invalid("statement is not high-risk"));
     }
@@ -710,19 +753,26 @@ pub fn evaluate_high_risk_statement(
         return Err(IdentityError::PolicyDenied);
     }
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
-    if has_controller_veto(
-        set,
-        owner,
-        digest,
-        &signer_ids,
-        None,
-        vetoes,
-        bindings,
-        now,
-        sequenced_at,
-        kt_head_at,
-        kt_max_staleness,
-    )? {
+    let window = sequenced_at..window_ends;
+    let vetoed = if set.is_single_key() {
+        has_authority_veto(owner, digest, authority_veto, now, &window)?
+    } else {
+        has_controller_veto(
+            set,
+            owner,
+            digest,
+            &signer_ids,
+            None,
+            vetoes,
+            bindings,
+            now,
+            &window,
+            kt_head_at,
+            kt_max_staleness,
+        )? || has_device_veto(owner, digest, device_veto, device_set, now, &window)
+            || has_recovery_veto(owner, digest, recovery_veto, device_set, now, &window)
+    };
+    if vetoed {
         return Ok(StatementEvaluation::Vetoed);
     }
     if now >= window_ends {

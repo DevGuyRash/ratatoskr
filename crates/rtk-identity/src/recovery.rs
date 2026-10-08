@@ -316,20 +316,37 @@ pub enum RecoveryDecision {
 pub fn evaluate_recovery(
     event: RecoveryEvent,
     now: Timestamp,
-    veto: Option<&Signed<RecoveryVeto>>,
+    veto: Option<(&Signed<RecoveryVeto>, Timestamp)>,
+    recovery_veto: Option<(
+        &Signed<crate::controller::RecoveryControllerVeto>,
+        Timestamp,
+    )>,
     device_set: &crate::core::DeviceSet,
 ) -> Result<RecoveryDecision, IdentityError> {
-    let vetoed = veto.is_some_and(|signed| {
-        signed.statement.principal == event.principal
-            && signed
-                .statement
-                .event
-                .eq(&event.digest().unwrap_or([0; 32]))
+    if device_set.principal() != event.principal {
+        return Err(IdentityError::NotAdmitted);
+    }
+    let digest = event.digest()?;
+    let window = event.sequenced_at..event.window_ends;
+    let vetoed = veto.is_some_and(|(signed, veto_at)| {
+        window.contains(&veto_at)
+            && veto_at <= now
+            && signed.statement.principal == event.principal
+            && signed.statement.event == digest
             && device_set
                 .active_device_keys()
                 .any(|key| signed.verify(&key).is_ok())
     });
-    if vetoed && now < event.window_ends {
+    if vetoed
+        || crate::controller::has_recovery_veto(
+            event.principal,
+            digest,
+            recovery_veto,
+            device_set,
+            now,
+            &window,
+        )
+    {
         return Ok(RecoveryDecision::Vetoed);
     }
     if now >= event.window_ends {

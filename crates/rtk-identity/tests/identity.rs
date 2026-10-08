@@ -530,7 +530,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         DurationMs::from_hours(72),
         &[],
         None,
-        Some(&stranger_veto),
+        Some((&stranger_veto, Timestamp::from_millis(2))),
         None,
         &device_set,
         &[],
@@ -645,6 +645,18 @@ fn pending_controller_keys_cannot_sign_high_risk_statements() {
                 .unwrap(),
         ],
     };
+    let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device = rtk_types::DeviceId::from_bytes([171; 16]);
+    let device_set = DeviceSet::from_initial(
+        Signed::sign(
+            certificate(principal, device, &device_key, Admitter::Device(device)),
+            &device_key,
+        )
+        .unwrap(),
+        &device_key.verifying_key(),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         evaluate_high_risk_statement(
             &set,
@@ -654,6 +666,10 @@ fn pending_controller_keys_cannot_sign_high_risk_statements() {
             Timestamp::from_millis(2),
             DurationMs::from_hours(72),
             &[],
+            None,
+            None,
+            None,
+            &device_set,
             &[pending],
             &[],
             Timestamp::from_millis(2),
@@ -759,7 +775,10 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
         Timestamp::from_millis(3),
         Timestamp::from_millis(1),
         DurationMs::from_hours(72),
-        &[valid_veto.clone(), unsigned_competing],
+        &[
+            (valid_veto.clone(), Timestamp::from_millis(3)),
+            (unsigned_competing, Timestamp::from_millis(3)),
+        ],
         None,
         None,
         None,
@@ -797,7 +816,10 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
             Timestamp::from_millis(4),
             Timestamp::from_millis(2),
             DurationMs::from_hours(72),
-            &[valid_veto.clone(), competing_veto.clone()],
+            &[
+                (valid_veto.clone(), Timestamp::from_millis(3)),
+                (competing_veto.clone(), Timestamp::from_millis(3)),
+            ],
             None,
             None,
             None,
@@ -1438,7 +1460,7 @@ fn custodian_rotation_requires_the_authenticated_device_certificate() {
 }
 
 #[test]
-fn recovery_veto_is_signed_and_expires_with_the_window() {
+fn recovery_veto_survives_replay_after_the_window() {
     let mut rng = SeededRng::from_u64(9);
     let (principal, device, _) = ids(110);
     let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
@@ -1474,7 +1496,8 @@ fn recovery_veto_is_signed_and_expires_with_the_window() {
         evaluate_recovery(
             event.clone(),
             Timestamp::from_millis(101),
-            Some(&veto),
+            Some((&veto, Timestamp::from_millis(101))),
+            None,
             &device_set,
         )
         .unwrap(),
@@ -1484,10 +1507,11 @@ fn recovery_veto_is_signed_and_expires_with_the_window() {
         evaluate_recovery(
             event,
             Timestamp::from_millis(100 + 24 * 3_600_000 + 1),
-            Some(&veto),
+            Some((&veto, Timestamp::from_millis(101))),
+            None,
             &device_set,
         ),
-        Ok(RecoveryDecision::Applied(_))
+        Ok(RecoveryDecision::Vetoed)
     ));
 }
 
