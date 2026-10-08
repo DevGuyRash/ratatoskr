@@ -1,0 +1,1564 @@
+//! The shared test harness: identities under a pinned org, brokers on SQLite and PostgreSQL
+//! behind real TLS 1.3 on loopback (the testkit CA), a WSS client speaking the session protocol,
+//! an HTTPS client for the fallback bindings, broker processes, and builders for headers and
+//! MLS framing.
+#![allow(dead_code)]
+
+use std::collections::{BTreeSet, VecDeque};
+use std::future::Future;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use rtk_broker::config::{Limits, OperatorConfig, RateLimits};
+use rtk_broker::wire::{
+    Accepted, MembershipCommit, NoticeDeliver, SpaceCreate, SpaceCreated, TrustAnchor,
+    WelcomeDeliver,
+};
+use rtk_broker::{
+    Broker, BrokerBuilder, BrokerKeys, Leases, PushDispatcher, RecordingPush, RestoreReport,
+    ServingMode, SpacePolicy,
+};
+use rtk_crypto::{ContentCommitment, KeyClass, OsRng, SigningKey, VerifyingKey};
+use rtk_identity::IdentityAuthorityKeyCertificate;
+use rtk_proto::{
+    Admitter, AncestryDigest, Audience, BrokerChallenge, BrokerId, CapabilityOffer, ChainLink,
+    ClientHello, Cursor, Deliver, DeviceCertificate, Frame, FrameBatch, FrameBody, HeaderBurnClass,
+    HttpRequestProof, IdempotencyKey, PrincipalCredential, PrincipalKind, PublicHeader,
+    SendAccepted, SendMessage, SessionId, SessionProof, SessionProve, SessionReady, SessionResume,
+    Signed, SignedAnnotation, SignedHeader, SizeBucket, StateChange,
+};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_testkit::{PgCluster, ServerCert, TestCa};
+use rtk_types::{
+    ClientClass, DeviceId, EffectClass, Generation, KeyCustody, Kind, OpClass, OrgId, Outcome,
+    PrincipalId, RequestId, RetentionClass, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
+};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+
+/// Far enough ahead that nothing expires during a test (year 3000).
+pub const FAR: Timestamp = Timestamp::from_millis(32_503_680_000_000);
+/// How long a test waits for anything it expects.
+pub const WAIT: Duration = Duration::from_secs(30);
+/// How long a test waits to be sure something does not arrive.
+pub const QUIET: Duration = Duration::from_millis(600);
+
+pub fn random16() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+    bytes
+}
+
+pub fn now() -> Timestamp {
+    rtk_env::Clock::now(&rtk_env::SystemClock)
+}
+
+/// Run each scenario as one test on SQLite and one on PostgreSQL.
+#[macro_export]
+macro_rules! on_both {
+    ($($name:ident => $scenario:ident;)+) => {
+        $(
+            mod $name {
+                #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+                async fn sqlite() {
+                    if let Some(env) = $crate::common::Env::new($crate::common::Backend::Sqlite).await {
+                        super::$scenario(env).await;
+                    }
+                }
+
+                #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+                async fn postgres() {
+                    if let Some(env) = $crate::common::Env::new($crate::common::Backend::Postgres).await {
+                        super::$scenario(env).await;
+                    }
+                }
+            }
+        )+
+    };
+}
+
+/// A pinned org with its identity authority.
+pub struct Org {
+    pub id: OrgId,
+    authority: SigningKey,
+    pub anchor: TrustAnchor,
+}
+
+/// A principal's device with its certificate and credential.
+#[derive(Clone)]
+pub struct Identity {
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub key: SigningKey,
+    pub certificate: Signed<DeviceCertificate>,
+    pub credential: Signed<PrincipalCredential>,
+}
+
+impl Org {
+    pub fn new(probationary: bool) -> Self {
+        let id = OrgId::from_bytes(random16());
+        let root = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+        let authority = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
+        let certificate = IdentityAuthorityKeyCertificate::sign(
+            id,
+            authority.verifying_key(),
+            Timestamp::UNIX_EPOCH,
+            FAR,
+            &root,
+        )
+        .unwrap();
+        Self {
+            id,
+            authority,
+            anchor: TrustAnchor {
+                org: id,
+                root: root.verifying_key(),
+                authorities: vec![certificate],
+                probationary,
+            },
+        }
+    }
+
+    /// A new principal with one self-admitted device.
+    pub fn identity(&self) -> Identity {
+        self.device_of(PrincipalId::from_bytes(random16()))
+    }
+
+    /// Another device of `principal`.
+    pub fn device_of(&self, principal: PrincipalId) -> Identity {
+        let device = DeviceId::from_bytes(random16());
+        let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+        let certificate = Signed::sign(
+            DeviceCertificate {
+                device,
+                principal,
+                device_key: key.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(device),
+                issued_at: Timestamp::UNIX_EPOCH,
+            },
+            &key,
+        )
+        .unwrap();
+        let credential = Signed::sign(
+            PrincipalCredential {
+                principal_id: principal,
+                kind: PrincipalKind::Agent,
+                org: self.id,
+                handle: None,
+                controller_set: None,
+                issued_at: Timestamp::UNIX_EPOCH,
+                expiry: FAR,
+            },
+            &self.authority,
+        )
+        .unwrap();
+        Identity {
+            principal,
+            device,
+            key,
+            certificate,
+            credential,
+        }
+    }
+}
+
+/// Which stores back a broker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Sqlite,
+    Postgres,
+}
+
+/// A PostgreSQL server with TLS 1.3 on, and one database per store.
+pub struct PgEnv {
+    pub cluster: PgCluster,
+    pub root: Vec<u8>,
+    pub primary: String,
+    pub authority: String,
+    pub evidence: String,
+    pub leases: String,
+}
+
+impl PgEnv {
+    pub fn conninfo(&self, db: &str) -> String {
+        format!(
+            "host=localhost hostaddr=127.0.0.1 port={} user=postgres dbname={db} connect_timeout=10",
+            self.cluster.primary().port()
+        )
+    }
+
+    pub fn pool(&self, db: &str, size: usize) -> deadpool_postgres::Pool {
+        rtk_broker::pg::pool_with_roots(
+            &self.conninfo(db),
+            vec![rustls::pki_types::CertificateDer::from(self.root.clone())],
+            size,
+        )
+        .unwrap()
+    }
+
+    /// Run SQL on `db` (plaintext loopback as the testkit's superuser; test setup only).
+    pub async fn execute(&self, db: &str, sql: &str) {
+        self.cluster
+            .connect(db)
+            .await
+            .batch_execute(sql)
+            .await
+            .unwrap();
+    }
+}
+
+/// Start a cluster and turn on TLS 1.3 (the stores refuse plaintext TCP sessions).
+pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
+    let mut cluster = match PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => {
+            skip.report();
+            return None;
+        }
+    };
+    let cert = ca.issue_localhost();
+    let dir = cluster.primary().data_dir().to_owned();
+    cluster.stop("primary").await;
+    std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
+    private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("postgresql.conf"))
+        .unwrap()
+        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
+        .unwrap();
+    cluster.restart("primary").await;
+    let primary = cluster.create_database().await;
+    let authority = cluster.create_database().await;
+    let evidence = cluster.create_database().await;
+    let leases = cluster.create_database().await;
+    Some(PgEnv {
+        cluster,
+        root: ca.cert_der().to_vec(),
+        primary,
+        authority,
+        evidence,
+        leases,
+    })
+}
+
+/// Write `bytes` to a file only its owner can read.
+pub fn private_file(path: &Path, bytes: &[u8]) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).unwrap().write_all(bytes).unwrap();
+}
+
+/// Options for one broker start.
+#[derive(Clone)]
+pub struct Start {
+    pub limits: Limits,
+    pub rates: RateLimits,
+    pub restored: bool,
+    pub push: Option<Arc<RecordingPush>>,
+    pub trust: Option<Vec<TrustAnchor>>,
+}
+
+impl Default for Start {
+    fn default() -> Self {
+        Self {
+            limits: Limits {
+                compute_threads: 2,
+                ..Limits::default()
+            },
+            rates: RateLimits::default(),
+            restored: false,
+            push: None,
+            trust: None,
+        }
+    }
+}
+
+/// One test's world: a CA and server certificate, a pinned org, the broker's key seed, and the
+/// stores (SQLite files in `dir`, or a PostgreSQL server).
+pub struct Env {
+    pub backend: Backend,
+    pub dir: tempfile::TempDir,
+    pub ca: TestCa,
+    pub cert: ServerCert,
+    pub org: Org,
+    pub seed: [u8; 32],
+    pub pg: Option<PgEnv>,
+}
+
+/// A broker running in this process, its store types erased.
+pub trait Running: Send + Sync {
+    fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn tasks(&self) -> usize;
+    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry);
+}
+
+impl<P, J> Running for Broker<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.shutdown())
+    }
+
+    fn tasks(&self) -> usize {
+        self.task_count()
+    }
+
+    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry) {
+        Broker::kt_append(self, identifier, entry, now()).unwrap();
+    }
+}
+
+/// A running in-process broker.
+pub struct TestBroker {
+    pub addr: SocketAddr,
+    pub id: BrokerId,
+    pub key: VerifyingKey,
+    pub kt_vrf: rtk_kt::VrfPublicKey,
+    pub kt_log: rtk_kt::TransparencyPublicKey,
+    pub report: RestoreReport,
+    pub mode: ServingMode,
+    pub running: Box<dyn Running>,
+}
+
+impl TestBroker {
+    /// Shut down and check every broker task ended.
+    pub async fn stop(self) {
+        self.running.stop().await;
+        assert_eq!(self.running.tasks(), 0, "broker tasks outlived shutdown");
+    }
+}
+
+pub fn operator() -> OperatorConfig {
+    OperatorConfig {
+        operator: "Example Operator".into(),
+        jurisdiction: "EU".into(),
+        client_ip_retention: "7 days".into(),
+        session_log_retention: "7 days".into(),
+        audit_log_retention: "1 year".into(),
+        delivery_record_retention: "30 days".into(),
+        link_webhook_log_retention: "30 days".into(),
+        join_request_retention: "14 days".into(),
+        call_metadata_retention: "7 days".into(),
+        at_rest_encryption: "LUKS2 full-volume encryption on every broker and database host".into(),
+        backup_retention_days: Some(30),
+        legal_demand_policy: "published at example.org/legal".into(),
+        transparency_report_cadence: "yearly".into(),
+        roles: Vec::new(),
+    }
+}
+
+impl Env {
+    /// A world on `backend`; `None` when PostgreSQL is unavailable and skipping is allowed.
+    pub async fn new(backend: Backend) -> Option<Self> {
+        let ca = TestCa::new();
+        let cert = ca.issue_localhost();
+        let pg = match backend {
+            Backend::Sqlite => None,
+            Backend::Postgres => Some(pg_with_tls(&ca).await?),
+        };
+        let mut seed = [0u8; 32];
+        rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        Some(Self {
+            backend,
+            dir: tempfile::tempdir().unwrap(),
+            ca,
+            cert,
+            org: Org::new(false),
+            seed,
+            pg,
+        })
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    pub fn tls(&self) -> Arc<rustls::ServerConfig> {
+        let rustls::pki_types::PrivateKeyDer::Pkcs8(key) = self.cert.key_der() else {
+            unreachable!("the testkit issues PKCS#8 keys");
+        };
+        let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
+            self.cert.chain(),
+            zeroize::Zeroizing::new(key.secret_pkcs8_der().to_vec()),
+        )
+        .unwrap();
+        rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).unwrap()
+    }
+
+    /// Start a broker in this process over this world's stores.
+    pub async fn start(&self, options: Start) -> TestBroker {
+        match self.backend {
+            Backend::Sqlite => {
+                let primary = rtk_store::SqlitePrimaryStore::open(self.path("primary.db")).unwrap();
+                let authority =
+                    rtk_store::SqliteJournalStore::open(self.path("authority.db")).unwrap();
+                let evidence =
+                    rtk_store::SqliteJournalStore::open(self.path("evidence.db")).unwrap();
+                self.run(primary, authority, evidence, options, false).await
+            }
+            Backend::Postgres => {
+                let pg = self.pg.as_ref().unwrap();
+                let primary =
+                    rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 16))
+                        .await
+                        .unwrap();
+                let authority = rtk_store_pg::PostgresJournalStore::from_pool(
+                    pg.pool(&pg.authority, 8),
+                    &primary,
+                )
+                .await
+                .unwrap();
+                let evidence = rtk_store_pg::PostgresJournalStore::from_pool(
+                    pg.pool(&pg.evidence, 8),
+                    &primary,
+                )
+                .await
+                .unwrap();
+                self.run(primary, authority, evidence, options, true).await
+            }
+        }
+    }
+
+    async fn run<P, J>(
+        &self,
+        primary: P,
+        authority: J,
+        evidence: J,
+        options: Start,
+        postgres: bool,
+    ) -> TestBroker
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let keys = BrokerKeys::from_seed(&self.seed, "rtk.broker.kt").unwrap();
+        let leases = Leases::single(keys.broker_id());
+        let push: Arc<dyn PushDispatcher> = match &options.push {
+            Some(push) => push.clone(),
+            None => Arc::new(rtk_broker::ProviderPush::new(false, false)),
+        };
+        let broker = BrokerBuilder::new(
+            primary,
+            authority,
+            evidence,
+            keys,
+            leases,
+            Arc::new(rtk_env::SystemClock),
+            self.tls(),
+            "127.0.0.1:0".parse().unwrap(),
+            rtk_broker::operator_statement(&operator()),
+            push,
+            self.path("kt.db"),
+        )
+        .limits(options.limits)
+        .rates(options.rates)
+        .trust(
+            options
+                .trust
+                .unwrap_or_else(|| vec![self.org.anchor.clone()]),
+        )
+        .allowed_origins(vec!["https://app.example".into()])
+        .restored(options.restored)
+        .postgres(postgres)
+        .start()
+        .await
+        .unwrap();
+        TestBroker {
+            addr: broker.local_addr(),
+            id: broker.broker_id(),
+            key: broker.verifying_key(),
+            kt_vrf: broker.kt_vrf_key(),
+            kt_log: broker.kt_log_key(),
+            report: broker.restore_report().clone(),
+            mode: broker.serving_mode(),
+            running: Box::new(broker),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WSS client
+// ---------------------------------------------------------------------------------------------
+
+pub type Tls = TlsStream<TcpStream>;
+
+pub async fn tls_connect(addr: SocketAddr, ca: &TestCa) -> Tls {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(ca.client_config()))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+pub fn exporter(tls: &Tls) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    tls.get_ref()
+        .1
+        .export_keying_material(&mut out, rtk_broker::EXPORTER_LABEL, None)
+        .unwrap();
+    out
+}
+
+pub fn offer() -> CapabilityOffer {
+    CapabilityOffer::local(rtk_proto::mandatory().map(|def| def.capability_id())).unwrap()
+}
+
+/// How a test session binds its proof to the TLS connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// The connection's real exporter.
+    Exporter,
+    /// Another value (a proof relayed from another connection).
+    Wrong,
+    /// No exporter at all.
+    None,
+}
+
+/// A WSS client with an established session.
+pub struct Client {
+    ws: WebSocketStream<Tls>,
+    pub id: Identity,
+    pub session: SessionId,
+    session_key: SigningKey,
+    batch: u64,
+    corr: u64,
+    inbox: VecDeque<Frame>,
+}
+
+impl Client {
+    /// Connect and establish a session, panicking on refusal.
+    pub async fn connect(addr: SocketAddr, ca: &TestCa, id: &Identity) -> Client {
+        Self::establish(addr, ca, id, Binding::Exporter)
+            .await
+            .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+    }
+
+    /// Connect and try to establish a session; the refusal's outcome on failure.
+    pub async fn establish(
+        addr: SocketAddr,
+        ca: &TestCa,
+        id: &Identity,
+        binding: Binding,
+    ) -> Result<Client, Outcome> {
+        let tls = tls_connect(addr, ca).await;
+        let bound = match binding {
+            Binding::Exporter => Some(exporter(&tls)),
+            Binding::Wrong => Some([7; 32]),
+            Binding::None => None,
+        };
+        let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
+            .await
+            .unwrap();
+        let session_key = SigningKey::generate(&mut OsRng, KeyClass::Session);
+        let hello = ClientHello {
+            device: id.device,
+            session_key: session_key.verifying_key(),
+            nonce: rtk_crypto::sha256(&random16()),
+            offer: offer(),
+        };
+        send_frame(&mut ws, &Frame::wrap(1, &hello).unwrap()).await;
+        let reply = recv_frame(&mut ws)
+            .await
+            .ok_or(Outcome::TargetUnavailable)?;
+        let challenge: Signed<BrokerChallenge> = open_or_refusal(&reply)?;
+        challenge.statement.check(&hello).unwrap();
+        let proof = SessionProof {
+            device: id.device,
+            session: challenge.statement.session,
+            session_key: session_key.verifying_key(),
+            transcript: rtk_proto::transcript(&hello, &challenge).unwrap(),
+            tls_exporter: bound,
+            expires: FAR,
+        };
+        let prove = SessionProve {
+            proof: Signed::sign(proof, &id.key).unwrap(),
+            certificate: id.certificate.clone(),
+            credential: id.credential.clone(),
+        };
+        send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
+        let reply = recv_frame(&mut ws)
+            .await
+            .ok_or(Outcome::TargetUnavailable)?;
+        let ready: SessionReady = open_or_refusal(&reply)?;
+        Ok(Client {
+            ws,
+            id: id.clone(),
+            session: ready.session,
+            session_key,
+            batch: 0,
+            corr: 100,
+            inbox: VecDeque::new(),
+        })
+    }
+
+    /// The bytes of a session-key-signed batch carrying `frames` (the next batch number).
+    pub fn batch(&mut self, frames: Vec<Frame>) -> Vec<u8> {
+        self.batch += 1;
+        self.batch_numbered(self.batch, frames, None)
+    }
+
+    /// A batch with an explicit number, signed by `key` (the session key when `None`).
+    pub fn batch_numbered(
+        &self,
+        batch: u64,
+        frames: Vec<Frame>,
+        key: Option<&SigningKey>,
+    ) -> Vec<u8> {
+        let batch = FrameBatch {
+            session: self.session,
+            batch,
+            frames,
+        };
+        let key = key.unwrap_or(&self.session_key);
+        rtk_codec::to_vec(&Signed::sign(batch, key).unwrap()).unwrap()
+    }
+
+    /// Send raw bytes as one binary WebSocket message.
+    pub async fn send_raw(&mut self, bytes: Vec<u8>) {
+        self.ws.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+
+    /// Wrap `body` in a frame with a fresh correlation.
+    pub fn frame<B: FrameBody>(&mut self, body: &B) -> Frame {
+        self.corr += 1;
+        Frame::wrap(self.corr, body).unwrap()
+    }
+
+    /// Send `body` and wait for its response, panicking if the connection ends first.
+    pub async fn call<B: FrameBody>(&mut self, body: &B) -> Frame {
+        self.try_call(body)
+            .await
+            .expect("the connection ended before the response")
+    }
+
+    /// Send `body` and wait for its response; `None` if the connection ends first.
+    pub async fn try_call<B: FrameBody>(&mut self, body: &B) -> Option<Frame> {
+        let frame = self.frame(body);
+        let corr = frame.corr;
+        let bytes = self.batch(vec![frame]);
+        if self.ws.send(Message::Binary(bytes.into())).await.is_err() {
+            return None;
+        }
+        self.response(corr).await
+    }
+
+    /// Send several frames in one batch; their correlations, in order.
+    pub async fn send_frames(&mut self, frames: Vec<Frame>) -> Vec<u64> {
+        let corrs = frames.iter().map(|frame| frame.corr).collect();
+        let bytes = self.batch(frames);
+        self.send_raw(bytes).await;
+        corrs
+    }
+
+    /// The response with `corr`, keeping other frames for later; `None` if the connection
+    /// ends first.
+    pub async fn response(&mut self, corr: u64) -> Option<Frame> {
+        if let Some(i) = self.inbox.iter().position(|frame| frame.corr == corr) {
+            return self.inbox.remove(i);
+        }
+        loop {
+            let frame = tokio::time::timeout(WAIT, recv_frame(&mut self.ws))
+                .await
+                .expect("a response within the wait")?;
+            if frame.corr == corr {
+                return Some(frame);
+            }
+            self.inbox.push_back(frame);
+        }
+    }
+
+    /// The next unsolicited frame (a delivery, a forwarded receipt, a close) within `wait`.
+    pub async fn next(&mut self, wait: Duration) -> Option<Frame> {
+        if let Some(i) = self.inbox.iter().position(|frame| frame.corr == 0) {
+            return self.inbox.remove(i);
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = tokio::time::timeout(remaining, recv_frame(&mut self.ws))
+                .await
+                .ok()
+                .flatten()?;
+            if frame.corr == 0 {
+                return Some(frame);
+            }
+            self.inbox.push_back(frame);
+        }
+    }
+
+    /// Wait for the broker to end the session: the reason it gave (`session.close` or a
+    /// refusal), `Some(None)` if it closed without one, `None` if still open after `wait`.
+    pub async fn ended(&mut self, wait: Duration) -> Option<Option<Outcome>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut reason = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, self.ws.next()).await {
+                Err(_) => return None,
+                Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => return Some(reason),
+                Ok(Some(Ok(Message::Binary(bytes)))) => {
+                    if let Ok(frame) = Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN) {
+                        if let Ok(close) = frame.open::<rtk_proto::SessionClose>() {
+                            reason = close.reason;
+                        } else if let Ok(refused) = frame.open::<rtk_proto::Refused>() {
+                            reason = Some(refused.outcome);
+                        }
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
+    /// Close the connection cleanly and wait for the broker to finish the close handshake (it
+    /// ends the session before answering).
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+        let _ = tokio::time::timeout(WAIT, async {
+            while let Some(Ok(_)) = self.ws.next().await {}
+        })
+        .await;
+    }
+}
+
+pub async fn send_frame<S>(ws: &mut WebSocketStream<S>, frame: &Frame)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    ws.send(Message::Binary(frame.encode().unwrap().into()))
+        .await
+        .unwrap();
+}
+
+pub async fn recv_frame<S>(ws: &mut WebSocketStream<S>) -> Option<Frame>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        match ws.next().await? {
+            Ok(Message::Binary(bytes)) => {
+                return Some(Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN).unwrap());
+            }
+            Ok(Message::Close(_)) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Open a response as `B`, or return the refusal's outcome.
+pub fn open_or_refusal<B: FrameBody>(frame: &Frame) -> Result<B, Outcome> {
+    if let Ok(body) = frame.open::<B>() {
+        return Ok(body);
+    }
+    if let Ok(refused) = frame.open::<rtk_proto::Refused>() {
+        return Err(refused.outcome);
+    }
+    if frame.open::<rtk_proto::Overloaded>().is_ok() {
+        return Err(Outcome::Overloaded);
+    }
+    panic!("unexpected frame {} {}", frame.cap, frame.op);
+}
+
+/// The outcome a response refused with.
+pub fn refused(frame: &Frame) -> Outcome {
+    if let Ok(refused) = frame.open::<rtk_proto::Refused>() {
+        return refused.outcome;
+    }
+    if frame.open::<rtk_proto::Overloaded>().is_ok() {
+        return Outcome::Overloaded;
+    }
+    panic!("expected a refusal, got {} {}", frame.cap, frame.op);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deliveries
+// ---------------------------------------------------------------------------------------------
+
+/// One delivered item of a space log.
+#[derive(Clone, Debug)]
+pub enum Item {
+    Message(Deliver),
+    Welcome(WelcomeDeliver),
+    Notice(NoticeDeliver),
+}
+
+impl Item {
+    pub fn from_frame(frame: &Frame) -> Option<Item> {
+        if let Ok(deliver) = frame.open::<Deliver>() {
+            return Some(Item::Message(deliver));
+        }
+        if let Ok(welcome) = frame.open::<WelcomeDeliver>() {
+            return Some(Item::Welcome(welcome));
+        }
+        frame.open::<NoticeDeliver>().ok().map(Item::Notice)
+    }
+
+    pub fn annotation(&self) -> &SignedAnnotation {
+        match self {
+            Item::Message(deliver) => &deliver.annotation,
+            Item::Welcome(welcome) => &welcome.annotation,
+            Item::Notice(notice) => &notice.annotation,
+        }
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.annotation().statement.seq.0
+    }
+
+    pub fn space(&self) -> SpaceId {
+        self.annotation().statement.space
+    }
+
+    /// A message's payload (the opaque bytes after the MLS framing).
+    pub fn body(&self) -> Option<Vec<u8>> {
+        match self {
+            Item::Message(deliver) => Some(mls_payload(&deliver.mls)),
+            _ => None,
+        }
+    }
+}
+
+/// Collect delivered items until `count` arrive or `wait` passes.
+pub async fn items(client: &mut Client, count: usize, wait: Duration) -> Vec<Item> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut out = Vec::new();
+    while out.len() < count {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(frame) = client.next(remaining).await else {
+            break;
+        };
+        if let Some(item) = Item::from_frame(&frame) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Collect delivered items until one at `seq` or later arrives (or `wait` passes).
+pub async fn items_through(client: &mut Client, seq: u64, wait: Duration) -> Vec<Item> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut out: Vec<Item> = Vec::new();
+    while out.last().is_none_or(|item| item.seq() < seq) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(frame) = client.next(remaining).await else {
+            break;
+        };
+        if let Some(item) = Item::from_frame(&frame) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Check every annotation's signature and that the items are exactly `seqs`, in order.
+pub fn assert_seqs(items: &[Item], broker: &VerifyingKey, seqs: &[u64]) {
+    for item in items {
+        item.annotation()
+            .verify(broker)
+            .expect("a broker-signed annotation");
+    }
+    let got: Vec<u64> = items.iter().map(Item::seq).collect();
+    assert_eq!(got, seqs, "delivered sequence numbers");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headers and MLS framing
+// ---------------------------------------------------------------------------------------------
+
+/// An `MLSMessage` carrying a `PrivateMessage` (RFC 9420 §6.3), framed exactly; the payload
+/// stands in for the ciphertext, which the broker never opens.
+pub fn mls_private(
+    space: SpaceId,
+    epoch: u64,
+    content_type: u8,
+    aad: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&2u16.to_be_bytes());
+    vector(&mut out, space.as_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.push(content_type);
+    vector(&mut out, aad);
+    vector(&mut out, &[7u8; 12]);
+    vector(&mut out, payload);
+    out
+}
+
+/// The payload [`mls_private`] framed.
+pub fn mls_payload(mls: &[u8]) -> Vec<u8> {
+    fn take(rest: &mut &[u8]) -> Vec<u8> {
+        let (len, prefix) = match rest[0] >> 6 {
+            0 => (usize::from(rest[0]), 1),
+            1 => (
+                usize::from(u16::from_be_bytes([rest[0] & 0x3f, rest[1]])),
+                2,
+            ),
+            _ => (
+                u32::from_be_bytes([rest[0] & 0x3f, rest[1], rest[2], rest[3]]) as usize,
+                4,
+            ),
+        };
+        let value = rest[prefix..prefix + len].to_vec();
+        *rest = &rest[prefix + len..];
+        value
+    }
+    let mut rest = &mls[4..];
+    take(&mut rest); // group ID
+    rest = &rest[9..]; // epoch and content type
+    take(&mut rest); // authenticated data
+    take(&mut rest); // encrypted sender data
+    take(&mut rest)
+}
+
+/// An `MLSMessage` carrying a Welcome (opaque after its framing).
+pub fn mls_welcome() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&[9u8; 64]);
+    out
+}
+
+fn vector(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = bytes.len();
+    if len < 0x40 {
+        out.push(len as u8);
+    } else if len < 0x4000 {
+        out.extend_from_slice(&((len as u16) | 0x4000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&((len as u32) | 0x8000_0000).to_be_bytes());
+    }
+    out.extend_from_slice(bytes);
+}
+
+/// What a header carries beyond its defaults.
+#[derive(Clone, Debug)]
+pub struct Spec {
+    pub kind: Kind,
+    pub op_class: OpClass,
+    pub request: RequestId,
+    pub parent: Option<(RequestId, AncestryDigest, u32)>,
+    pub idempotency: [u8; 16],
+    pub policy_generation: Generation,
+    pub wake: WakeLevel,
+    pub targets: BTreeSet<PrincipalId>,
+    pub audience: Audience,
+    pub claim: Option<(StateChange, Generation)>,
+    pub effect_class: Option<EffectClass>,
+}
+
+impl Spec {
+    /// A text message to the thread's subscribers.
+    pub fn text() -> Self {
+        Self {
+            kind: Kind::Text,
+            op_class: OpClass::Inform,
+            request: RequestId::from_bytes(random16()),
+            parent: None,
+            idempotency: random16(),
+            policy_generation: Generation(1),
+            wake: WakeLevel::None,
+            targets: BTreeSet::new(),
+            audience: Audience::ThreadSubscribers,
+            claim: None,
+            effect_class: None,
+        }
+    }
+
+    /// A root request of effect class `class`.
+    pub fn request(class: EffectClass) -> Self {
+        Self {
+            kind: Kind::Request,
+            op_class: OpClass::Act,
+            effect_class: Some(class),
+            ..Self::text()
+        }
+    }
+
+    /// A state change of request `request` (a claim, renewal, completion).
+    pub fn claim(request: RequestId, change: StateChange, generation: Generation) -> Self {
+        Self {
+            kind: Kind::Progress,
+            request,
+            claim: Some((change, generation)),
+            ..Self::text()
+        }
+    }
+
+    /// Ask for a wake of `level` for `targets`.
+    pub fn wake(
+        mut self,
+        level: WakeLevel,
+        targets: impl IntoIterator<Item = PrincipalId>,
+    ) -> Self {
+        self.wake = level;
+        self.targets = targets.into_iter().collect();
+        self
+    }
+}
+
+/// A signed header for a message whose content is `body` (the commitment covers it).
+pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> SignedHeader {
+    let (parent_request, ancestry_digest, hop_count) = match spec.parent {
+        None => (None, AncestryDigest::root(&space, &spec.request), 0),
+        Some((parent, digest, hops)) => (
+            Some(parent),
+            AncestryDigest::child(&digest, &spec.request),
+            hops + 1,
+        ),
+    };
+    let header = PublicHeader {
+        space,
+        thread: ThreadId::from_bytes([3; 16]),
+        sender_device: id.device,
+        kind: spec.kind.clone(),
+        op_class: spec.op_class,
+        request_id: spec.request,
+        parent_request,
+        ancestry_digest,
+        hop_count,
+        claimed_state_change: spec.claim.map(|(change, _)| change),
+        claim_generation: spec
+            .claim
+            .map_or(Generation(0), |(_, generation)| generation),
+        size_bucket: SizeBucket(256),
+        audience: spec.audience.clone(),
+        wake_requested: spec.wake,
+        wake_targets: spec.targets.clone(),
+        budget_claim: None,
+        burn_class: HeaderBurnClass::default(),
+        retention_class: RetentionClass::default(),
+        effect_class: spec.effect_class,
+        idempotency_key: IdempotencyKey(spec.idempotency),
+        content_commitment: ContentCommitment(rtk_crypto::sha256(body)),
+        policy_generation: spec.policy_generation,
+        capability_ref: None,
+        prev_link: ChainLink::GENESIS,
+    };
+    Signed::sign(header, &id.key).unwrap()
+}
+
+/// A message whose MLS framing authenticates its signed header as AAD.
+pub fn message(id: &Identity, space: SpaceId, epoch: u64, spec: &Spec, body: &[u8]) -> SendMessage {
+    let header = header(id, space, spec, body);
+    let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
+    SendMessage {
+        header,
+        mls,
+        device_generation: 1,
+    }
+}
+
+/// A commit at `epoch` adding `adds` and removing `removes`.
+pub fn commit(
+    id: &Identity,
+    space: SpaceId,
+    epoch: u64,
+    policy_generation: Generation,
+    adds: &[&Identity],
+    removes: &[DeviceId],
+) -> MembershipCommit {
+    let spec = Spec {
+        kind: Kind::Control,
+        op_class: OpClass::Membership,
+        policy_generation,
+        ..Spec::text()
+    };
+    let header = header(id, space, &spec, b"commit");
+    let mls = mls_private(space, epoch, 3, &header.aad().unwrap(), b"commit");
+    MembershipCommit {
+        header,
+        mls,
+        adds: adds.iter().map(|id| id.certificate.clone()).collect(),
+        removes: removes.to_vec(),
+        welcome: if adds.is_empty() {
+            Vec::new()
+        } else {
+            mls_welcome()
+        },
+    }
+}
+
+/// Create a private space owned by the client's principal; its ID.
+pub async fn create_space(client: &mut Client) -> SpaceId {
+    let space = SpaceId::from_bytes(random16());
+    let policy = SpacePolicy::new_private(client.id.principal);
+    let reply = client
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<SpaceCreated>(&reply).unwrap();
+    space
+}
+
+/// The owner adds `members` with a commit at `epoch`; the commit's sequence number.
+pub async fn add_members(
+    owner: &mut Client,
+    space: SpaceId,
+    epoch: u64,
+    members: &[&Identity],
+) -> u64 {
+    let commit = commit(&owner.id, space, epoch, Generation(1), members, &[]);
+    let reply = owner.call(&commit).await;
+    let accepted = open_or_refusal::<SendAccepted>(&reply).unwrap();
+    accepted.annotation.statement.seq.0
+}
+
+/// Send a text message at `epoch`; its acceptance.
+pub async fn send_text(
+    client: &mut Client,
+    space: SpaceId,
+    epoch: u64,
+    body: &[u8],
+) -> SendAccepted {
+    let message = message(&client.id, space, epoch, &Spec::text(), body);
+    let reply = client.call(&message).await;
+    open_or_refusal::<SendAccepted>(&reply).unwrap()
+}
+
+/// Subscribe the client to `space` after `after`.
+pub async fn resume(client: &mut Client, space: SpaceId, after: u64) {
+    let reply = client
+        .call(&SessionResume {
+            cursors: vec![Cursor {
+                space,
+                after: Seq(after),
+            }],
+        })
+        .await;
+    open_or_refusal::<Accepted>(&reply).unwrap();
+}
+
+/// A space created by `owner` with `members` added at epoch 0 (so it is at epoch 1), every
+/// client subscribed from the start and drained through the commit. Returns the space and the
+/// commit's sequence number.
+pub async fn space_with(owner: &mut Client, members: &mut [&mut Client]) -> (SpaceId, u64) {
+    let space = create_space(owner).await;
+    let ids: Vec<Identity> = members.iter().map(|client| client.id.clone()).collect();
+    let refs: Vec<&Identity> = ids.iter().collect();
+    let added = add_members(owner, space, 0, &refs).await;
+    resume(owner, space, 0).await;
+    let owned = items_through(owner, added, WAIT).await;
+    assert_eq!(owned.last().map(Item::seq), Some(added));
+    for member in members.iter_mut() {
+        resume(member, space, 0).await;
+        let got = items_through(member, added, WAIT).await;
+        assert!(
+            matches!(got.as_slice(), [Item::Welcome(_)]),
+            "an added member's first item is its Welcome: {got:?}"
+        );
+    }
+    (space, added)
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTPS client
+// ---------------------------------------------------------------------------------------------
+
+type Sender = hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>;
+
+/// A response: status, headers and body.
+pub struct Reply {
+    pub status: u16,
+    pub headers: http::HeaderMap,
+    pub body: Vec<u8>,
+}
+
+/// The HTTPS bindings: hello and prove on one connection, then proof-carrying requests.
+pub struct Https {
+    addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    pub session: Option<SessionId>,
+    session_key: SigningKey,
+}
+
+impl Https {
+    pub fn new(addr: SocketAddr, ca: &TestCa) -> Self {
+        Self {
+            addr,
+            config: Arc::new(ca.client_config()),
+            session: None,
+            session_key: SigningKey::generate(&mut OsRng, KeyClass::Session),
+        }
+    }
+
+    async fn connection(&self) -> (Sender, [u8; 32]) {
+        let tcp = TcpStream::connect(self.addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(self.config.clone())
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        let bound = exporter(&tls);
+        let (sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (sender, bound)
+    }
+
+    /// One request on a new connection.
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+        headers: &[(&str, String)],
+    ) -> Reply {
+        let (mut sender, _) = self.connection().await;
+        send(&mut sender, method, path, body, headers).await
+    }
+
+    /// Establish a session: hello and prove travel on one connection, whose exporter the proof
+    /// binds.
+    pub async fn establish(&mut self, id: &Identity) -> Result<SessionId, Outcome> {
+        let (mut sender, bound) = self.connection().await;
+        let hello = ClientHello {
+            device: id.device,
+            session_key: self.session_key.verifying_key(),
+            nonce: rtk_crypto::sha256(&random16()),
+            offer: offer(),
+        };
+        let reply = send(
+            &mut sender,
+            "POST",
+            "/v1/session/hello",
+            Frame::wrap(1, &hello).unwrap().encode().unwrap(),
+            &[],
+        )
+        .await;
+        let frame = Frame::decode(&reply.body, rtk_proto::MAX_FRAME_LEN).unwrap();
+        let challenge: Signed<BrokerChallenge> = open_or_refusal(&frame)?;
+        let proof = SessionProof {
+            device: id.device,
+            session: challenge.statement.session,
+            session_key: self.session_key.verifying_key(),
+            transcript: rtk_proto::transcript(&hello, &challenge).unwrap(),
+            tls_exporter: Some(bound),
+            expires: FAR,
+        };
+        let prove = SessionProve {
+            proof: Signed::sign(proof, &id.key).unwrap(),
+            certificate: id.certificate.clone(),
+            credential: id.credential.clone(),
+        };
+        let reply = send(
+            &mut sender,
+            "POST",
+            "/v1/session/prove",
+            Frame::wrap(2, &prove).unwrap().encode().unwrap(),
+            &[],
+        )
+        .await;
+        let frame = Frame::decode(&reply.body, rtk_proto::MAX_FRAME_LEN).unwrap();
+        let ready: SessionReady = open_or_refusal(&frame)?;
+        self.session = Some(ready.session);
+        Ok(ready.session)
+    }
+
+    /// The `rtk-proof` header value for a request.
+    pub fn proof(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        at: Timestamp,
+        nonce: [u8; 16],
+    ) -> String {
+        let proof = HttpRequestProof {
+            session: self.session.expect("an established session"),
+            method: method.into(),
+            path: path.into(),
+            body_hash: rtk_crypto::sha256(body),
+            timestamp: at,
+            nonce,
+        };
+        let signed = Signed::sign(proof, &self.session_key).unwrap();
+        data_encoding::BASE64URL_NOPAD.encode(&rtk_codec::to_vec(&signed).unwrap())
+    }
+
+    /// A proof-carrying request.
+    pub async fn authed(&self, method: &str, path: &str, body: Vec<u8>) -> Reply {
+        let proof = self.proof(method, path, &body, now(), random16());
+        self.request(method, path, body, &[(rtk_broker::PROOF_HEADER, proof)])
+            .await
+    }
+
+    /// POST frames to `/v1/frames`; the response frames.
+    pub async fn frames(&self, frames: Vec<Frame>) -> Vec<Frame> {
+        let reply = self
+            .authed("POST", "/v1/frames", rtk_codec::to_vec(&frames).unwrap())
+            .await;
+        assert_eq!(
+            reply.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        rtk_codec::from_slice::<Vec<Frame>>(&reply.body).unwrap()
+    }
+
+    /// One long-poll.
+    pub async fn poll(&self, wait_ms: u64) -> Vec<Frame> {
+        let reply = self
+            .authed("GET", &format!("/v1/poll?wait_ms={wait_ms}"), Vec::new())
+            .await;
+        assert_eq!(
+            reply.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        rtk_codec::from_slice::<Vec<Frame>>(&reply.body).unwrap()
+    }
+
+    /// Open the server-sent event stream; its frames arrive on the returned channel.
+    pub async fn events(&self) -> tokio::sync::mpsc::Receiver<Frame> {
+        let (mut sender, _) = self.connection().await;
+        let proof = self.proof("GET", "/v1/events", &[], now(), random16());
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("/v1/events")
+            .header("host", "localhost")
+            .header(rtk_broker::PROOF_HEADER, proof)
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "text/event-stream"
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(1024);
+        let mut body = response.into_body();
+        tokio::spawn(async move {
+            let _sender = sender;
+            let mut buffer = String::new();
+            while let Some(Ok(frame)) = http_body_util::BodyExt::frame(&mut body).await {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                buffer.push_str(&String::from_utf8_lossy(&data));
+                while let Some(end) = buffer.find("\n\n") {
+                    let event: String = buffer.drain(..end + 2).collect();
+                    if let Some(payload) = event.strip_prefix("data: ") {
+                        let bytes = data_encoding::BASE64URL_NOPAD
+                            .decode(payload.trim().as_bytes())
+                            .unwrap();
+                        let frame = Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN).unwrap();
+                        if tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    }
+}
+
+async fn send(
+    sender: &mut Sender,
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+    headers: &[(&str, String)],
+) -> Reply {
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost");
+    for (name, value) in headers {
+        builder = builder.header(*name, value.as_str());
+    }
+    let request = builder
+        .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Broker processes
+// ---------------------------------------------------------------------------------------------
+
+/// Write a broker configuration (and the files it names) into `state`, over this world's
+/// stores; `extra` is appended verbatim. Returns the configuration's path.
+pub fn write_config(env: &Env, state: &Path, extra: &str) -> PathBuf {
+    std::fs::create_dir_all(state).unwrap();
+    std::fs::write(state.join("cert.pem"), env.cert.cert_pem()).unwrap();
+    private_file(&state.join("key.pem"), env.cert.key_pem().as_bytes());
+    std::fs::write(state.join("ca.pem"), env.ca.cert_pem()).unwrap();
+    std::fs::write(
+        state.join("org.rce"),
+        rtk_codec::to_vec(&env.org.anchor).unwrap(),
+    )
+    .unwrap();
+    let stores = match env.backend {
+        Backend::Sqlite => {
+            let dir = env.dir.path().display();
+            format!(
+                "[store]\nbackend = \"sqlite\"\npath = \"{dir}/primary.db\"\n\
+                 [journal.authority]\nbackend = \"sqlite\"\npath = \"{dir}/authority.db\"\n\
+                 [journal.evidence]\nbackend = \"sqlite\"\npath = \"{dir}/evidence.db\"\n"
+            )
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            format!(
+                "[store]\nbackend = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\n\
+                 [journal.authority]\nbackend = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\n\
+                 [journal.evidence]\nbackend = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\n",
+                pg.conninfo(&pg.primary),
+                pg.conninfo(&pg.authority),
+                pg.conninfo(&pg.evidence)
+            )
+        }
+    };
+    let text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n\
+         [state]\ndir = \"{state}\"\n\
+         {stores}\
+         [trust]\nanchors = [\"org.rce\"]\n\
+         [operator]\noperator = \"Example Operator\"\njurisdiction = \"EU\"\n\
+         client_ip_retention = \"7 days\"\nsession_log_retention = \"7 days\"\n\
+         audit_log_retention = \"1 year\"\ndelivery_record_retention = \"30 days\"\n\
+         link_webhook_log_retention = \"30 days\"\njoin_request_retention = \"14 days\"\n\
+         call_metadata_retention = \"7 days\"\nat_rest_encryption = \"LUKS2\"\n\
+         backup_retention_days = 30\nlegal_demand_policy = \"published\"\n\
+         transparency_report_cadence = \"yearly\"\n\
+         [limits]\ncompute_threads = 2\n\
+         {extra}\n",
+        state = state.display(),
+    );
+    let path = state.join("broker.toml");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// A broker process.
+pub struct Process {
+    pub child: tokio::process::Child,
+    pub addr: SocketAddr,
+    pub mode: String,
+    /// The lines it printed after its listening line (evidence gaps).
+    pub lines: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Process {
+    /// Start `rtk-broker` on `config` (without core dumps, since some runs crash on purpose)
+    /// and wait for its listening line.
+    pub async fn spawn(config: &Path, failpoints: Option<&str>, restore: bool) -> Process {
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("ulimit -c 0; exec \"$0\" \"$@\"")
+            .arg(env!("CARGO_BIN_EXE_rtk-broker"));
+        if restore {
+            command.arg("--restore");
+        }
+        command
+            .arg(config)
+            .env("RUST_LOG", "warn")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
+        match failpoints {
+            Some(spec) => command.env("RTK_FAILPOINTS", spec),
+            None => command.env_remove("RTK_FAILPOINTS"),
+        };
+        let mut child = command.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let (addr, mode) = tokio::time::timeout(Duration::from_secs(120), async {
+            use tokio::io::AsyncBufReadExt;
+            loop {
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).await.unwrap();
+                assert_ne!(read, 0, "the broker exited before listening");
+                if let Some(rest) = line.trim().strip_prefix("rtk-broker listening on ") {
+                    let (addr, mode) = rest.split_once(" mode ").unwrap();
+                    return (addr.parse::<SocketAddr>().unwrap(), mode.to_owned());
+                }
+            }
+        })
+        .await
+        .expect("the broker listens within the wait");
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = lines.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                collected.lock().unwrap().push(line.trim().to_owned());
+                line.clear();
+            }
+        });
+        Process {
+            child,
+            addr,
+            mode,
+            lines,
+        }
+    }
+
+    /// Wait for the process to exit; its status.
+    pub async fn exit(&mut self) -> std::process::ExitStatus {
+        tokio::time::timeout(WAIT, self.child.wait())
+            .await
+            .expect("the broker exits within the wait")
+            .unwrap()
+    }
+
+    /// Stop it with SIGINT (its orderly shutdown) and wait for it to exit.
+    pub async fn stop(mut self) {
+        self.signal("INT");
+        let status = self.exit().await;
+        assert!(status.success(), "orderly shutdown: {status:?}");
+    }
+
+    /// Send a signal by its `kill -s` name.
+    pub fn signal(&self, name: &str) {
+        let pid = self.child.id().expect("the broker is running");
+        let status = std::process::Command::new("kill")
+            .args(["-s", name, &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -s {name} {pid}");
+    }
+}

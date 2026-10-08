@@ -59,9 +59,12 @@ rtk-testkit.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 tempfile.workspace = true
-rusqlite.workspace = true
-tokio-postgres.workspace = true
-deadpool-postgres.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+
+# The scenario tests run every case on SQLite and on PostgreSQL.
+[[test]]
+name = "delivery"
+required-features = ["postgres"]
 
 [lints]
 workspace = true
