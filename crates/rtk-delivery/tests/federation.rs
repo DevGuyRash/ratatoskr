@@ -147,6 +147,50 @@ fn succession_wire_roundtrip_and_bound() {
     );
     assert!(decode_succession(&vec![0; 65537]).is_err());
 }
+
+#[test]
+fn endpoints_reject_lower_generation_stamps_after_verified_succession() {
+    let (statement, votes, policy) = setup();
+    let mut view = SequencerView::new(s(1), Generation(1), BrokerId([1; 32]));
+    view.succeed(&statement, &votes, &policy).unwrap();
+    let accepted = SequenceStamp {
+        generation: view.generation(),
+        seq: Seq(8),
+    };
+    assert!(valid_stamp(
+        Some(SequenceStamp {
+            generation: Generation(1),
+            seq: Seq(10)
+        }),
+        accepted,
+        view.anchor()
+    ));
+    // A high sequence number cannot revive the deposed sequencer after an anchor rewind.
+    for seq in [Seq(1), Seq(9), Seq(u64::MAX)] {
+        let stale = SequenceStamp {
+            generation: Generation(1),
+            seq,
+        };
+        assert_eq!(
+            accept_generation(view.generation(), stale.generation)
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "fenced"
+        );
+        assert!(!valid_stamp(Some(accepted), stale, view.anchor()));
+        assert!(!view.accepts(BrokerId([1; 32]), stale.generation));
+    }
+    accept_generation(view.generation(), Generation(2)).unwrap();
+    assert!(valid_stamp(
+        Some(accepted),
+        SequenceStamp {
+            generation: Generation(2),
+            seq: Seq(9)
+        },
+        view.anchor()
+    ));
+}
 proptest::proptest! {
  #[test]
  fn succession_decoder_is_bounded_and_canonical(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..4096)) {

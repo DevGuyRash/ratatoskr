@@ -136,8 +136,11 @@ impl CommitRevealRound {
         digest: [u8; 32],
         now: Timestamp,
     ) -> Result<()> {
-        if self.phase != RevealPhase::Committing || now >= self.commit_deadline {
-            return Err(Outcome::ExpiredUndelivered.into());
+        if now >= self.commit_deadline {
+            return Err(Outcome::TimedOut.into());
+        }
+        if self.phase != RevealPhase::Committing {
+            return Err(Outcome::PolicyDenied.into());
         }
         if !self.participants.contains(&participant) {
             return Err(Outcome::PolicyDenied.into());

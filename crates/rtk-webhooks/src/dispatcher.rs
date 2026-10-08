@@ -1051,10 +1051,7 @@ impl Dispatcher {
         self.bind(job, registration)?;
         if job.expire(self.clock.now()) {
             self.save_job(job, host).await?;
-            return Err(Error::new(
-                Outcome::ExpiredUndelivered,
-                "lookup retry horizon",
-            ));
+            return Err(Error::new(Outcome::TimedOut, "lookup retry horizon"));
         }
         registration.may_deliver(self.clock.now())?;
         let Stance::E2 { lookup_url, .. } = &registration.config().stance else {

@@ -693,7 +693,7 @@ fn e2_negative_lookup_uses_declared_retention_from_the_first_attempt() {
                 .start_call(&ek, &checks(), end)
                 .unwrap_err()
                 .outcome(),
-            Outcome::ExpiredUndelivered
+            Outcome::OutcomeUnknown { reason: None }
         );
         for mut m in [machine, restored] {
             assert_eq!(

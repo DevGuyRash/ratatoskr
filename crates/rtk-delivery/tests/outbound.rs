@@ -51,13 +51,20 @@ fn machine(
     class: EffectClass,
     stance: E3Stance,
 ) -> (OutboundMachine, rtk_crypto::SigningKey, EffectKey) {
-    let key = signer(1);
-    let effect_key = EffectKey::from_bytes([1; 32]);
     let kind = if stance == E3Stance::AtLeastOnce {
         OutboundKind::BridgeChat
     } else {
         OutboundKind::EgressWebhook
     };
+    machine_of_kind(kind, class, stance)
+}
+fn machine_of_kind(
+    kind: OutboundKind,
+    class: EffectClass,
+    stance: E3Stance,
+) -> (OutboundMachine, rtk_crypto::SigningKey, EffectKey) {
+    let key = signer(1);
+    let effect_key = EffectKey::from_bytes([1; 32]);
     let mut m = OutboundMachine::new(kind, effect(1), r(1), contract(class, stance), t(1)).unwrap();
     m.authorize(authorize_egress(&auth()), t(1)).unwrap();
     let e = m
@@ -75,6 +82,73 @@ fn machine(
     m.journal_result(e.dedup_key().unwrap(), JournalResult::DurableApplied)
         .unwrap();
     (m, key, effect_key)
+}
+#[test]
+fn explicit_egress_and_chat_stances_govern_ambiguous_delivery() {
+    for (kind, stance, expected) in [
+        (
+            OutboundKind::EgressWebhook,
+            E3Stance::AtLeastOnce,
+            OutboundState::Queued,
+        ),
+        (
+            OutboundKind::BridgeChat,
+            E3Stance::AtMostOnce,
+            OutboundState::OutcomeUnknown,
+        ),
+    ] {
+        let (mut m, key, ek) = machine_of_kind(kind, EffectClass::E3, stance);
+        let first = m.start(&ek, &checks(), t(1)).unwrap();
+        m.first_byte_written(t(2)).unwrap();
+        let record = m.response(None, Some(Seq(3)), t(3)).unwrap();
+        let event = m
+            .record_outcome(
+                Signed::sign(record, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                t(3),
+            )
+            .unwrap();
+        m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        assert_eq!(m.state(), expected);
+        assert_eq!(m.event_id(), effect(1));
+        if stance == E3Stance::AtLeastOnce {
+            m.authorize(authorize_egress(&auth()), t(4)).unwrap();
+            let event = m
+                .prepare(
+                    attempt(&key, a(2), EffectClass::E3, true, BTreeSet::new()),
+                    &binding(&key, d(1)),
+                    &ek,
+                    "op",
+                    &[1u8],
+                    &r(1),
+                    &checks(),
+                    t(4),
+                )
+                .unwrap();
+            m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap();
+            assert_eq!(
+                m.start(&ek, &checks(), t(4)).unwrap().ext_key,
+                first.ext_key
+            );
+            assert_eq!(m.effect().duplicate_count(), 1);
+        } else {
+            assert_eq!(
+                m.authorize(authorize_egress(&auth()), t(4))
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+        }
+    }
+    let mut undeclared = declaration(EffectClass::E3, E3Stance::AtLeastOnce);
+    undeclared.duplicate_tolerant = false;
+    assert_eq!(
+        classify_operation(Some(undeclared)).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
 }
 #[test]
 fn egress_authorization_checks_all_domains_and_defers_stale_inputs() {
@@ -417,7 +491,36 @@ fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
                 .unwrap(),
             RetryDecision::Quarantine
         );
-        assert_eq!(m.state(), OutboundState::DeadLettered);
+        assert_eq!(m.state(), OutboundState::Quarantined);
+        assert_eq!(
+            m.quarantine(),
+            Some(&OutboundQuarantineEntry {
+                event_id: effect(1),
+                failed_attempts: m.failures(),
+                quarantined_at: now,
+            })
+        );
+        assert_eq!(
+            m.authorize(AuthorizationDecision::Authorized, now)
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(
+            m.redrive(
+                RedriveMode::Manual,
+                AuthorizationDecision::Authorized,
+                m.effect().classification(),
+                now
+            )
+            .unwrap_err()
+            .outcome(),
+            Outcome::PolicyDenied
+        );
+        let restored = OutboundMachine::restore(&m.snapshot().unwrap()).unwrap();
+        assert_eq!(restored.state(), OutboundState::Quarantined);
+        assert_eq!(restored.quarantine(), m.quarantine());
+        m.dead_letter_quarantine(now).unwrap();
     }
     for now in [
         first_dlq.saturating_add(defaults::REDRIVE_WINDOW),
@@ -432,7 +535,7 @@ fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
             )
             .unwrap_err()
             .outcome(),
-            Outcome::ExpiredUndelivered
+            Outcome::TimedOut
         );
     }
 }
@@ -526,7 +629,244 @@ fn outbound_retry_exposes_failures_and_next_attempt() {
         .schedule_retry(RetryPolicy::webhook(10, 10).unwrap(), t(2), &mut rng)
         .unwrap();
     assert!(matches!(decision, RetryDecision::RetryAt(_)));
-    assert!(m.next_attempt_at().is_some());
+    let due = m.next_attempt_at().unwrap();
+    assert!(due > t(2));
+    let before = m.snapshot().unwrap();
+    assert_eq!(
+        m.authorize(AuthorizationDecision::Authorized, t(due.as_millis() - 1))
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(m.snapshot().unwrap(), before);
+    assert_eq!(
+        m.authorize(AuthorizationDecision::Authorized, due).unwrap(),
+        OutboundState::Authorized
+    );
+}
+
+#[test]
+fn restored_holds_survive_recovery_lookup_and_late_journal_acknowledgements() {
+    for held in [OutboundState::Quarantined, OutboundState::DeadLettered] {
+        let (mut m, key, ek) = machine(EffectClass::E2, E3Stance::AtMostOnce);
+        let record = m.withhold(Outcome::PolicyInputStale, Seq(2), t(2)).unwrap();
+        let event = m
+            .record_outcome(
+                Signed::sign(record, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                t(2),
+            )
+            .unwrap();
+        m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        m.schedule_retry(
+            RetryPolicy::webhook(5, 1).unwrap(),
+            t(2),
+            &mut SeededRng::from_u64(1),
+        )
+        .unwrap();
+        if held == OutboundState::DeadLettered {
+            m.dead_letter_quarantine(t(2)).unwrap();
+            let before = m.snapshot().unwrap();
+            assert_eq!(
+                m.dead_letter_quarantine(t(2)).unwrap_err().outcome(),
+                Outcome::PolicyDenied
+            );
+            assert_eq!(m.snapshot().unwrap(), before);
+        }
+        let mut m = OutboundMachine::restore(&m.snapshot().unwrap()).unwrap();
+        let attempt = attempt(&key, a(1), EffectClass::E2, true, BTreeSet::new());
+        assert!(matches!(
+            m.recover(
+                attempt.record().clone(),
+                None,
+                &binding(&key, d(1)),
+                "op",
+                &[1u8],
+                &r(1),
+                true,
+                &ek
+            )
+            .unwrap(),
+            RecoveryAction::Lookup(_)
+        ));
+        assert_eq!(m.state(), held);
+        let mut negative = m.clone();
+        assert_eq!(
+            negative
+                .lookup_result(LookupResult::NotFound, true, t(3))
+                .unwrap(),
+            held
+        );
+        assert_eq!(negative.effect().state(), AttemptState::RetryReady);
+        assert_eq!(negative.state(), held);
+
+        let mut reconciled = m.clone();
+        let event = reconciled
+            .reconcile(
+                Signed::sign(
+                    ReconciliationRecord {
+                        attempt_id: a(1),
+                        effect_id: effect(1),
+                        request_id: r(1),
+                        resolution: Resolution::ConfirmedNotDone,
+                        reconciler: d(1),
+                        time: t(3),
+                        next_attempt_epoch: Some(1),
+                    },
+                    &key,
+                )
+                .unwrap(),
+                &binding(&key, d(1)),
+                ReconcilerDecision::Authorized,
+                t(3),
+            )
+            .unwrap();
+        assert_eq!(
+            reconciled
+                .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap(),
+            held
+        );
+        assert_eq!(reconciled.state(), held);
+        assert_eq!(reconciled.effect().state(), AttemptState::RetryReady);
+
+        let record = m
+            .record_lookup(LookupResult::Found, Some(Seq(3)), &checks(), t(3))
+            .unwrap();
+        assert_eq!(m.state(), held);
+        let event = m
+            .record_outcome(
+                Signed::sign(record, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                t(3),
+            )
+            .unwrap();
+        assert_eq!(m.state(), held);
+        // A durable positive result is terminal evidence, not permission to retry held work.
+        assert_eq!(
+            m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap(),
+            OutboundState::Acknowledged
+        );
+    }
+    let mut queued = OutboundMachine::new(
+        OutboundKind::EgressWebhook,
+        effect(1),
+        r(1),
+        contract(EffectClass::E2, E3Stance::AtMostOnce),
+        t(1),
+    )
+    .unwrap();
+    let before = queued.snapshot().unwrap();
+    assert_eq!(
+        queued.dead_letter_quarantine(t(1)).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(queued.snapshot().unwrap(), before);
+}
+
+#[test]
+fn moving_quarantine_to_dlq_preserves_recovered_unknown_effects() {
+    let (mut m, key, ek) = machine(EffectClass::E2, E3Stance::AtMostOnce);
+    let record = m.withhold(Outcome::PolicyInputStale, Seq(2), t(2)).unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(record, &key).unwrap(),
+            &binding(&key, d(1)),
+            &checks(),
+            t(2),
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    m.schedule_retry(
+        RetryPolicy::webhook(5, 1).unwrap(),
+        t(2),
+        &mut SeededRng::from_u64(1),
+    )
+    .unwrap();
+    m.recover(
+        attempt(&key, a(1), EffectClass::E2, true, BTreeSet::new())
+            .record()
+            .clone(),
+        None,
+        &binding(&key, d(1)),
+        "op",
+        &[1u8],
+        &r(1),
+        true,
+        &ek,
+    )
+    .unwrap();
+    m.dead_letter_quarantine(t(3)).unwrap();
+    let before = m.snapshot().unwrap();
+    assert_eq!(
+        m.redrive(
+            RedriveMode::Manual,
+            AuthorizationDecision::Authorized,
+            m.effect().classification(),
+            t(3)
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    assert_eq!(m.snapshot().unwrap(), before);
+    m.lookup_result(LookupResult::NotFound, true, t(3)).unwrap();
+    m.redrive(
+        RedriveMode::Manual,
+        AuthorizationDecision::Authorized,
+        m.effect().classification(),
+        t(3),
+    )
+    .unwrap();
+    assert_eq!(m.state(), OutboundState::Queued);
+}
+
+#[test]
+fn quarantined_outbound_redrive_expires_seven_days_after_quarantine() {
+    let (mut m, key, _) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    let quarantined_at = t(2);
+    let record = m
+        .withhold(Outcome::PolicyInputStale, Seq(2), quarantined_at)
+        .unwrap();
+    let event = m
+        .record_outcome(
+            Signed::sign(record, &key).unwrap(),
+            &binding(&key, d(1)),
+            &checks(),
+            quarantined_at,
+        )
+        .unwrap();
+    m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    m.schedule_retry(
+        RetryPolicy::webhook(5, 1).unwrap(),
+        quarantined_at,
+        &mut SeededRng::from_u64(1),
+    )
+    .unwrap();
+    for days in [6, 7, 400] {
+        let mut m = OutboundMachine::restore(&m.snapshot().unwrap()).unwrap();
+        let transferred_at = quarantined_at.saturating_add(DurationMs::from_days(days));
+        m.dead_letter_quarantine(transferred_at).unwrap();
+        assert_eq!(m.dead_lettered_at(), Some(quarantined_at));
+        let result = m.redrive(
+            RedriveMode::Manual,
+            AuthorizationDecision::Authorized,
+            m.effect().classification(),
+            transferred_at,
+        );
+        if days < 7 {
+            result.unwrap();
+            assert_eq!(m.state(), OutboundState::Queued);
+        } else {
+            assert_eq!(result.unwrap_err().outcome(), Outcome::TimedOut);
+        }
+    }
 }
 #[test]
 fn e2_and_duplicate_tolerant_variants_keep_event_id() {
@@ -596,8 +936,86 @@ fn redrive_window_and_unknown_e3_cannot_bypass_reconciler() {
         )
         .unwrap_err()
         .outcome(),
-        Outcome::ExpiredUndelivered
+        Outcome::TimedOut
     );
+}
+#[test]
+fn dead_letter_redrive_refuses_automatic_burn_authority_budget_and_consent() {
+    let class = contract(EffectClass::E3, E3Stance::AtMostOnce);
+    let mut machine =
+        OutboundMachine::new(OutboundKind::EgressWebhook, effect(1), r(1), class, t(1)).unwrap();
+    let now = t(1).saturating_add(defaults::RETRY_HORIZON);
+    assert!(machine.expire(now));
+    let before = machine.snapshot().unwrap();
+    assert_eq!(
+        machine
+            .redrive(
+                RedriveMode::Automatic,
+                AuthorizationDecision::Authorized,
+                class,
+                now
+            )
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
+    );
+    for (index, outcome) in [
+        Outcome::BurnedBeforeDelivery,
+        Outcome::PolicyDenied,
+        Outcome::BudgetDenied,
+        Outcome::DeclinedByRecipientPolicy,
+        Outcome::PolicyStaleSyncRequired,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut authorization = auth();
+        match index {
+            0 => authorization.burn = Err(outcome.clone()),
+            1 => authorization.authority = Err(outcome.clone()),
+            2 => authorization.budget = Err(outcome.clone()),
+            3 => authorization.author_consent = Err(outcome.clone()),
+            _ => authorization.burn = Err(outcome.clone()),
+        }
+        assert_eq!(
+            machine
+                .redrive(
+                    RedriveMode::Manual,
+                    authorize_egress(&authorization),
+                    class,
+                    now
+                )
+                .unwrap_err()
+                .outcome(),
+            outcome
+        );
+        assert_eq!(machine.snapshot().unwrap(), before);
+    }
+    assert_eq!(
+        machine
+            .redrive(
+                RedriveMode::Manual,
+                AuthorizationDecision::Authorized,
+                contract(EffectClass::E2, E3Stance::AtMostOnce),
+                now
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    machine
+        .redrive(RedriveMode::Manual, authorize_egress(&auth()), class, now)
+        .unwrap();
+    assert_eq!(machine.event_id(), effect(1));
+    assert_eq!(machine.state(), OutboundState::Queued);
+}
+
+proptest::proptest! {
+    #[test]
+    fn outbound_checkpoint_parser_is_bounded(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
+        let _ = OutboundMachine::restore(&bytes);
+    }
 }
 #[test]
 fn bridge_g1_to_g6_and_notify_hold_content_until_ledger_commit() {

@@ -469,7 +469,9 @@ impl EffectMachine {
                 now < at || now.saturating_since(at) >= self.contract.external_retention
             })
         {
-            return Err(Outcome::ExpiredUndelivered.into());
+            // Once the sink may have forgotten its key, another call can duplicate an earlier
+            // effect. Expiry proves neither non-delivery nor a retention burn.
+            return Err(unknown(false).into());
         }
         let permit = CallPermit {
             attempt_id: r.attempt_id,
