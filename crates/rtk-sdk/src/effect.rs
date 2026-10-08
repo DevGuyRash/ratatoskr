@@ -393,18 +393,40 @@ impl EffectRunner {
                 .await;
         }
 
-        // A journaled attempt without an outcome: the machine decides (§10.3 recovery).
-        if let Some(record) = log.record.clone() {
-            let action = machine.recover(
-                record,
-                None,
-                &binding,
-                &held.op,
-                &args,
-                &target_bytes,
-                true,
-                &effect_key,
-            )?;
+        // A journaled attempt without an outcome: this executor's own, or for a replacement
+        // executor the prior executor's sealed attempt copies. The machine decides (§10.3
+        // recovery, §10.4 takeover): E2 looks the outcome up by the same `ext_key`, E3
+        // `at-most-once` is `outcome-unknown` for the reconciler, never re-executed.
+        let mut prior = match log.record.clone() {
+            Some(record) => vec![record],
+            None => self.attempt_copies(log.effect).await?,
+        };
+        if !prior.is_empty() {
+            prior.sort_by_key(|record| record.statement.time);
+            let evidence_complete = !self.endpoint.resync_pending().await?;
+            let mut action = RecoveryAction::Reconcile;
+            for record in &prior {
+                let signer = self.binding(record.statement.executor).await?;
+                action = machine.recover(
+                    record.clone(),
+                    None,
+                    &signer,
+                    &held.op,
+                    &args,
+                    &target_bytes,
+                    evidence_complete,
+                    &effect_key,
+                )?;
+                if action == RecoveryAction::Contradicted {
+                    break;
+                }
+            }
+            if log.record.is_none() {
+                // Taken over: the prior attempt is the one an outcome is recorded against.
+                log.record = prior.last().cloned();
+                log.record_acked = true;
+                self.save(log.clone()).await?;
+            }
             return match action {
                 RecoveryAction::Lookup(ext_key) => {
                     self.lookup(client, &held, log, machine, ext_key, &effect_key, target)
@@ -776,6 +798,73 @@ impl EffectRunner {
         client.wait_accepted(id, WAIT).await?;
         let result = self.endpoint.sent_ref(id).await?;
         Ok(EffectOutcome::Done { response, result })
+    }
+
+    /// The signer binding of an executor device: this device, or a device whose key the
+    /// recorded device-set chain of its principal certifies.
+    async fn binding(&self, executor: rtk_types::DeviceId) -> Result<SignerBinding> {
+        if executor == self.endpoint.device() {
+            return Ok(SignerBinding {
+                device: executor,
+                key: self.endpoint.device_key(),
+            });
+        }
+        self.endpoint
+            .run(move |ctx| {
+                let principal = crate::facts::principal_of(ctx.tx, executor)
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                Ok(SignerBinding {
+                    device: executor,
+                    key: crate::facts::device_key(ctx.tx, ctx.now, principal, executor)?,
+                })
+            })
+            .await
+    }
+
+    /// The sealed attempt copies of `effect` this endpoint received (§10.3), each verified under
+    /// its executor's certified device key; an unverifiable copy is ignored.
+    async fn attempt_copies(&self, effect: EffectId) -> Result<Vec<Signed<AttemptRecord>>> {
+        let copies: Vec<Signed<AttemptRecord>> = self
+            .endpoint
+            .run(move |ctx| {
+                let all: Vec<(Vec<u8>, Signed<AttemptRecord>)> =
+                    ctx.tx.scan(kind::ATTEMPT_COPY, &[])?;
+                Ok(all
+                    .into_iter()
+                    .map(|(_, record)| record)
+                    .filter(|record| record.statement.effect_id == effect)
+                    .collect())
+            })
+            .await?;
+        let mut verified = Vec::new();
+        for copy in copies {
+            let Ok(signer) = self.binding(copy.statement.executor).await else {
+                continue;
+            };
+            if copy.verify(&signer.key).is_ok() {
+                verified.push(copy);
+            }
+        }
+        Ok(verified)
+    }
+
+    /// Every attempt this endpoint knows for the request's effect: its local attempt log and
+    /// the sealed attempt copies other executors sent into the space (§10.3).
+    pub async fn known_attempts(&self, request: RequestId) -> Result<Vec<AttemptId>> {
+        let held = self.request_record(request).await?;
+        let effect = rtk_crypto::effect_id(&held.space, &request, b"");
+        let mut known: Vec<AttemptId> = self
+            .attempt_copies(effect)
+            .await?
+            .into_iter()
+            .map(|record| record.statement.attempt_id)
+            .collect();
+        if let Ok(log) = self.log(request).await {
+            known.extend(log.attempts);
+        }
+        known.sort();
+        known.dedup();
+        Ok(known)
     }
 
     /// Duplicates the external system reported for this effect.
