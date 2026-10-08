@@ -54,6 +54,7 @@ pub(crate) struct HandleRecord {
     pub name: Handle,
     pub binding: Option<HandleBinding>,
     pub forward: Option<Forward>,
+    pub retired_at: Option<Timestamp>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandleEvent {
@@ -79,6 +80,8 @@ impl Statement for ForwardRequest {
 pub struct ControllerHandleRequest {
     pub principal: PrincipalId,
     pub action: HandleAction,
+    pub nonce: [u8; 16],
+    pub issued_at: Timestamp,
     pub expiry: Timestamp,
 }
 impl Statement for ControllerHandleRequest {
@@ -141,11 +144,20 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         signatures: Vec<(VerifyingKey, Signature)>,
     ) -> Result<HandleEvent> {
         let mut tx = self.db.begin().await?;
-        if request.expiry <= self.clock.now() {
+        if request.issued_at > self.clock.now()
+            || request.expiry <= self.clock.now()
+            || request.expiry <= request.issued_at
+            || request.expiry.saturating_since(request.issued_at) > DurationMs::from_hours(1)
+        {
             return Err(denied());
         }
         self.controller_signatures(request.principal, &request, &signatures)
             .await?;
+        let nonce = key("handle-request-nonce", &(request.principal, request.nonce))?;
+        if self.db.raw(nonce).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        tx.changes.push(self.db.change(nonce, &true).await?);
         let principal = match request.action {
             HandleAction::Issue { principal, .. }
             | HandleAction::Rename { principal, .. }
@@ -199,6 +211,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                                 name,
                                 binding: None,
                                 forward: None,
+                                retired_at: None,
                             },
                         )
                         .await?,
@@ -256,6 +269,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                             name,
                             binding: Some(binding.clone()),
                             forward: None,
+                            retired_at: None,
                         },
                     )
                     .await?,
@@ -319,6 +333,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut record: HandleRecord = self.db.read(hk).await?.ok_or_else(missing)?;
         let binding = record.binding.as_mut().ok_or_else(missing)?;
         binding.status = HandleStatus::Retired;
+        record.retired_at.get_or_insert(self.clock.now());
         binding.forward_until = None;
         record.forward = None;
         for attr in &mut entry.attributes {
@@ -355,6 +370,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut record: HandleRecord = self.db.read(hk).await?.ok_or_else(missing)?;
         let binding = record.binding.as_mut().ok_or_else(missing)?;
         if binding.principal != request.principal || binding.status != HandleStatus::Retired {
+            return Err(denied());
+        }
+        let retired_at = record.retired_at.ok_or_else(denied)?;
+        if request.issued_at < retired_at
+            || request.target.until > retired_at.saturating_add(DurationMs::from_days(90))
+        {
             return Err(denied());
         }
         binding.forward_until = Some(request.target.until);

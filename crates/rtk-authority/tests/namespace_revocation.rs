@@ -9,6 +9,108 @@ use rtk_types::*;
 use std::sync::Arc;
 use support::Fixture;
 
+#[tokio::test]
+async fn forwards_expire_permanently_and_handle_requests_cannot_replay() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (human, _) = f.enroll(&a, 20, PrincipalKind::Human).await;
+    let principal = human.credential.statement.principal_id;
+    a.manage_handle(f.command(HandleAction::Issue {
+        principal,
+        handle: "before@example.org".into(),
+    }))
+    .await
+    .unwrap();
+    let request = ControllerHandleRequest {
+        principal,
+        nonce: [1; 16],
+        issued_at: f.clock.now(),
+        action: HandleAction::Retire { principal },
+        expiry: f.clock.now().saturating_add(DurationMs::from_hours(1)),
+    };
+    let controller = &f.controllers[&principal][0];
+    let signatures = vec![(
+        controller.verifying_key(),
+        controller
+            .sign(request.statement_class(), &request)
+            .unwrap(),
+    )];
+    a.request_handle(request.clone(), signatures.clone())
+        .await
+        .unwrap();
+    a.manage_handle(f.command(HandleAction::Issue {
+        principal,
+        handle: "after@example.org".into(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        a.request_handle(request, signatures)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    let request = ForwardRequest {
+        principal,
+        old_handle: "before@example.org".into(),
+        target: Forward {
+            principal: PrincipalId::from_bytes([21; 16]),
+            org: "other.org".into(),
+            until: f.clock.now().saturating_add(DurationMs::from_days(90)),
+        },
+        issued_at: f.clock.now(),
+    };
+    let sign = |request: &ForwardRequest| {
+        let key = &f.controllers[&principal][0];
+        vec![(
+            key.verifying_key(),
+            key.sign(request.statement_class(), request).unwrap(),
+        )]
+    };
+    a.publish_forward(request.clone(), sign(&request))
+        .await
+        .unwrap();
+    assert!(matches!(
+        a.resolve_handle(principal, "before@example.org")
+            .await
+            .unwrap(),
+        Resolution::Retired { forward: Some(_) }
+    ));
+    f.clock.advance(DurationMs::from_days(89));
+    let mut renewal = request;
+    renewal.issued_at = f.clock.now();
+    renewal.target.until = f.clock.now().saturating_add(DurationMs::from_days(90));
+    assert_eq!(
+        a.publish_forward(renewal.clone(), sign(&renewal))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    f.clock.advance(DurationMs::from_days(1));
+    assert_eq!(
+        a.resolve_handle(principal, "before@example.org")
+            .await
+            .unwrap(),
+        Resolution::Retired { forward: None }
+    );
+    assert_eq!(
+        a.manage_handle(f.command(HandleAction::Reserve {
+            handle: "reserved@other.org".into()
+        }))
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+}
+
 async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let mut f = Fixture::new();
     let a = f.open(p.clone(), j.clone()).await;
