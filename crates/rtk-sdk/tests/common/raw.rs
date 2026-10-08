@@ -1,0 +1,219 @@
+//! A member device built from `rtk-mls` directly, outside the library: it joins a space through
+//! the ordinary consent-gated path and can then send what a compliant endpoint never would
+//! (a header that disagrees with its body), so the receivers' pipeline can be checked.
+
+use std::collections::BTreeSet;
+
+use rtk_crypto::{FrankingKey, SeededRng};
+use rtk_mls::{DeviceSigner, Group, KeyPackage, MemoryKv, Provider, RustCrypto, Validation};
+use rtk_proto::{
+    Admitter, DeviceCertificate, JoinConsent, PrincipalCredential, PrincipalKind, PublicHeader,
+    SealedBody, SendMessage, Signed, SignedHeader,
+};
+use rtk_sdk::{ChainEntry, Invitation, JoinOffer, PrincipalFacts, Welcome};
+use rtk_types::{
+    CapabilityId, ClientClass, DeviceId, DurationMs, KeyCustody, PrincipalId, SpaceId, Timestamp,
+};
+
+use super::Pki;
+
+pub struct RawDevice {
+    pub signer: DeviceSigner,
+    pub certificate: Signed<DeviceCertificate>,
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub facts: PrincipalFacts,
+    kv: MemoryKv,
+    rng: SeededRng,
+    crypto: RustCrypto,
+    supported: BTreeSet<CapabilityId>,
+    known: Vec<DeviceCertificate>,
+    kp: Option<(Vec<u8>, Signed<JoinConsent>)>,
+    chain_link: rtk_proto::ChainLink,
+}
+
+impl RawDevice {
+    pub fn new(pki: &Pki, seed: u64) -> RawDevice {
+        let mut rng = SeededRng::from_u64(seed);
+        let signer = DeviceSigner::generate(&mut rng).unwrap();
+        let principal = PrincipalId::from_bytes([seed as u8; 16]);
+        let device = DeviceId::from_bytes([seed as u8 ^ 0x5a; 16]);
+        let now = pki.now();
+        let certificate = signer
+            .sign_statement(DeviceCertificate {
+                device,
+                principal,
+                device_key: signer.verifying_key().unwrap(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(device),
+                issued_at: now,
+            })
+            .unwrap();
+        let credential = Signed::sign(
+            PrincipalCredential {
+                principal_id: principal,
+                kind: PrincipalKind::Agent,
+                org: pki.org,
+                handle: None,
+                controller_set: None,
+                issued_at: Timestamp::from_millis(now.as_millis() - 1_000),
+                expiry: now.saturating_add(DurationMs::from_days(30)),
+            },
+            &pki.authority,
+        )
+        .unwrap();
+        let facts = PrincipalFacts {
+            credential,
+            authority: pki.authority_cert.clone(),
+            chain: vec![ChainEntry {
+                certificate: certificate.clone(),
+                signer: signer.verifying_key().unwrap(),
+            }],
+            recovery_key: None,
+            kt: vec![pki.kt(device, signer.verifying_key().unwrap())],
+        };
+        let mut supported: BTreeSet<CapabilityId> = rtk_proto::mandatory()
+            .map(|def| def.capability_id())
+            .collect();
+        for extra in ["space.direct", "locator", "register"] {
+            supported.insert(extra.parse().unwrap());
+        }
+        RawDevice {
+            known: vec![certificate.statement.clone()],
+            signer,
+            certificate,
+            principal,
+            device,
+            facts,
+            kv: MemoryKv::default(),
+            rng,
+            crypto: RustCrypto::default(),
+            supported,
+            kp: None,
+            chain_link: rtk_proto::ChainLink::GENESIS,
+        }
+    }
+
+    /// Trust another member's certificate (as its facts say).
+    pub fn know(&mut self, facts: &PrincipalFacts) {
+        for entry in &facts.chain {
+            self.known.push(entry.certificate.statement.clone());
+        }
+    }
+
+    fn with<T>(
+        &mut self,
+        pki: &Pki,
+        apply: impl FnOnce(
+            &Provider<'_, &rtk_mls::MemoryTransaction<'_>>,
+            &Validation<'_>,
+            &DeviceSigner,
+        ) -> T,
+    ) -> T {
+        let known = self.known.clone();
+        let check = move |cert: &DeviceCertificate| {
+            if known.contains(cert) {
+                Ok(())
+            } else {
+                Err(rtk_mls::Error::Credential)
+            }
+        };
+        let profiles = pki.approved();
+        let supported = self.supported.clone();
+        let v = Validation {
+            now: pki.now(),
+            supported: &supported,
+            profiles: &profiles,
+            verify_certificate: &check,
+        };
+        let tx = self.kv.transaction();
+        let result = {
+            let p = Provider::new(&self.crypto, &mut self.rng, &tx);
+            apply(&p, &v, &self.signer)
+        };
+        tx.commit();
+        result
+    }
+
+    /// Answer an invitation with a KeyPackage and a signed join-consent.
+    pub fn offer(&mut self, pki: &Pki, invitation: Signed<Invitation>) -> JoinOffer {
+        let cert = self.certificate.statement.clone();
+        let (bytes, reference) = self.with(pki, |p, v, signer| {
+            let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v).unwrap();
+            (kp.encode().unwrap(), kp.reference())
+        });
+        let consent = self
+            .signer
+            .sign_statement(JoinConsent {
+                space: invitation.statement.space,
+                key_package_ref: reference,
+                inviter_principal: invitation.statement.inviter,
+                expiry: pki.now().saturating_add(DurationMs::from_hours(1)),
+            })
+            .unwrap();
+        self.kp = Some((bytes.clone(), consent.clone()));
+        JoinOffer {
+            invitation,
+            key_package: bytes,
+            consent,
+            certificate: self.certificate.clone(),
+        }
+    }
+
+    /// Join through the Welcome.
+    pub fn join(&mut self, pki: &Pki, welcome: &Welcome) {
+        let (bytes, consent) = self.kp.clone().unwrap();
+        let invitation = welcome.invitation.statement.clone();
+        self.with(pki, |p, v, _| {
+            let kp = KeyPackage::decode(&bytes, p, v).unwrap();
+            let consent = rtk_mls::VerifiedJoinConsent::verify(
+                consent,
+                &kp,
+                invitation.space,
+                invitation.inviter,
+                v,
+            )
+            .unwrap();
+            Group::join(p, &welcome.welcome, &consent, &invitation.group, v, |_| {
+                Ok(())
+            })
+            .unwrap();
+        });
+    }
+
+    /// Sign `header` and seal `body` under the group: whatever the header claims.
+    pub fn seal(
+        &mut self,
+        pki: &Pki,
+        space: SpaceId,
+        mut header: PublicHeader,
+        body: &SealedBody,
+    ) -> SendMessage {
+        let (bucket, padded) = body.to_plaintext(&[]).unwrap();
+        header.size_bucket = bucket;
+        header.prev_link = self.chain_link;
+        header.content_commitment = rtk_crypto::commit(
+            &body.franking_key,
+            &header.commitment_input().unwrap(),
+            &body.encode().unwrap(),
+        );
+        let signed: SignedHeader = self.signer.sign_statement(header).unwrap();
+        self.chain_link = self.chain_link.next(1, &signed).unwrap();
+        let header_for_mls = signed.clone();
+        let mls = self.with(pki, |p, v, signer| {
+            Group::from_space(space)
+                .encrypt(p, signer, &header_for_mls, &padded, v)
+                .unwrap()
+        });
+        SendMessage {
+            header: signed,
+            mls,
+            device_generation: 1,
+        }
+    }
+
+    pub fn franking(&mut self) -> FrankingKey {
+        FrankingKey::generate(&mut self.rng)
+    }
+}

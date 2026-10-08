@@ -4,6 +4,7 @@
 //! broker.
 
 pub mod broker;
+pub mod raw;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
