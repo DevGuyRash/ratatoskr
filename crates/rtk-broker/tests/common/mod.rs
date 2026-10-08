@@ -1348,6 +1348,29 @@ pub fn message(id: &Identity, space: SpaceId, epoch: u64, spec: &Spec, body: &[u
     }
 }
 
+/// The message for an already signed header (for headers a test altered and re-signed).
+pub fn message_with(header: SignedHeader, space: SpaceId, epoch: u64, body: &[u8]) -> SendMessage {
+    let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
+    SendMessage {
+        header,
+        mls,
+        device_generation: 1,
+    }
+}
+
+/// `id`'s header for `spec`, altered by `alter` and signed again.
+pub fn altered_header(
+    id: &Identity,
+    space: SpaceId,
+    spec: &Spec,
+    body: &[u8],
+    alter: impl FnOnce(&mut PublicHeader),
+) -> SignedHeader {
+    let mut statement = header(id, space, spec, body).statement;
+    alter(&mut statement);
+    Signed::sign(statement, &id.key).unwrap()
+}
+
 /// A commit at `epoch` adding `adds` and removing `removes`.
 pub fn commit(
     id: &Identity,
