@@ -72,7 +72,8 @@ pub struct SecretMetadataInput {
     /// Creator declaration that the issuer permits minting authority (F2 hard floor).
     #[serde(default)]
     pub creator_declares_minting: bool,
-    /// Creator intent; the custodian validates the clauses and mints the signed Biscuit policy.
+    /// Creator intent; the creator's endpoint signs after the custodian validates the clauses,
+    /// with a ceremony where §20.1 requires one.
     pub policy: SecretPolicyInput,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub recipients: Vec<PrincipalId>,
@@ -95,7 +96,8 @@ pub struct RelayInput {
 
 /// The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value
 /// is supplied by a surface. Custodians validate destinations, rates, recipient classes,
-/// budgets, acknowledgments and attenuation before minting or signing any policy.
+/// budgets and acknowledgments before the creator's endpoint signs the initial policy
+/// (ceremony where §20.1 requires one). Relaying custodians enforce attenuation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretPolicyInput {

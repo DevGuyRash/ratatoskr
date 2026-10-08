@@ -571,7 +571,7 @@
   },
   "preflight": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "1ce7983723db270787e5751ee529fde2e3ee92ed57d0e6825ac98a1cf3ea9087",
+    "request": "824abaa0972c756f9ce612af83639ee94411d6084b471a9f740726b4778be736",
     "response": "7b35a1b62a0416224a12f666b433937743bfc08e69221f60220f0d2aa988b390",
     "schema": "cli.json.preflight/9"
   },
@@ -727,13 +727,13 @@
   },
   "secret.put": {
     "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
-    "request": "5292a4425c0242c2678c16de033d52201f1c7b01aff01a2b5912fb4ef6403343",
+    "request": "186eb4c601b6e89c368a7f2e446dd349d39955b314e04f92947128249fbee89e",
     "response": "934d022a5c86fe9663496f5668c512a0fee9b5b17bff5a7e4860aa37b790bbcb",
     "schema": "cli.json.secret.put/5"
   },
   "secret.relay": {
     "outcomes": "3fe190b7cf78623e6c750391fc8ee14c13d070599a40041686805db3b291143f",
-    "request": "25352ea27707a2f13d66a49e65d20cf41d2e2b777cdbca236b7067f496cfef04",
+    "request": "59fbf9152531821a4e7f57d72836ceb1814e4d9e8b9258ef54fcd05c26880e7e",
     "response": "68f9f41770af66c3467b68428e8be02014e065ff2aca749f2cc4fb8d26b1c92e",
     "schema": "cli.json.secret.relay/5"
   },

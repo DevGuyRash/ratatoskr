@@ -12587,7 +12587,7 @@
           },
           "policy": {
             "$ref": "#/components/schemas/SecretPolicyInput",
-            "description": "Creator intent; the custodian validates the clauses and mints the signed Biscuit policy."
+            "description": "Creator intent; the creator's endpoint signs after the custodian validates the clauses,\nwith a ceremony where §20.1 requires one."
           },
           "production": {
             "default": false,
@@ -12732,7 +12732,7 @@
       },
       "SecretPolicyInput": {
         "additionalProperties": false,
-        "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets, acknowledgments and attenuation before minting or signing any policy.",
+        "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets and acknowledgments before the creator's endpoint signs the initial policy\n(ceremony where §20.1 requires one). Relaying custodians enforce attenuation.",
         "properties": {
           "acknowledgments": {
             "default": [],
