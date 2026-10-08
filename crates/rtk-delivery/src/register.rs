@@ -177,14 +177,14 @@ pub enum CustodianRole {
 pub struct SpendRegister {
     ceiling: u64,
     writes: BTreeMap<Seq, SpendWrite>,
-    unresolved: BTreeMap<Seq, u64>,
+    unresolved: Vec<(Seq, u64)>,
 }
 impl SpendRegister {
     pub fn new(ceiling: u64) -> Self {
         Self {
             ceiling,
             writes: BTreeMap::new(),
-            unresolved: BTreeMap::new(),
+            unresolved: Vec::new(),
         }
     }
     pub fn current(&self) -> Option<&SpendWrite> {
@@ -193,8 +193,8 @@ impl SpendRegister {
     pub fn total(&self) -> u64 {
         self.current().map_or(0, |w| w.total).saturating_add(
             self.unresolved
-                .values()
-                .copied()
+                .iter()
+                .map(|(_, amount)| *amount)
                 .fold(0, u64::saturating_add),
         )
     }
@@ -226,8 +226,8 @@ impl SpendRegister {
             .filter(|n| {
                 n.saturating_add(
                     self.unresolved
-                        .values()
-                        .copied()
+                        .iter()
+                        .map(|(_, amount)| *amount)
                         .fold(0, u64::saturating_add),
                 ) <= self.ceiling
             })
@@ -252,12 +252,18 @@ impl SpendRegister {
         self.unresolved.extend(unresolved);
     }
 
-    /// Release a post-anchor reservation only after the driver has reconciled it as not spent.
+    /// Release the oldest unresolved reservation at this sequence after reconciling it as not
+    /// spent. Successions can reuse sequences; each reservation remains a separate charge.
     pub fn release_unresolved(&mut self, seq: Seq) -> Result<u64> {
-        self.unresolved.remove(&seq).ok_or(Outcome::NotFound.into())
+        let index = self
+            .unresolved
+            .iter()
+            .position(|(s, _)| *s == seq)
+            .ok_or(Outcome::NotFound)?;
+        Ok(self.unresolved.remove(index).1)
     }
 
     pub fn unresolved(&self) -> impl Iterator<Item = (&Seq, &u64)> {
-        self.unresolved.iter()
+        self.unresolved.iter().map(|(seq, amount)| (seq, amount))
     }
 }

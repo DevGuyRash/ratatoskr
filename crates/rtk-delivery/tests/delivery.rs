@@ -328,6 +328,39 @@ fn registers_cas_burn_fallback_latest_only_and_spend_limits() {
     assert_eq!(spend.total(), 7);
 }
 #[test]
+fn repeated_succession_preserves_each_unresolved_spend() {
+    let mut spend = SpendRegister::new(10);
+    spend
+        .reserve(Seq(1), Seq(0), 3, CustodianRole::Recipient)
+        .unwrap();
+    spend
+        .reserve(Seq(2), Seq(1), 4, CustodianRole::Recipient)
+        .unwrap();
+    spend.reconcile_anchor(Seq(1));
+    assert_eq!(spend.total(), 7);
+    spend
+        .reserve(Seq(2), Seq(1), 2, CustodianRole::Recipient)
+        .unwrap();
+    spend.reconcile_anchor(Seq(1));
+    assert_eq!(spend.total(), 9);
+    assert_eq!(spend.unresolved().count(), 2);
+    assert_eq!(
+        spend
+            .reserve(Seq(2), Seq(1), 2, CustodianRole::Recipient)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(spend.release_unresolved(Seq(2)).unwrap(), 4);
+    assert_eq!(spend.total(), 5);
+    assert_eq!(spend.release_unresolved(Seq(2)).unwrap(), 2);
+    assert_eq!(spend.total(), 3);
+    assert_eq!(
+        spend.release_unresolved(Seq(2)).unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+}
+#[test]
 fn budget_reservations_price_limits_ambiguity_and_slices() {
     let prices = Some(PriceTable {
         version: Generation(1),
