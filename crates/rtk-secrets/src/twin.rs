@@ -323,6 +323,11 @@ impl TwinGate {
     pub fn fallback(&self) -> bool {
         self.quarantined
     }
+    /// Fields dropped for this secret by a persistent mismatch. They are never released again,
+    /// including by the MRA-3 fallback the quarantine leaves the operation at.
+    pub fn dropped(&self) -> &BTreeSet<String> {
+        &self.dropped
+    }
     /// Reserve the worst declared identifier capacity and the one-bit mismatch alarm
     /// before either request. A match refunds the unobserved alarm; a mismatch refunds
     /// identifiers that never leave the custodian. Persist this before issuing the pair.

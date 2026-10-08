@@ -110,6 +110,7 @@ fn appendix_g_reads_review_miss_and_reflection_escalation() {
     ));
     assert!(ledgers.values().all(|l| l.spent_bits() == 1.0));
     assert!(g.fallback());
+    assert_eq!(g.dropped(), &BTreeSet::from(["status".to_owned()]));
     assert!(!review.is_quarantined("acme"));
     let independent = BTreeSet::from([principal(2), principal(3)]);
     assert_eq!(
