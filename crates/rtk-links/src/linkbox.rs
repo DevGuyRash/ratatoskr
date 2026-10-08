@@ -262,9 +262,10 @@ fn derive_identity(
             &mut memory[..],
         )
         .map_err(|_| crypt_error())?;
-    let hrp = bech32::Hrp::parse("age-secret-key-").map_err(|_| Error::malformed())?;
+    use bech32::ToBase32;
     let encoded = Zeroizing::new(
-        bech32::encode::<bech32::Bech32>(hrp, &key[..]).map_err(|_| Error::malformed())?,
+        bech32::encode("age-secret-key-", key.to_base32(), bech32::Variant::Bech32)
+            .map_err(|_| Error::malformed())?,
     );
     // age 0.11 compares its textual HRP with the canonical upper-case spelling.
     let canonical = Zeroizing::new(encoded.to_uppercase());

@@ -99,7 +99,7 @@ checksum = "047a482d1843edf1ce76ada63183698144030fe1191bd5ddba6e41e164e0bc43"
 dependencies = [
  "age-core",
  "base64 0.21.7",
- "bech32 0.9.1",
+ "bech32",
  "chacha20poly1305 0.10.1",
  "cookie-factory",
  "hmac 0.12.1",
@@ -374,12 +374,6 @@ name = "bech32"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d86b93f97252c47b41663388e6d155714a9d0c398b99f1005cbc5f978b29f445"
-
-[[package]]
-name = "bech32"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32637268377fc7b10a8c6d51de3e7fba1ce5dd371a96e342b34e6078db558e7f"
 
 [[package]]
 name = "bhttp"
@@ -4949,7 +4943,7 @@ version = "0.1.0"
 dependencies = [
  "age",
  "argon2",
- "bech32 0.11.1",
+ "bech32",
  "bytes",
  "data-encoding",
  "deadpool-postgres",
