@@ -42,130 +42,169 @@ mod enabled {
         let (human, device_key) = f.enroll(&authority, 2, PrincipalKind::Human).await;
         let principal = human.credential.statement.principal_id;
         let device = human.certificate.statement.device;
-        let passphrase = Passphrase::generate(&mut f.rng, 96).unwrap();
-        let (registration, request) =
-            OpaqueClientRegistration::start(&mut f.rng, &passphrase).unwrap();
-        let response = authority
-            .backup_registration(
-                Signed::sign(
-                    BackupRegistration {
-                        principal,
-                        device,
-                        request,
-                        expiry: f
-                            .clock
-                            .now()
-                            .saturating_add(DurationMs::from_millis(60_000)),
-                    },
-                    &device_key,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let (upload, export_key) = registration
-            .finish(&mut f.rng, &passphrase, &response)
-            .unwrap();
-        let encrypted_backup = vec![77; 1024];
-        let authorization = Signed::sign(
-            BackupUpload {
-                principal,
-                device,
-                record_digest: sha256(&upload),
-                backup_digest: sha256(&encrypted_backup),
-                nonce: [1; 16],
-                expiry: f
-                    .clock
-                    .now()
-                    .saturating_add(DurationMs::from_millis(60_000)),
-            },
-            &device_key,
-        )
-        .unwrap();
-        authority
-            .store_backup(
-                authorization.clone(),
-                Zeroizing::new(upload.clone()),
-                encrypted_backup.clone(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            authority
-                .store_backup(
-                    authorization,
-                    Zeroizing::new(upload),
-                    encrypted_backup.clone()
+        let mut records = Vec::new();
+        // Web authentication succeeds before this principal has any backup at all.
+        for (index, purpose) in [
+            OpaquePurpose::GatewaySession,
+            OpaquePurpose::BridgeSession,
+            OpaquePurpose::BackupRetrieval,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let passphrase = Passphrase::generate(&mut f.rng, 96).unwrap();
+            let (registration, request) =
+                OpaqueClientRegistration::start(&mut f.rng, &passphrase).unwrap();
+            let response = authority
+                .opaque_registration(
+                    Signed::sign(
+                        OpaqueRegistration {
+                            principal,
+                            device,
+                            purpose,
+                            request,
+                            expiry: f
+                                .clock
+                                .now()
+                                .saturating_add(DurationMs::from_millis(60_000)),
+                        },
+                        &device_key,
+                    )
+                    .unwrap(),
+                    &mut f.rng,
                 )
                 .await
-                .is_err()
-        );
+                .unwrap();
+            let (upload, export) = registration
+                .finish(&mut f.rng, &passphrase, &response)
+                .unwrap();
+            let backup = (purpose == OpaquePurpose::BackupRetrieval).then(|| vec![77; 1024]);
+            let authorization = Signed::sign(
+                OpaqueRegistrationUpload {
+                    principal,
+                    device,
+                    purpose,
+                    record_digest: sha256(&upload),
+                    backup_digest: backup.as_ref().map(|bytes| sha256(bytes)),
+                    nonce: [index as u8; 16],
+                    expiry: f
+                        .clock
+                        .now()
+                        .saturating_add(DurationMs::from_millis(60_000)),
+                },
+                &device_key,
+            )
+            .unwrap();
+            authority
+                .store_opaque_record(
+                    authorization.clone(),
+                    Zeroizing::new(upload.clone()),
+                    backup.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                authority
+                    .store_opaque_record(authorization, Zeroizing::new(upload), backup.clone())
+                    .await
+                    .is_err()
+            );
+            let (client, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
+            let (server, response) = authority
+                .opaque_login(principal, purpose, request, &mut f.rng)
+                .await
+                .unwrap();
+            let (finalization, session, _) = client.finish(&passphrase, &response).unwrap();
+            let access = authority
+                .finish_opaque_login(server, Zeroizing::new(finalization))
+                .await
+                .unwrap();
+            assert_eq!(access.encrypted_backup, backup);
+            assert_eq!(access.session_key, session);
+            assert_eq!(access.purpose, purpose);
+            records.push((purpose, passphrase, export, backup));
+        }
         drop(authority);
         let authority = f.open(p, j).await;
         let before_guesses = authority.journal_head().await.unwrap();
         for n in 80..90 {
             assert!(
                 authority
-                    .backup_login(
+                    .opaque_login(
                         PrincipalId::from_bytes([n; 16]),
                         OpaquePurpose::BackupRetrieval,
-                        vec![]
+                        vec![],
+                        &mut f.rng
                     )
                     .await
                     .is_err()
             );
         }
         assert_eq!(authority.journal_head().await.unwrap(), before_guesses);
-        let (client, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
-        let (server, response) = authority
-            .backup_login(principal, OpaquePurpose::BackupRetrieval, request)
-            .await
-            .unwrap();
-        let (finalization, client_session, recovered_export) =
-            client.finish(&passphrase, &response).unwrap();
-        let result = authority
-            .finish_backup_login(server, Zeroizing::new(finalization))
-            .await
-            .unwrap();
-        assert_eq!(result.encrypted_backup, Some(encrypted_backup));
-        assert_eq!(result.label, OPAQUE_HOST_PATH);
-        assert_eq!(result.session_key, client_session);
-        assert_eq!(export_key, recovered_export);
-        let wrong = Passphrase::generate(&mut f.rng, 96).unwrap();
-        let (client, request) = OpaqueClientLogin::start(&mut f.rng, &wrong).unwrap();
+        for (purpose, passphrase, export, backup) in &records {
+            let (client, request) = OpaqueClientLogin::start(&mut f.rng, passphrase).unwrap();
+            let (server, response) = authority
+                .opaque_login(principal, *purpose, request, &mut f.rng)
+                .await
+                .unwrap();
+            let (finalization, session, recovered_export) =
+                client.finish(passphrase, &response).unwrap();
+            let access = authority
+                .finish_opaque_login(server, Zeroizing::new(finalization))
+                .await
+                .unwrap();
+            assert_eq!(access.encrypted_backup, *backup);
+            assert_eq!(access.session_key, session);
+            assert_eq!(access.label, OPAQUE_HOST_PATH);
+            assert_eq!(&recovered_export, export);
+        }
+        // A gateway passphrase cannot retrieve a backup registered with another passphrase.
+        let (client, request) = OpaqueClientLogin::start(&mut f.rng, &records[0].1).unwrap();
         let (_, response) = authority
-            .backup_login(principal, OpaquePurpose::BackupRetrieval, request)
+            .opaque_login(
+                principal,
+                OpaquePurpose::BackupRetrieval,
+                request,
+                &mut f.rng,
+            )
             .await
             .unwrap();
-        assert!(client.finish(&wrong, &response).is_err());
-        let (client, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
+        assert!(client.finish(&records[0].1, &response).is_err());
+        let (client, request) = OpaqueClientLogin::start(&mut f.rng, &records[0].1).unwrap();
         let (server, response) = authority
-            .backup_login(principal, OpaquePurpose::GatewaySession, request)
+            .opaque_login(principal, records[0].0, request, &mut f.rng)
             .await
             .unwrap();
-        let (finalization, _, _) = client.finish(&passphrase, &response).unwrap();
+        let (finalization, _, _) = client.finish(&records[0].1, &response).unwrap();
         f.clock.advance(DurationMs::from_millis(300_000));
         assert!(
             authority
-                .finish_backup_login(server, Zeroizing::new(finalization))
+                .finish_opaque_login(server, Zeroizing::new(finalization))
                 .await
                 .is_err()
         );
-        let (client, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
+        let (client, request) = OpaqueClientLogin::start(&mut f.rng, &records[2].1).unwrap();
         let (server, response) = authority
-            .backup_login(principal, OpaquePurpose::BackupRetrieval, request)
+            .opaque_login(
+                principal,
+                OpaquePurpose::BackupRetrieval,
+                request,
+                &mut f.rng,
+            )
             .await
             .unwrap();
-        let (finalization, _, _) = client.finish(&passphrase, &response).unwrap();
-        let revoke = f.command(Revoke {
-            id: RevocationId::from_bytes([4; 16]),
-            target: RevocationTarget::Principal(principal),
-            compromised_since: None,
-        });
-        authority.revoke(revoke).await.unwrap();
+        let (finalization, _, _) = client.finish(&records[2].1, &response).unwrap();
+        authority
+            .revoke(f.command(Revoke {
+                id: RevocationId::from_bytes([4; 16]),
+                target: RevocationTarget::Principal(principal),
+                compromised_since: None,
+            }))
+            .await
+            .unwrap();
         assert!(
             authority
-                .finish_backup_login(server, Zeroizing::new(finalization))
+                .finish_opaque_login(server, Zeroizing::new(finalization))
                 .await
                 .is_err()
         );

@@ -13,7 +13,7 @@ pub enum OpaquePurpose {
     LinkRead,
 }
 
-pub const OPAQUE_HOST_PATH: &str = "host-operated OPAQUE server: host path to the backup";
+pub const OPAQUE_HOST_PATH: &str = "host-operated OPAQUE server: host path";
 
 /// Call before advertising or routing OPAQUE. Password authentication never grants broker
 /// authority or an L3 read, including in builds that include OPAQUE.
@@ -51,43 +51,45 @@ mod server {
 
     /// Public registration message. The password and export key never leave the client.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct BackupRegistration {
+    pub struct OpaqueRegistration {
+        pub purpose: OpaquePurpose,
         pub principal: PrincipalId,
         pub device: DeviceId,
         pub request: Vec<u8>,
         pub expiry: Timestamp,
     }
-    impl Statement for BackupRegistration {
+    impl Statement for OpaqueRegistration {
         fn statement_class(&self) -> StatementClass {
-            StatementClass::new("ratatoskr.authority.backup-registration", KeyClass::Device)
+            StatementClass::new("ratatoskr.authority.opaque-registration", KeyClass::Device)
         }
     }
-    /// Device authorization covers both the uploaded OPAQUE record and encrypted backup.
+    /// Device authorization covers the purpose, uploaded OPAQUE record and optional encrypted backup.
     /// The separate record argument is secret and must not be serialized into diagnostics.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct BackupUpload {
+    pub struct OpaqueRegistrationUpload {
+        pub purpose: OpaquePurpose,
         pub principal: PrincipalId,
         pub device: DeviceId,
         pub record_digest: [u8; 32],
-        pub backup_digest: [u8; 32],
+        pub backup_digest: Option<[u8; 32]>,
         pub nonce: [u8; 16],
         pub expiry: Timestamp,
     }
-    impl Statement for BackupUpload {
+    impl Statement for OpaqueRegistrationUpload {
         fn statement_class(&self) -> StatementClass {
-            StatementClass::new("ratatoskr.authority.backup-upload", KeyClass::Device)
+            StatementClass::new("ratatoskr.authority.opaque-upload", KeyClass::Device)
         }
     }
     #[derive(Serialize, Deserialize)]
-    struct StoredBackup {
+    struct StoredOpaqueRecord {
         record: HpkeEnvelope,
-        encrypted_backup: Vec<u8>,
+        encrypted_backup: Option<Vec<u8>>,
         version: [u8; 32],
     }
 
     /// Single-use, connection-owned exchange state. Drop it on disconnect/timeout. It cannot
     /// be cloned, serialized, or logged, and the finish handler consumes it even on failure.
-    pub struct BackupLogin {
+    pub struct OpaqueLogin {
         state: OpaqueServerLogin,
         principal: PrincipalId,
         purpose: OpaquePurpose,
@@ -104,7 +106,7 @@ mod server {
     }
 
     impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
-        async fn backup_device<T: Statement>(
+        async fn registration_device<T: Statement>(
             &self,
             signed: &Signed<T>,
             principal: PrincipalId,
@@ -127,14 +129,21 @@ mod server {
             signed.verify(&public)?;
             Ok(())
         }
-        async fn opaque_setup(&self, tx: &mut Transaction) -> Result<OpaqueServerSetup> {
+        async fn opaque_setup(
+            &self,
+            tx: &mut Transaction,
+            rng: &mut dyn rtk_crypto::Rng,
+        ) -> Result<OpaqueServerSetup> {
             let storage = key("opaque-setup", &())?;
             let envelope = match self.db.read::<HpkeEnvelope>(storage).await? {
                 Some(envelope) => envelope,
                 None => {
+                    let mut seed = Zeroizing::new([0; 32]);
+                    rng.fill_bytes(seed.as_mut());
+                    let mut rng = rtk_crypto::SeededRng::from_seed(*seed);
                     let bytes = self
                         .compute
-                        .submit(|| OpaqueServerSetup::generate(&mut rtk_crypto::OsRng).to_bytes())?
+                        .submit(move || OpaqueServerSetup::generate(&mut rng).to_bytes())?
                         .await?;
                     let envelope = self.seal(b"opaque-setup".to_vec(), bytes).await?;
                     tx.changes.push(self.db.change(storage, &envelope).await?);
@@ -147,17 +156,18 @@ mod server {
                 .await?
                 .map_err(Error::from)
         }
-        pub async fn backup_registration(
+        pub async fn opaque_registration(
             &self,
-            request: Signed<BackupRegistration>,
+            request: Signed<OpaqueRegistration>,
+            rng: &mut dyn rtk_crypto::Rng,
         ) -> Result<Vec<u8>> {
-            require_opaque(OpaquePurpose::BackupRetrieval)?;
+            require_opaque(request.statement.purpose)?;
             let mut tx = self.db.begin().await?;
             let r = &request.statement;
-            self.backup_device(&request, r.principal, r.device, r.expiry)
+            self.registration_device(&request, r.principal, r.device, r.expiry)
                 .await?;
-            let credential = encode(&(self.config.org, r.principal))?;
-            let setup = self.opaque_setup(&mut tx).await?;
+            let credential = encode(&(self.config.org, r.principal, r.purpose))?;
+            let setup = self.opaque_setup(&mut tx, rng).await?;
             let response = self
                 .compute
                 .submit(move || {
@@ -167,24 +177,31 @@ mod server {
             self.db.commit(tx).await?;
             Ok(response)
         }
-        pub async fn store_backup(
+        pub async fn store_opaque_record(
             &self,
-            authorization: Signed<BackupUpload>,
+            authorization: Signed<OpaqueRegistrationUpload>,
             upload: Zeroizing<Vec<u8>>,
-            encrypted_backup: Vec<u8>,
+            encrypted_backup: Option<Vec<u8>>,
         ) -> Result<()> {
             let mut tx = self.db.begin().await?;
             let a = &authorization.statement;
-            self.backup_device(&authorization, a.principal, a.device, a.expiry)
+            require_opaque(a.purpose)?;
+            self.registration_device(&authorization, a.principal, a.device, a.expiry)
                 .await?;
-            if encrypted_backup.len() > 4 * 1024 * 1024
+            if encrypted_backup
+                .as_ref()
+                .is_some_and(|backup| backup.len() > 4 * 1024 * 1024)
+                || (a.purpose == OpaquePurpose::BackupRetrieval) != encrypted_backup.is_some()
                 || upload.len() > 4096
                 || rtk_crypto::sha256(&upload) != a.record_digest
-                || rtk_crypto::sha256(&encrypted_backup) != a.backup_digest
+                || encrypted_backup
+                    .as_ref()
+                    .map(|backup| rtk_crypto::sha256(backup))
+                    != a.backup_digest
             {
                 return Err(denied());
             }
-            let nonce = key("backup-upload-nonce", &(a.principal, a.nonce))?;
+            let nonce = key("opaque-upload-nonce", &(a.principal, a.purpose, a.nonce))?;
             if self.db.raw(nonce).await?.is_some()
                 || self.db.raw(key("opaque-setup", &())?).await?.is_none()
             {
@@ -196,21 +213,21 @@ mod server {
                 .await??;
             let record = self
                 .seal(
-                    encode(&("opaque-record", self.config.org, a.principal))?,
+                    encode(&("opaque-record", self.config.org, a.principal, a.purpose))?,
                     bytes,
                 )
                 .await?;
-            let backup = StoredBackup {
+            let backup = StoredOpaqueRecord {
                 record,
                 encrypted_backup,
                 version: rtk_proto::tagged_digest(
-                    "ratatoskr.authority.backup-version",
+                    "ratatoskr.authority.opaque-record-version",
                     &authorization,
                 )?,
             };
             tx.changes.push(
                 self.db
-                    .change(key("backup", &a.principal)?, &backup)
+                    .change(key("opaque-record", &(a.principal, a.purpose))?, &backup)
                     .await?,
             );
             tx.changes.push(self.db.change(nonce, &true).await?);
@@ -218,21 +235,25 @@ mod server {
         }
         /// The transport owns the exchange until completion, with its ordinary connection
         /// quota. A bounded per-principal process-local budget limits online guesses.
-        pub async fn backup_login(
+        pub async fn opaque_login(
             &self,
             principal: PrincipalId,
             purpose: OpaquePurpose,
             request: Vec<u8>,
-        ) -> Result<(BackupLogin, Vec<u8>)> {
+            rng: &mut dyn rtk_crypto::Rng,
+        ) -> Result<(OpaqueLogin, Vec<u8>)> {
             require_opaque(purpose)?;
             if request.len() > 4096 {
                 return Err(Error::Refused(Outcome::Malformed));
             }
             self.db.sync().await?;
             let now = self.clock.now();
-            let stored: Option<StoredBackup> = self.db.read(key("backup", &principal)?).await?;
+            let stored: Option<StoredOpaqueRecord> = self
+                .db
+                .read(key("opaque-record", &(principal, purpose))?)
+                .await?;
             let bucket = if stored.is_some() {
-                key("opaque-guesses", &principal)?
+                key("opaque-guesses", &(principal, purpose))?
             } else {
                 key("opaque-unknown-guesses", &())?
             };
@@ -251,15 +272,18 @@ mod server {
             let bytes = match stored {
                 Some(backup) => Some(
                     self.unseal(
-                        encode(&("opaque-record", self.config.org, principal))?,
+                        encode(&("opaque-record", self.config.org, principal, purpose))?,
                         backup.record,
                     )
                     .await?,
                 ),
                 None => None,
             };
-            let credential = encode(&(self.config.org, principal))?;
+            let credential = encode(&(self.config.org, principal, purpose))?;
             // The bounded process-local allowance is consumed before parsing the message.
+            let mut seed = Zeroizing::new([0; 32]);
+            rng.fill_bytes(seed.as_mut());
+            let mut rng = rtk_crypto::SeededRng::from_seed(*seed);
             let (state, response) = self
                 .compute
                 .submit(move || {
@@ -267,16 +291,11 @@ mod server {
                         .as_ref()
                         .map(|b| OpaqueRecord::from_bytes(b))
                         .transpose()?;
-                    setup.login_start(
-                        &mut rtk_crypto::OsRng,
-                        record.as_ref(),
-                        &request,
-                        &credential,
-                    )
+                    setup.login_start(&mut rng, record.as_ref(), &request, &credential)
                 })?
                 .await??;
             Ok((
-                BackupLogin {
+                OpaqueLogin {
                     state,
                     principal,
                     purpose,
@@ -286,9 +305,9 @@ mod server {
                 response,
             ))
         }
-        pub async fn finish_backup_login(
+        pub async fn finish_opaque_login(
             &self,
-            login: BackupLogin,
+            login: OpaqueLogin,
             finalization: Zeroizing<Vec<u8>>,
         ) -> Result<OpaqueAccess> {
             if finalization.len() > 4096 || self.clock.now() >= login.expiry {
@@ -303,9 +322,9 @@ mod server {
             if record.revoked {
                 return Err(missing());
             }
-            let backup: StoredBackup = self
+            let backup: StoredOpaqueRecord = self
                 .db
-                .read(key("backup", &login.principal)?)
+                .read(key("opaque-record", &(login.principal, login.purpose))?)
                 .await?
                 .ok_or_else(missing)?;
             if Some(backup.version) != login.version {
@@ -315,8 +334,7 @@ mod server {
                 purpose: login.purpose,
                 principal: login.principal,
                 session_key,
-                encrypted_backup: (login.purpose == OpaquePurpose::BackupRetrieval)
-                    .then_some(backup.encrypted_backup),
+                encrypted_backup: backup.encrypted_backup,
                 label: OPAQUE_HOST_PATH,
             })
         }
