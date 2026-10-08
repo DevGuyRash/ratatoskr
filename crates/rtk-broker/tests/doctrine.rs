@@ -14,8 +14,14 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("mpsc::unbounded", "an unbounded channel"),
     ("tokio::spawn(", "a task outside the broker's tracker"),
     ("tokio::task::spawn(", "a task outside the broker's tracker"),
-    ("spawn_blocking", "a blocking task outside the bounded compute pool"),
-    ("std::thread::spawn", "a thread outside the bounded compute pool"),
+    (
+        "spawn_blocking",
+        "a blocking task outside the bounded compute pool",
+    ),
+    (
+        "std::thread::spawn",
+        "a thread outside the bounded compute pool",
+    ),
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -32,7 +38,10 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn every_channel_is_bounded_and_every_task_is_tracked() {
     let mut files = Vec::new();
-    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    sources(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
     assert!(files.len() > 10, "the broker's sources were found");
     let mut violations = Vec::new();
     for file in &files {
