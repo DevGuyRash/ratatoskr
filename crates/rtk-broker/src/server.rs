@@ -467,6 +467,19 @@ where
     if requests.len() > 256 {
         return frames_response(&[refusal(&BrokerError::refused(Outcome::Malformed))]);
     }
+    // Each frame is held to the frame limit that bounds a WSS message, before anything is
+    // dispatched: the body limit bounds only the whole request.
+    let max_frame = server.shared.limits.max_frame_bytes;
+    if requests
+        .iter()
+        .any(|frame| frame.encode().map_or(true, |bytes| bytes.len() > max_frame))
+    {
+        return respond(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "text/plain",
+            Bytes::from_static(b"malformed"),
+        );
+    }
     let mut responses = Vec::new();
     for frame in requests {
         responses.extend(

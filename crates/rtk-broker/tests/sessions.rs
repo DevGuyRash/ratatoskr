@@ -24,6 +24,7 @@ on_both! {
     each_path_binds_the_session_its_own_way => channel_bindings;
     two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
+    https_holds_each_frame_to_the_frame_limit => https_frame_limit;
     a_revoked_device_loses_its_sessions_and_its_claims => revocation;
     there_is_no_password_login => no_password;
 }
@@ -424,6 +425,60 @@ async fn edge(env: Env) {
 
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// The frame limit binds on every transport (ID-4.9-EDGE): a frame over it is refused on HTTPS
+/// even when the request body is well under the body limit, as on WSS, and nothing in that
+/// request is dispatched; frames within the limit are served.
+async fn https_frame_limit(env: Env) {
+    let limits = Limits {
+        max_frame_bytes: 64 * 1024,
+        compute_threads: 2,
+        ..Limits::default()
+    };
+    let broker = env
+        .start(Start {
+            limits,
+            ..Start::default()
+        })
+        .await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&bob_id).await.unwrap();
+    let small = Frame::wrap(
+        1,
+        &message(&bob_id, space, 1, &Spec::text(), b"within the limit"),
+    )
+    .unwrap();
+    let large = Frame::wrap(
+        2,
+        &message(&bob_id, space, 1, &Spec::text(), &vec![7u8; 100 * 1024]),
+    )
+    .unwrap();
+    let reply = https
+        .authed(
+            "POST",
+            "/v1/frames",
+            rtk_codec::to_vec(&vec![small.clone(), large]).unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, 413, "a frame over the limit is refused");
+    assert!(
+        items(&mut alice, 1, QUIET).await.is_empty(),
+        "nothing in the refused request was sequenced"
+    );
+    let answers = https.frames(vec![small]).await;
+    open_or_refusal::<SendAccepted>(&answers[0]).unwrap();
+    let got = items(&mut alice, 1, WAIT).await;
+    assert_eq!(got[0].body(), Some(b"within the limit".to_vec()));
+    alice.close().await;
     broker.stop().await;
 }
 
