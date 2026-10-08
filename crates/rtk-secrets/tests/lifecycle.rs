@@ -232,6 +232,7 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
         path.enforcement,
         &operator_guarantee(0, 0, None),
         false,
+        &HandleEvidence::default(),
     );
     assert_eq!(panel.evidence, EvidenceStatus::Unreviewed);
     assert!(panel.handle.labels().iter().any(|s| s == MRA3_CONDITION));
@@ -247,4 +248,56 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
         carry_assurance(custody::CarryMode::S3),
         "Advisory, no bound."
     );
+}
+
+#[test]
+fn handle_panel_shows_issuance_and_death_residuals_and_mra4_words() {
+    let mut p = policy();
+    p.uses[0].name = "http-header".into();
+    p.uses[0].form = rtk_secrets::policy::UseForm::Contained {
+        form: rtk_secrets::policy::ContainedForm::HttpHeader,
+        position: "Authorization".into(),
+        method: None,
+        path_prefix: None,
+    };
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    p.acknowledgments.reveal_equivalent = true;
+    let state = machine::UseState::new(&p, now()).unwrap();
+    let l = ledger();
+    let path = recipient_path();
+    let recovery = Recovery {
+        terms: vec![
+            (VersionId([1; 16]), 0.1, Death::ProbeEvidenced),
+            (VersionId([2; 16]), 0.1, Death::ClaimedRevoked),
+        ],
+        unevidenced_live_values: 2,
+        probability: 0.2,
+        guarantee_available: true,
+    };
+    let evidence = HandleEvidence {
+        recovery: Some(&recovery),
+        authority_possibly_live: true,
+        ..Default::default()
+    };
+    let panel = handle_panel(
+        "ak1".into(),
+        &p,
+        &state,
+        &l,
+        custody::CarryMode::S2Contained,
+        path.custody,
+        path.enforcement,
+        &operator_guarantee(0, 0, None),
+        false,
+        &evidence,
+    );
+    for text in [
+        AUTHORITY_POSSIBLY_LIVE,
+        PROBE_EVIDENCED,
+        CLAIMED_REVOKED,
+        rtk_types::REVEAL_EQUIVALENT_LABEL,
+        PASS_THROUGH,
+    ] {
+        assert!(panel.handle.labels().iter().any(|l| l == text), "{text}");
+    }
 }

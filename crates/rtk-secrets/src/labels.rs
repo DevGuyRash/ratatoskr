@@ -96,8 +96,19 @@ pub struct HandlePanel {
     pub cap: u32,
     pub recovery_probability: f64,
 }
+#[derive(Default)]
+pub struct HandleEvidence<'a> {
+    pub recovery: Option<&'a crate::registry::Recovery>,
+    pub version: Option<&'a crate::registry::VersionRecord>,
+    pub authority_possibly_live: bool,
+    pub twin_bound: Option<&'a crate::twin::CollisionBound>,
+}
+pub const AUTHORITY_POSSIBLY_LIVE: &str = "authority possibly live.";
+pub const PROBE_EVIDENCED: &str = "probe-evidenced, not issuer-confirmed";
+pub const CLAIMED_REVOKED: &str = "claimed revoked";
 /// Custodian-state labels, never an agent's claim. `colluding` is the observed destination
 /// condition (MRA-5), not an admission class. It cannot remove MRA-1's key-bound guarantee.
+#[allow(clippy::too_many_arguments)] // Projections from separate trusted decision machines.
 pub fn handle_panel(
     name: String,
     p: &UsePolicy,
@@ -108,6 +119,7 @@ pub fn handle_panel(
     enforcement: EnforcementClass,
     operator: &OperatorGuarantee,
     colluding: bool,
+    evidence: &HandleEvidence<'_>,
 ) -> HandlePanel {
     let mut labels = vec![
         carry_assurance(mode).into(),
@@ -116,6 +128,46 @@ pub fn handle_panel(
     ];
     if let OperatorGuarantee::Unavailable(reason) = operator {
         labels.push((*reason).into());
+    }
+    if evidence.authority_possibly_live {
+        labels.push(AUTHORITY_POSSIBLY_LIVE.into());
+    }
+    if state.write_residual() {
+        labels.push(WRITE_RESIDUAL.into());
+    }
+    if let Some(recovery) = evidence.recovery {
+        labels.push(format!(
+            "slot recovery bound {}; unevidenced live values {}",
+            recovery.probability, recovery.unevidenced_live_values
+        ));
+        for (_, _, death) in &recovery.terms {
+            match death {
+                crate::registry::Death::ProbeEvidenced => labels.push(PROBE_EVIDENCED.into()),
+                crate::registry::Death::ClaimedRevoked => labels.push(CLAIMED_REVOKED.into()),
+                _ => {}
+            }
+        }
+        if !recovery.guarantee_available {
+            labels.push("Unavailable: slot recovery bound withdrawn".into());
+        }
+    }
+    if let Some(version) = evidence.version {
+        labels.push(format!(
+            "creation path {:?}; importer {}; opacity not claimed toward the importer",
+            version.origin, version.importer
+        ));
+    }
+    if let Some(bound) = evidence.twin_bound {
+        labels.push(format!(
+            "worst admissible compared field p_f = {}",
+            bound.probability()
+        ));
+    }
+    if l.tier() == crate::ledger::Tier::L {
+        labels.push(format!(
+            "whole-value comparison recovery bound N_try · 2^−H = {}",
+            l.candidate_recovery_probability()
+        ));
     }
     if p.acknowledgments.same_host_custody {
         labels.push("acknowledged: same-host-custody".into());
@@ -151,7 +203,7 @@ pub fn handle_panel(
     if state.rotate_at_source() {
         labels.push("rotate the credential at its source".into());
     }
-    if l.status() == crate::ledger::LedgerStatus::Unavailable {
+    if !l.guarantee_available() {
         labels.push(format!(
             "Unavailable: actual recovery bound 2^({} − {})",
             l.spent_bits(),

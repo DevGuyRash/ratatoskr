@@ -118,6 +118,9 @@ pub enum IssuanceAction {
     Execute(String),
     RevalidatePolicy,
     Reconcile,
+    /// Reconciliation found the original issuance; seal its artifacts with `complete`,
+    /// not a new `step` or a second mint.
+    RetrieveAndSeal,
     SealAndRevoke,
     AwaitExpiry,
     Terminal,
@@ -163,6 +166,7 @@ struct Closure {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct IssuanceBook {
+    admissions: BTreeSet<crate::ReleaseId>,
     instances: BTreeMap<IssuanceId, Instance>,
     closures: BTreeMap<IssuanceId, Closure>,
     owners: BTreeMap<AuthorityHandleId, IssuanceId>,
@@ -181,13 +185,17 @@ impl IssuanceBook {
     ) -> Result<()> {
         confinement.validate()?;
         protocol.validate(confinement.human_ceremony)?;
-        if self.instances.contains_key(&intent.instance)
+        if self.admissions.contains(&admitted.release)
+            || admitted.lineage != intent.lineage
+            || admitted.policy_digest != policy_digest
+            || self.instances.contains_key(&intent.instance)
             || intent.issuer != protocol.issuer
             || protocol.idempotency && intent.idempotency_key.as_ref().is_none_or(|k| k.is_empty())
             || admitted.reveal_equivalent
         {
             return Err(Error::denied("issuance intent binding"));
         }
+        self.admissions.insert(admitted.release);
         let id = intent.instance;
         self.instances.insert(
             id,
@@ -284,7 +292,7 @@ impl IssuanceBook {
             Reconciled::Unknown => Ok(IssuanceAction::Reconcile),
             Reconciled::Found => {
                 i.unknown = false;
-                Ok(IssuanceAction::Execute("retrieve-and-seal".into()))
+                Ok(IssuanceAction::RetrieveAndSeal)
             }
             Reconciled::Absent => {
                 i.unknown = false;
@@ -298,7 +306,7 @@ impl IssuanceBook {
     pub fn complete(
         &mut self,
         id: IssuanceId,
-        emitted: Vec<EmittedHandle>,
+        mut emitted: Vec<EmittedHandle>,
         consumed: &[AuthorityHandleId],
         now: Timestamp,
     ) -> Result<Phase> {
@@ -319,20 +327,24 @@ impl IssuanceBook {
             .get(&(i.state.clone(), op.clone()))
             .cloned()
             .ok_or_else(|| Error::denied("unknown transition"))?;
-        for h in &emitted {
+        for h in &mut emitted {
+            if h.declared_type
+                .as_ref()
+                .is_none_or(|t| !i.protocol.emitted_types.contains(t))
+            {
+                h.authority = true;
+            }
             if h.confirmed_revoked {
                 return Err(Error::denied(
                     "new authority cannot assert its own revocation",
                 ));
             }
-            if h.authority || h.declared_type.is_none() {
-                if let Some(lifetime) = i.protocol.authority_lifetime {
-                    if h.issuer_expires
-                        .is_none_or(|end| end <= now || end > i.started.saturating_add(lifetime))
-                    {
-                        return Err(Error::denied("minted authority lifetime exceeds bound"));
-                    }
-                }
+            if (h.authority || h.declared_type.is_none())
+                && let Some(lifetime) = i.protocol.authority_lifetime
+                && h.issuer_expires
+                    .is_none_or(|end| end <= now || end > i.started.saturating_add(lifetime))
+            {
+                return Err(Error::denied("minted authority lifetime exceeds bound"));
             }
         }
         let mut next_book = self.clone();
@@ -412,6 +424,38 @@ impl IssuanceBook {
             }
         }
         Ok(())
+    }
+    /// Continue only far enough to seal authority already created when policy was revoked.
+    /// Unknown outcomes must still be reconciled first. No authority or response is released.
+    pub fn seal_during_abort(
+        &mut self,
+        id: IssuanceId,
+        emitted: Vec<EmittedHandle>,
+        consumed: &[AuthorityHandleId],
+        now: Timestamp,
+    ) -> Result<()> {
+        let mut next = self.clone();
+        let i = next
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| Error::denied("unknown issuance"))?;
+        if !i.aborting {
+            return Err(Error::denied("instance not aborting"));
+        }
+        i.aborting = false;
+        next.complete(id, emitted, consumed, now)?;
+        if let Some(i) = next.instances.get_mut(&id) {
+            i.aborting = true;
+            i.terminal = false;
+        }
+        *self = next;
+        Ok(())
+    }
+    pub fn authority_possibly_live(&self, lineage: LineageId, now: Timestamp) -> bool {
+        self.instances
+            .values()
+            .filter(|i| i.intent.lineage == lineage)
+            .any(|i| self.closure_open(i.intent.instance, now).unwrap_or(true))
     }
     pub fn confirm_revoked(
         &mut self,

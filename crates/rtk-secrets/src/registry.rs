@@ -127,6 +127,8 @@ impl LineageRegistry {
         rtk_proto::tagged_digest("ratatoskr.secret.registration", &(r, fp.0.as_ref(), epoch))
             .map_err(|_| Error::malformed("registration encoding"))
     }
+    /// Persist this register and the mutated VerifierState atomically in one anchored
+    /// write. Never persist the authorization redemption separately from registration.
     pub fn register(
         &mut self,
         r: Registration,
@@ -399,7 +401,7 @@ impl LineageRegistry {
             r.slot == slot && !r.death.retired() && !r.issuer_expires.is_some_and(|e| now >= e)
         }) {
             if let Some(l) = self.ledgers.get(&r.lineage) {
-                guarantee_available &= l.status() != LedgerStatus::Unavailable;
+                guarantee_available &= l.guarantee_available();
                 terms.push((r.version, l.recovery_probability(), r.death));
             } else {
                 guarantee_available = false;
