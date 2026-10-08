@@ -447,6 +447,7 @@ pub struct Env {
 
 /// A broker running in this process, its store types erased.
 pub trait Running: Send + Sync {
+    fn authority(&self) -> rtk_broker::Authority;
     fn delivery_outcome(
         &self,
         target: rtk_types::MessageRef,
@@ -476,6 +477,9 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    fn authority(&self) -> rtk_broker::Authority {
+        Broker::authority(self)
+    }
     fn delivery_outcome(
         &self,
         target: rtk_types::MessageRef,

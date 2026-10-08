@@ -40,6 +40,81 @@ on_both! {
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
+    external_binding_revocations_are_scoped_and_replayed => external_binding;
+}
+
+async fn external_binding(env: Env) {
+    let mut pair = Pair::new(&env).await;
+    let owner = pair.b_org.identity();
+    let other = pair.b_org.identity();
+    let mut client = Client::connect(pair.b.addr, &env.ca, &owner).await;
+    let target = RevocationTarget::ExternalBinding {
+        principal: owner.principal,
+        key: rtk_proto::ControllerKeyId::from_bytes(rtk_crypto::sha256(&random16())),
+    };
+    let submit = |target| RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target,
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let wrong = RevocationTarget::ExternalBinding {
+        principal: other.principal,
+        key: rtk_proto::ControllerKeyId::from_bytes(rtk_crypto::sha256(&random16())),
+    };
+    assert_eq!(
+        refused(&client.call(&submit(wrong.clone())).await),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&client.call(&submit(target.clone())).await)
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !pair
+        .a
+        .running
+        .authority()
+        .revoked(target.clone())
+        .await
+        .unwrap()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "binding revocation propagates"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !pair
+            .a
+            .running
+            .authority()
+            .revoked(wrong.clone())
+            .await
+            .unwrap()
+    );
+    client.close().await;
+    pair.a.stop().await;
+    pair.a_site.stores.primary = Stores::named(&env, "binding-backup").await.primary;
+    pair.a = pair
+        .a_site
+        .start(
+            &env,
+            vec![pair.b_site.as_peer(&pair.ca)],
+            Pair::options(&env, &pair.b_org),
+        )
+        .await;
+    assert!(
+        pair.a
+            .running
+            .authority()
+            .revoked(target.clone())
+            .await
+            .unwrap(),
+        "the authority journal reconstructs the binding revocation"
+    );
+    wait_peered(&pair.a, pair.b_site.id()).await;
+    assert!(!pair.a.running.authority().revoked(wrong).await.unwrap());
+    pair.stop().await;
 }
 
 async fn replay_gate(env: Env) {

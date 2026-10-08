@@ -482,6 +482,11 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    /// The trusted hosted-service interface for durable lifecycle changes and replay.
+    pub fn authority(&self) -> crate::router::Authority {
+        crate::context::authority(&self.shared)
+    }
+
     /// The sequencer's persisted transport outcome for one device's copy (§8.5). Intended for
     /// trusted service/report assembly; a cursor recovery read does not claim a live delivery.
     pub async fn delivery_outcome(

@@ -147,10 +147,10 @@ where
     J: JournalStore + Clone + 'static,
 {
     let principal = match &submit.target {
-        RevocationTarget::Device { principal, .. } | RevocationTarget::Principal(principal) => {
-            *principal
-        }
-        RevocationTarget::Secret { .. } | RevocationTarget::ExternalBinding { .. } => {
+        RevocationTarget::Device { principal, .. }
+        | RevocationTarget::ExternalBinding { principal, .. }
+        | RevocationTarget::Principal(principal) => *principal,
+        RevocationTarget::Secret { .. } => {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     };
@@ -254,10 +254,10 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
     let principal = match target {
-        RevocationTarget::Device { principal, .. } | RevocationTarget::Principal(principal) => {
-            *principal
-        }
-        RevocationTarget::Secret { .. } | RevocationTarget::ExternalBinding { .. } => {
+        RevocationTarget::Device { principal, .. }
+        | RevocationTarget::ExternalBinding { principal, .. }
+        | RevocationTarget::Principal(principal) => *principal,
+        RevocationTarget::Secret { .. } => {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     };
