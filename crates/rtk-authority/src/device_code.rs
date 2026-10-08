@@ -27,7 +27,8 @@ pub struct DeviceCode {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PendingDevice {
     ticket: EnrollmentTicket,
-    requester: PrincipalId,
+    #[serde(skip)]
+    requester: Option<PrincipalId>,
     code_digest: [u8; 32],
     proved: Option<(DeviceId, VerifyingKey)>,
     proposal: Option<Proposal>,
@@ -102,7 +103,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         pending.retain(|_, entry| entry.ticket.expiry > self.clock.now());
         if pending
             .values()
-            .filter(|entry| entry.requester == requester)
+            .filter(|entry| entry.requester == Some(requester))
             .count()
             >= 5
         {
@@ -119,7 +120,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             ticket.id.0,
             PendingDevice {
                 ticket: ticket_copy,
-                requester,
+                requester: Some(requester),
                 code_digest,
                 proved: None,
                 proposal: None,
@@ -249,6 +250,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut entries = self.pending_devices.lock().await;
         let memory = entries.get_mut(&id.0).ok_or_else(missing)?;
         let mut pending: PendingDevice = crate::persistence::decode(&encode(memory)?)?;
+        pending.requester = memory.requester;
         let proposal = pending.proposal.as_ref().ok_or_else(missing)?;
         let ceremony_error = || Error::CeremonyRequired {
             proposal: proposal.id,

@@ -236,6 +236,7 @@ pub(crate) enum RateTable {
     #[cfg(feature = "opaque")]
     OpaqueUnknown,
 }
+type RateBuckets = std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>;
 /// One org authority. Storage types are the repository's existing backend seam.
 pub struct Authority<P, J, K> {
     pub(crate) db: Database<P, J>,
@@ -249,8 +250,7 @@ pub struct Authority<P, J, K> {
     pub(crate) compute: Arc<ComputePool>,
     pub(crate) pending_devices:
         tokio::sync::Mutex<std::collections::BTreeMap<[u8; 16], crate::device_code::PendingDevice>>,
-    pub(crate) rates:
-        [tokio::sync::Mutex<std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>>; 6],
+    pub(crate) rates: [tokio::sync::Mutex<RateBuckets>; 6],
     pub(crate) kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
     pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
     pub(crate) kt_guard: Arc<tokio::sync::Mutex<()>>,

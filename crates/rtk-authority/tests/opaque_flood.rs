@@ -72,10 +72,24 @@ async fn unknown_login_flood_cannot_block_a_registered_login() {
         let mut id = [0xEE; 16];
         id[..2].copy_from_slice(&n.to_be_bytes());
         let (_, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
-        let _ = a
-            .opaque_login(PrincipalId::from_bytes(id), purpose, request, &mut f.rng)
-            .await;
+        a.opaque_login(PrincipalId::from_bytes(id), purpose, request, &mut f.rng)
+            .await
+            .unwrap();
     }
+    let (_, extra) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
+    assert_eq!(
+        a.opaque_login(
+            PrincipalId::from_bytes([0xDD; 16]),
+            purpose,
+            extra,
+            &mut f.rng
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::Overloaded
+    );
     // Complete a real login, not just the server's first response.
     let (client, request) = OpaqueClientLogin::start(&mut f.rng, &passphrase).unwrap();
     let (server, response) = a

@@ -347,6 +347,23 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         .unwrap();
     assert_eq!(result.credential.statement.principal_id, plan.principal);
     assert_eq!(result.credential.statement.controller_set, plan.controllers);
+    // Approval retains the live rendezvous slot until expiry, even though requester
+    // quota metadata is not serialized into durable polling results.
+    let requester = human.credential.statement.principal_id;
+    for _ in 0..4 {
+        a.begin_device_code(requester, plan.principal, &mut f.rng)
+            .await
+            .unwrap();
+    }
+    f.clock.advance(DurationMs::from_millis(60_000));
+    assert_eq!(
+        a.begin_device_code(requester, plan.principal, &mut f.rng)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Overloaded
+    );
     f.clock.advance(DEVICE_CODE_LIFETIME);
     let polled = a
         .poll_device_code(
