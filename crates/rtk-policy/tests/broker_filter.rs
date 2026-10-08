@@ -1,0 +1,325 @@
+use rtk_crypto::SeededRng;
+use rtk_policy::*;
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+};
+use rtk_types::{PrincipalId, Timestamp, WakeLevel};
+use std::collections::BTreeSet;
+
+fn rule(
+    subject: ConsentSubject,
+    decision: ConsentDecision,
+    action: ConsentAction,
+    ceiling: Option<WakeLevel>,
+) -> ConsentRule {
+    ConsentRule::new(
+        subject,
+        action,
+        decision,
+        ceiling,
+        ConsentScope::Global,
+        Some(Timestamp::from_millis(10_000)),
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+}
+fn issue(
+    rules: Vec<ConsentRule>,
+    opt_in: BTreeSet<RuleRef>,
+    rate_limit: Option<(u64, rtk_types::DurationMs)>,
+) -> Result<BrokerConsentFilter, PolicyError> {
+    let manifest = ConsentManifest {
+        principal: PrincipalId::from_bytes([1; 16]),
+        version: 1,
+        base_version: None,
+        rules,
+        issued_at: Timestamp::UNIX_EPOCH,
+    };
+    let holder = biscuit_auth::KeyPair::from(
+        &biscuit_auth::PrivateKey::from_bytes(&[2; 32], biscuit_auth::builder::Algorithm::Ed25519)
+            .unwrap(),
+    )
+    .public()
+    .to_bytes()
+    .try_into()
+    .unwrap();
+    BrokerConsentFilter::issue(
+        &manifest,
+        &opt_in,
+        &CapabilityIssuer::from_bytes(&[1; 32]),
+        Timestamp::UNIX_EPOCH,
+        "broker",
+        holder,
+        rate_limit,
+        &mut SeededRng::from_u64(1),
+    )
+}
+fn reference(subject: &str, action: ConsentAction) -> RuleRef {
+    RuleRef {
+        action,
+        subject: subject.into(),
+        scope: "global".into(),
+        bridge: None,
+    }
+}
+#[test]
+fn a_class_deny_does_not_close_all_introductions() {
+    let filter = issue(
+        vec![
+            rule(
+                ConsentSubject::ViaBridge,
+                ConsentDecision::Deny,
+                ConsentAction::Contact,
+                None,
+            ),
+            rule(
+                ConsentSubject::Anyone,
+                ConsentDecision::Allow,
+                ConsentAction::Contact,
+                None,
+            ),
+        ],
+        [
+            reference("via-bridge", ConsentAction::Contact),
+            reference("anyone", ConsentAction::Contact),
+        ]
+        .into_iter()
+        .collect(),
+        None,
+    )
+    .unwrap();
+    assert!(!filter.closed_to_introductions);
+    assert!(
+        filter
+            .permits(
+                Timestamp::UNIX_EPOCH,
+                ConsentAction::Contact,
+                WakeLevel::None,
+                &ConsentWorld::default(),
+                &[],
+                Timestamp::UNIX_EPOCH
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn opted_in_ask_contact_passes_through_to_the_airlock() {
+    let named = PrincipalId::from_bytes([3; 16]);
+    for named_allow in [false, true] {
+        let mut rules = vec![rule(
+            ConsentSubject::Anyone,
+            ConsentDecision::Ask,
+            ConsentAction::Contact,
+            None,
+        )];
+        let mut opt_in: BTreeSet<_> = [reference("anyone", ConsentAction::Contact)]
+            .into_iter()
+            .collect();
+        if named_allow {
+            rules.push(rule(
+                ConsentSubject::Principal(named),
+                ConsentDecision::Allow,
+                ConsentAction::Contact,
+                None,
+            ));
+            opt_in.insert(reference(&named.to_string(), ConsentAction::Contact));
+        }
+        let filter = issue(rules, opt_in, None).unwrap();
+        assert!(!filter.closed_to_introductions);
+        for sender in [Some(named), Some(PrincipalId::from_bytes([4; 16])), None] {
+            for now in [Timestamp::UNIX_EPOCH, Timestamp::from_millis(11_000)] {
+                assert!(
+                    filter
+                        .permits(
+                            now,
+                            ConsentAction::Contact,
+                            WakeLevel::None,
+                            &ConsentWorld {
+                                sender,
+                                ..Default::default()
+                            },
+                            &[],
+                            now,
+                        )
+                        .unwrap(),
+                    "named_allow={named_allow} sender={sender:?} now={now:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn named_filters_lapse_to_endpoint_evaluation_and_do_not_affect_other_senders() {
+    let named = PrincipalId::from_bytes([3; 16]);
+    let action = ConsentAction::Contact;
+    let world = ConsentWorld {
+        sender: Some(named),
+        ..Default::default()
+    };
+    let other = ConsentWorld {
+        sender: Some(PrincipalId::from_bytes([4; 16])),
+        ..Default::default()
+    };
+    for decision in [ConsentDecision::Allow, ConsentDecision::Deny] {
+        let filter = issue(
+            vec![rule(
+                ConsentSubject::Principal(named),
+                decision,
+                action,
+                None,
+            )],
+            [reference(&named.to_string(), action)]
+                .into_iter()
+                .collect(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            filter
+                .permits(
+                    Timestamp::UNIX_EPOCH,
+                    action,
+                    WakeLevel::None,
+                    &world,
+                    &[],
+                    Timestamp::UNIX_EPOCH
+                )
+                .unwrap(),
+            decision == ConsentDecision::Allow
+        );
+        assert_eq!(
+            filter
+                .permits(
+                    Timestamp::UNIX_EPOCH,
+                    action,
+                    WakeLevel::None,
+                    &other,
+                    &[],
+                    Timestamp::UNIX_EPOCH
+                )
+                .unwrap(),
+            decision == ConsentDecision::Deny
+        );
+        assert_eq!(
+            filter
+                .permits(
+                    Timestamp::from_millis(11_000),
+                    action,
+                    WakeLevel::None,
+                    &world,
+                    &[],
+                    Timestamp::from_millis(11_000)
+                )
+                .unwrap(),
+            decision == ConsentDecision::Deny
+        );
+    }
+    assert!(matches!(
+        issue(
+            vec![rule(
+                ConsentSubject::Anyone,
+                ConsentDecision::Allow,
+                action,
+                None
+            )],
+            [reference("unknown", action)].into_iter().collect(),
+            None
+        ),
+        Err(PolicyError::PolicyDenied)
+    ));
+}
+
+#[test]
+fn sender_class_ceilings_and_signed_rate_constraints_are_enforced() {
+    let action = ConsentAction::Wake;
+    let filter = issue(
+        vec![
+            rule(
+                ConsentSubject::Anyone,
+                ConsentDecision::Allow,
+                action,
+                Some(WakeLevel::Interrupt),
+            ),
+            rule(
+                ConsentSubject::ViaBridge,
+                ConsentDecision::Allow,
+                action,
+                Some(WakeLevel::Normal),
+            ),
+        ],
+        [reference("anyone", action), reference("via-bridge", action)]
+            .into_iter()
+            .collect(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        filter
+            .permits(
+                Timestamp::UNIX_EPOCH,
+                action,
+                WakeLevel::Urgent,
+                &ConsentWorld::default(),
+                &[],
+                Timestamp::UNIX_EPOCH
+            )
+            .unwrap()
+    );
+    let bridged = ConsentWorld {
+        via_bridge: true,
+        ..Default::default()
+    };
+    assert!(
+        !filter
+            .permits(
+                Timestamp::UNIX_EPOCH,
+                action,
+                WakeLevel::Urgent,
+                &bridged,
+                &[],
+                Timestamp::UNIX_EPOCH
+            )
+            .unwrap()
+    );
+    let window = rtk_types::DurationMs::from_mins(1);
+    let limited = issue(
+        vec![rule(
+            ConsentSubject::Anyone,
+            ConsentDecision::Allow,
+            action,
+            None,
+        )],
+        [reference("anyone", action)].into_iter().collect(),
+        Some((2, window)),
+    )
+    .unwrap();
+    for (usage, allowed) in [
+        (None, false),
+        (Some((window, 0)), true),
+        (Some((window, 1)), true),
+        (Some((window, 2)), false),
+        (Some((rtk_types::DurationMs::from_mins(2), 0)), false),
+    ] {
+        let world = ConsentWorld {
+            rate_usage: usage,
+            ..Default::default()
+        };
+        assert_eq!(
+            limited
+                .permits(
+                    Timestamp::UNIX_EPOCH,
+                    action,
+                    WakeLevel::Normal,
+                    &world,
+                    &[],
+                    Timestamp::UNIX_EPOCH
+                )
+                .unwrap(),
+            allowed
+        );
+    }
+}
