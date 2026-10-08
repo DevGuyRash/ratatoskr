@@ -1,0 +1,56 @@
+# Appendix G's worked-example adapter (`bound:acme-http`), compiled only with the
+# `adapter-reference` feature. The destination is the `acme` fake of the canonical scenario:
+# an API whose bearer keys are a public prefix plus 16 random bytes.
+id = "acme-http"
+domain = "acme"
+kind = "http"
+feature = "adapter-reference"
+review = "unreviewed"
+queue = 0
+placement = { kind = "header", name = "authorization", prefix = "Bearer " }
+max_response_bytes = 65536
+reflection = "The acme API, as documented, returns neither the API key nor any function of it in an order or a key-verification response, and offers no operation that compares the key with caller-supplied data except the declared verify_key_prefix predicate."
+leaks = "Success or failure, timing, and the projected order fields."
+
+[[operations]]
+name = "get_order"
+method = "GET"
+path = "/v1/orders/{order}"
+effect = "E1"
+class = "MRA-2"
+safe_idempotent = true
+params = [{ name = "order", type = "text", max = 32, charset = "id" }]
+projection = [
+    { name = "id", type = "text", max = 64, rule = "compared", near_uniform_bits = 0 },
+    { name = "status", type = "enum", values = ["pending", "paid", "packed", "shipped", "delivered", "cancelled"], rule = "compared", near_uniform_bits = 0 },
+    { name = "total_cents", type = "integer", min = 0, max = 1000000000, rule = "compared", near_uniform_bits = 0 },
+    { name = "request_id", type = "text", max = 64, rule = "volatile" },
+]
+
+[[operations]]
+name = "create_order"
+method = "POST"
+path = "/v1/orders"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+body = "json"
+params = [
+    { name = "sku", type = "text", max = 32, charset = "id" },
+    { name = "quantity", type = "integer", min = 1, max = 1000 },
+]
+projection = [
+    { name = "outcome", type = "enum", values = ["created", "rejected"], rule = "compared", near_uniform_bits = 0 },
+    { name = "id", type = "text", max = 64, rule = "compared", near_uniform_bits = 0 },
+]
+
+[[operations]]
+name = "verify_key_prefix"
+method = "GET"
+path = "/v1/keys/verify-prefix/{prefix}"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+predicate = { field = "match", delay_ms = 400 }
+params = [{ name = "prefix", type = "text", max = 64, charset = "printable" }]
+projection = [{ name = "match", type = "boolean", rule = "compared", near_uniform_bits = 0 }]

@@ -1,0 +1,30 @@
+# Signs git commit objects the gate builds (§7.11 cryptographic adapters, §25 E1 position 5's
+# signing half): tree, parents and message from typed fields, author and committer fixed to the
+# principal by the creator's policy. The signature is an sshsig in the `git` namespace, embedded
+# as the commit's `gpgsig` header; the signed object is public by design and returned.
+id = "git-commit"
+domain = "git-commit"
+kind = "crypto"
+feature = "adapter-crypto"
+review = "unreviewed"
+queue = 0
+placement = { kind = "signer", scheme = "sshsig:git" }
+reflection = "Not a reflection surface: the gate builds the whole object and returns only the public signature."
+leaks = "The signed commit object, which is public by design."
+
+[[operations]]
+name = "sign_commit"
+effect = "E1"
+class = "MRA-1"
+safe_idempotent = true
+output = "public-signature"
+content = { max = 60000 }
+params = [
+    { name = "tree", type = "text", max = 64, charset = "hex" },
+    { name = "parents", type = "text", max = 520, charset = "hexlist" },
+    { name = "author_name", type = "text", max = 128, charset = "name", fixed = true },
+    { name = "author_email", type = "text", max = 128, charset = "email", fixed = true },
+    { name = "timestamp", type = "integer", min = 0, max = 17179869184 },
+    { name = "timezone", type = "enum", values = ["+0000", "+0100", "+0200", "+0300", "+0400", "+0530", "+0800", "+0900", "+1000", "-0300", "-0400", "-0500", "-0600", "-0700", "-0800"] },
+]
+projection = [{ name = "commit", type = "text", max = 65536, rule = "compared" }]

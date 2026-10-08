@@ -1,0 +1,450 @@
+//! The custodian's two local APIs (§7.11, §17.5): the **ingest API**, served only to a local
+//! creator, and the **use API**, served only to the gate. Each frame on either socket is the
+//! RCE encoding of one call or answer; the core messages are `rtk-proto`'s custodian protocol,
+//! wrapped here with the authenticated context the custodian needs. No call or answer carries a
+//! secret value, except the raw value frames that follow a `Put` on the ingest socket and go
+//! nowhere but the custodian.
+use crate::state::{CellKind, UseLedgerEntry};
+use rtk_crypto::{VerifyingKey, X25519Public};
+use rtk_policy::CapabilityRoot;
+use rtk_proto::{
+    CeremonyConfirmation, IngestRequest, RelayRequest, ReserveRequest, SecretPayload, Signed,
+    UseRequest, UseResult,
+};
+use rtk_secrets::CellId;
+use rtk_secrets::policy::{ControllerGrant, UsePolicy};
+use rtk_types::{
+    ControllerSeparation, EnforcementClass, LineageId, Outcome, PrincipalId, SecretHandle,
+    SecretHandleId, Seq, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+
+/// Largest call frame either socket accepts (the value itself streams separately).
+pub const MAX_CALL_BYTES: usize = 1024 * 1024;
+
+/// The constant `sealed` output a use returns when its result is withheld (a twin-gated read
+/// whose primary and twin persistently disagree, §7.11 MRA-2). It carries nothing about the
+/// value.
+pub const SEALED: &[u8] = b"sealed";
+
+/// How the value reached `rtk secret put` (§7.11: never an argument).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueSource {
+    /// The controlling terminal with echo off.
+    Terminal,
+    /// Standard input.
+    Stdin,
+    /// A file.
+    File,
+}
+
+/// The local creator's authenticated context on the ingest socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatorContext {
+    /// The creating principal (bound to the connection's client token by the supervisor).
+    pub principal: PrincipalId,
+    /// Its capability root from KT; the policy token must verify under it.
+    pub root: CapabilityRoot,
+    /// Where the value came from, for the exposure list.
+    pub source: ValueSource,
+    /// The platform classifier reports an agent running unconfined as the same OS user.
+    pub unconfined_same_user_agent: bool,
+}
+
+/// What `generate` creates inside the custodian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GenerateSpec {
+    /// An Ed25519 signing key; only its public key leaves the custodian.
+    Ed25519SigningKey,
+    /// A random token of this many bytes, hex-encoded, to register with a service; it is used
+    /// only through the policy's uses.
+    Token {
+        /// Random bytes (16 to 64).
+        bytes: u8,
+    },
+    /// A random MAC key of 32 bytes.
+    MacKey,
+}
+
+/// What `exchange` asks an issuer for (§7.11 "exchange": the custodian performs the issuance
+/// itself through the network policy; the value is seen by the issuer and the custodian only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeSpec {
+    /// The issuer's token endpoint (HTTPS, through rtk-net's network policy).
+    pub token_url: String,
+    /// The OAuth client identifier.
+    pub client_id: String,
+    /// An authorization code obtained by the creator's browser (single-use).
+    pub code: String,
+    /// The redirect URI the code was issued for.
+    pub redirect_uri: String,
+    /// The PKCE code verifier, if the code was issued with a challenge.
+    pub code_verifier: Option<String>,
+    /// For a twin (MRA-2): the twin's own request and a second code from the same account and
+    /// scope; the custodian mints both and arms twin gating.
+    pub twin: Option<Box<TwinExchange>>,
+    /// The endpoint's journaled attempt for this E3 creation (§10.6 row 9).
+    pub attempt_id: rtk_types::AttemptId,
+    /// Its external idempotency key.
+    pub ext_key: rtk_proto::ExtKey,
+}
+
+/// The twin half of an exchange.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinExchange {
+    /// The twin secret's metadata and policy.
+    pub request: IngestRequest,
+    /// The second authorization code.
+    pub code: String,
+    /// Its PKCE verifier.
+    pub code_verifier: Option<String>,
+}
+
+/// Calls on the ingest socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IngestCall {
+    /// `rtk secret put`: exactly `request.value_len` bytes of value follow in raw frames.
+    Put {
+        /// The creator.
+        creator: CreatorContext,
+        /// The secret's metadata and policy.
+        request: IngestRequest,
+    },
+    /// Create the value inside the custodian.
+    Generate {
+        /// The creator.
+        creator: CreatorContext,
+        /// The secret's metadata and policy.
+        request: IngestRequest,
+        /// What to generate.
+        spec: GenerateSpec,
+    },
+    /// Obtain the value from an issuer.
+    Exchange {
+        /// The creator.
+        creator: CreatorContext,
+        /// The secret's metadata and policy.
+        request: IngestRequest,
+        /// The issuance.
+        spec: ExchangeSpec,
+    },
+    /// The separate authorization ceremony that makes an import usable (CI-3′).
+    Activate {
+        /// The creator.
+        creator: CreatorContext,
+        /// The pending secret.
+        handle: SecretHandleId,
+        /// The confirmation from the creator's confirming device.
+        confirmation: Signed<CeremonyConfirmation>,
+        /// That device's key, from KT.
+        device_key: VerifyingKey,
+    },
+    /// Re-sign an activated import whose lineage differs from the proposed one.
+    Finalize {
+        /// The creator.
+        creator: CreatorContext,
+        /// The pending secret.
+        handle: SecretHandleId,
+        /// The re-signed policy bundle (RCE `PolicyBundle`).
+        #[serde(with = "serde_bytes")]
+        policy: Vec<u8>,
+    },
+}
+
+/// Answers on the ingest socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // one answer per frame; boxing would buy nothing
+pub enum IngestAnswer {
+    /// Sealed: the payload of the `secret` message, and who saw the value before sealing.
+    Sealed {
+        /// The secret message payload.
+        payload: SecretPayload,
+        /// The exposure set for the path used, in words.
+        exposure: Vec<String>,
+        /// For `generate`: the public part (a public key), never the value.
+        public: Option<Vec<u8>>,
+        /// A twin sealed by the same exchange.
+        twin: Option<SecretPayload>,
+    },
+    /// The uniform acknowledgment of a cross-register import: usable only after `Activate`.
+    PendingActivation {
+        /// The exposure set for the path used.
+        exposure: Vec<String>,
+    },
+    /// The import joined an existing lineage of its creator; re-sign the policy for it.
+    NeedsPolicy {
+        /// The lineage the policy must name.
+        lineage: LineageId,
+    },
+    /// Refused with a typed outcome.
+    Refused(Outcome),
+}
+
+/// Authenticated facts the endpoint supplies when it hands the custodian a received secret
+/// message: the creator's capability root from KT, and for a sequenced budget the key of the
+/// space's sequencer that signs spend-register winners.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptFacts {
+    /// The creator's capability root.
+    pub creator_root: CapabilityRoot,
+    /// The secret's space.
+    pub space: rtk_types::SpaceId,
+    /// The space sequencer's key, for sequenced budgets.
+    pub sequencer: Option<VerifyingKey>,
+    /// For a twin: the primary secret whose MRA-2 reads it gates.
+    pub twin_of: Option<SecretHandleId>,
+    /// How the value was created (the handle's creation-path label).
+    pub origin: rtk_proto::IngestOrigin,
+    /// KT-authenticated statement keys of the custodians that relayed it, by custodian key.
+    pub relay_signers: Vec<(X25519Public, VerifyingKey)>,
+    /// For an import from another device: the creator's separate activation ceremony (CI-3′),
+    /// confirmed on its confirming device over [`crate::ingest::activation_digest`].
+    pub activation: Option<DeviceActivation>,
+}
+
+/// The activation ceremony that makes an import from another device usable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceActivation {
+    /// The confirmation from the creator's confirming device.
+    pub confirmation: Signed<CeremonyConfirmation>,
+    /// That device's key, from KT.
+    pub device_key: VerifyingKey,
+}
+
+/// Effective authority and other domain decisions the gate supplies with each use. The gate can
+/// only lose availability by lying here: policy, budgets, ledgers and passports are the
+/// custodian's own checks (§7.11 zero-trust table, "breached gate").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateFacts {
+    /// The caller's principal kind from identity evaluation.
+    pub caller_is_agent: bool,
+    /// The enforcement class on this path of use (§12.6).
+    pub enforcement: EnforcementClass,
+    /// Effective authority for the operation (§12.1).
+    pub authority_allowed: bool,
+    /// Required approvals are present.
+    pub approvals_satisfied: bool,
+    /// No andon is engaged in scope (§14.5).
+    pub andon_clear: bool,
+    /// The revocation feed's revoked token identifiers.
+    pub revoked: Vec<Vec<u8>>,
+    /// When that feed was current.
+    pub revocation_as_of: Timestamp,
+    /// A controller grant for pass-through or a high-value write, with its evidence.
+    pub grant: Option<GrantFacts>,
+}
+
+/// A controller grant and the identity facts that authenticate its signer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantFacts {
+    /// The signed grant.
+    pub grant: Signed<ControllerGrant>,
+    /// The creator's controller key.
+    pub key: VerifyingKey,
+    /// The signer is a human controller.
+    pub human: bool,
+    /// The controller set's separation class.
+    pub separation: ControllerSeparation,
+    /// Signed on a user-verified device.
+    pub user_verified: bool,
+    /// Inside a completed ceremony.
+    pub ceremony_completed: bool,
+}
+
+/// The space sequencer's signed statement that a conditional spend-register write won its slot
+/// (§6.13, §7.11 `sequenced`). The custodian verifies it with the sequencer key it accepted the
+/// secret with before deserializing the reservation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterWin {
+    /// The handle.
+    pub handle: SecretHandleId,
+    /// The winning write's sequence.
+    pub seq: Seq,
+    /// The RCE-encoded `rtk_secrets::budget::WonReservation` the register authority produced.
+    #[serde(with = "serde_bytes")]
+    pub reservation: Vec<u8>,
+}
+
+impl rtk_proto::Statement for RegisterWin {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.secret.register-win",
+            rtk_crypto::KeyClass::Broker,
+        )
+    }
+}
+
+/// One `secret.use`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseCall {
+    /// The use passport: the request signed by the attested cell key.
+    pub passport: Signed<UseRequest>,
+    /// The current capability token for the policy, holder-bound to the cell key.
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+    /// The gate's domain decisions.
+    pub facts: GateFacts,
+    /// The document a crypto adapter operation consumes (bound by `content_sha256`).
+    pub content: Option<serde_bytes::ByteBuf>,
+    /// The sequenced spend register's signed winner, on the second call of a sequenced use.
+    pub register: Option<Signed<RegisterWin>>,
+}
+
+/// The answer to a use: `rtk-proto`'s result, the signed use-ledger entry the endpoint posts to
+/// the space, and for a sequenced budget the reservation to make before calling again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseAnswer {
+    /// Done or refused.
+    pub result: UseResult,
+    /// The use-ledger record of this use or refusal.
+    pub ledger: Option<Signed<UseLedgerEntry>>,
+    /// Reserve this slot in the space's spend register, then repeat the call with the winner.
+    pub reserve: Option<ReserveRequest>,
+}
+
+/// `secret.relay`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCall {
+    /// The relay request (`narrowing` is the RCE [`RelayNarrowing`]).
+    pub request: RelayRequest,
+    /// The relaying principal.
+    pub caller: PrincipalId,
+    /// The relayer's capability token (rights `secret:share`), holder-bound to `holder`.
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+    /// The token holder key the relayer proved.
+    pub holder: [u8; 32],
+    /// The gate's facts.
+    pub facts: GateFacts,
+    /// The recipient's consent to receive it (§12.9).
+    pub consent: bool,
+    /// Verified current role membership when the target is a role.
+    pub role_membership_verified: bool,
+    /// The recipient custodian's class and basis, from its KT conformance (§25 F2).
+    pub recipient_custody: rtk_types::CustodianClass,
+    /// The recipient custodian's attested basis.
+    pub recipient_attested: bool,
+    /// The recipient's enforcement class.
+    pub recipient_enforcement: EnforcementClass,
+    /// The recipient is an agent principal.
+    pub recipient_is_agent: bool,
+    /// The sequenced register's signed winner for the transferred uses.
+    pub register: Option<Signed<RegisterWin>>,
+}
+
+/// The child policy a relay asks for and its token, attenuated by the relayer's endpoint
+/// through rtk-policy. The custodian checks the child is the parent intersected with the
+/// narrowing; it never widens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayNarrowing {
+    /// The child's policy metadata.
+    pub child: UsePolicy,
+    /// The child's capability token.
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+}
+
+/// Calls on the use socket (the gate only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
+pub enum GateCall {
+    /// Hand over a received `secret` message sealed to this custodian (S1 carry, S2 delivery,
+    /// import from another device, a relayed child, or a rotation to a newer generation).
+    Accept {
+        /// The message payload.
+        payload: SecretPayload,
+        /// Authenticated facts for it.
+        facts: AcceptFacts,
+    },
+    /// Register an execution cell the sandbox launcher started, or create a veiled cell.
+    RegisterCell {
+        /// The cell kind.
+        kind: CellKind,
+        /// The principal it runs for.
+        principal: PrincipalId,
+        /// Its passport key.
+        key: VerifyingKey,
+        /// When its attestation lapses.
+        valid_until: Timestamp,
+        /// Its declared release need in bits (`cell-would-seal`).
+        need_bits: u32,
+    },
+    /// Destroy a cell at the end of its run budget (CI-2).
+    DestroyCell {
+        /// The cell.
+        cell: CellId,
+    },
+    /// `secret.use`.
+    Use(Box<UseCall>),
+    /// `secret.relay`.
+    Relay(Box<RelayCall>),
+    /// Revoke a secret: no further uses here.
+    Revoke {
+        /// The secret.
+        handle: SecretHandleId,
+    },
+    /// Burn a secret: delete its envelope here.
+    Burn {
+        /// The secret.
+        handle: SecretHandleId,
+    },
+    /// `rtk explain secret`.
+    Explain {
+        /// The secret.
+        handle: SecretHandleId,
+    },
+    /// The use ledger of a secret from a sequence number on.
+    Ledger {
+        /// The secret.
+        handle: SecretHandleId,
+        /// First sequence number to return.
+        after: u64,
+    },
+    /// The custodian's signed conformance statement (§25 F2).
+    Conformance,
+}
+
+/// Answers on the use socket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum GateAnswer {
+    /// The handle a delivered secret shows.
+    Accepted(SecretHandle),
+    /// A cell's attestation bytes for its passports.
+    Cell {
+        /// The cell.
+        cell: CellId,
+        /// The attestation its passports carry.
+        #[serde(with = "serde_bytes")]
+        attestation: Vec<u8>,
+    },
+    /// Done.
+    Done,
+    /// A use's answer.
+    Use(UseAnswer),
+    /// A relay's child secret.
+    Relayed {
+        /// The child `secret` message payload.
+        child: SecretPayload,
+        /// Uses transferred.
+        transferred: u64,
+        /// The ledger record of the relay.
+        ledger: Signed<UseLedgerEntry>,
+    },
+    /// What `rtk explain secret` shows.
+    Explained(crate::lifecycle::Explanation),
+    /// Use-ledger entries.
+    Ledger(Vec<Signed<UseLedgerEntry>>),
+    /// The conformance statement.
+    Conformance(Signed<crate::conformance::ConformanceStatement>),
+    /// Refused with a typed outcome.
+    Refused(Outcome),
+}
+
+/// The custodian's public identity for KT and the endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodianIdentity {
+    /// The HPKE key envelopes are sealed to.
+    pub custodian_key: X25519Public,
+    /// The key that signs the custodian's statements.
+    pub statement_key: VerifyingKey,
+}

@@ -1,0 +1,23 @@
+# Decryption with a sealed key over a CCA-secure format only (age), every failure collapsed to
+# one `decrypt-failed`. The plaintext returns to the caller: the use is a read right over
+# everything encrypted to that key, and the handle says so.
+id = "age-decrypt"
+domain = "age-decrypt"
+kind = "decrypt"
+feature = "adapter-decrypt"
+review = "unreviewed"
+queue = 0
+placement = { kind = "decryption" }
+reflection = "Not a reflection surface: decryption is performed by the custodian and failures are indistinguishable."
+leaks = "The plaintext of a ciphertext that authenticates under the key, which is the key's read right."
+max_response_bytes = 1048576
+
+[[operations]]
+name = "decrypt"
+effect = "E1"
+class = "MRA-1"
+safe_idempotent = true
+output = "public-decryption"
+content = { max = 900000 }
+params = []
+projection = [{ name = "plaintext", type = "text", max = 1200000, rule = "compared" }]

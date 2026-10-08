@@ -1,0 +1,149 @@
+//! The custodian's only outbound path: rtk-net, with the policy's pinned destination identity.
+//! The custodian places the credential itself, in the one place the adapter manifest names.
+use crate::adapter::{AdapterManifest, CredentialPlacement, HttpPlan};
+use crate::custodian::Custodian;
+use crate::error::{Error, Result};
+use crate::value::SecretValue;
+use rtk_env::Clock;
+use rtk_net::tls::{ClientTls, SpkiPin, SpkiPins, TrustRoots};
+use rtk_net::{Dns, HttpRequest, Limits, Network, NetworkPolicy, SendProgress};
+use rtk_secrets::policy::Destination;
+use rtk_types::HasOutcome;
+use rtk_types::Outcome;
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+/// The diagnostic of a request that failed before its first byte was written: nothing reached
+/// the destination, so a retry under the same key cannot duplicate anything.
+pub(crate) const NOT_SENT: &str = "request not sent";
+
+/// How a failed call ended, in the effect machine's terms (`rtk_delivery::ExternalResult`):
+/// before any byte was sent, possibly at the destination, or definitely there.
+pub(crate) fn external_result(error: &Error) -> rtk_delivery::ExternalResult {
+    match error.outcome {
+        Outcome::OutcomeUnknown { .. } => rtk_delivery::ExternalResult::Ambiguous,
+        _ if error.reason == NOT_SENT => rtk_delivery::ExternalResult::PreCallFailure,
+        _ => rtk_delivery::ExternalResult::FailedDefinite,
+    }
+}
+
+/// The operator's network policy, resolver and trust roots for the custodian's destinations.
+#[derive(Clone)]
+pub struct NetworkConfig {
+    /// The §17.3 network policy (operator allowlist, ports, internal grants).
+    pub policy: NetworkPolicy,
+    /// The resolver; every A and AAAA answer is validated.
+    pub dns: Arc<dyn Dns>,
+    /// The trust roots for destination certificates.
+    pub roots: TrustRoots,
+    /// The clock certificates are checked against.
+    pub clock: Arc<dyn Clock>,
+}
+
+impl Custodian {
+    /// A network whose TLS accepts only the destination's pinned SPKI, when the policy pins one
+    /// (an all-zero pin means certificate validation against the trust roots alone).
+    pub(crate) fn network(&self, pin: Option<[u8; 32]>) -> Option<Network> {
+        let config = self.inner.network.as_ref()?;
+        let pins = match pin {
+            Some(pin) if pin != [0; 32] => {
+                // rtk-net requires a distinct backup for rotation; an unguessable one admits
+                // only the pinned key.
+                let backup = SpkiPin(rtk_crypto::sha256(&[pin.as_slice(), b"no-backup"].concat()));
+                Some(SpkiPins::new(SpkiPin(pin), vec![backup]).ok()?)
+            }
+            _ => None,
+        };
+        let tls = ClientTls::new(config.roots.clone(), pins, None, config.clock.clone()).ok()?;
+        Some(Network::new(config.policy.clone(), config.dns.clone(), tls))
+    }
+
+    /// Send one adapter-built request to the policy's pinned origin, placing the credential.
+    /// A failure before the first byte is a definite failure; after it, `outcome-unknown`.
+    pub(crate) async fn send_http(
+        &self,
+        manifest: &AdapterManifest,
+        destination: &Destination,
+        plan: &HttpPlan,
+        value: &SecretValue,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        let Destination::Origin {
+            origin,
+            identity_pin,
+        } = destination
+        else {
+            return Err(Error::denied(
+                "an HTTP operation needs an origin destination",
+            ));
+        };
+        let network = self
+            .network(Some(*identity_pin))
+            .ok_or_else(|| Error::new(Outcome::CapabilityAbsent, "no network configured"))?;
+        let url = format!("{}{}", origin.trim_end_matches('/'), plan.path);
+        let target = rtk_net::Destination::parse(&url)?;
+        if target.origin().as_str() != rtk_net::Destination::parse(origin)?.origin().as_str() {
+            return Err(Error::denied("request left the pinned origin"));
+        }
+        let mut request = HttpRequest::new(
+            plan.method.clone(),
+            target,
+            Zeroizing::new(plan.body.clone()),
+        );
+        for (name, value) in &plan.headers {
+            request.headers.append(name.clone(), value.clone());
+        }
+        if plan.credential {
+            place(&mut request, manifest.placement, value)?;
+        }
+        let limits = Limits {
+            response_bytes: manifest.max_response_bytes as usize,
+            ..Limits::default()
+        };
+        let progress = SendProgress::default();
+        match network.send(request, limits, progress.clone()).await {
+            Ok(response) => Ok((response.status.as_u16(), response.body)),
+            Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
+                Err(Error::new(e.outcome(), NOT_SENT))
+            }
+            Err(_) => Err(Error::unknown(
+                "the request may have reached the destination",
+            )),
+        }
+    }
+}
+
+fn place(
+    request: &mut HttpRequest,
+    placement: CredentialPlacement,
+    value: &SecretValue,
+) -> Result<()> {
+    let header = match placement {
+        CredentialPlacement::Header { name, prefix } => {
+            let mut bytes = Zeroizing::new(prefix.as_bytes().to_vec());
+            bytes.extend_from_slice(value.expose());
+            let mut header = ::http::HeaderValue::from_bytes(&bytes)
+                .map_err(|_| Error::denied("credential is not a valid header value"))?;
+            header.set_sensitive(true);
+            let name = ::http::HeaderName::from_lowercase(name.as_bytes())
+                .map_err(|_| Error::malformed("credential header name"))?;
+            (name, header)
+        }
+        CredentialPlacement::BasicAuth => {
+            let encoded = Zeroizing::new(data_encoding::BASE64.encode(value.expose()));
+            let mut bytes = Zeroizing::new(b"Basic ".to_vec());
+            bytes.extend_from_slice(encoded.as_bytes());
+            let mut header = ::http::HeaderValue::from_bytes(&bytes)
+                .map_err(|_| Error::denied("credential is not a valid header value"))?;
+            header.set_sensitive(true);
+            (::http::header::AUTHORIZATION, header)
+        }
+        _ => {
+            return Err(Error::new(
+                Outcome::CapabilityAbsent,
+                "this credential placement is not built for HTTP in this build",
+            ));
+        }
+    };
+    request.headers.insert(header.0, header.1);
+    Ok(())
+}

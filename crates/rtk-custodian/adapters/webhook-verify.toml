@@ -1,0 +1,26 @@
+# The ingest `verify-mac` operation (§17.3, architecture §2 rtk-custodian): verify a provider's
+# Standard Webhooks `v1` HMAC signature over an ingested event with the provider's signing secret,
+# a sealed secret held by the ingest member's custodian. Only the verdict leaves the custodian.
+id = "webhook-verify"
+domain = "webhook-verify"
+kind = "crypto"
+feature = "adapter-crypto"
+review = "unreviewed"
+queue = 0
+placement = { kind = "signer", scheme = "hmac-sha256" }
+reflection = "Not a reflection surface: the only output is a one-bit verdict on a full tag."
+leaks = "Whether a presented signature verifies; a full HMAC-SHA256 tag cannot be guessed."
+
+[[operations]]
+name = "verify"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+output = "mac"
+content = { max = 900000 }
+params = [
+    { name = "msg_id", type = "text", max = 128, charset = "printable" },
+    { name = "timestamp", type = "integer", min = 0, max = 17179869184 },
+    { name = "signature", type = "text", max = 2048, charset = "printable" },
+]
+projection = [{ name = "valid", type = "boolean", rule = "compared" }]

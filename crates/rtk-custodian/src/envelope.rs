@@ -1,0 +1,134 @@
+//! The secret message shape (§7.11): HPKE envelopes of the value to each recipient's custodian
+//! key, the creator-signed use policy, and the handle with its display fields.
+//!
+//! Each envelope's associated data binds it to the handle, the policy generation and digest,
+//! the declared kind and the exact recipient key and device. A carrier or broker can therefore
+//! neither move an envelope to another handle nor pair it with a wider policy: the envelope
+//! opens only together with the policy it was sealed for.
+use crate::error::{Error, Result};
+use crate::keys::CustodianKeys;
+use crate::value::SecretValue;
+use rtk_crypto::X25519Public;
+use rtk_proto::{CustodianRecipient, SecretEnvelope, Signed};
+use rtk_secrets::policy::{RelayCertificate, UsePolicy};
+use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, SecretKind};
+use serde::{Deserialize, Serialize};
+
+const ENVELOPE_INFO: &[u8] = b"ratatoskr.secret.envelope/v1";
+
+/// The bytes a `secret` message carries as its creator-signed use policy: the policy metadata
+/// the capability token's audience commits to, the holder-bound token itself, and for a relayed
+/// child the owner's root policy and the custodian-signed relay chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBundle {
+    /// The policy in force for this envelope (the relay chain's tip for a child).
+    pub policy: UsePolicy,
+    /// The owner's original policy, for a relayed child.
+    pub root: Option<UsePolicy>,
+    /// The custodian-signed transfer certificates from the root to `policy`.
+    pub relays: Vec<Signed<RelayCertificate>>,
+    /// The Biscuit capability token (rtk-policy), holder-bound, at most one hour.
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+    /// For a relayed child: the relaying custodian's grant of leakage bits from its slice.
+    pub grant: Option<Signed<LeakGrant>>,
+}
+
+/// The relaying custodian's signed statement of the leakage bits it transferred to a child
+/// (§7.11 relay: budgets transfer, never copy). The child's custodian allocates exactly these.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeakGrant {
+    /// The child policy's digest.
+    pub child: [u8; 32],
+    /// The bits transferred.
+    pub bits: u32,
+}
+
+impl rtk_proto::Statement for LeakGrant {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.secret.leak-grant", rtk_crypto::KeyClass::Device)
+    }
+}
+
+impl PolicyBundle {
+    /// Decode the policy bytes of a `secret` message, bounded.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        rtk_codec::from_slice_with_limits(
+            bytes,
+            rtk_codec::Limits {
+                max_size: 256 * 1024,
+                max_depth: 32,
+                max_seq_len: 4096,
+            },
+        )
+        .map_err(|_| Error::malformed("policy bundle"))
+    }
+    /// Encode for a `secret` message.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(rtk_codec::to_vec(self)?)
+    }
+}
+
+#[derive(Serialize)]
+struct EnvelopeBinding {
+    handle: SecretHandleId,
+    generation: Generation,
+    policy: [u8; 32],
+    kind: SecretKind,
+    recipient: X25519Public,
+    device: DeviceId,
+}
+
+fn binding(policy: &UsePolicy, recipient: X25519Public, device: DeviceId) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&EnvelopeBinding {
+        handle: policy.handle,
+        generation: policy.generation,
+        policy: policy.digest()?,
+        kind: policy.evidence.kind,
+        recipient,
+        device,
+    })?)
+}
+
+/// Seal `value` to one recipient custodian for `policy`.
+pub(crate) fn seal(
+    value: &SecretValue,
+    policy: &UsePolicy,
+    recipient: &CustodianRecipient,
+) -> Result<SecretEnvelope> {
+    let aad = binding(policy, recipient.custodian_key, recipient.device)?;
+    Ok(SecretEnvelope {
+        device: recipient.device,
+        custodian_key: recipient.custodian_key,
+        envelope: rtk_crypto::hpke_seal(
+            &recipient.custodian_key,
+            ENVELOPE_INFO,
+            &aad,
+            value.expose(),
+        )?,
+    })
+}
+
+/// Open the envelope sealed to this custodian for `policy`. Every failure, including a policy
+/// that is not the one the envelope was sealed for, is the same `decrypt-failed`.
+pub(crate) fn open(
+    keys: &CustodianKeys,
+    envelope: &SecretEnvelope,
+    policy: &UsePolicy,
+) -> Result<SecretValue> {
+    if envelope.custodian_key != keys.custodian_key() {
+        return Err(Error::new(
+            Outcome::DecryptFailed,
+            "envelope sealed to another custodian",
+        ));
+    }
+    let aad = binding(policy, envelope.custodian_key, envelope.device)?;
+    let plain = rtk_crypto::hpke_open(keys.hpke(), ENVELOPE_INFO, &aad, &envelope.envelope)
+        .map_err(|_| {
+            Error::new(
+                Outcome::DecryptFailed,
+                "envelope does not open for this policy",
+            )
+        })?;
+    Ok(SecretValue::new(plain))
+}

@@ -1,0 +1,346 @@
+//! The custodian service: keys, durable anchored state, the bootstrap V, adapters, cells and the
+//! network, behind the ingest and use APIs.
+//!
+//! Concurrency (§15.1): every decision runs against the committed state under one commit lock
+//! and commits before any external action, so the decrement of a partitioned slice is exact and
+//! a sequenced budget serializes at the space's register, not here. Everything slow — policy
+//! token and passport verification, envelope opening, adapter I/O, twin pairs — runs outside
+//! that lock, so uses of different handles proceed in parallel. CPU-bound cryptography runs on
+//! the injected `ComputePool`, never on the I/O executor.
+use crate::adapter::registry::Registry;
+use crate::cells::CellBackend;
+use crate::commit::{Changes, Durable, Txn};
+use crate::error::{Error, Result};
+use crate::keys::CustodianKeys;
+use crate::protocol::CustodianIdentity;
+use crate::state::State;
+use crate::store::{Store, StoreConfig};
+use rtk_crypto::{ComputePool, KeyStore, Rng};
+use rtk_env::Clock;
+use rtk_secrets::custody::Custody;
+use rtk_types::{DurationMs, Outcome, Timestamp, defaults};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// What the custodian needs from its process (`rtkd custodian` assembles it).
+pub struct CustodianConfig {
+    /// Where the anchored state lives.
+    pub store: StoreConfig,
+    /// The platform key store holding the custodian's wrapping key (the §4.4 key file in
+    /// production).
+    pub key_store: Arc<dyn KeyStore>,
+    /// Time; decisions read it only through this.
+    pub clock: Arc<dyn Clock>,
+    /// The only outbound path (rtk-net): adapters, exchange, webhook delivery. `None` refuses
+    /// every use that needs the network with `capability-absent`.
+    pub network: Option<crate::net::NetworkConfig>,
+    /// The bounded pool for CPU-bound cryptography.
+    pub compute: Arc<ComputePool>,
+    /// The platform classifier's verified construction facts and this build's digest
+    /// (§17.5, §25 F2).
+    pub conformance: crate::conformance::ConformanceInput,
+    /// The veiled-use cell backend (T-CELL).
+    pub cells: CellBackend,
+    /// Randomness for keys, nonces, IDs and the twin request order.
+    pub rng: Box<dyn Rng + Send>,
+    /// Lifetime of gate-minted expiring credentials (§3.9: 24 h default, at most 7 days).
+    pub gate_minted_lifetime: DurationMs,
+    /// Adapters with a recorded independent review (§22.3, §22.4). Empty in this build: every
+    /// adapter is `unreviewed`, so its uses are admitted only as signed MRA-4 and never labeled
+    /// opaque.
+    pub reviewed_adapters: std::collections::BTreeSet<String>,
+}
+
+impl CustodianConfig {
+    /// The §3.9 default gate-minted lifetime.
+    pub const DEFAULT_GATE_MINTED_LIFETIME: DurationMs = defaults::GATE_MINTED_AUTHORITY_LIFETIME;
+}
+
+pub(crate) struct Inner {
+    pub keys: CustodianKeys,
+    key_store: Arc<dyn KeyStore>,
+    pub store: Store,
+    pub durable: tokio::sync::Mutex<Durable>,
+    pub clock: Arc<dyn Clock>,
+    pub network: Option<crate::net::NetworkConfig>,
+    pub compute: Arc<ComputePool>,
+    pub conformance: crate::conformance::ConformanceInput,
+    pub cells: CellBackend,
+    pub adapters: Registry,
+    pub gate_minted_lifetime: DurationMs,
+    rng: Mutex<Box<dyn Rng + Send>>,
+}
+
+/// A running custodian. Cheap to clone; every clone is the same custodian.
+#[derive(Clone)]
+pub struct Custodian {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl Custodian {
+    /// Open or create the custodian's state, verify it against the anchored head, and detect
+    /// this custodian's own restoration (§4.6) before it serves anything: a database older than
+    /// the key store's monotonic counter discards every partitioned slice this custodian holds
+    /// and marks its leakage ledgers unverifiable.
+    pub async fn open(config: CustodianConfig) -> Result<Self> {
+        let CustodianConfig {
+            store,
+            key_store,
+            clock,
+            network,
+            compute,
+            conformance,
+            cells,
+            mut rng,
+            gate_minted_lifetime,
+            reviewed_adapters,
+        } = config;
+        rtk_types::Param::GateMintedAuthorityLifetime
+            .check(defaults::Value::Duration(gate_minted_lifetime))?;
+        let store = Store::open(store).await?;
+        let loaded = store.load().await?;
+        let keys = match &loaded.seeds {
+            Some(wrapped) => {
+                let wrapped = rtk_codec::from_slice(wrapped)?;
+                CustodianKeys::unwrap(&wrapped, key_store.as_ref(), rng.as_mut())?
+            }
+            None if loaded.head.is_none() => {
+                let (keys, wrapped) = CustodianKeys::generate(key_store.as_ref(), rng.as_mut())?;
+                let counter = key_store.state_counter() + 1;
+                let (durable, head) = Durable::genesis(&keys, counter)?;
+                durable
+                    .init(&store, head, rtk_codec::to_vec(&wrapped)?)
+                    .await?;
+                advance_counter(key_store.as_ref(), counter)?;
+                let inner = Arc::new(Inner {
+                    keys,
+                    key_store,
+                    store,
+                    durable: tokio::sync::Mutex::new(durable),
+                    clock,
+                    network,
+                    compute,
+                    conformance,
+                    cells,
+                    adapters: Registry::with_reviews(reviewed_adapters),
+                    gate_minted_lifetime,
+                    rng: Mutex::new(rng),
+                });
+                tracing::info!("custodian created");
+                return Ok(Self { inner });
+            }
+            None => return Err(Error::malformed("custodian store has state but no keys")),
+        };
+        let head = loaded
+            .head
+            .ok_or_else(|| Error::malformed("custodian store has keys but no head"))?;
+        let durable = Durable::load(
+            &keys,
+            head,
+            loaded.records,
+            loaded
+                .verifier
+                .ok_or_else(|| Error::malformed("missing V state"))?,
+        )?;
+        let restored = durable.counter < key_store.state_counter();
+        let halted = durable.halted.is_some();
+        let inner = Arc::new(Inner {
+            keys,
+            key_store,
+            store,
+            durable: tokio::sync::Mutex::new(durable),
+            clock,
+            network,
+            compute,
+            conformance,
+            cells,
+            adapters: Registry::with_reviews(reviewed_adapters),
+            gate_minted_lifetime,
+            rng: Mutex::new(rng),
+        });
+        let custodian = Self { inner };
+        if restored && !halted {
+            // The database is older than the key store's counter: it was restored from an
+            // earlier state. Every partitioned slice held here may already be spent.
+            tracing::warn!("custodian restored from an earlier state: discarding its slices");
+            let now = custodian.now();
+            let me = custodian.inner.keys.custodian_id();
+            custodian
+                .transact(|txn, _| {
+                    for id in txn.handle_ids() {
+                        if let Some(record) = txn.handle_mut(&id) {
+                            record.state.discard_restored_slices(me);
+                        }
+                    }
+                    txn.meta_mut().restored_at = Some(now);
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(custodian)
+    }
+
+    /// The custodian's public identity.
+    pub fn identity(&self) -> CustodianIdentity {
+        CustodianIdentity {
+            custodian_key: self.inner.keys.custodian_key(),
+            statement_key: self.inner.keys.statement_key(),
+        }
+    }
+
+    /// The custodian keys' public parts and backup policy.
+    pub fn keys(&self) -> &CustodianKeys {
+        &self.inner.keys
+    }
+
+    /// The custody class and basis this custodian can honestly report now (§25 F2).
+    pub fn custody(&self) -> Custody {
+        self.inner.conformance.facts.evaluate(self.now())
+    }
+
+    /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and
+    /// the label its uses carry.
+    pub fn adapters(&self) -> Vec<crate::adapter::AdapterEvidence> {
+        self.inner.adapters.evidence()
+    }
+
+    /// This custodian's signed conformance statement for its build (§25 F2).
+    pub fn statement(&self) -> Result<rtk_proto::Signed<crate::conformance::ConformanceStatement>> {
+        self.conformance_statement(&self.inner.conformance)
+    }
+
+    /// Whether this custodian stopped committing (fenced off, or its records do not match its
+    /// anchored head), with the typed outcome every operation then returns.
+    pub async fn halted(&self) -> Option<Outcome> {
+        self.inner.durable.lock().await.halted.clone()
+    }
+
+    /// Take over the anchored head from a previous holder: compare-and-set its fencing token to
+    /// the next value. After this, every commit the previous holder attempts is `fenced`.
+    pub async fn take_over(&self) -> Result<u64> {
+        let mut durable = self.inner.durable.lock().await;
+        // Re-read the head and records another holder may have written.
+        let loaded = self.inner.store.load().await?;
+        let head = loaded
+            .head
+            .ok_or_else(|| Error::malformed("custodian store has no head"))?;
+        let mut fresh = Durable::load(
+            &self.inner.keys,
+            head,
+            loaded.records,
+            loaded
+                .verifier
+                .ok_or_else(|| Error::malformed("missing V state"))?,
+        )?;
+        if let Some(outcome) = fresh.halted.clone() {
+            return Err(Error::new(
+                outcome,
+                "records do not match the anchored head",
+            ));
+        }
+        let counter = self.next_counter(&durable).max(fresh.counter + 1);
+        let prepared = {
+            let mut rng = self.rng();
+            fresh.prepare_takeover(&self.inner.keys, counter, rng.as_mut())?
+        };
+        fresh.write(&self.inner.store, prepared).await?;
+        self.advance_key_store(counter);
+        let fencing = fresh.anchor.head().fencing;
+        *durable = fresh;
+        Ok(fencing)
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        self.inner.clock.now()
+    }
+
+    pub(crate) fn rng(&self) -> MutexGuard<'_, Box<dyn Rng + Send>> {
+        self.inner
+            .rng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn random<const N: usize>(&self) -> [u8; N] {
+        let mut out = [0u8; N];
+        self.rng().fill_bytes(&mut out);
+        out
+    }
+
+    /// Commit staged changes against `durable` (the commit lock is held by the caller): the head
+    /// records the next counter value, and only after the store has it does the key store's
+    /// monotonic counter advance to it.
+    pub(crate) async fn commit_changes(
+        &self,
+        durable: &mut Durable,
+        changes: Changes,
+    ) -> Result<()> {
+        let counter = self.next_counter(durable);
+        let prepared = {
+            let mut rng = self.rng();
+            durable.prepare_commit(&self.inner.keys, changes, counter, rng.as_mut())?
+        };
+        let Some(prepared) = prepared else {
+            return Ok(());
+        };
+        durable.write(&self.inner.store, prepared).await?;
+        self.advance_key_store(counter);
+        Ok(())
+    }
+
+    fn next_counter(&self, durable: &Durable) -> u64 {
+        durable.counter.max(self.inner.key_store.state_counter()) + 1
+    }
+
+    /// Advance the key store's counter to a value a committed head records. A failure here
+    /// leaves the key store behind the database, which is never mistaken for a restoration.
+    fn advance_key_store(&self, counter: u64) {
+        if let Err(e) = advance_counter(self.inner.key_store.as_ref(), counter) {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&e), "custodian key store counter not advanced");
+        }
+    }
+
+    /// Run `decide` against the committed state under the commit lock and commit what it
+    /// staged, whether it succeeded or refused: a refusal still persists what must survive it
+    /// (passport tombstones, use-ledger records of refused attempts).
+    pub(crate) async fn transact<T>(
+        &self,
+        decide: impl FnOnce(&mut Txn<'_>, &Durable) -> Result<T>,
+    ) -> Result<T> {
+        let mut durable = self.inner.durable.lock().await;
+        if let Some(outcome) = &durable.halted {
+            return Err(Error::new(outcome.clone(), "custodian halted"));
+        }
+        let (result, changes) = {
+            let mut txn = Txn::new(&durable.state);
+            let result = decide(&mut txn, &durable);
+            (result, txn.finish())
+        };
+        self.commit_changes(&mut durable, changes).await?;
+        result
+    }
+
+    /// Read the committed state.
+    pub(crate) async fn read<T>(&self, f: impl FnOnce(&State, &Durable) -> Result<T>) -> Result<T> {
+        let durable = self.inner.durable.lock().await;
+        if let Some(outcome) = &durable.halted {
+            return Err(Error::new(outcome.clone(), "custodian halted"));
+        }
+        f(&durable.state, &durable)
+    }
+
+    /// Run CPU-bound cryptography on the compute pool.
+    pub(crate) async fn compute<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        Ok(self.inner.compute.submit(job)?.await?)
+    }
+}
+
+/// Bring the key store's monotonic counter up to `target`.
+fn advance_counter(store: &dyn KeyStore, target: u64) -> Result<()> {
+    while store.state_counter() < target {
+        store.advance_state_counter()?;
+    }
+    Ok(())
+}

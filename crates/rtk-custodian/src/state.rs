@@ -1,0 +1,288 @@
+//! The custodian's durable state: every projection of the rtk-secrets machines plus the
+//! custodian's own records, persisted as sealed records under one anchored head (see
+//! `store` and `commit`). Nothing here holds a secret value in clear: values exist only in
+//! HPKE envelopes sealed to this custodian.
+use crate::envelope::PolicyBundle;
+use rtk_crypto::{VerifyingKey, X25519Public};
+use rtk_policy::CapabilityRoot;
+use rtk_proto::{CustodianRecipient, ExternalClass, IngestOrigin, SecretEnvelope, Signed};
+use rtk_secrets::budget::SpendStamp;
+use rtk_secrets::machine::UseState;
+use rtk_secrets::passport::PassportBook;
+use rtk_secrets::registry::LineageRegistry;
+use rtk_secrets::release::ReleaseBook;
+use rtk_secrets::twin::{ReflectionBook, TwinGate};
+use rtk_secrets::{CellId, SliceId, VersionId};
+use rtk_types::{
+    AttemptId, LineageId, Outcome, PrincipalId, SecretHandleId, SecretKind, SpaceId, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The custodian's own facts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Meta {
+    pub custodian: X25519Public,
+    /// Set when this custodian detected its own restoration (§4.6): every slice it held was
+    /// discarded, and its leakage ledgers can no longer be shown complete.
+    pub restored_at: Option<Timestamp>,
+    /// Next use-ledger sequence number.
+    pub ledger_seq: u64,
+}
+
+/// One secret this custodian can open.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct HandleRecord {
+    pub display_name: String,
+    pub space: SpaceId,
+    /// The creator's capability root, pinned when the secret was accepted.
+    pub creator_root: CapabilityRoot,
+    /// The policy in force and its token.
+    pub bundle: PolicyBundle,
+    /// The envelope sealed to this custodian; `None` once burned.
+    pub envelope: Option<SecretEnvelope>,
+    pub version: VersionId,
+    pub lineage: LineageId,
+    /// This custodian's slice of the lineage's leakage budget.
+    pub leak_slice: SliceId,
+    pub origin: IngestOrigin,
+    pub importer: PrincipalId,
+    pub state: UseState,
+    /// The sequencer key of the space whose spend register holds a sequenced budget.
+    pub sequencer: Option<VerifyingKey>,
+    /// The twin's handle, when a twin is armed for this secret's MRA-2 reads.
+    pub twin: Option<SecretHandleId>,
+    /// Destinations that echoed the value (scrubbing matches); rotate at source.
+    pub echoes: u64,
+    /// KT-authenticated statement keys of the custodians in a relay chain.
+    pub relay_signers: Vec<(X25519Public, VerifyingKey)>,
+    /// Revoked here.
+    pub revoked: bool,
+}
+
+/// A cell the custodian knows: an E cell running a tool or an agent under the sandbox
+/// launcher, or an L cell the custodian created for a veiled use (§7.11 T-CELL, CI-2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CellRecord {
+    pub kind: CellKind,
+    pub principal: PrincipalId,
+    pub key: VerifyingKey,
+    /// The attestation bytes passports carry; their digest binds a passport to this cell.
+    #[serde(with = "serde_bytes")]
+    pub attestation: Vec<u8>,
+    pub valid_until: Timestamp,
+    pub fence: u64,
+    pub destroyed: bool,
+}
+
+/// The two cell kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CellKind {
+    /// An execution cell: an unchanged tool or the agent, holding only placeholders; its only
+    /// route out is the custodian's gate.
+    Execution,
+    /// A veiled cell: no network device, no persistent writes, one channel to the custodian.
+    Veiled,
+}
+
+/// The attestation the custodian issues for a cell it launched or registered. A passport
+/// carries these exact bytes; their digest is what the passport binds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellAttestationRecord {
+    /// The cell.
+    pub cell: CellId,
+    /// Its kind.
+    pub kind: CellKind,
+    /// The principal it runs for.
+    pub principal: PrincipalId,
+    /// The cell's passport key.
+    pub key: VerifyingKey,
+    /// When the attestation lapses.
+    pub valid_until: Timestamp,
+    /// The custodian that attests it.
+    pub custodian: X25519Public,
+}
+
+/// An E2/E3 secret use bound to the endpoint's journaled effect (architecture §3.4), keyed by
+/// its external idempotency key: every attempt of one effect epoch carries the same `ext_key`,
+/// so a retry under that key resumes this binding and never spends again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AttemptBinding {
+    pub handle: SecretHandleId,
+    pub use_name: String,
+    pub class: ExternalClass,
+    /// The latest journaled attempt that presented this key.
+    pub attempt: AttemptId,
+    /// Digest of the use's parameters and content: a resumed request must be the same use.
+    pub request: [u8; 32],
+    pub stamp: SpendStamp,
+    pub stage: AttemptStage,
+}
+
+/// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s
+/// terms. The endpoint's effect machine decides recovery (lookup, reconcile, retry with the same
+/// key); the custodian only refuses to call twice where that could duplicate an E3 effect.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum AttemptStage {
+    /// Admitted and spent; no byte of the call has been sent.
+    Journaled,
+    /// The call may have started. E2 calls again with the same key; E3 never calls again.
+    Calling,
+    /// The call failed before any byte was sent: a retry under the same key calls again.
+    RetryReady,
+    /// Finished; the stored output answers every retry.
+    Done {
+        #[serde(with = "serde_bytes")]
+        output: Vec<u8>,
+        echo_detected: bool,
+    },
+    /// A definite failure at the destination.
+    FailedDefinite { outcome: Outcome },
+    /// The call's outcome cannot be known (`outcome-unknown`); the endpoint reconciles.
+    OutcomeUnknown,
+}
+
+impl AttemptStage {
+    /// The stage after a call ended with `result` (`rtk_delivery::ExternalResult`).
+    pub(crate) fn after(result: rtk_delivery::ExternalResult, outcome: Outcome) -> Self {
+        match result {
+            rtk_delivery::ExternalResult::PreCallFailure => Self::RetryReady,
+            rtk_delivery::ExternalResult::Ambiguous => Self::OutcomeUnknown,
+            _ => Self::FailedDefinite { outcome },
+        }
+    }
+}
+
+/// A use admitted by the sequenced preflight, waiting for its register winner. The passport's
+/// nonce is already consumed; this record lets the same passport complete admission once.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Preflight {
+    pub handle: SecretHandleId,
+    pub command: [u8; 32],
+    pub at: Timestamp,
+}
+
+/// An imported value awaiting its activation ceremony (CI-3′ "imported, pending-activation").
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingImport {
+    pub version: VersionId,
+    pub principal: PrincipalId,
+    pub creator_root: CapabilityRoot,
+    pub display_name: String,
+    pub space: SpaceId,
+    pub kind: SecretKind,
+    pub origin: IngestOrigin,
+    pub bundle: PolicyBundle,
+    pub recipients: Vec<CustodianRecipient>,
+    /// The value, sealed to this custodian under the staging binding.
+    pub staged: SecretEnvelope,
+    pub exposure: Vec<String>,
+}
+
+/// One entry of the sealed use ledger (§7.11 "Use ledger"): handle, use, destination, slice
+/// ordinal or register slot, time, outcome, and the `reveal-equivalent` mark. Signed by the
+/// custodian; the endpoint sends it as a sealed control message visible to the secret's
+/// creator and recipients. It never holds the value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseLedgerEntry {
+    /// The custodian's ledger sequence.
+    pub seq: u64,
+    /// The secret.
+    pub handle: SecretHandleId,
+    /// What happened.
+    pub event: LedgerEvent,
+    /// The use or relay as the policy names it.
+    pub use_name: String,
+    /// Where it went: the pinned origin, executable digest or adapter domain.
+    pub destination: String,
+    /// The slice ordinal or register slot spent, if any.
+    pub stamp: Option<SpendStamp>,
+    /// When.
+    pub at: Timestamp,
+    /// `None` for a performed use; the typed outcome otherwise.
+    pub outcome: Option<Outcome>,
+    /// Pass-through and Tier-L self-verifying uses are reveal-equivalent.
+    pub reveal_equivalent: bool,
+    /// A scrubbing match was recorded (`secret-echo-detected`).
+    pub echo_detected: bool,
+    /// The journaled attempt an E2/E3 use was bound to.
+    pub attempt: Option<AttemptId>,
+}
+
+impl rtk_proto::Statement for UseLedgerEntry {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.secret.use-ledger", rtk_crypto::KeyClass::Device)
+    }
+}
+
+/// The kinds of use-ledger record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LedgerEvent {
+    /// A use, performed or refused.
+    Use,
+    /// A relay and its budget transfer.
+    Relay {
+        /// The recipient custodian.
+        to: X25519Public,
+        /// Uses transferred.
+        transferred: u64,
+    },
+    /// A rotation to a newer generation (or its refusal).
+    Rotation,
+    /// Revocation.
+    Revocation,
+    /// Burn: the envelope was deleted.
+    Burn,
+}
+
+/// A charged release reserved but not yet emitted; settled after a restart.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct OpenRelease {
+    pub cell: CellId,
+    pub fence: u64,
+    pub handle: SecretHandleId,
+    pub channel: rtk_secrets::release::Channel,
+}
+
+/// Everything persisted, keyed by record.
+#[derive(Clone)]
+pub(crate) struct State {
+    pub meta: Meta,
+    pub registry: LineageRegistry,
+    pub passports: PassportBook,
+    pub releases: ReleaseBook,
+    pub reflection: ReflectionBook,
+    pub handles: BTreeMap<SecretHandleId, HandleRecord>,
+    pub cells: BTreeMap<CellId, CellRecord>,
+    /// Bound E2/E3 effects by external idempotency key.
+    pub attempts: BTreeMap<[u8; 32], AttemptBinding>,
+    pub twins: BTreeMap<SecretHandleId, TwinGate>,
+    pub preflights: BTreeMap<[u8; 32], Preflight>,
+    pub pending: BTreeMap<SecretHandleId, PendingImport>,
+    pub ledger: BTreeMap<u64, Signed<UseLedgerEntry>>,
+    pub open_releases: BTreeMap<rtk_secrets::ReleaseId, OpenRelease>,
+}
+
+impl State {
+    pub(crate) fn new(custodian: X25519Public) -> Self {
+        Self {
+            meta: Meta {
+                custodian,
+                restored_at: None,
+                ledger_seq: 0,
+            },
+            registry: LineageRegistry::default(),
+            passports: PassportBook::default(),
+            releases: ReleaseBook::default(),
+            reflection: ReflectionBook::default(),
+            handles: BTreeMap::new(),
+            cells: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            twins: BTreeMap::new(),
+            preflights: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            ledger: BTreeMap::new(),
+            open_releases: BTreeMap::new(),
+        }
+    }
+}

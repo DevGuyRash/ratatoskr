@@ -1,0 +1,1172 @@
+//! `secret.use` (§7.11 "use request", the eight-step pipeline, architecture §3.4).
+//!
+//! 0 path class → 1 handle live → 2 policy → 3 authority → 4 journal (E2/E3) → 5 spend →
+//! 6 perform → 7 return → 8 record. Steps 0–5 are `rtk_secrets::machine::UseState::admit`, run
+//! against the committed state under the commit lock, with the passport's nonce tombstone, the
+//! count debit, the leakage reservation and the attempt binding persisted in one anchored
+//! commit **before** anything is sent. A refusal persists the tombstone and its use-ledger
+//! record and spends nothing. An E2/E3 use must carry the endpoint's journaled `attempt_id` and
+//! `ext_key`; the custodian binds the use to the key, so a retry after a crash on either side
+//! (the same attempt, or a later attempt of the same effect epoch) resumes that binding without
+//! a new spend: a finished use answers with its stored result, an E2 call that may have started
+//! is made again with the same `ext_key`, a call that failed before sending is made again, and
+//! an E3 call that may have started is `outcome-unknown`, never made again.
+use crate::adapter::{
+    BoundAdapter, Finish, Plan, PlanInput, Projection, StepResult, schema::outside,
+};
+use crate::cells::{channel, release_id, sources};
+use crate::custodian::Custodian;
+use crate::envelope;
+use crate::error::{Error, Result};
+use crate::protocol::{RegisterWin, UseAnswer, UseCall};
+use crate::scrub::Scrubber;
+use crate::state::{
+    AttemptBinding, AttemptStage, CellRecord, HandleRecord, LedgerEvent, Preflight, UseLedgerEntry,
+};
+use crate::value::SecretValue;
+use rtk_proto::{ExternalClass, ReserveRequest, Signed, UseEffect, UseRequest, UseResult};
+use rtk_secrets::budget::{BudgetMode, SpendStamp, WonReservation, use_count_command};
+use rtk_secrets::custody::DecryptionFormat;
+use rtk_secrets::machine::{AdapterAdmission, AdmittedUse, UseContext};
+use rtk_secrets::passport::{CellAttestation, PassportBook};
+use rtk_secrets::policy::{
+    ControllerEvidence, Destination, PolicyCredential, PolicyVerification, UseClause, UseForm,
+    VerifiedControllerGrant,
+};
+use rtk_secrets::release::{ChargeSource, ObservationClass};
+use rtk_secrets::{CellId, CustodianId, SliceId};
+use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretHandleId, Timestamp, UseClass};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Parameters of one use decode under these limits (rtk-secrets applies the same).
+const PARAM_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: 64 * 1024,
+    max_depth: 12,
+    max_seq_len: 1024,
+};
+
+/// The adapter work a use was admitted for.
+pub(crate) struct Prepared {
+    pub(crate) adapter: Option<Arc<dyn BoundAdapter>>,
+    pub(crate) operation: Option<&'static crate::adapter::OperationManifest>,
+    pub(crate) params: crate::adapter::ParamMap,
+    pub(crate) plan: Option<Plan>,
+    pub(crate) clause: UseClause,
+    pub(crate) domain: String,
+    pub(crate) decryption: Option<(DecryptionFormat, bool, bool)>,
+    pub(crate) opened: Option<SecretValue>,
+    pub(crate) plaintext: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub(crate) network_allowed: bool,
+}
+
+/// What admission decided.
+enum Admitted {
+    /// Proceed with the use.
+    Use(Box<AdmittedUse>, Option<Bound>),
+    /// Resume a bound E2/E3 use without a new spend.
+    Resume(Bound, AttemptBinding),
+    /// Answer from the stored result of a finished attempt.
+    Answer(UseAnswer),
+    /// A sequenced preflight passed: reserve at the space's register first.
+    Reserve(ReserveRequest),
+}
+
+/// The journaled effect an E2/E3 use is bound to: its external key and the presenting attempt.
+#[derive(Clone, Copy)]
+pub(crate) struct Bound {
+    key: [u8; 32],
+    attempt: AttemptId,
+}
+
+fn bound(request: &UseRequest) -> Option<Bound> {
+    match request.effect {
+        UseEffect::Journaled {
+            attempt_id,
+            ext_key,
+            ..
+        } => Some(Bound {
+            key: ext_key.0,
+            attempt: attempt_id,
+        }),
+        UseEffect::Internal => None,
+    }
+}
+
+fn refused(outcome: Outcome, ledger: Option<Signed<UseLedgerEntry>>) -> UseAnswer {
+    UseAnswer {
+        result: UseResult::Refused(outcome),
+        ledger,
+        reserve: None,
+    }
+}
+
+fn destination_label(destination: &Destination) -> String {
+    match destination {
+        Destination::Origin { origin, .. } => origin.clone(),
+        Destination::Executable { digest, .. } => {
+            format!(
+                "executable sha256:{}",
+                data_encoding::HEXLOWER.encode(digest)
+            )
+        }
+    }
+}
+
+fn request_digest(request: &UseRequest, content: Option<&[u8]>) -> Result<[u8; 32]> {
+    let content = content.map(rtk_crypto::sha256);
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.secret.use-binding",
+        &(
+            &request.handle,
+            &request.use_name,
+            &request.parameters,
+            content,
+        ),
+    )?)
+}
+
+impl Custodian {
+    /// `secret.use`. Every refusal is a typed answer; nothing here returns the value.
+    pub async fn use_secret(&self, call: UseCall) -> UseAnswer {
+        match self.use_inner(call).await {
+            Ok(answer) => answer,
+            Err(e) => {
+                tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
+                refused(e.outcome, None)
+            }
+        }
+    }
+
+    async fn use_inner(&self, call: UseCall) -> Result<UseAnswer> {
+        let now = self.now();
+        let request = call.passport.statement.clone();
+        let content = call.content.as_ref().map(|c| c.as_slice());
+        let (record, cell_id, cell) = self
+            .read(|state, _| {
+                let record = state
+                    .handles
+                    .get(&request.handle)
+                    .cloned()
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                let (cell_id, cell) = state
+                    .cells
+                    .iter()
+                    .find(|(_, c)| c.key == request.cell_key)
+                    .map(|(id, c)| (*id, c.clone()))
+                    .ok_or_else(|| Error::denied("passport cell is not attested here"))?;
+                Ok((record, cell_id, cell))
+            })
+            .await?;
+        let prepared = self.prepare_use(&record, &request, content, now).await?;
+        let register = match &call.register {
+            Some(win) => Some(self.verify_register(&record, win)?),
+            None => None,
+        };
+        let admitted = self
+            .admit_use(&call, &request, content, &prepared, &cell, register, now)
+            .await?;
+        match admitted {
+            Admitted::Answer(answer) => {
+                // A charged predicate refused for capacity was never sent; the constant `sealed`
+                // answer still comes at the probe's scheduled time (Appendix G AT-G4).
+                if let (Some(predicate), UseResult::Refused(Outcome::SecretBudgetExhausted)) = (
+                    prepared.operation.and_then(|op| op.predicate),
+                    &answer.result,
+                ) {
+                    tokio::time::sleep(std::time::Duration::from_millis(predicate.delay_ms)).await;
+                }
+                Ok(answer)
+            }
+            Admitted::Reserve(reserve) => Ok(UseAnswer {
+                result: UseResult::Refused(Outcome::SecretBudgetUnreachable),
+                ledger: None,
+                reserve: Some(reserve),
+            }),
+            Admitted::Resume(bound, binding) => {
+                self.resume_attempt(&record, &request, prepared, bound, binding, now)
+                    .await
+            }
+            Admitted::Use(admitted, attempt) => {
+                self.perform_use(
+                    &record, &request, prepared, cell_id, *admitted, attempt, now,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Steps before admission that need no lock: the clause, the adapter's typed plan (an
+    /// operation or parameter outside the schema fails its grammar), the content binding, the
+    /// decryption pre-check, and the destination against the network policy.
+    async fn prepare_use(
+        &self,
+        record: &HandleRecord,
+        request: &UseRequest,
+        content: Option<&[u8]>,
+        now: Timestamp,
+    ) -> Result<Prepared> {
+        let policy = &record.bundle.policy;
+        let clause = policy.clause(&request.use_name)?.clone();
+        let params: crate::adapter::ParamMap =
+            rtk_codec::from_slice_with_limits(&request.parameters, PARAM_LIMITS)
+                .map_err(|_| outside())?;
+        let mut prepared = Prepared {
+            adapter: None,
+            operation: None,
+            params,
+            plan: None,
+            domain: String::new(),
+            decryption: None,
+            opened: None,
+            plaintext: None,
+            network_allowed: true,
+            clause,
+        };
+        let UseForm::Bound {
+            adapter,
+            operation,
+            domain,
+        } = &prepared.clause.form
+        else {
+            return Ok(prepared);
+        };
+        let Some(bound) = self.inner.adapters.get(adapter).cloned() else {
+            return Ok(prepared);
+        };
+        prepared.domain = domain.clone();
+        let manifest = bound.manifest();
+        let Ok(op) = manifest.operation(operation) else {
+            prepared.adapter = Some(bound);
+            return Ok(prepared);
+        };
+        prepared.operation = Some(op);
+        let content_ok = match (op.content_max, content) {
+            (None, None) => true,
+            (Some(max), Some(bytes)) => {
+                bytes.len() as u64 <= max
+                    && crate::adapter::schema::content_digest(&prepared.params)
+                        .is_ok_and(|d| d == rtk_crypto::sha256(bytes))
+            }
+            _ => false,
+        };
+        let ext_key = match request.effect {
+            UseEffect::Journaled { ext_key, .. } => Some(ext_key),
+            UseEffect::Internal => None,
+        };
+        if content_ok {
+            let input = PlanInput {
+                operation: op,
+                params: &prepared.params,
+                content,
+                clause: &prepared.clause,
+                domain,
+                caller: rtk_types::PrincipalId::from_bytes([0; 16]),
+                now,
+                expires: policy.expires,
+                ext_key,
+            };
+            prepared.plan = bound.plan(&input).ok();
+        }
+        if let (Some(Plan::Decrypt(ciphertext)), Some(envelope)) =
+            (&prepared.plan, &record.envelope)
+        {
+            let value = self.open_envelope(envelope.clone(), policy.clone()).await?;
+            let ciphertext = ciphertext.clone();
+            let domain = domain.clone();
+            let (value, outcome, plain) = self
+                .compute(move || {
+                    let (outcome, plain) =
+                        crate::adapter::decrypt_check(manifest, &value, &ciphertext, &domain);
+                    (value, outcome, plain)
+                })
+                .await?;
+            prepared.decryption = Some(outcome);
+            prepared.plaintext = plain;
+            prepared.opened = Some(value);
+        }
+        if let (Some(Plan::Http(_)), Destination::Origin { origin, .. }) =
+            (&prepared.plan, &prepared.clause.destination)
+        {
+            prepared.network_allowed = self.destination_allowed(origin).await;
+        }
+        prepared.adapter = Some(bound);
+        Ok(prepared)
+    }
+
+    /// Open this custodian's envelope on the compute pool.
+    pub(crate) async fn open_envelope(
+        &self,
+        envelope: rtk_proto::SecretEnvelope,
+        policy: rtk_secrets::policy::UsePolicy,
+    ) -> Result<SecretValue> {
+        let inner = self.inner.clone();
+        self.compute(move || envelope::open(&inner.keys, &envelope, &policy))
+            .await?
+    }
+
+    fn verify_register(
+        &self,
+        record: &HandleRecord,
+        win: &Signed<RegisterWin>,
+    ) -> Result<WonReservation> {
+        let key = record
+            .sequencer
+            .as_ref()
+            .ok_or_else(|| Error::denied("no sequencer key for this secret"))?;
+        let statement = win
+            .verify(key)
+            .map_err(|_| Error::new(Outcome::SignatureInvalid, "register winner signature"))?;
+        if statement.handle != record.bundle.policy.handle {
+            return Err(Error::denied("register winner names another secret"));
+        }
+        rtk_codec::from_slice(&statement.reservation)
+            .map_err(|_| Error::malformed("register winner"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_use(
+        &self,
+        call: &UseCall,
+        request: &UseRequest,
+        content: Option<&[u8]>,
+        prepared: &Prepared,
+        cell: &CellRecord,
+        register: Option<WonReservation>,
+        now: Timestamp,
+    ) -> Result<Admitted> {
+        let me = self.inner.keys.custodian_id();
+        let custody = self.custody();
+        let veiled_available = self.inner.cells.veiled_available();
+        let gate_minted = self.inner.gate_minted_lifetime;
+        let keys = &self.inner.keys;
+        let digest = request_digest(request, content)?;
+        let passport_key =
+            rtk_crypto::sha256(&rtk_codec::to_vec(&(&request.cell_key, &request.nonce))?);
+        self.transact(|txn, _| {
+            let record = txn
+                .handle(&request.handle)
+                .cloned()
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            // A version this custodian registered must still be live: activated, not retired,
+            // its lineage not frozen (CI-3′, R-IND′).
+            if txn.registry().version(record.version).is_some() {
+                txn.registry().usable(record.version, now)?;
+            }
+            // E2/E3: a use already bound to this effect's key resumes; it never spends again.
+            if let Some(bound) = bound(request)
+                && let Some(mut binding) = txn.attempt(&bound.key).cloned()
+            {
+                if binding.handle != request.handle
+                    || binding.use_name != request.use_name
+                    || binding.request != digest
+                {
+                    return Err(Error::denied("external key is bound to another use"));
+                }
+                // The new passport still proves the caller; it consumes its own nonce.
+                let attestation = attestation(cell, now);
+                let mut book = txn.passports().clone();
+                book.redeem(
+                    &call.passport,
+                    &attestation,
+                    cell.principal,
+                    request.request_id,
+                    now,
+                )?;
+                *txn.passports_mut() = book;
+                binding.attempt = bound.attempt;
+                let answer = match &binding.stage {
+                    AttemptStage::Done {
+                        output,
+                        echo_detected,
+                    } => Some(UseAnswer {
+                        result: UseResult::Done {
+                            output: output.clone(),
+                            echo_detected: *echo_detected,
+                            ledger_ordinal: ordinal(binding.stamp),
+                        },
+                        ledger: None,
+                        reserve: None,
+                    }),
+                    AttemptStage::FailedDefinite { outcome } => {
+                        Some(refused(outcome.clone(), None))
+                    }
+                    AttemptStage::OutcomeUnknown => {
+                        Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
+                    }
+                    AttemptStage::Calling if binding.class == ExternalClass::E3 => {
+                        binding.stage = AttemptStage::OutcomeUnknown;
+                        Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
+                    }
+                    AttemptStage::Calling | AttemptStage::Journaled | AttemptStage::RetryReady => {
+                        None
+                    }
+                };
+                txn.put_attempt(bound.key, binding.clone());
+                return Ok(match answer {
+                    Some(answer) => Admitted::Answer(answer),
+                    None => Admitted::Resume(bound, binding),
+                });
+            }
+            let attestation = attestation(cell, now);
+            let preflighted = txn.preflight(&passport_key).cloned();
+            let mut scratch = PassportBook::default();
+            let mut real = txn.passports().clone();
+            let passport = match &preflighted {
+                // The sequenced preflight already consumed this passport's nonce.
+                Some(p) if p.handle == request.handle => scratch.redeem(
+                    &call.passport,
+                    &attestation,
+                    cell.principal,
+                    request.request_id,
+                    now,
+                )?,
+                _ => real.redeem(
+                    &call.passport,
+                    &attestation,
+                    cell.principal,
+                    request.request_id,
+                    now,
+                )?,
+            };
+            *txn.passports_mut() = real;
+            let signers: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record
+                .relay_signers
+                .iter()
+                .map(|(k, v)| (CustodianId::from(*k), *v))
+                .collect();
+            let verification = PolicyVerification {
+                caller_is_agent: call.facts.caller_is_agent,
+                relay_signers: &signers,
+                now,
+                caller: cell.principal,
+                holder: request.cell_key.to_bytes(),
+                space: request.space,
+                relay: false,
+                revoked: &call.facts.revoked,
+                revocation_as_of: call.facts.revocation_as_of,
+            };
+            let token = rtk_policy::CapabilityToken::from_bytes(call.token.clone())?;
+            let credential = match &record.bundle.root {
+                Some(root) => {
+                    PolicyCredential::from_relay(root.clone(), record.bundle.relays.clone(), token)?
+                }
+                None => PolicyCredential::from_parts(record.bundle.policy.clone(), token),
+            };
+            let verified = credential.verify(record.creator_root, &verification)?;
+            if verified.policy() != &record.bundle.policy {
+                return Err(Error::denied("token names another policy"));
+            }
+            let policy = verified.policy();
+            let reflection = txn.reflection().clone();
+            let twin = record.twin.and_then(|_| txn.twin(&request.handle).cloned());
+            let adapter_admission = prepared.adapter.as_ref().map(|adapter| {
+                let reviewed = self.inner.adapters.reviewed(adapter.manifest());
+                admission(
+                    adapter.as_ref(),
+                    reviewed,
+                    prepared,
+                    &reflection,
+                    twin.as_ref(),
+                )
+            });
+            let grant = match &call.facts.grant {
+                Some(g) => Some(VerifiedControllerGrant::verify(
+                    &g.grant,
+                    &ControllerEvidence {
+                        creator: policy.creator,
+                        key: g.key,
+                        human: g.human,
+                        separation: g.separation,
+                        user_verified: g.user_verified,
+                        ceremony_completed: g.ceremony_completed,
+                    },
+                    now,
+                )?),
+                None => None,
+            };
+            let count_slice = policy
+                .budget
+                .slices
+                .iter()
+                .find(|s| s.custodian == me)
+                .map_or(SliceId([0; 16]), |s| s.id);
+            let operation_effect = prepared.operation.map_or(EffectClass::E1, |op| op.effect);
+            let context = UseContext {
+                observed_capabilities: &policy.evidence,
+                operation_effect,
+                custody,
+                enforcement: call.facts.enforcement,
+                custodian: me,
+                destination: &prepared.clause.destination,
+                network_policy_allowed: prepared.network_allowed,
+                adapter: adapter_admission.as_ref(),
+                contained: None,
+                decryption: prepared.decryption,
+                authority_allowed: call.facts.authority_allowed,
+                approvals_satisfied: call.facts.approvals_satisfied,
+                andon_clear: call.facts.andon_clear,
+                journal_acknowledged: matches!(request.effect, UseEffect::Journaled { .. }),
+                revocation_as_of: call.facts.revocation_as_of,
+                grant: grant.as_ref(),
+                veiled_cell_available: veiled_available,
+                count_slice,
+                register: register.as_ref(),
+                leak_slice: record.leak_slice,
+                release: release_id(&request.cell_key, &request.nonce)?,
+                gate_minted_lifetime: gate_minted,
+            };
+            let charged_restored = txn.meta().restored_at.is_some();
+            let mut ledger = txn
+                .registry()
+                .ledgers()
+                .get(&record.lineage)
+                .cloned()
+                .ok_or_else(|| Error::denied("lineage ledger missing"))?;
+            let mut state = record.state.clone();
+            let decision = state.admit(&verified, &passport, &context, &mut ledger, now);
+            let decision = decision.and_then(|admitted| {
+                if charged_restored && admitted.charged() {
+                    // A restored custodian cannot show its leakage ledger complete.
+                    Err(rtk_secrets::Error::new(
+                        Outcome::BoundViolated {
+                            parameter: rtk_types::Param::QL,
+                        },
+                        "restored custodian: leakage ledger unverifiable",
+                    ))
+                } else {
+                    Ok(admitted)
+                }
+            });
+            match decision {
+                Ok(admitted) => {
+                    if let Some(preflight) = &preflighted
+                        && preflight.handle == request.handle
+                    {
+                        txn.remove_preflight(passport_key);
+                    }
+                    let lineage = record.lineage;
+                    if let Some(r) = txn.handle_mut(&request.handle) {
+                        r.state = state;
+                    }
+                    txn.registry_mut().ledgers_mut().insert(lineage, ledger);
+                    let bound = bound(request);
+                    if let (Some(bound), UseEffect::Journaled { class, .. }) =
+                        (bound, request.effect)
+                    {
+                        txn.put_attempt(
+                            bound.key,
+                            AttemptBinding {
+                                handle: request.handle,
+                                use_name: request.use_name.clone(),
+                                class,
+                                attempt: bound.attempt,
+                                request: digest,
+                                stamp: admitted.count(),
+                                stage: AttemptStage::Journaled,
+                            },
+                        );
+                    }
+                    Ok(Admitted::Use(Box::new(admitted), bound))
+                }
+                Err(e)
+                    if e.outcome == Outcome::SecretBudgetUnreachable
+                        && register.is_none()
+                        && policy.budget.mode == BudgetMode::Sequenced =>
+                {
+                    // Every preceding check passed: the gate may now reserve at the register.
+                    txn.put_preflight(
+                        passport_key,
+                        Preflight {
+                            handle: request.handle,
+                            command: use_count_command(request)?,
+                            at: now,
+                        },
+                    );
+                    Ok(Admitted::Reserve(ReserveRequest {
+                        space: request.space,
+                        register: register_name(request.handle),
+                        handle: request.handle,
+                        slot: 0,
+                        uses: 1,
+                        if_seq: None,
+                    }))
+                }
+                Err(e) => {
+                    let entry = UseLedgerEntry {
+                        seq: 0,
+                        handle: request.handle,
+                        event: LedgerEvent::Use,
+                        use_name: request.use_name.clone(),
+                        destination: destination_label(&prepared.clause.destination),
+                        stamp: None,
+                        at: now,
+                        outcome: Some(e.outcome.clone()),
+                        reveal_equivalent: false,
+                        echo_detected: false,
+                        attempt: bound(request).map(|b| b.attempt),
+                    };
+                    let signed = txn.record(keys, entry)?;
+                    Ok(Admitted::Answer(refused(e.outcome, Some(signed))))
+                }
+            }
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn perform_use(
+        &self,
+        record: &HandleRecord,
+        request: &UseRequest,
+        mut prepared: Prepared,
+        cell_id: CellId,
+        admitted: AdmittedUse,
+        attempt: Option<Bound>,
+        now: Timestamp,
+    ) -> Result<UseAnswer> {
+        rtk_env::failpoint!("custodian.use.after_admit")?;
+        let value = match prepared.opened.take() {
+            Some(value) => value,
+            None => {
+                let envelope = record
+                    .envelope
+                    .clone()
+                    .ok_or_else(|| Error::denied("secret burned here"))?;
+                self.open_envelope(envelope, record.bundle.policy.clone())
+                    .await?
+            }
+        };
+        let source = ChargeSource {
+            slice: record.leak_slice,
+            custodian: self.inner.keys.custodian_id(),
+        };
+        let class = admitted.class();
+        // Veiled local execution: provision the value into a fresh L cell and release one
+        // charged C1 symbol (T-CELL).
+        if let UseForm::Veiled { .. } = prepared.clause.form {
+            let Destination::Executable { digest, arguments } = &prepared.clause.destination else {
+                return Err(Error::denied("veiled use needs an executable destination"));
+            };
+            let symbols = admitted.response_alphabet().factor();
+            let channel = channel(
+                ObservationClass::C1Declassified,
+                symbols,
+                now,
+                crate::cells::VEILED_RUN_BUDGET_MS,
+            )?;
+            let backend = self.inner.cells.clone();
+            let observable = self
+                .veiled_run(record, &admitted, channel, source, async move {
+                    backend.run(digest, &value, arguments, symbols)
+                })
+                .await?;
+            return self
+                .finish_use(
+                    record,
+                    request,
+                    &prepared,
+                    &admitted,
+                    attempt,
+                    observable.to_vec(),
+                    false,
+                    now,
+                )
+                .await;
+        }
+        let adapter = prepared
+            .adapter
+            .clone()
+            .ok_or_else(|| Error::denied("adapter absent"))?;
+        let op = prepared.operation.ok_or_else(outside)?;
+        if let Some(predicate) = op.predicate {
+            // A deliberately admitted charged credential predicate (C2): the request is sent
+            // only after its full charge is reserved; an exhausted ledger refused admission.
+            let channel = channel(
+                ObservationClass::C2Predicate,
+                admitted.response_alphabet().factor(),
+                now,
+                predicate.delay_ms,
+            )?;
+            let deadline = predicate.delay_ms.saturating_sub(50);
+            let observable = self
+                .charged_release(
+                    cell_id,
+                    &admitted,
+                    channel,
+                    sources(record.lineage, source),
+                    async {
+                        let run =
+                            self.execute(adapter.as_ref(), &prepared, request, record, &value, now);
+                        match tokio::time::timeout(std::time::Duration::from_millis(deadline), run)
+                            .await
+                        {
+                            Ok(Ok(projection)) => u64::from(matches!(
+                                projection.get(predicate.field),
+                                Some(crate::adapter::ProjectedValue::Boolean(true))
+                            )),
+                            _ => 0,
+                        }
+                    },
+                )
+                .await?;
+            return self
+                .finish_use(
+                    record,
+                    request,
+                    &prepared,
+                    &admitted,
+                    attempt,
+                    observable.to_vec(),
+                    false,
+                    now,
+                )
+                .await;
+        }
+        // MRA-2: a twin-gated read runs under both credentials and releases only matching
+        // fields.
+        let twin_gated = class == UseClass::Mediated(MraClass::Mra2) && record.twin.is_some();
+        let result = if twin_gated {
+            self.twin_read(record, request, &prepared, &admitted, value, now)
+                .await
+        } else {
+            self.mark_calling(attempt.as_ref()).await?;
+            let projection = self
+                .execute(adapter.as_ref(), &prepared, request, record, &value, now)
+                .await;
+            match projection {
+                Ok(projection) => {
+                    let provenance = match class {
+                        UseClass::Mediated(MraClass::Mra1) => {
+                            rtk_secrets::release::Provenance::KeyBound
+                        }
+                        _ if admitted.charged() => {
+                            rtk_secrets::release::Provenance::ChargedProjection
+                        }
+                        _ => rtk_secrets::release::Provenance::UncertifiedMediated,
+                    };
+                    self.deliver_into_cell(cell_id, record, source, provenance)
+                        .await?;
+                    let scrubber = Scrubber::new(value.expose());
+                    let output = projection.release(|_| true);
+                    let (output, echo) =
+                        scrubber.scrub(&output, request.handle.to_string().as_bytes());
+                    Ok((output, echo))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match result {
+            Ok((output, echo)) => {
+                self.finish_use(
+                    record, request, &prepared, &admitted, attempt, output, echo, now,
+                )
+                .await
+            }
+            Err(e) => {
+                self.fail_use(request, &prepared, &admitted, attempt, e, now)
+                    .await
+            }
+        }
+    }
+
+    /// Run the adapter's plan to its output with the credential placed by the custodian.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute(
+        &self,
+        adapter: &dyn BoundAdapter,
+        prepared: &Prepared,
+        request: &UseRequest,
+        record: &HandleRecord,
+        value: &SecretValue,
+        now: Timestamp,
+    ) -> Result<Projection> {
+        let op = prepared.operation.ok_or_else(outside)?;
+        let ext_key = match request.effect {
+            UseEffect::Journaled { ext_key, .. } => Some(ext_key),
+            UseEffect::Internal => None,
+        };
+        let input = PlanInput {
+            operation: op,
+            params: &prepared.params,
+            content: None,
+            clause: &prepared.clause,
+            domain: &prepared.domain,
+            caller: rtk_types::PrincipalId::from_bytes([0; 16]),
+            now,
+            expires: record.bundle.policy.expires,
+            ext_key,
+        };
+        let mut plan = prepared.plan.clone().ok_or_else(outside)?;
+        for _ in 0..3 {
+            let finish = match &plan {
+                Plan::Http(http) => {
+                    let (status, body) = self
+                        .send_http(
+                            adapter.manifest(),
+                            &prepared.clause.destination,
+                            http,
+                            value,
+                        )
+                        .await?;
+                    adapter.finish(
+                        &input,
+                        StepResult::Http {
+                            status,
+                            body: &body,
+                        },
+                    )?
+                }
+                Plan::Sign(message) => {
+                    let signature =
+                        crate::adapter::sign(adapter.manifest(), value, &prepared.domain, message)?;
+                    adapter.finish(&input, StepResult::Signature(&signature))?
+                }
+                Plan::VerifyMac { message, tags } => {
+                    let verdict = crate::adapter::verify_mac(value, message, tags);
+                    adapter.finish(&input, StepResult::MacVerdict(verdict))?
+                }
+                Plan::Decrypt(ciphertext) => {
+                    let plain = match &prepared.plaintext {
+                        Some(plain) => plain.clone(),
+                        None => crate::adapter::decrypt(
+                            adapter.manifest(),
+                            value,
+                            ciphertext,
+                            &prepared.domain,
+                        )?,
+                    };
+                    adapter.finish(&input, StepResult::Plaintext(&plain))?
+                }
+            };
+            match finish {
+                Finish::Output(projection) => return Ok(projection),
+                Finish::Http(next) => plan = Plan::Http(next),
+            }
+        }
+        Err(Error::failed("adapter plan did not finish"))
+    }
+
+    async fn mark_calling(&self, attempt: Option<&Bound>) -> Result<()> {
+        let Some(attempt) = attempt else {
+            return Ok(());
+        };
+        self.transact(|txn, _| {
+            if let Some(binding) = txn.attempt_mut(&attempt.key) {
+                binding.stage = AttemptStage::Calling;
+            }
+            Ok(())
+        })
+        .await?;
+        rtk_env::failpoint!("custodian.use.after_calling")?;
+        Ok(())
+    }
+
+    /// Λ (CI-1′): a non-certified mediated output returned into a cell adds the lineage to the
+    /// cell's label, refused with `cell-would-seal` when the lineage cannot cover the cell's
+    /// declared release need.
+    async fn deliver_into_cell(
+        &self,
+        cell: CellId,
+        record: &HandleRecord,
+        source: ChargeSource,
+        provenance: rtk_secrets::release::Provenance,
+    ) -> Result<()> {
+        let lineage = record.lineage;
+        // A delivery during a cell's open release transaction waits for its commit (CI-4′:
+        // nothing enters the cell between reserve and commit).
+        for _ in 0..100 {
+            let delivered = self
+                .transact(|txn, _| {
+                    let fence = txn
+                        .cell(&cell)
+                        .ok_or_else(|| Error::new(Outcome::NotFound, "unknown cell"))?
+                        .fence;
+                    let (releases, ledgers) = txn.releases_and_ledgers();
+                    let delivery = releases.deliver(
+                        cell,
+                        fence,
+                        lineage,
+                        provenance,
+                        ledgers,
+                        &sources(lineage, source.clone()),
+                    )?;
+                    Ok(delivery != rtk_secrets::release::Delivery::Queued)
+                })
+                .await?;
+            if delivered {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(Error::new(
+            Outcome::Overloaded,
+            "cell release barrier did not clear",
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_use(
+        &self,
+        record: &HandleRecord,
+        request: &UseRequest,
+        prepared: &Prepared,
+        admitted: &AdmittedUse,
+        attempt: Option<Bound>,
+        output: Vec<u8>,
+        echo: bool,
+        now: Timestamp,
+    ) -> Result<UseAnswer> {
+        rtk_env::failpoint!("custodian.use.after_call")?;
+        let keys = &self.inner.keys;
+        let stamp = admitted.count();
+        let signed = self
+            .transact(|txn, _| {
+                if let Some(attempt) = attempt
+                    && let Some(binding) = txn.attempt_mut(&attempt.key)
+                {
+                    binding.stage = AttemptStage::Done {
+                        output: output.clone(),
+                        echo_detected: echo,
+                    };
+                }
+                if echo && let Some(r) = txn.handle_mut(&record.bundle.policy.handle) {
+                    r.state.record_echo();
+                    r.echoes += 1;
+                }
+                txn.record(
+                    keys,
+                    UseLedgerEntry {
+                        seq: 0,
+                        handle: request.handle,
+                        event: LedgerEvent::Use,
+                        use_name: request.use_name.clone(),
+                        destination: destination_label(&prepared.clause.destination),
+                        stamp: Some(stamp),
+                        at: now,
+                        outcome: None,
+                        reveal_equivalent: admitted.reveal_equivalent(),
+                        echo_detected: echo,
+                        attempt: attempt.map(|a| a.attempt),
+                    },
+                )
+            })
+            .await?;
+        Ok(UseAnswer {
+            result: UseResult::Done {
+                output,
+                echo_detected: echo,
+                ledger_ordinal: ordinal(stamp),
+            },
+            ledger: Some(signed),
+            reserve: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_use(
+        &self,
+        request: &UseRequest,
+        prepared: &Prepared,
+        admitted: &AdmittedUse,
+        attempt: Option<Bound>,
+        error: Error,
+        now: Timestamp,
+    ) -> Result<UseAnswer> {
+        let keys = &self.inner.keys;
+        let outcome = error.outcome.clone();
+        let signed = self
+            .transact(|txn, _| {
+                if let Some(attempt) = attempt
+                    && let Some(binding) = txn.attempt_mut(&attempt.key)
+                {
+                    binding.stage =
+                        AttemptStage::after(crate::net::external_result(&error), outcome.clone());
+                }
+                txn.record(
+                    keys,
+                    UseLedgerEntry {
+                        seq: 0,
+                        handle: request.handle,
+                        event: LedgerEvent::Use,
+                        use_name: request.use_name.clone(),
+                        destination: destination_label(&prepared.clause.destination),
+                        stamp: Some(admitted.count()),
+                        at: now,
+                        outcome: Some(outcome.clone()),
+                        reveal_equivalent: admitted.reveal_equivalent(),
+                        echo_detected: false,
+                        attempt: attempt.map(|a| a.attempt),
+                    },
+                )
+            })
+            .await?;
+        Ok(refused(outcome, Some(signed)))
+    }
+
+    /// Resume a bound use: E2 calls again with the same external key (the external system
+    /// deduplicates), and a use admitted but never sent, or refused before sending, calls now.
+    async fn resume_attempt(
+        &self,
+        record: &HandleRecord,
+        request: &UseRequest,
+        prepared: Prepared,
+        bound: Bound,
+        binding: AttemptBinding,
+        now: Timestamp,
+    ) -> Result<UseAnswer> {
+        let adapter = prepared
+            .adapter
+            .clone()
+            .ok_or_else(|| Error::denied("adapter absent"))?;
+        let envelope = record
+            .envelope
+            .clone()
+            .ok_or_else(|| Error::denied("secret burned here"))?;
+        let value = self
+            .open_envelope(envelope, record.bundle.policy.clone())
+            .await?;
+        self.mark_calling(Some(&bound)).await?;
+        let keys = &self.inner.keys;
+        let result = self
+            .execute(adapter.as_ref(), &prepared, request, record, &value, now)
+            .await;
+        let (stage, outcome, output) = match result {
+            Ok(projection) => {
+                let scrubber = Scrubber::new(value.expose());
+                let (output, echo) = scrubber.scrub(
+                    &projection.release(|_| true),
+                    request.handle.to_string().as_bytes(),
+                );
+                (
+                    AttemptStage::Done {
+                        output: output.clone(),
+                        echo_detected: echo,
+                    },
+                    None,
+                    Some((output, echo)),
+                )
+            }
+            Err(e) => (
+                AttemptStage::after(crate::net::external_result(&e), e.outcome.clone()),
+                Some(e.outcome),
+                None,
+            ),
+        };
+        let signed = self
+            .transact(|txn, _| {
+                if let Some(b) = txn.attempt_mut(&bound.key) {
+                    b.stage = stage.clone();
+                }
+                txn.record(
+                    keys,
+                    UseLedgerEntry {
+                        seq: 0,
+                        handle: request.handle,
+                        event: LedgerEvent::Use,
+                        use_name: request.use_name.clone(),
+                        destination: destination_label(&prepared.clause.destination),
+                        stamp: Some(binding.stamp),
+                        at: now,
+                        outcome: outcome.clone(),
+                        reveal_equivalent: false,
+                        echo_detected: output.as_ref().is_some_and(|(_, echo)| *echo),
+                        attempt: Some(bound.attempt),
+                    },
+                )
+            })
+            .await?;
+        Ok(match (output, outcome) {
+            (Some((output, echo)), _) => UseAnswer {
+                result: UseResult::Done {
+                    output,
+                    echo_detected: echo,
+                    ledger_ordinal: ordinal(binding.stamp),
+                },
+                ledger: Some(signed),
+                reserve: None,
+            },
+            (None, outcome) => refused(outcome.unwrap_or(Outcome::Failed), Some(signed)),
+        })
+    }
+
+    /// Whether the policy's origin passes the operator's network policy now.
+    async fn destination_allowed(&self, origin: &str) -> bool {
+        let Some(network) = self.network(None) else {
+            return false;
+        };
+        let Ok(destination) = rtk_net::Destination::parse(origin) else {
+            return false;
+        };
+        network
+            .validate(destination, rtk_net::Limits::default())
+            .await
+            .is_ok()
+    }
+}
+
+fn attestation(cell: &CellRecord, now: Timestamp) -> CellAttestation {
+    CellAttestation {
+        caller: cell.principal,
+        key: cell.key,
+        attestation_digest: rtk_crypto::sha256(&cell.attestation),
+        valid_until: cell.valid_until,
+        verified: !cell.destroyed && now < cell.valid_until,
+    }
+}
+
+/// The ledger position of a spend: the slice ordinal or the register slot.
+pub(crate) fn ordinal(stamp: SpendStamp) -> u64 {
+    match stamp {
+        SpendStamp::Uncounted => 0,
+        SpendStamp::Partitioned { ordinal, .. } => ordinal,
+        SpendStamp::Sequenced { slot, .. } => slot,
+    }
+}
+
+/// The spend register's name in the creating space.
+pub(crate) fn register_name(handle: SecretHandleId) -> String {
+    format!("secret-spend/{handle}")
+}
+
+/// The reviewed adapter facts admission reads (never from the cell).
+fn admission<'a>(
+    adapter: &'a dyn BoundAdapter,
+    reviewed: bool,
+    prepared: &Prepared,
+    reflection: &'a rtk_secrets::twin::ReflectionBook,
+    twin: Option<&'a rtk_secrets::twin::TwinGate>,
+) -> AdapterAdmission<'a> {
+    let manifest = adapter.manifest();
+    let op = prepared.operation;
+    let key_bound = matches!(
+        manifest.kind,
+        crate::adapter::AdapterKind::Crypto | crate::adapter::AdapterKind::Decrypt
+    );
+    let grammar_valid = op.is_some() && prepared.plan.is_some();
+    let parameters_safe = prepared.params.values().all(|p| match p {
+        rtk_secrets::policy::Parameter::Text(s) => !s.starts_with("secret:"),
+        _ => true,
+    });
+    AdapterAdmission {
+        reviewed,
+        reflection,
+        grammar_valid,
+        parameters_safe,
+        safe_idempotent_read: op.is_some_and(|o| o.safe_idempotent),
+        key_bound,
+        crypto_output: op.and_then(|o| o.output),
+        signing_authority: crate::adapter::signing_authority(
+            manifest,
+            &prepared.domain,
+            &prepared.clause,
+        ),
+        reads_own_verifier: false,
+        entire_object_gate_built: key_bound,
+        twin,
+        issuer_can_mint_twin: false,
+        compares_every_call: true,
+        issuer_expiring_credentials: false,
+        whole_value_candidate: false,
+    }
+}

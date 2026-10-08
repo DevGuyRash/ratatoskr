@@ -1,0 +1,27 @@
+# Standard Webhooks delivery signed with an Ed25519 key (`v1a`) over a payload the gate builds
+# for the one sink the policy pins. The signature is attached to the gate's own POST and never
+# returned.
+id = "webhook-v1a"
+domain = "standard-webhooks"
+kind = "crypto"
+feature = "adapter-crypto"
+review = "unreviewed"
+queue = 0
+placement = { kind = "signer", scheme = "ed25519" }
+reflection = "The sink's response is projected to its status code only."
+leaks = "Whether the sink accepted the delivery (its status code) and timing."
+max_response_bytes = 65536
+
+[[operations]]
+name = "deliver"
+effect = "E3"
+class = "MRA-1"
+safe_idempotent = false
+output = "attached-signature"
+content = { max = 900000 }
+params = [
+    { name = "path", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "msg_id", type = "text", max = 128, charset = "id" },
+    { name = "timestamp", type = "integer", min = 0, max = 17179869184 },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }]

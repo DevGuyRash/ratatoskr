@@ -1,0 +1,770 @@
+//! The anchored commit (§7.11 CI-4′, E-INV, custodian fencing; rtk-secrets "driver transaction
+//! contract"). Decisions run against staged copies of the projections they touch ([`Txn`]); a
+//! commit then seals each changed record, recomputes the state root over every record digest,
+//! obtains a one-shot V authorization for exactly that root under the current anchored head,
+//! redeems it through `AnchorGuard::commit`, and writes records, head and V state in one store
+//! transaction that compare-and-sets the head's sequence and fencing token. Only after that
+//! write succeeds does the staged state become the custodian's state; a failed write discards
+//! it. At start the custodian recomputes the root from the stored records and halts when it is
+//! not the anchored digest (rollback or fork below the anchored head).
+use crate::error::{Error, Result};
+use crate::keys::CustodianKeys;
+use crate::state::*;
+use crate::store::{HeadRecord, Write};
+use rtk_crypto::{AeadNonce, Rng};
+use rtk_proto::Signed;
+use rtk_secrets::epoch::{AnchorGuard, Authorization, QuorumEvidence, VerifierSet, VerifierState};
+use rtk_secrets::passport::PassportBook;
+use rtk_secrets::registry::LineageRegistry;
+use rtk_secrets::release::ReleaseBook;
+use rtk_secrets::twin::{ReflectionBook, TwinGate};
+use rtk_secrets::{AuthorizationId, CellId, ConfigId, ReleaseId};
+use rtk_types::{Outcome, SecretHandleId};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Staged changes to the custodian state. Reads fall through to the committed state; the
+/// first mutable access to a projection stages a copy.
+pub(crate) struct Txn<'s> {
+    base: &'s State,
+    meta: Option<Meta>,
+    registry: Option<LineageRegistry>,
+    passports: Option<PassportBook>,
+    releases: Option<ReleaseBook>,
+    reflection: Option<ReflectionBook>,
+    handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
+    cells: BTreeMap<CellId, Option<CellRecord>>,
+    attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
+    twins: BTreeMap<SecretHandleId, Option<TwinGate>>,
+    preflights: BTreeMap<[u8; 32], Option<Preflight>>,
+    pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
+    open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
+    ledger: Vec<Signed<UseLedgerEntry>>,
+    /// V authorizations the staged transitions need besides the anchored commit itself
+    /// (registrations, activations, release commits), redeemed against the staged V state.
+    pub(crate) verifier: Option<VerifierState>,
+}
+
+macro_rules! single {
+    ($get:ident, $get_mut:ident, $field:ident, $ty:ty) => {
+        pub(crate) fn $get(&self) -> &$ty {
+            self.$field.as_ref().unwrap_or(&self.base.$field)
+        }
+        pub(crate) fn $get_mut(&mut self) -> &mut $ty {
+            let base = &self.base.$field;
+            self.$field.get_or_insert_with(|| base.clone())
+        }
+    };
+}
+
+macro_rules! keyed {
+    ($get:ident, $get_mut:ident, $put:ident, $remove:ident, $field:ident, $key:ty, $ty:ty) => {
+        #[allow(dead_code)]
+        pub(crate) fn $get(&self, key: &$key) -> Option<&$ty> {
+            match self.$field.get(key) {
+                Some(staged) => staged.as_ref(),
+                None => self.base.$field.get(key),
+            }
+        }
+        #[allow(dead_code)]
+        pub(crate) fn $get_mut(&mut self, key: &$key) -> Option<&mut $ty> {
+            if !self.$field.contains_key(key) {
+                let base = self.base.$field.get(key)?.clone();
+                self.$field.insert(*key, Some(base));
+            }
+            self.$field.get_mut(key).and_then(Option::as_mut)
+        }
+        #[allow(dead_code)]
+        pub(crate) fn $put(&mut self, key: $key, value: $ty) {
+            self.$field.insert(key, Some(value));
+        }
+        #[allow(dead_code)]
+        pub(crate) fn $remove(&mut self, key: $key) {
+            self.$field.insert(key, None);
+        }
+    };
+}
+
+impl<'s> Txn<'s> {
+    pub(crate) fn new(base: &'s State) -> Self {
+        Self {
+            base,
+            meta: None,
+            registry: None,
+            passports: None,
+            releases: None,
+            reflection: None,
+            handles: BTreeMap::new(),
+            cells: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            twins: BTreeMap::new(),
+            preflights: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            open_releases: BTreeMap::new(),
+            ledger: Vec::new(),
+            verifier: None,
+        }
+    }
+    single!(meta, meta_mut, meta, Meta);
+    single!(registry, registry_mut, registry, LineageRegistry);
+    single!(passports, passports_mut, passports, PassportBook);
+    single!(releases, releases_mut, releases, ReleaseBook);
+    single!(reflection, reflection_mut, reflection, ReflectionBook);
+    keyed!(
+        handle,
+        handle_mut,
+        put_handle,
+        remove_handle,
+        handles,
+        SecretHandleId,
+        HandleRecord
+    );
+    keyed!(
+        cell,
+        cell_mut,
+        put_cell,
+        remove_cell,
+        cells,
+        CellId,
+        CellRecord
+    );
+    keyed!(
+        attempt,
+        attempt_mut,
+        put_attempt,
+        remove_attempt,
+        attempts,
+        [u8; 32],
+        AttemptBinding
+    );
+    keyed!(
+        twin,
+        twin_mut,
+        put_twin,
+        remove_twin,
+        twins,
+        SecretHandleId,
+        TwinGate
+    );
+    keyed!(
+        preflight,
+        preflight_mut,
+        put_preflight,
+        remove_preflight,
+        preflights,
+        [u8; 32],
+        Preflight
+    );
+    keyed!(
+        pending,
+        pending_mut,
+        put_pending,
+        remove_pending,
+        pending,
+        SecretHandleId,
+        PendingImport
+    );
+    keyed!(
+        open_release,
+        open_release_mut,
+        put_open_release,
+        remove_open_release,
+        open_releases,
+        ReleaseId,
+        OpenRelease
+    );
+
+    /// The release book and the lineage ledgers together, for release transitions.
+    pub(crate) fn releases_and_ledgers(
+        &mut self,
+    ) -> (
+        &mut ReleaseBook,
+        &mut BTreeMap<rtk_types::LineageId, rtk_secrets::ledger::LeakageLedger>,
+    ) {
+        let releases = self
+            .releases
+            .get_or_insert_with(|| self.base.releases.clone());
+        let registry = self
+            .registry
+            .get_or_insert_with(|| self.base.registry.clone());
+        (releases, registry.ledgers_mut())
+    }
+
+    /// Every handle as staged.
+    pub(crate) fn handle_ids(&self) -> BTreeSet<SecretHandleId> {
+        let mut ids: BTreeSet<_> = self.base.handles.keys().copied().collect();
+        for (id, staged) in &self.handles {
+            if staged.is_some() {
+                ids.insert(*id);
+            } else {
+                ids.remove(id);
+            }
+        }
+        ids
+    }
+
+    /// Append a signed use-ledger entry.
+    pub(crate) fn record(
+        &mut self,
+        keys: &CustodianKeys,
+        mut entry: UseLedgerEntry,
+    ) -> Result<Signed<UseLedgerEntry>> {
+        let seq = self.meta().ledger_seq;
+        entry.seq = seq;
+        self.meta_mut().ledger_seq = seq + 1;
+        let signed = Signed::sign(entry, keys.device())?;
+        self.ledger.push(signed.clone());
+        Ok(signed)
+    }
+
+    /// Detach the staged changes from the borrowed state.
+    pub(crate) fn finish(self) -> Changes {
+        Changes {
+            meta: self.meta,
+            registry: self.registry,
+            passports: self.passports,
+            releases: self.releases,
+            reflection: self.reflection,
+            handles: self.handles,
+            cells: self.cells,
+            attempts: self.attempts,
+            twins: self.twins,
+            preflights: self.preflights,
+            pending: self.pending,
+            open_releases: self.open_releases,
+            ledger: self.ledger,
+            verifier: self.verifier,
+        }
+    }
+}
+
+/// Staged changes, detached from the state they were staged against.
+pub(crate) struct Changes {
+    meta: Option<Meta>,
+    registry: Option<LineageRegistry>,
+    passports: Option<PassportBook>,
+    releases: Option<ReleaseBook>,
+    reflection: Option<ReflectionBook>,
+    handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
+    cells: BTreeMap<CellId, Option<CellRecord>>,
+    attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
+    twins: BTreeMap<SecretHandleId, Option<TwinGate>>,
+    preflights: BTreeMap<[u8; 32], Option<Preflight>>,
+    pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
+    open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
+    ledger: Vec<Signed<UseLedgerEntry>>,
+    verifier: Option<VerifierState>,
+}
+
+impl Changes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.meta.is_none()
+            && self.registry.is_none()
+            && self.passports.is_none()
+            && self.releases.is_none()
+            && self.reflection.is_none()
+            && self.handles.is_empty()
+            && self.cells.is_empty()
+            && self.attempts.is_empty()
+            && self.twins.is_empty()
+            && self.preflights.is_empty()
+            && self.pending.is_empty()
+            && self.open_releases.is_empty()
+            && self.ledger.is_empty()
+            && self.verifier.is_none()
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    data_encoding::HEXLOWER.encode(bytes)
+}
+
+/// The record key of every persisted projection.
+mod key {
+    pub(super) const META: &str = "meta";
+    pub(super) const REGISTRY: &str = "registry";
+    pub(super) const PASSPORTS: &str = "passports";
+    pub(super) const RELEASES: &str = "releases";
+    pub(super) const REFLECTION: &str = "reflection";
+    pub(super) const HANDLE: &str = "handle/";
+    pub(super) const CELL: &str = "cell/";
+    pub(super) const ATTEMPT: &str = "attempt/";
+    pub(super) const TWIN: &str = "twin/";
+    pub(super) const PREFLIGHT: &str = "preflight/";
+    pub(super) const PENDING: &str = "pending/";
+    pub(super) const LEDGER: &str = "ledger/";
+    pub(super) const OPEN_RELEASE: &str = "open-release/";
+}
+
+/// A sealed, anchored commit ready to write.
+pub(crate) struct Prepared {
+    write: Write,
+    changes: Changes,
+    digests: BTreeMap<String, [u8; 32]>,
+    anchor: AnchorGuard,
+    verifier: VerifierState,
+    /// The key-store counter value this commit's head records.
+    pub(crate) counter: u64,
+}
+
+/// The durable custodian: committed state, record digests, anchor and bootstrap V.
+pub(crate) struct Durable {
+    pub state: State,
+    digests: BTreeMap<String, [u8; 32]>,
+    pub anchor: AnchorGuard,
+    pub verifier: VerifierState,
+    /// The key-store counter value the anchored head records. Every commit records the next
+    /// value and then advances the key store's monotonic counter to it, so a database restored
+    /// behind the key store is detected at its next start (§4.6).
+    pub counter: u64,
+    /// Why this custodian stopped committing, if it did: fenced off by a takeover, or a
+    /// rollback or fork below its anchored head. A halted custodian refuses every operation.
+    pub halted: Option<Outcome>,
+}
+
+pub(crate) fn verifier_set(keys: &CustodianKeys) -> Result<VerifierSet> {
+    let members = BTreeSet::from([keys.verifier_principal()]);
+    let id = ConfigId(rtk_proto::tagged_digest(
+        "ratatoskr.secret.v-config",
+        &members,
+    )?);
+    Ok(VerifierSet {
+        id,
+        members,
+        independent: BTreeSet::new(),
+        threshold: 1,
+        bootstrap: true,
+    })
+}
+
+/// The single operator-run V of the bootstrap exception (§3.9 "V quorum"): this custodian
+/// authorizes its own commits with its V key, so commit ordering, anchor integrity and Q_L
+/// against the operator are unavailable and the handle says so (`operator_guarantee`). An
+/// independent V quorum (rtk-authority's V role) replaces this evidence without changing the
+/// commit protocol.
+pub(crate) fn bootstrap_evidence(
+    keys: &CustodianKeys,
+    verifier: &VerifierState,
+    command: [u8; 32],
+) -> QuorumEvidence {
+    QuorumEvidence {
+        epoch: verifier.epoch(),
+        command,
+        signers: BTreeSet::from([keys.verifier_principal()]),
+    }
+}
+
+fn authorization_id(rng: &mut dyn Rng) -> AuthorizationId {
+    let mut id = [0u8; 16];
+    rng.fill_bytes(&mut id);
+    AuthorizationId(id)
+}
+
+/// Authorize a one-shot V command in the staged V state (registration, activation, release).
+pub(crate) fn authorize(
+    keys: &CustodianKeys,
+    verifier: &mut VerifierState,
+    command: [u8; 32],
+    release: Option<ReleaseId>,
+    rng: &mut dyn Rng,
+) -> Result<(Authorization, QuorumEvidence)> {
+    let proof = bootstrap_evidence(keys, verifier, command);
+    let authorization =
+        verifier.authorize(authorization_id(rng), command, release, Some(&proof))?;
+    Ok((authorization, proof))
+}
+
+fn seal<T: Serialize>(
+    keys: &CustodianKeys,
+    key: &str,
+    value: &T,
+    rng: &mut dyn Rng,
+) -> Result<Vec<u8>> {
+    let plain = zeroize::Zeroizing::new(rtk_codec::to_vec(value)?);
+    let nonce = AeadNonce::random(rng);
+    let mut sealed = nonce.0.to_vec();
+    sealed.extend(keys.state_key().seal(&nonce, key.as_bytes(), &plain)?);
+    Ok(sealed)
+}
+
+fn unseal<T: DeserializeOwned + Serialize>(
+    keys: &CustodianKeys,
+    key: &str,
+    sealed: &[u8],
+) -> Result<T> {
+    let (nonce, ciphertext) = sealed
+        .split_first_chunk::<12>()
+        .ok_or_else(|| Error::malformed("sealed record"))?;
+    let plain = keys
+        .state_key()
+        .open(&AeadNonce(*nonce), key.as_bytes(), ciphertext)
+        .map_err(|_| Error::new(Outcome::DecryptFailed, "sealed record does not open"))?;
+    Ok(rtk_codec::from_slice(&plain)?)
+}
+
+fn root(digests: &BTreeMap<String, [u8; 32]>) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.custodian.state-root",
+        digests,
+    )?)
+}
+
+fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
+    data_encoding::HEXLOWER
+        .decode(text.as_bytes())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| Error::malformed("record key"))
+}
+
+impl Durable {
+    /// A fresh custodian's first state: genesis head at sequence 0, fencing token 1.
+    pub(crate) fn genesis(keys: &CustodianKeys, counter: u64) -> Result<(Self, HeadRecord)> {
+        let verifier = VerifierState::new(verifier_set(keys)?)?;
+        let digests = BTreeMap::new();
+        let head = HeadRecord {
+            anchored: rtk_secrets::epoch::AnchoredHead {
+                epoch: verifier.epoch(),
+                sequence: rtk_types::Seq(0),
+                digest: root(&digests)?,
+                fencing: 1,
+            },
+            counter,
+        };
+        Ok((
+            Self {
+                state: State::new(keys.custodian_key()),
+                digests,
+                anchor: AnchorGuard::new(head.anchored.clone()),
+                verifier,
+                counter,
+                halted: None,
+            },
+            head,
+        ))
+    }
+
+    /// Rebuild from the store, verifying every record against the anchored head.
+    pub(crate) fn load(
+        keys: &CustodianKeys,
+        head: HeadRecord,
+        records: Vec<(String, Vec<u8>)>,
+        verifier: Vec<u8>,
+    ) -> Result<Self> {
+        let verifier: VerifierState = rtk_codec::from_slice(&verifier)?;
+        let mut state = State::new(keys.custodian_key());
+        let mut digests = BTreeMap::new();
+        for (name, sealed) in records {
+            digests.insert(name.clone(), rtk_crypto::sha256(&sealed));
+            Self::decode_into(keys, &mut state, &name, &sealed)?;
+        }
+        let mut anchor = AnchorGuard::new(head.anchored.clone());
+        let stored = rtk_secrets::epoch::AnchoredHead {
+            digest: root(&digests)?,
+            ..head.anchored.clone()
+        };
+        let halted = anchor.verify_restore(&stored).err().map(|e| {
+            tracing::error!("custodian records do not match the anchored head; halting");
+            e.outcome
+        });
+        Ok(Self {
+            state,
+            digests,
+            anchor,
+            verifier,
+            counter: head.counter,
+            halted,
+        })
+    }
+
+    fn decode_into(
+        keys: &CustodianKeys,
+        state: &mut State,
+        name: &str,
+        sealed: &[u8],
+    ) -> Result<()> {
+        match name {
+            key::META => state.meta = unseal(keys, name, sealed)?,
+            key::REGISTRY => state.registry = unseal(keys, name, sealed)?,
+            key::PASSPORTS => state.passports = unseal(keys, name, sealed)?,
+            key::RELEASES => state.releases = unseal(keys, name, sealed)?,
+            key::REFLECTION => state.reflection = unseal(keys, name, sealed)?,
+            _ => {
+                if let Some(id) = name.strip_prefix(key::HANDLE) {
+                    let id = SecretHandleId::from_bytes(parse_hex(id)?);
+                    state.handles.insert(id, unseal(keys, name, sealed)?);
+                } else if let Some(id) = name.strip_prefix(key::CELL) {
+                    state
+                        .cells
+                        .insert(CellId(parse_hex(id)?), unseal(keys, name, sealed)?);
+                } else if let Some(id) = name.strip_prefix(key::ATTEMPT) {
+                    state
+                        .attempts
+                        .insert(parse_hex(id)?, unseal(keys, name, sealed)?);
+                } else if let Some(id) = name.strip_prefix(key::TWIN) {
+                    let id = SecretHandleId::from_bytes(parse_hex(id)?);
+                    state.twins.insert(id, unseal(keys, name, sealed)?);
+                } else if let Some(id) = name.strip_prefix(key::PREFLIGHT) {
+                    state
+                        .preflights
+                        .insert(parse_hex(id)?, unseal(keys, name, sealed)?);
+                } else if let Some(id) = name.strip_prefix(key::PENDING) {
+                    let id = SecretHandleId::from_bytes(parse_hex(id)?);
+                    state.pending.insert(id, unseal(keys, name, sealed)?);
+                } else if let Some(id) = name.strip_prefix(key::OPEN_RELEASE) {
+                    state
+                        .open_releases
+                        .insert(ReleaseId(parse_hex(id)?), unseal(keys, name, sealed)?);
+                } else if let Some(seq) = name.strip_prefix(key::LEDGER) {
+                    let seq =
+                        u64::from_str_radix(seq, 16).map_err(|_| Error::malformed("record key"))?;
+                    state.ledger.insert(seq, unseal(keys, name, sealed)?);
+                } else {
+                    return Err(Error::malformed("unknown custodian record"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Seal and anchor staged changes. Every random draw happens here, before the store write,
+    /// so no generator is held across an await. `None` when nothing changed.
+    pub(crate) fn prepare_commit(
+        &self,
+        keys: &CustodianKeys,
+        changes: Changes,
+        counter: u64,
+        rng: &mut dyn Rng,
+    ) -> Result<Option<Prepared>> {
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        self.prepare(keys, changes, None, counter, rng).map(Some)
+    }
+
+    /// Fence off the previous holder: compare-and-set the head's fencing token from the value
+    /// this custodian loaded to the next one (§7.11 custodian takeover, t → t′ > t). The bootstrap
+    /// V is local, so V is online; with a remote V a partitioned V refuses the takeover.
+    pub(crate) fn prepare_takeover(
+        &self,
+        keys: &CustodianKeys,
+        counter: u64,
+        rng: &mut dyn Rng,
+    ) -> Result<Prepared> {
+        let current = self.anchor.head().fencing;
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| Error::failed("fencing token exhausted"))?;
+        let mut changes = Txn::new(&self.state);
+        let _ = changes.meta_mut();
+        self.prepare(keys, changes.finish(), Some(next), counter, rng)
+    }
+
+    fn prepare(
+        &self,
+        keys: &CustodianKeys,
+        changes: Changes,
+        takeover: Option<u64>,
+        counter: u64,
+        rng: &mut dyn Rng,
+    ) -> Result<Prepared> {
+        if let Some(outcome) = &self.halted {
+            return Err(Error::new(outcome.clone(), "custodian halted"));
+        }
+        let mut puts = Vec::new();
+        let mut deletes = Vec::new();
+        let mut digests = self.digests.clone();
+        let mut put = |name: String, sealed: Vec<u8>, digests: &mut BTreeMap<String, [u8; 32]>| {
+            digests.insert(name.clone(), rtk_crypto::sha256(&sealed));
+            puts.push((name, sealed));
+        };
+        macro_rules! single {
+            ($field:ident, $key:expr) => {
+                if let Some(value) = &changes.$field {
+                    put($key.to_owned(), seal(keys, $key, value, rng)?, &mut digests);
+                }
+            };
+        }
+        single!(meta, key::META);
+        single!(registry, key::REGISTRY);
+        single!(passports, key::PASSPORTS);
+        single!(releases, key::RELEASES);
+        single!(reflection, key::REFLECTION);
+        macro_rules! keyed {
+            ($field:ident, $prefix:expr, $name:expr) => {
+                for (id, value) in &changes.$field {
+                    #[allow(clippy::redundant_closure_call)]
+                    let name = format!("{}{}", $prefix, ($name)(id));
+                    match value {
+                        Some(value) => {
+                            let sealed = seal(keys, &name, value, rng)?;
+                            put(name, sealed, &mut digests);
+                        }
+                        None => {
+                            digests.remove(&name);
+                            deletes.push(name);
+                        }
+                    }
+                }
+            };
+        }
+        keyed!(handles, key::HANDLE, |id: &SecretHandleId| hex(
+            id.as_bytes()
+        ));
+        keyed!(cells, key::CELL, |id: &CellId| hex(&id.0));
+        keyed!(attempts, key::ATTEMPT, |id: &[u8; 32]| hex(id));
+        keyed!(twins, key::TWIN, |id: &SecretHandleId| hex(id.as_bytes()));
+        keyed!(preflights, key::PREFLIGHT, |id: &[u8; 32]| hex(id));
+        keyed!(pending, key::PENDING, |id: &SecretHandleId| hex(
+            id.as_bytes()
+        ));
+        keyed!(
+            open_releases,
+            key::OPEN_RELEASE,
+            |id: &ReleaseId| hex(&id.0)
+        );
+        for entry in &changes.ledger {
+            let name = format!("{}{:016x}", key::LEDGER, entry.statement.seq);
+            let sealed = seal(keys, &name, entry, rng)?;
+            put(name, sealed, &mut digests);
+        }
+        let digest = root(&digests)?;
+        let mut verifier = changes
+            .verifier
+            .clone()
+            .unwrap_or_else(|| self.verifier.clone());
+        let mut anchor = self.anchor.clone();
+        let previous = anchor.head().clone();
+        let presented = match takeover {
+            Some(next) => {
+                anchor.takeover(previous.fencing, next, true)?;
+                next
+            }
+            None => previous.fencing,
+        };
+        let command = anchor.commit_command(digest, verifier.epoch())?;
+        let (authorization, proof) = authorize(keys, &mut verifier, command, None, rng)?;
+        anchor.commit(
+            presented,
+            digest,
+            &mut verifier,
+            &authorization,
+            Some(&proof),
+        )?;
+        let write = Write {
+            expected: Some((previous.sequence.0, previous.fencing)),
+            head: HeadRecord {
+                anchored: anchor.head().clone(),
+                counter,
+            },
+            puts,
+            deletes,
+            verifier: rtk_codec::to_vec(&verifier)?,
+            seeds: None,
+        };
+        Ok(Prepared {
+            write,
+            changes,
+            digests,
+            anchor,
+            verifier,
+            counter,
+        })
+    }
+
+    /// Write a prepared commit; publish it only once the store has it.
+    pub(crate) async fn write(
+        &mut self,
+        store: &crate::store::Store,
+        prepared: Prepared,
+    ) -> Result<()> {
+        let Prepared {
+            write,
+            changes,
+            digests,
+            anchor,
+            verifier,
+            counter,
+        } = prepared;
+        if let Err(e) = store.commit(write).await {
+            if e.outcome == Outcome::Fenced {
+                tracing::warn!("custodian fenced off: another custodian holds the anchored head");
+                self.halted = Some(Outcome::Fenced);
+            }
+            return Err(e);
+        }
+        self.publish(changes, digests, anchor, verifier);
+        self.counter = counter;
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        changes: Changes,
+        digests: BTreeMap<String, [u8; 32]>,
+        anchor: AnchorGuard,
+        verifier: VerifierState,
+    ) {
+        let state = &mut self.state;
+        if let Some(v) = changes.meta {
+            state.meta = v;
+        }
+        if let Some(v) = changes.registry {
+            state.registry = v;
+        }
+        if let Some(v) = changes.passports {
+            state.passports = v;
+        }
+        if let Some(v) = changes.releases {
+            state.releases = v;
+        }
+        if let Some(v) = changes.reflection {
+            state.reflection = v;
+        }
+        fn apply<K: Ord, V>(target: &mut BTreeMap<K, V>, staged: BTreeMap<K, Option<V>>) {
+            for (k, v) in staged {
+                match v {
+                    Some(v) => {
+                        target.insert(k, v);
+                    }
+                    None => {
+                        target.remove(&k);
+                    }
+                }
+            }
+        }
+        apply(&mut state.handles, changes.handles);
+        apply(&mut state.cells, changes.cells);
+        apply(&mut state.attempts, changes.attempts);
+        apply(&mut state.twins, changes.twins);
+        apply(&mut state.preflights, changes.preflights);
+        apply(&mut state.pending, changes.pending);
+        apply(&mut state.open_releases, changes.open_releases);
+        for entry in changes.ledger {
+            state.ledger.insert(entry.statement.seq, entry);
+        }
+        self.digests = digests;
+        self.anchor = anchor;
+        self.verifier = verifier;
+    }
+
+    /// The first write of a fresh custodian: genesis head, wrapped seeds and V state.
+    pub(crate) async fn init(
+        &self,
+        store: &crate::store::Store,
+        head: HeadRecord,
+        seeds: Vec<u8>,
+    ) -> Result<()> {
+        store
+            .commit(Write {
+                expected: None,
+                head,
+                puts: Vec::new(),
+                deletes: Vec::new(),
+                verifier: rtk_codec::to_vec(&self.verifier)?,
+                seeds: Some(seeds),
+            })
+            .await
+    }
+}
