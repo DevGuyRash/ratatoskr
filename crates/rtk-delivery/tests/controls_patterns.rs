@@ -119,6 +119,63 @@ fn cancellation_projection_retires_only_closed_leaves_and_reclaims_capacity() {
 }
 
 #[test]
+fn retired_cancellation_ids_remain_rejected_by_request_admission() {
+    for force_close in [false, true] {
+        let mut requests = RequestBook::default();
+        let mut tree = CancellationTree::default();
+        requests
+            .insert(RequestLifecycle::submit(r(1), Generation(1), t(0), t(100)).unwrap())
+            .and_then(|()| tree.add(r(1), None))
+            .unwrap();
+        tree.cancel(r(1), Ok(())).unwrap();
+        let cancellation = tree.cancellation_mut(r(1)).unwrap();
+        if force_close {
+            cancellation.force_close(Ok(()), t(1)).unwrap();
+        } else {
+            cancellation.acknowledge().unwrap();
+            cancellation.stop().unwrap();
+            cancellation.cleanup().unwrap();
+        }
+        let request = requests.get_mut(r(1)).unwrap();
+        request
+            .apply(
+                LifecycleEvent::OperationalClose {
+                    reason: CloseReason::Cancelled,
+                    at: t(1),
+                },
+                Ok(()),
+            )
+            .unwrap();
+        let now = t(1).saturating_add(DurationMs::from_days(45));
+        request.tick(now).unwrap();
+        tree.retire(request).unwrap();
+
+        let deadline = now.saturating_add(DurationMs::from_days(1));
+        assert_eq!(
+            requests
+                .insert(RequestLifecycle::submit(r(1), Generation(2), now, deadline).unwrap())
+                .and_then(|()| tree.add(r(1), None))
+                .unwrap_err()
+                .outcome(),
+            Outcome::CasConflict
+        );
+        assert_eq!(
+            requests.get(r(1)).unwrap().state(),
+            RequestState::DisputeClosed
+        );
+        assert_eq!(
+            tree.check_boundary(r(1)).unwrap_err().outcome(),
+            Outcome::NotFound
+        );
+        requests
+            .insert(RequestLifecycle::submit(r(2), Generation(1), now, deadline).unwrap())
+            .and_then(|()| tree.add(r(2), None))
+            .unwrap();
+        tree.check_boundary(r(2)).unwrap();
+    }
+}
+
+#[test]
 fn andon_pause_and_stop_are_mandatory_and_scoped() {
     let target = ExecutionScope {
         space: s(1),

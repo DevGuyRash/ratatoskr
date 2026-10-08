@@ -134,6 +134,10 @@ pub struct CancellationTree {
     cancellations: BTreeMap<RequestId, Cancellation>,
 }
 impl CancellationTree {
+    /// Add a newly admitted request to the active projection. The driver must first reject reused
+    /// request IDs through its durable request admission/deduplication state, including IDs removed
+    /// by `retire`. `RequestBook::insert` supplies this check for the in-memory request projection.
+    /// Admission and this update must commit in the same transaction.
     pub fn add(&mut self, id: RequestId, parent: Option<RequestId>) -> Result<()> {
         if self.parents.len() >= 65_536 {
             return Err(Outcome::Overloaded.into());
@@ -193,6 +197,8 @@ impl CancellationTree {
 
     /// Retire a leaf from the active projection after dispute closure. The driver retains any
     /// historical records in storage; active descendants and unfinished cleanup must remain here.
+    /// Retirement does not release the request ID for reuse: retain its request admission/dedup
+    /// record so a replay is rejected before `add` can recreate an uncancelled entry.
     pub fn retire(&mut self, request: &crate::RequestLifecycle) -> Result<()> {
         let id = request.id();
         if !request.terminal()
