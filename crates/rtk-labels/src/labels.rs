@@ -22,18 +22,17 @@ pub enum DisclosurePath {
 }
 
 /// Host-readable paths from §3.5 not yet representable by the core journal wire.
-/// `rtk-proto::DisclosurePath` needs `CrossPost { target: SpaceId }` and `HostIngest` variants.
 /// This gate is usable before that integration; it is not a journal acknowledgment or a
 /// substitute for the write-before-effect ledger. No exposure may start on this gate alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostDisclosurePath {
-    TransparentCrossPost { target: rtk_types::SpaceId },
+    TransparentCrossPost,
     HostTerminatedIngest,
 }
 impl HostDisclosurePath {
     pub fn exposure_kind(self) -> crate::catalog::ExposureKind {
         match self {
-            Self::TransparentCrossPost { .. } => crate::catalog::ExposureKind::TransparentCrossPost,
+            Self::TransparentCrossPost => crate::catalog::ExposureKind::TransparentCrossPost,
             Self::HostTerminatedIngest => crate::catalog::ExposureKind::HostIngest,
         }
     }
@@ -485,6 +484,21 @@ impl LabelHistory {
             .any(|entry| entry.kind == path.exposure_kind())
         {
             return Err(Error::invalid("unregistered disclosure path"));
+        }
+        if matches!(path, HostDisclosurePath::HostTerminatedIngest) {
+            let current = self
+                .current()
+                .ok_or_else(|| Error::new(Outcome::PolicyInputStale, "no sequenced label"))?;
+            if Some(generation) != self.current_generation() {
+                return Err(Error::new(
+                    Outcome::Fenced,
+                    "disclosure uses another policy generation",
+                ));
+            }
+            if current.decision.label == ConfidentialityLabel::HostConfidential {
+                return Err(Error::prohibited("PC-05"));
+            }
+            return Ok(());
         }
         self.check_disclosure(true, generation)
     }

@@ -3198,9 +3198,7 @@ fn cross_post_and_host_ingest_require_a_sequenced_downgrade() {
         )
         .unwrap();
     let paths = [
-        HostDisclosurePath::TransparentCrossPost {
-            target: SpaceId::from_bytes([7; 16]),
-        },
+        HostDisclosurePath::TransparentCrossPost,
         HostDisclosurePath::HostTerminatedIngest,
     ];
     for path in paths {
@@ -3241,6 +3239,32 @@ fn cross_post_and_host_ingest_require_a_sequenced_downgrade() {
     for path in paths {
         history.check_host_disclosure(path, Generation(2)).unwrap();
     }
+}
+
+#[test]
+fn host_ingest_is_gated_by_the_label_without_the_exports_policy_flag() {
+    use labels::HostDisclosurePath;
+    let mut input = base_input();
+    input.admission = AdmissionPolicy::Open;
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    assert_eq!(
+        history.current().unwrap().decision.label,
+        ConfidentialityLabel::OpenSealed
+    );
+    assert!(history
+        .check_host_disclosure(HostDisclosurePath::HostTerminatedIngest, Generation(1))
+        .is_ok());
 }
 
 #[test]
