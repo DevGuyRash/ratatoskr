@@ -200,7 +200,7 @@ impl OutboundMachine {
         contract: EffectClassification,
         now: Timestamp,
     ) -> Result<Self> {
-        if contract.stance() != kind.default_stance() {
+        if contract.stance() != kind.default_stance() && kind != OutboundKind::EgressWebhook {
             return Err(Outcome::PolicyDenied.into());
         }
         Ok(Self {
@@ -423,7 +423,11 @@ impl OutboundMachine {
         } else {
             match status {
                 Some(200..=299) => ExternalResult::Done,
-                Some(code) if (400..500).contains(&code) && !matches!(code, 408 | 425 | 429) => {
+                Some(code)
+                    if self.kind != OutboundKind::Ping
+                        && (400..500).contains(&code)
+                        && !matches!(code, 408 | 425 | 429) =>
+                {
                     ExternalResult::FailedDefinite
                 }
                 _ => ExternalResult::Ambiguous,
